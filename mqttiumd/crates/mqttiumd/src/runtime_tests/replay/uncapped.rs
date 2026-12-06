@@ -129,3 +129,103 @@ poll
     eprintln!("--- replay as executed ---\n{executed}---");
     result.unwrap();
 }
+
+/// The actions of `actions`, with the counts of another thread and the
+/// summaries of the journal at `journal`.
+fn counting_actions(journal: PathBuf) -> Actions {
+    let shared = actions();
+    Rc::new(RefCell::new(
+        move |world: &mut World, words: &[&str]| match words {
+            ["count-elsewhere", count] => {
+                let Ok(count) = count.parse::<u32>() else {
+                    return Some(Err(format!("count {count:?}")));
+                };
+                let runtime = world.runtime.as_ref()?;
+                let producer = runtime.events.at_level_for_test(crate::events::Level::Ops);
+                std::thread::spawn(move || {
+                    for _ in 0..count {
+                        producer.tally("frame_written");
+                    }
+                })
+                .join()
+                .unwrap();
+                Some(Ok(format!("{count} frames counted by another thread")))
+            }
+            ["expect-wait-ms", ms] => {
+                let Ok(ms) = ms.parse::<u128>() else {
+                    return Some(Err(format!("wait {ms:?}")));
+                };
+                Some(match world.state(Actor::Coord) {
+                    State::Waiting { until: Some(until) }
+                        if until
+                            .saturating_duration_since(crate::mono::now())
+                            .as_millis()
+                            == ms =>
+                    {
+                        Ok(format!("waits {ms}ms"))
+                    }
+                    other => Err(format!("the coordinator is {}", describe(other))),
+                })
+            }
+            ["expect-summaries", expected @ ..] => {
+                let summaries: Vec<String> = std::fs::read_to_string(&journal)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .filter(|record| record["kind"] == "counters")
+                    .map(|record| record["details"]["counts"].to_string())
+                    .collect();
+                Some(if summaries == expected {
+                    Ok(format!("{} summaries", summaries.len()))
+                } else {
+                    Err(format!("summaries {summaries:?}"))
+                })
+            }
+            _ => shared.borrow_mut()(world, words),
+        },
+    ))
+}
+
+/// Without the tick, the counters summary is owed only while a count is
+/// unwritten: an idle coordinator waits for a signal only; a count made
+/// by another thread signals it; its next pass owes the summary one
+/// interval later and waits until then; the pass at that instant writes
+/// the exact count once, and the coordinator waits for a signal again.
+#[test]
+fn a_count_made_elsewhere_owes_one_summary_to_a_coordinator_that_waits_without_a_tick() {
+    let dir = Directory::new("uncapped-counters");
+    let _uncapped = Uncapped::on();
+    let schedule = format!(
+        "mqttiumd-replay/v1 scenario=uncapped-counters k=0 store=sqlite\n{START}
+advance 100
+coord
+coord-rest
+obligation
+expect-wait-for-a-signal
+expect-summaries
+count-elsewhere 3
+coord
+expect-wait-ms 1000
+expect-summaries
+advance 1000
+coord
+expect-summaries {{\"frame_written\":\"3\"}}
+coord-rest
+expect-wait-for-a-signal
+stop-run
+writer
+writer
+writer
+poll
+"
+    );
+    let world = world(&dir.0, &schedule);
+    let result = try_run(
+        &world,
+        &schedule,
+        &counting_actions(dir.0.join("events.jsonl")),
+    );
+    let executed = world.borrow().executed_text();
+    eprintln!("--- replay as executed ---\n{executed}---");
+    result.unwrap();
+}

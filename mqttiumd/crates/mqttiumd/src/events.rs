@@ -226,6 +226,15 @@ impl Events {
         self.log.lock().unwrap().fail_next = Some(kind);
     }
 
+    /// This journal, recording at `level`: a producer on another thread
+    /// that counts what `level` does not write.
+    #[cfg(test)]
+    pub(crate) fn at_level_for_test(&self, level: Level) -> Self {
+        let mut events = self.clone();
+        events.level = level;
+        events
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         Self::open_at(path, Level::Audit)
     }

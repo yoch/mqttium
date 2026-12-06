@@ -4964,6 +4964,80 @@ fn a_deadline_crossed_during_a_single_owner_pass_is_not_slept_past() {
     });
 }
 
+/// The `counters` records of the journal in `directory`, each as its
+/// counts.
+fn counters_records(directory: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["kind"] == "counters")
+        .map(|record| record["details"]["counts"].clone())
+        .collect()
+}
+
+/// The single-owner wait, without the idle tick: an idle runtime owes no
+/// counters summary and waits without bound; a count made by another
+/// thread signals the owner; the next pass owes the summary one interval
+/// later, the pass at that instant writes the exact count once, and the
+/// wait has no bound again.
+#[test]
+fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritten() {
+    let previous = UNCAPPED_IDLE.with(|uncapped| uncapped.replace(true));
+    with_runtime(128, |runtime, directory| {
+        // The start-up's scans (the Will discovery) are answered first.
+        let settled = Instant::now() + PATIENCE;
+        loop {
+            runtime.turn_at(Instant::now()).unwrap();
+            if runtime.tick_obligation().is_none() {
+                break;
+            }
+            assert!(Instant::now() < settled, "{:?}", runtime.tick_obligation());
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = runtime.wake.take();
+        assert_eq!(
+            super::start::owner_wait(runtime, false, false),
+            Duration::MAX,
+            "an idle runtime owes a summary"
+        );
+        let producer = runtime.events.at_level_for_test(crate::events::Level::Ops);
+        thread::spawn(move || {
+            for _ in 0..3 {
+                producer.tally("frame_written");
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(
+            runtime.wake.take(),
+            "a count made by another thread leaves the owner asleep"
+        );
+        let counted = Instant::now();
+        runtime.turn_at(counted).unwrap();
+        let wait = super::start::owner_wait(runtime, false, false);
+        assert!(
+            wait <= COUNTERS_INTERVAL && wait + Duration::from_millis(500) > COUNTERS_INTERVAL,
+            "the summary is owed {wait:?} after the count"
+        );
+        assert!(counters_records(directory).is_empty(), "written early");
+        runtime.turn_at(counted + COUNTERS_INTERVAL).unwrap();
+        assert_eq!(
+            counters_records(directory),
+            [serde_json::json!({"frame_written": "3"})],
+            "the summary at its instant"
+        );
+        assert_eq!(
+            super::start::owner_wait(runtime, false, false),
+            Duration::MAX,
+            "a written summary is still owed"
+        );
+        runtime.turn_at(counted + 2 * COUNTERS_INTERVAL).unwrap();
+        assert_eq!(counters_records(directory).len(), 1, "written twice");
+    });
+    UNCAPPED_IDLE.with(|uncapped| uncapped.set(previous));
+}
+
 /// Review SO8: a single-owner start that cannot install its loop never
 /// announces readiness and leaves no acceptor holding the listener: the
 /// address can be bound again as soon as the run returns.
