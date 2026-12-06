@@ -153,8 +153,9 @@ fn park_released(releases: &Releases, free: usize, park: &Park) -> bool {
 /// Closing and terminal facts applied by one pass over the inputs. With
 /// the ordinary inputs of the same pass they stay under the effect box.
 const PASS_FACTS: usize = 16;
-/// Upper bound of an idle wait: connection deadlines and expiry scans are
-/// wall-clock checks without a producer to signal them.
+/// Upper bound of every wait of the coordinator of the delivery shards
+/// (K > 0), whose waits have not been audited without it; without shards
+/// it bounds none (tests put it back for a comparison, `UNCAPPED_IDLE`).
 const IDLE_TICK: Duration = Duration::from_millis(20);
 /// Upper bound of a wait while a session deadline or a parked page's
 /// expiry owed on `CLOCK_BOOTTIME` has no live boot-time timer armed at it
@@ -282,13 +283,11 @@ thread_local! {
     /// keeping every confirming pass: set only by the tests of the wait
     /// decision, which use no std-channel peer.
     static SETTLES_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether the coordinator of this thread waits without the 20 ms
-    /// tick while no obligation only the tick discovers is live
-    /// (`Runtime::tick_obligation`): the tick then hides no missing wake
-    /// of event-driven work. Set by `MQTTIUMD_UNCAPPED_IDLE=1` or by the
-    /// tests of that mode.
+    /// Whether the coordinator of this thread without delivery shards
+    /// waits without the 20 ms tick, as the product does: the default.
+    /// `MQTTIUMD_CAPPED_IDLE=1` puts the tick back for a comparison.
     pub(crate) static UNCAPPED_IDLE: std::cell::Cell<bool> =
-        std::cell::Cell::new(std::env::var_os("MQTTIUMD_UNCAPPED_IDLE").is_some_and(|v| v == "1"));
+        std::cell::Cell::new(!std::env::var_os("MQTTIUMD_CAPPED_IDLE").is_some_and(|v| v == "1"));
     /// In the uncapped mode, the waits of this thread's coordinators by
     /// what bounded them: the obligation that kept the tick, `deadline`
     /// for a core deadline alone, `signal` for none.
@@ -2807,17 +2806,16 @@ impl Runtime<'_> {
             .and_then(|_| now.checked_add(TIMER_FALLBACK_RECHECK))
     }
 
-    /// Whether every wait is capped by the 20 ms tick: in the product, and
-    /// in tests unless they remove it (`UNCAPPED_IDLE`). The coordinator of
-    /// the delivery shards (K > 0) keeps the tick whatever the switch says:
-    /// its waits have not been audited without it.
+    /// Whether every wait is capped by the 20 ms tick: only the coordinator
+    /// of the delivery shards (K > 0), whose waits have not been audited
+    /// without it, and in tests that put the tick back (`UNCAPPED_IDLE`).
     #[inline]
     fn ticked(&self) -> bool {
         #[cfg(test)]
-        if self.shards.is_none() && UNCAPPED_IDLE.with(std::cell::Cell::get) {
-            return false;
+        if !UNCAPPED_IDLE.with(std::cell::Cell::get) {
+            return true;
         }
-        true
+        self.shards.is_some()
     }
 
     /// The first live obligation of `tick_obligations`, by name.

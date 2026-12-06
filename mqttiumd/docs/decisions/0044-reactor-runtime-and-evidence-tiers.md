@@ -11,6 +11,15 @@ remain (pending work, Wills, message expiry); the first is needed until a
 mark per session replaces it, because a full ordinary lane makes the runtime
 forget which session has work. No loop sleeps between two passes any more.
 
+Amended on 7 December 2026, describing the code: without delivery shards
+the coordinator polls on no timer. The pending-work rescan exists only
+behind a test hook (work notifications are kept while the ordinary lane is
+full); the Will inventory read and the message-expiry sweep run, at most
+every 100 ms, only while one is owed; every other deadline is waited for at
+its instant, and the 20 ms tick that capped every wait applies only to the
+coordinator of the delivery shards, which keeps it. A 20 ms re-check remains
+while a session or parked-page expiry has no boot-time timer armed at it.
+
 ## Context
 
 The audit of `bf9f702` compared the product executable with the profile of

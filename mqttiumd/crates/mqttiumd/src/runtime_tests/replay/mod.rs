@@ -151,7 +151,7 @@ impl std::fmt::Display for Actor {
     }
 }
 
-/// In the uncapped mode (`MQTTIUMD_UNCAPPED_IDLE=1`, the coordinator's
+/// In the uncapped mode (the default, as in the product; the coordinator's
 /// 20 ms tick removed), says that `test` is left out and why, and returns
 /// true: what it keeps was recorded with the tick, and the mode changes it
 /// by design (`kept`). Outside that mode it returns false.
