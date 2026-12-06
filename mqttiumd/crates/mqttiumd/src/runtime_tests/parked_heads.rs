@@ -930,3 +930,45 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
         assert!(!left, "the fifth token stayed among the timers");
     });
 }
+
+/// Business deferral without the tick: A's packet is the refused head of
+/// the deferred packets, B's waits behind it. B's release comes while A
+/// is still refused: the retry stops at A. A's connection then ends and
+/// takes A's packet with it, with no other answer of the store: B's
+/// packet, the head now, runs.
+#[test]
+fn a_deferred_packet_behind_a_head_its_connection_retires_runs() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let _uncapped = super::peer_deadlines::Uncapped::on();
+        let (a, _a_socket) = connected(runtime, b"deferred-a", SessionExpiry::Never);
+        let (b, _b_socket) = connected(runtime, b"deferred-b", SessionExpiry::Never);
+        quiesce(runtime);
+        runtime.force_result_slots = Some(|input| matches!(input, Input::Packet { .. }));
+        runtime.packet(a, 0x30, unmatched_publication(0)).unwrap();
+        runtime.packet(b, 0x30, unmatched_publication(1)).unwrap();
+        passes_until_wait(runtime);
+        let deferred = runtime
+            .deferred_inputs
+            .iter()
+            .map(input_connection)
+            .collect::<Vec<_>>();
+        // B's release; A is still refused, and its retry stops the others.
+        runtime.force_result_slots = None;
+        runtime.force_packet_capacity = Some((a, Resource::ResultSlots));
+        runtime.deferred_retries = runtime.deferred_inputs.len();
+        passes_until_wait(runtime);
+        let behind_a = runtime.deferred_inputs.len();
+        runtime.force_packet_capacity = None;
+        runtime.close(a, "test_lost").unwrap();
+        let retired = !runtime
+            .deferred_inputs
+            .iter()
+            .any(|input| input_connection(input) == Some(a));
+        passes_until_wait(runtime);
+        let left = runtime.deferred_inputs.len();
+        assert_eq!(deferred, [Some(a), Some(b)], "the packets were not deferred in order");
+        assert_eq!(behind_a, 2, "B passed A, or A was served");
+        assert!(retired, "A's packet outlived its connection");
+        assert_eq!(left, 0, "B's packet waits with no retry to come: {}", runtime.rest_report());
+    });
+}
