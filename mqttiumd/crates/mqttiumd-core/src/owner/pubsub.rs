@@ -4542,6 +4542,8 @@ impl Owner {
                 if let Some(revision) = revision {
                     let mut removed_any = false;
                     let changes = control.changes.as_slice();
+                    let inspected = self.routes.len();
+                    let mut moved = 0;
                     let mut idx = 0;
                     while idx < self.routes.len() {
                         let r = &self.routes.as_slice()[idx];
@@ -4549,11 +4551,14 @@ impl Owner {
                         {
                             self.routes.as_mut_slice()[idx..].rotate_left(1);
                             let _ = self.routes.pop();
+                            moved += self.routes.len() - idx;
                             removed_any = true;
                         } else {
                             idx += 1;
                         }
                     }
+                    self.work.note(crate::work::Work::RouteInspected, inspected);
+                    self.work.note(crate::work::Work::RouteMoved, moved);
                     if removed_any {
                         self.rebuild_route_index();
                     }
