@@ -143,6 +143,61 @@ fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same failed checkpoint, then a restart at once: the open finds
+/// `<path>` at the new revision and the log based before it, and the
+/// checkpoint's name may not be durable. That log is the only durable copy
+/// of every write acknowledged since the previous checkpoint: it must not
+/// be replaced before the directory is synced, or a power loss could keep
+/// the replacement and restore the previous checkpoint.
+#[test]
+fn a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced() {
+    let dir = temp_dir("reopen-checkpoint-sync");
+    let path = dir.join("store.sqlite");
+    let mut log_path = path.clone().into_os_string();
+    log_path.push(".mlog");
+    let mut store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+            .expect("created");
+    for n in 0..3 {
+        store
+            .admin(session(&format!("before-{n}")))
+            .expect("acknowledged");
+    }
+    let broken = Arc::new(Mutex::new(true));
+    store.set_store_hook(Some(failing(StorePoint::CheckpointRenamed, &broken)));
+    assert!(
+        store.compact().is_err(),
+        "the checkpoint is reported failed"
+    );
+    let expected = store.snapshot().unwrap();
+    drop(store);
+    let old_log = std::fs::read(&log_path).expect("the log");
+    let reopened = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        true,
+        failing(StorePoint::DirectorySync, &broken),
+    );
+    assert_eq!(
+        std::fs::read(&log_path).expect("the log"),
+        old_log,
+        "the old log is kept byte for byte while the directory sync fails"
+    );
+    assert!(reopened.is_err(), "the open fails with the directory sync");
+    drop(reopened);
+    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopen");
+    assert_eq!(
+        again.snapshot().unwrap(),
+        expected,
+        "every acknowledged write"
+    );
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The name of the log an open finds may not be durable: a fresh log
 /// renamed over a stale one whose directory sync failed, then a restart.
 /// No frame is acknowledged in it before the directory is synced under the
