@@ -41,11 +41,12 @@ HARNESSES: tuple[tuple[str, bool], ...] = (
     ("wake::loom_tests::loom_reply_space_late_registration_mutant_fails", True),
     ("wake::loom_tests::loom_request_space_wakes_the_refused_owner", False),
     ("wake::loom_tests::loom_request_space_late_registration_mutant_fails", True),
-    ("events::loom_tests::loom_counters_two_producers_of_one_counter_race_a_drain", False),
-    ("events::loom_tests::loom_counters_a_counter_and_the_map_race_a_drain", False),
+    ("events::loom_tests::loom_counters_two_counters_race_a_due_summary", False),
+    ("events::loom_tests::loom_counters_a_counter_and_the_map_race_a_due_summary", False),
     ("events::loom_tests::loom_counters_emit_with_is_the_only_producer", False),
     ("events::loom_tests::loom_counters_no_signal_mutant_fails", True),
     ("events::loom_tests::loom_counters_late_clear_mutant_fails", True),
+    ("events::loom_tests::loom_counters_first_counter_only_mutant_fails", True),
 )
 
 # The modules whose harnesses `--list` must show exactly as listed above.

@@ -1610,7 +1610,7 @@ mod tests {
 /// threads, lanes of one place, two values at most; each harness has its
 /// missing-recheck mutant.
 #[cfg(all(loom, test))]
-mod loom_tests {
+pub(crate) mod loom_tests {
     use super::*;
     use crate::delivery_shard::loom_tests::model;
 
@@ -1622,7 +1622,7 @@ mod loom_tests {
     /// panics with "lost signal". In process, the deadlock's panic unwinds
     /// through the blocked thread's lock guard, whose release needs a
     /// running thread: the process aborts, which `should_panic` cannot see.
-    fn lost_signal(test: &str, scenario: fn()) {
+    pub(crate) fn lost_signal(test: &str, scenario: fn()) {
         if std::env::var_os(CHILD).is_some() {
             scenario();
             return;

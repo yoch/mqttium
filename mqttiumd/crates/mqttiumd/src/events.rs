@@ -227,13 +227,13 @@ pub(crate) struct Tallies {
     planted: std::sync::atomic::AtomicU8,
 }
 
-/// The fast counters. Loom models the first alone: the protocol is the
-/// same for each, and every other counter would add its drain's swap to
-/// every interleaving.
+/// The fast counters. Loom models the first two: the protocol is the same
+/// for each, two show a count taken under another's announcement, and
+/// every other counter would add its drain's swap to every interleaving.
 #[cfg(not(all(loom, test)))]
 const FAST_SLOTS: usize = FAST_TALLIES.len();
 #[cfg(all(loom, test))]
-const FAST_SLOTS: usize = 1;
+const FAST_SLOTS: usize = 2;
 
 /// Loom: an announcement raises `dirty` and signals nobody.
 #[cfg(all(loom, test))]
@@ -241,6 +241,18 @@ const PLANTED_NO_SIGNAL: u8 = 1;
 /// Loom: the drain clears `dirty` after it took the counts.
 #[cfg(all(loom, test))]
 const PLANTED_LATE_CLEAR: u8 = 2;
+/// Loom: the drain takes the first fast counter it finds counted and
+/// leaves the others for a later drain.
+#[cfg(all(loom, test))]
+const PLANTED_FIRST_COUNTER_ONLY: u8 = 3;
+
+#[cfg(all(test, not(loom)))]
+thread_local! {
+    /// Tests: run by the next drain of this thread between its clear of
+    /// `dirty` and its takes.
+    pub(crate) static BETWEEN_CLEAR_AND_TAKES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
 
 impl Tallies {
     fn new() -> Self {
@@ -318,6 +330,15 @@ impl Tallies {
         if !late {
             self.dirty.store(false, crate::sync::Ordering::Relaxed);
         }
+        #[cfg(all(test, not(loom)))]
+        if let Some(seam) = BETWEEN_CLEAR_AND_TAKES.with(|seam| seam.borrow_mut().take()) {
+            seam();
+        }
+        #[cfg(all(loom, test))]
+        let first_only = self.planted() == PLANTED_FIRST_COUNTER_ONLY;
+        #[cfg(not(all(loom, test)))]
+        let first_only = false;
+        let mut taken = false;
         let mut counts = std::mem::take(
             &mut *self
                 .slow
@@ -325,7 +346,11 @@ impl Tallies {
                 .map_err(|_| io::Error::other("tally lock"))?,
         );
         for (index, kind) in FAST_TALLIES.iter().take(FAST_SLOTS).enumerate() {
+            if first_only && taken {
+                break;
+            }
             let delta = self.fast[index].swap(0, crate::sync::Ordering::Release);
+            taken |= delta != 0;
             if delta != 0 {
                 let entry = counts.entry((*kind).to_owned()).or_insert(0);
                 *entry = entry.saturating_add(delta);
@@ -1020,25 +1045,23 @@ mod tests {
     }
 }
 
-/// Loom harnesses of the counters summary (ADR 0072). The property: once
-/// the producers have ended, every count is written by a drain, or is
-/// waiting with `dirty` raised and either a signal pending or the summary
-/// owed. The coordinator follows `Runtime::counters_at`: its pass owes the
-/// summary when it finds `dirty` raised; a summary owed is due at once
-/// (time is not modelled), its drain takes the counts, and it is owed
-/// again if `dirty` is still raised. In the races it takes a pass, the
-/// signal (as its wait would), and another pass; with `emit_with` alone it
-/// waits with no bound while nothing is owed, until every count is
-/// written (a count left without a signal is then a Loom deadlock). Loom
-/// models one fast counter (`FAST_SLOTS`). Bounds: two producers of one
-/// count each, or one producer of two counts.
+/// Loom harnesses of the counters summary (ADR 0072). The coordinator
+/// follows `Runtime::counters_at`: its pass owes the summary when it finds
+/// `dirty` raised; a summary owed is due at once (time is not modelled),
+/// its drain takes the counts, and it is owed again if `dirty` is still
+/// raised; with nothing owed it waits with no bound. A Loom condvar wait
+/// never times out: a count left with neither a signal nor a summary owed
+/// is a deadlock, which Loom reports. The coordinator ends only when every
+/// count was written once, under its own kind, before it joins the
+/// producers. Loom models two fast counters (`FAST_SLOTS`).
 #[cfg(all(loom, test))]
 mod loom_tests {
     use super::*;
     use crate::delivery_shard::loom_tests::model;
+    use crate::wake::loom_tests::lost_signal;
 
-    /// The fast kind Loom models (`FAST_SLOTS`).
-    const FAST: &str = FAST_TALLIES[0];
+    /// The two fast kinds Loom models (`FAST_SLOTS`).
+    const FAST: [&str; 2] = [FAST_TALLIES[0], FAST_TALLIES[1]];
     /// A kind neither fast nor written at `Level::Ops`: the map counts it.
     const SLOW: &str = "counted_in_the_map";
 
@@ -1066,71 +1089,96 @@ mod loom_tests {
         events
     }
 
-    /// One pass of the coordinator (`Runtime::counters_at`): whether the
-    /// summary is still owed, and the counts it wrote.
-    fn pass(events: &Events, owed: bool) -> (bool, u64) {
-        let owed = owed || events.tallies_dirty();
-        if !owed {
-            return (false, 0);
+    /// The coordinator from a pass that owes the summary (`owed`), until
+    /// it has written exactly one count of each kind of `expected`.
+    fn coordinator(events: &Events, wake: &Wake, mut owed: bool, expected: &[&str]) {
+        let mut written = BTreeMap::<String, u64>::new();
+        loop {
+            owed = owed || events.tallies_dirty();
+            if owed {
+                for (kind, count) in events.tallies.drain().unwrap() {
+                    let total = written.entry(kind).or_insert(0);
+                    *total += count;
+                }
+                owed = events.tallies_dirty();
+            }
+            for (kind, count) in &written {
+                assert!(
+                    *count == 1 && expected.contains(&kind.as_str()),
+                    "{count} of {kind} written"
+                );
+            }
+            if written.len() == expected.len() {
+                return;
+            }
+            if !owed {
+                wake.wait_for(None);
+            }
         }
-        let written = events.tallies.drain().unwrap().values().sum();
-        (events.tallies_dirty(), written)
     }
 
-    /// Two producers count once each while the coordinator takes a pass,
-    /// the signal and a pass. Then every count is written, or waits with
-    /// `dirty` raised and the signal pending or the summary owed.
-    fn race(planted: u8, first: fn(&Events), second: fn(&Events)) {
+    /// A count already made (`made`) owes a summary, and a signal is
+    /// pending that the coordinator consumes only after its first drain; two producers, each the first of its kind, count once
+    /// while that summary is due. Every count is written under its kind
+    /// before the producers are joined.
+    fn handoff(
+        planted: u8,
+        made: fn(&Events),
+        first: fn(&Events),
+        second: fn(&Events),
+        kinds: [&'static str; 3],
+    ) {
         model(move || {
             let wake = Wake::new();
             let events = journal(&wake, planted);
+            made(&events);
+            // Its signal is pending (raised again here for the planted
+            // omissions that raise none).
+            wake.wake();
             let producers = [first, second].map(|produce| {
                 let events = events.clone();
                 loom::thread::spawn(move || produce(&events))
             });
-            let (owed, mut written) = pass(&events, false);
-            let _ = wake.take();
-            let (owed, more) = pass(&events, owed);
-            written += more;
+            coordinator(&events, &wake, true, &kinds);
             for producer in producers {
                 producer.join().unwrap();
             }
-            let left: u64 = events.tallies.drain().unwrap().values().sum();
-            assert_eq!(written + left, 2, "a count lost or written twice");
-            if left != 0 {
-                assert!(
-                    owed || wake.is_pending(),
-                    "a count left without a signal or a summary owed"
-                );
-            }
+            assert!(events.tallies.drain().unwrap().is_empty());
         });
     }
 
-    fn fast(events: &Events) {
-        events.tally(FAST);
+    fn fast_0(events: &Events) {
+        events.tally(FAST[0]);
+    }
+
+    fn fast_1(events: &Events) {
+        events.tally(FAST[1]);
     }
 
     fn slow(events: &Events) {
         events.tally(SLOW);
     }
 
-    /// Two counts of one counter race the drains: one takes the counter
-    /// from zero, the other joins it or takes it from zero again after a
-    /// drain.
-    #[test]
-    fn loom_counters_two_producers_of_one_counter_race_a_drain() {
-        race(0, fast, fast);
+    fn two_counters(planted: u8) {
+        handoff(planted, slow, fast_0, fast_1, [SLOW, FAST[0], FAST[1]]);
     }
 
-    /// A count of a counter and a count of the map race the drains.
+    /// Two fast counters, each taken from zero by its own producer, race
+    /// a due summary (of a count of the map) and its stale signal.
     #[test]
-    fn loom_counters_a_counter_and_the_map_race_a_drain() {
-        race(0, fast, slow);
+    fn loom_counters_two_counters_race_a_due_summary() {
+        two_counters(0);
     }
 
-    /// `emit_with` alone, twice, against the coordinator, which waits with
-    /// no bound while nothing is owed: its fields are never built at
-    /// `Level::Ops`, and both counts are written exactly once.
+    /// A fast counter and the map race a due summary (of the other fast
+    /// counter) and its stale signal.
+    #[test]
+    fn loom_counters_a_counter_and_the_map_race_a_due_summary() {
+        handoff(0, fast_1, fast_0, slow, [FAST[1], FAST[0], SLOW]);
+    }
+
+    /// `emit_with` alone, twice, against the coordinator: its fields are
+    /// never built at `Level::Ops`, and both counts are written.
     #[test]
     fn loom_counters_emit_with_is_the_only_producer() {
         model(|| {
@@ -1141,39 +1189,63 @@ mod loom_tests {
                 loom::thread::spawn(move || {
                     for _ in 0..2 {
                         events
-                            .emit_with(FAST, || unreachable!("fields built at Level::Ops"))
+                            .emit_with(FAST[0], || unreachable!("fields built at Level::Ops"))
                             .unwrap();
                     }
                 })
             };
             let (mut owed, mut written) = (false, 0);
             while written < 2 {
-                let (still, more) = pass(&events, owed);
-                (owed, written) = (still, written + more);
+                owed = owed || events.tallies_dirty();
+                if owed {
+                    written += events.tallies.drain().unwrap().values().sum::<u64>();
+                    owed = events.tallies_dirty();
+                }
+                assert!(written <= 2, "a count written twice");
                 if !owed && written < 2 {
                     wake.wait_for(None);
                 }
             }
             producer.join().unwrap();
-            assert_eq!(written, 2, "a count written twice");
             assert!(events.tallies.drain().unwrap().is_empty());
         });
     }
 
-    /// The announcement raises `dirty` and signals nobody: a count made
-    /// after the coordinator's last pass is left without a signal.
+    /// The announcement raises `dirty` and signals nobody.
     #[test]
-    #[should_panic(expected = "a count left without a signal or a summary owed")]
+    #[should_panic(expected = "lost signal")]
     fn loom_counters_no_signal_mutant_fails() {
-        race(PLANTED_NO_SIGNAL, fast, fast);
+        lost_signal(
+            "events::loom_tests::loom_counters_no_signal_mutant_fails",
+            || {
+                two_counters(PLANTED_NO_SIGNAL);
+            },
+        );
     }
 
-    /// The drain clears `dirty` after its takes: a count after the take,
-    /// which reads `dirty` still raised and signals nobody, is left with
-    /// neither a signal nor a summary owed.
+    /// The drain clears `dirty` after its takes: a count after the take of
+    /// its counter reads `dirty` still raised and signals nobody.
     #[test]
-    #[should_panic(expected = "a count left without a signal or a summary owed")]
+    #[should_panic(expected = "lost signal")]
     fn loom_counters_late_clear_mutant_fails() {
-        race(PLANTED_LATE_CLEAR, fast, fast);
+        lost_signal(
+            "events::loom_tests::loom_counters_late_clear_mutant_fails",
+            || {
+                two_counters(PLANTED_LATE_CLEAR);
+            },
+        );
+    }
+
+    /// The drain takes the first fast counter it finds counted: the other,
+    /// already announced, is left with `dirty` cleared and no signal.
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_counters_first_counter_only_mutant_fails() {
+        lost_signal(
+            "events::loom_tests::loom_counters_first_counter_only_mutant_fails",
+            || {
+                two_counters(PLANTED_FIRST_COUNTER_ONLY);
+            },
+        );
     }
 }
