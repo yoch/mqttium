@@ -922,10 +922,7 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
             wait.is_some_and(|wait| !wait.is_zero()),
             "a blocked coordinator waits {wait:?} for a token its lane has no room for"
         );
-        assert!(
-            matches!(freed, Some(Input::Deadline { .. })),
-            "{freed:?}"
-        );
+        assert!(matches!(freed, Some(Input::Deadline { .. })), "{freed:?}");
         assert_eq!(admitted, 1, "the fifth token queued {admitted} times");
         assert!(!left, "the fifth token stayed among the timers");
     });
@@ -966,9 +963,18 @@ fn a_deferred_packet_behind_a_head_its_connection_retires_runs() {
             .any(|input| input_connection(input) == Some(a));
         passes_until_wait(runtime);
         let left = runtime.deferred_inputs.len();
-        assert_eq!(deferred, [Some(a), Some(b)], "the packets were not deferred in order");
+        assert_eq!(
+            deferred,
+            [Some(a), Some(b)],
+            "the packets were not deferred in order"
+        );
         assert_eq!(behind_a, 2, "B passed A, or A was served");
         assert!(retired, "A's packet outlived its connection");
-        assert_eq!(left, 0, "B's packet waits with no retry to come: {}", runtime.rest_report());
+        assert_eq!(
+            left,
+            0,
+            "B's packet waits with no retry to come: {}",
+            runtime.rest_report()
+        );
     });
 }
