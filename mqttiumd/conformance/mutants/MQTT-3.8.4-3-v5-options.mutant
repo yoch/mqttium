@@ -1,22 +1,22 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 011a7e91..c1ed6ec4 100644
+index 0db15fc3..ecb0f377 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -4116,7 +4116,12 @@ impl Owner {
-                     let mut idx = 0;
-                     while idx < self.routes.len() {
-                         let r = &self.routes.as_slice()[idx];
--                        if r.target == control.session && changes.iter().any(|c| c.topic == r.topic)
-+                        // MUTANT MQTT-3.8.4-3 (with the store): an identical filter keeps
-+                        // the existing route.
-+                        if r.target == control.session
-+                            && changes
-+                                .iter()
-+                                .any(|c| c.topic == r.topic && c.granted.is_none())
-                         {
-                             self.routes.as_mut_slice()[idx..].rotate_left(1);
-                             let _ = self.routes.pop();
-@@ -4133,6 +4138,9 @@ impl Owner {
+@@ -4550,8 +4550,12 @@ impl Owner {
+                     if replaces {
+                         // One compaction keeps the others in their order.
+                         self.remove_routes_where(|r| {
++                            // MUTANT MQTT-3.8.4-3 (with the store): an identical filter keeps
++                            // the existing route.
+                             r.target == control.session
+-                                && changes.iter().any(|c| c.topic == r.topic)
++                                && changes
++                                    .iter()
++                                    .any(|c| c.topic == r.topic && c.granted.is_none())
+                         });
+                     }
+                     for (i, change) in changes.iter().enumerate() {
+@@ -4559,6 +4563,9 @@ impl Owner {
                              || changes[i + 1..]
                                  .iter()
                                  .any(|later| later.topic == change.topic)
