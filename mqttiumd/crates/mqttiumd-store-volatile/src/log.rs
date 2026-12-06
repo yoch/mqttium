@@ -54,7 +54,7 @@ use mqttiumd_store_api::{
 };
 use mqttiumd_store_sqlite::{
     GroupRefused, OpenError, Settings, SqliteStore, StoragePolicy, WriterLease,
-    acquire_writer_lock, save_state_atomic, sync_parent_dir,
+    acquire_writer_lock, prepare_state_image, remove_state_sidecars, save_state_atomic, sync_parent_dir,
 };
 
 use sha2::{Digest, Sha256};
@@ -83,12 +83,11 @@ pub enum StorePoint {
     /// before it takes the lease. An error is ignored: the point exists for
     /// another process acting meanwhile.
     Creating,
-    /// The checkpoint image was renamed over `<path>`. An error: the save
-    /// is reported failed although its rename took effect (its directory
-    /// sync failed).
+    /// The checkpoint image was renamed over `<path>`, before the
+    /// directory sync. An error: that sync fails.
     CheckpointRenamed,
-    /// Before a directory sync the store owes before it writes a frame. An
-    /// error: that sync fails.
+    /// Before a directory sync the store owes before it writes a frame
+    /// (after an open, or after a failed one). An error: that sync fails.
     DirectorySync,
 }
 
@@ -426,6 +425,13 @@ pub struct LogStore {
     /// while its `.mlog` is still the log of the checkpoint before. Nothing
     /// is appended to that log: the next write replaces it first.
     rotation_due: Option<(StoreIncarnation, u64)>,
+    /// A rename in the directory of the store whose directory sync failed,
+    /// or a log found by an open whose name may not be durable: the
+    /// directory is synced before any frame is written.
+    dir_sync_due: bool,
+    /// Whether the checkpoint's rename took effect could not be told:
+    /// nothing more is written until a reopen reads which checkpoint holds.
+    stalled: bool,
     points: Points,
     #[cfg(feature = "log-write-points")]
     write_hook: Option<Box<dyn FnMut(LogWritePoint) + Send>>,
@@ -536,6 +542,8 @@ impl LogStore {
                     durability: Durability::Available,
                     compact_at: DEFAULT_CHECKPOINT_BYTES,
                     rotation_due: None,
+                    dir_sync_due: false,
+                    stalled: false,
                     points,
                     #[cfg(feature = "log-write-points")]
                     write_hook: None,
@@ -647,6 +655,8 @@ impl LogStore {
             durability: Durability::Available,
             compact_at: DEFAULT_CHECKPOINT_BYTES,
             rotation_due: None,
+            dir_sync_due: false,
+            stalled: false,
             points,
             #[cfg(feature = "log-write-points")]
             write_hook: None,
@@ -699,14 +709,64 @@ impl LogStore {
     /// Atomically checkpoints the full state into the Schema-14 / Schema-15
     /// SQLite database at `<path>` and rotates `<path>.mlog` to an empty log
     /// rooted at the new revision.
+    ///
+    /// An error once the image was renamed over `<path>` (its directory
+    /// sync failed) leaves the checkpoint at the current revision in place:
+    /// no frame is written until that sync succeeds and the log is replaced
+    /// by one rooted there, since a frame appended to the log based before
+    /// it would be discarded by the next open. A rename whose effect cannot
+    /// be told stops every write until a reopen.
     pub fn compact(&mut self) -> Result<(), OpenError> {
+        if self.stalled {
+            return Err(OpenError::Corrupt);
+        }
+        self.settle_directory()?;
+        self.rotate()?;
         let state = self.store.snapshot().map_err(OpenError::Read)?;
-        save_state_atomic(&self.path, &state, self.policy.as_ref(), &self.lease)?;
-        self.points
-            .pass(StorePoint::CheckpointRenamed)
-            .map_err(OpenError::WriterLock)?;
+        let tmp = prepare_state_image(&self.path, &state, self.policy.as_ref(), &self.lease)?;
+        if let Err(error) = remove_state_sidecars(&self.path) {
+            let _ = remove_file(&tmp);
+            return Err(error);
+        }
+        if let Err(error) = std::fs::rename(&tmp, &self.path) {
+            // An error of the rename is no proof it did not happen: the
+            // image still under its temporary name says it did not.
+            match tmp.try_exists() {
+                Ok(true) => {
+                    let _ = remove_file(&tmp);
+                    return Err(OpenError::WriterLock(error));
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    self.stalled = true;
+                    return Err(OpenError::WriterLock(error));
+                }
+            }
+        }
         self.rotation_due = Some((state.ledger.incarnation(), state.revision));
+        if let Err(error) = self
+            .points
+            .pass(StorePoint::CheckpointRenamed)
+            .map_err(OpenError::WriterLock)
+            .and_then(|()| sync_parent_dir(&self.path))
+        {
+            self.dir_sync_due = true;
+            return Err(error);
+        }
         self.rotate()
+    }
+
+    /// Syncs the directory of the store if a sync is owed.
+    fn settle_directory(&mut self) -> Result<(), OpenError> {
+        if !self.dir_sync_due {
+            return Ok(());
+        }
+        self.points
+            .pass(StorePoint::DirectorySync)
+            .map_err(OpenError::WriterLock)?;
+        sync_parent_dir(&self.wal_path)?;
+        self.dir_sync_due = false;
+        Ok(())
     }
 
     /// Replaces the log by an empty one rooted at the checkpoint that made
@@ -796,6 +856,8 @@ impl LogStore {
     fn flush_prepared_frame(&mut self) -> Result<u64, ()> {
         if self.durability == Durability::Failing
             || !self.prepared_frame_is_readable()
+            || self.stalled
+            || self.settle_directory().is_err()
             || self.rotate().is_err()
         {
             return Err(());
