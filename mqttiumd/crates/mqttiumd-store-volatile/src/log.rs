@@ -1629,11 +1629,15 @@ impl LogStore {
         Ok(())
     }
 
-    /// The repair due before a frame. Each attempt writes the whole state:
-    /// once one failed, the next is made at the first frame after
-    /// `CHECKPOINT_RETRY_AFTER`, and the frames before are refused.
+    /// The repair due before a frame. An attempt of its checkpoint writes
+    /// the whole state: once one failed, the next is made at the first
+    /// frame after `CHECKPOINT_RETRY_AFTER`, and the frames before are
+    /// refused. Once the checkpoint is made, the fresh log alone is
+    /// attempted again at every frame: it costs one small file.
     fn repair_paced(&mut self) -> Result<(), OpenError> {
-        if self.repair_after.is_some_and(|at| Instant::now() < at) {
+        if self.repair == Some(Repair::Checkpoint)
+            && self.repair_after.is_some_and(|at| Instant::now() < at)
+        {
             return Err(OpenError::WriterLock(std::io::Error::other(
                 "log_repair_pending",
             )));
@@ -1647,7 +1651,9 @@ impl LogStore {
         let repaired = self.repair_steps();
         if repaired.is_err() {
             self.stats.failures += 1;
-            self.repair_after = Some(Instant::now() + CHECKPOINT_RETRY_AFTER);
+            if self.repair == Some(Repair::Checkpoint) {
+                self.repair_after = Some(Instant::now() + CHECKPOINT_RETRY_AFTER);
+            }
         } else {
             self.repair_after = None;
         }

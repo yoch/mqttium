@@ -148,10 +148,12 @@ frame is never undone by a failed checkpoint.
   operation stays undecided until resolved). The refusal keeps `Commit`.
 - A failed checkpoint is attempted again once the log grew by the
   threshold or one second passed, whichever comes first, at the next write.
-- A failed repair is attempted again at the next write once one second
-  passed since it failed, not at every write: each attempt writes the whole
-  state. Frames are refused meanwhile. The explicit checkpoint attempts it
-  at once.
+- A repair whose checkpoint failed is attempted again at the next write
+  once one second passed since it failed, not at every write: each attempt
+  writes the whole state. Frames are refused meanwhile. Once its checkpoint
+  is made, a failed replacement of the log alone (one small file) is
+  attempted again at the next write. The explicit checkpoint attempts
+  either at once.
 - Disk use during a rotation stays below the sealed segment, the cap and
   one frame, one preallocation chunk (4 MiB) and one checkpoint image,
   plus temporary files a crash or a panic left until the next open removes
