@@ -192,6 +192,12 @@ impl Wake {
         Self::default()
     }
 
+    /// Whether `self` and `other` signal the same waiter.
+    #[inline]
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Tests: what set this signal since the last call, oldest first (at
     /// most `KEPT_SETS`).
     #[cfg(test)]
