@@ -119,6 +119,12 @@ pub enum RotationPoint {
     RecoveryPromoting,
     /// Recovery, after that rename and before its directory sync.
     RecoveryPromoted,
+    /// The bytes of a frame are written and synced. An error: the sync is
+    /// reported failed, and the bytes stay in the file.
+    FrameSynced,
+    /// Before the file is cut back to the end of the log after a frame that
+    /// failed or wrote nothing. An error: the cut fails and is not done.
+    FrameCut,
 }
 
 /// Called by the checkpoint worker, on its thread, before it writes the
@@ -1641,7 +1647,8 @@ impl LogStore {
                     hook(LogWritePoint::BeforeSync);
                 }
                 self.wal.sync_data()
-            });
+            })
+            .and_then(|()| self.points.pass(RotationPoint::FrameSynced));
         #[cfg(feature = "log-write-points")]
         if write_ok.is_ok()
             && let Some(hook) = self.write_hook.as_mut()
@@ -1670,8 +1677,9 @@ impl LogStore {
     /// zero-fills it before another frame is written.
     fn rollback_wal_to(&mut self, prev_len: u64) {
         let _ = self
-            .wal
-            .set_len(prev_len)
+            .points
+            .pass(RotationPoint::FrameCut)
+            .and_then(|()| self.wal.set_len(prev_len))
             .and_then(|()| self.wal.sync_all());
         self.wal_len = prev_len;
         self.wal_alloc_len = prev_len;

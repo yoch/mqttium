@@ -621,6 +621,61 @@ fn a_torn_seal_never_hides_the_acknowledged_frames_of_its_segment() {
     }
 }
 
+/// A frame whose sync is reported failed although its bytes reached the
+/// file, and whose cut fails too, lies past the end of the log. The next
+/// writing step is the explicit checkpoint: the rotation must not seal the
+/// segment with that frame in it, since recovery replays the sealed segment
+/// to `R1` exactly. While the cut cannot be made the rotation is refused,
+/// nothing sealed; once made, a crash before the checkpoint is installed
+/// recovers the acknowledged state, without the frame.
+#[test]
+fn a_frame_whose_sync_and_cut_failed_is_cut_before_the_seal() {
+    for refuse_first in [false, true] {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut run = Run::new("double-fault", &script);
+        for _ in 0..3 {
+            assert_eq!(run.step(), Ok(true));
+        }
+        script.lock().unwrap().fail = vec![RotationPoint::FrameSynced, RotationPoint::FrameCut];
+        assert_eq!(run.step(), Ok(false), "the sync and the cut fail");
+        assert!(script.lock().unwrap().fail.is_empty());
+        assert!(
+            logical_len(&run.wal()) > run.world.store.wal_len(),
+            "the frame lies past the end of the log"
+        );
+
+        if refuse_first {
+            script.lock().unwrap().fail = vec![RotationPoint::FrameCut];
+            assert!(
+                run.world.store.compact().is_err(),
+                "no rotation while the cut cannot be made"
+            );
+            assert!(!run.next().exists());
+            assert_eq!(header_of(&run.wal()).0, FLAGS_KEYED, "nothing sealed");
+            script.lock().unwrap().fail.clear();
+        }
+
+        script.lock().unwrap().crash_at = Some((RotationPoint::ImageWritten, 0));
+        let crashed = catch_unwind(AssertUnwindSafe(|| run.world.store.compact()));
+        assert!(matches!(crashed, Err(ref p) if is_crash(p.as_ref())));
+        assert!(run.next().exists());
+        assert_eq!(header_of(&run.wal()).0, FLAGS_SEALED);
+        let expected = run.world.store.snapshot().unwrap();
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        Crashed {
+            dir,
+            path,
+            expected,
+        }
+        .recovers(&format!(
+            "a frame whose sync and cut failed, then a rotation (refused first: {refuse_first})"
+        ));
+    }
+}
+
 /// A set of files no step of the store leaves is refused, and kept.
 #[test]
 fn an_unexplained_file_set_is_refused_and_kept() {
