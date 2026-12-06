@@ -40,8 +40,7 @@ use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::owner::{Owner, OwnerConfig};
 use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
 use serde_json::json;
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{SocketAddr, TcpListener};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
@@ -404,6 +403,12 @@ struct PeerCold {
     blocked_output: Option<EffectId>,
     retire_code: Option<&'static str>,
     shard_detached: Option<Arc<AtomicBool>>,
+    /// The connection entered its TLS terminal grace (`connections_at`)
+    /// and the grace has not fired yet.
+    tls_grace: bool,
+    /// The ingress order of the waiting publication whose wire progress
+    /// deadline fired.
+    wire_fired: Option<u64>,
 }
 
 impl PeerCold {
@@ -468,9 +473,17 @@ struct Peer {
     pending: bool,
     will_managed: bool,
     has_opened_by: bool,
-    /// Listed in `Runtime::shrink_due`: active since its queues were last
-    /// shrunk.
+    /// Active since its queues were last shrunk: they are shrunk once it
+    /// has been idle long enough (`PeerDeadline::IdleShrink`).
     shrink_listed: bool,
+    /// The kinds of deadline with an entry in `Runtime::peer_deadlines`.
+    armed: u8,
+    /// An entry of `Runtime::peer_deadlines` fired: the next visit runs
+    /// the connection's checks.
+    deadline_due: bool,
+    /// The last visit that found the connection active, in nanoseconds
+    /// since `Runtime::started`.
+    active_ns: u64,
 }
 /// The packets kept behind a waiting publication: one more lane of them,
 /// and no more bytes than one packet of the largest size.
@@ -527,13 +540,20 @@ impl Peer {
             .unwrap_or_else(|| self.last_packet_instant(started))
     }
 
-    /// The instant after which a silent connection is closed for Keep
-    /// Alive: one and a half times its Keep Alive after the last packet.
-    fn keep_alive_deadline(&self, started: Instant) -> Option<Instant> {
-        (self.keep_alive != 0).then(|| {
-            self.last_heard_or_packet(started)
-                + Duration::from_millis(keep_alive_ms(self.keep_alive))
-        })
+    /// Whether the queues of this connection are shrunk once it has been
+    /// idle long enough: active since they were last shrunk, established
+    /// and plain.
+    #[inline]
+    fn shrink_eligible(&self) -> bool {
+        self.shrink_listed && self.connected && !self.pending && self.cold.is_none()
+    }
+
+    /// Since when this connection is idle, on the coordinator's clock:
+    /// its last active visit (every packet heard makes the next visit
+    /// active) or the last packet the core took, the later.
+    #[inline]
+    fn idle_since(&self, started: Instant) -> Instant {
+        started + Duration::from_nanos(self.active_ns.max(self.last_packet_ns))
     }
 
     #[inline]
@@ -943,16 +963,10 @@ struct Runtime<'a> {
     message_expiry_refused: bool,
     /// The resource of the last input the core handed back.
     last_refusal: Option<Resource>,
-    /// Keep Alive deadlines, earliest first: one entry per connection with
-    /// a Keep Alive, never later than its deadline (the last packet only
-    /// moves it later). The 100 ms sweep takes the entries due and visits
-    /// only their connections; an entry whose connection was heard since
-    /// goes back with the deadline it has now.
-    keep_alive_due: BinaryHeap<Reverse<(Instant, ConnectionGeneration)>>,
-    scratch_keep_alive: Vec<(Instant, ConnectionGeneration)>,
-    /// Connections active since their queues were last shrunk: the sweep
-    /// visits them until they have been idle long enough to shrink.
-    shrink_due: Vec<ConnectionGeneration>,
+    /// The deadlines of the connections, earliest first
+    /// (`peer_deadlines::PeerDeadlines`): `connections_at` visits a
+    /// connection when one of its deadlines is due.
+    peer_deadlines: PeerDeadlines,
     message_last_time: Option<MessageTime>,
     last_message_clock_sync: Instant,
     message_clock_needed: bool,
@@ -1000,7 +1014,6 @@ struct Runtime<'a> {
     sink_work_targets: Vec<SessionId>,
     sink_attach_ready: Vec<ConnectionKey>,
     sink_suback_ready: Vec<SessionId>,
-    last_peer_deadline_scan: Instant,
     inputs: Lane,
     /// FIFO lane for credit-releasing subscriber acknowledgements
     /// (`ObservedPuback` / `ObservedQos2Ack`), drained ahead of new inbound
@@ -1488,7 +1501,25 @@ impl Runtime<'_> {
         self.drain_pending_work();
         self.dispatch()?;
         self.writer.maybe_periodic_snapshot(now);
+        self.settle_peer_deadlines(now);
         Ok(())
+    }
+
+    /// Ends a pass's work on the connections' deadlines: arms those owed
+    /// by the connections the pass left pending (whatever changed a
+    /// connection's state after its visit lists it there: a close begun,
+    /// a credit awaited, a publication deferred, a grace entered), then
+    /// revalidates the entries past, so that the wait after the pass
+    /// starts from a live one (`after_pass`).
+    fn settle_peer_deadlines(&mut self, now: Instant) {
+        for generation in self.pending_peers.iter() {
+            if let Some(peer) = self.peers.get_mut(generation) {
+                self.peer_deadlines
+                    .arm(*generation, peer, self.started, self.credit_progress);
+            }
+        }
+        self.peer_deadlines
+            .prune(now, &mut self.peers, self.started, self.credit_progress);
     }
 
     fn drain_shard_notices(&mut self) -> Result<(), Failure> {
@@ -1665,6 +1696,8 @@ impl Runtime<'_> {
         if self.untried_inputs() != 0 {
             return PassEnd::Again(Runnable::Untried);
         }
+        #[cfg(test)]
+        self.check_peer_deadlines(now);
         let until = self.wait_until(now);
         #[cfg(test)]
         if UNCAPPED_IDLE.with(std::cell::Cell::get) {
@@ -1775,7 +1808,13 @@ impl Runtime<'_> {
     /// The instant a wait after a pass at `now` ends without a signal: the
     /// earliest core deadline, and the tick while it applies.
     fn wait_until(&self, now: Instant) -> Option<Instant> {
-        let due = self.timers.values().min().copied();
+        let due = match (
+            self.timers.values().min().copied(),
+            self.peer_deadlines.earliest(),
+        ) {
+            (Some(timer), Some(peer)) => Some(timer.min(peer)),
+            (timer, peer) => timer.or(peer),
+        };
         match (due, self.tick_bound(now)) {
             (Some(due), Some(ticked)) => Some(due.min(ticked)),
             (due, ticked) => due.or(ticked),
@@ -1784,18 +1823,21 @@ impl Runtime<'_> {
 
     /// The bound of a wait for the work only a tick of the clock finds:
     /// the file-polled test controls (1 ms), and the 20 ms tick for the
-    /// obligations no producer announces yet (connection deadlines, Keep
-    /// Alive, the expiry scans, the Will discovery and barriers, receipt
-    /// maintenance). The product always applies the tick; a test that
-    /// removes it waits until the earliest live obligation is due
-    /// (`tick_obligations`), and without a bound when none is live.
+    /// obligations no producer announces yet (the expiry scans, the Will
+    /// discovery and barriers, receipt maintenance; the connections'
+    /// deadlines are armed at their instants, `peer_deadlines`). The
+    /// product always applies the tick; a test that removes it waits until
+    /// the earliest live obligation is due (`tick_obligations`), and
+    /// without a bound when none is live. The coordinator of the delivery
+    /// shards (K > 0) keeps the tick in that mode too: its waits have not
+    /// been audited without it.
     fn tick_bound(&self, now: Instant) -> Option<Instant> {
         #[cfg(feature = "test-hooks")]
         if self.hooks.directory.is_some() {
             return now.checked_add(Duration::from_millis(1));
         }
         #[cfg(test)]
-        if UNCAPPED_IDLE.with(std::cell::Cell::get) {
+        if UNCAPPED_IDLE.with(std::cell::Cell::get) && self.shards.is_none() {
             return self
                 .tick_obligations(now)
                 .into_iter()
@@ -1817,35 +1859,19 @@ impl Runtime<'_> {
     /// clock discovers today, each with the instant a pass would act on
     /// it: exact for the scans every pass makes (a Will discovery owed, a
     /// Will barrier's retry, a message-expiry sweep owed, receipt
-    /// maintenance), one tick from `now` for the rest (Keep Alive, a
-    /// connection not yet established or closing, a deferred
-    /// publication, a capacity wait, session expiry, a direct store's
-    /// snapshot), and for a scan already due that the pass did not take.
-    /// Empty when every wait is for an event or a core deadline
-    /// (`Runtime::timers`). Left out: idle queue shrinking (`shrink_due`,
-    /// memory only, no protocol outcome), the counters summary
-    /// (`COUNTERS_INTERVAL`, a record), and the message clock's refresh
-    /// (read before the step that needs it).
+    /// maintenance), one tick from `now` for the rest (session expiry, a
+    /// direct store's snapshot), and for a scan already due that the pass
+    /// did not take. Empty when every wait is for an event, a core
+    /// deadline (`Runtime::timers`) or a connection's deadline
+    /// (`Runtime::peer_deadlines`, checked against a scan of every
+    /// connection by `check_peer_deadlines`). Left out: the counters
+    /// summary (`COUNTERS_INTERVAL`, a record), and the message clock's
+    /// refresh (read before the step that needs it).
     #[cfg(test)]
     pub(super) fn tick_obligations(&self, now: Instant) -> Vec<(&'static str, Instant)> {
         let tick = now + IDLE_TICK;
         let scan = |at: Instant| if at > now { at } else { tick };
         let mut live = Vec::new();
-        if !self.keep_alive_due.is_empty() {
-            live.push(("keep_alive", tick));
-        }
-        for peer in self.peers.values() {
-            if peer.closing().is_some() {
-                live.push(("close_flush", tick));
-            } else if peer.pending || !peer.connected {
-                live.push(("connect_deadline", tick));
-            } else if peer.deferred_publish().is_some() {
-                live.push(("deferred_publish", tick));
-            }
-        }
-        if self.capacity_waiters != 0 {
-            live.push(("capacity_wait", tick));
-        }
         if !self.expiry_timers.is_empty() {
             live.push(("session_expiry", tick));
         }
@@ -1892,6 +1918,114 @@ impl Runtime<'_> {
             live.push(("direct_snapshot", tick));
         }
         live
+    }
+
+    /// The oracle of the connections' deadline index, at a point where the
+    /// coordinator is about to wait after a pass at `now` (tests): an
+    /// independent scan of every connection, with the checks of
+    /// `peer_deadline_check`, of the TLS grace and of the wire progress
+    /// retry, finds each deadline a connection owes. The index must hold,
+    /// for every connection, an entry no later than its earliest deadline
+    /// still to come (no finite deadline missing), and its earliest entry
+    /// may be at or before `now` only when some connection is due (a
+    /// genuinely idle broker does not wait zero).
+    #[cfg(test)]
+    pub(super) fn check_peer_deadlines(&self, now: Instant) {
+        let mut indexed: BTreeMap<ConnectionGeneration, Instant> = BTreeMap::new();
+        for (at, generation, _) in self.peer_deadlines.entries() {
+            let earliest = indexed.entry(generation).or_insert(at);
+            *earliest = (*earliest).min(at);
+        }
+        let mut due = false;
+        for (&generation, peer) in self.peers.iter() {
+            let Some(owed) = self.scan_peer_deadlines(peer, now, &mut due) else {
+                continue;
+            };
+            let entry = indexed.get(&generation).copied();
+            assert!(
+                entry.is_some_and(|entry| entry <= owed),
+                "connection {} owes a deadline in {:?} that the index holds at {:?}",
+                generation.get(),
+                owed.saturating_duration_since(now),
+                entry.map(|entry| entry.saturating_duration_since(now)),
+            );
+        }
+        if let Some(earliest) = self.peer_deadlines.earliest() {
+            assert!(
+                earliest > now || due,
+                "no connection is due, yet the index would wait zero"
+            );
+        }
+    }
+
+    /// The earliest deadline `peer` owes after `now`, by the checks that
+    /// act on it; `due` is set when one is at or before `now` (tests).
+    #[cfg(test)]
+    fn scan_peer_deadlines(&self, peer: &Peer, now: Instant, due: &mut bool) -> Option<Instant> {
+        use peer_deadlines::fire_instant;
+        let cold = peer.cold.as_deref();
+        if cold.is_some_and(|c| c.retire_code.is_some()) {
+            return None;
+        }
+        let mut owed = Vec::new();
+        if let Some(deferred) = peer.deferred_publish()
+            && deferred.wire
+            && cold.is_some_and(|c| c.wire_fired != Some(deferred.ingress_order))
+        {
+            owed.push(fire_instant(
+                deferred.since,
+                peer_deadlines::WIRE_PROGRESS,
+                true,
+            ));
+        }
+        if let Some((_, since)) = peer.closing() {
+            owed.push(fire_instant(since, CLOSE_FLUSH_FALLBACK, true));
+            if cold.is_some_and(|c| c.tls_grace) {
+                owed.push(fire_instant(
+                    since,
+                    peer_deadlines::TLS_TERMINAL_GRACE,
+                    false,
+                ));
+            }
+        } else {
+            if peer.pending || !peer.connected {
+                owed.push(fire_instant(
+                    peer.created_instant(self.started),
+                    CONNECT_DEADLINE,
+                    true,
+                ));
+            }
+            if let Some(since) = cold.and_then(|c| c.capacity_wait) {
+                owed.push(fire_instant(
+                    since.max(self.credit_progress),
+                    CAPACITY_WAIT,
+                    true,
+                ));
+            }
+            if peer.keep_alive != 0 {
+                owed.push(fire_instant(
+                    peer.last_heard_or_packet(self.started),
+                    Duration::from_millis(keep_alive_ms(peer.keep_alive)),
+                    true,
+                ));
+            }
+            if peer.shrink_listed && peer.connected && !peer.pending && cold.is_none() {
+                owed.push(fire_instant(
+                    peer.idle_since(self.started),
+                    peer_deadlines::IDLE_SHRINK,
+                    false,
+                ));
+            }
+        }
+        let mut later = None;
+        for at in owed.into_iter().flatten() {
+            if at <= now {
+                *due = true;
+            } else {
+                later = Some(later.map_or(at, |later: Instant| later.min(at)));
+            }
+        }
+        later
     }
 
     /// What the coordinator holds at rest, for the report of a replay that
@@ -1954,6 +2088,8 @@ impl Runtime<'_> {
     /// pass at `now` that left nothing to poll: until the wait of
     /// `after_pass` ends, `Duration::MAX` for a wait only a signal ends.
     pub(super) fn idle_wait_at(&self, now: Instant) -> Duration {
+        #[cfg(test)]
+        self.check_peer_deadlines(now);
         self.wait_until(now)
             .map_or(Duration::MAX, |until| until.saturating_duration_since(now))
     }
@@ -2087,8 +2223,15 @@ impl Runtime<'_> {
                 will_managed: false,
                 has_opened_by: false,
                 shrink_listed: false,
+                armed: 0,
+                deadline_due: false,
+                active_ns: now_ns,
             },
         );
+        if let Some(peer) = self.peers.get_mut(&self.generation) {
+            self.peer_deadlines
+                .arm(self.generation, peer, self.started, self.credit_progress);
+        }
         self.events
             .emit(
                 "connection_opened",
@@ -4654,6 +4797,8 @@ impl Runtime<'_> {
                         cold.capacity_wait = Some(crate::mono::now());
                         self.capacity_waiters += 1;
                     }
+                    self.peer_deadlines
+                        .arm(key, peer, self.started, self.credit_progress);
                     self.pending_peers.insert(key);
                 }
                 self.defer(packet, from_retry)
@@ -5681,9 +5826,8 @@ impl Runtime<'_> {
             p.max_packet = connect.max_packet_size;
             p.receive_maximum = connect.receive_maximum;
             p.last_packet_ns = now_ns;
-            if let Some(deadline) = p.keep_alive_deadline(self.started) {
-                self.keep_alive_due.push(Reverse((deadline, generation)));
-            }
+            self.peer_deadlines
+                .arm(generation, p, self.started, self.credit_progress);
         }
         #[cfg(feature = "test-hooks")]
         if self.captured.is_none() {
@@ -6736,8 +6880,7 @@ impl Runtime<'_> {
         self.pump_will_connects()?;
         let mut keys = std::mem::take(&mut self.peer_keys);
         keys.clear();
-        let deadline_sweep = now.saturating_duration_since(self.last_peer_deadline_scan)
-            >= Duration::from_millis(100);
+        let now_ns = self.elapsed_ns(now);
         self.ready_peers.drain_into(&mut self.ready_raw);
         keys.extend(self.pending_peers.iter().copied());
         keys.extend(self.ready_raw.drain(..).map(ConnectionGeneration::new));
@@ -6747,14 +6890,15 @@ impl Runtime<'_> {
                 keys.push(generation);
             }
         }
-        if deadline_sweep {
-            // An idle connection is visited only when its Keep Alive is
-            // due or its queues may be shrunk: the sweep's cost does not
-            // grow with the idle connections.
-            self.last_peer_deadline_scan = now;
-            self.keep_alive_due_at(now, &mut keys);
-            keys.extend(self.shrink_due.iter().copied());
-        }
+        // An idle connection is visited only when one of its deadlines is
+        // due: the cost does not grow with the idle connections.
+        self.peer_deadlines.take_due(
+            now,
+            &mut self.peers,
+            self.started,
+            self.credit_progress,
+            &mut keys,
+        );
         if keys.len() > 1 {
             keys.sort_unstable();
             keys.dedup();
@@ -6777,17 +6921,19 @@ impl Runtime<'_> {
                 let (
                     active,
                     needs_deadline_check,
+                    deadline_due,
                     is_retiring,
                     tls,
                     has_wire_progress,
                     has_written,
                     has_cold,
-                ) = match self.peers.get(&generation) {
+                ) = match self.peers.get_mut(&generation) {
                     Some(peer) => {
+                        let deadline_due = std::mem::take(&mut peer.deadline_due);
                         let io_active = peer.io.take_activity();
                         let cold = peer.cold.as_deref();
                         let state_active = io_active || cold.is_some_and(PeerCold::state_active);
-                        let needs_deadline = deadline_sweep
+                        let needs_deadline = deadline_due
                             || peer.pending
                             || !peer.connected
                             || cold
@@ -6795,6 +6941,7 @@ impl Runtime<'_> {
                         (
                             state_active,
                             needs_deadline,
+                            deadline_due,
                             cold.and_then(|c| c.retire_code),
                             peer.io.is_tls(),
                             peer.io.has_pending_wire_progress(),
@@ -6838,6 +6985,12 @@ impl Runtime<'_> {
                     } else {
                         false
                     };
+                    // The wire progress deadline of a waiting publication
+                    // holds whether or not the retry above ran: neither
+                    // a full lane nor output backpressure postpones it.
+                    if deadline_due && has_cold {
+                        self.close_overdue_wire(generation, now)?;
+                    }
                     drained_incoming = false;
                     if !backpressured
                         && self.ordinary_room() >= 2
@@ -7336,8 +7489,12 @@ impl Runtime<'_> {
                                 Input::FrameResult { connection, .. } | Input::Qos0EmitRefused { connection, .. }
                                     if connection.generation == generation))
                         {
-                            let (_, since) = peer.cold_mut().closing.get_or_insert((code, now));
-                            if now.saturating_duration_since(*since) < Duration::from_millis(300) {
+                            let cold = peer.cold_mut();
+                            let (_, since) = *cold.closing.get_or_insert((code, now));
+                            if now.saturating_duration_since(since)
+                                < peer_deadlines::TLS_TERMINAL_GRACE
+                            {
+                                cold.tls_grace = true;
                                 self.pending_peers.insert(generation);
                                 continue;
                             }
@@ -7346,14 +7503,20 @@ impl Runtime<'_> {
                     }
                 }
                 if needs_deadline_check {
-                    self.peer_deadline_check(generation, now, deadline_sweep, active)?;
+                    self.peer_deadline_check(generation, now, deadline_due, active)?;
                 }
                 match self.peers.get_mut(&generation) {
                     Some(peer) => {
-                        if active && !peer.shrink_listed {
+                        if active {
                             peer.shrink_listed = true;
-                            self.shrink_due.push(generation);
+                            peer.active_ns = now_ns;
                         }
+                        self.peer_deadlines.arm(
+                            generation,
+                            peer,
+                            self.started,
+                            self.credit_progress,
+                        );
                         if peer.needs_poll() || !drained_incoming || peer.io.has_pending() {
                             self.pending_peers.insert(generation);
                         } else if !self.pending_peers.is_empty() {
@@ -7369,11 +7532,6 @@ impl Runtime<'_> {
             }
             Ok(())
         })();
-        if deadline_sweep {
-            let peers = &self.peers;
-            self.shrink_due
-                .retain(|generation| peers.get(generation).is_some_and(|p| p.shrink_listed));
-        }
         if let Some(offset) = starved_offset {
             self.peer_cursor = cursor_start.wrapping_add(offset);
         }
@@ -7496,39 +7654,23 @@ impl Runtime<'_> {
         Ok(Some(backpressured || blocked_prefix))
     }
 
-    /// Adds to `keys` the connections whose Keep Alive deadline has passed
-    /// at `now`. An entry due whose connection was heard since goes back
-    /// with its deadline of now; one of a connection gone is dropped. The
-    /// entries of closed connections are pruned once they outnumber the
-    /// live ones.
-    fn keep_alive_due_at(&mut self, now: Instant, keys: &mut Vec<ConnectionGeneration>) {
-        let mut later = std::mem::take(&mut self.scratch_keep_alive);
-        while let Some(&Reverse((due, generation))) = self.keep_alive_due.peek() {
-            if due > now {
-                break;
-            }
-            self.keep_alive_due.pop();
-            let Some(deadline) = self
-                .peers
-                .get(&generation)
-                .and_then(|p| p.keep_alive_deadline(self.started))
-            else {
-                continue;
-            };
-            // Kept even when it has passed: the visit closes the
-            // connection, and an entry left behind is dropped later.
-            later.push((deadline, generation));
-            if now > deadline {
-                keys.push(generation);
-            }
+    /// Closes `generation` when its waiting publication is past its wire
+    /// progress deadline and its window still refuses it (cold).
+    #[cold]
+    #[inline(never)]
+    fn close_overdue_wire(
+        &mut self,
+        generation: ConnectionGeneration,
+        now: Instant,
+    ) -> Result<(), Failure> {
+        if self
+            .peers
+            .get(&generation)
+            .is_some_and(|peer| peer_deadlines::wire_progress_overdue(peer, now))
+        {
+            self.close(generation, "wire_progress_deadline")?;
         }
-        self.keep_alive_due.extend(later.drain(..).map(Reverse));
-        self.scratch_keep_alive = later;
-        if self.keep_alive_due.len() > 2 * self.peers.len() + 64 {
-            let peers = &self.peers;
-            self.keep_alive_due
-                .retain(|Reverse((_, generation))| peers.contains_key(generation));
-        }
+        Ok(())
     }
 
     /// The deadlines of a connection: its close timeout, the CONNECT
@@ -7577,7 +7719,8 @@ impl Runtime<'_> {
                 && p.connected
                 && !p.pending
                 && p.cold.is_none()
-                && now.saturating_duration_since(last_heard_or_pkt) >= Duration::from_millis(200)
+                && now.saturating_duration_since(p.idle_since(self.started))
+                    >= peer_deadlines::IDLE_SHRINK
             {
                 p.io.shrink_idle_queues();
                 p.shrink_listed = false;
@@ -8707,9 +8850,13 @@ fn nz(v: u32) -> NonZeroU32 {
 }
 
 mod lane;
+mod peer_deadlines;
 mod sink;
 mod start;
 use lane::Lane;
+#[cfg(test)]
+use peer_deadlines::PeerDeadline;
+use peer_deadlines::PeerDeadlines;
 pub use start::run;
 
 #[cfg(all(test, not(loom)))]

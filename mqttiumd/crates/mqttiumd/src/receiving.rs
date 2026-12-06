@@ -94,6 +94,13 @@ impl Window {
         }
     }
 
+    /// Whether `publish_qos` would take this publication now, without
+    /// taking it.
+    #[inline]
+    pub fn can_publish_qos(&self, id: u16, qos: Qos) -> bool {
+        qos != Qos::AtMostOnce && (self.find(id).is_some() || usize::from(self.len) < MAXIMUM)
+    }
+
     /// Refreshing a reusable identifier does not consume another receive
     /// slot. Older accepted frames retain their own frozen occurrence serial.
     #[inline]

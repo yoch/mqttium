@@ -117,7 +117,6 @@ fn quiesce(runtime: &mut Runtime<'_>) {
     runtime.last_will_scan = now;
     runtime.last_work_scan = now;
     runtime.message_expiry_scan = now;
-    runtime.last_peer_deadline_scan = now;
     let _ = runtime.wake.take();
 }
 

@@ -193,10 +193,7 @@ fn keep_alive_closes_a_connection_whose_open_is_held() {
         clock.advance(Duration::from_millis(1500));
         runtime.connections_at(clock.now()).unwrap();
         assert!(!ended(runtime, generation), "closed at 1.5 s");
-        assert!(
-            runtime.peers[&generation].pending,
-            "the open is still held"
-        );
+        assert!(runtime.peers[&generation].pending, "the open is still held");
         clock.advance(Duration::from_nanos(1));
         runtime.connections_at(clock.now()).unwrap();
         assert!(
@@ -261,7 +258,10 @@ fn a_blocked_connack_keeps_the_connect_deadline() {
         assert!(!ended(runtime, generation), "closed at three seconds");
         clock.advance(Duration::from_nanos(1));
         runtime.turn_at(clock.now()).unwrap();
-        runtime.peers.get(&generation).inspect(|p| p.io.hold_output(false));
+        runtime
+            .peers
+            .get(&generation)
+            .inspect(|p| p.io.hold_output(false));
         assert!(
             ended(runtime, generation),
             "a connection whose CONNACK is blocked is open past its CONNECT deadline"
@@ -395,5 +395,259 @@ fn without_the_tick_an_idle_coordinator_waits_for_a_signal_only() {
             Duration::from_millis(1),
             "a parked write completion lost its bound"
         );
+    });
+}
+
+/// The entries of the index for one connection, by kind.
+fn entries_of(
+    runtime: &Runtime<'_>,
+    generation: ConnectionGeneration,
+) -> Vec<(PeerDeadline, Instant)> {
+    let mut entries: Vec<_> = runtime
+        .peer_deadlines
+        .entries()
+        .filter(|(_, g, _)| *g == generation)
+        .map(|(at, _, kind)| (kind, at))
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// Each deadline is held at the instant its check first holds: the
+/// strict ones one nanosecond after their span.
+#[test]
+fn the_index_holds_each_deadline_at_its_instant() {
+    with_runtime(128, |runtime, _| {
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, _socket) = peer(runtime);
+        let created = runtime.peers[&generation].created_instant(runtime.started);
+        let ns = Duration::from_nanos(1);
+        assert_eq!(
+            entries_of(runtime, generation),
+            [(PeerDeadline::Connect, created + CONNECT_DEADLINE + ns)]
+        );
+        clock.advance(Duration::from_millis(10));
+        runtime
+            .connect(
+                generation,
+                codec::Connect {
+                    keep_alive: 1,
+                    ..connect_packet(b"instants")
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            entries_of(runtime, generation),
+            [
+                (PeerDeadline::Connect, created + CONNECT_DEADLINE + ns),
+                (
+                    PeerDeadline::KeepAlive,
+                    clock.now() + Duration::from_millis(1500) + ns
+                ),
+            ]
+        );
+        runtime.turn_at(clock.now()).unwrap();
+        let until = runtime.after_pass(true, true, clock.now()).wait_until();
+        assert!(
+            matches!(until, Some(Some(until)) if until <= clock.now() + Duration::from_millis(1500) + ns),
+            "{until:?}"
+        );
+    });
+}
+
+/// Packets heard move a Keep Alive deadline later without any operation
+/// on the index: the entry slides when it is popped.
+#[test]
+fn packets_heard_push_nothing_onto_the_index() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut socket) = established(runtime, b"slide", 1);
+        for _ in 0..3 {
+            pump(runtime);
+        }
+        let pushes = runtime.peer_deadlines.pushes;
+        let len = runtime.peer_deadlines.len();
+        for _ in 0..20 {
+            socket.write_all(&[0xc0, 0]).unwrap();
+            let ingress = runtime.peers[&generation].ingress;
+            until(runtime, |r| r.peers[&generation].ingress > ingress);
+            pump(runtime);
+            assert_eq!(read_frame(&mut socket).0, 0xd0, "PINGRESP");
+        }
+        // The visits of an active connection list it for shrinking once.
+        assert!(
+            runtime.peer_deadlines.pushes <= pushes + 1,
+            "{} pushes for 20 packets",
+            runtime.peer_deadlines.pushes - pushes
+        );
+        assert!(runtime.peer_deadlines.len() <= len + 1);
+        assert_eq!(
+            entries_of(runtime, generation)
+                .iter()
+                .filter(|(kind, _)| *kind == PeerDeadline::KeepAlive)
+                .count(),
+            1
+        );
+    });
+}
+
+/// Runs `check` and returns the message it panicked with, if any.
+fn panic_of(check: impl FnOnce()) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+        .err()
+        .map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default()
+        })
+}
+
+/// The oracle of the index rejects a finite deadline the index misses:
+/// with the CONNECT deadline never armed, the wait after a pass fails.
+#[test]
+fn the_oracle_rejects_a_missing_finite_deadline() {
+    with_runtime(128, |runtime, _| {
+        let planted = &crate::runtime::peer_deadlines::PLANTED;
+        planted.with(|p| p.set(crate::runtime::peer_deadlines::Planted::NoConnect));
+        let (_generation, _socket) = peer(runtime);
+        let now = crate::mono::now();
+        runtime.turn_at(now).unwrap();
+        let message = panic_of(|| {
+            runtime.after_pass(true, true, now);
+        });
+        planted.with(|p| p.set(crate::runtime::peer_deadlines::Planted::None));
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("owes a deadline")),
+            "the missing CONNECT deadline passed the oracle: {message:?}"
+        );
+        // Armed, the same state passes.
+        runtime.turn_at(now).unwrap();
+        runtime.after_pass(true, true, now);
+    });
+}
+
+/// The oracle rejects a zero wait in a genuinely idle broker: entries no
+/// longer owed kept unrevalidated would make the wait after the pass
+/// zero, with no connection due.
+#[test]
+fn the_oracle_rejects_a_zero_wait_with_nothing_due() {
+    with_runtime(128, |runtime, _| {
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, _socket) = peer(runtime);
+        let created = runtime.peers[&generation].created_instant(runtime.started);
+        // Established by hand: the CONNECT deadline is no longer owed.
+        let peer = runtime.peers.get_mut(&generation).unwrap();
+        peer.connected = true;
+        let planted = &crate::runtime::peer_deadlines::PLANTED;
+        planted.with(|p| p.set(crate::runtime::peer_deadlines::Planted::NoRevalidation));
+        clock.advance(created + CONNECT_DEADLINE + Duration::from_millis(1) - clock.now());
+        let now = clock.now();
+        runtime.turn_at(now).unwrap();
+        let message = panic_of(|| {
+            runtime.after_pass(true, true, now);
+        });
+        planted.with(|p| p.set(crate::runtime::peer_deadlines::Planted::None));
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("would wait zero")),
+            "a dead entry past passed the oracle: {message:?}"
+        );
+        // Revalidated, the entry is dropped and the same state passes.
+        runtime.turn_at(now).unwrap();
+        runtime.after_pass(true, true, now);
+        assert!(runtime.peer_deadlines.earliest().is_none_or(|at| at > now));
+    });
+}
+
+/// Of two TLS connections that close with their terminal write reported,
+/// only the one whose earlier frame fact still waits enters the terminal
+/// grace: it alone holds a grace deadline, 300 ms after its close began,
+/// and is closed then; the other is closed at once.
+#[test]
+fn only_a_tls_close_that_entered_its_grace_waits_300_ms() {
+    with_runtime(128, |runtime, directory| {
+        let mut opened = Vec::new();
+        for (n, client) in [&b"tls-plain-close"[..], b"tls-grace-close"]
+            .into_iter()
+            .enumerate()
+        {
+            let fixtures = directory.join(format!("tls-{n}"));
+            std::fs::create_dir_all(&fixtures).unwrap();
+            let (generation, mut tls) = tls_test_peer(runtime, &fixtures);
+            let mut connect = connect_packet(client);
+            connect.expiry = SessionExpiry::OnDisconnect;
+            runtime.connect(generation, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut tls).0, 0x20);
+            until(runtime, |r| !r.peers[&generation].io.has_pending_written());
+            opened.push((generation, tls));
+        }
+        let [(plain, mut plain_tls), (grace, mut grace_tls)]: [_; 2] =
+            opened.try_into().ok().unwrap();
+        let disconnect =
+            |runtime: &mut Runtime<'_>,
+             generation: ConnectionGeneration,
+             tls: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>| {
+                runtime
+                    .packet(generation, 0xe0, vec![0x00, 5, 0x11, 0, 0, 0, 7])
+                    .unwrap();
+                assert_eq!(read_frame(tls), (0xe0, vec![0x82, 0]));
+                let (_, since) = runtime.peers[&generation].closing().expect("closing");
+                let deadline = Instant::now() + PATIENCE;
+                while !runtime.peers[&generation].io.has_pending_written() {
+                    assert!(Instant::now() < deadline, "the 0xe0 completion");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                since
+            };
+
+        // No frame fact waits: closed on the pass, no grace.
+        let since = disconnect(runtime, plain, &mut plain_tls);
+        runtime.connections_at(since).unwrap();
+        assert!(ended(runtime, plain), "the plain TLS close waits");
+        assert!(
+            entries_of(runtime, plain)
+                .iter()
+                .all(|(kind, _)| *kind != PeerDeadline::TlsGrace),
+            "a close that entered no grace holds a grace deadline"
+        );
+
+        // A PUBACK fact held by a pass budget of zero terminal facts.
+        let pass_facts = runtime.limits.pass_facts;
+        runtime.limits.pass_facts = 0;
+        runtime.packet(grace, 0x32, publish_body(1)).unwrap();
+        until(runtime, |r| {
+            r.terminal_inputs.iter().any(|input| {
+                matches!(input, Input::FrameResult { connection, .. }
+                    if connection.generation == grace)
+            })
+        });
+        assert_eq!(read_frame(&mut grace_tls).0, 0x40, "PUBACK");
+        let since = disconnect(runtime, grace, &mut grace_tls);
+        runtime.connections_at(since).unwrap();
+        assert!(!ended(runtime, grace), "closed without its grace");
+        runtime.settle_peer_deadlines(since);
+        assert!(
+            entries_of(runtime, grace)
+                .contains(&(PeerDeadline::TlsGrace, since + Duration::from_millis(300))),
+            "the grace deadline is not held at 300 ms: {:?}",
+            entries_of(runtime, grace)
+        );
+        runtime
+            .connections_at(since + Duration::from_millis(300) - Duration::from_nanos(1))
+            .unwrap();
+        assert!(!ended(runtime, grace), "closed before its grace ended");
+        runtime
+            .connections_at(since + Duration::from_millis(300))
+            .unwrap();
+        runtime.limits.pass_facts = pass_facts;
+        assert!(ended(runtime, grace), "open after its grace");
+        until(runtime, |r| {
+            !r.peers.contains_key(&grace) && !r.peers.contains_key(&plain)
+        });
     });
 }

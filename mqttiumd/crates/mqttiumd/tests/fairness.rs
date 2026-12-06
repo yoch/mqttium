@@ -241,8 +241,8 @@ fn a_quiet_peer_is_served_beside_a_large_payload_flood() {
 /// in 5.0): a client silent after its CONNECT is closed one and a half Keep
 /// Alive after the broker heard the CONNECT. The close can never come
 /// before 1.5 s after the client sent it; it comes late only by the time
-/// the CONNECT waited to be read, the 100 ms deadline sweep and the time
-/// the close waits to be written.
+/// the CONNECT waited to be read, the coordinator's wake at the deadline
+/// and the time the close waits to be written.
 #[test]
 fn keep_alive_closes_a_silent_client_on_time_beside_a_large_payload_flood() {
     // The silent client is the third connection: it shares the I/O thread

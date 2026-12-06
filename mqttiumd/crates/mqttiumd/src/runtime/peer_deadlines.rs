@@ -1,0 +1,395 @@
+//! The coordinator's deadlines of its connections, each armed at the
+//! instant its check first holds.
+//!
+//! A connection owes at most one deadline of each kind (`PeerDeadline`):
+//! its close flush, its TLS terminal grace, its CONNECT deadline, the wire
+//! progress of a publication that waits for its window, a wait for a
+//! credit, its Keep Alive and the shrinking of its idle queues. Each is
+//! computed from the connection's own fields (`deadline_of`), the same
+//! fields `Runtime::peer_deadline_check` and the visit of
+//! `Runtime::connections_at` decide on.
+//!
+//! One min-heap holds an entry per (connection, kind) armed; a bit of
+//! `Peer::armed` says that the entry exists. An entry is a lower bound of
+//! its deadline: the last packet heard or a credit returned only move a
+//! deadline later, and the entry slides when it is popped (no heap
+//! operation per packet). An entry popped at `now` is revalidated
+//! against the connection: dropped when the connection is gone or no
+//! longer owes the kind, pushed back at the instant it has now when that
+//! is later, and otherwise fired: the connection is visited with its
+//! checks (`Peer::deadline_due`). A fired kind is armed again only when
+//! the connection still owes it after the visit (`arm`), which the
+//! one-shot kinds (TLS grace, wire progress) record as fired.
+//!
+//! The strict checks (`now - base > span`) fire at `base + span + 1 ns`
+//! (`fire_instant`): on the nanosecond clock of `Instant` the two are the
+//! same condition, and a wake at exactly `base + span` does not spin.
+use super::{
+    CAPACITY_WAIT, CLOSE_FLUSH_FALLBACK, CONNECT_DEADLINE, ConnectionGeneration, Peer, PeerTable,
+    keep_alive_ms,
+};
+use mqttiumd_contract::packet::InboundPacket;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::time::{Duration, Instant};
+
+/// How long a TLS connection whose input ended waits for the frame facts
+/// of its exchange before it is closed anyway.
+pub(super) const TLS_TERMINAL_GRACE: Duration = Duration::from_millis(300);
+/// How long a publication waits for its window while a frame whose write
+/// is not yet reported holds it.
+pub(super) const WIRE_PROGRESS: Duration = Duration::from_millis(500);
+/// How long a connection stays idle before its queues are shrunk.
+pub(super) const IDLE_SHRINK: Duration = Duration::from_millis(200);
+
+/// The first instant at which a check of `now - base` against `span`
+/// holds: `now - base > span` when `strict`, `>=` otherwise. `None` when
+/// the instant is not representable: the check never holds.
+#[inline]
+pub(super) fn fire_instant(base: Instant, span: Duration, strict: bool) -> Option<Instant> {
+    let at = base.checked_add(span)?;
+    if strict {
+        at.checked_add(Duration::from_nanos(1))
+    } else {
+        Some(at)
+    }
+}
+
+/// A kind of deadline a connection owes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PeerDeadline {
+    /// A closing connection whose terminal frame did not flush
+    /// (`CLOSE_FLUSH_FALLBACK`, strict).
+    CloseFlush,
+    /// A TLS connection in its terminal grace (`TLS_TERMINAL_GRACE` from
+    /// its closing instant, not strict).
+    TlsGrace,
+    /// A connection not yet established (`CONNECT_DEADLINE`, strict).
+    Connect,
+    /// A publication waiting for a window held by an unreported write
+    /// (`WIRE_PROGRESS`, strict).
+    DeferredWire,
+    /// A packet waiting for a credit while the broker returns none
+    /// (`CAPACITY_WAIT`, strict).
+    CapacityWait,
+    /// One and a half Keep Alive of silence (strict).
+    KeepAlive,
+    /// Queues idle long enough to be shrunk (`IDLE_SHRINK`, not strict).
+    IdleShrink,
+}
+
+impl PeerDeadline {
+    pub(super) const ALL: [Self; 7] = [
+        Self::CloseFlush,
+        Self::TlsGrace,
+        Self::Connect,
+        Self::DeferredWire,
+        Self::CapacityWait,
+        Self::KeepAlive,
+        Self::IdleShrink,
+    ];
+
+    #[inline]
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// The instant at which `peer` is due for `kind`, from its own fields, or
+/// `None` when it does not owe it. A retiring connection owes nothing: its
+/// end waits for its task and its terminal facts, which signal. Closing
+/// suspends the CONNECT deadline, the credit wait, Keep Alive and
+/// shrinking, as in `Runtime::peer_deadline_check`.
+pub(super) fn deadline_of(
+    peer: &Peer,
+    kind: PeerDeadline,
+    started: Instant,
+    credit_progress: Instant,
+) -> Option<Instant> {
+    let cold = peer.cold.as_deref();
+    if cold.is_some_and(|c| c.retire_code.is_some()) {
+        return None;
+    }
+    let closing = cold.and_then(|c| c.closing);
+    match kind {
+        PeerDeadline::CloseFlush => {
+            closing.and_then(|(_, since)| fire_instant(since, CLOSE_FLUSH_FALLBACK, true))
+        }
+        PeerDeadline::TlsGrace => closing
+            .filter(|_| cold.is_some_and(|c| c.tls_grace))
+            .and_then(|(_, since)| fire_instant(since, TLS_TERMINAL_GRACE, false)),
+        // The retry of a waiting publication runs whether or not its
+        // connection is closing.
+        PeerDeadline::DeferredWire => cold
+            .and_then(|c| {
+                c.deferred_publish
+                    .as_ref()
+                    .filter(|d| d.wire && c.wire_fired != Some(d.ingress_order))
+            })
+            .and_then(|d| fire_instant(d.since, WIRE_PROGRESS, true)),
+        _ if closing.is_some() => None,
+        PeerDeadline::Connect => (peer.pending || !peer.connected)
+            .then(|| fire_instant(peer.created_instant(started), CONNECT_DEADLINE, true))
+            .flatten(),
+        PeerDeadline::CapacityWait => cold
+            .and_then(|c| c.capacity_wait)
+            .and_then(|since| fire_instant(since.max(credit_progress), CAPACITY_WAIT, true)),
+        PeerDeadline::KeepAlive => (peer.keep_alive != 0)
+            .then(|| {
+                fire_instant(
+                    peer.last_heard_or_packet(started),
+                    Duration::from_millis(keep_alive_ms(peer.keep_alive)),
+                    true,
+                )
+            })
+            .flatten(),
+        PeerDeadline::IdleShrink => peer
+            .shrink_eligible()
+            .then(|| fire_instant(peer.idle_since(started), IDLE_SHRINK, false))
+            .flatten(),
+    }
+}
+
+/// The kinds `peer` may owe, from flags alone: a superset of those
+/// `deadline_of` gives an instant, cheap enough for every visit.
+#[inline]
+fn may_owe(peer: &Peer) -> u8 {
+    let mut kinds = 0;
+    if peer.pending || !peer.connected {
+        kinds |= PeerDeadline::Connect.bit();
+    }
+    if peer.keep_alive != 0 {
+        kinds |= PeerDeadline::KeepAlive.bit();
+    }
+    if peer.shrink_eligible() {
+        kinds |= PeerDeadline::IdleShrink.bit();
+    }
+    if let Some(cold) = peer.cold.as_deref() {
+        if cold.closing.is_some() {
+            kinds |= PeerDeadline::CloseFlush.bit() | PeerDeadline::TlsGrace.bit();
+        }
+        if cold.deferred_publish.is_some() {
+            kinds |= PeerDeadline::DeferredWire.bit();
+        }
+        if cold.capacity_wait.is_some() {
+            kinds |= PeerDeadline::CapacityWait.bit();
+        }
+    }
+    kinds
+}
+
+/// Whether the publication `peer` keeps waiting for its window is past
+/// its wire progress deadline at `now` while its window still refuses it:
+/// the condition on which `Runtime::retry_deferred_publish` closes the
+/// connection, decided without the room that retry needs to queue it.
+pub(super) fn wire_progress_overdue(peer: &Peer, now: Instant) -> bool {
+    let Some(deferred) = peer.deferred_publish().filter(|d| d.wire) else {
+        return false;
+    };
+    if fire_instant(deferred.since, WIRE_PROGRESS, true).is_none_or(|at| now < at) {
+        return false;
+    }
+    let InboundPacket::Publish {
+        packet_id: Some(id),
+        qos,
+        ..
+    } = &deferred.packet
+    else {
+        return false;
+    };
+    !peer
+        .receiving
+        .as_ref()
+        .is_none_or(|window| window.can_publish_qos(id.get(), *qos))
+}
+
+/// The connections' deadlines, earliest first (module documentation).
+#[derive(Default)]
+pub(super) struct PeerDeadlines {
+    heap: BinaryHeap<Reverse<(Instant, ConnectionGeneration, PeerDeadline)>>,
+    scratch: Vec<(Instant, ConnectionGeneration, PeerDeadline)>,
+    /// Entries pushed, slides included (tests: the hot path pushes none).
+    #[cfg(test)]
+    pub(super) pushes: u64,
+}
+
+impl PeerDeadlines {
+    /// The earliest entry: no later than the earliest deadline owed, and,
+    /// after `prune`, either later than the pass or due.
+    #[inline]
+    pub(super) fn earliest(&self) -> Option<Instant> {
+        self.heap.peek().map(|Reverse((at, ..))| *at)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.heap.len()
+    }
+
+    /// The entries, in no order (tests).
+    #[cfg(test)]
+    pub(super) fn entries(
+        &self,
+    ) -> impl Iterator<Item = (Instant, ConnectionGeneration, PeerDeadline)> {
+        self.heap.iter().map(|Reverse(entry)| *entry)
+    }
+
+    #[inline]
+    fn push(&mut self, at: Instant, generation: ConnectionGeneration, kind: PeerDeadline) {
+        #[cfg(test)]
+        {
+            self.pushes += 1;
+        }
+        self.heap.push(Reverse((at, generation, kind)));
+    }
+
+    /// Arms every deadline `peer` owes that has no entry yet. Cheap when
+    /// nothing is missing: a few flags, no heap operation.
+    #[inline]
+    pub(super) fn arm(
+        &mut self,
+        generation: ConnectionGeneration,
+        peer: &mut Peer,
+        started: Instant,
+        credit_progress: Instant,
+    ) {
+        let missing = may_owe(peer) & !peer.armed;
+        if missing == 0 {
+            return;
+        }
+        self.arm_missing(generation, peer, missing, started, credit_progress);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arm_missing(
+        &mut self,
+        generation: ConnectionGeneration,
+        peer: &mut Peer,
+        missing: u8,
+        started: Instant,
+        credit_progress: Instant,
+    ) {
+        for kind in PeerDeadline::ALL {
+            if missing & kind.bit() == 0 {
+                continue;
+            }
+            #[cfg(test)]
+            if kind == PeerDeadline::Connect
+                && PLANTED.with(std::cell::Cell::get) == Planted::NoConnect
+            {
+                continue;
+            }
+            if let Some(at) = deadline_of(peer, kind, started, credit_progress) {
+                peer.armed |= kind.bit();
+                self.push(at, generation, kind);
+            }
+        }
+    }
+
+    /// Takes the entries due at `now`: each connection due is added to
+    /// `keys` and flagged for its checks (`Peer::deadline_due`); an entry
+    /// whose deadline moved later goes back with it, one no longer owed is
+    /// dropped.
+    pub(super) fn take_due(
+        &mut self,
+        now: Instant,
+        peers: &mut PeerTable,
+        started: Instant,
+        credit_progress: Instant,
+        keys: &mut Vec<ConnectionGeneration>,
+    ) {
+        self.revalidate(now, peers, started, credit_progress, Some(keys));
+    }
+
+    /// Revalidates the entries at or before `now` without firing any: an
+    /// entry still due stays, so that the wait after the pass is zero; the
+    /// others go back at their instant or are dropped. Afterwards the
+    /// earliest entry is later than `now` or due.
+    pub(super) fn prune(
+        &mut self,
+        now: Instant,
+        peers: &mut PeerTable,
+        started: Instant,
+        credit_progress: Instant,
+    ) {
+        if self.earliest().is_none_or(|at| at > now) {
+            return;
+        }
+        self.revalidate(now, peers, started, credit_progress, None);
+    }
+
+    fn revalidate(
+        &mut self,
+        now: Instant,
+        peers: &mut PeerTable,
+        started: Instant,
+        credit_progress: Instant,
+        mut fire: Option<&mut Vec<ConnectionGeneration>>,
+    ) {
+        let mut later = std::mem::take(&mut self.scratch);
+        while let Some(&Reverse((at, generation, kind))) = self.heap.peek() {
+            if at > now {
+                break;
+            }
+            self.heap.pop();
+            let Some(peer) = peers.get_mut(&generation) else {
+                continue;
+            };
+            match deadline_of(peer, kind, started, credit_progress) {
+                #[cfg(test)]
+                None if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation => {
+                    later.push((at, generation, kind));
+                }
+                None => peer.armed &= !kind.bit(),
+                Some(actual) if actual > now => later.push((actual, generation, kind)),
+                Some(actual) => match fire.as_deref_mut() {
+                    None => later.push((actual, generation, kind)),
+                    Some(keys) => {
+                        peer.armed &= !kind.bit();
+                        peer.deadline_due = true;
+                        keys.push(generation);
+                        if let Some(cold) = peer.cold.as_deref_mut() {
+                            match kind {
+                                PeerDeadline::TlsGrace => cold.tls_grace = false,
+                                PeerDeadline::DeferredWire => {
+                                    cold.wire_fired =
+                                        cold.deferred_publish.as_ref().map(|d| d.ingress_order);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        for (at, generation, kind) in later.drain(..) {
+            self.push(at, generation, kind);
+        }
+        self.scratch = later;
+        // Entries of closed connections: dropped once they outnumber the
+        // live ones (at most one per kind and connection).
+        if self.heap.len() > PeerDeadline::ALL.len() * peers.len() + 64 {
+            self.heap
+                .retain(|Reverse((_, generation, _))| peers.contains_key(generation));
+        }
+    }
+}
+
+/// A defect a test plants in the index to show that the oracle
+/// (`Runtime::check_peer_deadlines`) rejects it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Planted {
+    None,
+    /// The CONNECT deadline is never armed: a finite deadline is missing.
+    NoConnect,
+    /// Entries past are kept unrevalidated: a genuinely idle broker would
+    /// wait zero.
+    NoRevalidation,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PLANTED: std::cell::Cell<Planted> = const { std::cell::Cell::new(Planted::None) };
+}

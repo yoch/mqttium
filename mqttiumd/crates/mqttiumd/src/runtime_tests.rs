@@ -233,9 +233,7 @@ fn with_runtime_at(
         pass_now: None,
         message_expiry_refused: false,
         last_refusal: None,
-        keep_alive_due: std::collections::BinaryHeap::new(),
-        scratch_keep_alive: Vec::new(),
-        shrink_due: Vec::new(),
+        peer_deadlines: Default::default(),
         message_last_time: None,
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
@@ -283,7 +281,6 @@ fn with_runtime_at(
         sink_work_targets: Vec::new(),
         sink_attach_ready: Vec::new(),
         sink_suback_ready: Vec::new(),
-        last_peer_deadline_scan: Instant::now(),
         inputs: Lane::default(),
         ack_inputs: Lane::default(),
         control_inputs: Lane::default(),
@@ -499,8 +496,16 @@ fn peer_on(
             will_managed: false,
             has_opened_by: false,
             shrink_listed: false,
+            armed: 0,
+            deadline_due: false,
+            active_ns: now_ns,
         },
     );
+    if let Some(peer) = runtime.peers.get_mut(&generation) {
+        runtime
+            .peer_deadlines
+            .arm(generation, peer, runtime.started, runtime.credit_progress);
+    }
     (generation, client)
 }
 
@@ -4191,11 +4196,11 @@ fn keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing() {
     });
 }
 
-/// The deadline sweep visits an idle connection only when its Keep Alive
-/// entry is due. Of two peers with Keep Alive 1, the one heard every
-/// 400 ms has its entry put back with its later deadline and stays open;
-/// the silent one is closed once one and a half Keep Alive have passed,
-/// and its entry goes with it.
+/// An idle connection is visited only when its Keep Alive entry is due.
+/// Of two peers with Keep Alive 1, the one heard every 400 ms has its
+/// entry put back with its later deadline and stays open; the silent one
+/// is closed once one and a half Keep Alive have passed, and its entry
+/// goes with it.
 #[test]
 fn the_keep_alive_sweep_closes_the_silent_peer_and_keeps_the_heard_one() {
     with_runtime(128, |runtime, _| {
@@ -4220,7 +4225,14 @@ fn the_keep_alive_sweep_closes_the_silent_peer_and_keeps_the_heard_one() {
         let [(silent, _silent_client), (heard, mut heard_client)]: [_; 2] =
             opened.try_into().ok().unwrap();
         let started = Instant::now();
-        assert_eq!(runtime.keep_alive_due.len(), 2);
+        let keep_alive_entries = |runtime: &Runtime<'_>| {
+            runtime
+                .peer_deadlines
+                .entries()
+                .filter(|(_, _, kind)| *kind == PeerDeadline::KeepAlive)
+                .count()
+        };
+        assert_eq!(keep_alive_entries(runtime), 2);
         while started.elapsed() < Duration::from_millis(1900) {
             heard_client.write_all(&[0xc0, 0]).unwrap();
             let next = Instant::now() + Duration::from_millis(400);
@@ -4244,9 +4256,9 @@ fn the_keep_alive_sweep_closes_the_silent_peer_and_keeps_the_heard_one() {
         let now = Instant::now();
         assert!(
             runtime
-                .keep_alive_due
-                .iter()
-                .any(|std::cmp::Reverse((due, g))| *g == heard && *due > now),
+                .peer_deadlines
+                .entries()
+                .any(|(due, g, kind)| g == heard && kind == PeerDeadline::KeepAlive && due > now),
             "the heard peer has no entry with its later deadline"
         );
     });
@@ -9285,7 +9297,7 @@ fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_compl
         // One pass at the very instant the close was queued: no deadline of
         // the closing peer, `CLOSE_FLUSH_FALLBACK` included, can be due in
         // it, so only collecting the terminal frame's completion can start
-        // the retirement, before any later deadline sweep.
+        // the retirement, before any later deadline is due.
         runtime.connections_at(since).unwrap();
         assert!(
             runtime
@@ -10668,9 +10680,7 @@ fn direct_runtime<'a>(
         pass_now: None,
         message_expiry_refused: false,
         last_refusal: None,
-        keep_alive_due: std::collections::BinaryHeap::new(),
-        scratch_keep_alive: Vec::new(),
-        shrink_due: Vec::new(),
+        peer_deadlines: Default::default(),
         message_last_time: None,
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
@@ -10718,7 +10728,6 @@ fn direct_runtime<'a>(
         sink_work_targets: Vec::new(),
         sink_attach_ready: Vec::new(),
         sink_suback_ready: Vec::new(),
-        last_peer_deadline_scan: Instant::now(),
         inputs: Lane::default(),
         ack_inputs: Lane::default(),
         control_inputs: Lane::default(),

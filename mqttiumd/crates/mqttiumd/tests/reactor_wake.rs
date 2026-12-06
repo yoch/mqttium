@@ -1700,8 +1700,8 @@ fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command 
 /// Alive 1 that goes silent is closed no earlier than one and a half Keep
 /// Alive after its last packet, and not much later, while 300 other
 /// connections stay idle under a Keep Alive of 60 s whose expiry is far.
-/// The upper bound is the 100 ms deadline sweep and the 20 ms tick of an
-/// idle coordinator, with a wide margin for a loaded machine.
+/// The coordinator wakes at the connection's deadline; the upper bound is
+/// a wide margin for a loaded machine.
 #[test]
 fn keep_alive_closes_a_silent_client_among_idle_ones_after_one_and_a_half_times() {
     const IDLE: usize = 300;
