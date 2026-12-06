@@ -3313,6 +3313,7 @@ pub(super) struct CoreWakeHold {
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
+#[inline(never)]
 pub(super) fn hold_core_wakes() -> CoreWakeHold {
     let outer = HOLDING_CORE_WAKES.replace(true);
     CoreWakeHold {
@@ -3321,12 +3322,18 @@ pub(super) fn hold_core_wakes() -> CoreWakeHold {
     }
 }
 
+#[inline(never)]
+fn drop_core_wake_hold(outer: bool) {
+    HOLDING_CORE_WAKES.set(outer);
+    if !outer {
+        flush_core_wakes();
+    }
+}
+
 impl Drop for CoreWakeHold {
+    #[inline]
     fn drop(&mut self) {
-        HOLDING_CORE_WAKES.set(self.outer);
-        if !self.outer {
-            flush_core_wakes();
-        }
+        drop_core_wake_hold(self.outer);
     }
 }
 
