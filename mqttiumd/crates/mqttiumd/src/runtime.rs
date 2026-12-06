@@ -6361,6 +6361,24 @@ impl Runtime<'_> {
                 }
                 self.defer(packet, from_retry)
             }
+            // A PUBREL whose `ReleaseInbound` finds no room for its answer
+            // (`Owner::set_reply_room`) waits for a business answer's
+            // disposition, which takes the deferred packets up again
+            // (`reply_room_returned`): it waits outside the ordinary lane,
+            // which holds those answers. A PUBREL commutes with every
+            // packet of its connection but the PUBLISH of its own
+            // identifier (`Peer::overtakes_deferred`), which its client may
+            // send only after the PUBCOMP this PUBREL waits to produce; a
+            // copy of it comes only on a later connection, once this one's
+            // deferred packets are gone.
+            packet @ Input::Packet {
+                packet: InboundPacket::Pubrel { .. },
+                ..
+            } if need.resource == Resource::ResultSlots
+                && need.wake == WakeCondition::ResourceReleased =>
+            {
+                self.defer(packet, from_retry)
+            }
             Input::Packet { connection, .. } => {
                 // No transition applied and no effect was submitted for this packet.
                 // Close its transport rather than reorder its positive acknowledgements.
