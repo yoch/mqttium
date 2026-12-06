@@ -49,8 +49,8 @@ author and awaiting an independent review; or not read under the bar.
 | needs-A | 0 | 1 |
 | needs-B | 4 | 1 |
 | fixed, awaiting review | 0 | 0 |
-| unreviewed | 0 | 0 |
-| claims | 193 | 110 |
+| unreviewed | 5 | 1 |
+| claims | 198 | 111 |
 
 ## Open (0)
 

@@ -780,11 +780,101 @@ fn client_ids_of_1_to_23_allowed_characters_are_accepted() {
 /// gets a refusing CONNACK (reason >= 0x80) and the connection is closed.
 #[test]
 fn a_refusing_connack_is_followed_by_the_close() {
+    /// A broker whose connection limit admits the Will table's bound of
+    /// connections and more (1,100), whatever the build's default.
+    fn broker_for_wills() -> Broker {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-connect-wire-wills-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.args([
+            "--db",
+            dir.join("store.sqlite").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--events",
+            dir.join("events.jsonl").to_str().unwrap(),
+            "--max-connections",
+            "1100",
+        ]);
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Broker { child, addr, dir }
+    }
+
+    /// Fills the broker's table of Will intents to its bound (1,024) with
+    /// level-5 sessions that each connect with a Will and stay connected
+    /// (returned, to be held): the next CONNECT with a Will cannot open its
+    /// session, a store rejection for capacity that is not the session
+    /// quota (0x97), answered with the Reason Code 0x80. Returns the held
+    /// connections and that CONNECT.
+    fn will_table_full(broker: &Broker) -> (Vec<Client>, Vec<u8>) {
+        const WILLS: usize = 1_024;
+        const MAKERS: usize = 8;
+        let mut will = vec![0];
+        bytes_field(b"will/t", &mut will);
+        bytes_field(b"gone", &mut will);
+        let addr = broker.addr;
+        let will = &will;
+        let held = std::thread::scope(|scope| {
+            let makers: Vec<_> = (0..MAKERS)
+                .map(|maker| {
+                    scope.spawn(move || {
+                        (maker..WILLS)
+                            .step_by(MAKERS)
+                            .map(|index| {
+                                let mut client = Client::open_at(addr);
+                                client.send(&lasting_connect(
+                                    V5,
+                                    0x02 | 0x04 | 0x08,
+                                    format!("will-{index}").as_bytes(),
+                                    will,
+                                ));
+                                let read = client.read();
+                                assert!(
+                                    is_success(&read),
+                                    "conformance-guard: will-stored ({index}: {read:02x?})"
+                                );
+                                client
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            makers
+                .into_iter()
+                .flat_map(|maker| maker.join().unwrap())
+                .collect()
+        });
+        (
+            held,
+            lasting_connect(V5, 0x02 | 0x04 | 0x08, b"one-will-too-many", will),
+        )
+    }
+
     let broker = Broker::start();
     // Four refusals the broker answers with four reason codes of 0x80 or
     // more: a User Name outside the profile (0x83), an empty ClientID
-    // (0x85), an Authentication Method (0x8C), Will QoS 2 (0x9B). This
-    // broker writes no CONNACK 0x80 a client can provoke.
+    // (0x85), an Authentication Method (0x8C), Will QoS 2 (0x9B); then
+    // 0x80, for a session that cannot be opened with the Will table full.
     let mut user = Vec::new();
     bytes_field(b"user", &mut user);
     let mut will = vec![0];
@@ -827,6 +917,19 @@ fn a_refusing_connack_is_followed_by_the_close() {
     assert!(
         kept.is_empty(),
         "conformance-assert: refusing-connack-closed (open after the refusal of reason {kept:02x?})"
+    );
+    // The lowest refusal, 0x80: a complete CONNACK, then the close, under
+    // the same budget from before the TCP connect.
+    let broker = broker_for_wills();
+    let (_held, refused) = will_table_full(&broker);
+    let (first, closed) = refused_and_closed(&broker, &refused);
+    assert!(
+        first == Read1::Packet(0x20, vec![0, 0x80, 0]),
+        "conformance-guard: refusing-connack (reason 0x80: {first:02x?})"
+    );
+    assert!(
+        closed,
+        "conformance-assert: refusing-connack-0x80-closed (open after the complete CONNACK 0x80 within {REFUSAL_BUDGET:?} of the connect)"
     );
 }
 
@@ -1621,6 +1724,96 @@ fn refusal_at_session_open() -> Read1 {
 
 #[test]
 fn a_refusal_connack_has_session_present_0() {
+    /// A broker whose connection limit admits the Will table's bound of
+    /// connections and more (1,100), whatever the build's default.
+    fn broker_for_wills() -> Broker {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-connect-wire-wills-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.args([
+            "--db",
+            dir.join("store.sqlite").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--events",
+            dir.join("events.jsonl").to_str().unwrap(),
+            "--max-connections",
+            "1100",
+        ]);
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Broker { child, addr, dir }
+    }
+
+    /// Fills the broker's table of Will intents to its bound (1,024) with
+    /// level-5 sessions that each connect with a Will and stay connected
+    /// (returned, to be held): the next CONNECT with a Will cannot open its
+    /// session, a store rejection for capacity that is not the session
+    /// quota (0x97), answered with the Reason Code 0x80. Returns the held
+    /// connections and that CONNECT.
+    fn will_table_full(broker: &Broker) -> (Vec<Client>, Vec<u8>) {
+        const WILLS: usize = 1_024;
+        const MAKERS: usize = 8;
+        let mut will = vec![0];
+        bytes_field(b"will/t", &mut will);
+        bytes_field(b"gone", &mut will);
+        let addr = broker.addr;
+        let will = &will;
+        let held = std::thread::scope(|scope| {
+            let makers: Vec<_> = (0..MAKERS)
+                .map(|maker| {
+                    scope.spawn(move || {
+                        (maker..WILLS)
+                            .step_by(MAKERS)
+                            .map(|index| {
+                                let mut client = Client::open_at(addr);
+                                client.send(&lasting_connect(
+                                    V5,
+                                    0x02 | 0x04 | 0x08,
+                                    format!("will-{index}").as_bytes(),
+                                    will,
+                                ));
+                                let read = client.read();
+                                assert!(
+                                    is_success(&read),
+                                    "conformance-guard: will-stored ({index}: {read:02x?})"
+                                );
+                                client
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            makers
+                .into_iter()
+                .flat_map(|maker| maker.join().unwrap())
+                .collect()
+        });
+        (
+            held,
+            lasting_connect(V5, 0x02 | 0x04 | 0x08, b"one-will-too-many", will),
+        )
+    }
+
     let at_connect = refusal_with_a_stored_session(V5);
     assert!(
         matches!(&at_connect, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
@@ -1636,6 +1829,20 @@ fn a_refusal_connack_has_session_present_0() {
             .iter()
             .all(|read| matches!(read, Read1::Packet(0x20, body) if body[0] == 0)),
         "conformance-assert: refusal-session-present-0 (when the CONNECT is read {at_connect:02x?}; when the session is opened {at_session_open:02x?})"
+    );
+    // The lowest refusal, 0x80, decided when the session is opened.
+    let broker = broker_for_wills();
+    let (_held, refused) = will_table_full(&broker);
+    let mut client = Client::open(&broker);
+    client.send(&refused);
+    let at_will_capacity = client.read();
+    assert!(
+        matches!(&at_will_capacity, Read1::Packet(0x20, body) if body.len() == 3 && body[1] == 0x80 && body[2] == 0),
+        "conformance-guard: refused-0x80 ({at_will_capacity:02x?})"
+    );
+    assert!(
+        matches!(&at_will_capacity, Read1::Packet(0x20, body) if body[0] == 0),
+        "conformance-assert: refusal-0x80-session-present-0 (when the session is opened with the Will table full: {at_will_capacity:02x?})"
     );
 }
 

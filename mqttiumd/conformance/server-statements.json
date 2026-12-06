@@ -1352,6 +1352,11 @@
             "assertion": "refusal-session-present-0"
           },
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_refusal_connack_has_session_present_0",
+            "assertion": "refusal-0x80-session-present-0"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "session_refusal_never_invents_a_session_or_a_success_reason"
           },
@@ -1362,7 +1367,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusal_connack_has_session_present_0`): a ClientID with a stored session (Session Present 1 on resume, guard) sends a CONNECT refused for Will QoS 2: the CONNACK 0x9B has Session Present 0 (`refusal-session-present-0`). Runtime mutant `refusal-session-present`. Previous note: Every refusing CONNACK has a zero flags byte."
+        "note": "Completion (`refusal-0x80-session-present-0`, same test): with the Will table full (1,024 connected sessions with a Will, the store's bound), a CONNECT with a Will gets the session-open refusal CONNACK 0x80 with Session Present 0; diff mutant `MQTT-3.2.2-6-0x80.mutant`. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusal_connack_has_session_present_0`): a ClientID with a stored session (Session Present 1 on resume, guard) sends a CONNECT refused for Will QoS 2: the CONNACK 0x9B has Session Present 0 (`refusal-session-present-0`). Runtime mutant `refusal-session-present`. Previous note: Every refusing CONNACK has a zero flags byte."
       },
       {
         "id": "MQTT-3.2.2-7",
@@ -1376,12 +1381,17 @@
             "assertion": "refusing-connack-closed"
           },
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_refusing_connack_is_followed_by_the_close",
+            "assertion": "refusing-connack-0x80-closed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "a_validated_unsupported_connect_flushes_its_bounded_failure_before_close"
           }
         ],
         "evidence_kind": "direct",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusing_connack_is_followed_by_the_close`): a level-5 CONNECT with a User Name (outside the profile) gets CONNACK 0x83 (guard) and the connection is then closed: a second CONNECT on it reads the close (`refusing-connack-closed`). Runtime mutant `connect-outside-profile-kept-open`. The other refusals (0x84, 0x85, 0x8C, 0x9B) have their own close claims under MQTT-3.1.2-2, MQTT-3.1.3-8, MQTT-4.12.0-1 and MQTT-4.13.2-1. Previous note: After a refusing CONNACK the connection is gone.",
+        "note": "Completion (`refusing-connack-0x80-closed`, same test): the session-open refusal (Will table full) is a complete CONNACK 0x80, then the passive close within the same 1.5 s budget from before the TCP connect; diff mutant `MQTT-3.2.2-7-0x80-kept-open.mutant`. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusing_connack_is_followed_by_the_close`): a level-5 CONNECT with a User Name (outside the profile) gets CONNACK 0x83 (guard) and the connection is then closed: a second CONNECT on it reads the close (`refusing-connack-closed`). Runtime mutant `connect-outside-profile-kept-open`. The other refusals (0x84, 0x85, 0x8C, 0x9B) have their own close claims under MQTT-3.1.2-2, MQTT-3.1.3-8, MQTT-4.12.0-1 and MQTT-4.13.2-1. Previous note: After a refusing CONNACK the connection is gone.",
         "certification": "killed-unreviewed"
       },
       {
@@ -2861,6 +2871,11 @@
             "assertion": "rh0-resubscribe-resends"
           },
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "an_identical_subscribe_with_retain_handling_0_resends_the_retained_message",
+            "assertion": "rh0-resubscribe-resends-every-match"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
             "test": "thirty_two_topics_and_ordered_options"
           },
@@ -2871,7 +2886,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_identical_subscribe_with_retain_handling_0_resends_the_retained_message`): a retained message on r/s is replayed at the first subscription (QoS 1); the same filter again at QoS 0 with Retain Handling 0 replays it again (RETAIN 1, QoS 0) and a live publication sent after the SUBACK follows, nothing lost (`rh0-resubscribe-resends`). Store diff mutant `MQTT-3.8.4-3.mutant` (shared with 3.1.1 MQTT-3.8.4-3): an identical filter already held is not replayed. Previous note: A repeated filter with Retain Handling 0 is replayed (store level), and a delivery already owed survives the replacement (core level)."
+        "note": "Completion (`rh0-resubscribe-resends-every-match`, same test): two retained messages on `r/w/a` and `r/w/b`, an identical `r/w/+` resubscription with Retain Handling 0 at QoS 0 re-sends both before a fence; diff mutant `MQTT-3.8.4-3-first-match.mutant` (only the first match is replayed again). Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_identical_subscribe_with_retain_handling_0_resends_the_retained_message`): a retained message on r/s is replayed at the first subscription (QoS 1); the same filter again at QoS 0 with Retain Handling 0 replays it again (RETAIN 1, QoS 0) and a live publication sent after the SUBACK follows, nothing lost (`rh0-resubscribe-resends`). Store diff mutant `MQTT-3.8.4-3.mutant` (shared with 3.1.1 MQTT-3.8.4-3): an identical filter already held is not replayed. Previous note: A repeated filter with Retain Handling 0 is replayed (store level), and a delivery already owed survives the replacement (core level)."
       },
       {
         "id": "MQTT-3.8.4-5",
@@ -4725,6 +4740,16 @@
             "assertion": "refusal-connack-closes"
           },
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_connack_refusal_closes_the_connection",
+            "assertion": "refusal-0x80-connack-closes"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unemitted_refusal.rs",
+            "test": "a_refusal_disconnect_without_room_still_closes_the_connection",
+            "assertion": "unemitted-disconnect-closes"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "a_validated_unsupported_connect_flushes_its_bounded_failure_before_close"
           },
@@ -4735,7 +4760,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT with Will QoS 2 gets CONNACK 0x9B, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
+        "note": "Completions: `refusal-0x80-connack-closes` (same test): the session-open refusal 0x80 (Will table full), its CONNACK written and suppressed by Maximum Packet Size 4, each followed by the close within 1 s, diff mutant `MQTT-3.2.2-7-0x80-kept-open.mutant`; `unemitted-disconnect-closes` (`src/runtime_tests/unemitted_refusal.rs`): an established peer whose output queue is full gets a malformed SUBSCRIBE, its DISCONNECT 0x81 is not queued and the runtime closes the connection in that pass, diff mutant `MQTT-4.13.2-1-unemitted-kept-open.mutant`. On the wire a peer whose output is stuck is closed by the 250 ms write timeout. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT with Will QoS 2 gets CONNACK 0x9B, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
       },
       {
         "id": "MQTT-6.0.0-1",
@@ -5145,8 +5170,8 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
-            "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311",
+            "file": "mqttiumd/crates/mqttiumd/tests/offline_detached_wire.rs",
+            "test": "messages_published_while_the_session_is_detached_are_stored_v311",
             "assertion": "offline-messages-stored"
           },
           {
@@ -5156,7 +5181,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `offline-messages-stored` (the QoS 1 and both QoS 2 messages published while the session had no connection are delivered on resume); diff mutant `MQTT-3.1.2-5.mutant`: no QoS 1/2 target for a session without a connection. Previous note: Twelve QoS 1 messages are stored for an offline session and delivered at reconnection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "note": "Witness (`crates/mqttiumd/tests/offline_detached_wire.rs`, level 4): a persistent QoS 2 subscriber disconnects and the broker is stopped cleanly and started again on the same store, so that no connection of the session exists in the process that admits A (QoS 1), B and C (QoS 2), each acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker. Claim `offline-messages-stored`; diff mutant `MQTT-3.1.2-5.mutant`: no QoS 1/2 target for a session without a connection. Earlier witness of the same observation, without the restart (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `offline-messages-stored` (the QoS 1 and both QoS 2 messages published while the session had no connection are delivered on resume); diff mutant `MQTT-3.1.2-5.mutant`: no QoS 1/2 target for a session without a connection. Previous note: Twelve QoS 1 messages are stored for an offline session and delivered at reconnection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.1.2-6",
@@ -6401,6 +6426,11 @@
             "assertion": "resubscribe-replaces"
           },
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_legacy_identical_subscribe_replaces_and_replays",
+            "assertion": "resubscribe-replays-every-match"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -6415,7 +6445,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_identical_subscribe_replaces_and_replays`, level 4): a subscriber holding r/s at QoS 1 (retained replay read, guard) subscribes r/s again at QoS 0 (SUBACK [0]); then a live QoS 1 publication and a fence are sent; before the fence it reads exactly the retained message re-sent at QoS 0 with RETAIN 1, then the live one once, at QoS 0 (`resubscribe-replaces`): replaced (new QoS, no second route) and replayed. Store diff mutant `MQTT-3.8.4-3.mutant`: no replay for an identical filter already held. Trap: the live publication must wait for the second SUBACK, else it may be routed under the old subscription (QoS 1), which is allowed. Previous note: One route remains after a repeated filter, its retained messages are replayed and a delivery already owed survives. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "note": "Completion (`resubscribe-replays-every-match`, same test): two retained messages on `r/w/a` and `r/w/b`, an identical `r/w/+` resubscription at QoS 0 re-sends both, at QoS 0, before a fence; diff mutant `MQTT-3.8.4-3-first-match.mutant` (only the first match is replayed again). Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_identical_subscribe_replaces_and_replays`, level 4): a subscriber holding r/s at QoS 1 (retained replay read, guard) subscribes r/s again at QoS 0 (SUBACK [0]); then a live QoS 1 publication and a fence are sent; before the fence it reads exactly the retained message re-sent at QoS 0 with RETAIN 1, then the live one once, at QoS 0 (`resubscribe-replaces`): replaced (new QoS, no second route) and replayed. Store diff mutant `MQTT-3.8.4-3.mutant`: no replay for an identical filter already held. Trap: the live publication must wait for the second SUBACK, else it may be routed under the old subscription (QoS 1), which is allowed. Previous note: One route remains after a repeated filter, its retained messages are replayed and a delivery already owed survives. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.8.4-4",

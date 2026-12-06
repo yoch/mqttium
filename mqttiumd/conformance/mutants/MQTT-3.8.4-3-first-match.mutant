@@ -1,0 +1,23 @@
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
+index 1cd637c3..e37685a5 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
+@@ -1108,6 +1108,9 @@ pub(super) fn subscribe(
+             && (change.options.retain_handling() == 0
+                 || change.options.retain_handling() == 1 && !existed)
+         {
++            // MUTANT MQTT-3.8.4-3 (first match): an identical filter already
++            // held replays only its first matching retained message.
++            let first_plan = plans.len();
+             for_each_retained(base, delta, |topic, entry| {
+                 if mqttiumd_contract::topic::matches(name, topic)
+                     && !(change.options.no_local()
+@@ -1123,7 +1126,7 @@ pub(super) fn subscribe(
+                         ),
+                         (Some(_), None) => false,
+                     };
+-                    if eligible {
++                    if eligible && !(existed && plans.len() > first_plan) {
+                         plans.push(ReplayPlan {
+                             topic,
+                             version: entry.publication,

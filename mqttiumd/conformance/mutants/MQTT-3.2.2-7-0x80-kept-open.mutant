@@ -1,0 +1,21 @@
+diff --git a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
+index c58327e8..62f0d7d3 100644
+--- a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
++++ b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
+@@ -1190,9 +1190,13 @@ impl Sink<'_, '_> {
+                             })
+                             .is_ok()
+                     {
+-                        peer.set_closing(("session_refused", crate::mono::now()));
+-                        self.mark_pending_peers.push(generation);
+-                    } else {
++                        // MUTANT MQTT-3.2.2-7 (0x80): a session refusal of
++                        // Reason Code 0x80 leaves the connection open.
++                        if reason != 0x80 {
++                            peer.set_closing(("session_refused", crate::mono::now()));
++                            self.mark_pending_peers.push(generation);
++                        }
++                    } else if reason != 0x80 {
+                         self.close.push((generation, "session_refused"));
+                     }
+                 }

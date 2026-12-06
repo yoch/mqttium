@@ -1725,6 +1725,98 @@ fn will_qos_2_connect(properties: &[u8]) -> Vec<u8> {
 /// got its CONNACK.
 #[test]
 fn a_connack_refusal_closes_the_connection() {
+    /// A level-5 CONNECT of `client_id` with a Will, a Session Expiry
+    /// Interval of 300 s and the further property bytes `extra`.
+    fn will_connect(client_id: &[u8], extra: &[u8]) -> Vec<u8> {
+        let mut properties = EXPIRY_300.to_vec();
+        properties.extend_from_slice(extra);
+        let mut body = Vec::new();
+        bytes_field(b"MQTT", &mut body);
+        body.extend_from_slice(&[V5, 0x02 | 0x04 | 0x08, 0, 60]);
+        varint(properties.len(), &mut body);
+        body.extend_from_slice(&properties);
+        bytes_field(client_id, &mut body);
+        body.push(0);
+        bytes_field(b"w/t", &mut body);
+        bytes_field(b"gone", &mut body);
+        packet(0x10, &body)
+    }
+
+    /// A broker whose connection limit admits the Will table's bound of
+    /// connections and more (1,100), whatever the build's default.
+    fn broker_for_wills() -> Broker {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-pending-wire-wills-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.args([
+            "--db",
+            dir.join("store.sqlite").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--events",
+            dir.join("events.jsonl").to_str().unwrap(),
+            "--max-connections",
+            "1100",
+        ]);
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Broker { child, addr, dir }
+    }
+
+    /// Fills the broker's table of Will intents to its bound (1,024) with
+    /// sessions that each connect with a Will and stay connected (returned,
+    /// to be held): the next CONNECT with a Will cannot open its session, a
+    /// store rejection for capacity that is not the session quota (0x97),
+    /// answered with the Reason Code 0x80.
+    fn will_table_full(broker: &Broker) -> Vec<Client> {
+        const WILLS: usize = 1_024;
+        const MAKERS: usize = 8;
+        std::thread::scope(|scope| {
+            let makers: Vec<_> = (0..MAKERS)
+                .map(|maker| {
+                    scope.spawn(move || {
+                        (maker..WILLS)
+                            .step_by(MAKERS)
+                            .map(|index| {
+                                let mut client = Client::open(broker);
+                                client.send(&will_connect(format!("will-{index}").as_bytes(), &[]));
+                                let read = client.read();
+                                assert!(
+                                    is_success(&read),
+                                    "conformance-guard: will-stored ({index}: {read:02x?})"
+                                );
+                                client
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            makers
+                .into_iter()
+                .flat_map(|maker| maker.join().unwrap())
+                .collect()
+        })
+    }
+
     let connect = connect_v5(0x02, &[], b"refused-after-connack");
     for (stimulus, refused, expected) in [
         (will_qos_2_connect(&[]), None, Some((0x20, 0x9b))),
@@ -1751,6 +1843,37 @@ fn a_connack_refusal_closes_the_connection() {
             "conformance-assert: refusal-connack-closes (refusal {expected:02x?}: read {read:02x?}, closed {closed}, within {REFUSAL_BOUND:?} of the refused packet)"
         );
     }
+    // The lowest refusal, 0x80, written and suppressed (Maximum Packet
+    // Size 4, below the CONNACK's five bytes).
+    let broker = broker_for_wills();
+    let _held = will_table_full(&broker);
+    let mut kept = Vec::new();
+    for (client_id, extra, expected) in [
+        (&b"one-will-too-many"[..], &[][..], Some(vec![0, 0x80, 0])),
+        (
+            &b"one-will-too-many-small"[..],
+            &[0x27, 0, 0, 0, 4][..],
+            None,
+        ),
+    ] {
+        let deadline = Instant::now() + REFUSAL_BOUND;
+        let mut client = Client::open(&broker);
+        client.send(&will_connect(client_id, extra));
+        let (read, closed) = client.until_closed(deadline);
+        assert!(
+            read.iter().all(|r| expected
+                .as_ref()
+                .is_some_and(|e| *r == Read1::Packet(0x20, e.clone()))),
+            "conformance-guard: refusal-0x80 ({expected:02x?} expected: {read:02x?})"
+        );
+        if !(read.len() == usize::from(expected.is_some()) && closed) {
+            kept.push((expected, read));
+        }
+    }
+    assert!(
+        kept.is_empty(),
+        "conformance-assert: refusal-0x80-connack-closes (not closed within {REFUSAL_BOUND:?} of the CONNECT: {kept:02x?})"
+    );
 }
 
 #[test]

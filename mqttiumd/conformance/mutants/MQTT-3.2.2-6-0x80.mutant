@@ -1,0 +1,15 @@
+diff --git a/mqttiumd/crates/mqttiumd/src/codec.rs b/mqttiumd/crates/mqttiumd/src/codec.rs
+index a1f9d8da..8452b746 100644
+--- a/mqttiumd/crates/mqttiumd/src/codec.rs
++++ b/mqttiumd/crates/mqttiumd/src/codec.rs
+@@ -1286,7 +1286,9 @@ pub fn session_refusal_for(version: Version, reason: u8) -> Result<Vec<u8>, Erro
+         return Err(protocol("InvalidConnackRefusal"));
+     }
+     Ok(match version {
+-        Version::V5 => vec![0x20, 3, 0, reason, 0],
++        // MUTANT MQTT-3.2.2-6 (0x80): a session refusal of Reason Code 0x80
++        // has Session Present 1.
++        Version::V5 => vec![0x20, 3, u8::from(reason == 0x80), reason, 0],
+         Version::V311 => legacy_connack_refusal(reason),
+     })
+ }

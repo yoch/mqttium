@@ -851,6 +851,67 @@ fn uninterrupted(numbers: &[u16]) -> bool {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_legacy_identical_subscribe_replaces_and_replays() {
+    /// Two retained messages, on `r/w/a` and `r/w/b`, both matched by
+    /// `r/w/+`, subscribed at QoS 1 (both replays read), then the identical
+    /// filter again at QoS 0 with Retain Handling 0: the PUBLISHes read up
+    /// to a fence sent once the SUBACK is read, as (first byte, topic,
+    /// payload), sorted.
+    fn two_matches_replayed(level: u8) -> Vec<(u8, Vec<u8>, Vec<u8>)> {
+        let broker = Broker::start();
+        let mut publisher = connected(&broker, level, b"rw-publisher");
+        publish(&mut publisher, level, 1, b"r/w/a", 1, true, b"first");
+        publish(&mut publisher, level, 2, b"r/w/b", 1, true, b"second");
+        let mut subscriber = connected(&broker, level, b"rw-subscriber");
+        subscribe(&mut subscriber, level, 1, b"r/f9", 1, 1);
+        subscribe(&mut subscriber, level, 2, b"r/w/+", 1, 1);
+        let mut initial: Vec<Vec<u8>> = (0..2)
+            .map(|_| forwarded(&mut subscriber, level).payload)
+            .collect();
+        initial.sort();
+        assert!(
+            initial == [b"first".to_vec(), b"second".to_vec()],
+            "conformance-guard: both-replayed-first ({initial:02x?})"
+        );
+        subscriber.send(&subscribe_request(level, 3, b"r/w/+", 0));
+        let mut seen = Vec::new();
+        let mut answered = false;
+        loop {
+            match subscriber.read() {
+                Read1::Packet(0x90, body) if !answered => {
+                    let expected: &[u8] = if level == V5 {
+                        &[0, 3, 0, 0]
+                    } else {
+                        &[0, 3, 0]
+                    };
+                    assert_eq!(body, expected, "conformance-guard: resubscribed-qos0");
+                    answered = true;
+                    publish(&mut publisher, level, 3, b"r/f9", 1, false, b"fence");
+                }
+                Read1::Packet(first, body) if first >> 4 == 3 => {
+                    let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                    let topic = body[2..2 + length].to_vec();
+                    let mut at = 2 + length + if first & 6 != 0 { 2 } else { 0 };
+                    if first & 6 != 0 {
+                        subscriber.send(&packet(0x40, &body[2 + length..at]));
+                    }
+                    if level == V5 {
+                        let (properties, used) = read_varint(&body[at..]);
+                        at += used + properties;
+                    }
+                    if topic == b"r/f9" {
+                        break;
+                    }
+                    seen.push((first, topic, body[at..].to_vec()));
+                }
+                other => panic!("conformance-guard: resubscribe-packet ({other:02x?})"),
+            }
+            assert!(seen.len() <= 6, "conformance-guard: bounded ({seen:02x?})");
+        }
+        assert!(answered, "conformance-guard: resubscribe-acknowledged");
+        seen.sort();
+        seen
+    }
+
     let replays = identical_subscribe_replays(V311);
     let (numbers, answered) = stream_during_replacement(V311);
     assert!(
@@ -859,12 +920,83 @@ fn a_legacy_identical_subscribe_replaces_and_replays() {
             && uninterrupted(&numbers),
         "conformance-assert: resubscribe-replaces (replays {replays:02x?}; stream during the replacement {numbers:?}, answered {answered})"
     );
+    // Completion: two retained messages matched by one identical
+    // wildcard resubscription are both re-sent, at the replacement QoS 0.
+    let both = two_matches_replayed(V311);
+    assert!(
+        both == [
+            (0x31, b"r/w/a".to_vec(), b"first".to_vec()),
+            (0x31, b"r/w/b".to_vec(), b"second".to_vec()),
+        ],
+        "conformance-assert: resubscribe-replays-every-match (an identical r/w/+ at QoS 0 over two retained matches re-sent {both:02x?})"
+    );
 }
 
 // Holds the replacement at a test barrier: built with `test-hooks`.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() {
+    /// Two retained messages, on `r/w/a` and `r/w/b`, both matched by
+    /// `r/w/+`, subscribed at QoS 1 (both replays read), then the identical
+    /// filter again at QoS 0 with Retain Handling 0: the PUBLISHes read up
+    /// to a fence sent once the SUBACK is read, as (first byte, topic,
+    /// payload), sorted.
+    fn two_matches_replayed(level: u8) -> Vec<(u8, Vec<u8>, Vec<u8>)> {
+        let broker = Broker::start();
+        let mut publisher = connected(&broker, level, b"rw-publisher");
+        publish(&mut publisher, level, 1, b"r/w/a", 1, true, b"first");
+        publish(&mut publisher, level, 2, b"r/w/b", 1, true, b"second");
+        let mut subscriber = connected(&broker, level, b"rw-subscriber");
+        subscribe(&mut subscriber, level, 1, b"r/f9", 1, 1);
+        subscribe(&mut subscriber, level, 2, b"r/w/+", 1, 1);
+        let mut initial: Vec<Vec<u8>> = (0..2)
+            .map(|_| forwarded(&mut subscriber, level).payload)
+            .collect();
+        initial.sort();
+        assert!(
+            initial == [b"first".to_vec(), b"second".to_vec()],
+            "conformance-guard: both-replayed-first ({initial:02x?})"
+        );
+        subscriber.send(&subscribe_request(level, 3, b"r/w/+", 0));
+        let mut seen = Vec::new();
+        let mut answered = false;
+        loop {
+            match subscriber.read() {
+                Read1::Packet(0x90, body) if !answered => {
+                    let expected: &[u8] = if level == V5 {
+                        &[0, 3, 0, 0]
+                    } else {
+                        &[0, 3, 0]
+                    };
+                    assert_eq!(body, expected, "conformance-guard: resubscribed-qos0");
+                    answered = true;
+                    publish(&mut publisher, level, 3, b"r/f9", 1, false, b"fence");
+                }
+                Read1::Packet(first, body) if first >> 4 == 3 => {
+                    let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                    let topic = body[2..2 + length].to_vec();
+                    let mut at = 2 + length + if first & 6 != 0 { 2 } else { 0 };
+                    if first & 6 != 0 {
+                        subscriber.send(&packet(0x40, &body[2 + length..at]));
+                    }
+                    if level == V5 {
+                        let (properties, used) = read_varint(&body[at..]);
+                        at += used + properties;
+                    }
+                    if topic == b"r/f9" {
+                        break;
+                    }
+                    seen.push((first, topic, body[at..].to_vec()));
+                }
+                other => panic!("conformance-guard: resubscribe-packet ({other:02x?})"),
+            }
+            assert!(seen.len() <= 6, "conformance-guard: bounded ({seen:02x?})");
+        }
+        assert!(answered, "conformance-guard: resubscribe-acknowledged");
+        seen.sort();
+        seen
+    }
+
     let replays = identical_subscribe_replays(V5);
     let (numbers, answered) = stream_during_replacement(V5);
     assert!(
@@ -872,6 +1004,16 @@ fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() 
             && answered
             && uninterrupted(&numbers),
         "conformance-assert: rh0-resubscribe-resends (replays {replays:02x?}; stream during the replacement {numbers:?}, answered {answered})"
+    );
+    // Completion: two retained messages matched by one identical
+    // wildcard resubscription are both re-sent, at the replacement QoS 0.
+    let both = two_matches_replayed(V5);
+    assert!(
+        both == [
+            (0x31, b"r/w/a".to_vec(), b"first".to_vec()),
+            (0x31, b"r/w/b".to_vec(), b"second".to_vec()),
+        ],
+        "conformance-assert: rh0-resubscribe-resends-every-match (an identical r/w/+ at QoS 0 over two retained matches re-sent {both:02x?})"
     );
 }
 
