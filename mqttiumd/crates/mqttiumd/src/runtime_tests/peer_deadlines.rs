@@ -8,10 +8,10 @@
 use super::*;
 
 /// The removal of the coordinator's tick, for this thread until dropped.
-struct Uncapped(bool);
+pub(super) struct Uncapped(bool);
 
 impl Uncapped {
-    fn on() -> Self {
+    pub(super) fn on() -> Self {
         Self(UNCAPPED_IDLE.with(|uncapped| uncapped.replace(true)))
     }
 }
