@@ -676,6 +676,72 @@ fn a_frame_whose_sync_and_cut_failed_is_cut_before_the_seal() {
     }
 }
 
+/// The file names in `dir` that hold `infix`.
+fn names_with(dir: &Path, infix: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(infix))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Temporary files a crash left (an image written and not installed, a
+/// new segment not renamed, a journal of an image), its own or another
+/// process's, are removed when the store is opened, under its lease: not
+/// while another process holds it. A name that is not exactly one of the
+/// store's temporary names, or that is not a regular file, is kept.
+#[test]
+fn temporary_files_left_by_a_crash_are_removed_at_open_under_the_lease() {
+    let crashed = crash_at(RotationPoint::ImageWritten, |_| Vec::new());
+    let base = crashed
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let left = names_with(&crashed.dir, ".tmp");
+    assert!(
+        left.iter().any(|n| n.contains(".snapshot.")),
+        "the crash left its image: {left:?}"
+    );
+    let removed = [
+        format!("{base}.snapshot.1.2.tmp"),
+        format!("{base}.snapshot.1.3.tmp-journal"),
+        format!("{base}.mlog.rotate.77.0.tmp"),
+    ];
+    let kept = [
+        format!("{base}.snapshot.x.2.tmp"),
+        format!("{base}.snapshot.1.2.tmp.keep"),
+        format!("{base}.snapshot.1.2.3.tmp"),
+        format!("{base}.mlog.rotate.1.tmp"),
+        format!("{base}.mlog.next.rotate.1.2.tmp"),
+        format!("other-{base}.snapshot.1.2.tmp"),
+        "other.sqlite.snapshot.1.2.tmp".to_owned(),
+    ];
+    for name in removed.iter().chain(&kept) {
+        std::fs::write(crashed.dir.join(name), b"left").unwrap();
+    }
+    let a_directory = crashed.dir.join(format!("{base}.snapshot.5.5.tmp"));
+    std::fs::create_dir(&a_directory).unwrap();
+
+    crashed.recovers("with temporary files left");
+    let mut expected: Vec<String> = kept.to_vec();
+    expected.push(format!("{base}.snapshot.5.5.tmp"));
+    expected.sort();
+    assert_eq!(names_with(&crashed.dir, ".tmp"), expected);
+
+    let store = crashed.open().unwrap();
+    let late = crashed.dir.join(format!("{base}.snapshot.9.9.tmp"));
+    std::fs::write(&late, b"left").unwrap();
+    assert_eq!(second_process_opens(&crashed.path), "WriterAlive");
+    assert!(late.exists(), "nothing is removed without the lease");
+    drop(store);
+    drop(crashed.open().unwrap());
+    assert!(!late.exists());
+}
+
 /// A set of files no step of the store leaves is refused, and kept.
 #[test]
 fn an_unexplained_file_set_is_refused_and_kept() {
