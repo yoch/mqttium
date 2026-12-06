@@ -1462,24 +1462,9 @@ impl Owner {
             }
             let _ = self.remove_session_at(index)?;
         }
-        let mut removed_route = false;
-        let mut index = 0;
-        while index < self.routes.len() {
-            crate::work::note(crate::work::Work::RetiredRoute, 1);
-            if self.routes.as_slice()[index].target == session {
-                crate::work::note(
-                    crate::work::Work::RetiredRoute,
-                    self.routes.len() - index - 1,
-                );
-                self.routes.as_mut_slice()[index..].rotate_left(1);
-                let _ = self.routes.pop();
-                removed_route = true;
-            } else {
-                index += 1;
-            }
-        }
-        if removed_route {
-            self.rebuild_route_index();
+        // A session without a route leaves the table as it is.
+        if self.routes_by_session.contains_key(&session) {
+            self.remove_routes_of(session);
         }
         let mut slot_indices: alloc::vec::Vec<usize> = self
             .slots_by_session
@@ -1858,8 +1843,7 @@ mod tests {
         let first = submit(&mut owner, 1, b"persistent", SessionExpiry::Never);
         let (old_token, _) = known(&mut owner, &first, opened(1, SessionExpiry::Never));
         owner
-            .routes
-            .try_push(Route {
+            .push_route(Route {
                 topic: bytes(b"kept"),
                 target: SessionId::new(1),
                 target_revision: Revision::new(1),
@@ -2133,8 +2117,7 @@ mod tests {
             (b"c".as_slice(), 3),
         ] {
             owner
-                .routes
-                .try_push(Route {
+                .push_route(Route {
                     topic: bytes(topic),
                     target: SessionId::new(target),
                     target_revision: Revision::new(1),
