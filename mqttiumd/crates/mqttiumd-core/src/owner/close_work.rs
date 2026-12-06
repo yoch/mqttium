@@ -39,7 +39,10 @@ fn bytes(content: &[u8]) -> SharedBytes {
 
 fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
     let outcome = owner.step_checked(input, WHOLE);
-    assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
     let mut sink = Taking(Vec::new());
     let _ = owner.dispatch(&mut sink);
     sink.0.into_iter().map(OwnedEffect::into_parts).collect()
@@ -62,7 +65,11 @@ fn crowded() -> Owner {
     let grant = opening.hand_over().expect("committed");
     let mut authority = OwnerAuthority::from_grant(grant, bound(1)).expect("small");
     let outbox = authority
-        .create_outbox(LogicalOwnerId::new(4), NonZeroUsize::new(8).unwrap(), bound(2))
+        .create_outbox(
+            LogicalOwnerId::new(4),
+            NonZeroUsize::new(8).unwrap(),
+            bound(2),
+        )
         .expect("first box");
     let config = OwnerConfig {
         max_sessions: bound(3),
@@ -150,12 +157,10 @@ fn ack_pending(owner: &mut Owner, raw: u16) {
     let committed = Input::StoreResult {
         effect: *effect,
         operation: command.recipe.operation(),
-        reply: StoreReply::Outcome(StoreOutcome::Committed(
-            CommitFacts::PublicationAdmitted {
-                publication: admit.publication,
-                exchange: admit.source.exchange,
-            },
-        )),
+        reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::PublicationAdmitted {
+            publication: admit.publication,
+            exchange: admit.source.exchange,
+        })),
     };
     let effects = applied(owner, committed);
     assert!(
