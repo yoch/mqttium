@@ -326,6 +326,51 @@ fn a_session_waiting_for_an_unknown_pubrel_ready_answer_reads_nothing() {
 }
 
 /// Without delivery shards, a page of work that does not fit the payload
+/// cache evicts the bytes a session offline holds, and the page, queued
+/// again, is stepped. A's QoS 1 delivery of ten bytes, sent and not
+/// acknowledged, holds ten of the sixteen bytes of the cache, and A goes
+/// offline: no finish will release them. B's page of ten bytes is refused,
+/// A's bytes give way (the store holds them), and B receives its delivery
+/// with no other packet.
+#[test]
+fn a_page_refused_for_the_payload_cache_is_stepped_after_an_eviction() {
+    PAYLOAD_BYTES.with(|bytes| bytes.set(Some(16)));
+    with_runtime(128, |runtime, _| {
+        let (a, mut a_client) = silent(runtime, b"evict-a");
+        let (b, mut b_client) = silent(runtime, b"evict-b");
+        let (publisher, mut publishing) = silent(runtime, b"evict-publisher");
+        for (session, client, topic) in [(a, &mut a_client, b'a'), (b, &mut b_client, b'b')] {
+            runtime
+                .packet(session, 0x82, vec![0, 1, 0, 0, 1, topic, 1])
+                .unwrap();
+            assert_eq!(served_frame(runtime, client).0, 0x90);
+        }
+        let mut publish = |runtime: &mut Runtime<'_>, id: u8, topic: u8| {
+            let body = [&[0, 1, topic, 0, id, 0][..], b"0123456789"].concat();
+            runtime.packet(publisher, 0x32, body).unwrap();
+            assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
+        };
+        publish(runtime, 1, b'a');
+        let (kind, _) = served_frame(runtime, &mut a_client);
+        assert_eq!(kind & 0xf6, 0x32, "A's QoS 1 PUBLISH");
+        runtime.close(a, "test_lost").unwrap();
+        until(runtime, |r| {
+            !r.peers.contains_key(&a) && r.closing_inputs.is_empty() && r.lifecycle_inflight.is_empty()
+        });
+        drop(a_client);
+        publish(runtime, 2, b'b');
+        let read = frames_turning(runtime, &mut b_client, PATIENCE, |read| !read.is_empty());
+        assert_eq!(
+            read.first()
+                .map(|(kind, body)| (*kind & 0xf6, body.last().copied())),
+            Some((0x32, Some(b'9'))),
+            "B's delivery while A is offline: {read:x?}"
+        );
+    });
+    PAYLOAD_BYTES.with(|bytes| bytes.set(None));
+}
+
+/// Without delivery shards, a page of work that does not fit the payload
 /// cache waits for a release, not for the next pass. A's QoS 1 delivery
 /// of ten bytes, sent and not acknowledged, holds ten of the sixteen bytes
 /// of the cache; B's page of ten bytes is refused, and A, connected, has no
