@@ -976,6 +976,10 @@ struct Runtime<'a> {
     last_clock_checkpoint: Instant,
     checkpoint_degraded: bool,
     expiry_timers: BTreeMap<SessionId, ExpiryTimer>,
+    /// The deadlines of `expiry_timers`, earliest first, and the
+    /// boot-time timer armed at the earliest
+    /// (`session_deadlines::SessionDeadlines`).
+    session_deadlines: SessionDeadlines,
     expiry_inputs: Lane,
     last_expiry_inventory: Option<(usize, bool)>,
     owner: Owner,
@@ -1362,44 +1366,42 @@ impl Runtime<'_> {
         }
     }
 
-    /// One keyed wakeup per live detached session, four due inputs per turn.
+    /// One keyed wakeup per live detached session, four due inputs per turn,
+    /// earliest deadline first (`session_deadlines`).
     /// The periodic work scan and socket controls retain their own budgets.
     fn expire_sessions(&mut self) -> Result<(), Failure> {
         self.session_scan_left = false;
+        self.session_deadlines.checkpoint_refused = false;
         if !self.expiry_timers.is_empty() {
             let now = self.session_now()?;
             let mut budget = SESSION_EXPIRY_PER_TURN;
-            for timer in self.expiry_timers.values_mut() {
-                if !timer.queued
-                    && timer
-                        .detached
-                        .deadline
-                        .is_some_and(|deadline| now >= deadline)
-                {
-                    if budget == 0 {
-                        // The next pass queues it: nothing else would
-                        // before the tick.
-                        self.session_scan_left = true;
-                        break;
-                    }
-                    if self.expiry_inputs.len() >= crate::writer::SESSIONS {
-                        return Err(Failure::plain("expiry_input_budget"));
-                    }
-                    self.expiry_inputs.push_back(Input::ExpireSession {
-                        guard: timer.guard,
-                        detached: timer.detached,
-                        now,
-                    });
-                    timer.queued = true;
-                    budget -= 1;
+            while let Some(session) = self.session_deadlines.due(now, &self.expiry_timers) {
+                if budget == 0 {
+                    // The next pass queues it: nothing else would.
+                    self.session_scan_left = true;
+                    break;
                 }
+                if self.expiry_inputs.len() >= crate::writer::SESSIONS {
+                    return Err(Failure::plain("expiry_input_budget"));
+                }
+                self.session_deadlines.taken();
+                let Some(timer) = self.expiry_timers.get_mut(&session) else {
+                    continue;
+                };
+                self.expiry_inputs.push_back(Input::ExpireSession {
+                    guard: timer.guard,
+                    detached: timer.detached,
+                    now,
+                });
+                timer.queued = true;
+                budget -= 1;
             }
         }
         if !self.expiry_timers.is_empty()
             && self
                 .clock_now()
                 .saturating_duration_since(self.last_clock_checkpoint)
-                >= Duration::from_secs(30)
+                >= CHECKPOINT_PERIOD
         {
             if self.clock_checkpoint.is_none() {
                 let reading = self.clock.read().map_err(|e| Failure::plain(e.code()))?;
@@ -1413,7 +1415,9 @@ impl Runtime<'_> {
                         self.progress = self.progress.wrapping_add(1);
                         self.clock_checkpoint = Some((reading, self.clock_now()));
                     }
-                    Err(TrySendError::Full(_)) => {}
+                    // The submission waits for the lane's space signal; the
+                    // degradation below keeps its instant.
+                    Err(TrySendError::Full(_)) => self.session_deadlines.checkpoint_refused = true,
                     Err(TrySendError::Disconnected(_)) => {
                         return Err(Failure::plain("writer_control_disconnected"));
                     }
@@ -1422,7 +1426,7 @@ impl Runtime<'_> {
             if self
                 .clock_now()
                 .saturating_duration_since(self.last_clock_checkpoint)
-                > Duration::from_secs(31)
+                > CHECKPOINT_LATE
                 && !self.checkpoint_degraded
             {
                 self.checkpoint_degraded = true;
@@ -1502,6 +1506,8 @@ impl Runtime<'_> {
         self.dispatch()?;
         self.writer.maybe_periodic_snapshot(now);
         self.settle_peer_deadlines(now);
+        self.session_deadlines
+            .settle(&*self.clock, self.clock_anchor, &self.wake);
         Ok(())
     }
 
@@ -1698,6 +1704,8 @@ impl Runtime<'_> {
         }
         #[cfg(test)]
         self.check_peer_deadlines(now);
+        #[cfg(test)]
+        self.check_session_deadlines(now);
         let until = self.wait_until(now);
         #[cfg(test)]
         if UNCAPPED_IDLE.with(std::cell::Cell::get) {
@@ -1806,26 +1814,92 @@ impl Runtime<'_> {
     }
 
     /// The instant a wait after a pass at `now` ends without a signal: the
-    /// earliest core deadline, and the tick while it applies.
+    /// earliest core deadline, connection deadline, session expiry or
+    /// clock checkpoint, and the tick while it applies.
     fn wait_until(&self, now: Instant) -> Option<Instant> {
-        let due = match (
+        let due = [
             self.timers.values().min().copied(),
             self.peer_deadlines.earliest(),
-        ) {
-            (Some(timer), Some(peer)) => Some(timer.min(peer)),
-            (timer, peer) => timer.or(peer),
-        };
+            self.session_wait_until(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         match (due, self.tick_bound(now)) {
             (Some(due), Some(ticked)) => Some(due.min(ticked)),
             (due, ticked) => due.or(ticked),
         }
     }
 
+    /// The instant a wait after a pass at `now` ends for the detached
+    /// sessions and the durable clock checkpoint: the earliest expiry, on
+    /// the coordinator's clock, and the checkpoint's thresholds.
+    fn session_wait_until(&self, now: Instant) -> Option<Instant> {
+        let expiry = self
+            .session_deadlines
+            .earliest()
+            .and_then(|due| self.expiry_instant(due, now));
+        match (expiry, self.checkpoint_due()) {
+            (Some(expiry), Some(checkpoint)) => Some(expiry.min(checkpoint)),
+            (expiry, checkpoint) => expiry.or(checkpoint),
+        }
+    }
+
+    /// The instant of the coordinator's clock at which the session clock
+    /// reaches the logical instant `due`: `now` when it already has, or
+    /// when it cannot be read (the next pass reports that). The
+    /// coordinator's clock is read before the session clock, so that the
+    /// instant is never later than the one the session clock gives.
+    fn expiry_instant(&self, due: u64, now: Instant) -> Option<Instant> {
+        let at = crate::mono::now();
+        let Ok(logical) = self
+            .clock
+            .read()
+            .map_err(|_| ())
+            .and_then(|reading| logical_now(self.clock_anchor, reading).map_err(|_| ()))
+        else {
+            return Some(now);
+        };
+        if due <= logical {
+            return Some(now);
+        }
+        at.checked_add(Duration::from_nanos(due - logical))
+    }
+
+    /// The instant of the clock checkpoint's next threshold while a
+    /// finite session deadline is held: its submission at 30 s, unless it
+    /// is in flight or waits for room in the writer's control lane (whose
+    /// release signals), and its degradation one nanosecond after 31 s
+    /// until that is recorded. A reply that advances the checkpoint moves
+    /// both.
+    fn checkpoint_due(&self) -> Option<Instant> {
+        if self.expiry_timers.is_empty() {
+            return None;
+        }
+        let submit = (self.clock_checkpoint.is_none()
+            && !self.session_deadlines.checkpoint_refused)
+            .then(|| {
+                peer_deadlines::fire_instant(self.last_clock_checkpoint, CHECKPOINT_PERIOD, false)
+            })
+            .flatten();
+        let degrade = (!self.checkpoint_degraded)
+            .then(|| {
+                peer_deadlines::fire_instant(self.last_clock_checkpoint, CHECKPOINT_LATE, true)
+            })
+            .flatten();
+        match (submit, degrade) {
+            (Some(submit), Some(degrade)) => Some(submit.min(degrade)),
+            (submit, degrade) => submit.or(degrade),
+        }
+    }
+
     /// The bound of a wait for the work only a tick of the clock finds:
     /// the file-polled test controls (1 ms), and the 20 ms tick for the
-    /// obligations no producer announces yet (the expiry scans, the Will
-    /// discovery and barriers, receipt maintenance; the connections'
-    /// deadlines are armed at their instants, `peer_deadlines`). The
+    /// obligations no producer announces yet (the message-expiry scan, the
+    /// Will discovery and barriers, receipt maintenance; the connections'
+    /// deadlines are armed at their instants, `peer_deadlines`, and so are
+    /// the sessions' expiry and the clock checkpoint, `session_deadlines`,
+    /// unless a boot-time timer is missing). The
     /// product always applies the tick; a test that removes it waits until
     /// the earliest live obligation is due (`tick_obligations`), and
     /// without a bound when none is live. The coordinator of the delivery
@@ -1859,12 +1933,15 @@ impl Runtime<'_> {
     /// clock discovers today, each with the instant a pass would act on
     /// it: exact for the scans every pass makes (a Will discovery owed, a
     /// Will barrier's retry, a message-expiry sweep owed, receipt
-    /// maintenance), one tick from `now` for the rest (session expiry, a
-    /// direct store's snapshot), and for a scan already due that the pass
-    /// did not take. Empty when every wait is for an event, a core
-    /// deadline (`Runtime::timers`) or a connection's deadline
+    /// maintenance), one tick from `now` for the rest (a direct store's
+    /// snapshot, a session's expiry while no boot-time timer is armed for
+    /// a clock a suspend advances), and for a scan already due that the
+    /// pass did not take. Empty when every wait is for an event, a core
+    /// deadline (`Runtime::timers`), a connection's deadline
     /// (`Runtime::peer_deadlines`, checked against a scan of every
-    /// connection by `check_peer_deadlines`). Left out: the counters
+    /// connection by `check_peer_deadlines`), a session's expiry or a
+    /// clock checkpoint's threshold (`Runtime::session_deadlines`, checked
+    /// by `check_session_deadlines`). Left out: the counters
     /// summary (`COUNTERS_INTERVAL`, a record), and the message clock's
     /// refresh (read before the step that needs it).
     #[cfg(test)]
@@ -1872,7 +1949,9 @@ impl Runtime<'_> {
         let tick = now + IDLE_TICK;
         let scan = |at: Instant| if at > now { at } else { tick };
         let mut live = Vec::new();
-        if !self.expiry_timers.is_empty() {
+        // A session deadline owed on a clock that a suspend advances,
+        // with no boot-time timer armed for it.
+        if self.session_deadlines.needs_tick(&*self.clock) {
             live.push(("session_expiry", tick));
         }
         // A sweep in flight or a page to apply waits for an answer or an
@@ -1918,6 +1997,77 @@ impl Runtime<'_> {
             live.push(("direct_snapshot", tick));
         }
         live
+    }
+
+    /// The oracle of the sessions' deadline index and of the checkpoint's
+    /// selector, at a point where the coordinator is about to wait after a
+    /// pass at `now` (tests). Independently of the index, every expiry
+    /// timer is read against the session clock as the scan of every timer
+    /// read it (`session_now`), and the checkpoint's age as
+    /// `expire_sessions` checks it. The wait the index gives must end no
+    /// later than each finite deadline still to come (none missing), and
+    /// may be at or before `now` only when a session or a checkpoint
+    /// threshold is due (a genuinely idle broker does not wait zero).
+    #[cfg(test)]
+    pub(super) fn check_session_deadlines(&self, now: Instant) {
+        let until = self.session_wait_until(now);
+        let Ok(logical) = self.session_now() else {
+            return;
+        };
+        // Read after the session clock: no earlier than the instant the
+        // index projects.
+        let at = crate::mono::now();
+        let mut due = false;
+        let mut owed: Vec<(String, Instant)> = Vec::new();
+        for (session, timer) in &self.expiry_timers {
+            let Some(deadline) = timer.detached.deadline.filter(|_| !timer.queued) else {
+                continue;
+            };
+            if logical >= deadline {
+                due = true;
+            } else if let Some(instant) = at.checked_add(Duration::from_nanos(deadline - logical)) {
+                owed.push((format!("session {}", session.get()), instant));
+            }
+        }
+        if !self.expiry_timers.is_empty() {
+            let age = now.saturating_duration_since(self.last_clock_checkpoint);
+            if self.clock_checkpoint.is_none() && !self.session_deadlines.checkpoint_refused {
+                if age >= Duration::from_secs(30) {
+                    due = true;
+                } else {
+                    owed.push((
+                        "the checkpoint".to_owned(),
+                        self.last_clock_checkpoint + Duration::from_secs(30),
+                    ));
+                }
+            }
+            if !self.checkpoint_degraded {
+                if age > Duration::from_secs(31) {
+                    due = true;
+                } else {
+                    owed.push((
+                        "the checkpoint's degradation".to_owned(),
+                        self.last_clock_checkpoint
+                            + Duration::from_secs(31)
+                            + Duration::from_nanos(1),
+                    ));
+                }
+            }
+        }
+        for (what, instant) in owed {
+            assert!(
+                until.is_some_and(|until| until <= instant),
+                "{what} owes a deadline in {:?} that the index waits for at {:?}",
+                instant.saturating_duration_since(now),
+                until.map(|until| until.saturating_duration_since(now)),
+            );
+        }
+        if let Some(until) = until {
+            assert!(
+                until > now || due,
+                "no session or checkpoint is due, yet the index would wait zero"
+            );
+        }
     }
 
     /// The oracle of the connections' deadline index, at a point where the
@@ -2090,6 +2240,8 @@ impl Runtime<'_> {
     pub(super) fn idle_wait_at(&self, now: Instant) -> Duration {
         #[cfg(test)]
         self.check_peer_deadlines(now);
+        #[cfg(test)]
+        self.check_session_deadlines(now);
         self.wait_until(now)
             .map_or(Duration::MAX, |until| until.saturating_duration_since(now))
     }
@@ -3173,7 +3325,7 @@ impl Runtime<'_> {
                         })?;
                     }
                 }
-                self.expiry_timers.remove(&session);
+                self.forget_expiry(session);
 
                 let mut fields = json!({
                     "operation": operation(changed_by),
@@ -3206,19 +3358,17 @@ impl Runtime<'_> {
                 value.expiry = expiry;
                 value.detached = Some(Box::new(detached));
                 if detached.deadline.is_some() {
-                    self.expiry_timers.insert(
+                    let opened_by = value.opened_by;
+                    self.arm_expiry(
                         session,
                         ExpiryTimer {
-                            guard: SessionGuard {
-                                session,
-                                opened_by: value.opened_by,
-                            },
+                            guard: SessionGuard { session, opened_by },
                             detached,
                             queued: false,
                         },
                     );
                 } else {
-                    self.expiry_timers.remove(&session);
+                    self.forget_expiry(session);
                 }
             }
         }
@@ -3409,9 +3559,26 @@ impl Runtime<'_> {
         }
     }
 
+    /// Holds the expiry timer of a detached session and its deadline.
+    fn arm_expiry(&mut self, session: SessionId, timer: ExpiryTimer) {
+        let due = timer.detached.deadline;
+        self.expiry_timers.insert(session, timer);
+        if let Some(due) = due {
+            self.session_deadlines
+                .arm(session, due, &self.expiry_timers);
+        }
+    }
+
+    /// Drops the expiry timer of `session`, if any, and its deadline.
+    fn forget_expiry(&mut self, session: SessionId) {
+        if self.expiry_timers.remove(&session).is_some() {
+            self.session_deadlines.prune(&self.expiry_timers);
+        }
+    }
+
     fn retire_session(&mut self, retired: SessionId) -> Result<(), Failure> {
         self.bindings_dirty = true;
-        self.expiry_timers.remove(&retired);
+        self.forget_expiry(retired);
         self.expiry_inputs
             .retain(|i| !matches!(i, Input::ExpireSession {guard,..} if guard.session == retired));
         self.session_cardinality_dirty = true;
@@ -8851,12 +9018,14 @@ fn nz(v: u32) -> NonZeroU32 {
 
 mod lane;
 mod peer_deadlines;
+mod session_deadlines;
 mod sink;
 mod start;
 use lane::Lane;
 #[cfg(test)]
 use peer_deadlines::PeerDeadline;
 use peer_deadlines::PeerDeadlines;
+use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 pub use start::run;
 
 #[cfg(all(test, not(loom)))]

@@ -34,6 +34,13 @@ pub(crate) fn since(earlier: Instant) -> Duration {
     now().saturating_duration_since(earlier)
 }
 
+/// Whether this thread's clock is frozen (tests): its time is the test's,
+/// and no host timer measures it.
+#[cfg(test)]
+pub(crate) fn frozen() -> bool {
+    VIRTUAL.with(|clock| clock.get().is_some())
+}
+
 #[cfg(test)]
 thread_local! {
     /// The frozen instant of this thread, if a test froze one.

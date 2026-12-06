@@ -1615,6 +1615,7 @@ pub(super) fn runtime_on_boot<'a>(
         clock_checkpoint: None,
         last_clock_checkpoint: crate::mono::now(),
         checkpoint_degraded: false,
+        session_deadlines: SessionDeadlines::restored(&expiry_timers),
         expiry_timers,
         expiry_inputs: Lane::default(),
         last_expiry_inventory: None,

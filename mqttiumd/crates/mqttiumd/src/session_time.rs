@@ -57,6 +57,13 @@ pub trait SessionClock: Send + Sync {
     fn fixed_domain(&self) -> Option<[u8; 32]> {
         None
     }
+
+    /// Whether the readings are `CLOCK_BOOTTIME` of this host, whatever
+    /// identity their domain has across runs: a timer of that clock
+    /// (`timerfd`) then expires at a reading's tick, suspend included.
+    fn reads_boottime(&self) -> bool {
+        false
+    }
 }
 
 pub struct SystemClock {
@@ -89,6 +96,18 @@ impl SystemClock {
     pub fn origin_is_recognized(&self) -> bool {
         self.origin_status == "boottime_origin_recognized"
     }
+
+    /// The clock of a host whose origin is not recognized: a fresh process
+    /// domain over the same `CLOCK_BOOTTIME` (tests).
+    #[cfg(test)]
+    pub(crate) fn unrecognized_for_test() -> Self {
+        let mut domain = [0x77; 32];
+        domain[28..].copy_from_slice(&PROCESS_DOMAIN);
+        Self {
+            domain,
+            origin_status: "boottime_namespace_mismatch",
+        }
+    }
 }
 impl SessionClock for SystemClock {
     fn origin_status(&self) -> &'static str {
@@ -98,6 +117,10 @@ impl SessionClock for SystemClock {
     #[inline]
     fn fixed_domain(&self) -> Option<[u8; 32]> {
         Some(self.domain)
+    }
+
+    fn reads_boottime(&self) -> bool {
+        true
     }
 
     fn read(&self) -> Result<SessionClockReading, TimeError> {
