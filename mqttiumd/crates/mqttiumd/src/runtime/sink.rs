@@ -28,15 +28,8 @@ impl Sink<'_, '_> {
         if self.inputs.total() + pending < WRITER_INPUTS {
             return true;
         }
-        let queued = *self.queued_writer_replies.get_or_insert_with(|| {
-            self.inputs
-                .all()
-                .filter(|input| {
-                    Runtime::writer_input(input) && !matches!(input, Input::WorkPage { .. })
-                })
-                .count()
-        });
-        queued + pending < WRITER_INPUTS
+        // The answers the lane holds, pages left out: its counter.
+        self.inputs.replies() + pending < WRITER_INPUTS
     }
 }
 fn recipe_touches_routes(recipe: &Recipe) -> bool {
@@ -602,9 +595,6 @@ impl EffectSink for Sink<'_, '_> {
                         operation: operation_id,
                         reply,
                     });
-                    if let Some(count) = self.queued_writer_replies.as_mut() {
-                        *count += 1;
-                    }
                     if let Some((command_kind, details)) = submitted_meta
                         && self
                             .events
@@ -644,9 +634,6 @@ impl EffectSink for Sink<'_, '_> {
                             #[cfg(feature = "test-hooks")]
                             if let Some(input) = early_finish {
                                 self.inputs.push_back(input);
-                                if let Some(count) = self.queued_writer_replies.as_mut() {
-                                    *count += 1;
-                                }
                             }
                             if let Some((command_kind, details)) = submitted_meta
                                 && self
