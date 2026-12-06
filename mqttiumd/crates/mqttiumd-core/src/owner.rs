@@ -802,6 +802,16 @@ impl Slot {
         }
     }
 
+    /// The connection whose close ends this exchange: the one its PUBACK
+    /// awaits a write on, or the one whose PUBLISH its held answer follows.
+    fn closed_by(&self) -> Option<ConnectionGeneration> {
+        match self.state {
+            SlotState::AckPending { connection, .. } => Some(connection.generation),
+            SlotState::AnswerHeld { .. } => self.publish_origin.map(|(origin, _)| origin),
+            _ => None,
+        }
+    }
+
     fn in_flight(&self) -> Option<&InFlight> {
         match &self.state {
             SlotState::AdmissionPending(in_flight) | SlotState::ReleasePending(in_flight) => {
@@ -1229,6 +1239,10 @@ pub struct Owner {
     slot_by_deadline: SeqMap<DeadlineToken, usize>,
     slot_by_effect: ScopedSeqMap<EffectId, usize>,
     slots_by_session: FlatMap<SessionId, UnorderedIndexSet>,
+    /// The exchanges the close of a connection generation ends: those whose
+    /// PUBACK awaits its write on it, and those whose answer is held after
+    /// a PUBLISH it received. In slot order, the order a close ends them.
+    slots_by_closing: FlatMap<ConnectionGeneration, SmallIndexSet>,
     held_answers: usize,
     /// Total slots currently in `AdmissionPending` or `AnswerHeld`.
     unanswered_slots: usize,
@@ -1494,6 +1508,7 @@ impl Owner {
             slot_by_deadline: SeqMap::new(),
             slot_by_effect: ScopedSeqMap::with_scope((id.epoch(), id.owner())),
             slots_by_session: FlatMap::new(),
+            slots_by_closing: FlatMap::new(),
             held_answers: 0,
             unanswered_slots: 0,
             pending_admissions: 0,
@@ -1978,7 +1993,28 @@ impl Owner {
             })
     }
 
+    /// Enters the slot at `index` under the connection whose close ends it.
+    fn index_closing(&mut self, index: usize) {
+        if let Some(generation) = self.slots.get(index).and_then(Slot::closed_by) {
+            self.slots_by_closing
+                .get_or_insert_default(generation)
+                .insert(index);
+        }
+    }
+
+    fn unindex_closing(&mut self, index: usize) {
+        if let Some(generation) = self.slots.get(index).and_then(Slot::closed_by)
+            && let Some(set) = self.slots_by_closing.get_mut(&generation)
+        {
+            set.remove(&index);
+            if set.is_empty() {
+                self.slots_by_closing.remove(&generation);
+            }
+        }
+    }
+
     fn index_slot_state(&mut self, index: usize) {
+        self.index_closing(index);
         let slot = &self.slots[index];
         let session = slot.session;
         let packet_id = slot.packet_id;
@@ -2022,6 +2058,7 @@ impl Owner {
     }
 
     fn unindex_slot_state(&mut self, index: usize) {
+        self.unindex_closing(index);
         let slot = &self.slots[index];
         let session = slot.session;
         let packet_id = slot.packet_id;
@@ -4993,11 +5030,14 @@ impl Owner {
                 slot,
                 publish_origin,
             } => {
+                // A held answer follows the PUBLISH received last.
+                self.unindex_closing(slot);
                 let held = self.slots.get_mut(slot).ok_or(STALE)?;
                 held.publish_origin = Some(publish_origin);
                 if held.place_origin.map(|(origin, _)| origin) != Some(publish_origin.0) {
                     held.place_origin = Some(publish_origin);
                 }
+                self.index_closing(slot);
             }
             Change::AckReady {
                 slot,
@@ -5221,62 +5261,77 @@ impl Owner {
         self.remember_finished(finished)
     }
 
+    /// Ends the exchanges the close of `connection` ends, in slot order:
+    /// a held answer goes where it would have taken the exchange, and a
+    /// PUBACK not yet written is dropped. Only the slots indexed under the
+    /// generation are examined; none is examined, and nothing allocated,
+    /// for a connection that has none.
     fn finish_closed_acks(&mut self, connection: ConnectionGeneration) -> Result<(), CoreFault> {
-        // Check only the session's slots when bound; fall back to scanning
-        // slots only if the generation is already unbound.
-        let candidates: alloc::vec::Vec<usize> =
-            if let Some(session_idx) = self.session_of(connection) {
-                let sid = self.sessions.as_slice()[session_idx].id;
-                let mut indices: alloc::vec::Vec<usize> = self
-                    .slots_by_session
-                    .get(&sid)
-                    .map(|set| set.iter().collect())
-                    .unwrap_or_default();
-                // The index is unordered; slots are freed in index order
-                // (review D1), as the scan below does.
-                indices.sort_unstable();
-                indices
-            } else {
-                self.slots.iter().map(|(i, _)| i).collect()
-            };
-        for index in candidates {
-            crate::work::note(crate::work::Work::ClosedSlot, 1);
-            let Some(held) = self.slots.get(index) else {
-                continue;
-            };
-            match held.state {
-                SlotState::AnswerHeld { frame, .. }
-                    if held
-                        .publish_origin
-                        .is_some_and(|(origin, _)| origin == connection) =>
-                {
-                    if matches!(
-                        frame,
-                        OutboundFrame::Pubrec {
-                            reason: AckReason::Success,
-                            ..
-                        }
-                    ) {
-                        self.await_pubrel(index)?;
-                    } else {
-                        self.end_held(index)?;
-                    }
+        let Some(candidates) = self.slots_by_closing.remove(&connection) else {
+            return Ok(());
+        };
+        // A bound connection ends the exchanges of its own session only.
+        let session = self
+            .session_of(connection)
+            .map(|index| self.sessions.as_slice()[index].id);
+        for (done, index) in candidates.iter().enumerate() {
+            if let Err(fault) = self.finish_closed_ack(connection, session, index) {
+                // The exchanges not reached stay indexed as they are.
+                for later in candidates.iter().skip(done) {
+                    self.index_closing(later);
                 }
-                SlotState::AckPending {
-                    connection: key, ..
-                } if key.generation == connection => {
-                    let lease = held.lease;
-                    if held.admission.is_none() {
-                        return Err(CoreFault::StalePlan);
-                    }
-                    if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
-                        return Err(CoreFault::StalePlan);
-                    }
-                    let finished = self.remove_slot_at(index)?.ok_or(CoreFault::StalePlan)?;
-                    self.remember_finished(finished)?;
-                }
-                _ => {}
+                return Err(fault);
             }
+        }
+        Ok(())
+    }
+
+    fn finish_closed_ack(
+        &mut self,
+        connection: ConnectionGeneration,
+        session: Option<SessionId>,
+        index: usize,
+    ) -> Result<(), CoreFault> {
+        crate::work::note(crate::work::Work::ClosedSlot, 1);
+        let Some(held) = self.slots.get(index) else {
+            return Ok(());
+        };
+        if session.is_some_and(|session| held.session != session) {
+            self.index_closing(index);
+            return Ok(());
+        }
+        match held.state {
+            SlotState::AnswerHeld { frame, .. }
+                if held
+                    .publish_origin
+                    .is_some_and(|(origin, _)| origin == connection) =>
+            {
+                if matches!(
+                    frame,
+                    OutboundFrame::Pubrec {
+                        reason: AckReason::Success,
+                        ..
+                    }
+                ) {
+                    self.await_pubrel(index)?;
+                } else {
+                    self.end_held(index)?;
+                }
+            }
+            SlotState::AckPending {
+                connection: key, ..
+            } if key.generation == connection => {
+                let lease = held.lease;
+                if held.admission.is_none() {
+                    return Err(CoreFault::StalePlan);
+                }
+                if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
+                    return Err(CoreFault::StalePlan);
+                }
+                let finished = self.remove_slot_at(index)?.ok_or(CoreFault::StalePlan)?;
+                self.remember_finished(finished)?;
+            }
+            _ => {}
         }
         Ok(())
     }
