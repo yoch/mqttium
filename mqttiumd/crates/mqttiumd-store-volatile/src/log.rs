@@ -1129,6 +1129,9 @@ impl LogStore {
         if self.rotation.is_some() {
             self.advance_rotation(true)?;
         }
+        if self.repair.is_some() {
+            self.repair_now()?;
+        }
         if self.store.revision > self.wal_base_rev {
             self.start_rotation()?;
             if self.rotation.is_some() {
@@ -1547,19 +1550,33 @@ impl LogStore {
             .map_err(OpenError::WriterLock)?;
         let renamed = std::fs::rename(&self.next_path, &self.wal_path)
             .and_then(|()| self.points.pass(RotationPoint::PromotedRenamed));
-        if let Err(error) = renamed {
-            if names(&self.wal_path, rotation.next_id) && names_nothing(&self.next_path) {
-                // The rename took effect.
-            } else if names(&self.next_path, rotation.next_id) {
-                return Err(OpenError::WriterLock(error));
-            } else {
-                self.stalled = true;
-                return Err(OpenError::Corrupt);
-            }
+        // Reconciled by identity whatever the rename reported: a success is
+        // no proof that `.mlog` names the file appended to.
+        if names(&self.wal_path, rotation.next_id) && names_nothing(&self.next_path) {
+            // The rename took effect.
+        } else if names(&self.next_path, rotation.next_id) {
+            // Not done: attempted again later.
+            return Err(OpenError::WriterLock(renamed.err().unwrap_or_else(|| {
+                std::io::Error::other("log_promotion_not_done")
+            })));
+        } else if renamed.is_ok() {
+            // Reported done, but `.mlog` does not name the file appended
+            // to (or its identity cannot be read): the frames since `R1`
+            // may lie in a file no name leads to. The whole state is
+            // checkpointed and a fresh log rooted there (`repair_now`),
+            // before any other frame is written.
+            self.compact_at = self.checkpoint_bytes;
+            self.repair = Some(Repair::Checkpoint);
+            return Ok(());
+        } else {
+            self.stalled = true;
+            return Err(OpenError::Corrupt);
         }
         self.compact_at = self.checkpoint_bytes;
-        // The checkpoint is durable and both names lead to the same suffix:
-        // a failed sync here only delays the next step.
+        // The checkpoint is durable. A failed sync here leaves the directory
+        // sync due: no frame is written, so none acknowledged, until it
+        // succeeds (`settle_directory`), since the frames appended from now
+        // on must be reachable by the durable name `.mlog`.
         self.dir_sync_due |= self.points.pass(RotationPoint::PromotedDirSync).is_err()
             || sync_parent_dir(&self.wal_path).is_err();
         Ok(())
@@ -1634,6 +1651,9 @@ impl LogStore {
             let before = self.rotation_phase();
             let started = Instant::now();
             let _ = self.advance_rotation(false);
+            if self.repair.is_some() {
+                let _ = self.repair_now();
+            }
             if self.rotation_phase() != before {
                 let s = &mut self.stats;
                 record(
@@ -1715,7 +1735,9 @@ impl LogStore {
         self.encode_buf[tag_pos..tag_pos + FOOTER_TAG_LEN].copy_from_slice(&tag);
         let frame_len = self.encode_buf.len() as u64;
         let needed_end = prev_len.saturating_add(frame_len);
-        if self.rotation.is_some() && !self.within_cap(needed_end) {
+        // Completing the rotation at the cap can leave a repair due: the
+        // frame, prepared for the file before it, is not written.
+        if self.rotation.is_some() && (!self.within_cap(needed_end) || self.repair.is_some()) {
             self.encode_buf.clear();
             return Err(());
         }
