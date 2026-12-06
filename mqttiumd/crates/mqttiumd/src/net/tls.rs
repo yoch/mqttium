@@ -656,11 +656,18 @@ impl Task {
         ))
     }
 
+    /// One attempt at the output: the control records, or the next
+    /// ciphertext of a sealed frame. A cancellation is checked before each
+    /// attempt, as the turn checks it before its first: an interrupted
+    /// attempt is followed by another in the same burst.
     fn output_turn(
         &mut self,
         output: &mut Option<Box<Encoded>>,
         scratch: &mut ReactorScratch,
     ) -> Result<bool, &'static str> {
+        if self.core.is_cancelled() {
+            return Err("cancelled");
+        }
         if output.is_none() {
             let (next, advanced) = self.next_write(scratch)?;
             *output = next;
