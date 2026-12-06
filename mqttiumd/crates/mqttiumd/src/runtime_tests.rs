@@ -4984,6 +4984,44 @@ fn counters_records(directory: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// A count made between a drain's clear of `dirty` and its takes is
+/// written by that drain, and its announcement owes one more summary:
+/// that one finds nothing, writes no record, and nothing is owed after it.
+#[test]
+#[cfg(not(loom))]
+fn a_count_taken_by_the_drain_it_raced_owes_one_empty_summary() {
+    with_runtime(128, |runtime, directory| {
+        let producer = runtime.events.at_level_for_test(crate::events::Level::Ops);
+        producer.tally("frame_written");
+        let start = Instant::now();
+        runtime.turn_at(start).unwrap();
+        let due = start + COUNTERS_INTERVAL;
+        assert_eq!(runtime.counters_due, Some(due));
+        let racing = producer.clone();
+        crate::events::BETWEEN_CLEAR_AND_TAKES.with(|seam| {
+            *seam.borrow_mut() = Some(Box::new(move || racing.tally("frame_queued")));
+        });
+        runtime.turn_at(due).unwrap();
+        assert_eq!(
+            counters_records(directory),
+            [serde_json::json!({"frame_queued": "1", "frame_written": "1"})],
+            "the drain takes the count that raced it"
+        );
+        assert_eq!(
+            runtime.counters_due,
+            Some(due + COUNTERS_INTERVAL),
+            "the race's announcement owes one more summary"
+        );
+        runtime.turn_at(due + COUNTERS_INTERVAL).unwrap();
+        assert_eq!(
+            counters_records(directory).len(),
+            1,
+            "an empty summary written"
+        );
+        assert_eq!(runtime.counters_due, None, "owed after the empty summary");
+    });
+}
+
 /// The single-owner wait, without the idle tick: an idle runtime owes no
 /// counters summary and waits without bound; a count made by another
 /// thread signals the owner; the next pass owes the summary one interval
