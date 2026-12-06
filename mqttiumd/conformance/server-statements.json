@@ -4759,7 +4759,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Completions: `refusal-0x80-connack-closes` (same test): the session-open refusal 0x80 (Will table full), its CONNACK written and suppressed by Maximum Packet Size 4, each followed by the close within 1 s, diff mutant `MQTT-3.2.2-7-0x80-kept-open.mutant`; `unemitted-disconnect-closes` (`src/runtime_tests/unemitted_refusal.rs`): an established peer whose output queue is full gets a malformed SUBSCRIBE, its DISCONNECT 0x81 is not queued and the runtime closes the connection in that pass, diff mutant `MQTT-4.13.2-1-unemitted-kept-open.mutant`. On the wire a peer whose output is stuck is closed by the 250 ms write timeout. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT with Will QoS 2 gets CONNACK 0x9B, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
       },
       {

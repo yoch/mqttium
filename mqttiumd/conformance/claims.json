@@ -7748,13 +7748,15 @@
       },
       "mutant_does": "A connected peer whose refusal DISCONNECT cannot be queued (its output full) stays open",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:L15-CLAIMS2"
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS3"
       },
-      "finding": "A broker that sets retire_code and leaves the transport open passes. The witness establishes an open connection, a full queue and an unqueued DISCONNECT, but reads only the peer-table state after refusal. Keep the queue guards and the original sender alive. Use the existing client socket to require passive EOF/reset under a deadline, before teardown, with no further client packet. runtime_tests/unemitted_refusal.rs:49,79,97, runtime.rs:3752,3771.",
-      "fixed": {
-        "at": "6ff96a6f",
-        "excludes": "Excludes leaving the transport open when the refusal DISCONNECT (0x81) of a connected MQTT 5.0 peer finds its output full and is never queued: with the full output and the original sender kept and no further packet from the client, the client's end of the socket reads no byte and then EOF or reset, before the teardown."
+      "excludes": "Excludes leaving an established MQTT 5.0 transport open when a malformed SUBSCRIBE calls for DISCONNECT 0x81 and the full output queue prevents its emission.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "23a3c93b",
+        "witness": "daa5c612c87b556e560cbf7488b36b2de9393d2cdb0ce9e43b2e132a13b2a199",
+        "mutant": "f55d3529927a793170e4d9748f20045c03a383190186eeae87e6a66691cec94f"
       }
     },
     {
