@@ -116,6 +116,12 @@ use codec::{
 
 pub use group::{GroupRefused, MAX_GROUP};
 
+/// Upper bound on entries kept in each per-origin cache (`frontiers`,
+/// `origin_max_op`, `witnesses`). Bounding prevents unbounded memory growth
+/// when absent commands probe many distinct owners in an uncollected closed
+/// epoch while keeping live origins warm.
+pub(crate) const MAX_ORIGIN_CACHE_ENTRIES: usize = 256;
+
 /// Connection-local derived caches, strictly invalidated whenever SQLite's
 /// `PRAGMA data_version` changes (any commit by another connection) or when
 /// this store retires receipts or alters sessions. Freshly opened stores always
@@ -162,6 +168,60 @@ impl StoreCaches {
     pub(crate) fn clear_after_uncertain_commit(&mut self) {
         self.clear_receipt_caches();
         self.active_sessions.clear();
+    }
+
+    pub(crate) fn insert_frontier(
+        &mut self,
+        origin: ReceiptOrigin,
+        value: Option<ReceiptClosure>,
+    ) {
+        if self.frontiers.contains_key(&origin) {
+            self.frontiers.insert(origin, value);
+            return;
+        }
+        if self.frontiers.len() >= MAX_ORIGIN_CACHE_ENTRIES {
+            self.frontiers.retain(|_, v| v.is_some());
+            if self.frontiers.len() >= MAX_ORIGIN_CACHE_ENTRIES {
+                if value.is_none() {
+                    return;
+                }
+                let _ = self.frontiers.pop_first();
+            }
+        }
+        self.frontiers.insert(origin, value);
+    }
+
+    pub(crate) fn insert_origin_max_op(&mut self, origin: ReceiptOrigin, value: Option<u64>) {
+        if self.origin_max_op.contains_key(&origin) {
+            self.origin_max_op.insert(origin, value);
+            return;
+        }
+        if self.origin_max_op.len() >= MAX_ORIGIN_CACHE_ENTRIES {
+            self.origin_max_op.retain(|_, v| v.is_some());
+            if self.origin_max_op.len() >= MAX_ORIGIN_CACHE_ENTRIES {
+                if value.is_none() {
+                    return;
+                }
+                let _ = self.origin_max_op.pop_first();
+            }
+        }
+        self.origin_max_op.insert(origin, value);
+    }
+
+    pub(crate) fn insert_witness(
+        &mut self,
+        origin: ReceiptOrigin,
+        value: retained::OriginWitness,
+    ) -> &mut retained::OriginWitness {
+        if !self.witnesses.contains_key(&origin)
+            && self.witnesses.len() >= MAX_ORIGIN_CACHE_ENTRIES
+        {
+            let _ = self.witnesses.pop_first();
+        }
+        self.witnesses.insert(origin, value);
+        self.witnesses
+            .get_mut(&origin)
+            .expect("witness just inserted")
     }
 }
 
@@ -951,12 +1011,12 @@ fn operation_might_exist(
     operation: OperationId,
 ) -> Result<bool, Fault> {
     let origin = ReceiptOrigin::of(operation);
-    let base = match caches.origin_max_op.entry(origin) {
-        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            let loaded = load_origin_max_op(conn, origin)?;
-            *entry.insert(loaded)
-        }
+    let base = if let Some(&cached) = caches.origin_max_op.get(&origin) {
+        cached
+    } else {
+        let loaded = load_origin_max_op(conn, origin)?;
+        caches.insert_origin_max_op(origin, loaded);
+        loaded
     };
     let staged = delta.max_op_for(origin);
     let known_max = match (base, staged) {

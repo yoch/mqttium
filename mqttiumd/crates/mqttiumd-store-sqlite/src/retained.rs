@@ -339,13 +339,15 @@ pub(super) fn identity_was_used(
     {
         return Ok(true);
     }
-    let witness = match caches.witnesses.entry(origin) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(OriginWitness::load(conn, meta, origin)?)
-        }
+    let witness_hit = if let Some(existing) = caches.witnesses.get(&origin) {
+        existing.matches(origin, first, last, payload)
+    } else {
+        let loaded = OriginWitness::load(conn, meta, origin)?;
+        caches
+            .insert_witness(origin, loaded)
+            .matches(origin, first, last, payload)
     };
-    if witness.matches(origin, first, last, payload) {
+    if witness_hit {
         return Ok(true);
     }
     for &(staged_origin, stored) in &delta.witnesses {
@@ -408,13 +410,15 @@ pub(super) fn single_identity_was_used(
     )? {
         return Ok(true);
     }
-    let witness = match caches.witnesses.entry(origin) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(OriginWitness::load(conn, meta, origin)?)
-        }
+    let witness_hit = if let Some(existing) = caches.witnesses.get(&origin) {
+        existing.matches(origin, publication, publication, Some(payload))
+    } else {
+        let loaded = OriginWitness::load(conn, meta, origin)?;
+        caches
+            .insert_witness(origin, loaded)
+            .matches(origin, publication, publication, Some(payload))
     };
-    if witness.matches(origin, publication, publication, Some(payload)) {
+    if witness_hit {
         return Ok(true);
     }
     for &(staged_origin, stored) in &delta.witnesses {

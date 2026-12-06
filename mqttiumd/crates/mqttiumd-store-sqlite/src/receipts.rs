@@ -81,7 +81,7 @@ pub(crate) fn frontier_cached(
         return Ok(cached);
     }
     let loaded = frontier(conn, meta, origin)?;
-    caches.frontiers.insert(origin, loaded);
+    caches.insert_frontier(origin, loaded);
     Ok(loaded)
 }
 
