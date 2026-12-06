@@ -22,6 +22,12 @@
 //! at the earliest deadline (none could be created or armed, or the
 //! reading that converts the deadline failed) keeps the coordinator's
 //! tick while a deadline is owed.
+//!
+//! The same timer is armed at the earliest expiry of a row of a work page
+//! parked for the payload cache (`Runtime::arm_parked_page_expiry`), a
+//! reading of the session clock, when it comes first: one timer for the
+//! earlier of both, so that a page waiting for its row's expiry is taken
+//! up after a suspend too, with no detached session.
 use super::{ExpiryTimer, SessionId};
 use crate::net::ReactorScratch;
 use crate::net::reactor::{Driven, Link, Reactors, Turn};
@@ -94,7 +100,34 @@ pub(super) struct SessionDeadlines {
     /// of room in the writer's control lane: its submission waits for the
     /// lane's space signal, not for an instant. Cleared by each pass.
     pub(super) checkpoint_refused: bool,
+    /// The earliest expiry of an unclaimed row of a parked page, on the
+    /// session clock, in the domain the owner last judged.
+    page: Option<SessionClockReading>,
     boot: Boot,
+}
+
+/// What the boot-time timer is armed for: the earliest session deadline,
+/// a logical instant, and the earliest expiry of a parked page's row.
+type Owed = (Option<u64>, Option<SessionClockReading>);
+
+/// The boot-time tick at which the earlier of `owed` falls due, from a
+/// reading of the clock under `anchor`: a row's expiry of another domain
+/// than the reading's is due at the reading (the change of domain is what
+/// takes the page up). `None` when the session deadline does not convert
+/// (`boot_target`) or nothing is owed.
+fn boot_tick(owed: Owed, anchor: SessionClockAnchor, reading: SessionClockReading) -> Option<u64> {
+    let session = match owed.0 {
+        Some(due) => Some(boot_target(due, anchor, reading)?),
+        None => None,
+    };
+    let page = owed.1.map(|page| {
+        if page.domain == reading.domain {
+            page.tick
+        } else {
+            reading.tick
+        }
+    });
+    session.into_iter().chain(page).min()
 }
 
 /// The boot-time timer of the coordinator.
@@ -160,6 +193,23 @@ impl SessionDeadlines {
         }
     }
 
+    /// Holds the earliest expiry of a parked page's row, or none.
+    pub(super) fn set_page_expiry(&mut self, page: Option<SessionClockReading>) {
+        self.page = page;
+    }
+
+    /// The earliest expiry of a parked page's row held.
+    #[inline]
+    pub(super) fn page_expiry(&self) -> Option<SessionClockReading> {
+        self.page
+    }
+
+    /// What the boot-time timer is owed now.
+    #[inline]
+    fn owed(&self) -> Owed {
+        (self.earliest(), self.page)
+    }
+
     /// The earliest deadline owed, a logical instant.
     #[inline]
     pub(super) fn earliest(&self) -> Option<u64> {
@@ -185,26 +235,26 @@ impl SessionDeadlines {
         self.heap.pop();
     }
 
-    /// Arms the boot-time timer at the earliest deadline, if it changed
-    /// since it was last armed, or disarms it when none is owed. Opens
-    /// the timer on the process's reactors the first time a deadline is
-    /// held on a clock that reads `CLOCK_BOOTTIME`; `wake` is signalled
-    /// when it fires.
+    /// Arms the boot-time timer at the earliest deadline or parked page's
+    /// expiry, if either changed since it was last armed, or disarms it
+    /// when none is owed. Opens the timer on the process's reactors the
+    /// first time one is held on a clock that reads `CLOCK_BOOTTIME`;
+    /// `wake` is signalled when it fires.
     pub(super) fn settle(
         &mut self,
         clock: &dyn SessionClock,
         anchor: SessionClockAnchor,
         wake: &Wake,
     ) {
-        let earliest = self.earliest();
+        let owed = self.owed();
         if let Boot::Open(timer) = &self.boot
-            && timer.armed == Some(earliest)
+            && timer.armed == Some(owed)
             && !timer.shared.ended.load(Ordering::Acquire)
         {
             return;
         }
         if matches!(self.boot, Boot::Unopened) {
-            if earliest.is_none() {
+            if owed == (None, None) {
                 return;
             }
             self.boot = if boot_timed(clock)
@@ -222,30 +272,29 @@ impl SessionDeadlines {
             self.boot = Boot::Unavailable;
             return;
         }
-        if timer.armed == Some(earliest) {
+        if timer.armed == Some(owed) {
             return;
         }
-        let target = match earliest {
-            None => None,
+        let target = if owed == (None, None) {
+            None
+        } else {
             // Never a disarm while a deadline is owed: a reading that fails
             // or does not convert leaves the timer's earlier arm, and the
             // earliest deadline unarmed until a pass arms it (`needs_tick`).
             // An unreadable clock is reported by the next pass, which reads
             // it for the expiry.
-            Some(due) => {
-                let Some(tick) = clock
-                    .read()
-                    .ok()
-                    .and_then(|reading| boot_target(due, anchor, reading))
-                else {
-                    timer.armed = None;
-                    return;
-                };
-                Some(tick)
-            }
+            let Some(tick) = clock
+                .read()
+                .ok()
+                .and_then(|reading| boot_tick(owed, anchor, reading))
+            else {
+                timer.armed = None;
+                return;
+            };
+            Some(tick)
         };
         match timer.arm(target) {
-            Ok(()) => timer.armed = Some(earliest),
+            Ok(()) => timer.armed = Some(owed),
             Err(_) => self.boot = Boot::Unavailable,
         }
     }
@@ -269,16 +318,17 @@ impl SessionDeadlines {
         }
     }
 
-    /// Whether a deadline owed waits on the coordinator's tick: the clock
-    /// reads `CLOCK_BOOTTIME` and no live boot-time timer is armed at the
-    /// earliest deadline, so that a suspend would delay the expiry (tests).
+    /// Whether a deadline or a parked page's expiry owed waits on the
+    /// coordinator's tick: the clock reads `CLOCK_BOOTTIME` and no live
+    /// boot-time timer is armed at the earliest of them, so that a suspend
+    /// would delay it (tests).
     #[cfg(test)]
     pub(super) fn needs_tick(&self, clock: &dyn SessionClock) -> bool {
-        let earliest = self.earliest();
-        earliest.is_some()
+        let owed = self.owed();
+        owed != (None, None)
             && boot_timed(clock)
             && !matches!(&self.boot, Boot::Open(timer)
-                if !timer.shared.ended.load(Ordering::Acquire) && timer.armed == Some(earliest))
+                if !timer.shared.ended.load(Ordering::Acquire) && timer.armed == Some(owed))
     }
 
     /// Opens the boot-time timer on `pool` (tests: a pool the test owns).
@@ -346,10 +396,10 @@ impl SessionDeadlines {
         if timer.shared.ended.load(Ordering::Acquire) {
             return;
         }
-        let earliest = self.earliest();
-        if timer.armed != Some(earliest) {
+        let owed = self.owed();
+        if timer.armed != Some(owed) {
             assert!(
-                earliest.is_none() || self.needs_tick(clock),
+                owed == (None, None) || self.needs_tick(clock),
                 "the earliest deadline is not armed and not left to the tick"
             );
             return;
@@ -358,11 +408,11 @@ impl SessionDeadlines {
         else {
             return;
         };
-        let Some(due) = earliest else {
+        if owed == (None, None) {
             assert!(left.is_none(), "the timer is armed with no deadline owed");
             return;
-        };
-        let Some(target) = boot_target(due, anchor, before) else {
+        }
+        let Some(target) = boot_tick(owed, anchor, before) else {
             return;
         };
         let slack = 1_000_000;
@@ -397,11 +447,11 @@ impl SessionDeadlines {
 struct BootTimer {
     shared: Arc<TimerShared>,
     link: Arc<Link>,
-    /// The logical deadline the timer is armed at, `Some(None)` when
-    /// disarmed; `None` while the earliest deadline could not be armed
-    /// (its reading failed or did not convert): the timer keeps its
-    /// earlier arm, and the next pass tries again.
-    armed: Option<Option<u64>>,
+    /// What the timer is armed for, `Some((None, None))` when disarmed;
+    /// `None` while the earliest could not be armed (its reading failed
+    /// or did not convert): the timer keeps its earlier arm, and the next
+    /// pass tries again.
+    armed: Option<Owed>,
 }
 
 struct TimerShared {
@@ -445,7 +495,7 @@ impl BootTimer {
         Boot::Open(Self {
             shared,
             link,
-            armed: Some(None),
+            armed: Some((None, None)),
         })
     }
 
