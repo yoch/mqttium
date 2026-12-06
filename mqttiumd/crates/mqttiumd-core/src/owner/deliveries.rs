@@ -4,6 +4,7 @@
 use super::*;
 use crate::contract::ids::OutboundPacketId;
 use crate::contract::pubsub::DeliveryClaim;
+use crate::work::{Work, WorkObserver};
 use alloc::collections::BTreeSet;
 
 const PI_BITMAP_WORDS: usize = 8;
@@ -1171,10 +1172,12 @@ impl Deliveries {
     pub(super) fn qos0_ready_for_generation(
         &self,
         generation: ConnectionGeneration,
+        work: &dyn WorkObserver,
     ) -> alloc::vec::Vec<(DeliveryId, SessionId, OperationId)> {
         if self.qos0_ready_count == 0 {
             return alloc::vec::Vec::new();
         }
+        work.note(Work::ReadyRowExamined, self.rows.len());
         let mut items: alloc::vec::Vec<_> = self
             .rows
             .values()
@@ -1224,10 +1227,12 @@ impl Deliveries {
         &self,
         session: Option<SessionId>,
         generation: Option<ConnectionGeneration>,
+        work: &dyn WorkObserver,
     ) -> usize {
         if self.qos0_ready_count == 0 {
             return 0;
         }
+        work.note(Work::ReadyRowExamined, self.rows.len());
         self.rows
             .iter()
             .filter(|(_, d)| match &d.phase {
@@ -1242,6 +1247,7 @@ impl Deliveries {
     pub(super) fn close_generation(
         &mut self,
         generation: ConnectionGeneration,
+        work: &dyn WorkObserver,
     ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
         if let Some(indices) = self.by_window.remove(&generation) {
             for idx in indices {
@@ -1257,6 +1263,7 @@ impl Deliveries {
         }
         let mut drained = alloc::vec::Vec::new();
         if self.qos0_ready_count > 0 {
+            work.note(Work::ReadyRowExamined, self.rows.len());
             let mut ready: alloc::vec::Vec<(DeliveryId, usize)> = self
                 .rows
                 .iter()

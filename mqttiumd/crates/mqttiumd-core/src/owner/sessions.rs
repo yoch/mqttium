@@ -1593,7 +1593,7 @@ impl Owner {
     pub(super) fn retire_session(&mut self, session: SessionId) -> Result<(), CoreFault> {
         if let Some(&index) = self.session_by_id.get(&session) {
             if let Some(generation) = self.sessions.as_slice()[index].connection {
-                for (_, _, done) in self.pubsub.close(generation) {
+                for (_, _, done) in self.pubsub.close(generation, &*self.work) {
                     self.remember_finished(done)?;
                 }
             }
