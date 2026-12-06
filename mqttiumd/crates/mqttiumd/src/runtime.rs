@@ -4086,7 +4086,12 @@ impl Runtime<'_> {
                     }
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
                         let input = input_slot.take().expect("input retained on NeedCapacity");
-                        let keeps_place = matches!(input, Input::StoreResult { .. });
+                        // An ordinary store result keeps its place at the
+                        // head of the ordinary lane; a live lifecycle or
+                        // Will result goes back to the control lane, and is
+                        // no barrier for the ordinary inputs.
+                        let keeps_place = matches!(input, Input::StoreResult { .. })
+                            && !self.maintenance_input(&input);
                         self.last_refusal = Some(need.resource);
                         self.requeue_needing_capacity(input, need, business, from_retry)?;
                         if keeps_place {
