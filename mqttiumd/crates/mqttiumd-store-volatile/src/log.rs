@@ -803,6 +803,19 @@ impl LogStore {
             let replies = self.on_failing_medium(commands);
             return Ok(crate::collapse_on_failing_medium(replies));
         }
+        if let Some(at) = first_conflicting_member(commands, &to_log) {
+            // Both members are valid against the state before the group,
+            // but the first one written settles the operation and the
+            // second is then refused as a violation, which recovery reads
+            // as damage. The group is committed as two, split before the
+            // second: what the caller would have seen had it presented
+            // them apart.
+            drop(to_log);
+            let (first, second) = commands.split_at(at);
+            let mut replies = self.apply_group(first)?;
+            replies.extend(self.apply_group(second)?);
+            return Ok(replies);
+        }
         let count = u16::try_from(to_log.len()).expect("LOG_MAX_GROUP fits in u16");
         self.prepare_frame(count, |buf| {
             for cmd in &to_log {
@@ -1133,6 +1146,38 @@ impl DurableStore for LogStore {
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError> {
         self.store.snapshot_with_budget(budget)
     }
+}
+
+/// The position in `commands` of the first member to be framed that shares
+/// its operation with an earlier framed member and differs from it in its
+/// recipe, if there is one. `to_log` is the subsequence of `commands` that
+/// needs the frame. A repeated operation with the same recipe is answered
+/// from the receipt the first one writes, and replays the same way.
+fn first_conflicting_member(commands: &[&Command], to_log: &[&Command]) -> Option<usize> {
+    if to_log.len() < 2 {
+        return None;
+    }
+    let mut logged = to_log.iter().peekable();
+    let mut operations: Vec<(OperationId, usize)> = Vec::with_capacity(to_log.len());
+    for (at, command) in commands.iter().enumerate() {
+        if logged.next_if(|l| std::ptr::eq(**l, *command)).is_some() {
+            operations.push((command.recipe.operation(), at));
+        }
+    }
+    operations.sort_unstable();
+    let mut split: Option<usize> = None;
+    let mut run = 0;
+    for next in 1..operations.len() {
+        if operations[next].0 != operations[run].0 {
+            run = next;
+            continue;
+        }
+        let (first, later) = (operations[run].1, operations[next].1);
+        if commands[first].recipe != commands[later].recipe {
+            split = Some(split.map_or(later, |s| s.min(later)));
+        }
+    }
+    split
 }
 
 fn encode_command_record(buf: &mut Vec<u8>, cmd: &Command) {
