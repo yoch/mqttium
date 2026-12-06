@@ -15,12 +15,12 @@ impl Sink<'_, '_> {
     fn writer_reply_room(&mut self) -> bool {
         let pending =
             self.inflight.len() + self.work_reads.len() + usize::from(self.will_reads.is_some());
-        if self.inputs.len() + pending < WRITER_INPUTS {
+        if self.inputs.total() + pending < WRITER_INPUTS {
             return true;
         }
         let queued = *self.queued_writer_replies.get_or_insert_with(|| {
             self.inputs
-                .iter()
+                .all()
                 .filter(|input| Runtime::writer_input(input))
                 .count()
         });

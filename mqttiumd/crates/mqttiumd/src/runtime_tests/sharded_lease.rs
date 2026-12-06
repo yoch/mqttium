@@ -354,14 +354,58 @@ fn a_result_refused_for_an_effect_slot_is_not_overtaken_by_a_later_one() {
         }
         let first = results(runtime)[0];
         runtime.force_result_capacity = Some(first);
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.force_result_capacity.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the result of A was never refused"
+            );
+            pump(runtime);
+        }
+        let parked = runtime
+            .inputs
+            .parked()
+            .map(|(at, park)| (&runtime.inputs[*at], park.need.resource));
+        assert!(
+            matches!(
+                parked,
+                Some((Input::StoreResult { operation, .. }, Resource::EffectSlots)) if *operation == first
+            ),
+            "A is not the parked head: {}",
+            runtime.parked_report()
+        );
+        // Held: neither result passes while nothing releases A.
+        let held = read_acknowledging(
+            runtime,
+            &mut subscribed,
+            Duration::from_millis(300),
+            pump,
+            |_| false,
+        );
+        assert_eq!(
+            payloads(&held),
+            b"",
+            "a result passed the parked one: {held:x?}"
+        );
+        publishing
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut early = [0u8; 1];
+        assert!(
+            publishing.peek(&mut early).is_err(),
+            "the publisher was answered while A was held"
+        );
+        // One release, then the inputs are served without a tick.
+        runtime.release_for_test(Resource::EffectSlots);
         let read = read_acknowledging(runtime, &mut subscribed, PATIENCE, pump, |read| {
             payloads(read).len() == 2
         });
-        assert!(
-            runtime.force_result_capacity.is_none(),
-            "the result of A was never refused"
+        assert_eq!(
+            payloads(&read),
+            b"AB",
+            "the order of admission: {read:x?}; {}",
+            runtime.parked_report()
         );
-        assert_eq!(payloads(&read), b"AB", "the order of admission: {read:x?}");
         publishing.set_read_timeout(Some(PATIENCE)).unwrap();
         assert_eq!(read_frame(&mut publishing), (0x40, vec![0, 7]));
         assert_eq!(read_frame(&mut publishing), (0x40, vec![0, 8]));

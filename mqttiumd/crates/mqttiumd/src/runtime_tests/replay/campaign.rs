@@ -2105,20 +2105,25 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             })
         }
         ["stuck", reason @ ..] => Err(format!(
-            "stuck: {}; enabled none of {}",
+            "stuck: {}; enabled none of {}; parked: {}",
             reason.join(" "),
             enabled_actors(world)
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            world
+                .runtime
+                .as_ref()
+                .map_or_else(|| "no runtime".into(), |r| r.parked_report()),
         )),
         _ => return None,
     };
     if words.first() != Some(&"expect") {
         wire.event = event;
     }
-    // A refusal planted on an operation fired once the coordinator took it.
+    // A refusal planted on an operation fired once the coordinator took it
+    // (the line that took it released its slot, `World::grant_forced_release`).
     if let (Some(operation), Some(runtime)) = (wire.refusing, world.runtime.as_ref())
         && runtime.force_result_capacity.is_none()
     {

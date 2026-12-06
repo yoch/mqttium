@@ -106,19 +106,37 @@ pub(crate) fn open_resolution_delay() -> LogicalDuration {
 /// pressure.
 const ACK_SHARE: u8 = 8;
 
-/// Whether what `park` waits for was released since its refusal: a
-/// counter of its release class past its mark, or for an effect slot more
-/// free slots in the outbox than at the refusal or any applied step (an
-/// accepted effect, a reservation released). A larger work grant is
-/// never waited for (`Runtime::work_grant_exceeded`).
+/// Whether what `park` waits for was released since its refusal, as the
+/// need's wake names it: an effect handed on by a dispatch (or more free
+/// slots in the outbox than at the refusal, a purge included), a receipt
+/// collection for the receipt window, any applied step for the results
+/// and session predicates, a credit returned or bytes evicted for the
+/// other resources. No reservation outlives the step that takes it
+/// (`Runtime::drain_inputs` asserts it), so the reservation half of a
+/// wake has already come when the input parks: what remains is its
+/// effect half or a later resource release. A larger work grant is never
+/// waited for (`Runtime::work_grant_exceeded`).
 #[inline]
 fn park_released(releases: &Releases, free: usize, park: &Park) -> bool {
-    match park.need.resource {
-        Resource::EffectSlots => free > park.free || releases.results > park.mark,
-        Resource::ReceiptSlots => releases.receipts > park.mark,
-        Resource::ExchangeSlots | Resource::PayloadBytes => releases.resources > park.mark,
-        Resource::Work => false,
-        _ => releases.results > park.mark,
+    let seen = &park.seen;
+    match park.need.wake {
+        WakeCondition::EffectAccepted => free > park.free || releases.effects > seen.effects,
+        WakeCondition::EffectAcceptedOrResourceReleased => {
+            free > park.free
+                || releases.effects > seen.effects
+                || releases.resources > seen.resources
+        }
+        WakeCondition::ResultDelivered if park.need.resource == Resource::ReceiptSlots => {
+            releases.receipts > seen.receipts
+        }
+        WakeCondition::ResultDelivered => releases.results > seen.results,
+        // A reservation table entry: the reservation that held it has
+        // ended (see above); its effects, handed on, are the release.
+        WakeCondition::ResourceReleased if park.need.resource == Resource::Reservations => {
+            releases.resources > seen.resources || releases.effects > seen.effects
+        }
+        WakeCondition::ResourceReleased => releases.resources > seen.resources,
+        WakeCondition::TurnGranted => false,
     }
 }
 
@@ -1146,6 +1164,10 @@ struct Runtime<'a> {
     /// The PUBRECs of a connection (of one packet identifier, or all) a
     /// test makes the core refuse for want of this resource while it is
     /// set, with the resource's wake.
+    /// A one-shot refusal of `force_result_capacity` fired: the release
+    /// that the refusal simulated the lack of is owed (`release_for_test`).
+    #[cfg(test)]
+    forced_release_owed: bool,
     #[cfg(test)]
     force_pubrec_capacity: Option<(ConnectionGeneration, Option<OutboundPacketId>, Resource)>,
     /// A test holds the next `DeliveryStarted` result back from the lanes
@@ -1780,10 +1802,13 @@ impl Runtime<'_> {
         if !SETTLES_IN_TESTS.with(std::cell::Cell::get) {
             return false;
         }
+        // A parked input whose release has not come is no work: the step
+        // or the producer that releases it signals (`lane::Releases`).
         self.shards.is_none()
             && !self.writer.results_pending()
-            && self.inputs.is_empty()
-            && self.ack_inputs.is_empty()
+            && self.selectable(&self.inputs) == 0
+            && self.inputs_released_aside() == 0
+            && self.selectable(&self.ack_inputs) == 0
             && self.control_inputs.is_empty()
             && self.closing_inputs.is_empty()
             && self.terminal_inputs.is_empty()
@@ -1907,14 +1932,62 @@ impl Runtime<'_> {
         self.last_refusal = None;
     }
 
-    /// A release of `resource`, as the step that frees it makes it. Tests.
+    /// A release of `resource`, as the step or dispatch that frees it
+    /// makes it, published before the coordinator is woken. Tests.
     #[cfg(test)]
     pub(super) fn release_for_test(&mut self, resource: Resource) {
         match resource {
-            Resource::ReceiptSlots => self.releases.receipts += 1,
-            Resource::ExchangeSlots | Resource::PayloadBytes => self.releases.resources += 1,
-            _ => self.releases.results += 1,
+            Resource::ReceiptSlots => self.releases.receipt("test"),
+            Resource::ExchangeSlots | Resource::PayloadBytes | Resource::Reservations => {
+                self.releases.resource("test");
+            }
+            Resource::EffectSlots => self.releases.effect("test"),
+            _ => self.releases.result("test"),
         }
+        self.wake.wake();
+    }
+
+    /// The inputs parked for a resource, with what they wait for and the
+    /// last release, for the reports of tests.
+    #[cfg(test)]
+    pub(super) fn parked_report(&self) -> String {
+        fn describe(input: &Input) -> String {
+            match input {
+                Input::StoreResult {
+                    operation, reply, ..
+                } => {
+                    let reply = format!("{reply:?}");
+                    let kind: String = reply.chars().take(60).collect();
+                    format!("StoreResult {operation:?} {kind}")
+                }
+                other => format!("{other:?}").chars().take(80).collect(),
+            }
+        }
+        let mut report = Vec::new();
+        for (lane, ordered) in [("ack", &self.ack_inputs), ("ordinary", &self.inputs)] {
+            if let Some((at, park)) = ordered.parked() {
+                report.push(format!(
+                    "{lane} head at {at}: {} waits for {:?} (released: {}, seen {:?})",
+                    describe(&ordered[*at]),
+                    park.need,
+                    self.released(park),
+                    park.seen,
+                ));
+            }
+        }
+        for (input, park) in self.inputs.aside() {
+            report.push(format!(
+                "aside: {} waits for {:?} (released: {}, seen {:?})",
+                describe(input),
+                park.need,
+                self.released(park),
+                park.seen,
+            ));
+        }
+        if report.is_empty() {
+            return "no input parked".into();
+        }
+        format!("{}; releases now {:?}", report.join("; "), self.releases)
     }
 
     /// The inputs of a lane a pass may take now: those ahead of its parked
@@ -1953,14 +2026,18 @@ impl Runtime<'_> {
 
     /// The wait of an input refused for `need`, registered now: any
     /// release from here on makes it eligible again.
+    /// Every counter moves on the coordinator's thread only (a remote
+    /// producer's fact is an input applied here, or a dispatch), and none
+    /// moves between the refused attempt and its parking: what is seen
+    /// now is what the attempt saw.
     fn park(&self, need: mqttiumd_contract::capacity::CapacityNeed) -> Park {
+        debug_assert!(
+            !self.owner.outbox().has_live_reservations(),
+            "a reservation outlived the step that took it"
+        );
         Park {
             need,
-            mark: match need.resource {
-                Resource::ReceiptSlots => self.releases.receipts,
-                Resource::ExchangeSlots | Resource::PayloadBytes => self.releases.resources,
-                _ => self.releases.results,
-            },
+            seen: self.releases,
             free: self.owner.outbox().free_slots(),
         }
     }
@@ -2712,11 +2789,11 @@ impl Runtime<'_> {
             return Ok(());
         }
         if Self::writer_input(&input) {
-            if self.inputs.len() >= WRITER_INPUTS && self.writer_input_count() >= WRITER_INPUTS {
+            if self.inputs.total() >= WRITER_INPUTS && self.writer_input_count() >= WRITER_INPUTS {
                 return Err(Failure::plain("writer_input_budget"));
             }
         } else if matches!(input, Input::Deadline { .. }) {
-            if self.inputs.len() >= DEADLINE_INPUTS
+            if self.inputs.total() >= DEADLINE_INPUTS
                 && self.ordinary_deadline_count() >= DEADLINE_INPUTS
             {
                 return Err(Failure::plain("deadline_input_budget"));
@@ -2990,9 +3067,24 @@ impl Runtime<'_> {
             self.deferred_inputs.len()
                 + self.will_connects.len()
                 + self.ack_inputs.len()
-                + self.inputs.aside().len(),
+                + self.aside_ordinary(),
             self.limits.ordinary_inputs,
         )
+    }
+    /// The inputs waiting aside that take ordinary room: those of the
+    /// writer and the deadlines keep their own charge while they wait.
+    #[inline]
+    fn aside_ordinary(&self) -> usize {
+        if self.inputs.aside().is_empty() {
+            return 0;
+        }
+        self.inputs
+            .aside()
+            .iter()
+            .filter(|(input, _)| {
+                !Self::writer_input(input) && !matches!(input, Input::Deadline { .. })
+            })
+            .count()
     }
     fn writer_input(input: &Input) -> bool {
         matches!(
@@ -3343,7 +3435,7 @@ impl Runtime<'_> {
                         || (matches!(session.expiry, SessionExpiry::After(_))
                             && session.detached.is_some())
                 })
-                && self.inputs.is_empty()
+                && self.inputs.total() == 0
                 && self.ack_inputs.is_empty()
                 && self.deferred_inputs.is_empty()
                 && self.control_inputs.is_empty()
@@ -3879,6 +3971,7 @@ impl Runtime<'_> {
             let now = self.message_now()?;
             self.message_clock_needed = false;
             self.last_message_clock_sync = self.clock_now();
+            let room_before = self.owner.work_page_room();
             if !matches!(
                 self.owner.step(
                     Input::MessageClock { now },
@@ -3890,13 +3983,16 @@ impl Runtime<'_> {
             ) {
                 return Err(Failure::plain("message_clock_not_applied"));
             }
-            // An eviction, which names the sessions it left work to,
-            // may free what a parked input waits for.
-            if self.owner.last_step_may_unblock_work()
-                && self.owner.last_inline_ready_target().is_some()
+            // An eviction frees rows or bytes of the payload cache,
+            // whether or not it names a session it left work to: what
+            // an input parked for them waits for.
+            let room_after = self.owner.work_page_room();
+            if room_after.0 < room_before.0
+                || room_after.1 < room_before.1
+                || (self.owner.last_step_may_unblock_work()
+                    && self.owner.last_inline_ready_target().is_some())
             {
-                self.releases.results += 1;
-                self.releases.resources += 1;
+                self.releases.resource("clock eviction");
             }
             // An eviction names the sessions it left work to, read
             // before the next step replaces them.
@@ -4485,6 +4581,7 @@ impl Runtime<'_> {
                     })
                     .is_some()
                 {
+                    self.forced_release_owed = true;
                     Some((Resource::EffectSlots, WakeCondition::EffectAccepted))
                 } else if let Some((forced, resource)) = self.force_packet_capacity
                     && matches!(input_slot.as_ref(), Some(Input::Packet { connection, .. }) if *connection == forced)
@@ -4500,6 +4597,9 @@ impl Runtime<'_> {
                     let wake = match resource {
                         Resource::EffectSlots => WakeCondition::EffectAccepted,
                         Resource::Work => WakeCondition::TurnGranted,
+                        Resource::ExchangeSlots
+                        | Resource::PayloadBytes
+                        | Resource::Reservations => WakeCondition::ResourceReleased,
                         _ => WakeCondition::ResultDelivered,
                     };
                     Some((resource, wake))
@@ -4541,7 +4641,7 @@ impl Runtime<'_> {
                             && self.sink_attach_ready.is_empty()
                             && self.sink_suback_ready.is_empty()
                     );
-                    let aside = self.inputs.aside().len();
+                    let aside = self.aside_ordinary();
                     let mut sink = Sink {
                         writer: &mut self.writer,
                         limits: self.limits,
@@ -4640,14 +4740,18 @@ impl Runtime<'_> {
                         // What parked inputs wait for (`lane::Releases`):
                         // nothing an absorbed input returned.
                         if !absorbed {
-                            self.releases.results += 1;
+                            self.releases.result("applied step");
                             if is_receipt_collected || is_recovery {
-                                self.releases.receipts += 1;
+                                self.releases.receipt("receipt collection");
                             }
                             if wakes_business || returns_credit {
-                                self.releases.resources += 1;
+                                self.releases.resource("credit returned");
                             }
                         }
+                        debug_assert!(
+                            !self.owner.outbox().has_live_reservations(),
+                            "a reservation outlived the step that took it"
+                        );
                         may_unblock_work = self.owner.last_step_may_unblock_work();
                         if let Some(operation) = lifecycle_result {
                             lifecycle_settled = !self.owner.lifecycle_operation_is_live(operation);
@@ -4715,9 +4819,14 @@ impl Runtime<'_> {
                         self.last_refusal = Some(need.resource);
                         // A full receipt window asks for the collection that
                         // frees it (a store that keeps no receipts has none);
-                        // a packet asks for it where it is deferred.
-                        if need.resource == Resource::ReceiptSlots
-                            && !matches!(input, Input::Packet { .. })
+                        // a packet asks for it where it is deferred. So does
+                        // a transition refused for result slots while the
+                        // control receipts are full (a rejected takeover's
+                        // follow-up close needs one).
+                        if ((need.resource == Resource::ReceiptSlots
+                            && !matches!(input, Input::Packet { .. }))
+                            || (need.resource == Resource::ResultSlots
+                                && self.owner.control_receipts_full()))
                             && self.owner.receipt_status().is_some()
                         {
                             self.receipt_pressure_blocked = true;
@@ -4788,6 +4897,7 @@ impl Runtime<'_> {
                         res?;
                     }
                     if inline_accepted != 0 {
+                        self.releases.effect("inline dispatch");
                         self.progress = self.progress.wrapping_add(1);
                         if std::mem::take(&mut self.effects_awaited) {
                             self.deferred_retries = self.deferred_inputs.len();
@@ -5365,6 +5475,12 @@ impl Runtime<'_> {
                     .evict_detached_payloads(crate::delivery_shard::page_bytes(&page))
                     > 0
                 {
+                    // A release for every input parked for the bytes, the
+                    // pages parked before this one included.
+                    self.releases.resource("payload eviction");
+                    if !self.parked_pages.is_empty() {
+                        self.release_parked_pages(false);
+                    }
                     self.inputs.push_back(page);
                 } else {
                     self.parked_room = self.owner.work_page_room();
@@ -5503,7 +5619,7 @@ impl Runtime<'_> {
             }
         }
         let shards_active = self.shards.is_some();
-        let aside = self.inputs.aside().len();
+        let aside = self.aside_ordinary();
         let mut sink = Sink {
             writer: &mut self.writer,
             limits: self.limits,
@@ -5559,6 +5675,11 @@ impl Runtime<'_> {
         let error = sink.error.take();
         let wake_control = sink.wake_control;
         drop(sink);
+        // Published before anything below can close a connection and
+        // drain the inputs again: an input refused there sees it.
+        if report.accepted + retried != 0 {
+            self.releases.effect("dispatch");
+        }
         if wake_control {
             self.writer.wake_control();
         }
@@ -5881,7 +6002,7 @@ impl Runtime<'_> {
             self.apply_control_response(response)?;
             answers += self.control_inputs.len().saturating_sub(queued);
         }
-        let writer_budget = if self.inputs.is_empty() {
+        let writer_budget = if self.inputs.total() == 0 {
             WRITER_INPUTS
         } else {
             WRITER_INPUTS.saturating_sub(self.writer_input_count())
@@ -6152,7 +6273,7 @@ impl Runtime<'_> {
                 || self
                     .parked_pages
                     .iter()
-                    .chain(self.inputs.iter())
+                    .chain(self.inputs.all())
                     .chain(self.deferred_inputs.iter())
                     .any(|input| {
                         matches!(input, Input::WorkPage { session: s, .. } | Input::WorkAvailable { session: s } if *s == session)
@@ -6229,7 +6350,7 @@ impl Runtime<'_> {
             && !self
                 .control_inputs
                 .iter()
-                .chain(self.inputs.iter())
+                .chain(self.inputs.all())
                 .any(|input| matches!(input, Input::DiscoverWills))
         {
             self.last_will_scan = now;

@@ -155,28 +155,70 @@ impl std::fmt::Debug for Lane {
 }
 
 /// An input the core refused for a resource, and what makes it worth
-/// trying again (`Runtime::released`): the counter of its release class
-/// and the free outbox slots, as they were at the refusal. The wait is
-/// registered by the refusal itself, before the dispatch that follows it
-/// can release the resource.
+/// trying again (`Runtime::released`): the release counters and the free
+/// outbox slots, as they were at the refusal. The wait is registered by
+/// the refusal itself, before the dispatch that follows it can release
+/// the resource.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Park {
     pub(super) need: CapacityNeed,
-    pub(super) mark: u64,
+    pub(super) seen: Releases,
     pub(super) free: usize,
 }
 
 /// Releases of the resources an input may be parked for, counted: a
-/// release adds one, and a park taken before it sees the counter past its
-/// mark. No waiter is visited.
-#[derive(Default, Debug)]
+/// release adds one, and a park taken before it sees the counter past the
+/// value it saw. No waiter is visited.
+#[derive(Default, Debug, Clone, Copy)]
 pub(super) struct Releases {
     /// A receipt collection applied (or a recovery): the receipt window.
     pub(super) receipts: u64,
     /// Any applied step: the results, lifecycle and session predicates.
     pub(super) results: u64,
-    /// A step that ended an exchange or returned a credit.
+    /// A step that ended an exchange or returned a credit, or payload
+    /// bytes evicted.
     pub(super) resources: u64,
+    /// A dispatch that handed effects on: slots of the effect box.
+    pub(super) effects: u64,
+    /// What made the last release, for the reports of tests.
+    #[cfg(test)]
+    pub(super) last: &'static str,
+}
+
+impl Releases {
+    #[inline]
+    pub(super) fn receipt(&mut self, site: &'static str) {
+        self.receipts += 1;
+        self.note(site);
+    }
+
+    #[inline]
+    pub(super) fn result(&mut self, site: &'static str) {
+        self.results += 1;
+        self.note(site);
+    }
+
+    #[inline]
+    pub(super) fn resource(&mut self, site: &'static str) {
+        self.resources += 1;
+        self.note(site);
+    }
+
+    #[inline]
+    pub(super) fn effect(&mut self, site: &'static str) {
+        self.effects += 1;
+        self.note(site);
+    }
+
+    #[inline]
+    #[allow(clippy::unused_self)]
+    fn note(&mut self, site: &'static str) {
+        #[cfg(test)]
+        {
+            self.last = site;
+        }
+        let _ = site;
+    }
 }
 
 /// A lane whose refused input is parked in place: its head waits for a
@@ -476,7 +518,7 @@ mod tests {
                 amount: 1,
                 wake: mqttiumd_contract::capacity::WakeCondition::ResultDelivered,
             },
-            mark: 0,
+            seen: Releases::default(),
             free: 0,
         }
     }

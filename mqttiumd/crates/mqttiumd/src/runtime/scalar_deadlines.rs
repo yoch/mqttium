@@ -175,7 +175,7 @@ impl Runtime<'_> {
             || self
                 .control_inputs
                 .iter()
-                .chain(self.inputs.iter())
+                .chain(self.inputs.all())
                 .any(|input| matches!(input, Input::DiscoverWills))
         {
             return None;
@@ -339,7 +339,7 @@ impl Runtime<'_> {
         let discovery_queued = self
             .control_inputs
             .iter()
-            .chain(self.inputs.iter())
+            .chain(self.inputs.all())
             .any(|input| matches!(input, Input::DiscoverWills));
         if self.owner.will_discovery_owed()
             && !discovery_queued
