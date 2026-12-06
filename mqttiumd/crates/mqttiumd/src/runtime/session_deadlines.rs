@@ -138,11 +138,13 @@ enum Boot {
     Unopened,
     Open(BootTimer),
     /// The clock is not `CLOCK_BOOTTIME`, or its timer could not be
-    /// created, armed or read.
+    /// created.
     Unavailable,
-    /// Retired at the end of the run: the timer is released when its task
-    /// ends, at its loop's next turn (`SessionDeadlines::retire_boot_timer`).
-    Retired(std::sync::Weak<TimerShared>),
+    /// An open timer given up: its task ended or its arm failed, or the run
+    /// retired it at its end (`SessionDeadlines::retire_boot_timer`). The
+    /// descriptor is released when its task ends, at its loop's next turn
+    /// (`SessionDeadlines::boot_timer_released`).
+    Closed(std::sync::Weak<TimerShared>),
 }
 
 impl SessionDeadlines {
@@ -269,7 +271,7 @@ impl SessionDeadlines {
             return;
         };
         if timer.shared.ended.load(Ordering::Acquire) {
-            self.boot = Boot::Unavailable;
+            self.close_boot_timer();
             return;
         }
         if timer.armed == Some(owed) {
@@ -304,7 +306,15 @@ impl SessionDeadlines {
         };
         match armed {
             Ok(()) => timer.armed = Some(owed),
-            Err(_) => self.boot = Boot::Unavailable,
+            Err(_) => self.close_boot_timer(),
+        }
+    }
+
+    /// Gives up the open boot-time timer: its task ends at its loop's next
+    /// turn, which releases the descriptor.
+    fn close_boot_timer(&mut self) {
+        if let Boot::Open(timer) = &self.boot {
+            self.boot = Boot::Closed(Arc::downgrade(&timer.shared));
         }
     }
 
@@ -312,17 +322,15 @@ impl SessionDeadlines {
     /// waited for any more, and its task ends at its loop's next turn,
     /// which releases the timer (`boot_timer_released`).
     pub(super) fn retire_boot_timer(&mut self) {
-        if let Boot::Open(timer) = std::mem::replace(&mut self.boot, Boot::Unavailable) {
-            self.boot = Boot::Retired(Arc::downgrade(&timer.shared));
-        }
+        self.close_boot_timer();
     }
 
     /// Whether no boot-time timer is held any more: none was opened, or
-    /// the task of the one retired ended and released it.
+    /// the task of the one given up or retired ended and released it.
     pub(super) fn boot_timer_released(&self) -> bool {
         match &self.boot {
             Boot::Open(_) => false,
-            Boot::Retired(shared) => shared.strong_count() == 0,
+            Boot::Closed(shared) => shared.strong_count() == 0,
             Boot::Unopened | Boot::Unavailable => true,
         }
     }
@@ -340,13 +348,14 @@ impl SessionDeadlines {
                 if !timer.shared.ended.load(Ordering::Acquire) && timer.armed == Some(owed))
     }
 
-    /// A hold on the open boot-time timer's descriptor, as its task's: the
-    /// descriptor is not released while it lives (tests).
+    /// A hold on the boot-time timer's descriptor, open or given up, as
+    /// its task's: the descriptor is not released while it lives (tests).
     #[cfg(test)]
     pub(super) fn hold_boot_timer(&self) -> Box<dyn std::any::Any> {
         match &self.boot {
             Boot::Open(timer) => Box::new(timer.shared.clone()),
-            _ => panic!("no boot-time timer"),
+            Boot::Closed(shared) => Box::new(shared.upgrade().expect("a timer held")),
+            Boot::Unopened | Boot::Unavailable => panic!("no boot-time timer"),
         }
     }
 
