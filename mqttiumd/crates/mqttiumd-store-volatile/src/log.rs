@@ -88,7 +88,8 @@ pub enum StorePoint {
     /// directory sync. An error: that sync fails.
     CheckpointRenamed,
     /// Before a directory sync the store owes before it writes a frame
-    /// (after an open, or after a failed one). An error: that sync fails.
+    /// (after an open, or after a failed one), or before an open replaces
+    /// a log a checkpoint made stale. An error: that sync fails.
     DirectorySync,
 }
 
@@ -612,7 +613,15 @@ impl LogStore {
             if base_rev < checkpoint_rev {
                 // Crash occurred after atomic checkpoint rename and before WAL rotation
                 // (including upgrading past a stale v1 WAL behind the checkpoint).
+                // The checkpoint's name may be one whose directory sync
+                // failed: until it is durable, this log is the only durable
+                // copy of the writes since the checkpoint before, and a
+                // power loss after its replacement could restore that one.
                 drop(file);
+                points
+                    .pass(StorePoint::DirectorySync)
+                    .map_err(OpenError::WriterLock)?;
+                sync_parent_dir(path)?;
                 let (wal, key) =
                     write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
                 (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
