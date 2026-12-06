@@ -1229,6 +1229,8 @@ pub struct Owner {
     routes: BoundedVec<Route>,
     route_index: routing::RouteIndex,
     route_by_key: BTreeMap<(SessionId, SharedBytes), usize>,
+    /// How many routes each session has; a session without one is absent.
+    routes_by_session: FlatMap<SessionId, usize>,
     sessions: BoundedVec<Session>,
     session_by_id: FlatMap<SessionId, usize>,
     session_by_client: BTreeMap<SharedBytes, usize>,
@@ -1498,6 +1500,7 @@ impl Owner {
             routes,
             route_index: routing::RouteIndex::default(),
             route_by_key: BTreeMap::new(),
+            routes_by_session: FlatMap::new(),
             sessions,
             session_by_id: FlatMap::new(),
             session_by_client: BTreeMap::new(),
@@ -1830,6 +1833,7 @@ impl Owner {
             .map_err(|_| CoreFault::StalePlan)?;
         self.route_index
             .insert(index, &self.routes.as_slice()[index]);
+        *self.routes_by_session.get_or_insert_default(key.0) += 1;
         self.route_by_key.insert(key, index);
         Ok(())
     }
@@ -1837,10 +1841,34 @@ impl Owner {
     fn rebuild_route_index(&mut self) {
         self.route_index.rebuild(self.routes.as_slice());
         self.route_by_key.clear();
+        self.routes_by_session.clear();
         for (index, route) in self.routes.as_slice().iter().enumerate() {
             self.route_by_key
                 .insert((route.target, route.topic.clone()), index);
+            *self.routes_by_session.get_or_insert_default(route.target) += 1;
         }
+    }
+
+    /// Removes the routes of `session` and indexes the table again. One
+    /// pass moves each route that stays to its place, in the order the
+    /// routes had: the order removing each route in turn left.
+    fn remove_routes_of(&mut self, session: SessionId) {
+        let routes = self.routes.as_mut_slice();
+        let mut kept = 0;
+        for index in 0..routes.len() {
+            crate::work::note(crate::work::Work::RetiredRoute, 1);
+            if routes[index].target != session {
+                if kept != index {
+                    crate::work::note(crate::work::Work::RetiredRoute, 1);
+                    routes.swap(kept, index);
+                }
+                kept += 1;
+            }
+        }
+        while self.routes.len() > kept {
+            let _ = self.routes.pop();
+        }
+        self.rebuild_route_index();
     }
 
     fn index_session(&mut self, index: usize) {
