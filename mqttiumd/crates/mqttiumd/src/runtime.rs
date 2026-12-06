@@ -74,7 +74,6 @@ pub(super) const fn page_quota(in_flight: usize) -> usize {
 }
 const DEADLINE_INPUTS: usize = 4;
 const ORDINARY_INPUTS: usize = 92;
-const OUTGOING_BINDINGS: usize = 128;
 /// Maximum concurrent distinct non-destructive session openings in flight on
 /// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
 const LIFECYCLE_IN_FLIGHT: usize = 16;
@@ -252,11 +251,16 @@ pub(super) enum Reserved {
     /// The answer of a business `Persist`, of a business resolution or of
     /// a Will read: a place of the writer's reply storage.
     Reply,
+    /// An outgoing packet identifier bound to its delivery: not reserved,
+    /// bounded. Each connection that is a peer holds no more than its
+    /// outgoing window, the box's PUBLISH and PUBREL frames included, and
+    /// the table holds every peer's.
+    Bindings,
 }
 
 #[cfg(test)]
 impl Reserved {
-    const ALL: [Self; 2] = [Self::Persist, Self::Reply];
+    const ALL: [Self; 3] = [Self::Persist, Self::Reply, Self::Bindings];
 }
 
 /// One quota of a `Reserved` resource: the effects queued in the box that
@@ -359,7 +363,12 @@ pub struct Limits {
     ordinary_inputs: usize,
     /// Effects the core may hold between two dispatches.
     effect_box: usize,
-    /// Outgoing packet identifiers in flight: eight per connection.
+    /// Outgoing packet identifiers in flight: the whole outgoing window of
+    /// every connection (`MAX_OUTGOING_WINDOW`). A binding lives only while
+    /// its connection is a peer (`Runtime::close` drops a closed
+    /// generation's) and its delivery awaits an acknowledgement, and the
+    /// core claims no more deliveries for a connection than its window: the
+    /// table never refuses a binding (`Runtime::check_reservations`).
     pub(crate) outgoing_bindings: usize,
     pub(crate) timers: usize,
     /// Concurrent business commands/work reads allowed in flight to the writer.
@@ -434,7 +443,7 @@ impl Limits {
             // is never what keeps a window-respecting client waiting.
             ordinary_inputs: ORDINARY_INPUTS * scale + connections * crate::receiving::MAXIMUM,
             effect_box,
-            outgoing_bindings: OUTGOING_BINDINGS * scale,
+            outgoing_bindings: connections * mqttiumd_core::owner::MAX_OUTGOING_WINDOW as usize,
             timers: TIMERS * scale,
             in_flight,
             pass_facts,
@@ -2465,6 +2474,50 @@ impl Runtime<'_> {
                         total: LIFECYCLE_IN_FLIGHT,
                     },
                 ]
+            }
+            Reserved::Bindings => {
+                let mut by_generation: BTreeMap<ConnectionGeneration, usize> = BTreeMap::new();
+                let mut queued = 0;
+                for effect in self.owner.outbox().pending() {
+                    let connection = match effect.effect() {
+                        Effect::EmitPublish { connection, .. }
+                        | Effect::EmitFrame {
+                            connection,
+                            pubrel: Some(_),
+                            ..
+                        } => connection,
+                        _ => continue,
+                    };
+                    if self.peers.contains_key(&connection.generation) {
+                        queued += 1;
+                        *by_generation.entry(connection.generation).or_default() += 1;
+                    }
+                }
+                for (connection, _) in self.outgoing_bindings.keys() {
+                    assert!(
+                        self.peers.contains_key(&connection.generation),
+                        "a binding of {:?}, no longer a peer",
+                        connection.generation
+                    );
+                    *by_generation.entry(connection.generation).or_default() += 1;
+                }
+                let window = usize::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW);
+                let mut quotas: Vec<Quota> = by_generation
+                    .into_values()
+                    .map(|held| Quota {
+                        name: "a connection's outgoing window",
+                        queued: 0,
+                        held,
+                        total: window,
+                    })
+                    .collect();
+                quotas.push(Quota {
+                    name: "binding table",
+                    queued,
+                    held: self.outgoing_bindings.len(),
+                    total: self.limits.outgoing_bindings,
+                });
+                quotas
             }
             // With delivery shards the reads of work take the storage as
             // they are dispatched, unreserved: no quota is checked there.
