@@ -1086,14 +1086,13 @@ impl Owner {
             .iter()
             .filter(|f| matches!(f.prompt, Prompt::Probing(_)))
             .count();
-        let (resolution, prompt, delay) = if probing < PROMPT_OPEN_RESOLUTIONS
-            && self.resolution_admitted(operation)
-        {
-            let effect = draft.emit(|| Effect::ResolveAndFence { operation })?;
-            (Some(effect), Prompt::Probing(effect), self.resolution_delay)
-        } else {
-            (None, Prompt::Allowed, self.open_resolution_delay)
-        };
+        let (resolution, prompt, delay) =
+            if probing < PROMPT_OPEN_RESOLUTIONS && self.resolution_admitted(operation) {
+                let effect = draft.emit(|| Effect::ResolveAndFence { operation })?;
+                (Some(effect), Prompt::Probing(effect), self.resolution_delay)
+            } else {
+                (None, Prompt::Allowed, self.open_resolution_delay)
+            };
         let deadline = self.arm_deadline_after(delay, draft)?;
         Ok(changed(Change::Await {
             operation,

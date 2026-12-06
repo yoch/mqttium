@@ -428,9 +428,15 @@ fn a_refused_resolution_does_not_fence_the_answers_that_return_its_permit(mode: 
                 .count(),
             runtime.control_answers(),
         );
-        assert_eq!(resolve_free, 0, "{mode:?}: the resolution permits were not all held");
+        assert_eq!(
+            resolve_free, 0,
+            "{mode:?}: the resolution permits were not all held"
+        );
         assert!(filled, "{mode:?}: the PINGRESPs did not fill the box");
-        assert!(held > 0, "{mode:?}: the opens went through before the release");
+        assert!(
+            held > 0,
+            "{mode:?}: the opens went through before the release"
+        );
         assert!(opened, "{report}");
         for client in &mut clients {
             assert_eq!(served_frame(runtime, client).0, 0x20, "{mode:?}: CONNACK");
