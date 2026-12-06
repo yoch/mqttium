@@ -1694,6 +1694,8 @@ pub(super) fn runtime_on_boot<'a>(
         deferred_inputs: VecDeque::new(),
         parked_pages: Vec::new(),
         parked_room: (0, 0),
+        parked_page_due: None,
+        owner_message_time: None,
         deferred_by_conn: FlatMap::new(),
         effects_awaited: false,
         deferred_retries: 0,
