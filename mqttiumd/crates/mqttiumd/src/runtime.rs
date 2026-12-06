@@ -249,6 +249,9 @@ thread_local! {
     /// for a core deadline alone, `signal` for none.
     pub(crate) static WAIT_BOUNDS: std::cell::RefCell<std::collections::BTreeMap<&'static str, usize>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The places the end of this thread's passes walked to find the
+    /// connections whose deadlines it arms (`Runtime::settle_peer_deadlines`).
+    pub(crate) static SETTLE_WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the coordinator of this thread skips a message-expiry sweep
     /// its store reports empty, as the product does: set only by the tests
     /// of that decision. Other tests keep every sweep.
@@ -1682,6 +1685,8 @@ impl Runtime<'_> {
     /// revalidates the entries past, so that the wait after the pass
     /// starts from a live one (`after_pass`).
     fn settle_peer_deadlines(&mut self, now: Instant) {
+        #[cfg(test)]
+        SETTLE_WALKED.with(|walked| walked.set(walked.get() + self.pending_peers.slots() as u64));
         for generation in self.pending_peers.iter() {
             if let Some(peer) = self.peers.get_mut(generation) {
                 self.peer_deadlines

@@ -289,6 +289,13 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         self.len == 0
     }
 
+    /// The places a walk (`iter`, `keys`, `values`) visits: the capacity
+    /// the table grew to, whatever it holds now.
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        self.slots.len()
+    }
+
     pub fn clear(&mut self) {
         if self.len != 0 {
             for slot in &mut self.slots {
@@ -575,6 +582,13 @@ impl<K: FlatKey> FlatSet<K> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+
+    /// The places a walk (`iter`) visits: the capacity the set grew to,
+    /// whatever it holds now.
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        self.inner.slots()
     }
 
     pub fn clear(&mut self) {

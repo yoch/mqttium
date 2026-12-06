@@ -11341,6 +11341,8 @@ mod open_resolution;
 mod parked_heads;
 #[path = "runtime_tests/peer_deadlines.rs"]
 mod peer_deadlines;
+#[path = "runtime_tests/per_pass.rs"]
+mod per_pass;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
 #[path = "runtime_tests/scalar_maintenance.rs"]
