@@ -1399,18 +1399,21 @@ impl ConnCore {
             .is_ok()
     }
 
-    /// One socket write of `head`, then `tail`.
+    /// One socket write of `head`, then `tail`, asked again while a signal
+    /// interrupts it within `budget` (`retry_interrupted`).
     #[inline]
-    fn send_bytes(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
-        #[cfg(test)]
-        if self.write_interrupted() {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
-        }
-        if tail.is_empty() {
-            (&self.stream).write(head)
-        } else {
-            (&self.stream).write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])
-        }
+    fn send_bytes(&self, head: &[u8], tail: &[u8], budget: Option<Instant>) -> io::Result<usize> {
+        retry_interrupted(budget, || {
+            #[cfg(test)]
+            if self.write_interrupted() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if tail.is_empty() {
+                (&self.stream).write(head)
+            } else {
+                (&self.stream).write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])
+            }
+        })
     }
 
     fn new(
@@ -3931,6 +3934,30 @@ fn clears_read_debt(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
 }
 
+/// A socket write a signal interrupted wrote nothing and says nothing of
+/// the socket's room: it is asked again at once, until the frame's write
+/// budget ends (`budget`, or `WRITE_TIMEOUT` from the first interruption
+/// for a frame whose budget has not started). Taken as `WouldBlock`, it
+/// would rest the task until an edge the socket may never raise again.
+#[inline]
+fn retry_interrupted(
+    budget: Option<Instant>,
+    mut write: impl FnMut() -> io::Result<usize>,
+) -> io::Result<usize> {
+    let mut until = budget;
+    loop {
+        match write() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                let until = *until.get_or_insert_with(|| Instant::now() + WRITE_TIMEOUT);
+                if Instant::now() >= until {
+                    return Err(error);
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
 fn retryable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -4903,6 +4930,7 @@ impl Task {
                         let write_res = self.core.send_bytes(
                             &frame.bytes,
                             frame.payload.as_ref().map_or(&[], SharedBytes::as_slice),
+                            None,
                         );
                         if let Ok(count) = &write_res {
                             reactor::note_bytes(*count);
@@ -5021,7 +5049,7 @@ impl Task {
                         ));
                         return Err("cancelled");
                     }
-                    let coalesced = self.core.send_bytes(&scratch.coalesce_bytes, &[]);
+                    let coalesced = self.core.send_bytes(&scratch.coalesce_bytes, &[], None);
                     if let Ok(count) = &coalesced {
                         reactor::note_bytes(*count);
                     }
@@ -5123,8 +5151,9 @@ impl Task {
                     active,
                     &self.core.cancelled,
                     self.clock.as_ref(),
-                    &mut |head, tail, _| {
-                        let written = sender.send_bytes(head, tail);
+                    &mut |head, tail, remaining| {
+                        let written =
+                            sender.send_bytes(head, tail, Instant::now().checked_add(remaining));
                         if let Ok(count) = &written {
                             reactor::note_bytes(*count);
                         }
@@ -7032,7 +7061,11 @@ mod tests {
             let started = Instant::now();
             connection.hold_output(false);
             for _ in 0..count {
-                let receipt = connection.written.recv_timeout(Duration::from_secs(1));
+                let mut receipt = connection.written.recv_timeout(Duration::from_secs(1));
+                // A frame with an expiry reports its first byte first.
+                if matches!(receipt, Ok(Written::Started { .. })) {
+                    receipt = connection.written.recv_timeout(Duration::from_secs(1));
+                }
                 assert!(
                     matches!(receipt, Ok(Written::Complete { .. })),
                     "{shape}: {receipt:?} after {:?}",

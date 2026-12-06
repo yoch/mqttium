@@ -134,22 +134,27 @@ impl io::Read for Ciphertext<'_> {
     }
 }
 
-/// The socket as rustls writes its control records to it.
+/// The socket as rustls writes its control records to it. An interrupted
+/// write is asked again within the control output's budget
+/// (`super::retry_interrupted`).
 struct CiphertextOut<'a> {
     core: &'a ConnCore,
+    budget: Option<Instant>,
 }
 
 impl io::Write for CiphertextOut<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.core.send_bytes(bytes, &[])
+        self.core.send_bytes(bytes, &[], self.budget)
     }
 
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        #[cfg(test)]
-        if self.core.write_interrupted() {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
-        }
-        (&self.core.stream).write_vectored(bufs)
+        super::retry_interrupted(self.budget, || {
+            #[cfg(test)]
+            if self.core.write_interrupted() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            (&self.core.stream).write_vectored(bufs)
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -396,7 +401,13 @@ impl Task {
         if !self.state.wants_write() {
             return Ok(0);
         }
-        let mut writer = CiphertextOut { core: &self.core };
+        let mut writer = CiphertextOut {
+            core: &self.core,
+            budget: self
+                .machine
+                .control_pending
+                .and_then(|pending| pending.checked_add(WRITE_TIMEOUT)),
+        };
         match self.state.write_tls(&mut writer) {
             Ok(0) => Err("tls_write_zero"),
             Ok(count) => Ok(count),
@@ -679,7 +690,10 @@ impl Task {
         } else {
             ciphertext
         };
-        let count = match self.core.send_bytes(ciphertext, &[]) {
+        let count = match self
+            .core
+            .send_bytes(ciphertext, &[], Some(encoded.deadline))
+        {
             Ok(0) => return Err("tls_write_zero"),
             Ok(count) => count,
             Err(error) if retryable(&error) => return Ok(false),
