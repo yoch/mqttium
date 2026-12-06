@@ -527,3 +527,48 @@ fn continuously_selectable_acknowledgements_leave_the_ordinary_input_the_ninth_s
     });
 }
 
+/// An ordinary store result parked for an effect slot waits for its own
+/// release: it grants no retry to the business packets deferred for
+/// other reasons (a routing result) when the next effect is accepted.
+#[test]
+fn a_result_parked_for_an_effect_slot_grants_no_retry_to_deferred_packets() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        quiesce(runtime);
+        let result = Input::StoreResult {
+            effect: EffectId {
+                epoch: RunEpoch::new(1),
+                owner: LogicalOwnerId::new(0),
+                sequence: mqttiumd_contract::ids::EffectSeq::new(u64::MAX),
+            },
+            operation: OperationId::new(
+                mqttiumd_contract::ids::StoreIncarnation::new(u64::MAX),
+                RunEpoch::new(1),
+                LogicalOwnerId::new(0),
+                mqttiumd_contract::ids::OperationSeq::new(u64::MAX),
+            ),
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+        };
+        assert!(!runtime.maintenance_input(&result));
+        runtime
+            .requeue_needing_capacity(
+                result,
+                mqttiumd_contract::capacity::CapacityNeed {
+                    resource: Resource::EffectSlots,
+                    amount: 1,
+                    wake: WakeCondition::EffectAccepted,
+                },
+                None,
+                false,
+            )
+            .unwrap();
+        let parked = runtime.inputs.parked().is_some();
+        let awaited = std::mem::take(&mut runtime.effects_awaited);
+        runtime.inputs.clear();
+        assert!(parked, "the result was not parked at the head of its lane");
+        assert!(
+            !awaited,
+            "the parked result grants the deferred packets a retry at the next effect accepted"
+        );
+    });
+}
+
