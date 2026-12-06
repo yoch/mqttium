@@ -751,7 +751,7 @@ fn charged_reads(runtime: &Runtime<'_>) -> usize {
 /// cache, still enters, and a page then fits: a subscriber receives the
 /// publication.
 #[test]
-#[ignore = "a refused LoadWork stops the outbox scan, so the cache-releasing command behind it cannot run: charging parked pages and admitting that release contradict each other in this design"]
+#[ignore = "awaits pre-emission page admission (later stream): a LoadWork refused for a parked page's charge stops the outbox scan ahead of the cache-releasing command"]
 fn a_parked_page_keeps_the_charge_of_its_read() {
     PAYLOAD_BYTES.with(|bytes| bytes.set(Some(16)));
     with_runtime(128, |runtime, _| {
