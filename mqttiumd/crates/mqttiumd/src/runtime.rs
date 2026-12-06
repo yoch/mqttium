@@ -4106,7 +4106,8 @@ impl Runtime<'_> {
                     continue;
                 }
                 #[cfg(test)]
-                if self.hold_receipts_collected && matches!(input, Input::ReceiptsCollected { .. }) {
+                if self.hold_receipts_collected && matches!(input, Input::ReceiptsCollected { .. })
+                {
                     self.held_results.push(input_slot.take().expect("selected"));
                     continue;
                 }
