@@ -503,6 +503,16 @@ fn read_charge(topic: &[u8], entry: &RetainedEntry) -> usize {
         .saturating_add(entry.producer_client_id.len())
 }
 
+/// Whether the cold inventory reader accepts a row's topic and producer.
+/// An entry is installed only when it does, so the warm inventory never
+/// holds a row a reopened store would refuse to read.
+fn readable(topic: &[u8], client: &[u8]) -> bool {
+    mqttiumd_contract::topic::valid_name(topic)
+        && !client.is_empty()
+        && !client.contains(&0)
+        && std::str::from_utf8(client).is_ok()
+}
+
 /// The retained inventory as the current transaction sees it.
 #[derive(Clone, Copy)]
 struct Totals {
@@ -587,10 +597,7 @@ impl RetainedCache {
                     .and_then(|n| n.checked_add(client.len()))
                     .ok_or(ReadError::LimitExceeded)?,
             )?;
-            if !mqttiumd_contract::topic::valid_name(topic)
-                || client.is_empty()
-                || client.contains(&0)
-                || std::str::from_utf8(client).is_err()
+            if !readable(topic, client)
                 || reader::borrow_blob(row, 3, meta.limits.max_topic_bytes)? != topic
                 || row.get::<_, i64>(5)? != 1
                 || !matches!(row.get_ref(6)?, rusqlite::types::ValueRef::Null)
@@ -974,7 +981,12 @@ pub(super) fn install(
     producer_client_id: std::sync::Arc<[u8]>,
 ) -> Guard<()> {
     let client = producer_client_id.as_ref();
-    if client.is_empty() || client.contains(&0) || std::str::from_utf8(client).is_err() {
+    // The cold inventory reader's predicate, and its field limits.
+    let budget = inventory_budget();
+    if !readable(topic, client)
+        || topic.len() > budget.max_field_bytes.min(usize::from(u16::MAX))
+        || client.len() > MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes)
+    {
         return refused(RejectReason::PreconditionFailed);
     }
     conn.prepare_cached(
