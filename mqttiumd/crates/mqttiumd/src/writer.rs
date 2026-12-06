@@ -7326,6 +7326,65 @@ mod tests {
             "a shard lane took a request after Stop was accepted"
         );
     }
+
+    /// A periodic snapshot that fails after longer than its interval: the
+    /// store stays dirty, and the next attempt is owed a full interval
+    /// after that failure, not at once. The direct store (the
+    /// coordinator's pass instant) and the threaded writer (its reading
+    /// before the store call) both name the instant the attempt began.
+    #[test]
+    fn a_slow_failed_snapshot_owes_the_next_a_full_interval_after_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-slow-snapshot-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let events = Events::open(&dir.join("events.jsonl")).unwrap();
+        let interval = Duration::from_secs(1);
+        // No snapshot target: every save fails.
+        let handle = mqttiumd_store_volatile::VolatileHandle::in_memory(
+            StoreIncarnation::new(1),
+            limits(),
+            None,
+        )
+        .unwrap();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let mut store = StoreBackend::Volatile {
+            handle,
+            snapshot_interval: Some(interval),
+            last_snapshot: clock.now() - interval,
+            dirty: true,
+        };
+        for attempt in 1..=3 {
+            let began = clock.now();
+            assert!(
+                store.snapshot_due().is_some_and(|due| due <= began),
+                "attempt {attempt}: no snapshot owed"
+            );
+            // The store answers two intervals after the attempt began.
+            clock.advance(2 * interval);
+            assert!(
+                store.maybe_snapshot(&events, false, began).is_err(),
+                "attempt {attempt}: the save did not fail"
+            );
+            let failed = clock.now();
+            assert_eq!(
+                store.snapshot_due(),
+                Some(failed + interval),
+                "attempt {attempt}: the next is not owed a full interval after the failure"
+            );
+            assert!(
+                store
+                    .maybe_snapshot(&events, false, failed + interval - Duration::from_nanos(1))
+                    .is_ok(),
+                "attempt {attempt}: tried again before a full interval"
+            );
+            clock.advance(interval);
+        }
+        drop(clock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
