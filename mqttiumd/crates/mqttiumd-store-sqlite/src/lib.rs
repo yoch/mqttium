@@ -122,6 +122,10 @@ pub use group::{GroupRefused, MAX_GROUP};
 /// epoch while keeping live origins warm.
 pub(crate) const MAX_ORIGIN_CACHE_ENTRIES: usize = 256;
 
+/// An active session's revision, and its client identifier once a path that
+/// needs it has read it.
+pub(crate) type ActiveSession = (Revision, Option<std::sync::Arc<[u8]>>);
+
 /// Connection-local derived caches, strictly invalidated whenever SQLite's
 /// `PRAGMA data_version` changes (any commit by another connection) or when
 /// this store retires receipts or alters sessions. Freshly opened stores always
@@ -134,9 +138,7 @@ pub(crate) struct StoreCaches {
     pub(crate) open_receipts: Option<(usize, u64)>,
     pub(crate) frontiers: BTreeMap<ReceiptOrigin, Option<ReceiptClosure>>,
     pub(crate) origin_max_op: BTreeMap<ReceiptOrigin, Option<u64>>,
-    /// An active session's revision, and its client identifier once a
-    /// path that needs it has read it.
-    pub(crate) active_sessions: BTreeMap<SessionId, (Revision, Option<std::sync::Arc<[u8]>>)>,
+    pub(crate) active_sessions: BTreeMap<SessionId, ActiveSession>,
     pub(crate) retained: Option<retained::RetainedCache>,
 }
 

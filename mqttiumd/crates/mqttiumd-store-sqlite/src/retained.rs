@@ -541,9 +541,7 @@ impl RetainedCache {
         if let Some(old) = self.topics.remove(topic) {
             self.dec_pub(old.publication);
             self.total_bytes = self.total_bytes.saturating_sub(old.length);
-            self.read_charge = self
-                .read_charge
-                .saturating_sub(read_charge(topic, &old));
+            self.read_charge = self.read_charge.saturating_sub(read_charge(topic, &old));
         }
     }
 
@@ -759,7 +757,11 @@ pub(super) fn holds_publication(
     Some(count > 0)
 }
 
-fn for_each_retained<'a, F>(base: &'a RetainedCache, group_delta: &'a TxDelta, mut f: F) -> Guard<()>
+fn for_each_retained<'a, F>(
+    base: &'a RetainedCache,
+    group_delta: &'a TxDelta,
+    mut f: F,
+) -> Guard<()>
 where
     F: FnMut(&'a [u8], &'a RetainedEntry) -> Guard<()>,
 {
@@ -1058,8 +1060,12 @@ pub(super) fn subscribe(
     )? {
         return refused(RejectReason::PreconditionFailed);
     }
-    let retained_count =
-        effective_totals(ensure_loaded(conn, meta, caches)?, delta, &TxDelta::default())?.count;
+    let retained_count = effective_totals(
+        ensure_loaded(conn, meta, caches)?,
+        delta,
+        &TxDelta::default(),
+    )?
+    .count;
     // The producer filter of No Local reads the subscriber's client
     // identifier after the inventory, as the cold path did.
     let client = session_client_cached(conn, caches, delta, update.session)?;

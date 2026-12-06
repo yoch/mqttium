@@ -14,7 +14,7 @@ use mqttiumd_contract::ids::{
     RequestSeq,
 };
 use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
-use mqttiumd_contract::retained::{RetainMask, RetainedPublication, ReplaySubscriptions};
+use mqttiumd_contract::retained::{ReplaySubscriptions, RetainMask, RetainedPublication};
 use mqttiumd_lab::store::conformance::{
     INCARNATION, World, fixture_limits, operation_id, publication_id,
 };
@@ -250,11 +250,15 @@ fn retained_inventory_over_its_read_budget_is_refused_warm_grouped_and_reopened(
     let rev = route(warm);
     for (seq, topic) in (1..=3).zip(topics) {
         assert!(
-            warm.apply(&retained(ids, rev, seq, topic, b"v")).committed_now(),
+            warm.apply(&retained(ids, rev, seq, topic, b"v"))
+                .committed_now(),
             "write {seq} reads at most two rows"
         );
     }
-    assert!(warm.caches.get_mut().retained.is_some(), "the cache is warm");
+    assert!(
+        warm.caches.get_mut().retained.is_some(),
+        "the cache is warm"
+    );
     let new_topic = retained(ids, rev, 4, topics[3], b"v");
     assert_eq!(warm.apply(&new_topic), limit_exceeded(), "new topic");
     let overwrite = retained(ids, rev, 5, topics[0], b"w");
@@ -332,7 +336,9 @@ fn replay_refused_for_references_copies_no_topic_bytes() {
     );
     let rev = route(&store);
     let long = "x".repeat(200);
-    let topics: Vec<Vec<u8>> = (0..4).map(|k| format!("a/{long}{k}").into_bytes()).collect();
+    let topics: Vec<Vec<u8>> = (0..4)
+        .map(|k| format!("a/{long}{k}").into_bytes())
+        .collect();
     for (seq, topic) in (1..).zip(&topics) {
         assert!(
             store
@@ -426,7 +432,10 @@ fn retained_topic_the_inventory_reader_refuses_is_never_installed() {
 
     let cold = reopen(&mut store, &path);
     let after = retained(ids, rev, 5, b"w/2", b"v");
-    assert!(cold.apply(&after).committed_now(), "reopened handle goes on");
+    assert!(
+        cold.apply(&after).committed_now(),
+        "reopened handle goes on"
+    );
     let replay = subscribe(ids, rev, 6, 100_000, ids.c, &[b"w/#"]);
     assert!(cold.apply(&replay).committed_now());
     assert_eq!(cold.snapshot().expect("snapshot").retained.len(), 3);
@@ -616,7 +625,10 @@ fn non_retained_admission_without_targets_stages_its_publication() {
          BEGIN SELECT RAISE(ABORT, 'injected'); END;",
     );
     let reply = store.apply(&zero_target);
-    assert!(!reply.committed_now(), "admission under the fault: {reply:?}");
+    assert!(
+        !reply.committed_now(),
+        "admission under the fault: {reply:?}"
+    );
     assert!(!reply.wrote());
     on_file(&path, "DROP TRIGGER refuses_publications;");
     assert!(store.apply(&zero_target).committed_now());
@@ -994,13 +1006,20 @@ fn shared_delivery_finish_and_inbound_release_in_both_orders_keep_retained_value
             [&released, &finished]
         };
         for step in steps {
-            assert!(twin.apply(step).committed_now(), "finish_first={finish_first}");
+            assert!(
+                twin.apply(step).committed_now(),
+                "finish_first={finish_first}"
+            );
             let state = twin.same_state();
             assert_eq!(
                 state.retained[b"s/1".as_slice()].publication,
                 publication_id(ids.epoch, 1)
             );
-            assert!(state.publications.contains_key(&publication_id(ids.epoch, 1)));
+            assert!(
+                state
+                    .publications
+                    .contains_key(&publication_id(ids.epoch, 1))
+            );
         }
         let state = twin.same_state();
         assert_eq!(state.payloads[&payload_id(ids, 1)].references, 1);
