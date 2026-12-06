@@ -178,6 +178,14 @@ impl std::fmt::Debug for Alert {
     }
 }
 
+/// The time left from `now` until `until`: zero once it is reached,
+/// `Duration::MAX` without an instant. The served loop's wait reads it
+/// immediately before it blocks (`Wake::wait_until`), and the replay
+/// harness with its own clock when it decides whether a wait has ended.
+pub(crate) fn wait_left(until: Option<Instant>, now: Instant) -> Duration {
+    until.map_or(Duration::MAX, |until| until.saturating_duration_since(now))
+}
+
 impl Wake {
     #[must_use]
     pub fn new() -> Self {
@@ -306,18 +314,20 @@ impl Wake {
         self.0.pending.swap(false, Ordering::SeqCst)
     }
 
-    /// `wait` for a caller that read the clock at `now`, just before: the
-    /// first wait lasts `timeout` and the clock is read again only after a
-    /// return that was neither a signal nor the timeout. The wait may end
-    /// later than `now + timeout` by the time the caller took since `now`.
-    pub fn wait_from(&self, now: Instant, timeout: Duration) -> bool {
-        let signalled = self.wait_from_unrecorded(now, timeout);
+    /// Waits until signalled or until the instant `until` (`None`: until
+    /// signalled). The time left is read from the clock immediately before
+    /// each block (`wait_left`): a caller that reached `until` before it
+    /// called does not block. Returns whether a signal was consumed.
+    pub fn wait_until(&self, until: Option<Instant>) -> bool {
         #[cfg(test)]
-        self.record_wait(timeout, signalled);
+        let left = wait_left(until, Instant::now());
+        let signalled = self.wait_until_unrecorded(until);
+        #[cfg(test)]
+        self.record_wait(left, signalled);
         signalled
     }
 
-    fn wait_from_unrecorded(&self, now: Instant, timeout: Duration) -> bool {
+    fn wait_until_unrecorded(&self, until: Option<Instant>) -> bool {
         let Ok(mut guard) = self.0.lock.lock() else {
             return true;
         };
@@ -328,8 +338,6 @@ impl Wake {
             held = self.0.section();
             wake_record("Lock", serde_json::json!({})).sync(held.clone())
         });
-        let deadline = now.checked_add(timeout);
-        let mut remaining = timeout;
         loop {
             if self.0.pending.swap(false, Ordering::SeqCst) {
                 #[cfg(feature = "model-trace")]
@@ -342,6 +350,7 @@ impl Wake {
             crate::model_trace::emit_in("wake", || {
                 wake_record("Check", serde_json::json!({ "pending": false })).sync(held.clone())
             });
+            let remaining = wait_left(until, Instant::now());
             if remaining.is_zero() {
                 #[cfg(feature = "model-trace")]
                 crate::model_trace::emit_in("wake", || {
@@ -364,10 +373,6 @@ impl Wake {
                 // The check after the time-out: `Relock` above is refused.
                 return self.0.pending.swap(false, Ordering::SeqCst);
             }
-            remaining = match deadline {
-                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-                None => timeout,
-            };
         }
     }
 
@@ -1198,18 +1203,18 @@ mod tests {
         producer.join().unwrap();
     }
 
-    /// `wait_from` measures its timeout from the caller's reading: it ends
-    /// no earlier than `now + timeout`, and a signal raised before it, or
-    /// during it, ends it at once.
+    /// `wait_until` ends no earlier than its instant, at once when the
+    /// instant is past, and a signal raised before it, or during it, ends
+    /// it at once.
     #[test]
-    fn a_wait_from_a_reading_ends_at_its_timeout_or_at_a_signal() {
+    fn a_wait_until_an_instant_ends_at_it_or_at_a_signal() {
         let wake = Wake::new();
         let now = Instant::now();
-        assert!(!wake.wait_from(now, Duration::from_millis(20)));
+        assert!(!wake.wait_until(Some(now + Duration::from_millis(20))));
         assert!(now.elapsed() >= Duration::from_millis(20));
         wake.wake();
         let started = Instant::now();
-        assert!(wake.wait_from(started, Duration::from_secs(5)));
+        assert!(wake.wait_until(Some(started + Duration::from_secs(5))));
         assert!(started.elapsed() < Duration::from_secs(1));
         let remote = wake.clone();
         let producer = thread::spawn(move || {
@@ -1217,10 +1222,15 @@ mod tests {
             remote.wake();
         });
         let started = Instant::now();
-        assert!(wake.wait_from(started, Duration::from_secs(5)));
+        assert!(wake.wait_until(Some(started + Duration::from_secs(5))));
         assert!(started.elapsed() < Duration::from_secs(2));
         producer.join().unwrap();
-        assert!(!wake.wait_from(Instant::now(), Duration::ZERO));
+        assert!(!wake.wait_until(Some(Instant::now())));
+        let past = Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        let started = Instant::now();
+        assert!(!wake.wait_until(Some(past)));
+        assert!(started.elapsed() < Duration::from_millis(5));
     }
 
     /// Model `MDeadlineWait`, `mut-flag-no-notify`: a waiter whose wait no
@@ -1238,7 +1248,7 @@ mod tests {
             let waiter = wake.clone();
             let (done, ended) = std::sync::mpsc::channel();
             let sleeper = thread::spawn(move || {
-                let signalled = waiter.wait_from(Instant::now(), Duration::MAX);
+                let signalled = waiter.wait_until(None);
                 let _ = done.send(signalled);
             });
             // The waiter is parked before the signal is raised.
@@ -1262,8 +1272,9 @@ mod tests {
         let ticked = Wake::new();
         ticked.plant_no_notify_for_test();
         let waiter = ticked.clone();
-        let sleeper =
-            thread::spawn(move || waiter.wait_from(Instant::now(), Duration::from_millis(200)));
+        let sleeper = thread::spawn(move || {
+            waiter.wait_until(Some(Instant::now() + Duration::from_millis(200)))
+        });
         thread::sleep(Duration::from_millis(50));
         ticked.wake();
         assert!(sleeper.join().unwrap(), "the bounded wait found the signal");

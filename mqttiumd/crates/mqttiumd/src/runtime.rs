@@ -116,25 +116,24 @@ pub(crate) enum PassEnd {
 
 impl PassEnd {
     /// The wait from `now`: `None` for another pass at once,
-    /// `Duration::MAX` for a wait only a signal ends.
+    /// `Duration::MAX` for a wait only a signal ends. Tests.
+    #[cfg(test)]
     pub(crate) fn timeout(self, now: Instant) -> Option<Duration> {
+        self.wait_until()
+            .map(|until| crate::wake::wait_left(until, now))
+    }
+
+    /// The wait: `None` for another pass at once, `Some(None)` for a wait
+    /// only a signal ends, `Some(Some(instant))` for a wait that ends at the
+    /// instant at the latest. The served loop and the replay harness both
+    /// measure the time left from it (`wake::wait_left`).
+    pub(crate) fn wait_until(self) -> Option<Option<Instant>> {
         match self {
             Self::Again(_) => None,
-            Self::WaitFor(_, until) | Self::WaitUntil(until) => {
-                Some(until.map_or(Duration::MAX, |until| until.saturating_duration_since(now)))
-            }
+            Self::WaitFor(_, until) | Self::WaitUntil(until) => Some(until),
         }
     }
 
-    /// The instant the wait ends without a signal; `None` for another pass
-    /// or for a wait only a signal ends. Tests.
-    #[cfg(test)]
-    pub(crate) fn until(self) -> Option<Instant> {
-        match self {
-            Self::Again(_) => None,
-            Self::WaitFor(_, until) | Self::WaitUntil(until) => until,
-        }
-    }
 }
 
 /// Why a pass is followed by another at once.

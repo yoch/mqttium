@@ -917,7 +917,7 @@ impl World {
             State::Held => self.hold_released,
             State::Waiting { until } => {
                 self.wake_of(actor).is_some_and(Wake::is_pending)
-                    || until.is_some_and(|until| crate::mono::now() >= until)
+                    || crate::wake::wait_left(until, crate::mono::now()).is_zero()
             }
             State::Sleeping { until } => crate::mono::now() >= until,
             State::Receiving { deadline, polls } => {
@@ -1545,9 +1545,8 @@ impl World {
                 entry.generation = Some(generation);
             }
         }
-        match end.timeout(now) {
-            Some(_) => {
-                let until = end.until();
+        match end.wait_until() {
+            Some(until) => {
                 self.coord_state = State::Waiting { until };
                 match until {
                     Some(until) => outcome.push_str(&format!(

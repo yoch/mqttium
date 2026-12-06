@@ -435,7 +435,7 @@ fn a_wait_after_a_pass_that_crossed_its_deadline_does_not_block() {
     thread::sleep(Duration::from_millis(40));
     let _ = wake.take_waits_for_test();
     let before = Instant::now();
-    super::start::served_wait(&wake, end, start);
+    super::start::served_wait(&wake, end);
     let waited = before.elapsed();
     let waits = wake.take_waits_for_test();
     assert_eq!(
