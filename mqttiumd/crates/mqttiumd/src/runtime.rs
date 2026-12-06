@@ -1147,6 +1147,7 @@ struct Runtime<'a> {
     last_message_clock_sync: Instant,
     message_clock_needed: bool,
     clock: Arc<dyn SessionClock>,
+    system_clock: bool,
     clock_anchor: SessionClockAnchor,
     clock_checkpoint: Option<(SessionClockReading, Instant)>,
     last_clock_checkpoint: Instant,
@@ -2800,7 +2801,13 @@ impl Runtime<'_> {
                 #[cfg(feature = "test-hooks")]
                 (self.hooks.clone(), self.events.clone()),
             ),
-            None => net::spawn_with_ready(stream, self.clock.clone(), self.wake.clone(), ready),
+            None => net::spawn_with_ready(
+                stream,
+                self.clock.clone(),
+                self.wake.clone(),
+                ready,
+                self.system_clock,
+            ),
         }
         .map_err(|_| Failure::plain("socket_spawn"))?;
         let sendbuf = io.send_buffer_bytes();

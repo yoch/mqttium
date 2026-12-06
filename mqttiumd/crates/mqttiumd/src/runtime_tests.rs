@@ -241,6 +241,7 @@ fn with_runtime_at(
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
         clock: boot.clock,
+        system_clock: boot.system_clock,
         clock_anchor: boot.clock_anchor,
         clock_checkpoint: None,
         last_clock_checkpoint: Instant::now(),
@@ -503,8 +504,14 @@ fn peer_on(
     runtime.peers.insert(
         generation,
         Peer {
-            io: net::spawn_with_ready(socket, runtime.clock.clone(), runtime.wake.clone(), ready)
-                .unwrap(),
+            io: net::spawn_with_ready(
+                socket,
+                runtime.clock.clone(),
+                runtime.wake.clone(),
+                ready,
+                runtime.system_clock,
+            )
+            .unwrap(),
             created_ns: now_ns,
             last_packet_ns: now_ns,
             ingress: 0,
@@ -10862,6 +10869,7 @@ fn direct_runtime<'a>(
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
         clock: boot.clock,
+        system_clock: boot.system_clock,
         clock_anchor: boot.clock_anchor,
         clock_checkpoint: None,
         last_clock_checkpoint: Instant::now(),
