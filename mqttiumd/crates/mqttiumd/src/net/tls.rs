@@ -134,27 +134,24 @@ impl io::Read for Ciphertext<'_> {
     }
 }
 
-/// The socket as rustls writes its control records to it. An interrupted
-/// write is asked again within the control output's budget
-/// (`super::retry_interrupted`): a control record has no expiry.
+/// The socket as rustls writes its control records to it: one socket
+/// write per call. An interruption by a signal is returned to the turn,
+/// which is runnable again at once (`Flush::Interrupted`).
 struct CiphertextOut<'a> {
     core: &'a ConnCore,
-    budget: Option<Instant>,
 }
 
 impl io::Write for CiphertextOut<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        super::retry_interrupted(self.budget, || self.core.send_bytes(bytes, &[]))
+        self.core.send_bytes(bytes, &[])
     }
 
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        super::retry_interrupted(self.budget, || {
-            #[cfg(test)]
-            if self.core.write_interrupted() {
-                return Err(io::Error::from(io::ErrorKind::Interrupted));
-            }
-            (&self.core.stream).write_vectored(bufs)
-        })
+        #[cfg(test)]
+        if self.core.write_interrupted() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        (&self.core.stream).write_vectored(bufs)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -179,6 +176,19 @@ fn tls_failure(error: &Error) -> &'static str {
         Error::FailedToGetCurrentTime => "tls_certificate_clock",
         _ => "tls_protocol_error",
     }
+}
+
+/// What one attempt at the control records left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flush {
+    /// The socket took this many bytes: zero when it took none or nothing
+    /// was queued.
+    Sent(usize),
+    /// A signal interrupted the write: nothing left, and the socket's room
+    /// is unknown. The task is runnable at once, behind the other ready
+    /// tasks of its reactor; waiting for writability would rest it on an
+    /// edge the socket may never raise.
+    Interrupted,
 }
 
 struct Encoded {
@@ -397,21 +407,29 @@ impl Task {
         }
     }
 
-    fn flush_control(&mut self) -> Result<usize, &'static str> {
+    /// One attempt at the queued control records. Once active, the attempts
+    /// of one control output share one write budget, counted from the first
+    /// (`Machine::control_pending`) and checked before each; the
+    /// handshake's deadline bounds its own (`handshake_turn`).
+    fn flush_control(&mut self) -> Result<Flush, &'static str> {
         if !self.state.wants_write() {
-            return Ok(0);
+            return Ok(Flush::Sent(0));
         }
-        let mut writer = CiphertextOut {
-            core: &self.core,
-            budget: self
+        if matches!(self.machine.phase, Phase::Active) {
+            let first = *self
                 .machine
                 .control_pending
-                .and_then(|pending| pending.checked_add(WRITE_TIMEOUT)),
-        };
+                .get_or_insert_with(Instant::now);
+            if first.elapsed() >= WRITE_TIMEOUT {
+                return Err("tls_control_write_timeout");
+            }
+        }
+        let mut writer = CiphertextOut { core: &self.core };
         match self.state.write_tls(&mut writer) {
             Ok(0) => Err("tls_write_zero"),
-            Ok(count) => Ok(count),
-            Err(error) if retryable(&error) => Ok(0),
+            Ok(count) => Ok(Flush::Sent(count)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(Flush::Interrupted),
+            Err(error) if retryable(&error) => Ok(Flush::Sent(0)),
             Err(_) => Err("tls_write_io"),
         }
     }
@@ -451,7 +469,17 @@ impl Task {
             if received >= HANDSHAKE_BYTES {
                 return Err("tls_handshake_bytes");
             }
-            let sent = self.flush_control()?;
+            let sent = match self.flush_control()? {
+                Flush::Sent(sent) => sent,
+                // Runnable at once: the next turn checks the deadline
+                // first, after the other ready tasks of the reactor.
+                Flush::Interrupted => {
+                    return Ok(Turn {
+                        progress: true,
+                        deadline: Some(start + HANDSHAKE_TIMEOUT),
+                    });
+                }
+            };
             let (read, _) = self.read_ciphertext(HANDSHAKE_BYTES - received, true)?;
             received += read;
             self.machine.phase = Phase::Handshake { start, received };
@@ -514,7 +542,7 @@ impl Task {
             .write(&[])
             .map_err(|_| "tls_control_encode")?;
         if self.state.wants_write() {
-            return Ok((None, self.flush_control()? != 0));
+            return Ok((None, self.flush_control()? != Flush::Sent(0)));
         }
         if self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty()) {
             return Ok((None, false));

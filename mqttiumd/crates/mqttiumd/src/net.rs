@@ -3950,31 +3950,6 @@ fn clears_read_debt(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
 }
 
-/// A socket write a signal interrupted wrote nothing and says nothing of
-/// the socket's room: it is asked again at once, until the write budget
-/// ends (`budget`, or `WRITE_TIMEOUT` from the first interruption). Taken
-/// as `WouldBlock`, it would rest the task until an edge the socket may
-/// never raise again. The TLS control records only: a frame's attempt
-/// handles the interruption itself (`Attempt::Interrupted`).
-#[inline]
-fn retry_interrupted(
-    budget: Option<Instant>,
-    mut write: impl FnMut() -> io::Result<usize>,
-) -> io::Result<usize> {
-    let mut until = budget;
-    loop {
-        match write() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                let until = *until.get_or_insert_with(|| Instant::now() + WRITE_TIMEOUT);
-                if Instant::now() >= until {
-                    return Err(error);
-                }
-            }
-            result => return result,
-        }
-    }
-}
-
 fn retryable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
