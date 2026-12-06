@@ -511,30 +511,37 @@ impl LogStore {
             }
             let _ = points.pass(StorePoint::Creating);
             let lease = acquire_writer_lock(path)?;
-            let store = VolatileStore::create(incarnation, limits);
-            let initial_state = store.snapshot().map_err(OpenError::Read)?;
-            save_state_atomic(path, &initial_state, policy.as_ref(), &lease)?;
-            let (wal, footer_key) = write_fresh_wal_atomic(&wal_path, incarnation, 0)?;
-            return Ok(Self {
-                store,
-                path: path.to_path_buf(),
-                wal_path,
-                wal,
-                footer_key,
-                wal_len: WAL_HEADER_LEN,
-                wal_alloc_len: WAL_HEADER_LEN,
-                checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
-                policy,
-                sqlite_settings: None,
-                lease,
-                durability: Durability::Available,
-                compact_at: DEFAULT_CHECKPOINT_BYTES,
-                rotation_due: None,
-                points,
-                #[cfg(feature = "log-write-points")]
-                write_hook: None,
-                encode_buf: Vec::new(),
-            });
+            // Decided again under the lease: another process may have
+            // created the store, written to it and released it since it was
+            // found missing. Then it is opened as any existing store.
+            if path.try_exists().map_err(OpenError::WriterLock)? {
+                drop(lease);
+            } else {
+                let store = VolatileStore::create(incarnation, limits);
+                let initial_state = store.snapshot().map_err(OpenError::Read)?;
+                save_state_atomic(path, &initial_state, policy.as_ref(), &lease)?;
+                let (wal, footer_key) = write_fresh_wal_atomic(&wal_path, incarnation, 0)?;
+                return Ok(Self {
+                    store,
+                    path: path.to_path_buf(),
+                    wal_path,
+                    wal,
+                    footer_key,
+                    wal_len: WAL_HEADER_LEN,
+                    wal_alloc_len: WAL_HEADER_LEN,
+                    checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
+                    policy,
+                    sqlite_settings: None,
+                    lease,
+                    durability: Durability::Available,
+                    compact_at: DEFAULT_CHECKPOINT_BYTES,
+                    rotation_due: None,
+                    points,
+                    #[cfg(feature = "log-write-points")]
+                    write_hook: None,
+                    encode_buf: Vec::new(),
+                });
+            }
         }
 
         let sqlite = match policy.as_ref() {
