@@ -106,6 +106,35 @@ pub(super) fn no_persist_room() -> Stop {
     no_resolution_room()
 }
 
+/// The adapter's room for the answers its business lane keeps, as it
+/// stands before a step (`Owner::set_reply_room`): the answers of business
+/// `Persist`s and resolutions, and the pages of Will reads. The adapter
+/// charges an answer's room from the effect's acceptance to the answer's
+/// disposition; an effect it cannot admit waits in the box, and with it
+/// every effect the box holds behind it, among which the acknowledgements
+/// whose emission is what disposes of the answers that would return that
+/// room. So such an effect is emitted only when the room left, less those
+/// already waiting in the box or drafted in this step, admits it: a step
+/// that finds none is handed back and taken up again once a business
+/// answer is disposed of. The step that disposes of an answer finds that
+/// answer's room among the free: a follow-up of the answer reuses it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReplyRoom {
+    /// The business answers the adapter can admit before the step.
+    pub free: usize,
+}
+
+impl ReplyRoom {
+    /// No bound: an adapter that says nothing admits every answer.
+    pub const UNBOUNDED: Self = Self { free: usize::MAX };
+}
+
+/// A step whose business `Persist`, resolution or Will read finds no room
+/// for its answer: it waits for a business answer to be disposed of.
+pub(super) fn no_reply_room() -> Stop {
+    no_resolution_room()
+}
+
 /// The one prompt resolution a session open may have (ADR 0071): either
 /// its first deadline, which falls after the open resolution delay, or an
 /// undecided answer, whichever comes first, spends it when a place among
@@ -245,6 +274,84 @@ impl Owner {
             .filter(|held| **held == Some(operation))
             .count();
         waiting < room.free && held + own < room.per_operation
+    }
+    /// Whether a business `Persist`, a resolution or a Will read finds room
+    /// for its answer beside those already waiting in the box or drafted in
+    /// this step (`ReplyRoom`). Two reads and a comparison while the room
+    /// exceeds what a transition can draft: it is on the path of every
+    /// QoS 1 and 2 publication and delivery.
+    ///
+    /// Near the bound the effects drafted in this step are counted (three
+    /// at most), and the box counts every resolution with the business
+    /// answers: when that count refuses, those the business lane does not
+    /// keep are left out (`unkept_resolutions_waiting`, a walk of the box).
+    #[inline(always)]
+    pub(super) fn reply_admitted(&self, draft: &Draft) -> bool {
+        let free = self.reply_room.free;
+        let waiting = self.outbox.business_replies();
+        free == usize::MAX
+            || waiting + super::MAX_TRANSITION_EFFECTS < free
+            || self.reply_admitted_near_bound(waiting, draft)
+    }
+
+    /// `reply_admitted` near the bound: the effects drafted in this step
+    /// counted, the resolutions the business lane does not keep left out.
+    #[cold]
+    fn reply_admitted_near_bound(&self, waiting: usize, draft: &Draft) -> bool {
+        let free = self.reply_room.free;
+        let drafted = draft
+            .effects
+            .items
+            .iter()
+            .take(draft.effects.count)
+            .flatten()
+            .filter(|effect| match effect.effect() {
+                Effect::Persist { command } => !matches!(
+                    command.recipe.get(),
+                    Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
+                ),
+                Effect::LoadWills { .. } | Effect::ResolveAndFence { .. } => true,
+                _ => false,
+            })
+            .count();
+        let waiting = waiting + drafted;
+        waiting < free
+            || (self.outbox.resolutions() != 0
+                && waiting - self.unkept_resolutions_waiting() < free)
+    }
+
+    /// The resolutions waiting in the box whose answer the adapter's
+    /// business lane does not keep: those of live lifecycle and Will
+    /// operations, answered on its control lane, and those of finished
+    /// operations, which it drops.
+    #[cold]
+    fn unkept_resolutions_waiting(&self) -> usize {
+        self.outbox
+            .pending()
+            .filter(|effect| {
+                matches!(effect.effect(), Effect::ResolveAndFence { operation }
+                    if self.will_operation_is_live(*operation)
+                        || self
+                            .lifecycle
+                            .iter()
+                            .any(|f| f.in_flight.operation == *operation)
+                        || self.is_finished_operation(*operation))
+            })
+            .count()
+    }
+
+    /// The effects waiting in the box whose answer the adapter's business
+    /// lane keeps (`ReplyRoom`): business `Persist`s, Will reads and
+    /// resolutions of business operations. Walks the box when it holds a
+    /// resolution: for checks.
+    #[must_use]
+    pub fn waiting_business_replies(&self) -> usize {
+        let waiting = self.outbox.business_replies();
+        if self.outbox.resolutions() == 0 {
+            waiting
+        } else {
+            waiting - self.unkept_resolutions_waiting()
+        }
     }
     /// Whether a lifecycle or Will `Persist` finds room for its answer
     /// beside those already waiting in the box or drafted in this step
