@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots};
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, Resource};
 use mqttiumd_contract::command::{
     ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, FinishDelivery, FrozenRecipe,
     Recipe,
@@ -14,10 +14,13 @@ use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreR
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::SubscriptionChange;
 use mqttiumd_lab::store::conformance::{
-    TOPIC, World, accounts_match_what_is_held, altered, open, operation_id, publication_id,
+    TOPIC, World, accounts_match_what_is_held, altered, fixture_limits, open, operation_id,
+    publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
-use mqttiumd_store_api::{Durability, DurableStore, ReadError, RecoveryRefused, UnknownCause};
+use mqttiumd_store_api::{
+    Durability, DurableStore, Limits, ReadError, RecoveryRefused, UnknownCause,
+};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -769,4 +772,118 @@ fn final_payload_release_with_inconsistent_refs_preserves_publication_for_remain
         remaining_publications, 1,
         "publication metadata must stay while another obligation still references it"
     );
+}
+
+#[test]
+fn claim_delivery_at_exchange_slot_limit_preserves_refusal_priority_without_tripping_insert() {
+    let path = fresh_path("claim-capacity-priority");
+    let limits = Limits {
+        exchange_slots: ExchangeSlots::new(1),
+        receipt_slots: ReceiptSlots::new(64),
+        ..fixture_limits()
+    };
+    let mut world = World::with_limits(
+        &|incarnation, lim| SqliteStore::create(&path, incarnation, lim).unwrap(),
+        limits,
+    );
+    let epoch = world.epoch;
+    let pub1 = publication_id(epoch, 1);
+    let pub2 = publication_id(epoch, 2);
+
+    // Admit two non-retained QoS 1 publications (0 exchange slots consumed).
+    assert!(
+        world
+            .store
+            .apply(&qos1_admission(&world, 1, 1, b"p1", &[world.b, world.c]))
+            .committed_now()
+    );
+    assert!(
+        world
+            .store
+            .apply(&qos1_admission(&world, 2, 2, b"p2", &[world.b]))
+            .committed_now()
+    );
+
+    // Claim (pub1, 0) for world.b with packet_id 1 -> exhausts the single exchange slot.
+    let first_claim = command(Recipe::ClaimDelivery(ClaimDelivery {
+        operation: operation_id(epoch, 3),
+        delivery: DeliveryId {
+            publication: pub1,
+            index: 0,
+        },
+        target: world.b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+    }));
+    assert!(world.store.apply(&first_claim).committed_now());
+
+    // Inject a failing BEFORE INSERT trigger on outbound.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER fail_outbound_insert BEFORE INSERT ON outbound
+         BEGIN SELECT RAISE(ABORT, 'outbound insert fault'); END;",
+    )
+    .unwrap();
+    drop(raw);
+
+    // 1. Free keys at the exchange-slot limit: must record CapacityExceeded(ExchangeSlots)
+    //    without reaching INSERT INTO outbound.
+    let free_at_limit = command(Recipe::ClaimDelivery(ClaimDelivery {
+        operation: operation_id(epoch, 4),
+        delivery: DeliveryId {
+            publication: pub1,
+            index: 1,
+        },
+        target: world.c,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(2).unwrap(),
+    }));
+    let free_reply = world.store.apply(&free_at_limit);
+    assert_eq!(
+        free_reply.reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            RejectReason::CapacityExceeded(Resource::ExchangeSlots)
+        ))
+    );
+    assert!(free_reply.wrote());
+
+    // 2. Occupied delivery key at the limit: PreconditionFailed still beats CapacityExceeded.
+    let dup_delivery = command(Recipe::ClaimDelivery(ClaimDelivery {
+        operation: operation_id(epoch, 5),
+        delivery: DeliveryId {
+            publication: pub1,
+            index: 0,
+        },
+        target: world.b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(9).unwrap(),
+    }));
+    let dup_delivery_reply = world.store.apply(&dup_delivery);
+    assert_eq!(
+        dup_delivery_reply.reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            RejectReason::PreconditionFailed
+        ))
+    );
+    assert!(dup_delivery_reply.wrote());
+
+    // 3. Occupied (target, packet_id) key at the limit: PreconditionFailed beats CapacityExceeded.
+    let dup_packet = command(Recipe::ClaimDelivery(ClaimDelivery {
+        operation: operation_id(epoch, 6),
+        delivery: DeliveryId {
+            publication: pub2,
+            index: 0,
+        },
+        target: world.b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+    }));
+    let dup_packet_reply = world.store.apply(&dup_packet);
+    assert_eq!(
+        dup_packet_reply.reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            RejectReason::PreconditionFailed
+        ))
+    );
+    assert!(dup_packet_reply.wrote());
 }
