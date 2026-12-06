@@ -5,6 +5,7 @@
 //! orders, nor wait for a release that no event announces.
 use super::settled_wait::{
     connected, passes_until_wait, quiesce, unmatched_publication, with_settling_runtime,
+    with_settling_store,
 };
 use super::*;
 use mqttiumd_contract::packet::Qos2Ack;
@@ -695,3 +696,144 @@ fn work_released_from_aside_steps_on_a_fresh_message_clock() {
     });
 }
 
+/// The durable direct store's receipt window, its registration submitted
+/// and its answer held back (`held_results`): every control receipt is
+/// taken, and the collection is outstanding.
+fn hold_registration(runtime: &mut Runtime<'_>) {
+    runtime.hold_receipts_collected = true;
+    runtime.queue(Input::MaintainReceipts).unwrap();
+    until(runtime, |r| !r.held_results.is_empty());
+    assert!(
+        runtime.owner.control_receipts_full() && !runtime.owner.collection_ready(),
+        "the registration is not outstanding"
+    );
+}
+
+/// Lets the held registration answer go.
+fn release_registration(runtime: &mut Runtime<'_>) {
+    runtime.hold_receipts_collected = false;
+    for held in std::mem::take(&mut runtime.held_results) {
+        runtime.queue(held).unwrap();
+    }
+}
+
+/// The maintenance inputs a trace selected.
+fn maintenance_selections(trace: &[String]) -> usize {
+    trace
+        .iter()
+        .filter(|line| line.starts_with("select MaintainReceipts"))
+        .count()
+}
+
+/// A packet refused for want of result slots while the control receipts
+/// are all taken (the initial registration is outstanding) asks for
+/// receipt maintenance, once across repeated passes.
+#[test]
+fn a_packet_refused_for_result_slots_while_the_registration_is_outstanding_asks_for_maintenance_once()
+{
+    with_settling_store(
+        Limits::BOUNDED,
+        crate::writer::StorageMode::Durable,
+        |runtime, _| {
+            // The registration is the store's first operation: the
+            // connection has no session yet, and its packet, queued as the
+            // reader queues it, is refused before the core reads it.
+            quiesce(runtime);
+            hold_registration(runtime);
+            let (generation, _socket) = peer(runtime);
+            quiesce(runtime);
+            runtime.maintenance_needed = false;
+            runtime.force_packet_capacity = Some((generation, Resource::ResultSlots));
+            runtime.selection_trace = Some(Vec::new());
+            let source = runtime.peers.get_mut(&generation).unwrap();
+            source.ingress += 1;
+            let ping = Input::Packet {
+                connection: generation,
+                ingress_order: source.ingress,
+                packet: InboundPacket::Pingreq,
+            };
+            runtime.queue(ping).unwrap();
+            for _ in 0..8 {
+                runtime.turn_at(Instant::now()).unwrap();
+            }
+            let trace = runtime.selection_trace.take().unwrap_or_default();
+            runtime.force_packet_capacity = None;
+            runtime.deferred_inputs.clear();
+            runtime.deferred_by_conn.clear();
+            let refused = trace
+                .iter()
+                .any(|line| line.starts_with("select Packet") && line.contains("ResultSlots"));
+            release_registration(runtime);
+            quiesce(runtime);
+            assert!(refused, "the packet was not refused: {trace:?}");
+            assert_eq!(
+                maintenance_selections(&trace),
+                1,
+                "maintenance requests: {trace:?}"
+            );
+        },
+    );
+}
+
+/// A control input refused for result slots while the control receipts
+/// are all taken and their collection is outstanding (the initial
+/// registration), as a rejected takeover's follow-up is, asks for
+/// maintenance once: the maintenance, applied as nothing while the
+/// collection is outstanding, is not asked again pass after pass by the
+/// retries its progress allows. The coordinator reaches waits; the
+/// collection's answer then lets the input through.
+#[test]
+fn a_control_input_refused_while_its_collection_is_outstanding_lets_the_coordinator_wait() {
+    with_settling_store(
+        Limits::BOUNDED,
+        crate::writer::StorageMode::Durable,
+        |runtime, _| {
+            quiesce(runtime);
+            hold_registration(runtime);
+            quiesce(runtime);
+            runtime.force_result_slots = Some(|input| matches!(input, Input::DiscoverWills));
+            runtime.queue(Input::DiscoverWills).unwrap();
+            runtime.selection_trace = Some(Vec::new());
+            // Idle passes that end in a wait. The direct durable store's
+            // message-expiry sweep takes about as long as its interval on
+            // this store, so the wait's instant may be past already: the
+            // end of the pass is what is judged.
+            let mut waits = 0;
+            let mut ends = Vec::new();
+            for _ in 0..32 {
+                let before = runtime.progress;
+                runtime.turn_at(Instant::now()).unwrap();
+                let idle = runtime.progress == before;
+                let _ = runtime.wake.take();
+                let end = runtime.after_pass(idle, true, Instant::now());
+                if idle && end.wait_until().is_some() {
+                    waits += 1;
+                }
+                ends.push(end);
+            }
+            let trace = runtime.selection_trace.take().unwrap_or_default();
+            runtime.force_result_slots = None;
+            let refused = trace
+                .iter()
+                .any(|line| line.starts_with("select DiscoverWills") && line.contains("ResultSlots"));
+            let requests = maintenance_selections(&trace);
+            let tail: Vec<&String> = trace.iter().rev().take(6).collect();
+            runtime.selection_trace = Some(Vec::new());
+            release_registration(runtime);
+            until(runtime, |r| r.owner.collection_ready() && r.control_inputs.is_empty());
+            let after = runtime.selection_trace.take().unwrap_or_default();
+            assert!(refused, "the control input was not refused: {tail:?}");
+            assert!(
+                waits != 0,
+                "the coordinator never waits; {requests} maintenance requests, last selections {tail:?}, ends {ends:?}"
+            );
+            assert!(requests <= 1, "maintenance asked again without a change: {tail:?}");
+            assert!(
+                after
+                    .iter()
+                    .any(|line| line.starts_with("select DiscoverWills") && line.contains("Applied")),
+                "the control input did not go through after the answer: {after:?}"
+            );
+        },
+    );
+}
