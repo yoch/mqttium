@@ -534,6 +534,13 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
 /// resumed connection must get the PUBREL, then the next PUBLISH.
 #[test]
 fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
+    if left_out_without_the_tick(
+        "a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel",
+        "its seeds were kept for the schedules the generator makes with the tick; without it \
+         seed 14 completes m0 before the stop, and the long campaigns check every seed's oracles",
+    ) {
+        return;
+    }
     let mut failing = Vec::new();
     for (faults, seed, m1_sent) in [(false, 266, false), (true, 14, true)] {
         let outcome = run_seed(spec(Family::Qos2, 0, faults), seed, Mutant::None);

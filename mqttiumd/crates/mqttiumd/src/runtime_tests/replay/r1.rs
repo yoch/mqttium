@@ -564,6 +564,12 @@ fn connacks(executed: &str) -> Vec<&str> {
 
 #[test]
 fn r1_a_lost_open_answer_of_a_group_is_resolved_from_its_own_receipt() {
+    if left_out_without_the_tick(
+        "r1_a_lost_open_answer_of_a_group_is_resolved_from_its_own_receipt",
+        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
+    ) {
+        return;
+    }
     let dir = Directory::new("r1");
     let _faults = Faults;
     let (result, executed) = replay(&dir, &r1_schedule());
@@ -612,6 +618,12 @@ fn reopened_with_both_sessions(dir: &Directory) {
 
 #[test]
 fn r1_control_a_withheld_open_is_fenced_and_refused() {
+    if left_out_without_the_tick(
+        "r1_control_a_withheld_open_is_fenced_and_refused",
+        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
+    ) {
+        return;
+    }
     let dir = Directory::new("r1-control");
     let _faults = Faults;
     let (result, executed) = replay(&dir, &control_schedule());
@@ -638,6 +650,12 @@ fn r1_control_a_withheld_open_is_fenced_and_refused() {
 
 #[test]
 fn r1b_an_open_resolved_after_its_connect_deadline_is_reconciled_without_a_connack() {
+    if left_out_without_the_tick(
+        "r1b_an_open_resolved_after_its_connect_deadline_is_reconciled_without_a_connack",
+        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
+    ) {
+        return;
+    }
     r1b(&r1b_schedule(), R1B_EXECUTED.trim());
 }
 
@@ -646,6 +664,12 @@ fn r1b_an_open_resolved_after_its_connect_deadline_is_reconciled_without_a_conna
 /// the virtual clock, so the replay executes as R1b does.
 #[test]
 fn r1b_executes_the_same_after_a_real_delay_before_the_open() {
+    if left_out_without_the_tick(
+        "r1b_executes_the_same_after_a_real_delay_before_the_open",
+        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
+    ) {
+        return;
+    }
     const SLEEP: &str = "real-sleep 3000";
     let schedule = r1b_schedule().replacen(
         "send A connect r1-a\n",
@@ -755,6 +779,12 @@ fn r1b_fails_when_the_session_change_of_a_closed_connection_is_dropped() {
 /// R1 executes to the same text.
 #[test]
 fn r1_kept_as_executed_replays_to_itself() {
+    if left_out_without_the_tick(
+        "r1_kept_as_executed_replays_to_itself",
+        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
+    ) {
+        return;
+    }
     let dir = Directory::new("r1-kept");
     let _faults = Faults;
     let (result, executed) = replay(&dir, R1_EXECUTED);

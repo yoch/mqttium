@@ -59,6 +59,12 @@ fn started(name: &str, extra: &str) -> (Directory, Shared, Result<(), String>) {
 
 #[test]
 fn start_up_is_scheduled_one_step_at_a_time() {
+    if left_out_without_the_tick(
+        "start_up_is_scheduled_one_step_at_a_time",
+        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
+    ) {
+        return;
+    }
     let dir = Directory::new("start-up");
     let world = world(&dir.0, START_UP);
     run(&world, START_UP, &no_actions());
@@ -113,18 +119,31 @@ fn an_actor_is_enabled_at_its_time_out_and_not_just_before() {
     let (_dir, world, result) = started("time-out", "");
     result.unwrap();
     let mut world = world.borrow_mut();
-    assert!(!world.enabled(Actor::Coord), "20 ms to go");
-    world.clock.advance(Duration::from_millis(19));
+    // The wait's bound: the 20 ms tick, or without it the next obligation.
+    let State::Waiting { until: Some(until) } = world.coord_state else {
+        panic!("the coordinator does not wait until an instant");
+    };
+    let to_go = until.saturating_duration_since(crate::mono::now());
+    assert!(to_go >= Duration::from_millis(2), "{to_go:?} to go");
+    assert!(!world.enabled(Actor::Coord), "{to_go:?} to go");
+    world.clock.advance(to_go - Duration::from_millis(1));
     assert!(!world.enabled(Actor::Coord), "1 ms to go");
     world.clock.advance(Duration::from_millis(1));
     assert!(world.enabled(Actor::Coord), "at expiry");
     let outcome = world.step(Actor::Coord).unwrap();
     assert!(outcome.starts_with("by time-out; "), "{outcome}");
     // The writer, idle on a durable store, waits for a signal only: time
-    // alone never enables it.
+    // alone never enables it. (Without the tick, the coordinator's step
+    // above was due for a message-expiry sweep, which signals it.)
     world.clock.advance(Duration::from_secs(3600));
     assert!(
-        !world.enabled(Actor::Writer),
+        matches!(world.writer_state, State::Waiting { until: None }),
+        "the writer waits until an instant: {:?}",
+        world.writer_state
+    );
+    let signalled = world.wake_of(Actor::Writer).is_some_and(Wake::is_pending);
+    assert!(
+        signalled || !world.enabled(Actor::Writer),
         "time alone enabled a writer that waits for a signal"
     );
 }

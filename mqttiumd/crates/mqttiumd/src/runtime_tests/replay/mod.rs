@@ -151,6 +151,18 @@ impl std::fmt::Display for Actor {
     }
 }
 
+/// In the uncapped mode (`MQTTIUMD_UNCAPPED_IDLE=1`, the coordinator's
+/// 20 ms tick removed), says that `test` is left out and why, and returns
+/// true: what it keeps was recorded with the tick, and the mode changes it
+/// by design (`kept`). Outside that mode it returns false.
+pub(super) fn left_out_without_the_tick(test: &str, kept: &str) -> bool {
+    let uncapped = super::UNCAPPED_IDLE.with(std::cell::Cell::get);
+    if uncapped {
+        eprintln!("{test}: left out in the uncapped mode: {kept}");
+    }
+    uncapped
+}
+
 /// Where an actor stands between two of its steps.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
