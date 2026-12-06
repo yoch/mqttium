@@ -1,0 +1,411 @@
+//! The coordinator's deadlines of its detached sessions, waited for at
+//! their instants.
+//!
+//! A detached session with a finite Session Expiry Interval holds an
+//! expiry timer (`Runtime::expiry_timers`) whose deadline is a logical
+//! instant of the session clock. A min-heap orders the deadlines; an entry
+//! is live while its session's timer still holds that deadline and has
+//! not queued its expiry. Each change of a timer prunes the entries that
+//! are no longer live from the top of the heap, so that the earliest entry
+//! is always a deadline still owed: the wait after a pass ends there, and
+//! `Runtime::expire_sessions` takes the due ones earliest first.
+//!
+//! The session clock is `CLOCK_BOOTTIME`, which advances while the system
+//! is suspended; the coordinator's waits run on the monotonic clock, which
+//! does not. The wait projects the earliest deadline on the monotonic
+//! clock, and when the clock reads `CLOCK_BOOTTIME`, a timer of that clock
+//! (`BootTimer`, a `timerfd`) is armed at the same deadline as well: after
+//! a resume it is due at once, and a reactor task signals the
+//! coordinator. It is armed again only when the earliest deadline changes.
+//! An injected clock touches no host timer: the projection alone drives
+//! the wait. A clock that reads `CLOCK_BOOTTIME` without a timer (none
+//! could be created or armed) keeps the coordinator's tick while a
+//! deadline is owed.
+use super::{ExpiryTimer, SessionId};
+use crate::net::ReactorScratch;
+use crate::net::reactor::{Driven, Link, Reactors, Turn};
+use crate::session_time::{SessionClock, logical_now};
+use crate::wake::Wake;
+use mqttiumd_store_api::{SessionClockAnchor, SessionClockReading};
+use nix::errno::Errno;
+use nix::sys::time::TimeSpec;
+use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// The age of the last durable clock checkpoint at which the next one is
+/// requested, while a finite session deadline is held (`>=`).
+pub(super) const CHECKPOINT_PERIOD: Duration = Duration::from_secs(30);
+/// The age past which a checkpoint not yet recorded is reported late
+/// (`>`, strict).
+pub(super) const CHECKPOINT_LATE: Duration = Duration::from_secs(31);
+
+/// The boot-time instant, in session clock ticks, at which a session due
+/// at the logical instant `due` expires, from a reading of the clock under
+/// `anchor`. The due instant is compared with the current logical instant
+/// before any subtraction: a deadline restored from the store can precede
+/// the anchor, and one already passed is due at the reading itself.
+/// `None` when the reading is not of the anchor's domain or the instant is
+/// not representable.
+pub(super) fn boot_target(
+    due: u64,
+    anchor: SessionClockAnchor,
+    reading: SessionClockReading,
+) -> Option<u64> {
+    let logical = logical_now(anchor, reading).ok()?;
+    if due <= logical {
+        return Some(reading.tick);
+    }
+    reading.tick.checked_add(due - logical)
+}
+
+/// Whether the expiry on `clock` is owed a boot-time timer: the clock
+/// reads `CLOCK_BOOTTIME`, and (tests) the coordinator's clock is the
+/// host's, not one a test froze and moves by hand, whose replays no host
+/// timer may perturb.
+fn boot_timed(clock: &dyn SessionClock) -> bool {
+    #[cfg(test)]
+    if crate::mono::frozen() {
+        return false;
+    }
+    clock.reads_boottime()
+}
+
+/// Whether the heap entry `(due, session)` is still a deadline owed.
+#[inline]
+fn live(timers: &BTreeMap<SessionId, ExpiryTimer>, due: u64, session: SessionId) -> bool {
+    timers
+        .get(&session)
+        .is_some_and(|timer| !timer.queued && timer.detached.deadline == Some(due))
+}
+
+/// The expiry deadlines of the detached sessions, earliest first, and
+/// the state of the durable clock checkpoint's submission (module
+/// documentation).
+#[derive(Default)]
+pub(super) struct SessionDeadlines {
+    heap: BinaryHeap<Reverse<(u64, SessionId)>>,
+    /// The checkpoint request the last pass offered was refused for want
+    /// of room in the writer's control lane: its submission waits for the
+    /// lane's space signal, not for an instant. Cleared by each pass.
+    pub(super) checkpoint_refused: bool,
+    boot: Boot,
+}
+
+/// The boot-time timer of the coordinator.
+#[derive(Default)]
+enum Boot {
+    /// Not needed yet: no deadline was held since the start.
+    #[default]
+    Unopened,
+    Open(BootTimer),
+    /// The clock is not `CLOCK_BOOTTIME`, or its timer could not be
+    /// created, armed or read.
+    Unavailable,
+}
+
+impl SessionDeadlines {
+    /// The deadlines of the timers recovered at start-up.
+    pub(super) fn restored(timers: &BTreeMap<SessionId, ExpiryTimer>) -> Self {
+        let mut deadlines = Self::default();
+        for (session, timer) in timers {
+            if let Some(due) = timer.detached.deadline.filter(|_| !timer.queued) {
+                deadlines.heap.push(Reverse((due, *session)));
+            }
+        }
+        deadlines
+    }
+
+    /// Holds the deadline `due` of `session`, whose timer `timers` now
+    /// holds; the entry of a deadline it replaced is no longer live.
+    pub(super) fn arm(
+        &mut self,
+        session: SessionId,
+        due: u64,
+        timers: &BTreeMap<SessionId, ExpiryTimer>,
+    ) {
+        #[cfg(test)]
+        if PLANTED.with(std::cell::Cell::get) == Planted::NoArm {
+            return;
+        }
+        self.heap.push(Reverse((due, session)));
+        self.prune(timers);
+    }
+
+    /// Drops the entries no longer live from the top of the heap, so that
+    /// the earliest entry is a deadline owed; the others once they
+    /// outnumber the timers.
+    pub(super) fn prune(&mut self, timers: &BTreeMap<SessionId, ExpiryTimer>) {
+        #[cfg(test)]
+        if PLANTED.with(std::cell::Cell::get) == Planted::NoPrune {
+            return;
+        }
+        while let Some(&Reverse((due, session))) = self.heap.peek() {
+            if live(timers, due, session) {
+                break;
+            }
+            self.heap.pop();
+        }
+        if self.heap.len() > 2 * timers.len() + 64 {
+            self.heap
+                .retain(|Reverse((due, session))| live(timers, *due, *session));
+        }
+    }
+
+    /// The earliest deadline owed, a logical instant.
+    #[inline]
+    pub(super) fn earliest(&self) -> Option<u64> {
+        self.heap.peek().map(|Reverse((due, _))| *due)
+    }
+
+    /// The session whose deadline is the earliest owed, if it is due at
+    /// the logical instant `now`. `taken` removes it.
+    pub(super) fn due(
+        &mut self,
+        now: u64,
+        timers: &BTreeMap<SessionId, ExpiryTimer>,
+    ) -> Option<SessionId> {
+        self.prune(timers);
+        self.heap
+            .peek()
+            .filter(|Reverse((due, _))| *due <= now)
+            .map(|Reverse((_, session))| *session)
+    }
+
+    /// Removes the earliest entry, whose expiry was queued.
+    pub(super) fn taken(&mut self) {
+        self.heap.pop();
+    }
+
+    /// Arms the boot-time timer at the earliest deadline, if it changed
+    /// since it was last armed, or disarms it when none is owed. Opens
+    /// the timer on the process's reactors the first time a deadline is
+    /// held on a clock that reads `CLOCK_BOOTTIME`; `wake` is signalled
+    /// when it fires.
+    pub(super) fn settle(
+        &mut self,
+        clock: &dyn SessionClock,
+        anchor: SessionClockAnchor,
+        wake: &Wake,
+    ) {
+        let earliest = self.earliest();
+        if let Boot::Open(timer) = &self.boot
+            && timer.armed == earliest
+            && !timer.shared.ended.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if matches!(self.boot, Boot::Unopened) {
+            if earliest.is_none() {
+                return;
+            }
+            self.boot = if boot_timed(clock)
+                && let Ok(pool) = Reactors::shared()
+            {
+                BootTimer::open(pool, wake)
+            } else {
+                Boot::Unavailable
+            };
+        }
+        let Boot::Open(timer) = &mut self.boot else {
+            return;
+        };
+        if timer.shared.ended.load(Ordering::Acquire) {
+            self.boot = Boot::Unavailable;
+            return;
+        }
+        if timer.armed == earliest {
+            return;
+        }
+        let target = match earliest {
+            None => None,
+            // An unreadable clock is reported by the next pass, which reads
+            // it for the expiry.
+            Some(due) => match clock.read() {
+                Ok(reading) => boot_target(due, anchor, reading),
+                Err(_) => return,
+            },
+        };
+        match timer.arm(target) {
+            Ok(()) => timer.armed = earliest,
+            Err(_) => self.boot = Boot::Unavailable,
+        }
+    }
+
+    /// Whether a deadline owed waits on the coordinator's tick: the clock
+    /// reads `CLOCK_BOOTTIME` and no boot-time timer is armed for it, so
+    /// that a suspend would delay the expiry (tests).
+    #[cfg(test)]
+    pub(super) fn needs_tick(&self, clock: &dyn SessionClock) -> bool {
+        self.earliest().is_some()
+            && boot_timed(clock)
+            && !matches!(&self.boot, Boot::Open(timer) if !timer.shared.ended.load(Ordering::Acquire))
+    }
+
+    /// Opens the boot-time timer on `pool` (tests: a pool the test owns).
+    #[cfg(test)]
+    pub(super) fn open_boot_timer_on(&mut self, pool: &Reactors, wake: &Wake) {
+        self.boot = BootTimer::open(pool, wake);
+        assert!(matches!(self.boot, Boot::Open(_)), "a boot-time timer");
+    }
+
+    /// The time left on the boot-time timer: `None` when none is open,
+    /// `Some(None)` when it is disarmed (tests).
+    #[cfg(test)]
+    pub(super) fn boot_timer_left(&self) -> Option<Option<Duration>> {
+        let Boot::Open(timer) = &self.boot else {
+            return None;
+        };
+        Some(timer.shared.fd.get().unwrap().map(|expiration| {
+            let Expiration::OneShot(left) = expiration else {
+                panic!("a one-shot timer")
+            };
+            Duration::new(
+                u64::try_from(left.tv_sec()).unwrap(),
+                u32::try_from(left.tv_nsec()).unwrap(),
+            )
+        }))
+    }
+
+    /// The expirations the boot-time timer's task read (tests).
+    #[cfg(test)]
+    pub(super) fn boot_timer_fired(&self) -> u64 {
+        match &self.boot {
+            Boot::Open(timer) => timer.shared.fired.load(Ordering::SeqCst),
+            _ => 0,
+        }
+    }
+
+    /// The entries, in no order (tests).
+    #[cfg(test)]
+    pub(super) fn entries(&self) -> impl Iterator<Item = (u64, SessionId)> {
+        self.heap.iter().map(|Reverse(entry)| *entry)
+    }
+}
+
+/// A `timerfd` of `CLOCK_BOOTTIME`, armed at an absolute instant, whose
+/// expiration a reactor task turns into a signal of the coordinator.
+struct BootTimer {
+    shared: Arc<TimerShared>,
+    link: Arc<Link>,
+    /// The logical deadline the timer is armed at, `None` when disarmed.
+    armed: Option<u64>,
+}
+
+struct TimerShared {
+    fd: TimerFd,
+    /// The coordinator dropped its timer: the task ends.
+    closed: AtomicBool,
+    /// The task ended: nothing reads the timer any more.
+    ended: AtomicBool,
+    #[cfg(test)]
+    fired: std::sync::atomic::AtomicU64,
+}
+
+impl BootTimer {
+    fn open(pool: &Reactors, wake: &Wake) -> Boot {
+        let Ok(fd) = TimerFd::new(
+            ClockId::CLOCK_BOOTTIME,
+            TimerFlags::TFD_NONBLOCK | TimerFlags::TFD_CLOEXEC,
+        ) else {
+            return Boot::Unavailable;
+        };
+        let shared = Arc::new(TimerShared {
+            fd,
+            closed: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            #[cfg(test)]
+            fired: std::sync::atomic::AtomicU64::new(0),
+        });
+        let link = pool.link(wake.clone());
+        pool.register(
+            &link,
+            Box::new(TimerTask {
+                shared: shared.clone(),
+                wake: wake.clone(),
+            }),
+        );
+        Boot::Open(Self {
+            shared,
+            link,
+            armed: None,
+        })
+    }
+
+    /// Arms the timer at the boot-time tick `target`, or disarms it.
+    fn arm(&self, target: Option<u64>) -> nix::Result<()> {
+        match target {
+            // Tick 0 would disarm it: the boot clock is past it anyway.
+            Some(tick) => self.shared.fd.set(
+                Expiration::OneShot(TimeSpec::from(Duration::from_nanos(tick.max(1)))),
+                TimerSetTimeFlags::TFD_TIMER_ABSTIME,
+            ),
+            None => self.shared.fd.unset(),
+        }
+    }
+}
+
+impl Drop for BootTimer {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.link.notify();
+    }
+}
+
+/// The reactor task of a boot-time timer: each expiration it reads
+/// signals the coordinator.
+struct TimerTask {
+    shared: Arc<TimerShared>,
+    wake: Wake,
+}
+
+impl Driven for TimerTask {
+    fn descriptor(&self) -> RawFd {
+        self.shared.fd.as_fd().as_raw_fd()
+    }
+
+    fn turn(&mut self, _: &mut ReactorScratch) -> Result<Turn, &'static str> {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err("boot_timer_closed");
+        }
+        match self.shared.fd.wait() {
+            Ok(()) => {
+                #[cfg(test)]
+                self.shared.fired.fetch_add(1, Ordering::SeqCst);
+                self.wake.wake();
+            }
+            Err(Errno::EAGAIN) => {}
+            Err(_) => return Err("boot_timer_read"),
+        }
+        Ok(Turn::default())
+    }
+
+    fn finish(self: Box<Self>, _code: &'static str) {
+        self.shared.ended.store(true, Ordering::Release);
+        // The coordinator falls back to its tick at its next pass.
+        self.wake.wake();
+    }
+}
+
+/// A defect a test plants in the index to show that the oracle
+/// (`Runtime::check_session_deadlines`) rejects it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Planted {
+    None,
+    /// A detached session's deadline is never held: a finite deadline is
+    /// missing.
+    NoArm,
+    /// Entries no longer live are kept: a genuinely idle broker would
+    /// wait zero.
+    NoPrune,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PLANTED: std::cell::Cell<Planted> = const { std::cell::Cell::new(Planted::None) };
+}

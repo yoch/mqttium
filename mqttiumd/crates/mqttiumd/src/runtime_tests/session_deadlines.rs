@@ -37,7 +37,8 @@ impl Drop for Uncapped {
 
 /// The message-expiry sweeps skipped while the store holds no expiring
 /// message, as in the product, for this thread until dropped: no sweep
-/// request competes with the checkpoint for the control lane.
+/// bounds the wait, and none competes with the checkpoint for the
+/// control lane.
 struct SkipEmptySweeps(bool);
 
 impl SkipEmptySweeps {
@@ -113,6 +114,36 @@ fn wait_after(runtime: &mut Runtime<'_>, now: Instant) -> Option<Option<Instant>
     runtime.after_pass(true, true, now).wait_until()
 }
 
+/// The sessions' part of the wait after a pass at `now` ends exactly at
+/// `expected`, and the whole wait, `until`, ends after `now` and no later
+/// (another obligation may end it earlier).
+#[track_caller]
+fn ends_at(runtime: &Runtime<'_>, now: Instant, until: Option<Option<Instant>>, expected: Instant) {
+    assert_eq!(
+        runtime.session_wait_until(now),
+        Some(expected),
+        "the sessions' wait does not end at the expiry"
+    );
+    assert!(
+        matches!(until, Some(Some(until)) if until > now && until <= expected),
+        "the wait ends at {:?}, the expiry is in {:?}; obligations {:?}, core timers {:?}, connections {:?}",
+        until
+            .flatten()
+            .map(|until| until.saturating_duration_since(now)),
+        expected.saturating_duration_since(now),
+        runtime.tick_obligations(now),
+        runtime
+            .timers
+            .values()
+            .min()
+            .map(|at| at.saturating_duration_since(now)),
+        runtime
+            .peer_deadlines
+            .earliest()
+            .map(|at| at.saturating_duration_since(now)),
+    );
+}
+
 /// Two detached sessions expire each at its own instant, the earlier
 /// first, and the wait after each pass ends at the next one: not at the
 /// tick, not later.
@@ -120,7 +151,7 @@ fn wait_after(runtime: &mut Runtime<'_>, now: Instant) -> Option<Option<Instant>
 fn two_detached_sessions_expire_in_order_at_their_instants() {
     let clock = Arc::new(FakeClock::new(reading(START)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
-        let _uncapped = Uncapped::on();
+        let (_uncapped, _skips) = (Uncapped::on(), SkipEmptySweeps::on());
         let late = detached(runtime, b"expires-late", 2);
         let early = detached(runtime, b"expires-early", 1);
         let (early_at, late_at) = (deadline_of(runtime, early), deadline_of(runtime, late));
@@ -134,10 +165,11 @@ fn two_detached_sessions_expire_in_order_at_their_instants() {
             "the sessions' expiry is still a tick obligation"
         );
         let until = wait_after(runtime, now);
-        assert_eq!(
+        ends_at(
+            runtime,
+            now,
             until,
-            Some(Some(now + Duration::from_nanos(early_at - logical))),
-            "the wait does not end at the earlier expiry"
+            now + Duration::from_nanos(early_at - logical),
         );
         advance(&clock, &frozen, &mut tick, early_at - logical - 1);
         runtime.turn_at(frozen.now()).unwrap();
@@ -147,10 +179,11 @@ fn two_detached_sessions_expire_in_order_at_their_instants() {
         let until = wait_after(runtime, now);
         assert!(queued(runtime, early), "not expired at its instant");
         assert!(!queued(runtime, late), "the later session expired early");
-        assert_eq!(
+        ends_at(
+            runtime,
+            now,
             until,
-            Some(Some(now + Duration::from_nanos(late_at - early_at))),
-            "the wait does not end at the later expiry"
+            now + Duration::from_nanos(late_at - early_at),
         );
         advance(&clock, &frozen, &mut tick, late_at - early_at);
         runtime.turn_at(frozen.now()).unwrap();
@@ -252,10 +285,7 @@ fn a_checkpoint_refused_through_both_thresholds_waits_for_space() {
         assert_eq!(degraded_rows(directory), 1);
         assert!(runtime.clock_checkpoint.is_none(), "the lane took it");
         let _ = runtime.wake.take();
-        assert!(matches!(
-            lane.try_recv(),
-            Ok(ControlRequest::Barrier)
-        ));
+        assert!(matches!(lane.try_recv(), Ok(ControlRequest::Barrier)));
         assert!(
             runtime.wake.is_pending(),
             "the place freed left the refused coordinator unsignalled"
@@ -338,5 +368,318 @@ fn a_parked_coordinator_is_signalled_at_a_session_expiry() {
         );
         runtime.turn_at(Instant::now()).unwrap();
         assert!(queued(runtime, session));
+    });
+}
+
+/// In the single-owner mode, the owner parked in its poll with no other
+/// event is woken by the boot-time timer at a session's expiry: the timer
+/// is a task of its own loop.
+#[test]
+fn a_boot_timer_wakes_the_single_owner_poll() {
+    with_runtime(128, |runtime, _| {
+        let inline = crate::net::reactor::Reactors::inline_for_test();
+        let wake = runtime.wake.clone();
+        runtime
+            .session_deadlines
+            .open_boot_timer_on(&inline.0, &wake);
+        // The registration is taken by the owner's first pass.
+        inline.pass(Duration::ZERO);
+        let session = detached(runtime, b"boot-timer-inline", 1);
+        runtime.turn_at(Instant::now()).unwrap();
+        let left = runtime
+            .session_deadlines
+            .boot_timer_left()
+            .flatten()
+            .expect("an armed timer");
+        assert!(left <= Duration::from_secs(1), "{left:?}");
+        let started = Instant::now();
+        let bound = Duration::from_secs(10);
+        while runtime.session_deadlines.boot_timer_fired() == 0 && started.elapsed() < bound {
+            inline.pass(bound);
+        }
+        let waited = started.elapsed();
+        assert_eq!(runtime.session_deadlines.boot_timer_fired(), 1);
+        assert!(
+            waited < left + Duration::from_millis(500),
+            "the poll ended {waited:?} after it began, the timer was due in {left:?}"
+        );
+        drop(inline);
+        runtime.turn_at(Instant::now()).unwrap();
+        assert!(queued(runtime, session));
+    });
+}
+
+/// On the system clock, the boot-time timer is armed at the earliest
+/// deadline, disarmed when the last detached session resumes, and armed
+/// again when another one detaches.
+#[test]
+fn the_boot_timer_is_disarmed_and_armed_again() {
+    with_runtime(128, |runtime, _| {
+        assert_eq!(runtime.session_deadlines.boot_timer_left(), None);
+        let (generation, mut socket) = peer(runtime);
+        let connect = codec::Connect {
+            keep_alive: 0,
+            expiry: SessionExpiry::After(3600),
+            ..connect_packet(b"boot-timer-resumed")
+        };
+        runtime.connect(generation, connect.clone()).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut socket).0, 0x20);
+        let session = runtime.peers[&generation].session.unwrap();
+        runtime.close(generation, "test_lost").unwrap();
+        until(runtime, |r| r.expiry_timers.contains_key(&session));
+        runtime.turn_at(Instant::now()).unwrap();
+        let left = runtime.session_deadlines.boot_timer_left().flatten();
+        assert!(
+            left.is_some_and(|left| left > Duration::from_secs(3590)),
+            "{left:?}"
+        );
+        // The session resumes: no deadline is held.
+        let (generation, mut socket) = peer(runtime);
+        runtime.connect(generation, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut socket).0, 0x20);
+        assert!(runtime.expiry_timers.is_empty());
+        runtime.turn_at(Instant::now()).unwrap();
+        assert_eq!(runtime.session_deadlines.earliest(), None);
+        assert_eq!(runtime.session_deadlines.boot_timer_left(), Some(None));
+        let now = Instant::now();
+        assert_eq!(runtime.session_wait_until(now), None);
+        detached(runtime, b"boot-timer-again", 60);
+        runtime.turn_at(Instant::now()).unwrap();
+        let left = runtime.session_deadlines.boot_timer_left().flatten();
+        assert!(
+            left.is_some_and(
+                |left| left > Duration::from_secs(50) && left <= Duration::from_secs(60)
+            ),
+            "{left:?}"
+        );
+    });
+}
+
+/// The timer is chosen by what the clock reads: a clock of
+/// `CLOCK_BOOTTIME` whose origin is not recognized across runs still gets
+/// one; an injected clock touches no host timer, and its projection alone
+/// bounds the wait, without the tick.
+#[test]
+fn the_boot_timer_follows_the_clock_not_its_origin() {
+    let clock = crate::session_time::SystemClock::unrecognized_for_test();
+    assert!(!clock.origin_is_recognized());
+    let reading = clock.read().unwrap();
+    let anchor = SessionClockAnchor {
+        reading,
+        logical: 0,
+    };
+    let mut timers = BTreeMap::new();
+    let detached = SessionDetachment {
+        operation: OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(0),
+            OperationSeq::new(1),
+        ),
+        deadline: Some(60 * SECOND),
+    };
+    timers.insert(
+        SessionId::new(7),
+        ExpiryTimer {
+            guard: SessionGuard {
+                session: SessionId::new(7),
+                opened_by: None,
+            },
+            detached,
+            queued: false,
+        },
+    );
+    let wake = crate::wake::Wake::new();
+    let mut deadlines = SessionDeadlines::restored(&timers);
+    deadlines.settle(&clock, anchor, &wake);
+    let left = deadlines.boot_timer_left().flatten();
+    assert!(
+        left.is_some_and(|left| left > Duration::from_secs(50) && left <= Duration::from_secs(60)),
+        "{left:?}"
+    );
+    assert!(!deadlines.needs_tick(&clock));
+
+    let injected = FakeClock::new(reading);
+    let mut deadlines = SessionDeadlines::restored(&timers);
+    deadlines.settle(&injected, anchor, &wake);
+    assert_eq!(
+        deadlines.boot_timer_left(),
+        None,
+        "a host timer for an injected clock"
+    );
+    assert!(!deadlines.needs_tick(&injected));
+}
+
+/// Deadlines recovered at start-up and already passed, some before the
+/// anchor the recovery committed: the boot-time target is the reading
+/// itself, not an underflow, and the first passes queue them four at a
+/// time, with no wait between them.
+#[test]
+fn overdue_deadlines_recovered_at_start_up_are_queued_at_once() {
+    let clock = Arc::new(FakeClock::new(reading(START)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let sessions: Vec<SessionId> = (0..6)
+            .map(|n| detached(runtime, format!("recovered-{n}").as_bytes(), 1))
+            .collect();
+        let latest = sessions
+            .iter()
+            .map(|s| deadline_of(runtime, *s))
+            .max()
+            .unwrap();
+        // A restart: the anchor committed later logical progress than
+        // every deadline, at a later reading.
+        let now_tick = START + 50 * SECOND;
+        clock.set(reading(now_tick));
+        runtime.clock_anchor = SessionClockAnchor {
+            reading: reading(now_tick),
+            logical: latest + 10 * SECOND,
+        };
+        runtime.session_deadlines = SessionDeadlines::restored(&runtime.expiry_timers);
+        assert_eq!(
+            session_deadlines_target(runtime, deadline_of(runtime, sessions[0])),
+            Some(now_tick),
+            "a deadline before the anchor is due at the reading"
+        );
+        let now = crate::mono::now();
+        assert_eq!(runtime.session_wait_until(now), Some(now));
+        // The expiry step of the first passes.
+        runtime.expire_sessions().unwrap();
+        assert_eq!(
+            sessions.iter().filter(|s| queued(runtime, **s)).count(),
+            SESSION_EXPIRY_PER_TURN
+        );
+        assert_eq!(
+            runtime.after_pass(true, true, now),
+            PassEnd::Again(Runnable::ScanLeft)
+        );
+        runtime.expire_sessions().unwrap();
+        assert!(sessions.iter().all(|s| queued(runtime, *s)));
+        runtime.expiry_inputs.clear();
+    });
+}
+
+fn session_deadlines_target(runtime: &Runtime<'_>, due: u64) -> Option<u64> {
+    crate::runtime::session_deadlines::boot_target(
+        due,
+        runtime.clock_anchor,
+        runtime.clock.read().unwrap(),
+    )
+}
+
+/// A simulated suspend: the session clock jumps 40 s while the
+/// coordinator's clock does not move. The wait projected on the
+/// coordinator's clock has not ended, but the boot-time target is past,
+/// so the timer fires; the first pass after the resume expires the
+/// session.
+#[test]
+fn a_session_due_during_a_suspend_expires_on_the_first_pass_after() {
+    let clock = Arc::new(FakeClock::new(reading(START)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (_uncapped, _skips) = (Uncapped::on(), SkipEmptySweeps::on());
+        let session = detached(runtime, b"suspended", 10);
+        let frozen = crate::mono::Frozen::at(Instant::now());
+        let now = frozen.now();
+        let until = wait_after(runtime, now);
+        let logical = runtime.session_now().unwrap();
+        let due = deadline_of(runtime, session);
+        ends_at(
+            runtime,
+            now,
+            until,
+            now + Duration::from_nanos(due - logical),
+        );
+        let target = session_deadlines_target(runtime, due).unwrap();
+        // Suspended for 40 s: only the session clock moved.
+        clock.set(reading(START + 40 * SECOND));
+        assert!(target <= START + 40 * SECOND, "the timer would not fire");
+        assert_eq!(frozen.now(), now);
+        assert!(!queued(runtime, session));
+        runtime.turn_at(frozen.now()).unwrap();
+        assert!(queued(runtime, session), "not expired on the first pass");
+    });
+}
+
+/// Runs `check` and returns the message it panicked with, if any.
+fn panic_of(check: impl FnOnce()) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+        .err()
+        .map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default()
+        })
+}
+
+fn plant(defect: crate::runtime::session_deadlines::Planted) {
+    crate::runtime::session_deadlines::PLANTED.with(|p| p.set(defect));
+}
+
+/// The oracle rejects a finite deadline the index misses: with a
+/// detached session's deadline never held, the wait after a pass fails.
+#[test]
+fn the_oracle_rejects_a_missing_session_deadline() {
+    let clock = Arc::new(FakeClock::new(reading(START)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        plant(crate::runtime::session_deadlines::Planted::NoArm);
+        let session = detached(runtime, b"oracle-missing", 5);
+        let now = crate::mono::now();
+        runtime.turn_at(now).unwrap();
+        let message = panic_of(|| {
+            runtime.after_pass(true, true, now);
+        });
+        plant(crate::runtime::session_deadlines::Planted::None);
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("owes a deadline")),
+            "the missing expiry passed the oracle: {message:?}"
+        );
+        // Held, the same state passes.
+        let due = deadline_of(runtime, session);
+        runtime
+            .session_deadlines
+            .arm(session, due, &runtime.expiry_timers);
+        runtime.after_pass(true, true, now);
+    });
+}
+
+/// The oracle rejects a zero wait in a genuinely idle broker: the entry
+/// of a session that resumed, kept although no longer live, would make
+/// the wait after a pass past its deadline zero, with nothing due.
+#[test]
+fn the_oracle_rejects_a_zero_wait_with_no_session_due() {
+    let clock = Arc::new(FakeClock::new(reading(START)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let session = detached(runtime, b"oracle-stale", 1);
+        let due = deadline_of(runtime, session);
+        plant(crate::runtime::session_deadlines::Planted::NoPrune);
+        runtime.forget_expiry(session);
+        clock.set(reading(START + 2 * SECOND));
+        let now = crate::mono::now();
+        runtime.turn_at(now).unwrap();
+        let message = panic_of(|| {
+            runtime.after_pass(true, true, now);
+        });
+        plant(crate::runtime::session_deadlines::Planted::None);
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("would wait zero")),
+            "a dead entry past passed the oracle: {message:?}"
+        );
+        assert!(
+            runtime
+                .session_deadlines
+                .entries()
+                .any(|(at, s)| at == due && s == session)
+        );
+        // Pruned, the entry is dropped and the same state passes.
+        runtime.session_deadlines.prune(&runtime.expiry_timers);
+        runtime.after_pass(true, true, now);
+        assert_eq!(runtime.session_deadlines.earliest(), None);
     });
 }
