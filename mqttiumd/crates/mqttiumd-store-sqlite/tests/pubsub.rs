@@ -10,14 +10,14 @@ use mqttiumd_contract::command::{
 };
 use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision};
-use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
+use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::SubscriptionChange;
 use mqttiumd_lab::store::conformance::{
     TOPIC, World, accounts_match_what_is_held, altered, open, operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
-use mqttiumd_store_api::{Durability, DurableStore, ReadError, RecoveryRefused};
+use mqttiumd_store_api::{Durability, DurableStore, ReadError, RecoveryRefused, UnknownCause};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -614,4 +614,72 @@ fn a_corrupt_topic_name_is_refused_where_the_row_is_read() {
             "startup refuses the topic {name:?}"
         );
     }
+}
+
+#[test]
+fn damaged_outbound_revision_in_finish_delivery_stays_undecided_and_commits_after_repair() {
+    let path = fresh_path("damaged-outbound-finish");
+    let mut world = World::new(&|incarnation, limits| {
+        SqliteStore::create(&path, incarnation, limits).unwrap()
+    });
+    let epoch = world.epoch;
+    let delivery = DeliveryId {
+        publication: publication_id(epoch, 1),
+        index: 0,
+    };
+    assert!(
+        world
+            .store
+            .apply(&world.admission(1, 7, b"payload", &[world.b]))
+            .committed_now()
+    );
+    let claim = command(Recipe::ClaimDelivery(ClaimDelivery {
+        operation: operation_id(epoch, 2),
+        delivery,
+        target: world.b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(7).unwrap(),
+    }));
+    assert!(world.store.apply(&claim).committed_now());
+
+    // Shorten outbound.target_revision to 1 byte via ignored CHECK constraints.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE outbound SET target_revision = x'01';",
+    )
+    .unwrap();
+    drop(raw);
+
+    let finish = command(Recipe::FinishDelivery(FinishDelivery {
+        operation: operation_id(epoch, 3),
+        delivery,
+        target: world.b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(7).unwrap(),
+        claim: operation_id(epoch, 2),
+    }));
+    let reply = world.store.apply(&finish);
+    assert_eq!(
+        reply.reply(),
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+    );
+    assert_eq!(
+        reply.unknown_cause(),
+        Some(UnknownCause::Read(ReadError::InvalidData))
+    );
+    assert!(!reply.wrote());
+    assert_eq!(world.store.established(operation_id(epoch, 3)), Ok(None));
+
+    // Repairing the damaged row lets the exact same finish commit.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "UPDATE outbound SET target_revision = ?1",
+        [Revision::new(1).to_be_bytes().as_slice()],
+    )
+    .unwrap();
+    drop(raw);
+
+    assert!(world.store.apply(&finish).committed_now());
+    let _ = RejectReason::PreconditionFailed;
 }
