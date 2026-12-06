@@ -852,6 +852,73 @@ fn only_a_tls_close_that_entered_its_grace_waits_300_ms() {
     });
 }
 
+/// A connection whose credit wait the visit of another clears, the
+/// waiting packet applied by that other connection's input terminal, is
+/// then visited with no work left: its queues, idle again, owe their
+/// shrink, and the index holds it.
+#[test]
+fn a_credit_wait_cleared_by_another_visit_keeps_the_idle_shrink() {
+    with_runtime(128, |runtime, _| {
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (first, first_socket) = established(runtime, b"clears-first", 0);
+        let (waiter, _waiter_socket) = established(runtime, b"clears-waiter", 0);
+        assert!(first < waiter, "the visits run in generation order");
+        // The waiter waits for a credit; its idle shrink entry lapses.
+        let peer = runtime.peers.get_mut(&waiter).unwrap();
+        assert!(peer.shrink_listed, "the waiter was never active");
+        peer.cold_mut().capacity_wait = Some(clock.now());
+        runtime.capacity_waiters += 1;
+        runtime.pending_peers.insert(waiter);
+        clock.advance(Duration::from_millis(250));
+        runtime.connections_at(clock.now()).unwrap();
+        runtime.settle_peer_deadlines(clock.now());
+        let held = entries_of(runtime, waiter);
+        assert!(
+            held.iter()
+                .all(|(kind, _)| *kind != PeerDeadline::IdleShrink)
+                && held
+                    .iter()
+                    .any(|(kind, _)| *kind == PeerDeadline::CapacityWait),
+            "{held:?}"
+        );
+        // The waiting packet, applied when the first connection's input
+        // ends.
+        let body = b"\0\x01t\0payload";
+        let Ok(Packet::Core(packet)) = codec::decode_for(codec::Version::V5, 0x30, body, BOUNDS)
+        else {
+            panic!("QoS 0 PUBLISH")
+        };
+        runtime
+            .queue(Input::Packet {
+                connection: waiter,
+                ingress_order: 1_000,
+                packet,
+            })
+            .unwrap();
+        drop(first_socket);
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.peers[&first].io.has_pending_incoming() {
+            assert!(Instant::now() < deadline, "the end of the first input");
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.peer_cursor = 0;
+        runtime.connections_at(clock.now()).unwrap();
+        assert!(ended(runtime, first), "the first connection's input ended");
+        assert!(
+            runtime.peers[&waiter].cold.is_none(),
+            "the credit wait was not cleared"
+        );
+        runtime.settle_peer_deadlines(clock.now());
+        let held = entries_of(runtime, waiter);
+        assert!(
+            held.iter()
+                .any(|(kind, _)| *kind == PeerDeadline::IdleShrink),
+            "the idle shrink of a connection whose credit wait was cleared is not held: {held:?}"
+        );
+        assert_eq!(oracle_at(runtime, clock.now()), None);
+    });
+}
+
 /// A TLS close whose terminal write is held while an earlier frame fact
 /// waits enters no grace: at 300 ms it is still flushing, with no grace
 /// deadline, and its close flush deadline holds. A close timestamp
