@@ -1559,4 +1559,35 @@ mod tests {
         );
         assert!(!other.is_finished(), "{:?}", other.terminal_reason());
     }
+
+    /// A frame whose first ciphertext write a signal interrupts, the
+    /// connection being closed meanwhile: nothing leaves after the close,
+    /// neither the frame nor a close_notify that its sealed records would
+    /// make undecryptable.
+    #[test]
+    fn a_close_during_an_interrupted_ciphertext_write_sends_nothing_after_it() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        let core = Arc::downgrade(&connection.core);
+        connection.interrupt_writes(1);
+        connection.on_interrupted_write(move || {
+            if let Some(core) = core.upgrade() {
+                core.cancelled.store(true, Ordering::Release);
+            }
+        });
+        connection.try_send_outgoing(pingresp()).unwrap();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        client
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut ciphertext = [0u8; 256];
+        let read = client.sock.read(&mut ciphertext);
+        assert!(
+            !matches!(read, Ok(count) if count != 0),
+            "the peer read {read:?} after the close"
+        );
+        assert_eq!(reason, Some("cancelled"));
+    }
 }
