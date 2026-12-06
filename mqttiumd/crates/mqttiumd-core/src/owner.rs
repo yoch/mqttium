@@ -1245,6 +1245,8 @@ pub struct Owner {
     /// PUBACK awaits its write on it, and those whose answer is held after
     /// a PUBLISH it received. In slot order, the order a close ends them.
     slots_by_closing: FlatMap<ConnectionGeneration, SmallIndexSet>,
+    /// Told the work of some transitions; nothing reads it back.
+    work: alloc::boxed::Box<dyn crate::work::WorkObserver>,
     held_answers: usize,
     /// Total slots currently in `AdmissionPending` or `AnswerHeld`.
     unanswered_slots: usize,
@@ -1512,6 +1514,7 @@ impl Owner {
             slot_by_effect: ScopedSeqMap::with_scope((id.epoch(), id.owner())),
             slots_by_session: FlatMap::new(),
             slots_by_closing: FlatMap::new(),
+            work: alloc::boxed::Box::new(crate::work::Unobserved),
             held_answers: 0,
             unanswered_slots: 0,
             pending_admissions: 0,
@@ -1839,6 +1842,7 @@ impl Owner {
     }
 
     fn rebuild_route_index(&mut self) {
+        self.work.note(crate::work::Work::RouteIndexRebuilt, 1);
         self.route_index.rebuild(self.routes.as_slice());
         self.route_by_key.clear();
         self.routes_by_session.clear();
@@ -1854,17 +1858,20 @@ impl Owner {
     /// routes had: the order removing each route in turn left.
     fn remove_routes_of(&mut self, session: SessionId) {
         let routes = self.routes.as_mut_slice();
+        let inspected = routes.len();
         let mut kept = 0;
+        let mut moved = 0;
         for index in 0..routes.len() {
-            crate::work::note(crate::work::Work::RetiredRoute, 1);
             if routes[index].target != session {
                 if kept != index {
-                    crate::work::note(crate::work::Work::RetiredRoute, 1);
                     routes.swap(kept, index);
+                    moved += 1;
                 }
                 kept += 1;
             }
         }
+        self.work.note(crate::work::Work::RouteInspected, inspected);
+        self.work.note(crate::work::Work::RouteMoved, moved);
         while self.routes.len() > kept {
             let _ = self.routes.pop();
         }
@@ -5298,6 +5305,8 @@ impl Owner {
         let Some(candidates) = self.slots_by_closing.remove(&connection) else {
             return Ok(());
         };
+        self.work
+            .note(crate::work::Work::ClosedSlot, candidates.len());
         // A bound connection ends the exchanges of its own session only.
         let session = self
             .session_of(connection)
@@ -5320,7 +5329,6 @@ impl Owner {
         session: Option<SessionId>,
         index: usize,
     ) -> Result<(), CoreFault> {
-        crate::work::note(crate::work::Work::ClosedSlot, 1);
         let Some(held) = self.slots.get(index) else {
             return Ok(());
         };

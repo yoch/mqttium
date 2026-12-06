@@ -6,7 +6,10 @@ use super::*;
 use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, InboundPhase, OwnerAuthority, SubmitResult};
 use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
+use crate::work::{Work, WorkObserver};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 const EPOCH: u64 = 2;
 const CONN: u64 = 10;
@@ -14,6 +17,40 @@ const OTHERS: u16 = 30_000;
 const WHOLE: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(u64::MAX),
 };
+
+/// The work an owner reported since it was watched, by kind.
+#[derive(Debug, Default)]
+pub(super) struct Counts([AtomicUsize; 4]);
+
+impl Counts {
+    /// Makes `owner` report its work to the counts it returns.
+    pub(super) fn watch(owner: &mut Owner) -> Arc<Self> {
+        let counts = Arc::new(Self::default());
+        owner.work = alloc::boxed::Box::new(Arc::clone(&counts));
+        counts
+    }
+
+    const fn at(work: Work) -> usize {
+        match work {
+            Work::ClosedSlot => 0,
+            Work::RouteInspected => 1,
+            Work::RouteMoved => 2,
+            Work::RouteIndexRebuilt => 3,
+        }
+    }
+
+    /// The units of `work` counted since the last call, which starts the
+    /// count again.
+    pub(super) fn take(&self, work: Work) -> usize {
+        self.0[Self::at(work)].swap(0, Ordering::Relaxed)
+    }
+}
+
+impl WorkObserver for Arc<Counts> {
+    fn note(&self, work: Work, amount: usize) {
+        self.0[Counts::at(work)].fetch_add(amount, Ordering::Relaxed);
+    }
+}
 
 struct Taking(Vec<OwnedEffect>);
 
@@ -179,15 +216,15 @@ fn ack_pending(owner: &mut Owner, raw: u16) {
 }
 
 /// The slots examined by the close of `connection`.
-fn close(owner: &mut Owner, connection: u64) -> usize {
-    let _ = crate::work::take(crate::work::Work::ClosedSlot);
+fn close(owner: &mut Owner, counts: &Counts, connection: u64) -> usize {
+    let _ = counts.take(Work::ClosedSlot);
     let _ = applied(
         owner,
         Input::ConnectionClosed {
             connection: ConnectionGeneration::new(connection),
         },
     );
-    crate::work::take(crate::work::Work::ClosedSlot)
+    counts.take(Work::ClosedSlot)
 }
 
 /// 30 000 exchanges of another session, recovered awaiting their PUBREL,
@@ -197,6 +234,7 @@ fn close(owner: &mut Owner, connection: u64) -> usize {
 #[test]
 fn closing_a_connection_examines_only_its_own_exchanges() {
     let mut owner = crowded();
+    let counts = Counts::watch(&mut owner);
     let connect = Input::Packet {
         connection: ConnectionGeneration::new(CONN),
         ingress_order: 0,
@@ -218,9 +256,9 @@ fn closing_a_connection_examines_only_its_own_exchanges() {
     ack_pending(&mut owner, 8);
     assert_eq!(owner.slots.len(), usize::from(OTHERS) + 2);
 
-    let stranger = close(&mut owner, CONN + 7);
+    let stranger = close(&mut owner, &counts, CONN + 7);
     assert_eq!(owner.slots.len(), usize::from(OTHERS) + 2);
-    let own = close(&mut owner, CONN);
+    let own = close(&mut owner, &counts, CONN);
     assert_eq!(owner.slots.len(), usize::from(OTHERS), "the PUBACKs ended");
     assert_eq!(
         (stranger, own),

@@ -1,53 +1,33 @@
-//! Counts of the work some transitions do, kept by test builds only.
+//! The work some transitions do, reported to an observer.
 //!
-//! A witness reads them to show that the cost of one event does not grow
-//! with unrelated state. Outside tests `note` compiles to nothing and no
-//! count exists: no transition reads one, so none decides anything.
+//! An owner reports to `Unobserved`, which does nothing, and no transition
+//! reads what it reported: nothing is decided on it. A test installs an
+//! observer of its own to show that the cost of one event does not grow
+//! with unrelated state.
 
-/// A unit of work a witness counts.
+/// A unit of work an observer is told about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Work {
     /// A slot examined because a connection closed.
     ClosedSlot,
-    /// A route read or moved because a session retired.
-    RetiredRoute,
+    /// A route read while the routes of a retired session are removed.
+    RouteInspected,
+    /// A route moved to its new place while those routes are removed.
+    RouteMoved,
+    /// One rebuild of the route indexes, which reads the whole table.
+    RouteIndexRebuilt,
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static COUNTS: core::cell::Cell<[usize; 2]> = const { core::cell::Cell::new([0; 2]) };
+/// Told the work a transition did.
+pub(crate) trait WorkObserver: core::fmt::Debug + Send + Sync {
+    fn note(&self, work: Work, amount: usize);
 }
 
-#[cfg(test)]
-const fn slot(work: Work) -> usize {
-    match work {
-        Work::ClosedSlot => 0,
-        Work::RetiredRoute => 1,
-    }
-}
+/// The observer of an owner no test watches.
+#[derive(Debug)]
+pub(crate) struct Unobserved;
 
-/// Adds `amount` units of `work` to the count of this thread.
-#[inline]
-pub(crate) fn note(work: Work, amount: usize) {
-    #[cfg(test)]
-    COUNTS.with(|counts| {
-        let mut now = counts.get();
-        now[slot(work)] = now[slot(work)].saturating_add(amount);
-        counts.set(now);
-    });
-    #[cfg(not(test))]
-    let _ = (work, amount);
-}
-
-/// The units of `work` this thread counted since the last call, which
-/// starts the count again.
-#[cfg(test)]
-pub(crate) fn take(work: Work) -> usize {
-    COUNTS.with(|counts| {
-        let mut now = counts.get();
-        let seen = now[slot(work)];
-        now[slot(work)] = 0;
-        counts.set(now);
-        seen
-    })
+impl WorkObserver for Unobserved {
+    #[inline]
+    fn note(&self, _work: Work, _amount: usize) {}
 }
