@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod lifecycle;
+mod line;
+pub(crate) use line::Line;
+
 /// Same Linux monotonic clock as the independent client measurements.
 pub(crate) fn monotonic_ns() -> Option<u64> {
     let now = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).ok()?;
@@ -22,6 +26,9 @@ pub(crate) fn monotonic_ns() -> Option<u64> {
 }
 
 const MAX_RECORD: usize = 2048;
+/// The capacity the reusable line buffer keeps: a buffer grown past it by
+/// an oversized record is released.
+const LINE_CAPACITY: usize = 2 * MAX_RECORD;
 const MAX_LOG: usize = 16 * 1024 * 1024;
 /// What the event file records.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -387,6 +394,10 @@ struct Log {
     /// Keyed by cause and command kind, both finite types: the map holds at
     /// most one entry for each pair.
     undecided: BTreeMap<(UndecidedCause, Option<CommandKind>), Coalesced>,
+    /// The process identity every record carries.
+    pid: u32,
+    /// The buffer each record is formatted into, kept between records.
+    line: Vec<u8>,
     /// The kind whose next record a test makes fail, once.
     #[cfg(test)]
     fail_next: Option<&'static str>,
@@ -582,6 +593,8 @@ impl Events {
                 bytes: 0,
                 first_seq: 1,
                 undecided: BTreeMap::new(),
+                pid: std::process::id(),
+                line: Vec::with_capacity(MAX_RECORD),
                 #[cfg(test)]
                 fail_next: None,
             })),
@@ -619,6 +632,25 @@ impl Events {
         }
         self.write(kind, fields())
     }
+    /// Writes the record of `kind` whose members `fields` writes, straight
+    /// into the journal's buffer, when `kind` is recorded; counts it
+    /// otherwise, without building anything. `fields` writes its members
+    /// in key order (see [`Line`]); it runs again when the record opens a
+    /// new file.
+    #[inline]
+    pub(crate) fn emit_fields(&self, kind: &str, fields: impl Fn(&mut Line<'_>)) -> io::Result<()> {
+        if self.level == Level::Ops {
+            if let Some(index) = fast_tally_index(kind) {
+                self.tallies.fast(index);
+                return Ok(());
+            }
+            if OPS_KINDS.binary_search(&kind).is_err() {
+                self.tally_slow(kind);
+                return Ok(());
+            }
+        }
+        self.write_fields(kind, &fields)
+    }
     /// Whether a record of this journal, by any writer, could not be
     /// written. A run whose journal lost a record does not end cleanly.
     #[must_use]
@@ -627,6 +659,19 @@ impl Events {
     }
 
     fn write(&self, kind: &str, fields: Value) -> io::Result<()> {
+        // A free-form record: its members are those of the object, in the
+        // object's (sorted) order.
+        let Some(map) = fields.as_object() else {
+            self.lost.store(true, Ordering::Release);
+            return Err(io::Error::other("event fields"));
+        };
+        self.write_fields(kind, &|line: &mut Line<'_>| {
+            // Serialising a `Value` into a `Vec` cannot fail.
+            let _ = line.members(map);
+        })
+    }
+
+    fn write_fields(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
         let written = self.write_record(kind, fields);
         if written.is_err() {
             self.lost.store(true, Ordering::Release);
@@ -634,7 +679,7 @@ impl Events {
         written
     }
 
-    fn write_record(&self, kind: &str, fields: Value) -> io::Result<()> {
+    fn write_record(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
         let mut log = self
             .log
             .lock()
@@ -644,11 +689,27 @@ impl Events {
             log.fail_next = None;
             return Err(io::Error::other("injected event write failure"));
         }
+        let log = &mut *log;
+        let mut line = std::mem::take(&mut log.line);
+        let written = Self::write_locked(log, &mut line, kind, fields);
+        if line.capacity() > LINE_CAPACITY {
+            line = Vec::with_capacity(MAX_RECORD);
+        }
+        log.line = line;
+        written
+    }
+
+    fn write_locked(
+        log: &mut Log,
+        bytes: &mut Vec<u8>,
+        kind: &str,
+        fields: &dyn Fn(&mut Line<'_>),
+    ) -> io::Result<()> {
         let mut seq = log
             .seq
             .checked_add(1)
             .ok_or_else(|| io::Error::other("event counter"))?;
-        let mut bytes = event_bytes(seq, kind, &fields)?;
+        event_bytes(bytes, seq, kind, log.pid, fields)?;
         if log
             .bytes
             .checked_add(bytes.len())
@@ -659,17 +720,14 @@ impl Events {
             let next = seq
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("event counter"))?;
-            let marker = event_bytes(
-                seq,
-                "log_rotated",
-                &json!({
-                    "details": {
-                        "retained_from": log.first_seq.to_string(),
-                        "previous_last_seq": log.seq.to_string(),
-                        "discarded_through": (log.first_seq-1).to_string(),
-                    },
-                }),
-            )?;
+            let (first_seq, last_seq) = (log.first_seq, log.seq);
+            event_bytes(bytes, seq, "log_rotated", log.pid, &|line| {
+                line.object("details", |details| {
+                    details.u64_text("discarded_through", first_seq - 1);
+                    details.u64_text("previous_last_seq", last_seq);
+                    details.u64_text("retained_from", first_seq);
+                });
+            })?;
             std::fs::rename(&log.path, &log.previous)?;
             let file = OpenOptions::new()
                 .write(true)
@@ -682,15 +740,15 @@ impl Events {
                 )
             })?;
             log.file = file;
-            log.file.write_all(&marker)?;
+            log.file.write_all(bytes)?;
             log.file.sync_data()?;
             log.seq = seq;
             log.first_seq = seq;
-            log.bytes = marker.len();
+            log.bytes = bytes.len();
             seq = next;
-            bytes = event_bytes(seq, kind, &fields)?;
+            event_bytes(bytes, seq, kind, log.pid, fields)?;
         }
-        log.file.write_all(&bytes)?;
+        log.file.write_all(bytes)?;
         // A barrier is acknowledged only after its observation is outside the broker.
         if kind == "barrier_hit" {
             log.file.sync_data()?;
@@ -715,26 +773,21 @@ fn count(tallies: &mut BTreeMap<String, u64>, kind: &str) {
     }
 }
 
-fn event_bytes(seq: u64, kind: &str, fields: &Value) -> io::Result<Vec<u8>> {
-    let mut event = json!({
-        "format": "mqttiumd.product-event",
-        "schema_version": 1,
-        "seq": seq.to_string(),
-        "kind": kind,
-        "pid": std::process::id(),
-    });
-    for (k, v) in fields
-        .as_object()
-        .ok_or_else(|| io::Error::other("event fields"))?
-    {
-        event[k] = v.clone();
-    }
-    let mut bytes = serde_json::to_vec(&event)?;
-    bytes.push(b'\n');
+/// Formats one record, with its newline, into `bytes`.
+fn event_bytes(
+    bytes: &mut Vec<u8>,
+    seq: u64,
+    kind: &str,
+    pid: u32,
+    fields: &dyn Fn(&mut Line<'_>),
+) -> io::Result<()> {
+    let mut line = Line::start(bytes, seq, kind, pid);
+    fields(&mut line);
+    line.finish();
     if bytes.len() > MAX_RECORD {
         return Err(io::Error::other("event record budget"));
     }
-    Ok(bytes)
+    Ok(())
 }
 pub fn operation(id: OperationId) -> Value {
     json!({
@@ -1085,6 +1138,8 @@ mod loom_tests {
                 bytes: 0,
                 first_seq: 1,
                 undecided: BTreeMap::new(),
+                pid: std::process::id(),
+                line: Vec::new(),
                 fail_next: None,
             })),
             tallies: crate::sync::Arc::new(Tallies::new()),

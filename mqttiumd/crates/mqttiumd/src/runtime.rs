@@ -2651,8 +2651,7 @@ impl Runtime<'_> {
         };
         if let Some(code) = code {
             let _ = stream.shutdown(std::net::Shutdown::Both);
-            self.events
-                .emit("connection_refused", json!({"details":{"code":code}}))
+            crate::events::lifecycle::connection_refused(&self.events, code)
                 .map_err(event_failure)?;
             return Ok(false);
         }
@@ -2708,14 +2707,7 @@ impl Runtime<'_> {
             self.peer_deadlines
                 .arm(self.generation, peer, self.started, self.credit_progress);
         }
-        self.events
-            .emit(
-                "connection_opened",
-                json!({
-                    "connection": self.generation.get().to_string(),
-                    "details": {"send_buffer_bytes": sendbuf},
-                }),
-            )
+        crate::events::lifecycle::connection_opened(&self.events, self.generation, sendbuf)
             .map_err(event_failure)?;
         Ok(true)
     }
@@ -3270,8 +3262,7 @@ impl Runtime<'_> {
             let observed_monotonic_ns = peer
                 .io
                 .terminal_observed_ns()
-                .or_else(crate::events::monotonic_ns)
-                .map(|ns| ns.to_string());
+                .or_else(crate::events::monotonic_ns);
             self.session_cardinality_dirty = true;
             self.will_connects.remove(&generation);
             #[cfg(feature = "test-hooks")]
@@ -3375,14 +3366,13 @@ impl Runtime<'_> {
                 .retain(|(connection, _), _| connection.generation != generation);
             peer.io.close();
             self.retiring.push(peer.io);
-            let mut fields =
-                json!({"connection":generation.get().to_string(),"details":{"code":code}});
-            if let Some(ns) = observed_monotonic_ns {
-                fields["details"]["observed_monotonic_ns"] = json!(ns);
-            }
-            self.events
-                .emit("connection_closed", fields)
-                .map_err(event_failure)?;
+            crate::events::lifecycle::connection_closed(
+                &self.events,
+                generation,
+                code,
+                observed_monotonic_ns,
+            )
+            .map_err(event_failure)?;
             self.queue(Input::ConnectionClosed {
                 connection: generation,
             })?;
@@ -3679,21 +3669,15 @@ impl Runtime<'_> {
                 }
                 self.forget_expiry(session);
 
-                let mut fields = json!({
-                    "operation": operation(changed_by),
-                    "details": {
-                        "session": session.get().to_string(),
-                        "session_present": session_present,
-                        "expiry": expiry_json(expiry),
-                        "source": "lifecycle_commit",
-                    },
-                });
-                if let Some(generation) = connection {
-                    fields["connection"] = json!(generation.get().to_string());
-                }
-                self.events
-                    .emit("session_established", fields)
-                    .map_err(event_failure)?;
+                crate::events::lifecycle::session_established(
+                    &self.events,
+                    connection,
+                    changed_by,
+                    session,
+                    session_present,
+                    expiry,
+                )
+                .map_err(event_failure)?;
                 self.rearm_ready_work(session, true);
             }
             SessionChange::Closed { session, .. } => self.retire_session(session)?,
@@ -3749,63 +3733,8 @@ impl Runtime<'_> {
                 }
             }
         }
-        let mut details = match change {
-            SessionChange::Opened {
-                session,
-                revision,
-                session_present,
-                expiry,
-                retired,
-                route_revision,
-                cancelled,
-            } => json!({
-                "action": "Opened",
-                "session": session.get().to_string(),
-                "revision": revision.get().to_string(),
-                "session_present": session_present,
-                "expiry": expiry_json(expiry),
-                "retired_session": retired.map(|id|id.get().to_string()),
-                "route_revision": route_revision.get().to_string(),
-                "cancelled_inbound": cancelled.inbound,
-                "cancelled_deliveries": cancelled.deliveries,
-                "cancelled_routes": cancelled.routes,
-            }),
-            SessionChange::Detached {
-                session,
-                expiry,
-                detached,
-            } => {
-                let mut details = json!({
-                    "action": "Detached",
-                    "session": session.get().to_string(),
-                    "expiry": expiry_json(expiry),
-                    "detached_by": operation_text(detached.operation),
-                });
-                if let Some(deadline) = detached.deadline {
-                    details["deadline"] = json!(deadline.to_string());
-                }
-                details
-            }
-            SessionChange::Closed {
-                session,
-                route_revision,
-                cancelled,
-            } => json!({
-                "action": "Closed",
-                "session": session.get().to_string(),
-                "route_revision": route_revision.get().to_string(),
-                "cancelled_inbound": cancelled.inbound,
-                "cancelled_deliveries": cancelled.deliveries,
-                "cancelled_routes": cancelled.routes,
-            }),
-        };
         // No ClientID or payload bytes enter bounded lifecycle diagnostics.
-        let mut fields = json!({"operation":operation(changed_by),"details":details.take()});
-        if let Some(generation) = connection {
-            fields["connection"] = json!(generation.get().to_string());
-        }
-        self.events
-            .emit("session_changed", fields)
+        crate::events::lifecycle::session_changed(&self.events, connection, changed_by, &change)
             .map_err(event_failure)?;
         self.session_cardinality_dirty = true;
         self.emit_session_cardinality()
@@ -5792,13 +5721,12 @@ impl Runtime<'_> {
                     if pending || earlier_open || attached {
                         if !waiting.reported_pending {
                             self.events
-                                .emit(
-                                    "will_connect_deferred",
+                                .emit_with("will_connect_deferred", || {
                                     json!({
                                         "connection":connection.get().to_string(),
                                         "details":{"authority":"durable_will_barrier"}
-                                    }),
-                                )
+                                    })
+                                })
                                 .map_err(event_failure)?;
                             waiting.reported_pending = true;
                         }
@@ -6434,23 +6362,7 @@ impl Runtime<'_> {
                 );
             }
         }
-        self.events
-            .emit(
-                "connect_validated",
-                json!({
-                    "connection": generation.get().to_string(),
-                    "details": {
-                        "protocol_level": connect.version.level(),
-                        "keep_alive": connect.keep_alive,
-                        "max_packet_size": connect.max_packet_size,
-                        "receive_maximum": connect.receive_maximum,
-                        "topic_alias_maximum": connect.topic_alias_maximum,
-                        "request_problem_information": connect.request_problem_information,
-                        "clean_start": connect.clean_start,
-                        "expiry": expiry_json(connect.expiry),
-                    },
-                }),
-            )
+        crate::events::lifecycle::connect_validated(&self.events, generation, &connect)
             .map_err(event_failure)?;
         let now_ns = self.elapsed_ns(crate::mono::now());
         if let Some(p) = self.peers.get_mut(&generation) {
@@ -7739,18 +7651,12 @@ impl Runtime<'_> {
                                 match incoming {
                                     net::Incoming::Authenticated { elapsed } => {
                                         non_ack_drained += 1;
-                                        self.events
-                                            .emit(
-                                                "tls_authenticated",
-                                                json!({
-                                                    "connection": generation.get().to_string(),
-                                                    "details": {
-                                                        "version": "TLS1.3",
-                                                        "handshake_us": elapsed.as_micros() as u64,
-                                                    },
-                                                }),
-                                            )
-                                            .map_err(event_failure)?;
+                                        crate::events::lifecycle::tls_authenticated(
+                                            &self.events,
+                                            generation,
+                                            elapsed.as_micros() as u64,
+                                        )
+                                        .map_err(event_failure)?;
                                     }
                                     net::Incoming::Packet {
                                         first,
@@ -7958,18 +7864,12 @@ impl Runtime<'_> {
                             }
                             match incoming {
                                 Ok(net::Incoming::Authenticated { elapsed }) => {
-                                    self.events
-                                        .emit(
-                                            "tls_authenticated",
-                                            json!({
-                                                "connection": generation.get().to_string(),
-                                                "details": {
-                                                    "version": "TLS1.3",
-                                                    "handshake_us": elapsed.as_micros() as u64,
-                                                },
-                                            }),
-                                        )
-                                        .map_err(event_failure)?;
+                                    crate::events::lifecycle::tls_authenticated(
+                                        &self.events,
+                                        generation,
+                                        elapsed.as_micros() as u64,
+                                    )
+                                    .map_err(event_failure)?;
                                 }
                                 Ok(net::Incoming::Packet {
                                     first,
