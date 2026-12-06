@@ -752,9 +752,9 @@ pub(super) fn holds_publication(
     Some(count > 0)
 }
 
-fn for_each_retained<F>(base: &RetainedCache, group_delta: &TxDelta, mut f: F) -> Guard<()>
+fn for_each_retained<'a, F>(base: &'a RetainedCache, group_delta: &'a TxDelta, mut f: F) -> Guard<()>
 where
-    F: FnMut(&[u8], &RetainedEntry) -> Guard<()>,
+    F: FnMut(&'a [u8], &'a RetainedEntry) -> Guard<()>,
 {
     if group_delta.retained_changes.is_empty() {
         for (topic, entry) in &base.topics {
@@ -1037,8 +1037,10 @@ pub(super) fn subscribe(
     }
     let base = ensure_loaded(conn, meta, caches)?;
     let retained_count = effective_totals(base, delta, &TxDelta::default())?.count;
-    struct ReplayPlan {
-        topic: Vec<u8>,
+    // A plan borrows its topic from the inventory: nothing is copied before
+    // the references of every replay are charged.
+    struct ReplayPlan<'a> {
+        topic: &'a [u8],
         version: PublicationId,
         source: SessionId,
         pub_qos: Qos,
@@ -1090,7 +1092,7 @@ pub(super) fn subscribe(
                     };
                     if eligible {
                         plans.push(ReplayPlan {
-                            topic: topic.to_vec(),
+                            topic,
                             version: entry.publication,
                             source: entry.source,
                             pub_qos: entry.qos,
@@ -1108,7 +1110,8 @@ pub(super) fn subscribe(
     let facts = pubsub::updates(conn, meta, update)?;
     #[cfg(test)]
     REPLAY_PLAN_TOPIC_BYTES.with(|cell| {
-        cell.set(Some(plans.iter().map(|plan| plan.topic.capacity()).sum()));
+        // A plan borrows its topic: plans own no topic bytes.
+        cell.set(Some(0));
     });
     charge(
         meta,
@@ -1146,7 +1149,7 @@ pub(super) fn subscribe(
             qos_code(plan.pub_qos),
             payload_bytes.as_slice(),
             plan.version.to_be_bytes().as_slice(),
-            plan.topic.as_slice(),
+            plan.topic,
         ])?;
         if plan.has_expiry {
             meta.expiring_staged += 1;
