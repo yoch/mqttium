@@ -108,16 +108,13 @@ const ACK_SHARE: u8 = 8;
 
 /// Whether what `park` waits for was released since its refusal: a
 /// counter of its release class past its mark, or for an effect slot more
-/// free slots in the outbox than at the refusal. A larger work grant is
+/// free slots in the outbox than at the refusal or any applied step (an
+/// accepted effect, a reservation released). A larger work grant is
 /// never waited for (`Runtime::work_grant_exceeded`).
 #[inline]
 fn park_released(releases: &Releases, free: usize, park: &Park) -> bool {
     match park.need.resource {
-        Resource::EffectSlots => {
-            free > park.free
-                || (park.need.wake == WakeCondition::EffectAcceptedOrResourceReleased
-                    && releases.resources > park.mark)
-        }
+        Resource::EffectSlots => free > park.free || releases.results > park.mark,
         Resource::ReceiptSlots => releases.receipts > park.mark,
         Resource::ExchangeSlots | Resource::PayloadBytes => releases.resources > park.mark,
         Resource::Work => false,
@@ -1916,9 +1913,7 @@ impl Runtime<'_> {
             need,
             mark: match need.resource {
                 Resource::ReceiptSlots => self.releases.receipts,
-                Resource::ExchangeSlots | Resource::PayloadBytes | Resource::EffectSlots => {
-                    self.releases.resources
-                }
+                Resource::ExchangeSlots | Resource::PayloadBytes => self.releases.resources,
                 _ => self.releases.results,
             },
             free: self.owner.outbox().free_slots(),
@@ -4627,6 +4622,16 @@ impl Runtime<'_> {
                             return Err(self.work_grant_exceeded(&input, work_limit, need.amount));
                         }
                         self.last_refusal = Some(need.resource);
+                        // A full receipt window asks for the collection that
+                        // frees it (a store that keeps no receipts has none);
+                        // a packet asks for it where it is deferred.
+                        if need.resource == Resource::ReceiptSlots
+                            && !matches!(input, Input::Packet { .. })
+                            && self.owner.receipt_status().is_some()
+                        {
+                            self.receipt_pressure_blocked = true;
+                            self.maintenance_needed = true;
+                        }
                         self.requeue_needing_capacity(input, need, business, from_retry)?;
                     }
                     mqttiumd_core::owner::StepResult::Exhausted { .. } => {
@@ -5240,14 +5245,7 @@ impl Runtime<'_> {
             other if self.maintenance_input(&other) => self.control_inputs.refuse_back(other),
             // The acknowledgement waits at the head of its lane, and those
             // behind it wait for it: PUBRECs keep their reception order.
-            // A full receipt window asks for the collection that frees it
-            // (a store that keeps no receipts has none to collect).
             other @ (Input::ObservedPuback { .. } | Input::ObservedQos2Ack { .. }) => {
-                if need.resource == Resource::ReceiptSlots && self.owner.receipt_status().is_some()
-                {
-                    self.receipt_pressure_blocked = true;
-                    self.maintenance_needed = true;
-                }
                 let park = self.park(need);
                 self.ack_inputs.park_front(other, park);
             }
