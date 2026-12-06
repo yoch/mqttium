@@ -601,26 +601,22 @@ fn refused<T>(reason: RejectReason) -> Guard<T> {
     Err(Abort::Refused(reason))
 }
 
-fn map_unique_err(error: rusqlite::Error, reason: RejectReason) -> Guard<()> {
-    match error {
-        rusqlite::Error::SqliteFailure(failure, _)
-            if matches!(
-                failure.extended_code,
-                rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
-                    | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
-            ) =>
-        {
-            refused(reason)
-        }
-        error => Err(error.into()),
+fn map_publication_pk_conflict(
+    conn: &Connection,
+    publication: &[u8],
+    error: rusqlite::Error,
+    reason: RejectReason,
+) -> Guard<()> {
+    if let rusqlite::Error::SqliteFailure(failure, _) = &error
+        && matches!(
+            failure.extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+        )
+        && exists(conn, "SELECT 1 FROM publications WHERE id = ?1", publication)?
+    {
+        return refused(reason);
     }
-}
-
-fn map_unique_refused(result: rusqlite::Result<usize>, reason: RejectReason) -> Guard<()> {
-    match result {
-        Ok(_) => Ok(()),
-        Err(error) => map_unique_err(error, reason),
-    }
+    Err(error.into())
 }
 
 fn blob(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
@@ -1321,7 +1317,7 @@ fn stage_publication_with_claim(
         props_blob.as_deref(),
     ])
     .map(|_| ())
-    .or_else(|e| map_unique_err(e, failed))?;
+    .or_else(|e| map_publication_pk_conflict(conn, &publication, e, failed))?;
     if admit.expiry.is_some() {
         meta.expiring_staged += 1;
     }
@@ -1329,18 +1325,21 @@ fn stage_publication_with_claim(
     // charged. Without a target they are charged and released in this same
     // transaction.
     if reference_count > 0 {
-        map_unique_refused(
-            conn.prepare_cached(
-                "INSERT INTO payloads (id, refs, length, bytes) VALUES (?1, ?2, ?3, ?4)",
+        if conn
+            .prepare_cached(
+                "INSERT INTO payloads (id, refs, length, bytes) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(id) DO NOTHING",
             )?
             .execute(params![
                 payload_id.as_slice(),
                 u64_blob(reference_count).as_slice(),
                 u64_blob(length).as_slice(),
                 bytes.as_slice(),
-            ]),
-            failed,
-        )?;
+            ])?
+            == 0
+        {
+            return refused(failed);
+        }
     }
     let mut has_own_obligation = false;
     for (target_index, target) in targets.iter().enumerate() {
@@ -1356,10 +1355,11 @@ fn stage_publication_with_claim(
             delivery.publication.to_be_bytes(),
             i64::from(delivery.index),
         );
-        map_unique_refused(
-            conn.prepare_cached(
+        if conn
+            .prepare_cached(
                 "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, phase, retain)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(publication, idx) DO NOTHING",
             )?
             .execute(params![
                 key.0.as_slice(),
@@ -1370,9 +1370,11 @@ fn stage_publication_with_claim(
                 cause_code(target.cause),
                 obligation_phase_code(mqttiumd_store_api::ObligationPhase::Pending),
                 i64::from(retained_mask.is_some_and(|mask| mask.is_set(target_index))),
-            ]),
-            failed,
-        )?;
+            ])?
+            == 0
+        {
+            return refused(failed);
+        }
     }
     let mut claimed_count = 0u64;
     if !inline_claims.is_empty() {
@@ -1401,10 +1403,12 @@ fn stage_publication_with_claim(
             let delivery_pub = target.delivery.publication.to_be_bytes();
             let delivery_idx = i64::from(target.delivery.index);
             let target_bytes = target.session.to_be_bytes();
-            map_unique_refused(
-                conn.prepare_cached(
+            if conn
+                .prepare_cached(
                     "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
-                     VALUES(?1,?2,?3,?4,?5,?6)",
+                     VALUES(?1,?2,?3,?4,?5,?6) \
+                     ON CONFLICT(publication,idx) DO NOTHING \
+                     ON CONFLICT(target,packet_id) DO NOTHING",
                 )?
                 .execute(params![
                     delivery_pub.as_slice(),
@@ -1413,9 +1417,11 @@ fn stage_publication_with_claim(
                     target.session_revision.to_be_bytes().as_slice(),
                     i64::from(claim.packet_id.get()),
                     operation.to_be_bytes().as_slice(),
-                ]),
-                failed,
-            )?;
+                ])?
+                == 0
+            {
+                return refused(failed);
+            }
             claimed_count += 1;
         }
         if inline_claims.len() > 16 {
@@ -1433,10 +1439,11 @@ fn stage_publication_with_claim(
         let (packet_id, exchange) = admit.inbound.ok_or(Abort::Refused(failed))?;
         let session = admit.source_session.to_be_bytes();
         let packet = i64::from(packet_id.get());
-        map_unique_refused(
-            conn.prepare_cached(
+        if conn
+            .prepare_cached(
                 "INSERT INTO inbound (session, packet_id, exchange, publication, phase)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(session, packet_id) DO NOTHING",
             )?
             .execute(params![
                 session.as_slice(),
@@ -1444,9 +1451,11 @@ fn stage_publication_with_claim(
                 exchange_blob(exchange).as_slice(),
                 publication.as_slice(),
                 inbound_phase_code(InboundPhase::AwaitPubrel),
-            ]),
-            failed,
-        )?;
+            ])?
+            == 0
+        {
+            return refused(failed);
+        }
     }
     let exchange_slots = ExchangeSlots::new(
         admit
