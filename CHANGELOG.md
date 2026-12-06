@@ -22,6 +22,9 @@ The format follows Keep a Changelog and versions follow Semantic Versioning.
   oversized body (up to 256 MiB under MQTT 3.1.1 defaults) is refused without
   building a tuple of it. Valid acknowledgements and every error are
   unchanged.
+- A fragmented WebSocket message is refused before a continuation frame is
+  appended past the message limit, so the reassembly buffer never exceeds it.
+  It could reach almost twice the limit before the refusal.
 
 ## [1.3.0] - 2026-11-12
 

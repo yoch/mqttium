@@ -264,3 +264,35 @@ async def test_fragmented_message_is_bounded_by_its_cumulative_size(sizes, accep
     else:
         with pytest.raises(ConnectionError, match="fragmented message too large"):
             await transport.read()
+
+
+@pytest.mark.parametrize(
+    ("sizes", "accepted"),
+    [
+        ((512, 512), True),
+        ((1023, 1), True),
+        ((400, 400, 224), True),
+        ((512, 513), False),
+        ((1024, 1), False),
+        ((400, 400, 225), False),
+    ],
+)
+async def test_fragment_buffer_never_exceeds_the_message_limit(sizes, accepted):
+    # The cumulative size is checked before a continuation is appended: exactly
+    # at the limit is accepted, one byte over is refused with the buffer still
+    # within the limit.
+    reader = asyncio.StreamReader()
+    transport = WebSocketTransport(reader, _Writer(reader), max_frame_size=1024)
+    *head, last = sizes
+    wire = _frame(b"a" * head[0], fin=False)
+    for size in head[1:]:
+        wire += _frame(b"c" * size, opcode=0x0, fin=False)
+    reader.feed_data(wire + _frame(b"b" * last, opcode=0x0))
+    if accepted:
+        payload = await transport.read()
+        assert len(payload) == sum(sizes) <= 1024
+    else:
+        with pytest.raises(ConnectionError, match="fragmented message too large"):
+            await transport.read()
+        assert transport._fragment is not None
+        assert len(transport._fragment) == sum(head) <= 1024

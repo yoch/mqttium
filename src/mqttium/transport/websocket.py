@@ -260,9 +260,11 @@ class WebSocketTransport:
             if opcode == 0x0:  # continuation
                 if self._fragment is None:
                     raise ConnectionError("WebSocket continuation without start frame")
-                self._fragment.extend(raw)
-                if len(self._fragment) > self._max_frame_size:
+                # Checked before extending, so the reassembly buffer never
+                # holds more than the message limit.
+                if len(self._fragment) + len(raw) > self._max_frame_size:
                     raise ConnectionError("WebSocket fragmented message too large")
+                self._fragment.extend(raw)
                 if fin:
                     payload = bytes(self._fragment)
                     self._fragment = None

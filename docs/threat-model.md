@@ -74,7 +74,9 @@ UNSUBACK is validated in place and compared with its pending request before
 any per-code object is built, so an unsolicited or oversized reason-code body
 costs no more than its packet. A Server AUTH challenge sent before the
 previous one was answered ends the connection with Protocol Error (`0x82`), so
-at most one challenge waits for the `auth_handler`.
+at most one challenge waits for the `auth_handler`. A fragmented WebSocket
+message is refused before a continuation frame would take its reassembly
+buffer past the message limit.
 
 *Residual risk, by default configuration:*
 
@@ -95,6 +97,7 @@ at most one challenge waits for the `auth_handler`.
 - `tests/unit/test_iterator_consumer_deadlock.py`
 - `tests/unit/test_subscription_ack_bounds.py`
 - `tests/unit/test_auth_handler_ownership.py`
+- `tests/unit/test_websocket_client_receive_limit.py`
 
 ### T4 — A broker stalls the client instead of failing it
 
