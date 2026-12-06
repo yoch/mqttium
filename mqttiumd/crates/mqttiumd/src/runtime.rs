@@ -4033,7 +4033,10 @@ impl Runtime<'_> {
         // Work that appears later in the drain (a retry its own dispatch
         // grants) reads it before the round that selects it.
         let mut clock_read = false;
+        // An input released from aside is taken back by the first round:
+        // work of this drain like the queued ones.
         if !(self.inputs.is_empty()
+            && self.inputs_released_aside() == 0
             && self.ack_inputs.is_empty()
             && self.control_inputs.is_empty()
             && self.closing_inputs.is_empty()
