@@ -327,8 +327,14 @@ impl Tallies {
         let late = self.planted() == PLANTED_LATE_CLEAR;
         #[cfg(not(all(loom, test)))]
         let late = false;
+        // A swap rather than a store. A store is enough in the memory
+        // model: a raise that read the value the clear overwrites is ordered
+        // before it. Loom keeps a partial modification order in which a
+        // store does not follow a raise its thread has not seen, and a later
+        // count then reads that raise instead of the clear (a false lost
+        // signal); the swap reads the latest raise and follows it.
         if !late {
-            self.dirty.store(false, crate::sync::Ordering::Relaxed);
+            self.dirty.swap(false, crate::sync::Ordering::Relaxed);
         }
         #[cfg(all(test, not(loom)))]
         if let Some(seam) = BETWEEN_CLEAR_AND_TAKES.with(|seam| seam.borrow_mut().take()) {
@@ -357,7 +363,7 @@ impl Tallies {
             }
         }
         if late {
-            self.dirty.store(false, crate::sync::Ordering::Relaxed);
+            self.dirty.swap(false, crate::sync::Ordering::Relaxed);
         }
         Ok(counts)
     }
