@@ -16,6 +16,9 @@ pub(crate) enum Work {
     RouteMoved,
     /// One rebuild of the route indexes, which reads the whole table.
     RouteIndexRebuilt,
+    /// A delivery examined for the held QoS 0 messages a close or a shard
+    /// transition drops.
+    ReadyRowExamined,
 }
 
 /// Told the work a transition did.

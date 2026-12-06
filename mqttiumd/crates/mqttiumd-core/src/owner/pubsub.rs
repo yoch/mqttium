@@ -800,9 +800,10 @@ impl State {
     pub(super) fn close(
         &mut self,
         generation: ConnectionGeneration,
+        work: &dyn crate::work::WorkObserver,
     ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
         self.connections.remove_generation(generation);
-        self.deliveries.close_generation(generation)
+        self.deliveries.close_generation(generation, work)
     }
 
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {

@@ -2480,7 +2480,7 @@ impl Owner {
             for (delivery, target, operation) in self
                 .pubsub
                 .deliveries
-                .qos0_ready_for_generation(closed_conn)
+                .qos0_ready_for_generation(closed_conn, &*self.work)
             {
                 if let Err(stop) = draft.emit(|| Effect::Qos0Dropped {
                     origin: crate::contract::pubsub::Qos0Origin::Consumed {
@@ -4848,7 +4848,7 @@ impl Owner {
                 let session = self.sessions.as_slice()[index].id;
                 self.keep_discovery_of(session, connection);
             }
-            for (_, _, done) in self.pubsub.close(connection) {
+            for (_, _, done) in self.pubsub.close(connection, &*self.work) {
                 self.remember_finished(done)?;
             }
             if let Some(session) = self.session_of(connection) {
@@ -5485,5 +5485,7 @@ impl Owner {
 
 #[cfg(test)]
 mod close_work;
+#[cfg(test)]
+mod ready_work;
 #[cfg(test)]
 mod tests;

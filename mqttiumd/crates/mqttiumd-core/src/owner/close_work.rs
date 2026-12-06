@@ -20,7 +20,7 @@ const WHOLE: TurnGrant = TurnGrant {
 
 /// The work an owner reported since it was watched, by kind.
 #[derive(Debug, Default)]
-pub(super) struct Counts([AtomicUsize; 4]);
+pub(super) struct Counts([AtomicUsize; 5]);
 
 impl Counts {
     /// Makes `owner` report its work to the counts it returns.
@@ -36,6 +36,7 @@ impl Counts {
             Work::RouteInspected => 1,
             Work::RouteMoved => 2,
             Work::RouteIndexRebuilt => 3,
+            Work::ReadyRowExamined => 4,
         }
     }
 

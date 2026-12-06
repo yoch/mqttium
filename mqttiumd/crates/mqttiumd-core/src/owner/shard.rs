@@ -290,7 +290,11 @@ impl Owner {
         session: Option<SessionId>,
         generation: Option<ConnectionGeneration>,
     ) -> Result<(), CoreFault> {
-        match NonZeroUsize::new(self.pubsub.deliveries.qos0_ready_drops(session, generation)) {
+        match NonZeroUsize::new(self.pubsub.deliveries.qos0_ready_drops(
+            session,
+            generation,
+            &*self.work,
+        )) {
             Some(drops) if self.outbox.check_reserve(drops).is_err() => {
                 Err(CoreFault::ReservationOverrun)
             }
@@ -371,7 +375,7 @@ impl Owner {
                 if let Some(old_gen) = old_conn
                     && old_gen != connection
                 {
-                    let dropped = self.pubsub.close(old_gen);
+                    let dropped = self.pubsub.close(old_gen, &*self.work);
                     self.finish_shard_dropped_qos0(dropped)?;
                     if !self.is_closed(old_gen) {
                         self.remember_closed(old_gen)?;
@@ -397,7 +401,7 @@ impl Owner {
                     && old_gen != connection
                 {
                     self.check_shard_drop_room(None, Some(old_gen))?;
-                    let dropped = self.pubsub.close(old_gen);
+                    let dropped = self.pubsub.close(old_gen, &*self.work);
                     self.finish_shard_dropped_qos0(dropped)?;
                     if !self.is_closed(old_gen) {
                         self.remember_closed(old_gen)?;
@@ -521,7 +525,7 @@ impl Owner {
                     .mutate(index, |d| d.early_puback = false);
             }
         }
-        let dropped = self.pubsub.close(connection);
+        let dropped = self.pubsub.close(connection, &*self.work);
         self.finish_shard_dropped_qos0(dropped)?;
         if let Some(&idx) = self.session_by_id.get(&session)
             && self.sessions.as_slice()[idx].connection == Some(connection)
@@ -548,7 +552,7 @@ impl Owner {
         self.finish_shard_dropped_qos0(dropped)?;
         if let Some(&idx) = self.session_by_id.get(&session) {
             if let Some(conn) = self.sessions.as_slice()[idx].connection {
-                let dropped = self.pubsub.close(conn);
+                let dropped = self.pubsub.close(conn, &*self.work);
                 self.finish_shard_dropped_qos0(dropped)?;
                 if !self.is_closed(conn) {
                     self.remember_closed(conn)?;
