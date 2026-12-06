@@ -801,22 +801,27 @@ class ProtocolEngine:
         self.inbound.ack(mid, message=message)
 
     def _on_suback(self, raw: RawPacket) -> None:
-        mid, reason_codes, properties = self.codec.decode_suback(raw.remaining)
+        # The codes are validated in place; the tuple is built only once the
+        # pending request has accepted their count, so an unsolicited or
+        # oversized body costs no object per code.
+        body = raw.remaining
+        mid, pos, properties = self.codec.decode_suback(body)
         self._validate_inbound_problem_information(PacketType.SUBACK, properties)
         self._complete_subscription_request(
             mid,
             PacketType.SUBACK,
-            len(reason_codes),
+            len(body) - pos,
         )
         self._emit(
             EffectKind.SUBACK,
-            SubAckPacket(mid=mid, reason_codes=reason_codes, properties=properties),
+            SubAckPacket(mid=mid, reason_codes=tuple(body[pos:]), properties=properties),
         )
 
     def _on_unsuback(self, raw: RawPacket) -> None:
-        mid, reason_codes, properties = self.codec.decode_unsuback(raw.remaining)
+        body = raw.remaining
+        mid, pos, properties = self.codec.decode_unsuback(body)
         self._validate_inbound_problem_information(PacketType.UNSUBACK, properties)
-        reason_count = len(reason_codes) if self.codec.is_mqtt5 else None
+        reason_count = len(body) - pos if self.codec.is_mqtt5 else None
         self._complete_subscription_request(
             mid,
             PacketType.UNSUBACK,
@@ -824,7 +829,7 @@ class ProtocolEngine:
         )
         self._emit(
             EffectKind.UNSUBACK,
-            UnsubAckPacket(mid=mid, reason_codes=reason_codes, properties=properties),
+            UnsubAckPacket(mid=mid, reason_codes=tuple(body[pos:]), properties=properties),
         )
 
     def _complete_subscription_request(

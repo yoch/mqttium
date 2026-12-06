@@ -39,8 +39,9 @@ class CodecBindings:
     encode_pubrel: Callable[..., bytes]
 
     decode_connack: Callable[[bytes], tuple[bool, int, Properties | None]]
-    decode_suback: Callable[[bytes], tuple[int, tuple[int, ...], Properties | None]]
-    decode_unsuback: Callable[[bytes], tuple[int, tuple[int, ...], Properties | None]]
+    # The int is the offset of the validated reason codes in the body.
+    decode_suback: Callable[[bytes], tuple[int, int, Properties | None]]
+    decode_unsuback: Callable[[bytes], tuple[int, int, Properties | None]]
     decode_disconnect: Callable[[bytes], tuple[int, Properties | None]]
     decode_auth: Callable[[bytes], tuple[int, Properties | None]]
 

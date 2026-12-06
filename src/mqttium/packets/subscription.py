@@ -88,10 +88,10 @@ class SubAckPacket:
         protocol: MQTTProtocolVersion = MQTTProtocolVersion.MQTTv311,
     ) -> SubAckPacket:
         if protocol is MQTTProtocolVersion.MQTTv5:
-            mid, reason_codes, properties = decode_suback_v5(remaining)
+            mid, pos, properties = decode_suback_v5(remaining)
         else:
-            mid, reason_codes, properties = decode_suback_v311(remaining)
-        return cls(mid=mid, reason_codes=reason_codes, properties=properties)
+            mid, pos, properties = decode_suback_v311(remaining)
+        return cls(mid=mid, reason_codes=tuple(remaining[pos:]), properties=properties)
 
 
 @dataclass(slots=True, frozen=True)
@@ -121,7 +121,7 @@ class UnsubAckPacket:
         protocol: MQTTProtocolVersion = MQTTProtocolVersion.MQTTv311,
     ) -> UnsubAckPacket:
         if protocol is MQTTProtocolVersion.MQTTv5:
-            mid, reason_codes, properties = decode_unsuback_v5(remaining)
+            mid, pos, properties = decode_unsuback_v5(remaining)
         else:
-            mid, reason_codes, properties = decode_unsuback_v311(remaining)
-        return cls(mid=mid, reason_codes=reason_codes, properties=properties)
+            mid, pos, properties = decode_unsuback_v311(remaining)
+        return cls(mid=mid, reason_codes=tuple(remaining[pos:]), properties=properties)

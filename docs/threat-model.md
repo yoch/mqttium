@@ -69,6 +69,11 @@ With MQTT 5 the client announces a 16 MiB Maximum Packet Size and a Receive
 Maximum of 100, and ends the connection when either is exceeded. The
 `messages()` queue is bounded and a full queue is bounded in time (G3).
 
+Broker-sized structures do not outgrow what the client asked for. A SUBACK or
+UNSUBACK is validated in place and compared with its pending request before
+any per-code object is built, so an unsolicited or oversized reason-code body
+costs no more than its packet.
+
 *Residual risk, by default configuration:*
 
 - **MQTT 3.1.1 has no way to announce a packet limit.** Without an explicit
@@ -86,6 +91,7 @@ Maximum of 100, and ends the connection when either is exceeded. The
 - `tests/unit/test_property_decode_budget.py`
 - `tests/unit/test_inbound_alias_validation.py`
 - `tests/unit/test_iterator_consumer_deadlock.py`
+- `tests/unit/test_subscription_ack_bounds.py`
 
 ### T4 — A broker stalls the client instead of failing it
 

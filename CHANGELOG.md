@@ -6,6 +6,15 @@ The format follows Keep a Changelog and versions follow Semantic Versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- A SUBACK or UNSUBACK no longer costs memory and time per reason code before
+  it is matched with its request. The codes are validated in place and the
+  count compared with the pending request first, so an unsolicited or
+  oversized body (up to 256 MiB under MQTT 3.1.1 defaults) is refused without
+  building a tuple of it. Valid acknowledgements and every error are
+  unchanged.
+
 ## [1.3.0] - 2026-11-12
 
 Fixes from an assurance review of the connection lifecycle, keep-alive and

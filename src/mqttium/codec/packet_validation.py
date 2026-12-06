@@ -48,6 +48,29 @@ def require_nonzero_mid(mid: int, what: str) -> None:
         raise MalformedPacketError(f"{what} packet identifier must not be 0")
 
 
+_REASON_SCAN_CHUNK = 64 * 1024
+
+
+def require_reason_codes(data: bytes, start: int, allowed: bytes, what: str) -> None:
+    """Reject a reason-code run ``data[start:]`` holding a code outside ``allowed``.
+
+    Builds no object per code and copies nothing on the valid path: one
+    C-level count per allowed code, so a body of any size costs no memory
+    before the caller compares its length with the pending request. The
+    error names the first invalid code, as a per-code check would.
+    """
+    valid = 0
+    for code in allowed:
+        valid += data.count(code, start)
+    if valid == len(data) - start:
+        return
+    for offset in range(start, len(data), _REASON_SCAN_CHUNK):
+        invalid = data[offset : offset + _REASON_SCAN_CHUNK].translate(None, allowed)
+        if invalid:
+            raise MalformedPacketError(f"{what} contains invalid reason code 0x{invalid[0]:02x}")
+    raise AssertionError("unreachable: a reason-code count mismatch without an invalid code")
+
+
 def require_end(pos: int, length: int, what: str) -> None:
     """Require a typed decoder to consume the complete MQTT packet body."""
     if pos != length:
