@@ -108,14 +108,20 @@ fn failing(point: StorePoint, broken: &Arc<Mutex<bool>>) -> StoreHook {
 fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
     let dir = temp_dir("checkpoint-sync");
     let path = dir.join("store.sqlite");
-    let mut store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-        .expect("created");
+    let mut store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+            .expect("created");
     for n in 0..3 {
-        store.admin(session(&format!("before-{n}"))).expect("acknowledged");
+        store
+            .admin(session(&format!("before-{n}")))
+            .expect("acknowledged");
     }
     let broken = Arc::new(Mutex::new(true));
     store.set_store_hook(Some(failing(StorePoint::CheckpointRenamed, &broken)));
-    assert!(store.compact().is_err(), "the checkpoint is reported failed");
+    assert!(
+        store.compact().is_err(),
+        "the checkpoint is reported failed"
+    );
     *broken.lock().unwrap() = false;
     let mut acknowledged = 0;
     for n in 0..3 {
@@ -128,7 +134,11 @@ fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
     drop(store);
     let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
         .expect("reopen");
-    assert_eq!(again.snapshot().unwrap(), expected, "every acknowledged write");
+    assert_eq!(
+        again.snapshot().unwrap(),
+        expected,
+        "every acknowledged write"
+    );
     drop(again);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -142,10 +152,13 @@ fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
 fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
     let dir = temp_dir("reopen-sync");
     let path = dir.join("store.sqlite");
-    let mut store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-        .expect("created");
+    let mut store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+            .expect("created");
     for n in 0..2 {
-        store.admin(session(&format!("before-{n}"))).expect("acknowledged");
+        store
+            .admin(session(&format!("before-{n}")))
+            .expect("acknowledged");
     }
     drop(store);
     let broken = Arc::new(Mutex::new(true));
