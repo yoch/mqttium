@@ -948,8 +948,14 @@ pub(super) fn prepare_mutation(
         return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
     }
     if let Some(old) = old {
-        conn.prepare_cached("DELETE FROM retained WHERE topic=?1")?
-            .execute([topic])?;
+        // The overlay records only a row the statement removed.
+        if conn
+            .prepare_cached("DELETE FROM retained WHERE topic=?1")?
+            .execute([topic])?
+            != 1
+        {
+            return Err(Abort::Fault);
+        }
         member_delta
             .retained_changes
             .insert(topic.to_vec(), RetainedDelta::Remove);
@@ -989,10 +995,16 @@ pub(super) fn install(
     {
         return refused(RejectReason::PreconditionFailed);
     }
-    conn.prepare_cached(
-        "INSERT INTO retained(topic,publication,producer_client_id) VALUES(?1,?2,?3)",
-    )?
-    .execute(params![topic, publication.to_be_bytes().as_slice(), client])?;
+    // The overlay records only a row the statement inserted.
+    if conn
+        .prepare_cached(
+            "INSERT INTO retained(topic,publication,producer_client_id) VALUES(?1,?2,?3)",
+        )?
+        .execute(params![topic, publication.to_be_bytes().as_slice(), client])?
+        != 1
+    {
+        return Err(Abort::Fault);
+    }
     member_delta.retained_changes.insert(
         topic.to_vec(),
         RetainedDelta::Set(RetainedEntry {
