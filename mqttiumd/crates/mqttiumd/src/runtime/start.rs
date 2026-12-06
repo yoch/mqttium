@@ -1720,7 +1720,7 @@ pub(super) fn runtime_on_boot<'a>(
         selection_trace: None,
         #[cfg(feature = "model-trace")]
         takeover_trace: None,
-        timers: BTreeMap::new(),
+        timers: CoreTimers::default(),
         inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
         inflight_route_ops: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
         lifecycle_inflight: BTreeMap::new(),
