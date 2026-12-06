@@ -1465,7 +1465,12 @@ impl Owner {
         let mut removed_route = false;
         let mut index = 0;
         while index < self.routes.len() {
+            crate::work::note(crate::work::Work::RetiredRoute, 1);
             if self.routes.as_slice()[index].target == session {
+                crate::work::note(
+                    crate::work::Work::RetiredRoute,
+                    self.routes.len() - index - 1,
+                );
                 self.routes.as_mut_slice()[index..].rotate_left(1);
                 let _ = self.routes.pop();
                 removed_route = true;
@@ -2140,6 +2145,108 @@ mod tests {
         }
         owner.retire_session(SessionId::new(1)).unwrap();
         assert_eq!(owner.routes.as_slice()[0].topic, bytes(b"b"));
+    }
+    fn wide_world(max_routes: u32) -> Owner {
+        Owner::new(
+            OwnerConfig {
+                max_sessions: bound(4),
+                max_routes: bound(max_routes),
+                max_exchanges: bound(8),
+                session_qos2_exchanges: NonZeroU32::MAX,
+                account: AccountId::new(1),
+                payload_bytes: PayloadBytes::new(1024),
+                resolution_delay: LogicalDuration::new(1),
+                retained_operations: bound(16),
+                remembered_connections: bound(4),
+            },
+            fresh_outbox(32),
+        )
+        .unwrap()
+    }
+    fn route_of(topic: &[u8], target: u64) -> Route {
+        Route {
+            topic: bytes(topic),
+            target: SessionId::new(target),
+            target_revision: Revision::new(1),
+            max_qos: Qos::AtLeastOnce,
+            options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+        }
+    }
+    /// Retiring a session reads and moves the routes of the table once at
+    /// most, and none for a session that has no route. Among 16 000 routes
+    /// of another session, a publisher without a route retires without a
+    /// route examined; a subscriber with 8 routes at the head of the table
+    /// moves each other route once, not once per route it had.
+    #[test]
+    fn retiring_a_session_touches_the_route_table_once_and_not_without_a_route() {
+        const OTHERS: u32 = 16_000;
+        let mut owner = wide_world(OTHERS + 8);
+        for n in 0..8 {
+            owner
+                .push_route(route_of(alloc::format!("mine/{n}").as_bytes(), 3))
+                .unwrap();
+        }
+        for n in 0..OTHERS {
+            owner
+                .push_route(route_of(alloc::format!("other/{n}").as_bytes(), 2))
+                .unwrap();
+        }
+        let _ = crate::work::take(crate::work::Work::RetiredRoute);
+        owner.retire_session(SessionId::new(1)).unwrap();
+        let publisher = crate::work::take(crate::work::Work::RetiredRoute);
+        owner.retire_session(SessionId::new(3)).unwrap();
+        let subscriber = crate::work::take(crate::work::Work::RetiredRoute);
+        assert_eq!(owner.routes.len(), OTHERS as usize);
+        assert!(
+            owner
+                .routes
+                .as_slice()
+                .iter()
+                .all(|route| route.target == SessionId::new(2))
+        );
+        let table = OTHERS as usize + 8;
+        assert!(
+            publisher == 0 && subscriber <= 2 * table,
+            "routes touched: publisher {publisher}, subscriber {subscriber} of {table}"
+        );
+    }
+    /// Retiring a session leaves the other routes in the order they had,
+    /// and their keys indexed as a rebuild from that order makes them:
+    /// random tables of four targets, two of them retired in turn.
+    #[test]
+    fn retiring_a_session_keeps_the_order_of_the_other_routes() {
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..64 {
+            let mut owner = wide_world(48);
+            let len = next() % 48;
+            for _ in 0..len {
+                let target = u64::from(next() % 4 + 1);
+                owner
+                    .push_route(route_of(alloc::format!("t/{}", next() % 64).as_bytes(), target))
+                    .unwrap();
+            }
+            for retired in [next() % 4 + 1, next() % 4 + 1] {
+                let retired = SessionId::new(u64::from(retired));
+                let expected: Vec<Route> = owner
+                    .routes
+                    .as_slice()
+                    .iter()
+                    .filter(|route| route.target != retired)
+                    .cloned()
+                    .collect();
+                owner.retire_session(retired).unwrap();
+                assert_eq!(owner.routes.as_slice(), expected.as_slice());
+                let by_key = owner.route_by_key.clone();
+                owner.rebuild_route_index();
+                assert_eq!(owner.route_by_key, by_key);
+            }
+        }
     }
     #[test]
     fn a_new_ephemeral_session_ends_and_releases_the_owner_slot() {
