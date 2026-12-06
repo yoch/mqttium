@@ -11370,6 +11370,8 @@ mod immediate_reply;
 mod message_clock_retry;
 #[path = "runtime_tests/open_resolution.rs"]
 mod open_resolution;
+#[path = "runtime_tests/page_admission.rs"]
+mod page_admission;
 #[path = "runtime_tests/parked_heads.rs"]
 mod parked_heads;
 #[path = "runtime_tests/peer_deadlines.rs"]
