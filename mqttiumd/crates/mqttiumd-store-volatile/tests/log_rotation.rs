@@ -1902,3 +1902,53 @@ fn flip_bit(path: &Path, at: u64, bit: u8) {
     file.write_all(&byte).unwrap();
     file.sync_all().unwrap();
 }
+
+/// A creator that found no checkpoint and is delayed before it looks at
+/// the other names: meanwhile another process creates the store, starts a
+/// rotation and closes it with `.mlog.next` present. The delayed creator
+/// must recover that store under the lease, not report it corrupt from
+/// what it saw before the lease.
+#[test]
+fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
+    let dir = temp_dir("delayed-rotation");
+    let path = dir.join("store.sqlite");
+    let created: Arc<Mutex<Option<DurableState>>> = Arc::new(Mutex::new(None));
+    let first = Arc::clone(&created);
+    let other = path.clone();
+    let next = suffixed(&path, ".mlog.next");
+    let hook: StoreHook = Box::new(move |point| {
+        if point == StorePoint::Creating && first.lock().unwrap().is_none() {
+            let mut store =
+                LogStore::open_or_create(&other, StoreIncarnation::new(9), limits(), None, false)
+                    .expect("the other process creates the store");
+            store.set_checkpoint_bytes(store.wal_len() + THRESHOLD);
+            for n in 0..512 {
+                store
+                    .admin(AdminCommand::CreateSession {
+                        client_id: format!("first-{n}").into_bytes(),
+                    })
+                    .expect("acknowledged");
+                if next.exists() {
+                    break;
+                }
+            }
+            *first.lock().unwrap() = Some(store.snapshot().unwrap());
+            drop(store);
+            assert!(next.exists(), "a rotation left in progress");
+        }
+        Ok(())
+    });
+    let store = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(10),
+        limits(),
+        None,
+        false,
+        hook,
+    )
+    .expect("the delayed creator opens");
+    let acknowledged = created.lock().unwrap().clone().expect("created meanwhile");
+    assert_eq!(store.snapshot().unwrap(), acknowledged);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
