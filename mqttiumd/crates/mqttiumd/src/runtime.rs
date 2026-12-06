@@ -1045,6 +1045,11 @@ struct Runtime<'a> {
     /// withheld does.
     #[cfg(test)]
     force_packet_capacity: Option<(ConnectionGeneration, Resource)>,
+    /// The connection whose every observed acknowledgement a test makes
+    /// the core refuse for want of a receipt slot, as a full receipt window
+    /// does while its oldest operation's result is outstanding.
+    #[cfg(test)]
+    force_ack_capacity: Option<ConnectionGeneration>,
     /// Test-only switch: the queued variant of the differential harness.
     #[cfg(test)]
     immediate_reply_off: bool,
@@ -3874,6 +3879,10 @@ impl Runtime<'_> {
                     && matches!(input_slot.as_ref(), Some(Input::Packet { connection, .. }) if *connection == forced)
                 {
                     Some((resource, WakeCondition::ResultDelivered))
+                } else if let Some(forced) = self.force_ack_capacity
+                    && matches!(input_slot.as_ref(), Some(Input::ObservedPuback { connection, .. }) if connection.generation == forced)
+                {
+                    Some((Resource::ReceiptSlots, WakeCondition::ResultDelivered))
                 } else {
                     None
                 };
