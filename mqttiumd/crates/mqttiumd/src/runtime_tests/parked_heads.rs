@@ -572,3 +572,25 @@ fn a_result_parked_for_an_effect_slot_grants_no_retry_to_deferred_packets() {
     });
 }
 
+/// A release counter at its maximum: the next release ends the run with
+/// its exhaustion instead of wrapping, which would hide every later
+/// release from the inputs parked before it.
+#[test]
+fn an_exhausted_release_counter_fails_the_run() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (other, _socket) = connected(runtime, b"counter-max", SessionExpiry::Never);
+        quiesce(runtime);
+        runtime.releases.results = u64::MAX;
+        runtime
+            .packet(other, 0x30, unmatched_publication(0))
+            .unwrap();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.turn_at(Instant::now())));
+        runtime.releases = Releases::default();
+        runtime.inputs.clear();
+        let outcome = outcome.expect("the release counter overflowed");
+        let failure = outcome.expect_err("an exhausted release counter fails the run");
+        assert_eq!(failure.code, "release_counter_exhausted");
+    });
+}
+
