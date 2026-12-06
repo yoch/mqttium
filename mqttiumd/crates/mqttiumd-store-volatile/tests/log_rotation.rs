@@ -1255,6 +1255,39 @@ fn drop_joins_the_worker_and_leaves_a_recoverable_pair() {
     assert_eq!(run.world.store.wal_len(), HEADER);
 }
 
+/// A panic of the writer inside a rotation step while the worker writes
+/// the image: the store dropped by the unwinding still joins the worker,
+/// removes its image and releases the lease, as a crash would leave it.
+#[test]
+fn a_writer_panic_with_a_worker_running_still_joins_it() {
+    let script = Arc::new(Mutex::new(Script {
+        crash_at: Some((RotationPoint::WorkerStarted, 0)),
+        ..Script::default()
+    }));
+    let mut run = Run::new("writer-panic", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    let expected = run.step_until_crash();
+    let opener = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        open.send(()).unwrap();
+    });
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    let after_drop = second_process_opens(&path);
+    opener.join().unwrap();
+    assert_eq!(after_drop, "opened", "the lease is released on drop");
+    assert!(names_with(&dir, ".snapshot.").is_empty());
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a writer panic with a worker running");
+}
+
 /// `.mlog.next` grows to `2 × checkpoint_bytes` at most while the image is
 /// written: the frame past the cap waits for the worker (the backpressure
 /// of a checkpoint slower than the log), then the rotation completes and

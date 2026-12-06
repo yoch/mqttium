@@ -97,6 +97,9 @@ pub enum RotationPoint {
     /// Before the directory sync that makes `.mlog.next` durable. An error:
     /// that sync fails.
     NextDirSync,
+    /// The worker of the checkpoint image was started, on the writer. An
+    /// error is ignored: the point exists for a crash with a worker running.
+    WorkerStarted,
     /// The checkpoint image is synced under its temporary name. An error:
     /// its rename fails and does not take effect.
     ImageWritten,
@@ -1417,7 +1420,10 @@ impl LogStore {
                     }
                     let state = Arc::clone(state);
                     match self.spawn_image(&state) {
-                        Ok(worker) => rotation.checkpoint = Checkpoint::Writing { state, worker },
+                        Ok(worker) => {
+                            rotation.checkpoint = Checkpoint::Writing { state, worker };
+                            let _ = self.points.pass(RotationPoint::WorkerStarted);
+                        }
                         Err(error) => {
                             rotation.checkpoint = Checkpoint::Pending {
                                 state,
