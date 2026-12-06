@@ -5,7 +5,7 @@ use super::*;
 use crate::contract::ids::OutboundPacketId;
 use crate::contract::pubsub::DeliveryClaim;
 use crate::work::{Work, WorkObserver};
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 const PI_BITMAP_WORDS: usize = 8;
 /// Number of low outgoing Packet Identifiers indexed in the per-session bitmap.
@@ -459,7 +459,10 @@ pub(super) struct Deliveries {
     control_candidates: BTreeSet<usize>,
     expiring: BTreeSet<usize>,
     pubrec_pending_count: usize,
-    qos0_ready_count: usize,
+    /// The held QoS 0 deliveries (`Phase::Qos0Ready`) by the generation
+    /// they are held for, each in the order of their identities: a close
+    /// finds its own without reading the others. No empty set is kept.
+    qos0_ready: BTreeMap<ConnectionGeneration, BTreeMap<DeliveryId, usize>>,
     loaded_payload_bytes: u64,
 }
 
@@ -479,7 +482,7 @@ impl Deliveries {
             control_candidates: BTreeSet::new(),
             expiring: BTreeSet::new(),
             pubrec_pending_count: 0,
-            qos0_ready_count: 0,
+            qos0_ready: BTreeMap::new(),
             loaded_payload_bytes: 0,
         })
     }
@@ -535,6 +538,35 @@ impl Deliveries {
         !d.retired
             && !Self::is_busy_delivery(d)
             && !(matches!(d.phase, Phase::AwaitPuback) && d.frame.is_some())
+    }
+
+    /// The generation a delivery is held for, when it is a held QoS 0
+    /// delivery, and its identity.
+    fn qos0_ready_key(d: &Delivery) -> Option<(ConnectionGeneration, DeliveryId)> {
+        match &d.phase {
+            Phase::Qos0Ready(_, key) => Some((key.generation, d.id)),
+            _ => None,
+        }
+    }
+
+    fn index_qos0_ready(
+        &mut self,
+        (generation, id): (ConnectionGeneration, DeliveryId),
+        index: usize,
+    ) {
+        self.qos0_ready
+            .entry(generation)
+            .or_default()
+            .insert(id, index);
+    }
+
+    fn unindex_qos0_ready(&mut self, (generation, id): (ConnectionGeneration, DeliveryId)) {
+        if let Some(held) = self.qos0_ready.get_mut(&generation) {
+            held.remove(&id);
+            if held.is_empty() {
+                self.qos0_ready.remove(&generation);
+            }
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -747,8 +779,8 @@ impl Deliveries {
         if Self::is_pubrec_pending(d) {
             self.pubrec_pending_count += 1;
         }
-        if matches!(d.phase, Phase::Qos0Ready(_, _)) {
-            self.qos0_ready_count += 1;
+        if let Some(key) = Self::qos0_ready_key(d) {
+            self.index_qos0_ready(key, index);
         }
     }
 
@@ -796,7 +828,7 @@ impl Deliveries {
         let was_ctrl = Self::is_control_candidate(d);
         let had_expiry = d.expiry.is_some();
         let was_pubrec = Self::is_pubrec_pending(d);
-        let was_qos0_ready = matches!(d.phase, Phase::Qos0Ready(_, _));
+        let was_qos0_ready = Self::qos0_ready_key(d);
         if let Some(sd) = self.by_session.get_mut(&target) {
             sd.all.remove(&index);
             if let Some(pi) = removed_pi {
@@ -830,8 +862,8 @@ impl Deliveries {
         if was_pubrec {
             self.pubrec_pending_count = self.pubrec_pending_count.saturating_sub(1);
         }
-        if was_qos0_ready {
-            self.qos0_ready_count = self.qos0_ready_count.saturating_sub(1);
+        if let Some(key) = was_qos0_ready {
+            self.unindex_qos0_ready(key);
         }
     }
 
@@ -877,7 +909,7 @@ impl Deliveries {
         let old_queued = Self::is_queued_delivery(d);
         let old_ctrl = Self::is_control_candidate(d);
         let old_pubrec = Self::is_pubrec_pending(d);
-        let old_qos0_ready = matches!(d.phase, Phase::Qos0Ready(_, _));
+        let old_qos0_ready = Self::qos0_ready_key(d);
 
         f(&mut self.rows[index]);
 
@@ -899,7 +931,7 @@ impl Deliveries {
         let new_queued = Self::is_queued_delivery(d);
         let new_ctrl = Self::is_control_candidate(d);
         let new_pubrec = Self::is_pubrec_pending(d);
-        let new_qos0_ready = matches!(d.phase, Phase::Qos0Ready(_, _));
+        let new_qos0_ready = Self::qos0_ready_key(d);
 
         if old_flight != new_flight {
             if let Some((op, dl)) = old_flight {
@@ -1041,10 +1073,11 @@ impl Deliveries {
             }
         }
         if old_qos0_ready != new_qos0_ready {
-            if new_qos0_ready {
-                self.qos0_ready_count += 1;
-            } else {
-                self.qos0_ready_count = self.qos0_ready_count.saturating_sub(1);
+            if let Some(key) = old_qos0_ready {
+                self.unindex_qos0_ready(key);
+            }
+            if let Some(key) = new_qos0_ready {
+                self.index_qos0_ready(key, index);
             }
         }
     }
@@ -1166,30 +1199,28 @@ impl Deliveries {
     }
 
     pub(super) fn has_qos0_ready(&self) -> bool {
-        self.qos0_ready_count > 0
+        !self.qos0_ready.is_empty()
     }
 
+    /// The deliveries held for `generation`, in the order of their
+    /// identities: the drops its close publishes. Reads those only, and
+    /// allocates nothing.
     pub(super) fn qos0_ready_for_generation(
         &self,
         generation: ConnectionGeneration,
         work: &dyn WorkObserver,
-    ) -> alloc::vec::Vec<(DeliveryId, SessionId, OperationId)> {
-        if self.qos0_ready_count == 0 {
-            return alloc::vec::Vec::new();
-        }
-        work.note(Work::ReadyRowExamined, self.rows.len());
-        let mut items: alloc::vec::Vec<_> = self
-            .rows
-            .values()
-            .filter_map(|d| match &d.phase {
-                Phase::Qos0Ready(finished, key) if key.generation == generation => {
-                    Some((d.id, d.target, finished.operation))
+    ) -> impl Iterator<Item = (DeliveryId, SessionId, OperationId)> + '_ {
+        let held = self.qos0_ready.get(&generation);
+        work.note(Work::ReadyRowExamined, held.map_or(0, BTreeMap::len));
+        held.into_iter()
+            .flat_map(BTreeMap::values)
+            .filter_map(|&index| {
+                let d = &self.rows[index];
+                match &d.phase {
+                    Phase::Qos0Ready(finished, _) => Some((d.id, d.target, finished.operation)),
+                    _ => None,
                 }
-                _ => None,
             })
-            .collect();
-        items.sort_by_key(|(id, _, _)| *id);
-        items
     }
 
     pub(super) fn qos0_ready_for_session(
@@ -1197,7 +1228,7 @@ impl Deliveries {
         session: SessionId,
         skip_generation: Option<ConnectionGeneration>,
     ) -> alloc::vec::Vec<(DeliveryId, SessionId, OperationId)> {
-        if self.qos0_ready_count == 0 {
+        if self.qos0_ready.is_empty() {
             return alloc::vec::Vec::new();
         }
         let Some(sd) = self.by_session.get(&session) else {
@@ -1223,25 +1254,35 @@ impl Deliveries {
     /// The `Qos0Ready` rows that `retire_session(session)` and
     /// `close_generation(generation)` would drain: the drops a shard
     /// detach, attach or retire publishes, counted before anything changes.
+    /// Reads the deliveries held for `generation` and those of `session`.
     pub(super) fn qos0_ready_drops(
         &self,
         session: Option<SessionId>,
         generation: Option<ConnectionGeneration>,
         work: &dyn WorkObserver,
     ) -> usize {
-        if self.qos0_ready_count == 0 {
+        if self.qos0_ready.is_empty() {
             return 0;
         }
-        work.note(Work::ReadyRowExamined, self.rows.len());
-        self.rows
-            .iter()
-            .filter(|(_, d)| match &d.phase {
-                Phase::Qos0Ready(_, key) => {
-                    session == Some(d.target) || generation == Some(key.generation)
-                }
-                _ => false,
-            })
-            .count()
+        // Held for the generation, of another session than `session`.
+        let mut drops = 0;
+        if let Some(held) = generation.and_then(|g| self.qos0_ready.get(&g)) {
+            work.note(Work::ReadyRowExamined, held.len());
+            drops += held
+                .values()
+                .filter(|&&index| session != Some(self.rows[index].target))
+                .count();
+        }
+        // Held by `session`, for any generation.
+        if let Some(sd) = session.and_then(|s| self.by_session.get(&s)) {
+            work.note(Work::ReadyRowExamined, sd.all.len());
+            drops += sd
+                .all
+                .iter()
+                .filter(|&index| matches!(self.rows[index].phase, Phase::Qos0Ready(_, _)))
+                .count();
+        }
+        drops
     }
 
     pub(super) fn close_generation(
@@ -1262,18 +1303,10 @@ impl Deliveries {
             }
         }
         let mut drained = alloc::vec::Vec::new();
-        if self.qos0_ready_count > 0 {
-            work.note(Work::ReadyRowExamined, self.rows.len());
-            let mut ready: alloc::vec::Vec<(DeliveryId, usize)> = self
-                .rows
-                .iter()
-                .filter_map(|(idx, d)| match &d.phase {
-                    Phase::Qos0Ready(_, key) if key.generation == generation => Some((d.id, idx)),
-                    _ => None,
-                })
-                .collect();
-            ready.sort_by_key(|(id, _)| *id);
-            for (_, idx) in ready {
+        // In the order of their identities; each removal finds the set gone.
+        if let Some(held) = self.qos0_ready.remove(&generation) {
+            work.note(Work::ReadyRowExamined, held.len());
+            for idx in held.into_values() {
                 let (delivery_id, target) = (self.rows[idx].id, self.rows[idx].target);
                 if let Phase::Qos0Ready(finished, _) = &self.rows[idx].phase {
                     drained.push((delivery_id, target, (**finished).clone()));
@@ -1655,7 +1688,7 @@ mod tests {
             self.control_candidates.clear();
             self.expiring.clear();
             self.pubrec_pending_count = 0;
-            self.qos0_ready_count = 0;
+            self.qos0_ready.clear();
             self.loaded_payload_bytes = 0;
             let live: alloc::vec::Vec<usize> = self.rows.iter().map(|(idx, _)| idx).collect();
             for index in live {
@@ -1782,6 +1815,7 @@ mod tests {
                 one(&self.control_candidates),
                 one(&self.expiring),
                 one(self.pubrec_pending_count),
+                one(&self.qos0_ready),
                 one(self.loaded_payload_bytes),
             ]
         }
