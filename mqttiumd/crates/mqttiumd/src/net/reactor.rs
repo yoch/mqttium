@@ -655,9 +655,11 @@ struct Entry {
     task: Box<dyn Driven>,
     descriptor: RawFd,
     generation: u32,
-    /// Monotonic per-loop registration epoch guarding `(slot, epoch)` queue
-    /// entries against slot reuse when a promoted task leaves a stale entry in
-    /// the ordinary ready queue.
+    /// Per-loop registration epoch guarding `(slot, epoch)` queue entries
+    /// against slot reuse when a promoted task leaves a stale entry in the
+    /// ordinary ready queue. Drawn from `Loop::next_epoch` with the due
+    /// tickets; the counter never wraps (`Loop::renumber`), so no current
+    /// epoch or ticket equals one a stale queue entry still holds.
     slot_epoch: u64,
     /// Cached `task.may_hold_core_wakes()`, read once at registration to avoid
     /// dynamic dispatch per task in `Loop::run_ready`.
@@ -895,8 +897,10 @@ fn apply_message(
             } else {
                 0
             };
+            // `Loop::take` renumbers before the counter reaches its last
+            // value: it never wraps.
             let slot_epoch = *next_epoch;
-            *next_epoch = slot_epoch.wrapping_add(1);
+            *next_epoch = slot_epoch + 1;
             let mut entry = Entry {
                 link,
                 task,
@@ -1106,6 +1110,55 @@ impl Loop {
             .is_some_and(|e| e.due_ticket == ticket)
     }
 
+    /// A fresh due ticket from the epoch counter.
+    fn issue_ticket(&mut self) -> u64 {
+        if self.next_epoch == u64::MAX {
+            self.renumber();
+        }
+        let ticket = self.next_epoch;
+        self.next_epoch = ticket + 1;
+        ticket
+    }
+
+    /// The epoch counter is exhausted: drops every stale queue entry, then
+    /// gives the live tasks and their queue entries fresh epochs and tickets
+    /// from 1, so that the counter restarts with no value a remaining entry
+    /// could alias. Runs between passes only (registration, promotion),
+    /// never while `run_ready` holds a popped entry.
+    #[cold]
+    #[inline(never)]
+    fn renumber(&mut self) {
+        let slots = &mut self.slots;
+        self.ready.retain(|&(slot, epoch)| {
+            slots
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| e.slot_epoch == epoch)
+        });
+        self.due
+            .retain(|&(slot, ticket)| Self::due_current(slots, slot, ticket));
+        let mut next = 1u64;
+        for entry in slots.iter_mut().flatten() {
+            entry.slot_epoch = next;
+            next += 1;
+            if entry.due_ticket != 0 {
+                entry.due_ticket = next;
+                next += 1;
+            }
+        }
+        for (slot, epoch) in &mut self.ready {
+            if let Some(Some(entry)) = slots.get(*slot) {
+                *epoch = entry.slot_epoch;
+            }
+        }
+        for (slot, ticket) in &mut self.due {
+            if let Some(Some(entry)) = slots.get(*slot) {
+                *ticket = entry.due_ticket;
+            }
+        }
+        self.next_epoch = next;
+    }
+
     fn has_runnable(&mut self) -> bool {
         Self::prune_due_front(&mut self.due, &self.slots);
         Self::prune_front(&mut self.ready, &mut self.slots);
@@ -1175,6 +1228,9 @@ impl Loop {
         }
         let mut messages = std::mem::take(&mut self.messages);
         for message in messages.drain(..) {
+            if self.next_epoch == u64::MAX {
+                self.renumber();
+            }
             if !apply_message(
                 message,
                 &self.poll,
@@ -1554,15 +1610,18 @@ impl Loop {
             && at <= now
         {
             self.deadlines.pop();
-            if self.current(slot, at)
-                && let Some(Some(entry)) = self.slots.get_mut(slot)
-            {
+            if !self.current(slot, at) {
+                continue;
+            }
+            let promote = self.slots[slot]
+                .as_ref()
+                .is_some_and(|entry| entry.due_ticket == 0);
+            let ticket = if promote { self.issue_ticket() } else { 0 };
+            if let Some(Some(entry)) = self.slots.get_mut(slot) {
                 #[cfg(test)]
                 entry.link.mark_busy();
                 entry.run_needed = true;
-                if entry.due_ticket == 0 {
-                    let ticket = self.next_epoch;
-                    self.next_epoch = ticket.wrapping_add(1);
+                if promote {
                     entry.due_ticket = ticket;
                     self.due.push_back((slot, ticket));
                 }
