@@ -303,6 +303,12 @@ fn with_runtime_at(
         #[cfg(test)]
         force_ack_capacity: None,
         #[cfg(test)]
+        force_pubrec_capacity: None,
+        #[cfg(test)]
+        hold_delivery_started: false,
+        #[cfg(test)]
+        held_results: Vec::new(),
+        #[cfg(test)]
         immediate_reply_off: false,
         #[cfg(test)]
         immediate_replies: 0,
@@ -10829,6 +10835,12 @@ fn direct_runtime<'a>(
         #[cfg(test)]
         force_ack_capacity: None,
         #[cfg(test)]
+        force_pubrec_capacity: None,
+        #[cfg(test)]
+        hold_delivery_started: false,
+        #[cfg(test)]
+        held_results: Vec::new(),
+        #[cfg(test)]
         immediate_reply_off: false,
         #[cfg(test)]
         immediate_replies: 0,
@@ -11229,6 +11241,8 @@ mod session_deadlines;
 mod session_debt;
 #[path = "runtime_tests/settled_wait.rs"]
 mod settled_wait;
+#[path = "runtime_tests/parked_heads.rs"]
+mod parked_heads;
 #[cfg(feature = "model-trace")]
 #[path = "runtime_tests/sharded_detach.rs"]
 mod sharded_detach;

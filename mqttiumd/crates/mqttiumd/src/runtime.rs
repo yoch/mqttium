@@ -1077,6 +1077,17 @@ struct Runtime<'a> {
     /// does while its oldest operation's result is outstanding.
     #[cfg(test)]
     force_ack_capacity: Option<ConnectionGeneration>,
+    /// The PUBRECs of a connection (of one packet identifier, or all) a
+    /// test makes the core refuse for want of this resource while it is
+    /// set, with the resource's wake.
+    #[cfg(test)]
+    force_pubrec_capacity: Option<(ConnectionGeneration, Option<OutboundPacketId>, Resource)>,
+    /// A test holds the next `DeliveryStarted` result back from the lanes
+    /// (`held_results`), leaving its delivery in `StartPending`.
+    #[cfg(test)]
+    hold_delivery_started: bool,
+    #[cfg(test)]
+    held_results: Vec<Input>,
     /// Test-only switch: the queued variant of the differential harness.
     #[cfg(test)]
     immediate_reply_off: bool,
@@ -1819,6 +1830,12 @@ impl Runtime<'_> {
         self.expiry_inputs.forget_refusals();
         self.message_expiry_refused = false;
         self.last_refusal = None;
+    }
+
+    /// A release of `resource`, as the step that frees it makes it. Tests.
+    #[cfg(test)]
+    pub(super) fn release_for_test(&mut self, _resource: Resource) {
+        self.forget_refusals();
     }
 
     /// The first kind of work a pass left, whatever the test overrides of
@@ -4247,6 +4264,15 @@ impl Runtime<'_> {
                     && matches!(input_slot.as_ref(), Some(Input::ObservedPuback { connection, .. }) if connection.generation == forced)
                 {
                     Some((Resource::ReceiptSlots, WakeCondition::ResultDelivered))
+                } else if let Some((forced, forced_id, resource)) = self.force_pubrec_capacity
+                    && matches!(input_slot.as_ref(), Some(Input::ObservedQos2Ack { connection, packet_id, .. }) if connection.generation == forced && forced_id.is_none_or(|id| id == *packet_id))
+                {
+                    let wake = match resource {
+                        Resource::EffectSlots => WakeCondition::EffectAccepted,
+                        Resource::Work => WakeCondition::TurnGranted,
+                        _ => WakeCondition::ResultDelivered,
+                    };
+                    Some((resource, wake))
                 } else {
                     None
                 };
@@ -5689,6 +5715,19 @@ impl Runtime<'_> {
                         // stored targets, and they are notified after it: the step
                         // marks their leases dirty, and the shard must see that
                         // mark. A resolution names no target here either.
+                        #[cfg(test)]
+                        if let StoreReply::Outcome(StoreOutcome::Committed(
+                            CommitFacts::DeliveryStarted { .. },
+                        )) = &reply
+                            && std::mem::take(&mut self.hold_delivery_started)
+                        {
+                            self.held_results.push(Input::StoreResult {
+                                effect,
+                                operation,
+                                reply,
+                            });
+                            continue;
+                        }
                         let named_by_step = self.shards.is_some()
                             && self.owner.names_stored_targets_at_commit(operation);
                         self.queue(Input::StoreResult {

@@ -28,7 +28,7 @@ const START: SessionClockReading = SessionClockReading {
 
 /// A recovered direct runtime that judges `settled` on its state, with the
 /// fixed session clock of its store.
-fn with_settling_runtime(limits: Limits, test: impl FnOnce(&mut Runtime<'_>, &FakeClock)) {
+pub(super) fn with_settling_runtime(limits: Limits, test: impl FnOnce(&mut Runtime<'_>, &FakeClock)) {
     let directory = Directory::new();
     TEST_CLOCK_READING.with(|c| c.set(Some(START)));
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
@@ -72,7 +72,7 @@ fn with_settling_runtime(limits: Limits, test: impl FnOnce(&mut Runtime<'_>, &Fa
 
 /// One pass of the served loop, then its decision with the wake's pending
 /// flag clear: whether it waits for a positive duration.
-fn pass_then_waits(runtime: &mut Runtime<'_>) -> bool {
+pub(super) fn pass_then_waits(runtime: &mut Runtime<'_>) -> bool {
     let before = runtime.progress;
     runtime.turn_at(Instant::now()).unwrap();
     let idle = runtime.progress == before;
@@ -86,7 +86,7 @@ fn pass_then_waits(runtime: &mut Runtime<'_>) -> bool {
 
 /// Passes until the first wait of positive duration; the number of passes.
 #[track_caller]
-fn passes_until_wait(runtime: &mut Runtime<'_>) -> usize {
+pub(super) fn passes_until_wait(runtime: &mut Runtime<'_>) -> usize {
     for passes in 1..=64 {
         if pass_then_waits(runtime) {
             return passes;
@@ -99,7 +99,7 @@ fn passes_until_wait(runtime: &mut Runtime<'_>) -> usize {
 /// restarts the periodic scans so that none falls due during the passes a
 /// case observes.
 #[track_caller]
-fn quiesce(runtime: &mut Runtime<'_>) {
+pub(super) fn quiesce(runtime: &mut Runtime<'_>) {
     let deadline = Instant::now() + PATIENCE;
     let mut quiet = 0;
     while quiet < 5 || !runtime.retiring.is_empty() {
@@ -120,7 +120,7 @@ fn quiesce(runtime: &mut Runtime<'_>) {
     let _ = runtime.wake.take();
 }
 
-fn connected(
+pub(super) fn connected(
     runtime: &mut Runtime<'_>,
     client: &[u8],
     expiry: SessionExpiry,
@@ -136,7 +136,7 @@ fn connected(
 
 /// An MQTT 5 QoS 0 publication that matches no subscription: input that
 /// makes a pass productive and writes nothing back.
-fn unmatched_publication(sequence: u8) -> Vec<u8> {
+pub(super) fn unmatched_publication(sequence: u8) -> Vec<u8> {
     vec![0, 6, b'n', b'o', b'b', b'o', b'd', b'y', 0, sequence]
 }
 
