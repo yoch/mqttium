@@ -87,3 +87,48 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
     drop(again);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A hook that fails `point` while `broken` holds.
+fn failing(point: StorePoint, broken: &Arc<Mutex<bool>>) -> StoreHook {
+    let broken = Arc::clone(broken);
+    Box::new(move |at| {
+        if at == point && *broken.lock().unwrap() {
+            return Err(std::io::Error::other("injected"));
+        }
+        Ok(())
+    })
+}
+
+/// A checkpoint whose save failed after its rename took effect (its
+/// directory sync failed): `<path>` already holds the state at its
+/// revision. A write acknowledged after it must not go to a log based
+/// before that revision, which the next open replaces as stale: the store
+/// restarted (no power loss) gives back every acknowledged write.
+#[test]
+fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
+    let dir = temp_dir("checkpoint-sync");
+    let path = dir.join("store.sqlite");
+    let mut store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+        .expect("created");
+    for n in 0..3 {
+        store.admin(session(&format!("before-{n}"))).expect("acknowledged");
+    }
+    let broken = Arc::new(Mutex::new(true));
+    store.set_store_hook(Some(failing(StorePoint::CheckpointRenamed, &broken)));
+    assert!(store.compact().is_err(), "the checkpoint is reported failed");
+    *broken.lock().unwrap() = false;
+    let mut acknowledged = 0;
+    for n in 0..3 {
+        if store.admin(session(&format!("after-{n}"))).is_ok() {
+            acknowledged += 1;
+        }
+    }
+    assert!(acknowledged > 0, "the store writes again");
+    let expected = store.snapshot().unwrap();
+    drop(store);
+    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopen");
+    assert_eq!(again.snapshot().unwrap(), expected, "every acknowledged write");
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
