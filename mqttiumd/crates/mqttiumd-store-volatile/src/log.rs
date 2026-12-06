@@ -774,6 +774,8 @@ pub struct LogStore {
     rotation: Option<Rotation>,
     /// Set while the log must be repaired before anything is appended.
     repair: Option<Repair>,
+    /// A failed repair is not attempted again before a frame until then.
+    repair_after: Option<Instant>,
     /// A rename in the directory of the store whose directory sync failed:
     /// it is synced again before any frame or step that relies on it.
     dir_sync_due: bool,
@@ -898,6 +900,7 @@ impl LogStore {
                 wal_base_rev: 0,
                 rotation: None,
                 repair: None,
+                repair_after: None,
                 dir_sync_due: false,
                 stalled: false,
                 points,
@@ -1043,6 +1046,7 @@ impl LogStore {
             wal_base_rev,
             rotation: None,
             repair: None,
+            repair_after: None,
             dir_sync_due: false,
             stalled: false,
             points,
@@ -1591,9 +1595,32 @@ impl LogStore {
         Ok(())
     }
 
+    /// The repair due before a frame. Each attempt writes the whole state:
+    /// once one failed, the next is made at the first frame after
+    /// `CHECKPOINT_RETRY_AFTER`, and the frames before are refused.
+    fn repair_paced(&mut self) -> Result<(), OpenError> {
+        if self.repair_after.is_some_and(|at| Instant::now() < at) {
+            return Err(OpenError::WriterLock(std::io::Error::other(
+                "log_repair_pending",
+            )));
+        }
+        self.repair_now()
+    }
+
     /// Repairs the log: checkpoints the whole state at the current revision,
     /// durably, then replaces `.mlog` with a fresh log rooted there.
     fn repair_now(&mut self) -> Result<(), OpenError> {
+        let repaired = self.repair_steps();
+        if repaired.is_err() {
+            self.stats.failures += 1;
+            self.repair_after = Some(Instant::now() + CHECKPOINT_RETRY_AFTER);
+        } else {
+            self.repair_after = None;
+        }
+        repaired
+    }
+
+    fn repair_steps(&mut self) -> Result<(), OpenError> {
         if self.repair == Some(Repair::Checkpoint) {
             let state = self.store.snapshot().map_err(OpenError::Read)?;
             self.write_checkpoint(&state)?;
@@ -1731,7 +1758,7 @@ impl LogStore {
         if self.durability == Durability::Failing
             || !self.prepared_frame_is_readable()
             || self.stalled
-            || (self.repair.is_some() && self.repair_now().is_err())
+            || (self.repair.is_some() && self.repair_paced().is_err())
             || self.settle_directory().is_err()
         {
             return Err(());
