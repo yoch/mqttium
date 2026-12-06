@@ -54,7 +54,8 @@ use mqttiumd_store_api::{
 };
 use mqttiumd_store_sqlite::{
     GroupRefused, OpenError, Settings, SqliteStore, StoragePolicy, WriterLease,
-    acquire_writer_lock, prepare_state_image, remove_state_sidecars, save_state_atomic, sync_parent_dir,
+    acquire_writer_lock, prepare_state_image, remove_state_sidecars, save_state_atomic,
+    sync_parent_dir,
 };
 
 use sha2::{Digest, Sha256};
