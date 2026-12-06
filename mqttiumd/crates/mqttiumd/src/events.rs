@@ -720,6 +720,10 @@ impl Events {
             let next = seq
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("event counter"))?;
+            // The record must fit the budget at the sequence it takes after
+            // the marker (a digit longer, perhaps): a refusal leaves both
+            // files as they are.
+            event_bytes(bytes, next, kind, log.pid, fields)?;
             let (first_seq, last_seq) = (log.first_seq, log.seq);
             event_bytes(bytes, seq, "log_rotated", log.pid, &|line| {
                 line.object("details", |details| {
