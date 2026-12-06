@@ -40,7 +40,7 @@ pub(super) const TURNS: usize = 64;
 /// advances yields its thread: a turn that moves large publications costs
 /// milliseconds, and 64 of them kept the other tasks of the thread waiting
 /// for 350 ms. A task always gets its first turn of a pass.
-const BURST_TIME: Duration = Duration::from_micros(500);
+pub(super) const BURST_TIME: Duration = Duration::from_micros(500);
 const WAKER: Token = Token(usize::MAX);
 const UNREGISTERED_GEN: u64 = u64::MAX;
 static CONFIGURED_THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -210,6 +210,15 @@ impl StepGate {
             state.deferred.push(Arc::clone(link));
         }
         state.closed
+    }
+
+    /// Number of links currently deferred by this gate.
+    pub(super) fn deferred_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deferred
+            .len()
     }
 }
 
@@ -1529,6 +1538,25 @@ impl Reactors {
             .iter()
             .map(|(shared, _)| shared.timed_out.load(Ordering::SeqCst))
             .sum()
+    }
+
+    /// Waits up to 5 s for reactor thread `index` to enter a blocking wait
+    /// and returns that wait's bound (`None`: only an event ends it).
+    pub(super) fn blocked_bound_for_test(&self, index: usize) -> Option<Duration> {
+        let shared = &self.threads[index].0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(bound) = *shared.blocked.lock().unwrap() {
+                return bound;
+            }
+            assert!(Instant::now() < deadline, "the reactor never blocked");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Injects an unrecoverable poll failure on reactor thread `index`.
+    pub(super) fn fail_for_test(&self, index: usize) {
+        self.threads[index].0.send(Message::Fail);
     }
 
     /// A pool of one loop, owned by the calling thread as `install_inline`
