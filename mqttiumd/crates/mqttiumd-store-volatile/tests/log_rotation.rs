@@ -1700,3 +1700,41 @@ fn a_failed_checkpoint_is_retried_after_a_time_without_the_log_growing() {
         "retried without {THRESHOLD} more bytes"
     );
 }
+
+/// A name of the form of a temporary file of the store is no proof that
+/// the store made it: the broker's events journal, or the checkpoint of
+/// another store open at that moment, may have it. Opening the store, new
+/// or existing, removes neither.
+#[test]
+fn files_named_like_temporaries_of_the_store_are_not_removed() {
+    let dir = temp_dir("not-ours");
+    let path = dir.join("store.sqlite");
+    let journal = suffixed(&path, ".snapshot.1.2.tmp");
+    std::fs::write(&journal, b"events of the broker").unwrap();
+    let segment_like = suffixed(&path, ".mlog.rotate.7.8.tmp");
+    std::fs::write(&segment_like, b"someone else's").unwrap();
+    let other_path = suffixed(&path, ".snapshot.3.4.tmp");
+    let mut other = LogStore::open_or_create(&other_path, StoreIncarnation::new(5), limits(), None, false)
+        .expect("another store at that name");
+    other
+        .admin(AdminCommand::CreateSession {
+            client_id: b"other".to_vec(),
+        })
+        .expect("acknowledged by the other store");
+    let other_state = other.snapshot().unwrap();
+    for require_existing in [false, true] {
+        let store =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, require_existing)
+                .expect("the store opens");
+        drop(store);
+        assert_eq!(std::fs::read(&journal).ok().as_deref(), Some(&b"events of the broker"[..]));
+        assert_eq!(std::fs::read(&segment_like).ok().as_deref(), Some(&b"someone else's"[..]));
+        assert!(other_path.exists(), "the checkpoint of the other store");
+    }
+    drop(other);
+    let reopened = LogStore::open_or_create(&other_path, StoreIncarnation::new(5), limits(), None, true)
+        .expect("the other store reopens");
+    assert_eq!(reopened.snapshot().unwrap(), other_state);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
