@@ -2135,6 +2135,24 @@ fn quick_check(conn: &Connection) -> Result<Vec<String>, OpenError> {
     }
 }
 
+/// Aggregated per-SQL statement profile counters (`stmt-trace` feature only).
+#[cfg(feature = "stmt-trace")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StmtProfileStat {
+    pub calls: u64,
+    pub uncached_parses: u64,
+    pub total_ns: u64,
+    pub vm_steps: u64,
+    pub fullscans: u64,
+    pub sorts: u64,
+    pub autoindex: u64,
+    last_run: u64,
+    last_vm_steps: u64,
+    last_fullscans: u64,
+    last_sorts: u64,
+    last_autoindex: u64,
+}
+
 /// The SQLite store. The connection is the only writer of its file.
 pub struct SqliteStore {
     conn: Connection,
@@ -2398,6 +2416,69 @@ impl SqliteStore {
     /// Opens a secured file only when the complete authorization policy matches.
     pub fn open_secured(path: &Path, policy: &StoragePolicy) -> Result<Self, OpenError> {
         Self::open_with_policy(path, Some(policy))
+    }
+
+    /// Installs a `sqlite3_trace_v2(SQLITE_TRACE_PROFILE)` collector for
+    /// statement-level profiling in test/bench builds (`stmt-trace` feature).
+    #[cfg(feature = "stmt-trace")]
+    pub fn install_stmt_profile(
+        &mut self,
+        sink: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, StmtProfileStat>>>,
+    ) -> rusqlite::Result<()> {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        self.conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(stmt, dur) = event {
+                    let sql = stmt.sql().split_whitespace().collect::<Vec<_>>().join(" ");
+                    let run = u64::try_from(stmt.get_status(rusqlite::StatementStatus::Run))
+                        .unwrap_or_default();
+                    let vm_steps =
+                        u64::try_from(stmt.get_status(rusqlite::StatementStatus::VmStep))
+                            .unwrap_or_default();
+                    let fullscans =
+                        u64::try_from(stmt.get_status(rusqlite::StatementStatus::FullscanStep))
+                            .unwrap_or_default();
+                    let sorts = u64::try_from(stmt.get_status(rusqlite::StatementStatus::Sort))
+                        .unwrap_or_default();
+                    let autoindex =
+                        u64::try_from(stmt.get_status(rusqlite::StatementStatus::AutoIndex))
+                            .unwrap_or_default();
+                    if let Ok(mut map) = sink.lock() {
+                        let entry = map.entry(sql).or_default();
+                        entry.calls += 1;
+                        entry.total_ns += u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX);
+                        let freshly_prepared = run <= 1 || run <= entry.last_run;
+                        if freshly_prepared {
+                            entry.uncached_parses += 1;
+                            entry.vm_steps += vm_steps;
+                            entry.fullscans += fullscans;
+                            entry.sorts += sorts;
+                            entry.autoindex += autoindex;
+                        } else {
+                            entry.vm_steps += vm_steps.saturating_sub(entry.last_vm_steps);
+                            entry.fullscans += fullscans.saturating_sub(entry.last_fullscans);
+                            entry.sorts += sorts.saturating_sub(entry.last_sorts);
+                            entry.autoindex += autoindex.saturating_sub(entry.last_autoindex);
+                        }
+                        entry.last_run = run;
+                        entry.last_vm_steps = vm_steps;
+                        entry.last_fullscans = fullscans;
+                        entry.last_sorts = sorts;
+                        entry.last_autoindex = autoindex;
+                    }
+                }
+            }),
+        )
+    }
+
+    /// Removes any active statement profile trace hook.
+    #[cfg(feature = "stmt-trace")]
+    pub fn clear_stmt_profile(&mut self) -> rusqlite::Result<()> {
+        self.conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
     }
 
     fn open_with_policy(path: &Path, policy: Option<&StoragePolicy>) -> Result<Self, OpenError> {

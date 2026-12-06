@@ -38,6 +38,9 @@ mutants = []
 # (src/model_trace.rs, ADR 0072). Test-only: refused without debug
 # assertions, so never in a release or dist executable.
 model-trace = []
+# Opt-in writer batch-size and compaction telemetry for benchmark runs.
+# Absent from default and distribution builds.
+bench-stats = []
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "=0.7.3"
