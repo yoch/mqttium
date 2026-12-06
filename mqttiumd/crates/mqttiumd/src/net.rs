@@ -3369,6 +3369,24 @@ pub struct Connection {
     pub wire_progress: Inbound<WireProgress>,
 }
 
+/// A handle on a transport's output, for another thread than the
+/// coordinator's (`Connection::wire_pause`, tests).
+#[cfg(test)]
+pub struct WirePause(Arc<ConnCore>);
+
+#[cfg(test)]
+impl WirePause {
+    /// Holds the transport's output, or lets it go
+    /// (`Connection::hold_output`).
+    pub fn hold_output(&self, hold: bool) {
+        self.0.outgoing.lock().unwrap().held = hold.then(HeldOutput::default);
+        if !hold {
+            self.0.outgoing_pending.store(true, Ordering::Release);
+        }
+        self.0.link.notify();
+    }
+}
+
 /// Configures the I/O reactor thread pool size prior to first socket spawn.
 pub fn configure_io_threads(threads: usize) {
     reactor::configure_threads(threads);
@@ -4031,6 +4049,12 @@ impl Connection {
                     .map_or_else(Vec::new, |p| p.as_slice().to_vec())
             })
             .collect()
+    }
+
+    /// A handle on this transport's output, for another thread (tests).
+    #[cfg(test)]
+    pub fn wire_pause(&self) -> WirePause {
+        WirePause(self.core.clone())
     }
 
     #[cfg(test)]

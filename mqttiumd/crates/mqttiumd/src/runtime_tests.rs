@@ -11366,6 +11366,8 @@ mod business_room;
 mod expiry_batch;
 #[path = "runtime_tests/expiry_wake.rs"]
 mod expiry_wake;
+#[path = "runtime_tests/external_release.rs"]
+mod external_release;
 #[path = "runtime_tests/fenced_end.rs"]
 mod fenced_end;
 #[path = "runtime_tests/fenced_release.rs"]
