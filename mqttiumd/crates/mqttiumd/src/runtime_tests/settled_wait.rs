@@ -480,3 +480,60 @@ fn a_single_owner_step_that_left_an_untried_input_is_followed_by_another() {
         runtime.force_packet_capacity = None;
     });
 }
+
+/// A threaded writer with empty lanes is not a remainder: the pass that
+/// left nothing else waits until its instant, not for writer replies.
+#[test]
+fn an_idle_threaded_writer_leaves_nothing_to_wait_for() {
+    with_runtime(128, |runtime, _| {
+        quiesce(runtime);
+        let now = Instant::now();
+        let end = runtime.after_pass(true, true, now);
+        assert!(matches!(end, PassEnd::WaitUntil(_)), "{end:?}");
+    });
+}
+
+/// A work page parked for payload room is what the pass leaves: the wait
+/// names it.
+#[test]
+fn a_parked_page_is_a_remainder() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        quiesce(runtime);
+        runtime.parked_pages.push(Input::WorkPage {
+            effect: EffectId {
+                epoch: RunEpoch::new(1),
+                owner: LogicalOwnerId::new(0),
+                sequence: mqttiumd_contract::ids::EffectSeq::new(u64::MAX),
+            },
+            session: SessionId::new(u64::MAX),
+            items: BoundedVec::with_capacity(0).unwrap(),
+            next: None,
+        });
+        let now = Instant::now();
+        let end = runtime.after_pass(true, true, now);
+        runtime.parked_pages.clear();
+        assert!(!matches!(end, PassEnd::WaitUntil(_)), "{end:?}");
+    });
+}
+
+/// A control lane full of inputs the core refused does not keep out the
+/// store's answer that may release them: the next read of the writer's
+/// replies takes it, with no other publication.
+#[test]
+fn a_control_lane_full_of_refused_inputs_still_reads_the_releasing_answer() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        quiesce(runtime);
+        for _ in 0..crate::writer::CONTROL_QUEUE {
+            runtime.control_inputs.refuse_back(Input::DiscoverWills);
+        }
+        let StoreHandle::Direct(direct) = &mut runtime.writer else {
+            panic!("a direct store");
+        };
+        direct.push_control_response_for_test(ControlResponse::Barrier);
+        let (answered, progress) = (runtime.control_barriers_answered, runtime.progress);
+        runtime.writer_results().unwrap();
+        let read = runtime.control_barriers_answered != answered && runtime.progress != progress;
+        runtime.control_inputs.clear();
+        assert!(read, "the answer waits behind refused inputs");
+    });
+}

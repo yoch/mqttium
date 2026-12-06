@@ -2327,6 +2327,12 @@ impl DirectWriter {
             .ok_or(TryRecvError::Empty)
     }
 
+    /// Places an answer in the control lane, as the store does. Tests.
+    #[cfg(test)]
+    pub(crate) fn push_control_response_for_test(&mut self, response: ControlResponse) {
+        self.control_responses.push_back(response);
+    }
+
     pub(crate) fn maybe_periodic_snapshot(&mut self, now: Instant) {
         if now.saturating_duration_since(self.last_snapshot_check) >= Duration::from_millis(100) {
             self.last_snapshot_check = now;
