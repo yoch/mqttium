@@ -496,3 +496,59 @@ fn the_writer_alone_releases_the_in_flight_limit() {
         );
     });
 }
+
+/// A PUBREL refused for reply room waits for that room and is served on
+/// its own connection. In the four-place profile above, a second client
+/// holds a QoS 2 exchange at PUBREC. The publisher's four QoS 1
+/// publications take the four places, then the PUBREL is queued behind
+/// them, before any is served: its `ReleaseInbound` finds no room for its
+/// answer. Only the store's answers release that room: the four PUBACKs
+/// and the PUBCOMP must arrive, the PUBCOMP on the connection that sent
+/// the PUBREL.
+fn a_pubrel_without_reply_room_waits_on_its_connection(mode: Mode) {
+    with_mode(mode, |runtime| {
+        let renewed = runtime.owner.renew_box(
+            &mut runtime._authority,
+            NonZeroUsize::new(16).unwrap(),
+            NonZeroU32::new(65_536).unwrap(),
+        );
+        assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
+        runtime.limits.in_flight = WRITER_INPUTS - ROOM;
+        let (publisher, mut publisher_client) = connected(runtime, b"room-publisher");
+        let (releaser, mut releaser_client) = connected(runtime, b"room-releaser");
+        // The releaser's exchange reaches PUBREC.
+        runtime
+            .packet(releaser, 0x34, vec![0, 1, b'q', 0, 9, 0, b'v'])
+            .unwrap();
+        assert_eq!(frames_of(runtime, &mut releaser_client, 0x50, 1), 1);
+        for id in 1..=ROOM as u8 {
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b'r', 0, id, 0, b'v'])
+                .unwrap();
+        }
+        runtime.packet(releaser, 0x62, vec![0, 9]).unwrap();
+        let pubacks = frames_of(runtime, &mut publisher_client, 0x40, ROOM);
+        let pubcomps = frames_of(runtime, &mut releaser_client, 0x70, 1);
+        let report = format!(
+            "{mode:?}: {pubacks} PUBACKs, {pubcomps} PUBCOMPs, releaser a peer: {}; {} effects in the box, {} in flight, {} deferred; {}",
+            runtime.peers.contains_key(&releaser),
+            runtime.owner.outbox().len(),
+            runtime.inflight.len(),
+            runtime.deferred_inputs.len(),
+            runtime.rest_report()
+        );
+        assert_eq!(pubacks, ROOM, "{report}");
+        assert_eq!(pubcomps, 1, "{report}");
+        assert!(runtime.peers.contains_key(&releaser), "{report}");
+    });
+}
+
+#[test]
+fn direct_a_pubrel_without_reply_room_waits_on_its_connection() {
+    a_pubrel_without_reply_room_waits_on_its_connection(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_pubrel_without_reply_room_waits_on_its_connection() {
+    a_pubrel_without_reply_room_waits_on_its_connection(Mode::Threaded);
+}
