@@ -830,7 +830,7 @@ fn the_oracle_rejects_a_missing_overdue_session_deadline() {
             assert!(
                 message
                     .as_deref()
-                    .is_some_and(|m| m.contains("is not the scan's")),
+                    .is_some_and(|m| m.contains("is overdue")),
                 "refused {refused}: the overdue missing expiry passed the oracle: {message:?}"
             );
             let due = deadline_of(runtime, session);

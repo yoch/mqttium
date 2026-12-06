@@ -2115,23 +2115,6 @@ impl Runtime<'_> {
                 }
             }
         }
-        let first = self.session_deadlines.first();
-        assert_eq!(
-            first, earliest,
-            "the index's earliest deadline {first:?} is not the scan's {earliest:?}"
-        );
-        if let Some((deadline, session)) = earliest
-            && deadline <= asked
-        {
-            assert!(
-                until.is_some_and(|until| until <= now),
-                "session {} is overdue, yet the index waits until {:?}",
-                session.get(),
-                until.map(|until| until.saturating_duration_since(now)),
-            );
-        }
-        self.session_deadlines
-            .check_boot_arm(&*self.clock, self.clock_anchor);
         for (what, instant) in owed {
             assert!(
                 until.is_some_and(|until| until <= instant),
@@ -2146,6 +2129,23 @@ impl Runtime<'_> {
                 "no session or checkpoint is due, yet the index would wait zero"
             );
         }
+        if let Some((deadline, session)) = earliest
+            && deadline <= asked
+        {
+            assert!(
+                until.is_some_and(|until| until <= now),
+                "session {} is overdue, yet the index waits until {:?}",
+                session.get(),
+                until.map(|until| until.saturating_duration_since(now)),
+            );
+        }
+        let first = self.session_deadlines.first();
+        assert_eq!(
+            first, earliest,
+            "the index's earliest deadline {first:?} is not the scan's {earliest:?}"
+        );
+        self.session_deadlines
+            .check_boot_arm(&*self.clock, self.clock_anchor);
     }
 
     /// The oracle of the connections' deadline index, at a point where the
