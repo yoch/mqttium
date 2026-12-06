@@ -148,6 +148,9 @@ fn a_single_owner_run_releases_its_boot_timer_before_it_returns() {
     assert!(status.success());
     let (result, left) = runner.join().unwrap();
     assert_eq!(result, Ok(()));
-    assert_eq!(left, 0, "the boot-time timer outlived the run on its thread");
+    assert_eq!(
+        left, 0,
+        "the boot-time timer outlived the run on its thread"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

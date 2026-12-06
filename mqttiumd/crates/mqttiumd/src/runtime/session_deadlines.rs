@@ -354,8 +354,7 @@ impl SessionDeadlines {
             );
             return;
         }
-        let (Ok(before), Ok(left), Ok(after)) =
-            (clock.read(), timer.shared.fd.get(), clock.read())
+        let (Ok(before), Ok(left), Ok(after)) = (clock.read(), timer.shared.fd.get(), clock.read())
         else {
             return;
         };
