@@ -843,6 +843,15 @@ impl From<AllocationFailed> for Stop {
 
 /// An input the adapters cannot produce in this state.
 const IMPOSSIBLE: Stop = Stop::Fatal(CoreFault::ImpossibleInput);
+/// What a read of stored work selected while none is admitted
+/// (`Owner::set_page_reads_admitted`) waits for: the room of its page, a
+/// result slot the adapter's release of a page returns. No other plan
+/// asks for result slots on a release.
+const PAGE_REFUSED: CapacityNeed = CapacityNeed {
+    resource: Resource::ResultSlots,
+    amount: 1,
+    wake: WakeCondition::ResourceReleased,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct InlineClaimPlan {
@@ -1297,6 +1306,13 @@ pub struct Owner {
     /// The adapter's room for the `Persist`s of lifecycle and Will
     /// operations, as it last said (`set_persist_room`).
     persist_room: PersistRoom,
+    /// Whether a read of stored work may be emitted now
+    /// (`Owner::set_page_reads_admitted`).
+    page_reads_admitted: bool,
+    /// See `Owner::last_step_page_refused`.
+    last_step_page_refused: bool,
+    /// See `Owner::last_page_read`.
+    last_page_read: Option<EffectId>,
     pubsub: pubsub::State,
     receipts: receipts::State,
     wills: will::State,
@@ -1543,6 +1559,9 @@ impl Owner {
             persist_answered_on_accept: false,
             resolution_room: ResolutionRoom::UNBOUNDED,
             persist_room: PersistRoom::UNBOUNDED,
+            page_reads_admitted: true,
+            last_step_page_refused: false,
+            last_page_read: None,
             pubsub,
             receipts,
             wills: will::State::new(),
@@ -2338,6 +2357,34 @@ impl Owner {
         self.persist_answered_on_accept
     }
 
+    /// States whether a step may emit a read of a session's stored work
+    /// (`Effect::LoadWork`): the adapter admits the read before it exists,
+    /// having reserved the room of its page. Admitted until stated
+    /// otherwise. A step whose plan selects such a read while none is
+    /// admitted hands its input back whole, before any effect is
+    /// published or the read correlated (`Self::last_step_page_refused`);
+    /// work the same input finds first (a finish, a claim, a frame) is
+    /// planned as usual.
+    pub fn set_page_reads_admitted(&mut self, admitted: bool) {
+        self.page_reads_admitted = admitted;
+    }
+
+    /// Whether the last step handed its input back because the read of
+    /// stored work it selected was not admitted
+    /// (`Self::set_page_reads_admitted`). Read right after the step.
+    #[must_use]
+    pub fn last_step_page_refused(&self) -> bool {
+        self.last_step_page_refused
+    }
+
+    /// The read of stored work the last step emitted, if any: the effect
+    /// of its `LoadWork`, whose page the adapter has reserved room for.
+    /// Read right after the step.
+    #[must_use]
+    pub fn last_page_read(&self) -> Option<EffectId> {
+        self.last_page_read
+    }
+
     fn new_draft(&mut self) -> Draft {
         let effects = self
             .scratch_effects
@@ -2452,6 +2499,8 @@ impl Owner {
         self.last_observed_puback_ignored = false;
         self.last_step_may_unblock_work = true;
         self.last_step_absorbed = false;
+        self.last_step_page_refused = false;
+        self.last_page_read = None;
         self.last_inline_ready_target = None;
         if !self.last_inline_ready_extra.is_empty() {
             self.last_inline_ready_extra.clear();
@@ -2496,7 +2545,12 @@ impl Owner {
         let mut planned = self.plan_change(input, draft, &mut oracle);
         let change = match &mut planned {
             Ok(change) => change,
-            Err(stop) => return (stopped(*stop), 0),
+            Err(stop) => {
+                self.last_step_page_refused = !self.page_reads_admitted
+                    && matches!(input, Input::WorkAvailable { .. })
+                    && *stop == Stop::Need(PAGE_REFUSED);
+                return (stopped(*stop), 0);
+            }
         };
         if let Some(closed_conn) = draft.closed
             && self.pubsub.deliveries.has_qos0_ready()
