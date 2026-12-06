@@ -247,17 +247,30 @@ pub(super) struct Ordered {
     queue: VecDeque<Input>,
     parked: Option<(usize, Park)>,
     aside: Vec<(Input, Park)>,
+    /// The answers of the writer's business lane the lane holds, queued,
+    /// parked or aside (`is_reply`).
+    replies: usize,
+}
+
+/// An answer of the writer's business lane: a result of the store or the
+/// page of a Will read, whose room in the writer's reply storage it holds
+/// until its disposition (`Runtime::reply_room`).
+#[inline(always)]
+fn is_reply(input: &Input) -> bool {
+    matches!(input, Input::StoreResult { .. } | Input::WillPage { .. })
 }
 
 impl Ordered {
     #[inline]
     pub(super) fn push_back(&mut self, input: Input) {
+        self.replies += usize::from(is_reply(&input));
         self.queue.push_back(input);
     }
 
     /// An input ahead of everything, a parked head included.
     #[inline]
     pub(super) fn push_front(&mut self, input: Input) {
+        self.replies += usize::from(is_reply(&input));
         self.queue.push_front(input);
         if let Some((index, _)) = self.parked.as_mut() {
             *index += 1;
@@ -265,7 +278,16 @@ impl Ordered {
     }
 
     pub(super) fn extend(&mut self, inputs: impl IntoIterator<Item = Input>) {
-        self.queue.extend(inputs);
+        for input in inputs {
+            self.push_back(input);
+        }
+    }
+
+    /// The answers of the writer's business lane held, queued, parked or
+    /// aside: a counter, no walk.
+    #[inline]
+    pub(super) fn replies(&self) -> usize {
+        self.replies
     }
 
     /// The parked head, when it is the next input of the lane.
@@ -289,6 +311,7 @@ impl Ordered {
     #[inline]
     pub(super) fn pop_front(&mut self) -> Option<Input> {
         let input = self.queue.pop_front()?;
+        self.replies -= usize::from(is_reply(&input));
         match self.parked.as_mut() {
             Some((0, _)) => self.parked = None,
             Some((index, _)) => *index -= 1,
@@ -300,12 +323,14 @@ impl Ordered {
     /// The input just taken from the front waits there for `park`; what
     /// is behind it waits for it.
     pub(super) fn park_front(&mut self, input: Input, park: Park) {
+        self.replies += usize::from(is_reply(&input));
         self.queue.push_front(input);
         self.parked = Some((0, park));
     }
 
     /// A refused input with no order among the others waits aside.
     pub(super) fn park_aside(&mut self, input: Input, park: Park) {
+        self.replies += usize::from(is_reply(&input));
         self.aside.push((input, park));
     }
 
@@ -369,6 +394,7 @@ impl Ordered {
             self.queue.retain(|input| keep(input));
         }
         self.aside.retain(|(input, _)| keep(input));
+        self.recount();
     }
 
     /// Every input, out of the lane, parks forgotten.
@@ -376,6 +402,12 @@ impl Ordered {
         self.queue.clear();
         self.parked = None;
         self.aside.clear();
+        self.replies = 0;
+    }
+
+    /// The answers counted again after a removal by predicate.
+    fn recount(&mut self) {
+        self.replies = self.all().filter(|input| is_reply(input)).count();
     }
 
     /// Every queued input, out of the lane, in order. Tests.
@@ -385,6 +417,11 @@ impl Ordered {
         all: std::ops::RangeFull,
     ) -> std::collections::vec_deque::Drain<'_, Input> {
         self.parked = None;
+        self.replies = self
+            .aside
+            .iter()
+            .filter(|(input, _)| is_reply(input))
+            .count();
         self.queue.drain(all)
     }
 
@@ -392,6 +429,7 @@ impl Ordered {
     #[cfg(test)]
     pub(super) fn remove(&mut self, index: usize) -> Option<Input> {
         let input = self.queue.remove(index)?;
+        self.replies -= usize::from(is_reply(&input));
         match self.parked {
             Some((at, _)) if at == index => self.parked = None,
             Some((ref mut at, _)) if *at > index => *at -= 1,
@@ -439,10 +477,12 @@ impl IntoIterator for Ordered {
 /// New inputs, none parked.
 impl From<VecDeque<Input>> for Ordered {
     fn from(queue: VecDeque<Input>) -> Self {
+        let replies = queue.iter().filter(|input| is_reply(input)).count();
         Self {
             queue,
             parked: None,
             aside: Vec::new(),
+            replies,
         }
     }
 }
