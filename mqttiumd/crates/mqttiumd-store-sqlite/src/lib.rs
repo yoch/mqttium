@@ -134,7 +134,9 @@ pub(crate) struct StoreCaches {
     pub(crate) open_receipts: Option<(usize, u64)>,
     pub(crate) frontiers: BTreeMap<ReceiptOrigin, Option<ReceiptClosure>>,
     pub(crate) origin_max_op: BTreeMap<ReceiptOrigin, Option<u64>>,
-    pub(crate) active_sessions: BTreeMap<SessionId, (Revision, std::sync::Arc<[u8]>)>,
+    /// An active session's revision, and its client identifier once a
+    /// path that needs it has read it.
+    pub(crate) active_sessions: BTreeMap<SessionId, (Revision, Option<std::sync::Arc<[u8]>>)>,
     pub(crate) retained: Option<retained::RetainedCache>,
 }
 
@@ -1085,16 +1087,14 @@ fn established(
     })
 }
 
-type SessionRow = (Revision, SessionState, std::sync::Arc<[u8]>);
-
-/// The revision, state, and client_id of a session, when it exists.
-fn session_row_with_client(
+/// The revision and state of a session, when it exists.
+fn session_row(
     conn: &Connection,
     session: SessionId,
-) -> Result<Option<SessionRow>, Fault> {
+) -> Result<Option<(Revision, SessionState)>, Fault> {
     let row = conn
         .prepare_cached(
-            "SELECT revision, state, expiry, opened_by, detached_by, deadline, client_id \
+            "SELECT revision, state, expiry, opened_by, detached_by, deadline \
              FROM sessions WHERE id = ?1",
         )?
         .query_row([session.to_be_bytes().as_slice()], |row| {
@@ -1106,13 +1106,12 @@ fn session_row_with_client(
                 binding,
                 reader::optional_blob(row, 4, 32)?,
                 reader::optional_blob(row, 5, 8)?,
-                reader::copy_blob(row, 6, MAX_CLIENT_ID_BYTES)?,
             ))
         })
         .optional()?;
     match row {
         None => Ok(None),
-        Some((revision, state, expiry, binding, detached, deadline, client_id)) => {
+        Some((revision, state, expiry, binding, detached, deadline)) => {
             let policy = sessions::decode_expiry(expiry)?;
             let operation = detached
                 .as_deref()
@@ -1137,18 +1136,9 @@ fn session_row_with_client(
             Ok(Some((
                 Revision::new(blob_u64(&revision)?),
                 code_session_state(state)?,
-                std::sync::Arc::from(client_id),
             )))
         }
     }
-}
-
-/// The revision and state of a session, when it exists.
-fn session_row(
-    conn: &Connection,
-    session: SessionId,
-) -> Result<Option<(Revision, SessionState)>, Fault> {
-    Ok(session_row_with_client(conn, session)?.map(|(rev, state, _)| (rev, state)))
 }
 
 fn active_session(conn: &Connection, session: SessionId, revision: Revision) -> Guard<()> {
@@ -1164,35 +1154,56 @@ fn active_session_cached(
     delta: &TxDelta,
     session: SessionId,
     revision: Revision,
-) -> Guard<std::sync::Arc<[u8]>> {
+) -> Guard<()> {
     if delta.sessions_invalidated {
-        return match session_row_with_client(conn, session)? {
-            Some((current, SessionState::Active, client_id)) if current == revision => {
-                Ok(client_id)
-            }
-            _ => refused(RejectReason::PreconditionFailed),
-        };
+        return active_session(conn, session, revision);
     }
-    if let Some((cached, client_id)) = caches.active_sessions.get(&session) {
-        return if *cached == revision {
-            Ok(std::sync::Arc::clone(client_id))
+    if let Some(&(cached, _)) = caches.active_sessions.get(&session) {
+        return if cached == revision {
+            Ok(())
         } else {
             refused(RejectReason::PreconditionFailed)
         };
     }
-    match session_row_with_client(conn, session)? {
-        Some((current, SessionState::Active, client_id)) => {
-            caches
-                .active_sessions
-                .insert(session, (current, std::sync::Arc::clone(&client_id)));
+    match session_row(conn, session)? {
+        Some((current, SessionState::Active)) => {
+            caches.active_sessions.insert(session, (current, None));
             if current == revision {
-                Ok(client_id)
+                Ok(())
             } else {
                 refused(RejectReason::PreconditionFailed)
             }
         }
         _ => refused(RejectReason::PreconditionFailed),
     }
+}
+
+/// The client identifier of a session a guard already checked, read only
+/// by the paths that use it (a retained row's producer, No Local) and kept
+/// with that session's cached revision.
+fn session_client_cached(
+    conn: &Connection,
+    caches: &mut StoreCaches,
+    delta: &TxDelta,
+    session: SessionId,
+) -> Result<std::sync::Arc<[u8]>, Fault> {
+    if !delta.sessions_invalidated
+        && let Some((_, Some(client))) = caches.active_sessions.get(&session)
+    {
+        return Ok(std::sync::Arc::clone(client));
+    }
+    let client: std::sync::Arc<[u8]> = conn
+        .prepare_cached("SELECT client_id FROM sessions WHERE id=?1")?
+        .query_row([session.to_be_bytes().as_slice()], |row| {
+            reader::copy_blob(row, 0, MAX_CLIENT_ID_BYTES)
+        })?
+        .into();
+    if !delta.sessions_invalidated
+        && let Some((_, cached)) = caches.active_sessions.get_mut(&session)
+    {
+        *cached = Some(std::sync::Arc::clone(&client));
+    }
+    Ok(client)
 }
 
 fn exists(conn: &Connection, sql: &str, key: &[u8]) -> Result<bool, Fault> {
@@ -1388,17 +1399,15 @@ fn stage_publication_with_claim(
     {
         return refused(failed);
     }
-    let source_client_id = if admit.will_source.is_none() {
-        Some(active_session_cached(
+    if admit.will_source.is_none() {
+        active_session_cached(
             conn,
             caches,
             delta,
             admit.source_session,
             admit.source_revision,
-        )?)
-    } else {
-        None
-    };
+        )?;
+    }
 
     let will_install_retained = retained_mask.is_some() && length > 0 && !expired;
     let skip_transient_pub =
@@ -1650,7 +1659,7 @@ fn stage_publication_with_claim(
         let producer_client_id = if let Some(client) = admit.will_source {
             std::sync::Arc::from(client)
         } else {
-            source_client_id.ok_or(Abort::Fault)?
+            session_client_cached(conn, caches, delta, admit.source_session)?
         };
         retained::install(
             conn,

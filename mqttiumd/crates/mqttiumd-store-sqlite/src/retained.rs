@@ -1020,8 +1020,7 @@ pub(super) fn subscribe(
     if let Some(now) = observed {
         message_expiry::guard_observation(conn, now)?;
     }
-    let client =
-        active_session_cached(conn, caches, delta, update.session, update.session_revision)?;
+    active_session_cached(conn, caches, delta, update.session, update.session_revision)?;
     let first = command.first_publication;
     let last = PublicationId::new(
         first.incarnation(),
@@ -1047,8 +1046,12 @@ pub(super) fn subscribe(
     )? {
         return refused(RejectReason::PreconditionFailed);
     }
-    let base = ensure_loaded(conn, meta, caches)?;
-    let retained_count = effective_totals(base, delta, &TxDelta::default())?.count;
+    let retained_count =
+        effective_totals(ensure_loaded(conn, meta, caches)?, delta, &TxDelta::default())?.count;
+    // The producer filter of No Local reads the subscriber's client
+    // identifier after the inventory, as the cold path did.
+    let client = session_client_cached(conn, caches, delta, update.session)?;
+    let base = caches.retained.as_ref().ok_or(Abort::Fault)?;
     // A plan borrows its topic from the inventory: nothing is copied before
     // the references of every replay are charged.
     struct ReplayPlan<'a> {
