@@ -76,6 +76,25 @@ pub(super) struct OriginWitness {
     payloads: IntervalSet,
 }
 
+#[cfg(test)]
+thread_local! {
+    static WITNESS_BUDGET_OVERRIDE: std::cell::Cell<Option<ReadBudget>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_witness_budget_for_test(budget: Option<ReadBudget>) {
+    WITNESS_BUDGET_OVERRIDE.with(|cell| cell.set(budget));
+}
+
+fn witness_budget() -> ReadBudget {
+    #[cfg(test)]
+    if let Some(budget) = WITNESS_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
+        return budget;
+    }
+    ReadBudget::SNAPSHOT
+}
+
 impl OriginWitness {
     pub(super) fn record(&mut self, bounds: IdentityBounds) {
         self.publications
@@ -132,10 +151,11 @@ impl OriginWitness {
              ORDER BY id",
         )?;
         let mut rows = statement.query(params![op(0).as_slice(), op(u64::MAX).as_slice()])?;
-        let mut meter = reader::Meter::new(ReadBudget::SNAPSHOT);
+        let budget = witness_budget();
+        let mut meter = reader::Meter::new(budget);
         let mut witness = Self::default();
         while let Some(row) = rows.next()? {
-            let bytes = reader::borrow_blob(row, 1, ReadBudget::SNAPSHOT.max_field_bytes)?;
+            let bytes = reader::borrow_blob(row, 1, budget.max_field_bytes)?;
             meter.charge(
                 256usize
                     .checked_add(bytes.len())
@@ -144,7 +164,7 @@ impl OriginWitness {
             let id = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
                 .map_err(|_| Fault::Corrupt)?;
             let record = OperationRecord {
-                recipe: reader::copy_blob(row, 1, ReadBudget::SNAPSHOT.max_field_bytes)?,
+                recipe: reader::copy_blob(row, 1, budget.max_field_bytes)?,
                 decision: decision_of(row, 2)?.decode()?,
             };
             if let Some(stored) = receipt_bounds(meta, id, &record)? {
