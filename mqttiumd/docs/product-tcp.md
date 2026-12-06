@@ -757,7 +757,16 @@ detachment at the first reliable recovery observation.
 
 A singleton anchor coalesces temporal commits and checkpoints otherwise-idle
 finite offline state every 30 seconds. An observed age beyond 31 seconds
-emits `session_clock_degraded`. At most one checkpoint is in flight. Each
+emits `session_clock_degraded`. At most one checkpoint is in flight. The
+coordinator waits for the earliest session expiry, and for the earliest expiry
+of a work page's row parked for the payload cache, at its instant; a
+`CLOCK_BOOTTIME` timer (`timerfd`) armed at the same instant wakes it when a
+suspend brings that instant forward. While such an expiry is owed and no live
+timer is armed at it (the timer could not be created or armed, its task ended,
+or the reading that converts the deadline failed), the wait is bounded by a
+20 ms re-check instead, and `session_timer_fallback` records `state` `entered`
+with its `cause` (`timer_unavailable`, `arm_failed`, `timer_ended`,
+`not_armed`), then `left` when a timer is armed again or nothing is owed. Each
 detached session with a finite deadline has one entry in the session expiry
 timer map, bounded by the 4,096 live sessions. Each reactor turn queues at
 most four due sessions and marks them queued to avoid duplicate expiry

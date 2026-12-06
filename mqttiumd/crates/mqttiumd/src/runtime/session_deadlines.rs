@@ -20,8 +20,10 @@
 //! An injected clock touches no host timer: the projection alone drives
 //! the wait. A clock that reads `CLOCK_BOOTTIME` without a timer armed
 //! at the earliest deadline (none could be created or armed, or the
-//! reading that converts the deadline failed) keeps the coordinator's
-//! tick while a deadline is owed.
+//! reading that converts the deadline failed, or its task ended) is in
+//! the fallback (`SessionDeadlines::fallback`): the coordinator's wait is
+//! then bounded by a re-check interval while a deadline is owed, so that a
+//! deadline a suspend brought forward is still served.
 //!
 //! The same timer is armed at the earliest expiry of a row of a work page
 //! parked for the payload cache (`Runtime::arm_parked_page_expiry`), a
@@ -104,6 +106,8 @@ pub(super) struct SessionDeadlines {
     /// session clock, in the domain the owner last judged.
     page: Option<SessionClockReading>,
     boot: Boot,
+    /// The fallback the journal last reported (`fallback_changed`).
+    reported: Option<Fallback>,
 }
 
 /// What the boot-time timer is armed for: the earliest session deadline,
@@ -140,11 +144,45 @@ enum Boot {
     /// The clock is not `CLOCK_BOOTTIME`, or its timer could not be
     /// created.
     Unavailable,
-    /// An open timer given up: its task ended or its arm failed, or the run
-    /// retired it at its end (`SessionDeadlines::retire_boot_timer`). The
-    /// descriptor is released when its task ends, at its loop's next turn
+    /// An open timer given up: its task ended or its arm failed (the
+    /// cause), or the run retired it at its end
+    /// (`SessionDeadlines::retire_boot_timer`). The descriptor is released
+    /// when its task ends, at its loop's next turn
     /// (`SessionDeadlines::boot_timer_released`).
-    Closed(std::sync::Weak<TimerShared>),
+    Closed(std::sync::Weak<TimerShared>, Fallback),
+}
+
+/// Why a deadline owed on a clock that a suspend advances has no live
+/// boot-time timer armed at it: the coordinator's wait is then bounded by
+/// a re-check interval (`SessionDeadlines::fallback`), and the journal
+/// says so (`session_timer_fallback`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fallback {
+    /// The timer could not be created.
+    Unavailable,
+    /// Its task ended: nothing reads its expirations.
+    Ended,
+    /// Its arm failed.
+    ArmFailed,
+    /// It is open, but not armed at what is owed now: the reading that
+    /// converts the deadline failed or did not convert, or no pass has
+    /// armed it yet.
+    Unarmed,
+    /// Retired at the end of the run.
+    Retired,
+}
+
+impl Fallback {
+    /// The name of the cause in the journal.
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::Unavailable => "timer_unavailable",
+            Self::Ended => "timer_ended",
+            Self::ArmFailed => "arm_failed",
+            Self::Unarmed => "not_armed",
+            Self::Retired => "timer_retired",
+        }
+    }
 }
 
 impl SessionDeadlines {
@@ -271,7 +309,7 @@ impl SessionDeadlines {
             return;
         };
         if timer.shared.ended.load(Ordering::Acquire) {
-            self.close_boot_timer();
+            self.close_boot_timer(Fallback::Ended);
             return;
         }
         if timer.armed == Some(owed) {
@@ -282,14 +320,14 @@ impl SessionDeadlines {
         } else {
             // Never a disarm while a deadline is owed: a reading that fails
             // or does not convert leaves the timer's earlier arm, and the
-            // earliest deadline unarmed until a pass arms it (`needs_tick`).
+            // earliest deadline unarmed until a pass arms it (`fallback`).
             // An unreadable clock is reported by the next pass, which reads
             // it for the expiry.
-            let Some(tick) = clock
-                .read()
-                .ok()
-                .and_then(|reading| boot_tick(owed, anchor, reading))
-            else {
+            let reading = clock.read().ok();
+            #[cfg(test)]
+            let reading =
+                reading.filter(|_| PLANTED.with(std::cell::Cell::get) != Planted::Unconverted);
+            let Some(tick) = reading.and_then(|reading| boot_tick(owed, anchor, reading)) else {
                 timer.armed = None;
                 return;
             };
@@ -306,15 +344,37 @@ impl SessionDeadlines {
         };
         match armed {
             Ok(()) => timer.armed = Some(owed),
-            Err(_) => self.close_boot_timer(),
+            Err(_) => self.close_boot_timer(Fallback::ArmFailed),
         }
     }
 
-    /// Gives up the open boot-time timer: its task ends at its loop's next
-    /// turn, which releases the descriptor.
-    fn close_boot_timer(&mut self) {
+    /// Gives up the open boot-time timer for `cause`: its task ends at its
+    /// loop's next turn, which releases the descriptor.
+    fn close_boot_timer(&mut self, cause: Fallback) {
         if let Boot::Open(timer) = &self.boot {
-            self.boot = Boot::Closed(Arc::downgrade(&timer.shared));
+            self.boot = Boot::Closed(Arc::downgrade(&timer.shared), cause);
+        }
+    }
+
+    /// Why what is owed waits in the fallback, if it does: a session
+    /// deadline or a parked page's expiry is owed on a clock that reads
+    /// `CLOCK_BOOTTIME`, and no live boot-time timer is armed at the
+    /// earliest of them, so that a suspend would bring it forward with
+    /// nothing to signal the coordinator. Evaluated after `settle`, which
+    /// arms the timer when it can.
+    pub(super) fn fallback(&self, clock: &dyn SessionClock) -> Option<Fallback> {
+        let owed = self.owed();
+        if owed == (None, None) || !boot_timed(clock) {
+            return None;
+        }
+        match &self.boot {
+            Boot::Open(timer) if timer.shared.ended.load(Ordering::Acquire) => {
+                Some(Fallback::Ended)
+            }
+            Boot::Open(timer) if timer.armed == Some(owed) => None,
+            Boot::Open(_) | Boot::Unopened => Some(Fallback::Unarmed),
+            Boot::Unavailable => Some(Fallback::Unavailable),
+            Boot::Closed(_, cause) => Some(*cause),
         }
     }
 
@@ -322,7 +382,26 @@ impl SessionDeadlines {
     /// waited for any more, and its task ends at its loop's next turn,
     /// which releases the timer (`boot_timer_released`).
     pub(super) fn retire_boot_timer(&mut self) {
-        self.close_boot_timer();
+        match &self.boot {
+            Boot::Open(_) => self.close_boot_timer(Fallback::Retired),
+            Boot::Closed(shared, _) => {
+                self.boot = Boot::Closed(shared.clone(), Fallback::Retired);
+            }
+            Boot::Unopened | Boot::Unavailable => {}
+        }
+    }
+
+    /// The fallback now, when it is not the one last reported: entered,
+    /// left (`Some(None)`) or for another cause.
+    pub(super) fn fallback_changed(
+        &mut self,
+        clock: &dyn SessionClock,
+    ) -> Option<Option<Fallback>> {
+        let now = self.fallback(clock);
+        (now != self.reported).then(|| {
+            self.reported = now;
+            now
+        })
     }
 
     /// Whether no boot-time timer is held any more: none was opened, or
@@ -330,22 +409,16 @@ impl SessionDeadlines {
     pub(super) fn boot_timer_released(&self) -> bool {
         match &self.boot {
             Boot::Open(_) => false,
-            Boot::Closed(shared) => shared.strong_count() == 0,
+            Boot::Closed(shared, _) => shared.strong_count() == 0,
             Boot::Unopened | Boot::Unavailable => true,
         }
     }
 
-    /// Whether a deadline or a parked page's expiry owed waits on the
-    /// coordinator's tick: the clock reads `CLOCK_BOOTTIME` and no live
-    /// boot-time timer is armed at the earliest of them, so that a suspend
-    /// would delay it (tests).
+    /// Whether a deadline or a parked page's expiry owed waits in the
+    /// fallback (`fallback`, tests).
     #[cfg(test)]
     pub(super) fn needs_tick(&self, clock: &dyn SessionClock) -> bool {
-        let owed = self.owed();
-        owed != (None, None)
-            && boot_timed(clock)
-            && !matches!(&self.boot, Boot::Open(timer)
-                if !timer.shared.ended.load(Ordering::Acquire) && timer.armed == Some(owed))
+        self.fallback(clock).is_some()
     }
 
     /// A hold on the boot-time timer's descriptor, open or given up, as
@@ -354,9 +427,21 @@ impl SessionDeadlines {
     pub(super) fn hold_boot_timer(&self) -> Box<dyn std::any::Any> {
         match &self.boot {
             Boot::Open(timer) => Box::new(timer.shared.clone()),
-            Boot::Closed(shared) => Box::new(shared.upgrade().expect("a timer held")),
+            Boot::Closed(shared, _) => Box::new(shared.upgrade().expect("a timer held")),
             Boot::Unopened | Boot::Unavailable => panic!("no boot-time timer"),
         }
+    }
+
+    /// Ends the task of the open boot-time timer as if it failed: it ends
+    /// at its loop's next turn and signals the coordinator, and the timer
+    /// stays open, its task ended (tests).
+    #[cfg(test)]
+    pub(super) fn end_boot_timer_task(&self) {
+        let Boot::Open(timer) = &self.boot else {
+            panic!("no boot-time timer")
+        };
+        timer.shared.failed.store(true, Ordering::SeqCst);
+        timer.link.notify();
     }
 
     /// Opens the boot-time timer on `pool` (tests: a pool the test owns).
@@ -414,7 +499,7 @@ impl SessionDeadlines {
     /// recorded as armed at it holds its boot-time target, to a
     /// millisecond, or has expired if it is due, and one recorded as
     /// disarmed holds none; a live timer not recorded at the earliest
-    /// deadline leaves it to the tick. Unchecked: that the timer's task
+    /// deadline leaves it to the fallback. Unchecked: that the timer's task
     /// reads the expiration and signals the coordinator.
     #[cfg(test)]
     pub(super) fn check_boot_arm(&self, clock: &dyn SessionClock, anchor: SessionClockAnchor) {
@@ -428,7 +513,7 @@ impl SessionDeadlines {
         if timer.armed != Some(owed) {
             assert!(
                 owed == (None, None) || self.needs_tick(clock),
-                "the earliest deadline is not armed and not left to the tick"
+                "the earliest deadline is not armed and not left to the fallback"
             );
             return;
         }
@@ -493,10 +578,17 @@ struct TimerShared {
     /// Planted (tests): an expiration read signals nobody.
     #[cfg(test)]
     silent: AtomicBool,
+    /// Planted (tests): the next turn of the task fails.
+    #[cfg(test)]
+    failed: AtomicBool,
 }
 
 impl BootTimer {
     fn open(pool: &Reactors, wake: &Wake) -> Boot {
+        #[cfg(test)]
+        if PLANTED.with(std::cell::Cell::get) == Planted::OpenFails {
+            return Boot::Unavailable;
+        }
         let Ok(fd) = TimerFd::new(
             ClockId::CLOCK_BOOTTIME,
             TimerFlags::TFD_NONBLOCK | TimerFlags::TFD_CLOEXEC,
@@ -511,6 +603,8 @@ impl BootTimer {
             fired: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             silent: AtomicBool::new(false),
+            #[cfg(test)]
+            failed: AtomicBool::new(false),
         });
         let link = pool.link(wake.clone());
         pool.register(
@@ -563,6 +657,10 @@ impl Driven for TimerTask {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err("boot_timer_closed");
         }
+        #[cfg(test)]
+        if self.shared.failed.load(Ordering::SeqCst) {
+            return Err("boot_timer_read");
+        }
         match self.shared.fd.wait() {
             Ok(()) => {
                 #[cfg(test)]
@@ -582,7 +680,7 @@ impl Driven for TimerTask {
 
     fn finish(self: Box<Self>, _code: &'static str) {
         self.shared.ended.store(true, Ordering::Release);
-        // The coordinator falls back to its tick at its next pass.
+        // The coordinator enters the fallback at its next pass.
         self.wake.wake();
     }
 }
@@ -599,8 +697,13 @@ pub(super) enum Planted {
     /// Entries no longer live are kept: a genuinely idle broker would
     /// wait zero.
     NoPrune,
+    /// The boot-time timer cannot be created.
+    OpenFails,
     /// Each arm of the boot-time timer fails.
     ArmFails,
+    /// The reading that converts what is owed into the boot-time timer's
+    /// target fails.
+    Unconverted,
 }
 
 #[cfg(test)]
