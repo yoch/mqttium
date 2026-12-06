@@ -24,7 +24,7 @@ use mqttiumd_lab::store::conformance::{World, fixture_limits};
 use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
 use mqttiumd_store_sqlite::OpenError;
 use mqttiumd_store_volatile::LogStore;
-use mqttiumd_store_volatile::log::{RotationHook, RotationPoint};
+use mqttiumd_store_volatile::log::{ImageGate, RotationHook, RotationPoint};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -254,7 +254,14 @@ impl Run {
     fn step_until_crash(&mut self) -> DurableState {
         for _ in 0..64 {
             match self.step() {
-                Ok(committed) => assert!(committed, "step {}", self.sequence),
+                Ok(committed) => assert!(
+                    committed,
+                    "step {}: log {} next {} {:?}",
+                    self.sequence,
+                    self.world.store.wal_len(),
+                    logical_len(&self.next()),
+                    self.world.store.checkpoint_stats()
+                ),
                 Err(()) => return self.world.store.snapshot().expect("state at the crash"),
             }
         }
@@ -616,11 +623,10 @@ fn a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_suc
             ..Script::default()
         }));
         let mut run = Run::new("dir-sync", &script);
-        let rotating = |r: &Run| r.world.store.wal_len() < THRESHOLD / 2 || r.next().exists();
         run.step_until(|r| !r.next().exists() && r.world.store.wal_len() > THRESHOLD / 2);
         script.lock().unwrap().broken = true;
-        // The step that starts the rotation is committed before it.
-        run.step_until(rotating);
+        // The step after which the sync fails is committed before it.
+        run.step_until(|_| script.lock().unwrap().seen.contains(&point));
         let held = run.world.store.snapshot().unwrap();
         for _ in 0..3 {
             assert_eq!(run.step(), Ok(false), "{point:?}: held");
@@ -716,4 +722,305 @@ fn an_explicit_checkpoint_completes_the_rotation() {
         expected,
     }
     .recovers("after an explicit checkpoint");
+}
+
+/// Set in the environment of a child of this test binary: the store it
+/// tries to open, as a second process.
+const OPENER: &str = "MQTTIUMD_ROTATION_SECOND_OPENER";
+
+/// The second process: opens the store named by `OPENER` and prints how
+/// that went. Without `OPENER` (an ordinary run) it does nothing.
+#[test]
+fn second_process_opener() {
+    let Ok(path) = std::env::var(OPENER) else {
+        return;
+    };
+    let opened = LogStore::open_or_create(
+        Path::new(&path),
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        true,
+    );
+    match opened {
+        Ok(_) => println!("opener: opened"),
+        Err(error) => println!("opener: {error:?}"),
+    }
+}
+
+/// What a second process gets when it opens the store at `path` now.
+fn second_process_opens(path: &Path) -> String {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "second_process_opener",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OPENER, path)
+        .output()
+        .expect("the second process runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.split("opener: ").nth(1))
+        .unwrap_or("no answer")
+        .to_owned()
+}
+
+/// A gate that holds the checkpoint worker until it is opened.
+fn closed_gate() -> (ImageGate, std::sync::mpsc::Sender<()>) {
+    let (open, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    (
+        Arc::new(move || {
+            let _ = wait.lock().unwrap().recv();
+        }),
+        open,
+    )
+}
+
+/// The pause is gone: with the checkpoint I/O held by a barrier, writes go
+/// on committing into `.mlog.next`, a second process cannot open the store
+/// at any moment, and once the barrier opens the rotation completes and a
+/// reopen gives back every write.
+#[test]
+fn writes_commit_while_the_checkpoint_image_is_held() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("held", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    let in_next = logical_len(&run.next());
+    // Below the cap of `.mlog.next` (twice the threshold): past it the
+    // writer would wait for the worker, which is held.
+    for _ in 0..8 {
+        assert_eq!(run.step(), Ok(true), "a write while the image is held");
+    }
+    assert!(run.next().exists(), "the checkpoint is still held");
+    assert!(logical_len(&run.next()) > in_next + 8 * 200);
+    assert_eq!(run.world.store.checkpoint_stats().cap_waits, 0);
+    assert!(
+        !script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&RotationPoint::ImageWritten),
+        "nothing installed while held"
+    );
+    assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    open.send(()).unwrap();
+    run.step_until(|r| !r.next().exists());
+    assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    assert_eq!(second_process_opens(&path), "opened");
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a held checkpoint");
+}
+
+/// A worker that panics is an attempt that failed: the writer keeps its
+/// state at `R1`, the lease stays held, the next attempt completes.
+#[test]
+fn a_panicking_worker_is_a_failed_attempt_and_the_next_one_completes() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("panic", &script);
+    let panics = Arc::new(AtomicU64::new(1));
+    let left = Arc::clone(&panics);
+    run.world.store.set_image_gate(Some(Arc::new(move || {
+        if left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            panic!("worker panic");
+        }
+    })));
+    run.step_until(|r| r.next().exists());
+    // The panic is harvested by a later write; writes go on meanwhile.
+    for _ in 0..5 {
+        assert_eq!(run.step(), Ok(true));
+    }
+    assert!(run.next().exists(), "the failed attempt is retried later");
+    assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    run.world
+        .store
+        .compact()
+        .expect("the next attempt completes");
+    assert!(!run.next().exists());
+    // One panic, then the attempts that completed this rotation and the
+    // one `compact` starts for the writes made since `R1`.
+    assert!(panics.load(Ordering::SeqCst) > u64::MAX / 2);
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a worker panic");
+}
+
+/// Dropping the store joins the worker, removes its image, installs
+/// nothing and leaves the pair recovery completes. The explicit checkpoint
+/// instead joins the worker and completes the rotation.
+#[test]
+fn drop_joins_the_worker_and_leaves_a_recoverable_pair() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("drop", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    for _ in 0..3 {
+        assert_eq!(run.step(), Ok(true));
+    }
+    let expected = run.world.store.snapshot().unwrap();
+    let opener = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        open.send(()).unwrap();
+    });
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    opener.join().unwrap();
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".snapshot."))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let crashed = Crashed {
+        dir,
+        path,
+        expected,
+    };
+    assert!(crashed.next().exists(), "nothing promoted on drop");
+    assert_eq!(header_of(&crashed.wal()).0, FLAGS_SEALED);
+    crashed.recovers("after a drop during the image");
+
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("compact-joins", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    open.send(()).unwrap();
+    run.world.store.compact().expect("joins and completes");
+    assert!(!run.next().exists());
+    assert_eq!(run.world.store.wal_len(), HEADER);
+}
+
+/// `.mlog.next` grows to `2 × checkpoint_bytes` at most while the image is
+/// written: the frame past the cap waits for the worker (the backpressure
+/// of a checkpoint slower than the log), then the rotation completes and
+/// the frame is committed.
+#[test]
+fn a_frame_past_the_cap_waits_for_the_checkpoint() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("cap-wait", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    let opener = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        open.send(()).unwrap();
+    });
+    let started = std::time::Instant::now();
+    run.step_until(|r| r.world.store.checkpoint_stats().cap_waits > 0);
+    opener.join().unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+    let stats = run.world.store.checkpoint_stats();
+    assert_eq!((stats.cap_waits, stats.cap_refusals), (1, 0), "{stats:?}");
+    assert!(stats.cap_wait_us_max >= 100_000, "{stats:?}");
+    // The rotation completed at the cap; the promoted segment is past the
+    // threshold, so the write that followed started the next one.
+    assert_eq!(stats.rotations, 2, "{stats:?}");
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a wait at the cap");
+}
+
+/// A checkpoint that keeps failing does not let `.mlog.next` grow without
+/// bound: past the cap frames are refused, and the checkpoint is attempted
+/// again after a time, with no need for the log to grow. Once it succeeds
+/// the store writes again.
+#[test]
+fn a_failing_checkpoint_refuses_frames_past_the_cap_and_is_retried_in_time() {
+    let script = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![RotationPoint::ImageWritten],
+        broken: true,
+        ..Script::default()
+    }));
+    let mut run = Run::new("cap-refuse", &script);
+    run.step_until(|r| r.next().exists());
+    let mut refused = false;
+    for _ in 0..64 {
+        if run.step() == Ok(false) {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "a frame past the cap is refused");
+    let held = run.world.store.snapshot().unwrap();
+    assert_eq!(run.step(), Ok(false));
+    assert_eq!(run.world.store.snapshot().unwrap(), held);
+    let stats = run.world.store.checkpoint_stats();
+    assert!(stats.cap_refusals >= 2 && stats.failures >= 1, "{stats:?}");
+
+    script.lock().unwrap().broken = false;
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(run.step(), Ok(true), "retried in time, then committed");
+    let stats = run.world.store.checkpoint_stats();
+    assert_eq!(stats.rotations, 2, "completed, then the next: {stats:?}");
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after refusals at the cap");
+}
+
+/// A failed checkpoint below the cap is attempted again after a time even
+/// when the log has not grown by the threshold.
+#[test]
+fn a_failed_checkpoint_is_retried_after_a_time_without_the_log_growing() {
+    let script = Arc::new(Mutex::new(Script {
+        fail: vec![RotationPoint::ImageWritten],
+        ..Script::default()
+    }));
+    let mut run = Run::new("retry-time", &script);
+    run.step_until(|_| script.lock().unwrap().fail.is_empty());
+    assert!(run.next().exists());
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    for _ in 0..4 {
+        assert_eq!(run.step(), Ok(true));
+        if !run.next().exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        !run.next().exists(),
+        "retried without {THRESHOLD} more bytes"
+    );
 }

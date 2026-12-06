@@ -77,6 +77,44 @@ A failed checkpoint keeps the state at `R1` and is attempted again after as
 much log again (bytes) — see Backpressure. A previously synced frame is never
 undone by a failed checkpoint.
 
+### The worker and its lifetime
+
+- One worker thread per attempt writes the image of the state at `R1`
+  (`prepare_state_image`). It holds an `Arc` of the writer lease until it
+  exits and renames nothing: installation, promotion and every directory
+  sync stay on the writer.
+- The writer never blocks on the worker after a write: it looks at
+  `JoinHandle::is_finished` and joins only a finished worker. The worker
+  never waits on the writer, so a join always ends. A worker that panics is
+  a failed attempt; the state at `R1` (shared, `Arc<DurableState>`) is kept
+  for the next one.
+- `compact` (the explicit checkpoint, at shutdown) joins the worker,
+  installs, promotes and reports any error.
+- `Drop` joins the worker, removes its image and installs nothing: it
+  leaves the pair a crash would leave, which recovery completes. The
+  worker's share of the lease ends before the store's.
+
+### Backpressure and failure policy
+
+- `.mlog.next` may hold at most `2 × checkpoint_bytes`, checked before a
+  frame is appended (a frame that starts below the cap may cross it). At
+  the cap the writer completes the rotation first: it waits for a running
+  worker (the backpressure of a checkpoint slower than the log; that wait
+  can be as long as the former pause and is counted apart), or attempts a
+  failed checkpoint at once. While the cap holds and the last attempt
+  failed less than `CHECKPOINT_RETRY_AFTER` (1 s) ago, the frame is refused
+  as a failed write (`Commit` unknown for a command): nothing is
+  acknowledged that the store could not hold.
+- A failed checkpoint is attempted again once the log grew by the
+  threshold or one second passed, whichever comes first, at the next write.
+- Disk use during a rotation stays below the sealed segment (the threshold
+  and one frame), the cap and one frame, one preallocation chunk (4 MiB)
+  and one checkpoint image.
+- `LogStore::checkpoint_stats` counts and times, on the writer, rotations,
+  harvests (install and promotion), failures, waits and refusals at the cap;
+  the runtime's `bench-stats` build reports them in `BENCH_WRITER_STATS`
+  under `log_checkpoint`.
+
 ### Recovery (`open_or_create`, under the lease)
 
 The whole file set is validated before a missing log is created or a stale
@@ -161,3 +199,6 @@ log's torn-tail rules already assume (`SECTOR_BYTES`).
 - No change to the frame or header format beyond the flag, nor to the
   SQLite schema.
 - No offline tool to unseal a directory for an older binary.
+- With no traffic at all, a failed checkpoint waits for the next write: the
+  store has no timer of its own and the runtime writer does not poll it.
+  Nothing acknowledged is at risk meanwhile; `.mlog.next` is durable.

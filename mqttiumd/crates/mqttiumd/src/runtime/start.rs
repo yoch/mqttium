@@ -34,6 +34,7 @@ fn paths_collide_with_db(events: &std::path::Path, db: &std::path::Path) -> bool
         path_with_suffix(&db_norm, "-wal"),
         path_with_suffix(&db_norm, "-shm"),
         path_with_suffix(&db_norm, ".mlog"),
+        path_with_suffix(&db_norm, ".mlog.next"),
         path_with_suffix(&db_norm, ".writer-lock"),
     ];
     db_paths.iter().any(|p| *p == ev || *p == ev_prev)
@@ -1830,3 +1831,32 @@ pub(super) fn run_outcome(
 
 /// The failure of a run that left a shard thread running.
 const SHARD_DEADLINE: &str = "shard_shutdown_deadline";
+
+#[cfg(test)]
+mod collision_tests {
+    use super::paths_collide_with_db;
+
+    /// The events journal may take no name of the store, the second
+    /// segment of a log rotation included.
+    #[test]
+    fn the_events_path_may_not_take_a_name_of_the_store() {
+        let db = std::path::Path::new("store.db");
+        for name in [
+            "store.db",
+            "store.db-wal",
+            "store.db-shm",
+            "store.db.mlog",
+            "store.db.mlog.next",
+            "store.db.writer-lock",
+        ] {
+            assert!(
+                paths_collide_with_db(std::path::Path::new(name), db),
+                "{name}"
+            );
+        }
+        assert!(!paths_collide_with_db(
+            std::path::Path::new("events.jsonl"),
+            db
+        ));
+    }
+}

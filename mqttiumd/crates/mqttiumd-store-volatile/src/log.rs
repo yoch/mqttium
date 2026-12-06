@@ -31,7 +31,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use mqttiumd_contract::command::{
     Command, EpochLedger, FrozenRecipe, LedgerOpening, OpenEpoch, OpeningAttempt, Recipe,
@@ -118,6 +121,12 @@ pub enum RotationPoint {
     RecoveryPromoted,
 }
 
+/// Called by the checkpoint worker, on its thread, before it writes the
+/// image, in instrumented builds: a test blocks it to hold the checkpoint
+/// I/O while the writer keeps committing.
+#[cfg(feature = "log-write-points")]
+pub type ImageGate = Arc<dyn Fn() + Send + Sync>;
+
 /// The hook of the rotation points, in instrumented builds.
 #[cfg(feature = "log-write-points")]
 pub type RotationHook = Box<dyn FnMut(RotationPoint) -> std::io::Result<()> + Send>;
@@ -139,6 +148,43 @@ impl Points {
         let _ = point;
         Ok(())
     }
+}
+
+/// A failed checkpoint is attempted again once the log grew by the
+/// checkpoint threshold, or after this long, whichever comes first.
+const CHECKPOINT_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// What the checkpoints of a log store cost its writer, since it was
+/// opened. Durations are in microseconds, on the writer thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointStats {
+    /// Rotations started: the seal, `.mlog.next` created and synced.
+    pub rotations: u64,
+    pub rotation_us_total: u64,
+    pub rotation_us_max: u64,
+    /// Steps of a rotation taken after a write without waiting: a finished
+    /// image installed, `.mlog.next` promoted.
+    pub harvests: u64,
+    pub harvest_us_total: u64,
+    pub harvest_us_max: u64,
+    /// Attempts of a checkpoint that failed (image, installation, worker).
+    pub failures: u64,
+    /// Frames that reached the cap and waited for the checkpoint.
+    pub cap_waits: u64,
+    pub cap_wait_us_total: u64,
+    pub cap_wait_us_max: u64,
+    /// Frames refused at the cap.
+    pub cap_refusals: u64,
+}
+
+fn elapsed_us(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+fn record(count: &mut u64, total: &mut u64, max: &mut u64, us: u64) {
+    *count += 1;
+    *total = total.saturating_add(us);
+    *max = (*max).max(us);
 }
 
 /// Maximum commands committed in one `LogStore::apply_group` frame.
@@ -555,8 +601,14 @@ enum Checkpoint {
     /// The state at `R1`, not yet installed at `<path>`: attempted once
     /// the log reaches `retry_at` bytes in all (at once the first time).
     Pending {
-        state: Box<DurableState>,
+        state: Arc<DurableState>,
         retry_at: u64,
+    },
+    /// The image of the state at `R1` is being written by the worker under
+    /// a temporary name. Its result is the path of the synced image.
+    Writing {
+        state: Arc<DurableState>,
+        worker: JoinHandle<Result<PathBuf, OpenError>>,
     },
     /// `<path>` names the checkpoint at `R1`.
     Installed,
@@ -614,7 +666,8 @@ pub struct LogStore {
     checkpoint_bytes: u64,
     policy: Option<StoragePolicy>,
     sqlite_settings: Option<Settings>,
-    lease: WriterLease,
+    /// Shared with the checkpoint worker, which holds it until it exits.
+    lease: Arc<WriterLease>,
     durability: Durability,
     /// Length of the segment appended to at which the next rotation starts.
     compact_at: u64,
@@ -633,6 +686,12 @@ pub struct LogStore {
     /// is written until a reopen validates them.
     stalled: bool,
     points: Points,
+    /// A failed checkpoint is not attempted again before this instant,
+    /// unless the log grew by the threshold.
+    retry_after: Option<Instant>,
+    stats: CheckpointStats,
+    #[cfg(feature = "log-write-points")]
+    image_gate: Option<ImageGate>,
     #[cfg(feature = "log-write-points")]
     write_hook: Option<Box<dyn FnMut(LogWritePoint) + Send>>,
     encode_buf: Vec<u8>,
@@ -735,7 +794,7 @@ impl LogStore {
                 checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
                 policy,
                 sqlite_settings: None,
-                lease,
+                lease: Arc::new(lease),
                 durability: Durability::Available,
                 compact_at: DEFAULT_CHECKPOINT_BYTES,
                 next_path,
@@ -745,6 +804,10 @@ impl LogStore {
                 dir_sync_due: false,
                 stalled: false,
                 points,
+                retry_after: None,
+                stats: CheckpointStats::default(),
+                #[cfg(feature = "log-write-points")]
+                image_gate: None,
                 #[cfg(feature = "log-write-points")]
                 write_hook: None,
                 encode_buf: Vec::new(),
@@ -873,7 +936,7 @@ impl LogStore {
             checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
             policy,
             sqlite_settings: Some(settings),
-            lease,
+            lease: Arc::new(lease),
             durability: Durability::Available,
             compact_at: DEFAULT_CHECKPOINT_BYTES,
             next_path,
@@ -883,6 +946,10 @@ impl LogStore {
             dir_sync_due: false,
             stalled: false,
             points,
+            retry_after: None,
+            stats: CheckpointStats::default(),
+            #[cfg(feature = "log-write-points")]
+            image_gate: None,
             #[cfg(feature = "log-write-points")]
             write_hook: None,
             encode_buf: Vec::new(),
@@ -901,10 +968,22 @@ impl LogStore {
         self.points.hook = hook;
     }
 
+    /// Installs the gate the checkpoint worker passes before writing.
+    #[cfg(feature = "log-write-points")]
+    pub fn set_image_gate(&mut self, gate: Option<ImageGate>) {
+        self.image_gate = gate;
+    }
+
     /// Configures the automatic checkpoint compaction threshold in bytes.
     pub fn set_checkpoint_bytes(&mut self, bytes: u64) {
         self.checkpoint_bytes = bytes.max(WAL_HEADER_LEN);
         self.compact_at = self.checkpoint_bytes;
+    }
+
+    /// What the checkpoints cost the writer so far.
+    #[must_use]
+    pub fn checkpoint_stats(&self) -> CheckpointStats {
+        self.stats
     }
 
     /// Byte length of the log not yet superseded by a checkpoint: `.mlog`,
@@ -1029,7 +1108,7 @@ impl LogStore {
             sealed_len,
             next_id: next.id,
             checkpoint: Checkpoint::Pending {
-                state: Box::new(state),
+                state: Arc::new(state),
                 retry_at: 0,
             },
         });
@@ -1128,12 +1207,45 @@ impl LogStore {
         Install::Installed { synced }
     }
 
-    /// Writes and installs a checkpoint of `state` at `<path>`.
+    /// Writes and installs a checkpoint of `state` at `<path>`, on this
+    /// thread.
     fn write_checkpoint(&mut self, state: &DurableState) -> Result<(), OpenError> {
-        // The names the checkpoint relies on are durable before it is.
-        self.settle_directory()?;
         let tmp = prepare_state_image(&self.path, state, self.policy.as_ref(), &self.lease)?;
-        match self.install_image(&tmp) {
+        self.install_prepared(&tmp)
+    }
+
+    /// Starts the worker that writes the image of `state`. It holds a
+    /// share of the lease until it exits; it renames nothing.
+    fn spawn_image(
+        &self,
+        state: &Arc<DurableState>,
+    ) -> Result<JoinHandle<Result<PathBuf, OpenError>>, OpenError> {
+        let path = self.path.clone();
+        let policy = self.policy.clone();
+        let lease = Arc::clone(&self.lease);
+        let state = Arc::clone(state);
+        #[cfg(feature = "log-write-points")]
+        let gate = self.image_gate.clone();
+        std::thread::Builder::new()
+            .name("mqttiumd-log-checkpoint".to_owned())
+            .spawn(move || {
+                #[cfg(feature = "log-write-points")]
+                if let Some(gate) = gate {
+                    gate();
+                }
+                prepare_state_image(&path, &state, policy.as_ref(), &lease)
+            })
+            .map_err(OpenError::WriterLock)
+    }
+
+    /// Installs the synced image `tmp` at `<path>`, or removes it.
+    fn install_prepared(&mut self, tmp: &Path) -> Result<(), OpenError> {
+        // The names the checkpoint relies on are durable before it is.
+        if let Err(error) = self.settle_directory() {
+            let _ = remove_file(tmp);
+            return Err(error);
+        }
+        match self.install_image(tmp) {
             Install::Installed { synced } => {
                 self.dir_sync_due |= !synced;
                 Ok(())
@@ -1146,8 +1258,10 @@ impl LogStore {
         }
     }
 
-    /// Advances a rotation in progress: installs its checkpoint when due
-    /// (`force`: now), then promotes `.mlog.next`.
+    /// Advances a rotation in progress: starts the worker of its image when
+    /// due, installs the image once the worker finished, then promotes
+    /// `.mlog.next`. With `force` every step is taken now, the worker
+    /// joined: the explicit checkpoint. Without, nothing here waits.
     fn advance_rotation(&mut self, force: bool) -> Result<(), OpenError> {
         let total = self.wal_len();
         let Some(mut rotation) = self.rotation.take() else {
@@ -1167,20 +1281,144 @@ impl LogStore {
         total: u64,
         force: bool,
     ) -> Result<bool, OpenError> {
-        if let Checkpoint::Pending { state, retry_at } = &mut rotation.checkpoint {
-            if !force && total < *retry_at {
-                return Ok(false);
+        loop {
+            match &rotation.checkpoint {
+                Checkpoint::Pending { state, retry_at } => {
+                    if !force
+                        && total < *retry_at
+                        && self.retry_after.is_some_and(|at| Instant::now() < at)
+                    {
+                        return Ok(false);
+                    }
+                    let state = Arc::clone(state);
+                    match self.spawn_image(&state) {
+                        Ok(worker) => rotation.checkpoint = Checkpoint::Writing { state, worker },
+                        Err(error) => {
+                            rotation.checkpoint = Checkpoint::Pending {
+                                state,
+                                retry_at: self.retry_at(rotation.sealed_len, total),
+                            };
+                            self.checkpoint_failed();
+                            return Err(error);
+                        }
+                    }
+                }
+                Checkpoint::Writing { worker, .. } => {
+                    if !force && !worker.is_finished() {
+                        return Ok(false);
+                    }
+                    let Checkpoint::Writing { state, worker } =
+                        std::mem::replace(&mut rotation.checkpoint, Checkpoint::Installed)
+                    else {
+                        unreachable!("matched above");
+                    };
+                    // The worker never waits on the writer: this join ends.
+                    let installed = match worker.join() {
+                        Ok(Ok(tmp)) => self.install_prepared(&tmp),
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => Err(OpenError::WriterLock(std::io::Error::other(
+                            "checkpoint_worker_panicked",
+                        ))),
+                    };
+                    if let Err(error) = installed {
+                        // An attempt writes the whole state: the next one
+                        // waits for as much log again.
+                        rotation.checkpoint = Checkpoint::Pending {
+                            state,
+                            retry_at: self.retry_at(rotation.sealed_len, total),
+                        };
+                        self.checkpoint_failed();
+                        return Err(error);
+                    }
+                }
+                Checkpoint::Installed => {
+                    self.promote(rotation)?;
+                    return Ok(true);
+                }
             }
-            if let Err(error) = self.write_checkpoint(state) {
-                // An attempt writes the whole state: the next one waits
-                // for as much log again.
-                *retry_at = total.saturating_add(self.checkpoint_bytes);
-                return Err(error);
-            }
-            rotation.checkpoint = Checkpoint::Installed;
         }
-        self.promote(rotation)?;
-        Ok(true)
+    }
+
+    /// Where the rotation stands, for the statistics.
+    fn rotation_phase(&self) -> u8 {
+        match self.rotation.as_ref().map(|r| &r.checkpoint) {
+            None => 0,
+            Some(Checkpoint::Pending { .. }) => 1,
+            Some(Checkpoint::Writing { .. }) => 2,
+            Some(Checkpoint::Installed) => 3,
+        }
+    }
+
+    /// When a failed attempt is made again: once the log grew by the
+    /// threshold, and at the latest when `.mlog.next` reaches its cap, so
+    /// that only an attempt that fails again or is slower than the log
+    /// makes a frame wait or be refused there.
+    fn retry_at(&self, sealed_len: u64, total: u64) -> u64 {
+        let cap = sealed_len.saturating_add(self.checkpoint_bytes.saturating_mul(2));
+        total.saturating_add(self.checkpoint_bytes).min(cap)
+    }
+
+    fn checkpoint_failed(&mut self) {
+        self.stats.failures += 1;
+        self.retry_after = Some(Instant::now() + CHECKPOINT_RETRY_AFTER);
+    }
+
+    /// Whether the frame that would end the segment appended to at
+    /// `needed_end` may be written. Under a rotation, `.mlog.next` holds at
+    /// most `2 × checkpoint_bytes` (one frame may cross the line): there the
+    /// writer completes the rotation first, waiting for the worker, which
+    /// is the backpressure of a checkpoint slower than the log; a failed
+    /// checkpoint is attempted at most once per `CHECKPOINT_RETRY_AFTER`
+    /// and the frame refused meanwhile. Disk use stays below the sealed
+    /// segment, the cap and one frame, a preallocation chunk and one image.
+    fn within_cap(&mut self, needed_end: u64) -> bool {
+        let cap = self.checkpoint_bytes.saturating_mul(2);
+        if self.wal_len < cap || needed_end <= cap {
+            return true;
+        }
+        let Some(rotation) = self.rotation.as_ref() else {
+            return true;
+        };
+        if matches!(rotation.checkpoint, Checkpoint::Pending { .. })
+            && self.retry_after.is_some_and(|at| Instant::now() < at)
+        {
+            self.stats.cap_refusals += 1;
+            return false;
+        }
+        let started = Instant::now();
+        let done = self.advance_rotation(true).is_ok();
+        let s = &mut self.stats;
+        record(
+            &mut s.cap_waits,
+            &mut s.cap_wait_us_total,
+            &mut s.cap_wait_us_max,
+            elapsed_us(started),
+        );
+        if !done {
+            self.stats.cap_refusals += 1;
+        }
+        done
+    }
+
+    /// Joins a worker still writing an image and removes the image: the
+    /// store dropped leaves the pair a crash would leave, which recovery
+    /// completes. The worker's share of the lease ends before the store's.
+    fn join_worker(&mut self) {
+        let Some(rotation) = self.rotation.as_mut() else {
+            return;
+        };
+        if !matches!(rotation.checkpoint, Checkpoint::Writing { .. }) {
+            return;
+        }
+        let Checkpoint::Writing { state, worker } =
+            std::mem::replace(&mut rotation.checkpoint, Checkpoint::Installed)
+        else {
+            unreachable!("matched above");
+        };
+        if let Ok(Ok(tmp)) = worker.join() {
+            let _ = remove_file(&tmp);
+        }
+        rotation.checkpoint = Checkpoint::Pending { state, retry_at: 0 };
     }
 
     /// Renames `.mlog.next` over `.mlog`, once the checkpoint that
@@ -1266,19 +1504,49 @@ impl LogStore {
     /// one when the log reached its threshold. The commit that brought the
     /// log here is synchronised and stays valid whatever happens here.
     fn maybe_compact(&mut self) {
-        if self.rotation.is_some() {
+        if let Some(rotation) = self.rotation.as_ref() {
+            let idle = match &rotation.checkpoint {
+                Checkpoint::Writing { worker, .. } => !worker.is_finished(),
+                _ => false,
+            };
+            if idle {
+                return;
+            }
+            let before = self.rotation_phase();
+            let started = Instant::now();
             let _ = self.advance_rotation(false);
+            if self.rotation_phase() != before {
+                let s = &mut self.stats;
+                record(
+                    &mut s.harvests,
+                    &mut s.harvest_us_total,
+                    &mut s.harvest_us_max,
+                    elapsed_us(started),
+                );
+            }
             return;
         }
         if self.wal_len < self.compact_at {
             return;
         }
-        if self.start_rotation().is_err() || self.rotation.is_none() {
+        let started = Instant::now();
+        let rotated = self.start_rotation();
+        if self.rotation.is_some() {
+            let s = &mut self.stats;
+            record(
+                &mut s.rotations,
+                &mut s.rotation_us_total,
+                &mut s.rotation_us_max,
+                elapsed_us(started),
+            );
+        }
+        if rotated.is_err() || self.rotation.is_none() {
             // A rotation that could not start waits for as much log again.
             self.compact_at = self.wal_len.saturating_add(self.checkpoint_bytes);
             return;
         }
-        let _ = self.advance_rotation(true);
+        // The worker writes the image; the writer goes on committing.
+        let _ = self.advance_rotation(false);
     }
 
     fn prepare_frame(&mut self, record_count: u16, write_body: impl FnOnce(&mut Vec<u8>)) {
@@ -1328,6 +1596,10 @@ impl LogStore {
         self.encode_buf[tag_pos..tag_pos + FOOTER_TAG_LEN].copy_from_slice(&tag);
         let frame_len = self.encode_buf.len() as u64;
         let needed_end = prev_len.saturating_add(frame_len);
+        if self.rotation.is_some() && !self.within_cap(needed_end) {
+            self.encode_buf.clear();
+            return Err(());
+        }
         #[cfg(feature = "log-write-points")]
         if let Some(hook) = self.write_hook.as_mut() {
             hook(LogWritePoint::BeforeAppend);
@@ -1485,6 +1757,12 @@ impl LogStore {
             self.maybe_compact();
         }
         Ok(replies)
+    }
+}
+
+impl Drop for LogStore {
+    fn drop(&mut self) {
+        self.join_worker();
     }
 }
 

@@ -111,6 +111,14 @@ impl StoreBackend {
     }
 
     #[cfg(feature = "bench-stats")]
+    fn log_checkpoint_stats(&self) -> Option<mqttiumd_store_volatile::log::CheckpointStats> {
+        match self {
+            Self::Log(s) => Some(s.checkpoint_stats()),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "bench-stats")]
     fn log_wal_len(&self) -> Option<u64> {
         match self {
             Self::Log(s) => Some(s.wal_len()),
@@ -1372,7 +1380,7 @@ impl WriterStart {
                 }
                 WriterTurn::Exit(result) => {
                     #[cfg(feature = "bench-stats")]
-                    writer.bench_stats.emit();
+                    writer.bench_stats.emit(writer.store.log_checkpoint_stats());
                     return result;
                 }
             }
@@ -1467,7 +1475,9 @@ struct BenchWriterStats {
     group_buckets: [u64; 9],
     apply_group_ns_total: u64,
     apply_group_ns_max: u64,
-    /// `(elapsed_ms, wal_len_before, pause_us)` whenever `LogStore` compacts inline.
+    /// `(elapsed_ms, wal_len_before, group_us)` whenever the log the store
+    /// has not superseded shrinks after a group: an inline checkpoint before
+    /// the rotation, the group that harvested a promotion since.
     checkpoints: Vec<(u64, u64, u64)>,
 }
 
@@ -1519,8 +1529,24 @@ impl BenchWriterStats {
         }
     }
 
-    fn emit(&self) {
+    fn emit(&self, log: Option<mqttiumd_store_volatile::log::CheckpointStats>) {
+        let log = log.map(|c| {
+            json!({
+                "rotations": c.rotations,
+                "rotation_us_total": c.rotation_us_total,
+                "rotation_us_max": c.rotation_us_max,
+                "harvests": c.harvests,
+                "harvest_us_total": c.harvest_us_total,
+                "harvest_us_max": c.harvest_us_max,
+                "failures": c.failures,
+                "cap_waits": c.cap_waits,
+                "cap_wait_us_total": c.cap_wait_us_total,
+                "cap_wait_us_max": c.cap_wait_us_max,
+                "cap_refusals": c.cap_refusals,
+            })
+        });
         let payload = json!({
+            "log_checkpoint": log,
             "turns": self.turns,
             "wait_returns": self.wait_returns,
             "groups": self.groups,
