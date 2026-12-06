@@ -453,3 +453,178 @@ fn direct_a_refused_resolution_does_not_fence_the_answers_that_return_its_permit
 fn threaded_a_refused_resolution_does_not_fence_the_answers_that_return_its_permit() {
     a_refused_resolution_does_not_fence_the_answers_that_return_its_permit(Mode::Threaded);
 }
+
+/// The Will of a connection lost, read from the store: its page, held back
+/// from the lanes before any step reads it (`hold_will_page`), and the
+/// Will's client.
+fn held_will_page(runtime: &mut Runtime<'_>) -> (Input, TcpStream) {
+    let (generation, client) = peer(runtime);
+    runtime
+        .connect(
+            generation,
+            will_connect(b"permit-will", SessionExpiry::OnDisconnect),
+        )
+        .unwrap();
+    assert!(
+        rounds_until(runtime, Instant::now, |r| r.session_requests.is_empty()),
+        "the Will's session did not open"
+    );
+    let cached = runtime.sessions[b"permit-will".as_slice()].clone();
+    // Its connection is lost: the end commits with the Will owed.
+    let outcome = runtime.owner.step(
+        Input::EndSessionWill {
+            connection: ConnectionKey {
+                session: cached.id,
+                generation,
+            },
+            opened_by: cached.opened_by,
+            expiry: SessionExpiry::OnDisconnect,
+            observed_at: runtime.session_now().unwrap(),
+            publish: true,
+        },
+        TurnGrant {
+            work_limit: WorkUnits::new(65536),
+        },
+    );
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    runtime.hold_will_page = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(index) = runtime
+            .held_results
+            .iter()
+            .position(|input| matches!(input, Input::WillPage { .. }))
+        {
+            return (runtime.held_results.remove(index), client);
+        }
+        assert!(Instant::now() < deadline, "the Will is never read");
+        round(runtime, Instant::now());
+        if !runtime
+            .control_inputs
+            .iter()
+            .any(|input| matches!(input, Input::DiscoverWills))
+            && runtime.will_reads.is_none()
+            && runtime.owner.lifecycle_count() == 0
+            && runtime.owner.will_discovery_owed()
+        {
+            runtime.queue(Input::DiscoverWills).unwrap();
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whether the Will read was decided: no read, no admission, no deferral.
+fn will_decided(runtime: &Runtime<'_>) -> bool {
+    let status = runtime.owner.will_status();
+    !status.reading && !status.admission_pending && status.deferred.is_none()
+}
+
+/// The Persist major: Will and session Persists share the sixteen Persist
+/// permits, and a refused Will Persist must not fence the answers that
+/// return them. In an effect box of sixteen places, the page of a Will read
+/// while no lifecycle was in flight is taken up after sixteen distinct
+/// opens whose answers are refused (`REFUSED`): they hold every Persist
+/// permit. A connection whose output queue is full then fills the box with
+/// PINGRESPs until its next PINGREQ is refused for an effect slot. The
+/// refusals of the answers end: each needs places for its session change,
+/// which only the PINGRESPs hold. Then only the wire capacity is released:
+/// every open must be answered by its CONNACK and the Will decided.
+fn a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(mode: Mode) {
+    with_mode(mode, |runtime| {
+        let renewed = runtime.owner.renew_box(
+            &mut runtime._authority,
+            NonZeroUsize::new(16).unwrap(),
+            NonZeroU32::new(65_536).unwrap(),
+        );
+        assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
+        let (wire, _wire_client) = connected(runtime, b"wire-peer");
+        let (page, _will_client) = held_will_page(runtime);
+        runtime.force_result_slots = Some(refused_result);
+        REFUSED.with(|r| r.set(true));
+        let mut clients = Vec::new();
+        for index in 0..16 {
+            let (generation, client) = peer(runtime);
+            runtime
+                .connect(
+                    generation,
+                    connect_packet(format!("persist-{index}").as_bytes()),
+                )
+                .unwrap();
+            clients.push(client);
+        }
+        let retained = rounds_until(runtime, Instant::now, |r| r.control_answers() >= 16);
+        let persist_free = runtime
+            .reply_pools
+            .free(crate::writer::permits::Pool::Persist);
+        // The Will's page is taken up behind the sixteen opens.
+        runtime.inputs.push_back(page);
+        round(runtime, Instant::now());
+        let io = &runtime.peers[&wire].io;
+        io.hold_output(true);
+        while io.try_send_outgoing(unreported()).is_ok() {}
+        let mut pings = 0;
+        while runtime.deferred_inputs.is_empty() && pings < 64 {
+            runtime.packet(wire, 0xc0, Vec::new()).unwrap();
+            round(runtime, Instant::now());
+            pings += 1;
+        }
+        let filled = !runtime.deferred_inputs.is_empty();
+        REFUSED.with(|r| r.set(false));
+        runtime.force_result_slots = None;
+        for _ in 0..16 {
+            round(runtime, Instant::now());
+        }
+        let held = runtime.session_requests.len();
+        // Only the wire capacity is released.
+        runtime.peers[&wire].io.hold_output(false);
+        let done = rounds_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && will_decided(r)
+        });
+        let report = format!(
+            "{mode:?}: {} opens unanswered, Will {:?}, {} effects in the box, Will Persists in it {}, Persist permits free {}, answers retained {}",
+            runtime.session_requests.len(),
+            runtime.owner.will_status(),
+            runtime.owner.outbox().len(),
+            runtime
+                .owner
+                .outbox()
+                .pending()
+                .filter(|effect| matches!(effect.effect(), Effect::Persist { command } if matches!(command.recipe.get(), Recipe::WillPublication(_))))
+                .count(),
+            runtime
+                .reply_pools
+                .free(crate::writer::permits::Pool::Persist),
+            runtime.control_answers(),
+        );
+        assert!(
+            retained,
+            "{mode:?}: the sixteen open answers were not retained"
+        );
+        assert_eq!(
+            persist_free, 0,
+            "{mode:?}: the Persist permits were not all held"
+        );
+        assert!(filled, "{mode:?}: the PINGRESPs did not fill the box");
+        assert!(
+            held > 0,
+            "{mode:?}: the opens went through before the release"
+        );
+        assert!(done, "{report}");
+        for client in &mut clients {
+            assert_eq!(served_frame(runtime, client).0, 0x20, "{mode:?}: CONNACK");
+        }
+    });
+}
+
+#[test]
+fn direct_a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit() {
+    a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit() {
+    a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(Mode::Threaded);
+}

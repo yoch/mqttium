@@ -318,6 +318,8 @@ fn with_runtime_at(
         #[cfg(test)]
         hold_receipts_collected: false,
         #[cfg(test)]
+        hold_will_page: false,
+        #[cfg(test)]
         force_result_slots: None,
         #[cfg(test)]
         force_work_capacity: None,
@@ -10962,6 +10964,8 @@ fn direct_runtime<'a>(
         hold_delivery_started: false,
         #[cfg(test)]
         hold_receipts_collected: false,
+        #[cfg(test)]
+        hold_will_page: false,
         #[cfg(test)]
         force_result_slots: None,
         #[cfg(test)]

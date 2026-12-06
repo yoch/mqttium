@@ -1289,6 +1289,10 @@ struct Runtime<'a> {
     /// outstanding.
     #[cfg(test)]
     hold_receipts_collected: bool,
+    /// A test holds the next Will page back from the lanes
+    /// (`held_results`): the read stays outstanding in the owner.
+    #[cfg(test)]
+    hold_will_page: bool,
     #[cfg(test)]
     held_results: Vec<Input>,
     /// Test-only switch: the queued variant of the differential harness.
@@ -4415,6 +4419,12 @@ impl Runtime<'_> {
                 #[cfg(test)]
                 if self.hold_receipts_collected && matches!(input, Input::ReceiptsCollected { .. })
                 {
+                    self.held_results.push(input_slot.take().expect("selected"));
+                    continue;
+                }
+                #[cfg(test)]
+                if self.hold_will_page && matches!(input, Input::WillPage { .. }) {
+                    self.hold_will_page = false;
                     self.held_results.push(input_slot.take().expect("selected"));
                     continue;
                 }
