@@ -22,9 +22,17 @@ pub(crate) fn now() -> Instant {
 /// thread when one is frozen, the real one otherwise.
 #[cfg(test)]
 pub(crate) fn now() -> Instant {
+    READS.with(|reads| reads.set(reads.get() + 1));
     VIRTUAL
         .with(std::cell::Cell::get)
         .unwrap_or_else(Instant::now)
+}
+
+/// The readings of this clock made on this thread so far, frozen or not
+/// (tests: what a pass of the coordinator reads).
+#[cfg(test)]
+pub(crate) fn reads() -> u64 {
+    READS.with(std::cell::Cell::get)
 }
 
 /// The time since `earlier` on this clock, zero if `earlier` is later:
@@ -45,6 +53,8 @@ pub(crate) fn frozen() -> bool {
 thread_local! {
     /// The frozen instant of this thread, if a test froze one.
     static VIRTUAL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// The readings of `now` on this thread.
+    static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The clock of this thread frozen at a virtual instant until the guard is

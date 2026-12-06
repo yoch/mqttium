@@ -1,9 +1,35 @@
 //! What the coordinator pays on every pass although nothing changed: the
-//! connections the end of a pass looks up to arm their deadlines, the
+//! places the end of a pass walks to arm the connections' deadlines, the
 //! wake-ups the entries of closed connections cause, and the clock
 //! readings of a pass. Each is counted on the real runtime.
 use super::*;
 use crate::runtime::peer_deadlines::PeerDeadline;
+use crate::session_time::{SessionClock, TimeError};
+use mqttiumd_store_api::SessionClockReading;
+
+thread_local! {
+    /// The readings of the session clock made on this thread.
+    static SESSION_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The system session clock, its readings counted per thread.
+struct Counted(crate::session_time::SystemClock);
+
+impl SessionClock for Counted {
+    fn read(&self) -> Result<SessionClockReading, TimeError> {
+        SESSION_READS.with(|reads| reads.set(reads.get() + 1));
+        self.0.read()
+    }
+    fn origin_status(&self) -> &'static str {
+        self.0.origin_status()
+    }
+    fn fixed_domain(&self) -> Option<[u8; 32]> {
+        self.0.fixed_domain()
+    }
+    fn reads_boottime(&self) -> bool {
+        self.0.reads_boottime()
+    }
+}
 
 /// An established connection of MQTT 5.0 with this Keep Alive.
 fn established(
@@ -218,5 +244,65 @@ fn closed_connections_cause_no_wake_up_at_their_old_deadlines() {
         );
         assert_eq!(runtime.peer_deadlines.earliest(), expected);
         assert!(runtime.peers.contains_key(&live));
+    });
+}
+
+/// The clock readings of the coordinator's pass, the wait it chooses
+/// included, beyond the one the served loop makes for it: none, for a
+/// pass that takes one QoS 1 PUBLISH as for an idle pass.
+#[test]
+fn a_pass_reads_no_clock_beyond_its_own_reading() {
+    let clock: Arc<dyn SessionClock> =
+        Arc::new(Counted(crate::session_time::SystemClock::new().unwrap()));
+    with_runtime_clock(128, clock, |runtime, _| {
+        let (generation, mut socket) = established(runtime, b"clock-reads", 60);
+        for _ in 0..5 {
+            runtime.turn_at(crate::mono::now()).unwrap();
+        }
+        // One pass as the served loop makes it, the loop's own reading
+        // excluded: the pass and the wait it chooses.
+        let pass = |runtime: &mut Runtime<'_>| {
+            let now = Instant::now();
+            let mono = crate::mono::reads();
+            let session = SESSION_READS.with(std::cell::Cell::get);
+            let before = runtime.progress;
+            runtime.turn_at(now).unwrap();
+            let _ = runtime.wait_until(now);
+            (
+                runtime.progress != before,
+                crate::mono::reads() - mono,
+                SESSION_READS.with(std::cell::Cell::get) - session,
+            )
+        };
+        let idle = pass(runtime);
+        assert!(!idle.0, "the idle pass made progress");
+        let ingress = runtime.peers[&generation].ingress;
+        socket.write_all(&[0x32, 7]).unwrap();
+        socket.write_all(&publish_body(1)).unwrap();
+        framed(runtime, generation);
+        let publish = pass(runtime);
+        assert!(
+            runtime.peers[&generation].ingress > ingress,
+            "the pass did not take the PUBLISH"
+        );
+        let mono = crate::mono::reads();
+        let (passes, first) = passes_until_frame(runtime, &mut socket);
+        assert_eq!(first, 0x40, "PUBACK");
+        let after = crate::mono::reads() - mono;
+        eprintln!(
+            "clock readings in a pass (coordinator clock, session clock): \
+             idle {:?}, one QoS 1 PUBLISH {:?}; coordinator clock over the {passes} \
+             passes to its PUBACK: {after}",
+            (idle.1, idle.2),
+            (publish.1, publish.2)
+        );
+        // The session clock is read by every drain of a test build, for
+        // the message clock (`Runtime::refresh_message_clock`); a product
+        // build reads it only when that clock is owed.
+        assert_eq!(idle.1, 0, "an idle pass reads the coordinator's clock");
+        assert_eq!(
+            publish.1, 0,
+            "a pass that takes one QoS 1 PUBLISH reads the coordinator's clock"
+        );
     });
 }
