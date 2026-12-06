@@ -611,11 +611,13 @@ fn until_open_committed(
 
 /// Services preflight `WillBarrier` control replies so queued opens submit
 /// their `Persist` commands, while intercepting and holding `Lifecycle`
-/// replies in `held` without delivering them to the runtime.
+/// replies in `held` without delivering them to the runtime. A reply held
+/// is withheld: its permit returns at once, as the writer returns that of
+/// an answer it withholds, and a relay of it later is a copy without one.
 fn drain_barriers_holding_lifecycle(runtime: &mut Runtime<'_>, held: &mut Vec<ControlResponse>) {
     while let Ok(response) = runtime.writer.threaded_mut().control_receiver.try_recv() {
         match response {
-            ControlResponse::Lifecycle { .. } => held.push(response),
+            ControlResponse::Lifecycle { .. } => held.push(response.clone()),
             other => runtime.apply_control_response(other).unwrap(),
         }
     }
@@ -689,8 +691,11 @@ fn sixteen_lost_open_replies_still_reconcile_and_admit_a_seventeenth_open() {
 
         // The 16 dropped Persist replies arrive late: each reaches the owner,
         // agrees with what its resolution established, and changes nothing.
+        // Withheld, they carry no permit: each takes the bounded duplicate
+        // pool until the owner has absorbed it.
         for reply in lost_replies {
             relay_control_reply(runtime, reply);
+            runtime.drain_inputs().unwrap();
         }
         until_timed(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
@@ -1461,6 +1466,7 @@ fn a_late_resolution_contradicting_a_committed_open_stops_the_owner() {
             effect: probe,
             operation: probed,
             reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+            ..
         } = next_held_answer(runtime, &mut held)
         else {
             panic!("the resolution answers from the receipt");
@@ -1482,6 +1488,7 @@ fn a_late_resolution_contradicting_a_committed_open_stops_the_owner() {
                 reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
                     mqttiumd_contract::outcome::RejectReason::Fenced,
                 )),
+                permit: crate::writer::ReplyPermit::none(),
             },
         )
         .and_then(|()| runtime.drain_inputs())
@@ -2018,6 +2025,7 @@ fn a_resolution_answered_across_shutdown_reaches_the_owner() {
                 effect: persisted,
                 operation: detach,
                 reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+                ..
             } = answer.clone()
             else {
                 panic!("the authentic committed detach");
@@ -2071,7 +2079,10 @@ fn a_resolution_answered_across_shutdown_reaches_the_owner() {
                         while let Ok(response) = original.try_recv() {
                             let response = match response {
                                 ControlResponse::Lifecycle {
-                                    effect, operation, ..
+                                    effect,
+                                    operation,
+                                    permit,
+                                    ..
                                 } if operation == detach && effect != persisted => {
                                     ControlResponse::Lifecycle {
                                         effect,
@@ -2079,6 +2090,7 @@ fn a_resolution_answered_across_shutdown_reaches_the_owner() {
                                         reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
                                             mqttiumd_contract::outcome::RejectReason::Fenced,
                                         )),
+                                        permit,
                                     }
                                 }
                                 other => other,

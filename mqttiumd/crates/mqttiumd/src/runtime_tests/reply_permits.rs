@@ -8,8 +8,8 @@
 //! lifecycle results is a forced refusal for result slots
 //! (`force_result_slots`), as a result that needs a control receipt is
 //! refused while they are all taken.
-use super::*;
 use super::settled_wait::with_settling_store;
+use super::*;
 use std::cell::Cell;
 
 thread_local! {
@@ -94,9 +94,13 @@ fn outstanding_collection(runtime: &mut Runtime<'_>) -> usize {
     runtime.owner.receipt_status().expect("receipts are kept").1
 }
 
-/// The answers a test held, dropped: lost.
+/// The answers a test held, dropped: lost, their permits returned.
 fn drop_held_answers(runtime: &mut Runtime<'_>) {
-    runtime.held_results.clear();
+    for held in std::mem::take(&mut runtime.held_results) {
+        if let Input::StoreResult { effect, .. } | Input::ReceiptsCollected { effect, .. } = held {
+            runtime.dispose_answer(effect);
+        }
+    }
 }
 
 /// The answers held so far lost, the next retry of the outstanding
@@ -108,7 +112,11 @@ fn collection_applied(runtime: &mut Runtime<'_>, span: usize) -> bool {
     rounds_until(
         runtime,
         || Instant::now() + Duration::from_secs(11),
-        |r| r.owner.receipt_status().is_some_and(|(_, now, _)| now < span),
+        |r| {
+            r.owner
+                .receipt_status()
+                .is_some_and(|(_, now, _)| now < span)
+        },
     )
 }
 
@@ -225,7 +233,16 @@ fn threaded_retained_answers_never_exceed_the_reserved_pools() {
 /// resolution its deadline asks for, and its session opens.
 fn a_lost_persist_is_recovered_by_resolution(mode: Mode) {
     with_mode(mode, |runtime| {
-        let _clients = released_by_a_real_collection(runtime, mode);
+        let clients = released_by_a_real_collection(runtime, mode);
+        // The opens' connections end: a place for one more.
+        drop(clients);
+        let ended = rounds_until(runtime, Instant::now, |r| {
+            r.peers.len() <= 1 && r.session_requests.is_empty()
+        });
+        assert!(
+            ended,
+            "{mode:?}: the released opens' connections did not end"
+        );
         let client_id = format!("lost-open-{mode:?}-{:?}", thread::current().id());
         crate::writer::LOST_OPEN_ANSWERS
             .lock()
@@ -245,7 +262,13 @@ fn a_lost_persist_is_recovered_by_resolution(mode: Mode) {
             .unwrap()
             .iter()
             .any(|marked| marked.as_slice() == client_id.as_bytes());
-        assert!(lost, "{mode:?}: the open's answer was not lost");
+        assert!(
+            lost,
+            "{mode:?}: the open's answer was not lost; opened {opened}, requests {:?}, outbox {}, permits {:?}",
+            runtime.session_requests.len(),
+            runtime.owner.outbox().len(),
+            crate::writer::permits::Pool::ALL.map(|pool| runtime.reply_pools.free(pool)),
+        );
         assert!(opened, "{mode:?}: the lost open was not recovered");
         assert_eq!(read_frame(&mut client).0, 0x20, "{mode:?}: CONNACK");
     });
@@ -272,6 +295,10 @@ fn a_late_answer_crossing_shutdown_is_disposed_of(mode: Mode) {
         let stopped = runtime.shutdown_sessions(Duration::from_secs(10));
         assert!(stopped.is_ok(), "{mode:?}: shutdown {stopped:?}");
         assert_eq!(runtime.control_answers(), 0, "{mode:?}: answers left");
+        assert!(
+            runtime.reply_permits_all_free(),
+            "{mode:?}: reply permits held after shutdown"
+        );
     });
 }
 
@@ -315,6 +342,7 @@ fn a_collection_behind_thirty_two_injected_copies_is_applied() {
                 effect,
                 operation,
                 reply,
+                permit: crate::writer::ReplyPermit::none(),
             });
         }
         let applied = collection_applied(runtime, span);

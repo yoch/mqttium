@@ -1290,14 +1290,17 @@ fn lifecycle_open(boot: &Boot, seq: u64, client: &[u8]) -> ControlRequest {
         .unwrap(),
         payload: None,
     };
-    ControlRequest::Lifecycle(OwnedEffect::new(
-        EffectId {
-            epoch,
-            owner,
-            sequence: EffectSeq::new(seq),
-        },
-        Effect::Persist { command },
-    ))
+    ControlRequest::Lifecycle(
+        OwnedEffect::new(
+            EffectId {
+                epoch,
+                owner,
+                sequence: EffectSeq::new(seq),
+            },
+            Effect::Persist { command },
+        ),
+        crate::writer::ReplyPermit::none(),
+    )
 }
 
 /// A pass that stops on its control budget with a request still queued

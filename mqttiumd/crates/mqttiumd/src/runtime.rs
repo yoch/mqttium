@@ -67,11 +67,6 @@ const OUTGOING_BINDINGS: usize = 128;
 /// Maximum concurrent distinct non-destructive session openings in flight on
 /// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
 const LIFECYCLE_IN_FLIGHT: usize = 16;
-/// The answers of the store (lifecycle and Will results, receipt
-/// collections) the control lane retains, tried or not: refused ones wait
-/// there for a release, and those read beyond them wait in the store's lane
-/// (`Runtime::writer_results`).
-const CONTROL_ANSWERS: usize = crate::writer::CONTROL_QUEUE;
 /// Reserved recovery capacity on the control lane for lifecycle
 /// `ResolveAndFence` probes, matching the core's `PROMPT_OPEN_RESOLUTIONS`
 /// ceiling: unanswered `Persist` attempts can never starve reconciliation, and
@@ -1314,6 +1309,14 @@ struct Runtime<'a> {
     /// correlation: every lifecycle answer goes to the owner, which judges
     /// it against the effects it retains (ADR 0071).
     lifecycle_inflight: BTreeMap<EffectId, OperationId>,
+    /// The room reserved for the answers of the control lane
+    /// (`crate::writer::permits`): a permit is taken before a lifecycle,
+    /// Will or collection request is accepted and returns once its answer's
+    /// input is disposed of.
+    reply_pools: Arc<crate::writer::permits::ReplyPools>,
+    /// The permits of the answers queued as inputs, by effect, each
+    /// returned at its input's disposition.
+    answer_permits: Vec<(EffectId, crate::writer::ReplyPermit)>,
     /// `ControlResponse::Barrier` answers received (shutdown only).
     control_barriers_answered: u64,
     scratch_lifecycle_ops: Vec<OperationId>,
@@ -2019,12 +2022,146 @@ impl Runtime<'_> {
     /// never keep that answer out. They are bounded by their producers
     /// (one maintenance, one Will discovery, the lifecycle requests in
     /// flight, one collection, the timers).
+    ///
+    /// The answers of the store are not counted: each holds the room its
+    /// permit reserved (`answer_permits`).
     fn control_room(&self) -> usize {
-        crate::writer::CONTROL_QUEUE.saturating_sub(self.control_inputs.untried())
+        let untried = self
+            .control_inputs
+            .iter()
+            .take(self.control_inputs.untried())
+            .filter(|input| !Self::control_answer(input))
+            .count();
+        crate::writer::CONTROL_QUEUE.saturating_sub(untried)
+    }
+
+    /// Whether `input` of the control lane is an answer of the store.
+    fn control_answer(input: &Input) -> bool {
+        matches!(
+            input,
+            Input::StoreResult { .. } | Input::ReceiptsCollected { .. }
+        )
+    }
+
+    /// Queues an answer of the store in the control lane with its permit.
+    /// An answer read without one is a repetition (only a test or a
+    /// duplication hook makes one): identical to an answer the lane holds,
+    /// it is discarded, that one reaching the owner; otherwise it takes a
+    /// permit of the bounded duplicate pool, and the run stops when none is
+    /// left rather than stop reading the lane or grow it without bound.
+    fn retain_answer(
+        &mut self,
+        input: Input,
+        mut permit: crate::writer::ReplyPermit,
+    ) -> Result<(), Failure> {
+        let effect = match &input {
+            Input::StoreResult { effect, .. } | Input::ReceiptsCollected { effect, .. } => *effect,
+            _ => unreachable!("an answer of the store"),
+        };
+        if permit.pool().is_none() {
+            if self.control_inputs.iter().any(|queued| *queued == input) {
+                return Ok(());
+            }
+            permit = self
+                .reply_pools
+                .take(crate::writer::permits::Pool::Duplicate, None)
+                .ok_or_else(|| Failure::plain("control_duplicate_budget"))?;
+        }
+        permit.advance(crate::writer::permits::Stage::Input);
+        self.control_inputs.push_back(input);
+        self.answer_permits.push((effect, permit));
+        Ok(())
+    }
+
+    /// The disposition of the answer of `effect` (applied, absorbed or
+    /// discarded): one of its permits returns, a duplicate's first.
+    fn dispose_answer(&mut self, effect: EffectId) {
+        let mut found = None;
+        for (index, (id, permit)) in self.answer_permits.iter().enumerate() {
+            if *id == effect {
+                let duplicate = permit.pool() == Some(crate::writer::permits::Pool::Duplicate);
+                if found.is_none() || duplicate {
+                    found = Some(index);
+                }
+                if duplicate {
+                    break;
+                }
+            }
+        }
+        if let Some(index) = found {
+            drop(self.answer_permits.swap_remove(index));
+        }
+    }
+
+    /// The conservation of the reply permits, checked at a read, a refusal,
+    /// a retry and a disposition: per pool, the permits free, in requests,
+    /// in answers and held by inputs make its total; the inputs' permits
+    /// are those of `answer_permits`, and each names an answer still queued
+    /// (control or ordinary lane, or held by a test). Tests.
+    #[cfg(test)]
+    pub(super) fn check_reply_permits(&self, at: &str) {
+        use crate::writer::permits::{Pool, Stage};
+        let pools = &self.reply_pools;
+        for pool in Pool::ALL {
+            let (free, requests, replies, inputs) = (
+                pools.free(pool),
+                pools.held(pool, Stage::Request),
+                pools.held(pool, Stage::Reply),
+                pools.held(pool, Stage::Input),
+            );
+            assert_eq!(
+                free + requests + replies + inputs,
+                pool.total(),
+                "{at}: {pool:?} permits: {free} free, {requests} in requests, {replies} in answers, {inputs} held by inputs"
+            );
+            let listed = self
+                .answer_permits
+                .iter()
+                .filter(|(_, permit)| permit.pool() == Some(pool))
+                .count();
+            assert_eq!(
+                listed, inputs,
+                "{at}: {pool:?} permits held by inputs: {inputs}, listed {listed}"
+            );
+        }
+        let answer_of = |input: &Input| match input {
+            Input::StoreResult { effect, .. } | Input::ReceiptsCollected { effect, .. } => {
+                Some(*effect)
+            }
+            _ => None,
+        };
+        for (effect, _) in &self.answer_permits {
+            let held = self
+                .answer_permits
+                .iter()
+                .filter(|(id, _)| id == effect)
+                .count();
+            let queued = self
+                .control_inputs
+                .iter()
+                .chain(self.inputs.all())
+                .chain(self.held_results.iter())
+                .filter(|input| answer_of(input) == Some(*effect))
+                .count();
+            assert!(
+                queued >= held,
+                "{at}: {held} permits for the answer of {effect:?}, {queued} queued"
+            );
+        }
+    }
+
+    /// Every reply permit is free: the coordinator holds no answer and the
+    /// writer none it was asked for. Tests.
+    #[cfg(test)]
+    pub(super) fn reply_permits_all_free(&self) -> bool {
+        crate::writer::permits::Pool::ALL
+            .iter()
+            .all(|pool| self.reply_pools.free(*pool) == pool.total())
     }
 
     /// The answers of the store (lifecycle and Will results, receipt
-    /// collections) the control lane holds, tried or not.
+    /// collections) the control lane holds, tried or not. Tests.
+    #[cfg(test)]
     fn control_answers(&self) -> usize {
         self.control_inputs
             .iter()
@@ -3668,6 +3805,13 @@ impl Runtime<'_> {
                 }
             }
             if complete && barrier_holds {
+                // Every answer to a request before the barrier was read and
+                // its input disposed of: every reply permit is back.
+                #[cfg(test)]
+                assert!(
+                    self.reply_permits_all_free(),
+                    "reply permits held at a completed shutdown"
+                );
                 self.events
                     .emit(
                         "session_shutdown_completed",
@@ -4173,7 +4317,12 @@ impl Runtime<'_> {
         // once in it: one handed back for want of capacity waits for the
         // next round, and the lanes behind it, which may hold the fact that
         // releases it, have their turn.
-        let mut control_budget = self.control_inputs.len().min(crate::writer::CONTROL_QUEUE);
+        let mut control_budget = self.control_inputs.len();
+        #[cfg(test)]
+        if !self.answer_permits.is_empty() {
+            // Every answer queued is tried again in this drain.
+            self.check_reply_permits("retry");
+        }
         // The writer's mode is fixed for the run: read once per pass.
         let direct_writer = self.writer.is_direct();
         // So is the event level: without the record, a step only marks the
@@ -4352,6 +4501,21 @@ impl Runtime<'_> {
                 #[cfg(feature = "model-trace")]
                 let takeover_input = self.takeover_input(input);
                 let mut finish: Option<(OperationId, DeliveryId)> = None;
+                // An answer of the store holding a reply permit, returned at
+                // the input's disposition.
+                let answer_effect = if self.answer_permits.is_empty() {
+                    None
+                } else {
+                    match &*input {
+                        Input::StoreResult { effect, .. }
+                        | Input::ReceiptsCollected { effect, .. }
+                            if self.answer_permits.iter().any(|(id, _)| id == effect) =>
+                        {
+                            Some(*effect)
+                        }
+                        _ => None,
+                    }
+                };
                 let mut wakes_business = false;
                 let mut collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)> =
                     None;
@@ -4804,6 +4968,7 @@ impl Runtime<'_> {
                         inflight: &mut self.inflight,
                         inflight_route_ops: &mut self.inflight_route_ops,
                         lifecycle_inflight: &mut self.lifecycle_inflight,
+                        reply_pools: &self.reply_pools,
                         lifecycle_ops: &[],
                         outbox_lifecycle_resolves: &mut self.outbox_lifecycle_resolves,
                         will_operation: None,
@@ -4885,6 +5050,11 @@ impl Runtime<'_> {
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
+                        if let Some(effect) = answer_effect {
+                            self.dispose_answer(effect);
+                            #[cfg(test)]
+                            self.check_reply_permits("disposition");
+                        }
                         #[cfg(feature = "model-trace")]
                         crate::model_trace::emit(|| trace_owner_result(&self.owner, traced_result));
                         #[cfg(feature = "model-trace")]
@@ -4995,6 +5165,10 @@ impl Runtime<'_> {
                             }
                         }
                         self.requeue_needing_capacity(input, need, business, from_retry)?;
+                        #[cfg(test)]
+                        if answer_effect.is_some() {
+                            self.check_reply_permits("refusal");
+                        }
                     }
                     mqttiumd_core::owner::StepResult::Exhausted { .. } => {
                         return Err(Failure::plain("core_exhausted"));
@@ -5168,7 +5342,7 @@ impl Runtime<'_> {
                 clock_read = true;
                 self.refresh_message_clock()?;
             }
-            control_budget = self.control_inputs.len().min(crate::writer::CONTROL_QUEUE);
+            control_budget = self.control_inputs.len();
             expiry_turn = self.message_expiry_input.is_some();
             closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
             terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
@@ -5893,6 +6067,7 @@ impl Runtime<'_> {
             inflight: &mut self.inflight,
             inflight_route_ops: &mut self.inflight_route_ops,
             lifecycle_inflight: &mut self.lifecycle_inflight,
+            reply_pools: &self.reply_pools,
             lifecycle_ops: &self.scratch_lifecycle_ops,
             outbox_lifecycle_resolves: &mut self.outbox_lifecycle_resolves,
             will_operation: will_op,
@@ -6080,15 +6255,23 @@ impl Runtime<'_> {
                 effect,
                 collection,
                 result,
+                permit,
             } => {
                 let reply = result?;
                 if self.owner.collection_reply_is_live(effect, collection) {
-                    self.queue(Input::ReceiptsCollected {
-                        effect,
-                        collection,
-                        reply,
-                    })?;
+                    // Its room is its permit: queued whatever the lane
+                    // holds, and selected in the round.
+                    self.retain_answer(
+                        Input::ReceiptsCollected {
+                            effect,
+                            collection,
+                            reply,
+                        },
+                        permit,
+                    )?;
                 } else {
+                    // Discarded: its permit returns here.
+                    drop(permit);
                     self.events
                         .emit(
                             "receipt_collection_result_ignored",
@@ -6104,14 +6287,14 @@ impl Runtime<'_> {
                 effect,
                 operation,
                 reply,
+                permit,
             } => {
                 #[cfg(test)]
                 let reply = undecided_lifecycle_as_refused(reply);
                 // Admission credit only: the owner, not the runtime, decides
                 // whether an answer is current, late, a repetition or a
                 // contradiction, so every answer reaches it. Each response
-                // adds at most one input: `writer_results` takes no more
-                // responses than the control input lane has room for.
+                // adds at most one input, in the room its permit holds.
                 if let Some(credited) = self.lifecycle_inflight.get(&effect).copied() {
                     if credited != operation {
                         return Err(Failure::plain("lifecycle_result_correlation"));
@@ -6126,14 +6309,14 @@ impl Runtime<'_> {
                     self.lifecycle_inflight
                         .retain(|_, credited| *credited != operation);
                 }
-                if self.control_room() == 0 {
-                    return Err(Failure::plain("core_control_input_budget"));
-                }
-                self.control_inputs.push_back(Input::StoreResult {
-                    effect,
-                    operation,
-                    reply,
-                });
+                self.retain_answer(
+                    Input::StoreResult {
+                        effect,
+                        operation,
+                        reply,
+                    },
+                    permit,
+                )?;
             }
             ControlResponse::MessageExpiryUnknown { now, after } => {
                 if self.message_expiry_request != Some((now, after)) {
@@ -6235,23 +6418,15 @@ impl Runtime<'_> {
     }
 
     fn writer_results(&mut self) -> Result<(), Failure> {
-        // Replies have their own reserved capacity. The owner retains bounded
-        // attempt correlation; no adapter history or second retry loop exists.
-        // Each answer adds at most one control input, and is read only while
-        // the lane has room for it at that read: the first one queued makes
-        // the refused inputs untried again, which may spend the room. The
-        // answers retained in the lane, tried or not, are at most
-        // `CONTROL_ANSWERS`: their credit returns when they are read, not
-        // when they are stepped, so nothing else bounds them. Beyond it they
-        // wait in the store's lane, and the lane holds at most
-        // `CONTROL_QUEUE` untried inputs plus refused ones of which at most
-        // `CONTROL_ANSWERS` are answers.
-        let mut answers = self.control_answers();
+        // Every answer that becomes a control input carries the permit its
+        // request reserved before it was accepted (`crate::writer::permits`):
+        // its room is reserved, and the answers are read as they come,
+        // whatever the lane holds. The answer that releases refused inputs
+        // (a receipt collection, a resolution) is never left unread behind
+        // them. The administrative answers add no control input. The owner
+        // retains bounded attempt correlation; no adapter history or second
+        // retry loop exists. A budget per call only: another pass reads on.
         for _ in 0..crate::writer::CONTROL_QUEUE {
-            if self.control_room() == 0 || answers >= CONTROL_ANSWERS {
-                break;
-            }
-            let queued = self.control_inputs.len();
             let response = match self.writer.try_recv_control() {
                 Ok(reply) => {
                     self.progress = self.progress.wrapping_add(1);
@@ -6263,8 +6438,9 @@ impl Runtime<'_> {
                 }
             };
             self.apply_control_response(response)?;
-            answers += self.control_inputs.len().saturating_sub(queued);
         }
+        #[cfg(test)]
+        self.check_reply_permits("read");
         let writer_budget = if self.inputs.total() == 0 {
             WRITER_INPUTS
         } else {
@@ -9400,6 +9576,7 @@ struct Sink<'a, 'b> {
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
     inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
     lifecycle_inflight: &'a mut BTreeMap<EffectId, OperationId>,
+    reply_pools: &'a Arc<crate::writer::permits::ReplyPools>,
     lifecycle_ops: &'a [OperationId],
     outbox_lifecycle_resolves: &'a mut BTreeSet<EffectId>,
     will_operation: Option<OperationId>,

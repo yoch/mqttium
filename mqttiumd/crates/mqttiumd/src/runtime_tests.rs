@@ -335,6 +335,8 @@ fn with_runtime_at(
         inflight: ScopedSeqMap::new(),
         inflight_route_ops: ScopedSeqMap::new(),
         lifecycle_inflight: BTreeMap::new(),
+        reply_pools: crate::writer::permits::ReplyPools::new(),
+        answer_permits: Vec::new(),
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),
         control_barriers_answered: 0,
@@ -8685,6 +8687,7 @@ fn out_of_order_undispatched_session_changes_are_both_applied_not_marked_stale()
                 effect,
                 operation,
                 reply,
+                ..
             } = resp
             {
                 replies.insert(operation.sequence().get(), (effect, operation, reply));
@@ -8790,6 +8793,7 @@ fn out_of_order_undispatched_session_changes_are_both_applied_not_marked_stale()
                 effect: eff_c,
                 operation: op_c,
                 reply: rep_c,
+                permit: crate::writer::ReplyPermit::none(),
             })
             .unwrap();
         until(runtime, |r| {
@@ -10963,6 +10967,8 @@ fn direct_runtime<'a>(
         inflight: ScopedSeqMap::new(),
         inflight_route_ops: ScopedSeqMap::new(),
         lifecycle_inflight: BTreeMap::new(),
+        reply_pools: crate::writer::permits::ReplyPools::new(),
+        answer_permits: Vec::new(),
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),
         control_barriers_answered: 0,

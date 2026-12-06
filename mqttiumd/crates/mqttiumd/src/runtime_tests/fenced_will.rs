@@ -201,10 +201,10 @@ fn a_fenced_will_publication_is_published_once_before_any_restart() {
                 .writer
                 .threaded_mut()
                 .control_sender
-                .send(ControlRequest::Lifecycle(OwnedEffect::new(
-                    effect,
-                    Effect::ResolveAndFence { operation },
-                )))
+                .send(ControlRequest::Lifecycle(
+                    OwnedEffect::new(effect, Effect::ResolveAndFence { operation }),
+                    crate::writer::ReplyPermit::none(),
+                ))
                 .unwrap();
             let ControlResponse::Lifecycle { reply, .. } = next_control_reply(runtime) else {
                 panic!("actual writer fence result")

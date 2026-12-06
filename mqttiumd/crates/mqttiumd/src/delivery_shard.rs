@@ -2374,6 +2374,7 @@ impl DeliveryShardWorker {
                     effect,
                     collection,
                     result,
+                    ..
                 }) => {
                     self.progress = self.progress.wrapping_add(1);
                     let reply = result?;
@@ -4108,6 +4109,8 @@ impl EffectSink for ShardSink<'_> {
                 match self.store.control_sender.try_send(ControlRequest::Collect {
                     effect: id,
                     collection,
+                    // The shard reads every answer of its lane as it comes.
+                    permit: crate::writer::ReplyPermit::none(),
                 }) {
                     Ok(()) => {
                         let _ = effect.into_parts();

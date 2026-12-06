@@ -33,6 +33,10 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub(crate) mod permits;
+pub use permits::ReplyPermit;
+use permits::Stage;
+
 /// Storage durability profile chosen explicitly by the operator (ADR 0052,
 /// ARC-020, DUR-001, DUR-002). Defaults to `Durable`; never degrades silently.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -688,13 +692,17 @@ pub enum ControlRequest {
         expected: SessionClockAnchor,
         reading: SessionClockReading,
     },
-    Lifecycle(OwnedEffect),
+    /// A lifecycle or Will command or resolution, with the permit
+    /// reserved for its answer, which the answer carries.
+    Lifecycle(OwnedEffect, ReplyPermit),
     /// Answered in the order of the control lane and touching no store:
     /// its answer follows every answer to a request queued before it.
     Barrier,
     Collect {
         effect: EffectId,
         collection: ReceiptCollection,
+        /// Reserved for the answer, which carries it.
+        permit: ReplyPermit,
     },
     Closed(ClosedReceiptCollection),
 }
@@ -722,6 +730,8 @@ pub enum ControlResponse {
         effect: EffectId,
         operation: OperationId,
         reply: StoreReply,
+        /// The request's permit: a copy of the answer carries none.
+        permit: ReplyPermit,
     },
     Failed(Failure),
     Barrier,
@@ -729,6 +739,8 @@ pub enum ControlResponse {
         effect: EffectId,
         collection: ReceiptCollection,
         result: Result<ReceiptCollectionReply, Failure>,
+        /// The request's permit: a copy of the answer carries none.
+        permit: ReplyPermit,
     },
     Closed {
         collection: ClosedReceiptCollection,
@@ -1800,23 +1812,28 @@ impl WriterLoop {
                     lane.crx.try_recv()
                 };
                 match next_req {
-                    Ok(ControlRequest::Lifecycle(effect))
+                    Ok(ControlRequest::Lifecycle(effect, permit))
                         if idx == 0
                             && group > 1
                             && matches!(effect.effect(), Effect::Persist { .. }) =>
                     {
                         let mut lc_batch: Vec<(EffectId, mqttiumd_contract::command::Command)> =
                             Vec::new();
+                        // Each member's permit, moved into its own answer.
+                        let mut lc_permits: Vec<(EffectId, ReplyPermit)> = Vec::new();
                         if let (eid, Effect::Persist { command }) = effect.into_parts() {
                             lc_batch.push((eid, command));
+                            lc_permits.push((eid, permit));
                         }
+                        let first_answer = lane.pending_control.len();
                         while lc_batch.len() < group.min(CONTROL_QUEUE) {
                             match lane.crx.try_recv() {
-                                Ok(ControlRequest::Lifecycle(more))
+                                Ok(ControlRequest::Lifecycle(more, permit))
                                     if matches!(more.effect(), Effect::Persist { .. }) =>
                                 {
                                     if let (eid, Effect::Persist { command }) = more.into_parts() {
                                         lc_batch.push((eid, command));
+                                        lc_permits.push((eid, permit));
                                     }
                                 }
                                 Ok(other_req) => {
@@ -1869,6 +1886,7 @@ impl WriterLoop {
                         );
                         #[cfg(test)]
                         lost_open_answers(&lc_batch, &mut lane.pending_control);
+                        move_permits(&mut lc_permits, &mut lane.pending_control, first_answer);
                         worker_has_expiring
                             .store(store.has_expiring_publications(), Ordering::Release);
                         let mut woke = false;
@@ -1903,7 +1921,7 @@ impl WriterLoop {
                         let _resolve_done = (idx == 0
                             && matches!(
                                 &request,
-                                ControlRequest::Lifecycle(e)
+                                ControlRequest::Lifecycle(e, _)
                                     if matches!(
                                         e.effect(),
                                         Effect::ResolveAndFence { .. }
@@ -2656,7 +2674,7 @@ impl StoreHandle<'_> {
             Self::Threaded(writer) => {
                 let is_resolve = matches!(
                     &request,
-                    ControlRequest::Lifecycle(e) if matches!(e.effect(), Effect::ResolveAndFence { .. })
+                    ControlRequest::Lifecycle(e, _) if matches!(e.effect(), Effect::ResolveAndFence { .. })
                 );
                 if is_resolve {
                     writer
@@ -2686,7 +2704,7 @@ impl StoreHandle<'_> {
             Self::Threaded(writer) => {
                 let is_resolve = matches!(
                     &request,
-                    ControlRequest::Lifecycle(e) if matches!(e.effect(), Effect::ResolveAndFence { .. })
+                    ControlRequest::Lifecycle(e, _) if matches!(e.effect(), Effect::ResolveAndFence { .. })
                 );
                 if is_resolve {
                     writer
@@ -3480,6 +3498,7 @@ fn store_fault_answered(
                 effect,
                 operation: recipe.operation(),
                 reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+                permit: ReplyPermit::none(),
             },
         );
     }
@@ -3592,6 +3611,7 @@ fn lifecycle_answered(
                 effect,
                 operation: recipe.operation(),
                 reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+                permit: ReplyPermit::none(),
             },
         );
         return;
@@ -3801,6 +3821,8 @@ fn lifecycle_group_responses_into(
             effect: *effect,
             operation: recipe.operation(),
             reply: applied.reply(),
+            // `move_permits` moves the member's own permit in.
+            permit: ReplyPermit::none(),
         });
     }
     #[cfg(feature = "model-trace")]
@@ -4988,7 +5010,7 @@ fn control_response(
                 result,
             }
         }
-        ControlRequest::Lifecycle(effect) => {
+        ControlRequest::Lifecycle(effect, mut permit) => {
             #[cfg(feature = "test-hooks")]
             if matches!(effect.effect(), Effect::ResolveAndFence { .. }) {
                 hold_lifecycle_resolve(hooks);
@@ -5027,14 +5049,18 @@ fn control_response(
                 } => {
                     #[cfg(test)]
                     let reply = if lost {
-                        StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown)
+                        StoreReply::Outcome(
+                            mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown,
+                        )
                     } else {
                         reply
                     };
+                    permit.advance(Stage::Reply);
                     ControlResponse::Lifecycle {
                         effect,
                         operation,
                         reply,
+                        permit,
                     }
                 }
                 _ => {
@@ -5050,7 +5076,11 @@ fn control_response(
                 .collect_closed_receipts(collection)
                 .map_err(|e| Failure::read(e, ReadPhase::Maintenance)),
         },
-        ControlRequest::Collect { effect, collection } => {
+        ControlRequest::Collect {
+            effect,
+            collection,
+            mut permit,
+        } => {
             #[cfg(not(feature = "test-hooks"))]
             let effective = collection;
             #[cfg(feature = "test-hooks")]
@@ -5124,13 +5154,35 @@ fn control_response(
             } else {
                 result
             };
+            permit.advance(Stage::Reply);
             ControlResponse::Collected {
                 effect,
                 collection,
                 result,
+                permit,
             }
         }
     }
+}
+
+/// Moves each member's permit of a lifecycle group into its answer, among
+/// the answers from `first` on; a member left unanswered drops its permit
+/// here, at the writer.
+fn move_permits(
+    permits: &mut Vec<(EffectId, ReplyPermit)>,
+    answers: &mut VecDeque<ControlResponse>,
+    first: usize,
+) {
+    for answer in answers.iter_mut().skip(first) {
+        if let ControlResponse::Lifecycle { effect, permit, .. } = answer
+            && let Some(index) = permits.iter().position(|(id, _)| id == effect)
+        {
+            let (_, mut moved) = permits.swap_remove(index);
+            moved.advance(Stage::Reply);
+            *permit = moved;
+        }
+    }
+    permits.clear();
 }
 #[cfg(feature = "test-hooks")]
 fn consume_file(path: &Path) -> bool {
@@ -5628,7 +5680,10 @@ mod tests {
         };
         let first = control_response(
             &mut store,
-            ControlRequest::Lifecycle(lifecycle(1, open(spec.clone()))),
+            ControlRequest::Lifecycle(
+                lifecycle(1, open(spec.clone())),
+                crate::writer::ReplyPermit::none(),
+            ),
             &events,
             &hooks,
             &cancel,
@@ -5668,16 +5723,19 @@ mod tests {
         };
         let normal = control_response(
             &mut store,
-            ControlRequest::Lifecycle(lifecycle(
-                2,
-                end(
-                    SessionGuard {
-                        session,
-                        opened_by: Some(operation(1)),
-                    },
-                    false,
+            ControlRequest::Lifecycle(
+                lifecycle(
+                    2,
+                    end(
+                        SessionGuard {
+                            session,
+                            opened_by: Some(operation(1)),
+                        },
+                        false,
+                    ),
                 ),
-            )),
+                crate::writer::ReplyPermit::none(),
+            ),
             &events,
             &hooks,
             &cancel,
@@ -5717,7 +5775,7 @@ mod tests {
         );
         let second = control_response(
             &mut store,
-            ControlRequest::Lifecycle(lifecycle(3, open(spec))),
+            ControlRequest::Lifecycle(lifecycle(3, open(spec)), crate::writer::ReplyPermit::none()),
             &events,
             &hooks,
             &cancel,
@@ -5739,16 +5797,19 @@ mod tests {
         );
         let _ = control_response(
             &mut store,
-            ControlRequest::Lifecycle(lifecycle(
-                4,
-                end(
-                    SessionGuard {
-                        session: next_session,
-                        opened_by: Some(operation(3)),
-                    },
-                    true,
+            ControlRequest::Lifecycle(
+                lifecycle(
+                    4,
+                    end(
+                        SessionGuard {
+                            session: next_session,
+                            opened_by: Some(operation(3)),
+                        },
+                        true,
+                    ),
                 ),
-            )),
+                crate::writer::ReplyPermit::none(),
+            ),
             &events,
             &hooks,
             &cancel,
@@ -5792,16 +5853,19 @@ mod tests {
         // Old normal close cannot cancel the newer occurrence.
         let _ = control_response(
             &mut store,
-            ControlRequest::Lifecycle(lifecycle(
-                6,
-                end(
-                    SessionGuard {
-                        session,
-                        opened_by: Some(operation(1)),
-                    },
-                    false,
+            ControlRequest::Lifecycle(
+                lifecycle(
+                    6,
+                    end(
+                        SessionGuard {
+                            session,
+                            opened_by: Some(operation(1)),
+                        },
+                        false,
+                    ),
                 ),
-            )),
+                crate::writer::ReplyPermit::none(),
+            ),
             &events,
             &hooks,
             &cancel,
@@ -5868,12 +5932,15 @@ mod tests {
         };
         let admission = control_response(
             &mut store,
-            ControlRequest::Lifecycle(OwnedEffect::new(
-                effect(7),
-                Effect::Persist {
-                    command: frozen.clone(),
-                },
-            )),
+            ControlRequest::Lifecycle(
+                OwnedEffect::new(
+                    effect(7),
+                    Effect::Persist {
+                        command: frozen.clone(),
+                    },
+                ),
+                crate::writer::ReplyPermit::none(),
+            ),
             &events,
             &hooks,
             &cancel,
@@ -5892,12 +5959,15 @@ mod tests {
         );
         let resolved = control_response(
             &mut store,
-            ControlRequest::Lifecycle(OwnedEffect::new(
-                effect(8),
-                Effect::ResolveAndFence {
-                    operation: operation(7),
-                },
-            )),
+            ControlRequest::Lifecycle(
+                OwnedEffect::new(
+                    effect(8),
+                    Effect::ResolveAndFence {
+                        operation: operation(7),
+                    },
+                ),
+                crate::writer::ReplyPermit::none(),
+            ),
             &events,
             &hooks,
             &cancel,
@@ -5990,12 +6060,15 @@ mod tests {
         medium(&mut store, Durability::Failing);
         let alone = control_response(
             &mut store,
-            ControlRequest::Lifecycle(OwnedEffect::new(
-                effect(1),
-                Effect::Persist {
-                    command: open(1, b"alone"),
-                },
-            )),
+            ControlRequest::Lifecycle(
+                OwnedEffect::new(
+                    effect(1),
+                    Effect::Persist {
+                        command: open(1, b"alone"),
+                    },
+                ),
+                crate::writer::ReplyPermit::none(),
+            ),
             &events,
             &hooks,
             &cancel,
@@ -6026,12 +6099,15 @@ mod tests {
         medium(&mut store, Durability::Available);
         let healthy = control_response(
             &mut store,
-            ControlRequest::Lifecycle(OwnedEffect::new(
-                effect(4),
-                Effect::Persist {
-                    command: open(4, b"healthy"),
-                },
-            )),
+            ControlRequest::Lifecycle(
+                OwnedEffect::new(
+                    effect(4),
+                    Effect::Persist {
+                        command: open(4, b"healthy"),
+                    },
+                ),
+                crate::writer::ReplyPermit::none(),
+            ),
             &events,
             &hooks,
             &cancel,
@@ -6128,7 +6204,10 @@ mod tests {
                 owner: LogicalOwnerId::new(0),
                 sequence: EffectSeq::new(n),
             };
-            ControlRequest::Lifecycle(OwnedEffect::new(id, effect))
+            ControlRequest::Lifecycle(
+                OwnedEffect::new(id, effect),
+                crate::writer::ReplyPermit::none(),
+            )
         }
 
         fn open(&self, n: u64) -> ControlRequest {
@@ -6499,7 +6578,11 @@ mod tests {
         };
         writer
             .control_sender
-            .send(ControlRequest::Collect { effect, collection })
+            .send(ControlRequest::Collect {
+                effect,
+                collection,
+                permit: crate::writer::ReplyPermit::none(),
+            })
             .unwrap();
         let reply = writer.control_receiver.recv_timeout(Duration::from_secs(2));
         let clock_reading = boot.clock.read().unwrap();
@@ -6539,10 +6622,10 @@ mod tests {
         };
         writer
             .control_sender
-            .send(ControlRequest::Lifecycle(OwnedEffect::new(
-                lifecycle_effect,
-                Effect::Persist { command },
-            )))
+            .send(ControlRequest::Lifecycle(
+                OwnedEffect::new(lifecycle_effect, Effect::Persist { command }),
+                crate::writer::ReplyPermit::none(),
+            ))
             .unwrap();
         let lifecycle_reply = writer.control_receiver.recv_timeout(Duration::from_secs(2));
         let lifecycle_visible = SqliteStore::inspect(&db).unwrap().sessions.len() == 66;
@@ -6552,10 +6635,10 @@ mod tests {
         };
         writer
             .control_sender
-            .send(ControlRequest::Lifecycle(OwnedEffect::new(
-                resolution_effect,
-                Effect::ResolveAndFence { operation },
-            )))
+            .send(ControlRequest::Lifecycle(
+                OwnedEffect::new(resolution_effect, Effect::ResolveAndFence { operation }),
+                crate::writer::ReplyPermit::none(),
+            ))
             .unwrap();
         let resolution_reply = writer.control_receiver.recv_timeout(Duration::from_secs(2));
         let session = SqliteStore::inspect(&db)
@@ -6587,16 +6670,19 @@ mod tests {
             });
             writer
                 .control_sender
-                .send(ControlRequest::Lifecycle(OwnedEffect::new(
-                    close_effect,
-                    Effect::Persist {
-                        command: mqttiumd_contract::command::Command {
-                            recipe: mqttiumd_contract::command::FrozenRecipe::freeze(recipe)
-                                .unwrap(),
-                            payload: None,
+                .send(ControlRequest::Lifecycle(
+                    OwnedEffect::new(
+                        close_effect,
+                        Effect::Persist {
+                            command: mqttiumd_contract::command::Command {
+                                recipe: mqttiumd_contract::command::FrozenRecipe::freeze(recipe)
+                                    .unwrap(),
+                                payload: None,
+                            },
                         },
-                    },
-                )))
+                    ),
+                    crate::writer::ReplyPermit::none(),
+                ))
                 .unwrap();
             writer.control_receiver.recv_timeout(Duration::from_secs(2))
         });
@@ -6619,7 +6705,7 @@ mod tests {
             "all65 ordinary commands actually completed while their replies stayed unread"
         );
         assert!(
-            matches!(reply,Ok(ControlResponse::Collected { effect:e,collection:c,result:Ok(ReceiptCollectionReply::Applied { removed:0,.. }) }) if e==effect && c==collection),
+            matches!(reply,Ok(ControlResponse::Collected { effect:e,collection:c,result:Ok(ReceiptCollectionReply::Applied { removed:0,.. }), .. }) if e==effect && c==collection),
             "reserved maintenance must reply even when the ordinary result lane is demonstrably full"
         );
         assert!(
@@ -6637,14 +6723,14 @@ mod tests {
                     mqttiumd_contract::outcome::StoreOutcome::Committed(mqttiumd_contract::outcome::CommitFacts::SessionLifecycle(
                         mqttiumd_contract::session::SessionChange::Opened { expiry: SessionExpiry::OnDisconnect, .. }
                     ))
-                ) }) if effect == lifecycle_effect && returned == operation
+                ), .. }) if effect == lifecycle_effect && returned == operation
             ),
             "reserved lifecycle must correlate its committed result while all ordinary results remain unread"
         );
         assert!(
             matches!(resolution_reply,
             Ok(ControlResponse::Lifecycle {effect, operation: returned, reply: StoreReply::Outcome(
-                mqttiumd_contract::outcome::StoreOutcome::Committed(_))})
+                mqttiumd_contract::outcome::StoreOutcome::Committed(_)), ..})
                 if effect == resolution_effect && returned == operation),
             "same-operation resolution must progress in the reserved lane"
         );
@@ -6656,7 +6742,7 @@ mod tests {
             matches!(close_reply,
             Some(Ok(ControlResponse::Lifecycle {effect, operation: returned, reply: StoreReply::Outcome(
                 mqttiumd_contract::outcome::StoreOutcome::Committed(mqttiumd_contract::outcome::CommitFacts::SessionLifecycle(
-                    mqttiumd_contract::session::SessionChange::Closed { .. }))) }))
+                    mqttiumd_contract::session::SessionChange::Closed { .. }))), .. }))
                 if effect == close_effect && returned == close_operation),
             "reserved close must return its own committed result"
         );
@@ -6806,6 +6892,7 @@ mod tests {
             ControlRequest::Collect {
                 effect,
                 collection: request,
+                permit: crate::writer::ReplyPermit::none(),
             },
             &events,
             &Hooks::default(),
@@ -6950,6 +7037,7 @@ mod tests {
                         owner: owner_id,
                         sequence: EffectSeq::new(1),
                     },
+                    permit: crate::writer::ReplyPermit::none(),
                     collection: ReceiptCollection {
                         closure: ReceiptClosure::empty(origin),
                         limit: 64,

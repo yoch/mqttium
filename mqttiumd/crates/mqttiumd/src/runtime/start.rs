@@ -1733,6 +1733,8 @@ pub(super) fn runtime_on_boot<'a>(
         inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
         inflight_route_ops: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
         lifecycle_inflight: BTreeMap::new(),
+        reply_pools: crate::writer::permits::ReplyPools::new(),
+        answer_permits: Vec::new(),
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),
         control_barriers_answered: 0,
