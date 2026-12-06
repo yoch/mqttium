@@ -3107,10 +3107,20 @@ impl Runtime<'_> {
         self.pop_ordinary_input()
     }
 
+    /// Removes the deferred packets `keep` refuses. A removal of the head
+    /// exposes the packets behind it, which may have waited only for their
+    /// turn: a retry they were granted stopped at the head. They are tried
+    /// again from the oldest, as after any release, whatever the head
+    /// waited for. Each is tried once; the first still refused keeps its
+    /// place, stops the retries and waits for its own release.
     fn retain_deferred(&mut self, mut keep: impl FnMut(&Input) -> bool) {
         let counts = &mut self.deferred_by_conn;
+        let mut head = true;
+        let mut head_removed = false;
         self.deferred_inputs.retain(|input| {
             let kept = keep(input);
+            head_removed |= head && !kept;
+            head = false;
             if !kept
                 && let Some(conn) = business_connection(input)
                 && let Some(count) = counts.get_mut(&conn)
@@ -3122,6 +3132,9 @@ impl Runtime<'_> {
             }
             kept
         });
+        if head_removed {
+            self.deferred_retries = self.deferred_inputs.len();
+        }
     }
     /// Advances a SUBSCRIBE or UNSUBSCRIBE served as several requests of
     /// the core: gives the core the next unit request once the previous one
