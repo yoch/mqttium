@@ -170,10 +170,12 @@ fn route_updates<'a>(
 pub(super) fn claim(
     conn: &Connection,
     meta: &mut Meta,
+    caches: &mut StoreCaches,
+    delta: &TxDelta,
     command: &ClaimDelivery,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
-    active_session(conn, command.target, command.target_revision)?;
+    active_session_cached(conn, caches, delta, command.target, command.target_revision)?;
     let publication = command.delivery.publication.to_be_bytes();
     let index = i64::from(command.delivery.index);
     let row = conn
@@ -198,25 +200,21 @@ pub(super) fn claim(
     {
         return refused(failed);
     }
-    if conn
-        .prepare_cached(
-            "SELECT 1 FROM outbound WHERE (publication=?1 AND idx=?2) OR (target=?3 AND \
-             packet_id=?4) LIMIT 1",
+    map_unique_refused(
+        conn.prepare_cached(
+            "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
+             VALUES(?1,?2,?3,?4,?5,?6)",
         )?
-        .query_row(
-            params![
-                publication.as_slice(),
-                index,
-                target,
-                i64::from(command.packet_id.get())
-            ],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some()
-    {
-        return refused(failed);
-    }
+        .execute(params![
+            publication.as_slice(),
+            index,
+            command.target.to_be_bytes().as_slice(),
+            command.target_revision.to_be_bytes().as_slice(),
+            i64::from(command.packet_id.get()),
+            command.operation.to_be_bytes().as_slice()
+        ]),
+        failed,
+    )?;
     charge(
         meta,
         Accounts {
@@ -225,18 +223,6 @@ pub(super) fn claim(
             ..Accounts::default()
         },
     )?;
-    conn.prepare_cached(
-        "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
-         VALUES(?1,?2,?3,?4,?5,?6)",
-    )?
-    .execute(params![
-        publication.as_slice(),
-        index,
-        command.target.to_be_bytes().as_slice(),
-        command.target_revision.to_be_bytes().as_slice(),
-        i64::from(command.packet_id.get()),
-        command.operation.to_be_bytes().as_slice()
-    ])?;
     Ok(CommitFacts::DeliveryClaimed {
         delivery: command.delivery,
         target: command.target,
@@ -248,37 +234,32 @@ pub(super) fn claim(
 pub(super) fn finish(
     conn: &Connection,
     meta: &mut Meta,
+    caches: &mut StoreCaches,
+    delta: &TxDelta,
     command: &FinishDelivery,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
-    active_session(conn, command.target, command.target_revision)?;
+    active_session_cached(conn, caches, delta, command.target, command.target_revision)?;
     let publication = command.delivery.publication.to_be_bytes();
     let index = i64::from(command.delivery.index);
-    let row = conn
+    let removed = conn
         .prepare_cached(
-            "SELECT target,target_revision,packet_id,claim \
-             FROM outbound WHERE publication=?1 AND idx=?2",
+            "DELETE FROM outbound \
+             WHERE publication=?1 AND idx=?2 AND target=?3 AND target_revision=?4 \
+             AND packet_id=?5 AND claim=?6",
         )?
-        .query_row(params![publication.as_slice(), index], |row| {
-            Ok((
-                reader::copy_blob(row, 0, 8)?,
-                reader::copy_blob(row, 1, 8)?,
-                row.get::<_, i64>(2)?,
-                reader::copy_blob(row, 3, 32)?,
-            ))
-        })
-        .optional()?;
-    let Some((target, revision, packet, claim)) = row else {
-        return refused(failed);
-    };
-    if target != command.target.to_be_bytes()
-        || blob_u64(&revision)? != command.target_revision.get()
-        || packet != i64::from(command.packet_id.get())
-        || claim != command.claim.to_be_bytes()
-    {
+        .execute(params![
+            publication.as_slice(),
+            index,
+            command.target.to_be_bytes().as_slice(),
+            command.target_revision.to_be_bytes().as_slice(),
+            i64::from(command.packet_id.get()),
+            command.claim.to_be_bytes().as_slice(),
+        ])?;
+    if removed != 1 {
         return refused(failed);
     }
-    end_obligation(conn, meta, &publication, index).map_err(|error| match error {
+    end_obligation_inner(conn, meta, &publication, index, true).map_err(|error| match error {
         Abort::Read(error) => Abort::Read(error),
         Abort::Fault => Abort::Fault,
         Abort::Refused(_) => Abort::Refused(failed),
@@ -295,10 +276,12 @@ pub(super) fn finish(
 pub(super) fn prepare_pubrel(
     conn: &Connection,
     meta: &mut Meta,
+    caches: &mut StoreCaches,
+    delta: &TxDelta,
     command: &FinishDelivery,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
-    active_session(conn, command.target, command.target_revision)?;
+    active_session_cached(conn, caches, delta, command.target, command.target_revision)?;
     let changed = conn
         .prepare_cached(
             "UPDATE obligations SET phase=2
@@ -330,10 +313,12 @@ pub(super) fn prepare_pubrel(
 pub(super) fn mark_started(
     conn: &Connection,
     meta: &mut Meta,
+    caches: &mut StoreCaches,
+    delta: &TxDelta,
     command: &MarkDeliveryStarted,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
-    active_session(conn, command.target, command.target_revision)?;
+    active_session_cached(conn, caches, delta, command.target, command.target_revision)?;
     let changed = conn
         .prepare_cached(
             "UPDATE outbound SET started=1 \
@@ -367,6 +352,8 @@ pub(super) fn mark_started(
 pub(super) fn expire(
     conn: &Connection,
     meta: &mut Meta,
+    caches: &mut StoreCaches,
+    delta: &TxDelta,
     command: &ExpireDelivery,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
@@ -394,7 +381,7 @@ pub(super) fn expire(
     {
         return refused(failed);
     }
-    finish(conn, meta, &command.finish)?;
+    finish(conn, meta, caches, delta, &command.finish)?;
     Ok(CommitFacts::DeliveryExpired {
         delivery: command.finish.delivery,
         target: command.finish.target,
@@ -406,10 +393,12 @@ pub(super) fn expire(
 pub(super) fn consume(
     conn: &Connection,
     meta: &mut Meta,
+    caches: &mut StoreCaches,
+    delta: &TxDelta,
     command: &ConsumeDelivery,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
-    active_session(conn, command.target, command.target_revision)?;
+    active_session_cached(conn, caches, delta, command.target, command.target_revision)?;
     let publication = command.delivery.publication.to_be_bytes();
     let index = i64::from(command.delivery.index);
     let row = conn

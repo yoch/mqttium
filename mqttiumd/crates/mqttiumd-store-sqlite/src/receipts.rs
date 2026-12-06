@@ -68,6 +68,23 @@ pub(crate) fn frontier(
         .transpose()
 }
 
+pub(crate) fn frontier_cached(
+    conn: &Connection,
+    meta: &Meta,
+    caches: &mut StoreCaches,
+    origin: ReceiptOrigin,
+) -> Result<Option<ReceiptClosure>, Fault> {
+    if origin.incarnation != meta.ledger.incarnation() {
+        return Err(Fault::Corrupt);
+    }
+    if let Some(&cached) = caches.frontiers.get(&origin) {
+        return Ok(cached);
+    }
+    let loaded = frontier(conn, meta, origin)?;
+    caches.frontiers.insert(origin, loaded);
+    Ok(loaded)
+}
+
 pub(crate) fn all_frontiers(
     conn: &Connection,
     meta: &Meta,

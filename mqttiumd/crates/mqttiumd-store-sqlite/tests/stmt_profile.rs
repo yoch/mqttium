@@ -224,11 +224,12 @@ fn measure_case(label: &str, group_exchanges: usize, total_exchanges: usize) {
 
     let total_calls: u64 = rows.iter().map(|(_, s)| s.calls).sum();
     let total_uncached: u64 = rows.iter().map(|(_, s)| s.uncached_parses).sum();
+    let total_reprep: u64 = rows.iter().map(|(_, s)| s.reprepares).sum();
     let total_vm: u64 = rows.iter().map(|(_, s)| s.vm_steps).sum();
     let total_stmt_ns: u64 = rows.iter().map(|(_, s)| s.total_ns).sum();
     let ex = total_exchanges as f64;
     println!(
-        "\n=== {label} (exchanges={total_exchanges}, cmds/group={}, wall={:.1} us/exch, stmt_time={:.1} us/exch, stmts/exch={:.2}, uncached/exch={:.2}, vm_steps/exch={:.1}) ===",
+        "\n=== {label} (exchanges={total_exchanges}, cmds/group={}, wall={:.1} us/exch, stmt_time={:.1} us/exch, stmts/exch={:.2}, uncached/exch={:.2}, reprepare/exch={:.2}, vm_steps/exch={:.1}) ===",
         if group_exchanges == 1 {
             1
         } else {
@@ -238,17 +239,19 @@ fn measure_case(label: &str, group_exchanges: usize, total_exchanges: usize) {
         total_stmt_ns as f64 / 1e3 / ex,
         total_calls as f64 / ex,
         total_uncached as f64 / ex,
+        total_reprep as f64 / ex,
         total_vm as f64 / ex,
     );
     println!(
-        "{:>8} {:>8} {:>9} {:>9} {:>6}  SQL",
-        "calls/ex", "uncch/ex", "us/ex", "vm/ex", "fscan"
+        "{:>8} {:>8} {:>8} {:>9} {:>9} {:>6}  SQL",
+        "calls/ex", "uncch/ex", "reprep", "us/ex", "vm/ex", "fscan"
     );
     for (sql, st) in &rows {
         println!(
-            "{:>8.2} {:>8.2} {:>9.2} {:>9.1} {:>6}  {}",
+            "{:>8.2} {:>8.2} {:>8.2} {:>9.2} {:>9.1} {:>6}  {}",
             st.calls as f64 / ex,
             st.uncached_parses as f64 / ex,
+            st.reprepares as f64 / ex,
             st.total_ns as f64 / 1e3 / ex,
             st.vm_steps as f64 / ex,
             st.fullscans,
