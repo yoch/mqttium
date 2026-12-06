@@ -120,13 +120,13 @@
       "mutant_does": "After a negative PUBREC the owner keeps the refused exchange, so the next PUBLISH with its identifier is taken for its copy",
       "review": {
         "verdict": "sound",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP.",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
-        "witness": "8cffaecd6ab9e2cc2979c2120068090857b3c3a5039315b40c41431905711408",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "a797bd98b3660e261f6b7f55ba3bf642d345a0fec2c06bd8256bf20fb87eaed1",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       }
     },
@@ -563,13 +563,13 @@
       "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "source": "audit:L15-CLAIMS"
       },
       "severity": "S",
       "reviewed": {
-        "by": "independent review, wave8",
-        "at": "7ee6d294",
-        "witness": "d015db095e980e9b741d2ba8202122d7bc7713f702289c71056844e825291605",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "3eed246cb72fd31a98f11466f300eb37ce3e097b73c00171ad2cd31fc71f661c",
         "mutant": "dcddcab773f42729b465893348c184c92529097c72d4ec36b1a15413b7fd9423"
       },
       "excludes": "Excludes abandoning a started QoS 2 delivery when its filter is removed: the broker must send same-ID PUBREL, replay it on resume before PUBCOMP, and retire the delivery after PUBCOMP."
@@ -592,13 +592,13 @@
       "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "source": "audit:L15-CLAIMS"
       },
       "severity": "S",
       "reviewed": {
-        "by": "independent review, wave8",
-        "at": "7ee6d294",
-        "witness": "7f9d0f2088b7c65c2e85f87f945733907252951ada3bacd84c58dd4625c6d4e4",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "323266307d0f78215d87899d5d8d3acb8443bfa062267a88ec572875d6bcbdb4",
         "mutant": "6a8febec0cbfda55815d8e1f7dd66b096ed4f3fc4518cc8fd76f3040d67219bd"
       },
       "excludes": "Excludes ignoring PUBACK after unsubscribe or discarding the delivery on disconnect without PUBACK: the acknowledged claim retires while connected, and the unacknowledged control replays with DUP and its original identifier."
@@ -621,13 +621,13 @@
       "mutant_does": "An UNSUBSCRIBE keeps the route of the filter it removes, so later publications still match it",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "source": "audit:L15-CLAIMS"
       },
       "reviewed": {
-        "by": "independent review, wave8",
-        "at": "7ee6d294",
-        "witness": "63b7fb5271d2c5f9a1b14ea093f44ef9ff3ec89695031a6420a05cd3beca1322",
-        "mutant": "c02210cbec1c587aa9e59f479d2a9c86ff7702a50f774bdad859ece682f1581a"
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "e3e496eb9c01b26fbba30147b836d1d5555b8ab83ad031f8857405d35814dbae",
+        "mutant": "c8b47d390f7f54d8c4cb18defa111e1422e31da1f9521ca59caa2f0036a0def0"
       },
       "excludes": "Excludes delivering or retaining queued work for either old/ or old/a after removal of old/+, while the surviving subscription still delivers before and after resume."
     },
@@ -649,13 +649,13 @@
       "mutant_does": "An UNSUBSCRIBE that deleted no subscription gets no UNSUBACK",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes omitting the MQTT 5 UNSUBACK when neither requested filter matches an existing subscription.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "2864c2b50a88b1a23f0bf382a9e96ed6ca7cfecf4740dbd9e6ef077f9ee1c122",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "c769e5bd0cfe00dafa7b43e771cd6b6e057cd81b8775c08921af302f065010aa",
         "mutant": "46a8f1e25078c14c47926373a5adb45a6fc8afa2c708e31ba913081a6772aa83"
       }
     },
@@ -677,13 +677,13 @@
       "mutant_does": "An UNSUBACK carries the identifier after the one of its UNSUBSCRIBE",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes answering the two-filter no-match UNSUBSCRIBE with an UNSUBACK carrying a different identifier.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "74285925a9c97fb0a362a7dc7dbe9b4dbc037b69139133d99eed64c7fada5780",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "c6af454db5a68ba4f9189bf9eb97a7ac26cbe86b9d60d721ded5e8f8fe6d7101",
         "mutant": "07262f99a6c45979700fbae4da6f97043714fd8ffc30f5a69712056d5e04a409"
       }
     },
@@ -705,13 +705,13 @@
       "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "source": "audit:L15-CLAIMS"
       },
       "severity": "S",
       "reviewed": {
-        "by": "independent review, wave8",
-        "at": "7ee6d294",
-        "witness": "6db90f1f41989511a9114dd3f61db60d4fdae15e7effedb373955dcfdf37e908",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "2e6f7bc6f176dfa9a8fb2fc092869890006e105ffb998556e6b818da0ab78fce",
         "mutant": "3d1b135dcc8cb00401c18f9dd958f2caf028e9767c1c89c42419ebd61e549dae"
       },
       "excludes": "Excludes losing the started QoS 2 exchange at unsubscribe or before PUBCOMP on disconnect: the resumed session must replay same-ID PUBREL and retire the delivery after PUBCOMP."
@@ -734,13 +734,13 @@
       "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "source": "audit:L15-CLAIMS"
       },
       "severity": "S",
       "reviewed": {
-        "by": "independent review, wave8",
-        "at": "7ee6d294",
-        "witness": "8b41448305e73d30bd37d55876621b48bcc047f21ec0b1d85e00555a605ff16e",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "629361aaa22f0283312e3b928f36f3641e74a8c1a91b40da6bd4e454b1dbb1e2",
         "mutant": "c4a144b3670ff2dce3a4464599827fa8fb7f2f37b1f05d9baa74fd366aceddba"
       },
       "excludes": "Excludes leaving the acknowledged delivery outstanding until disconnect or losing the unacknowledged delivery that must replay with DUP and its original identifier."
@@ -763,13 +763,13 @@
       "mutant_does": "An UNSUBSCRIBE keeps the route of the filter it removes, so later publications still match it",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "source": "audit:L15-CLAIMS"
       },
       "reviewed": {
-        "by": "independent review, wave8",
-        "at": "7ee6d294",
-        "witness": "261bd07be41a1f2eafa4b192605c0847f5fd374ae2098fe57682e69ac30bfe96",
-        "mutant": "753458e7de591fe1cb576b26e5be6d5b097d1453b0e76be5228ccb95e5ac47d0"
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "397c7ebbb6761a66532bdb19a82066d5fa91229c98b5441fdc252ef369411dbc",
+        "mutant": "01af9186904a9d130c8c91d7c186f3013813a3e141d4e2545992e7026d2fa8dd"
       },
       "excludes": "Excludes delivering or retaining queued work for either of two new publications matching the removed filter, including old/ with its empty final topic level."
     },
@@ -791,13 +791,13 @@
       "mutant_does": "An UNSUBSCRIBE that deleted no subscription gets no UNSUBACK",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes omitting the MQTT 3.1.1 UNSUBACK when neither requested filter matches an existing subscription.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "d8d81cf3016060c271cfb565a6715ceb5aacdd89f93ad05a76cea7ecefb525ff",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "64bba6e7d38a775b5b4362ac0a4ab60fce3b879dc50fde4b4d222d2655c75334",
         "mutant": "989c7d1b850b85a489c8ed51f47c8437ea8e3c97f77b37c87fb8d52f4b07c6d5"
       }
     },
@@ -819,13 +819,13 @@
       "mutant_does": "An UNSUBACK carries the identifier after the one of its UNSUBSCRIBE",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes returning an identifier other than the requesting UNSUBSCRIBE\u2019s 0x1235 in the no-match UNSUBACK.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "2907eb3a08b76d1d262cf6a770c4cce650b865ddc7c957a51d64320733580312",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "789f0856e51de2aeed0f0630b882e6093f0b0401a0c314cbb385ac5cb6dd907f",
         "mutant": "59de95bef0a26b4ef97d4e5fc70247bc106078d9ea7e6fb3360f6095e4006e0d"
       }
     },
@@ -847,13 +847,13 @@
       "mutant_does": "The MQTT 5 UNSUBACK writes 0x01, a SUBACK code, where the core answered 0x11",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes a missing or reserved UNSUBACK reason code in a response covering one removed filter and one absent filter.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "58fddf14690d680c4ba95244db447e8916e4bcec614703e1a10573ecd4893f3d",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "955f6e66e7765141e50e3c90f02ea6fa8d96d86ae5bf2ee42e29b358fb4a2b8d",
         "mutant": "20fb9e40c6786f678b44d46be9ef04fa27cca25fa4281e79b6404b396b994915"
       }
     },
@@ -1019,13 +1019,13 @@
       "mutant_does": "The first send of a QoS 1 PUBLISH has DUP set",
       "review": {
         "verdict": "sound",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes sending the queued message\u2019s first QoS 1 PUBLISH with DUP set or with the wrong QoS when its subscriber resumes.",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
-        "witness": "27560874cf4aa47e5ce8f98a5b2975e57d65b0c106089620ecc96b7f5f6463b5",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "7b78178a0700e515fa36ebddacbf88caf4cd50f3f6252c60ef6fec397e8cd1bc",
         "mutant": "48e3f67922bf3187babceeaf42f2b290671c920fe3a84936bf4d3d3422765c7c"
       }
     },
@@ -1047,13 +1047,13 @@
       "mutant_does": "A QoS 2 PUBLISH sent and waiting for its PUBREC is discarded, as if acknowledged, when it is to be sent again",
       "review": {
         "verdict": "sound",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes treating PUBREC for delivery B as acknowledgement of C, whose unanswered QoS 2 PUBLISH must replay with DUP and its original identifier.",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
-        "witness": "f2ad8201bbedd559dc9309e22e0c0b46a08c7cff87c03df26f4926282660f12b",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "007254da9d2b913e1a6018ed7b5207e01cc033f959eb3c269944b2f96367f9cc",
         "mutant": "14000e21bf09e0b506e48816b6d0d72271e341bd99b99fd2b606280f26476daa"
       }
     },
@@ -1075,13 +1075,13 @@
       "mutant_does": "A PUBREL phase restored from the store sends its PUBLISH again",
       "review": {
         "verdict": "sound",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes replaying B as PUBLISH after its PUBREL was sent and the session resumes across broker restart with PUBCOMP outstanding.",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
-        "witness": "02d3e19ea3767bf644074f7a96579b4e8e81343ba256dec88ed9283f8d0c3bf4",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "0a9612b88d506af4469b8f7458c9ae675c48c4f77d259db08023c4e2d90f0e29",
         "mutant": "2f286bcab283efa9331a60f1587aeccbf5eca6b95439108ace76facc04ab0938"
       }
     },
@@ -1103,13 +1103,13 @@
       "mutant_does": "A PUBLISH sent again takes a new Packet Identifier",
       "review": {
         "verdict": "sound",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes resuming an MQTT 5 session with an outstanding QoS 1 PUBLISH, QoS 2 PUBLISH, or PUBREL missing or carrying a different Packet Identifier.",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
-        "witness": "a86f10646230d444037a3d6d76b5007841a2d0cb827054ac0b8ae507962a1913",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "2a189895fb84676c959a783806a6c00fee9fa93302b1e68aa7d877fe2fa57ecb",
         "mutant": "d77bf941f6cde5d6b188ba0924c15120c49f5c6fcb26ca9c6369b7a8c494bb94"
       }
     },
@@ -1131,13 +1131,13 @@
       "mutant_does": "The PUBREL carries another Packet Identifier than the PUBLISH it releases",
       "review": {
         "verdict": "sound",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes sending PUBREL with another outstanding PUBLISH\u2019s identifier, both before and after restart. The publisher also checks its PUBACK and PUBREC",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
-        "witness": "b8daaf3ea76f629d8c2b0863256e74a9668387a75bf2c37a6936eecce9092570",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "205f8d1fdf8e919ff751a49754287ac07b571feb9d0529737d062e990ada0032",
         "mutant": "ed3fdba11254634dc0f829e72a2057f34bb0d28930460ffc1e68c258ba5f5f4b"
       }
     },
@@ -1158,16 +1158,12 @@
       },
       "mutant_does": "A session without a connection gets no QoS 1 or QoS 2 message",
       "review": {
-        "verdict": "sound",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "weaker",
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes losing matching QoS 1 or QoS 2 publications received while an MQTT 3.1.1 subscriber\u2019s persistent session is offline, so they are absent on resume.",
-      "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
-        "witness": "cfaa043d2a7b0964f15bbd8e243e40626e02019f4b3fccb5ba60519faa29799e",
-        "mutant": "092f9d5a5186644b5880071f042762863b285024df1b3777a259337bfb0b2e57"
-      }
+      "needs": "A",
+      "finding": "resume_phases_wire.rs:314 writes DISCONNECT and drops the socket. At line 371, another connection publishes without observing that the broker detached the subscriber. A broker that queues only for attached sessions can pass if it admits A/B/C before processing the detach. Observe the broker-side detach first, or stop and reopen the broker with the subscriber absent before publishing. Then keep the existing excludes."
     },
     {
       "version": "3.1.1",
@@ -1187,13 +1183,13 @@
       "mutant_does": "The first send of a QoS 2 PUBLISH has DUP set",
       "review": {
         "verdict": "sound",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes setting DUP on the first transmission of a queued QoS 2 PUBLISH to the MQTT 3.1.1 subscriber.",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
-        "witness": "426ebc3e8d96958c9622660e35ad554f847eff55d7ea85fbfae317323835d64b",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "d1aa93a4c945537a8e143140d291e9095a9e426e00b6c3aea719437850f53b01",
         "mutant": "bdab66d069eb97d1bf2d768fa1ca546fd06f9a18a2d6463cb5713fd537866d6e"
       }
     },
@@ -1215,13 +1211,13 @@
       "mutant_does": "A PUBLISH sent again takes a new Packet Identifier",
       "review": {
         "verdict": "sound",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes resuming an MQTT 3.1.1 session with an outstanding QoS 1 PUBLISH, QoS 2 PUBLISH, or PUBREL missing or carrying a different Packet Identifier.",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
-        "witness": "2992a03c793080ad71eab76da8093910927d41e14570e5a4d6caf4f1e2dbf248",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "793ed0e6a7722f03ecbe41b7067308fbc220760fd95156f1daf5bca997c35eed",
         "mutant": "205a1224271c2f255bc989cdb6f5aaeb5799017dc7edddde82710fd1e402f165"
       }
     },
@@ -2782,14 +2778,14 @@
       "mutant_does": "Retain Handling 2 replays like 0",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes replaying a confirmed retained message to a Retain Handling 2 subscriber before the subsequent live-delivery marker.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
         "witness": "d1fba9515db32af7b2891f05d14fd36a7b977dfedefc458e6af93a0b4a4f28ac",
-        "mutant": "3a57846872fdbd9522046c20f1f58c0523da1664acfbda428a7306e1f2a64c7d"
+        "mutant": "dfe38f4bbdce39fae4439a2164d076921e87cc50551dcfc63f55fe91d83eebe6"
       }
     },
     {
@@ -2810,14 +2806,14 @@
       "mutant_does": "An empty retained PUBLISH leaves the retained message",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes suppressing live delivery of the empty publication, keeping the old retained row, or replaying it to a fresh subscriber before or after restart.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
         "witness": "82d15dc535491d9c3bc26aee2489fef75375d22cb750f6db3568d656a3973d04",
-        "mutant": "3e02f87ef50f1af29f0fc97caf958bea5b75e5815ba7de7dac62093687f77420"
+        "mutant": "1fc7f92e3c6c53745c6c7a44d2bd7cfa4818c51e6535abad11a4a561ad4756e5"
       }
     },
     {
@@ -2838,14 +2834,14 @@
       "mutant_does": "An empty retained PUBLISH leaves the retained message",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes omitting the empty retained publication for the existing subscriber or replaying the old or empty value to the later subscriber before its marker.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
         "witness": "79e2d334bac9ff880e7e952ec4de1c7cce8b4464fedb818008a75ecf22a040cf",
-        "mutant": "4216533472936b58250979654477c1e9fcc01a9704800332d67997fbe34dec47"
+        "mutant": "5dc76d340bcd5f150ccaa61cdfabdd3eb090108168d2d407903c35a2a4d023d7"
       }
     },
     {
@@ -2866,14 +2862,14 @@
       "mutant_does": "The retained message is replayed at QoS 1 at most",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "A broker that caps retained replay at QoS 1 or always replays at the subscriber\u2019s QoS 2 grant would fail one of the two stored-QoS cases.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
         "witness": "75bba2f020bae8a1935a09fc96531fdbddc03ec6558b7dbb713ae72d0ceb6e06",
-        "mutant": "79302b183b42b9f2fdb2c836fed6f408ec9e8d8ea09d95913f403bf5e7abe35b"
+        "mutant": "d3d3564ff362b86be1a3b14c0e7831b22db8c1d4894e21e6c075d984b4e95d15"
       }
     },
     {
@@ -2924,16 +2920,12 @@
       },
       "mutant_does": "An identical filter already held is not replayed again",
       "review": {
-        "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "verdict": "weaker",
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes retaining the old QoS grant, omitting retained replay, or losing a numbered publication sent while replacement of the identical filter is held.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "bbfc24208c5289c408f9f9d83ba0e494a9437b35bad694bce7ecc2c783df251f",
-        "mutant": "2dbde0568526d986fc458367535b6986ad2d7409c1b5734a20cede93e7b3de4d"
-      }
+      "needs": "B",
+      "finding": "Same replay decision and same one-match gap. The changed grant and numbered live stream are observed. Add the two-match case at level 4 and require both retained publications at the replacement QoS."
     },
     {
       "version": "5.0",
@@ -4961,13 +4953,13 @@
       "mutant_does": "A started delivery that does not yet await PUBCOMP is subject to Message Expiry: the unacknowledged QoS 2 PUBLISH is dropped at expiry",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes dropping an already-sent QoS 2 PUBLISH awaiting PUBREC when its Message Expiry Interval elapses before session resume.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "30417dfd3d5f40cc985520b38669c868774261fb3907f54319e85fabcbf1bebd",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "8518c5737f8ad5dc13518e11fa890addf25d1d3a8404ab47f96427466eb89c8f",
         "mutant": "a03be71694ce7f0128aace8246105c7a965da584f7914a78c2c59932ba375a0b"
       },
       "reference": {
@@ -4995,13 +4987,13 @@
       "mutant_does": "A PUBREL once written is treated as acknowledged: a delivery awaiting PUBCOMP is never released again on a later connection",
       "review": {
         "verdict": "sound",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes treating a transmitted PUBREL as complete before PUBCOMP and consequently omitting its same-identifier replay on session resume.",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
-        "witness": "f30a51d09075674d0a2b7c675d0848d8f36f03bef05948fa183ef57881775e9e",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "12f79317226e92bdfdf39d6ad7652ff700cc6d63165fc7c080c49091552a34ec",
         "mutant": "095c52440c250fd118c90cb8a10d132ef939dd81d315fc4c70e29b62ac935843"
       }
     },
@@ -5023,7 +5015,7 @@
       "mutant_does": "A delivery awaiting PUBCOMP is subject to Message Expiry: its PUBREL is not sent again after expiry",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave5 (69af8828)"
+        "source": "audit:L15-CLAIMS"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -5033,9 +5025,9 @@
       },
       "excludes": "Excludes expiring the sent QoS 2 delivery awaiting PUBCOMP, replaying its PUBREL with 0x92 after resume, or dropping its durable claim before the matching PUBCOMP.",
       "reviewed": {
-        "by": "independent review, wave5",
-        "at": "69af8828",
-        "witness": "e8f5dffb2215082dd3db6a811bab5b3fc60fe517d478b15a7b0d6945a730e18f",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
+        "witness": "fc39a4e5a616261f62e684438acb4253bc5a18b4e5bcbcaecea50a4b9932b63f",
         "mutant": "cae2aef14a47cbaec9c1140eb14217d42cbf0ff5697891d25ab029e240948893"
       }
     },
@@ -5695,11 +5687,10 @@
       "mutant_does": "A refusal CONNACK has Session Present 1",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave12 (b8aa7503)"
+        "source": "audit:L15-CLAIMS"
       },
       "needs": "B",
-      "finding": "a broker that sets Session Present on CONNACK reason 0x80 passes the observed 0x9B and 0x97 refusals => force a non-capacity session-open rejection and assert reason 0x80 with Session Present clear.",
-      "severity": "L",
+      "finding": "connect_wire.rs:1623 checks Session Present on 0x9B and 0x97. A broker setting it only on 0x80, the lowest valid refusal, passes. Force a non-capacity session-open rejection and require 0x80 with Session Present clear.",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -6593,16 +6584,12 @@
       },
       "mutant_does": "An identical filter already held is not replayed again",
       "review": {
-        "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "verdict": "weaker",
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes omitting retained replay with Retain Handling 0 or losing a numbered publication sent while replacement of the identical filter is held.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "cb9f606e04ee5b64f89e9a268266a2e9dc6416569999a26afe4a5d0199eb1d39",
-        "mutant": "96dacec78bed60bd59a7c840deed6033ec404f7c8cd969a94b4b6261830a2a6c"
-      }
+      "needs": "B",
+      "finding": "The rewritten patch still suppresses RH0 replay on an existing filter. retained_wire.rs:647 seeds one retained topic. A broker that replays only the first matching retained message passes. Keep the existing one-match case and held-publication test. Add two seeded topics under one identical wildcard resubscription and require both payloads."
     },
     {
       "version": "5.0",
@@ -6907,14 +6894,14 @@
       "mutant_does": "A zero-byte retained PUBLISH is stored as an empty retained row in SQLite",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes storing a zero-byte retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
         "witness": "651b84b93a6cbb55bc5876f25a36a77dae985b07520100ba0ee26241c5ba4dea",
-        "mutant": "6574efa18dcf24dd02c6a8a9d70d45bd948217860535e4463b6279795f2e530e"
+        "mutant": "aa72db151717a2d5bf742dc6b1f1d57c95ebf001dcbafc9e2e4936b1e17d59bf"
       }
     },
     {
@@ -6935,14 +6922,14 @@
       "mutant_does": "A zero-byte retained PUBLISH is stored as an empty retained row in SQLite",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes storing a zero-byte MQTT 3.1.1 retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
         "witness": "67bdf81fd3a8b823ac4adcc8c8bb2d8b37461ec44e3016af76d9a96648f5ae38",
-        "mutant": "1f4dd86a383e26eecf3e0d0050df91bb8593709e56f2af976df0fb498a67e49d"
+        "mutant": "427027f688517d7eb9c5848a5f5d1be506fd6ed98c18ca652bbe1734fe24e510"
       }
     },
     {
@@ -7593,10 +7580,10 @@
       "mutant_does": "A CONNACK 0x9B refusal is not followed by the close",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave21 (f9cd32a4)"
+        "source": "audit:L15-CLAIMS"
       },
       "needs": "B",
-      "finding": "a broker can pass while leaving the connection open after CONNACK 0x80 or when a full output queue prevents a refusal DISCONNECT from being sent => inject a non-capacity session-open rejection for 0x80 and force DISCONNECT enqueue to return Full on a live connection, requiring passive EOF/reset by the existing deadline in each case.",
+      "finding": "pending_wire.rs:1727 exercises CONNACK sent and suppressed, and DISCONNECT sent. A broker staying open when an established peer\u2019s DISCONNECT cannot be emitted passes. Force that output refusal and require passive EOF/reset. Include the 0x80 boundary.",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -8166,14 +8153,14 @@
       "mutant_does": "An identical filter keeps the existing subscription QoS and options in the store",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes delivering through the old QoS 1 subscription instead of, or alongside, its identical-filter QoS 0 replacement.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "mqttium-reviewer (Codex)",
+        "at": "c0cc5918",
         "witness": "4467719294a6fcee7aae5edbefeb0cd2bea1e3cf04edecf14a496e64f94994ab",
-        "mutant": "b52621853de5e28daa8e4f4c45f117a68b491432cf156858c74b2c23c7c94f31"
+        "mutant": "4e427c19ee202182e14eb29fd269005dfce42e8d2d2670d6ed3a101ef219f39a"
       }
     },
     {
@@ -8645,10 +8632,10 @@
       "mutant_does": "An MQTT 5 CONNECT refused as outside the profile (CONNACK 0x83) leaves the connection open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 4 (42d11f00)"
+        "source": "audit:L15-CLAIMS"
       },
       "needs": "B",
-      "finding": "a broker that closes only for reason codes greater than 0x80 passes all four cases and stays open at 0x80 => inject a non-capacity session-open rejection and require CONNACK 0x80 followed by passive close, or scope the claim to the four tested codes."
+      "finding": "connect_wire.rs:782 checks passive close after 0x83, 0x85, 0x8C, and 0x9B. A broker using reason > 0x80 passes. Require a complete 0x80 CONNACK and passive close under the same deadline."
     },
     {
       "version": "5.0",

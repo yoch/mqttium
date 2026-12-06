@@ -2870,7 +2870,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_identical_subscribe_with_retain_handling_0_resends_the_retained_message`): a retained message on r/s is replayed at the first subscription (QoS 1); the same filter again at QoS 0 with Retain Handling 0 replays it again (RETAIN 1, QoS 0) and a live publication sent after the SUBACK follows, nothing lost (`rh0-resubscribe-resends`). Store diff mutant `MQTT-3.8.4-3.mutant` (shared with 3.1.1 MQTT-3.8.4-3): an identical filter already held is not replayed. Previous note: A repeated filter with Retain Handling 0 is replayed (store level), and a delivery already owed survives the replacement (core level)."
       },
       {
@@ -5155,7 +5155,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `offline-messages-stored` (the QoS 1 and both QoS 2 messages published while the session had no connection are delivered on resume); diff mutant `MQTT-3.1.2-5.mutant`: no QoS 1/2 target for a session without a connection. Previous note: Twelve QoS 1 messages are stored for an offline session and delivered at reconnection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -6414,7 +6414,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_identical_subscribe_replaces_and_replays`, level 4): a subscriber holding r/s at QoS 1 (retained replay read, guard) subscribes r/s again at QoS 0 (SUBACK [0]); then a live QoS 1 publication and a fence are sent; before the fence it reads exactly the retained message re-sent at QoS 0 with RETAIN 1, then the live one once, at QoS 0 (`resubscribe-replaces`): replaced (new QoS, no second route) and replayed. Store diff mutant `MQTT-3.8.4-3.mutant`: no replay for an identical filter already held. Trap: the live publication must wait for the second SUBACK, else it may be routed under the old subscription (QoS 1), which is allowed. Previous note: One route remains after a repeated filter, its retained messages are replayed and a delivery already owed survives. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
