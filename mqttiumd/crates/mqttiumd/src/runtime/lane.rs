@@ -13,12 +13,15 @@
 //! The lane is FIFO: an input popped from the front and refused goes to
 //! the back, behind the ones not tried yet, so `refused` attempts since the
 //! last forgetting have tried every input of the lane once `refused`
-//! reaches its length. The count is capped by the length, and an input
-//! removed is never counted again.
+//! reaches its length. The refused inputs are the last `refused` of the
+//! lane (an input refused at the head holds every input behind it, which
+//! are then all refused): a removal lowers the count exactly when it takes
+//! one of them, so an untried input is never hidden by the removal of a
+//! refused one, and an input removed is never counted again.
 
 use super::Input;
 use std::collections::VecDeque;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 
 #[derive(Default)]
 pub(super) struct Lane {
@@ -54,11 +57,12 @@ impl Lane {
         self.refused = (self.refused + 1).min(self.queue.len());
     }
 
-    /// An input refused by an attempt keeps its place at the head.
+    /// An input refused by an attempt keeps its place at the head, and
+    /// every input behind it waits for it.
     #[inline]
     pub(super) fn refuse_front(&mut self, input: Input) {
         self.queue.push_front(input);
-        self.refused = (self.refused + 1).min(self.queue.len());
+        self.refused = self.queue.len();
     }
 
     /// Every input of the lane waits behind its refused head.
@@ -79,6 +83,60 @@ impl Lane {
         self.refused = 0;
     }
 
+    /// Whether the input at `index` is one of the refused ones.
+    #[inline]
+    fn is_refused(&self, index: usize) -> bool {
+        index < self.queue.len() && index >= self.queue.len() - self.refused.min(self.queue.len())
+    }
+
+    /// The head, out of the lane.
+    #[inline]
+    pub(super) fn pop_front(&mut self) -> Option<Input> {
+        if self.is_refused(0) {
+            self.refused -= 1;
+        }
+        self.queue.pop_front()
+    }
+
+    /// The input at `index`, out of the lane.
+    pub(super) fn remove(&mut self, index: usize) -> Option<Input> {
+        if self.is_refused(index) {
+            self.refused -= 1;
+        }
+        self.queue.remove(index)
+    }
+
+    /// Keeps the inputs `keep` accepts, the refused ones still counted.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Input) -> bool) {
+        let first_refused = self.queue.len() - self.refused.min(self.queue.len());
+        let mut index = 0;
+        let mut refused = 0;
+        self.queue.retain(|input| {
+            let kept = keep(input);
+            if kept && index >= first_refused {
+                refused += 1;
+            }
+            index += 1;
+            kept
+        });
+        self.refused = refused;
+    }
+
+    /// Every input, out of the lane, in order.
+    pub(super) fn drain(
+        &mut self,
+        all: std::ops::RangeFull,
+    ) -> std::collections::vec_deque::Drain<'_, Input> {
+        self.refused = 0;
+        self.queue.drain(all)
+    }
+
+    /// Every input, out of the lane.
+    pub(super) fn clear(&mut self) {
+        self.queue.clear();
+        self.refused = 0;
+    }
+
     /// The refusals counted. Tests.
     #[cfg(test)]
     pub(super) fn refused(&self) -> usize {
@@ -92,14 +150,6 @@ impl Deref for Lane {
     #[inline]
     fn deref(&self) -> &VecDeque<Input> {
         &self.queue
-    }
-}
-
-/// Pops, removals and the other reads: none of them queues an input.
-impl DerefMut for Lane {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut VecDeque<Input> {
-        &mut self.queue
     }
 }
 
