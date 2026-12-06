@@ -2388,12 +2388,17 @@ impl Runtime<'_> {
         self.deferred_inputs.pop_front()
     }
 
-    /// The next ordinary input: an observed acknowledgement first, then
-    /// the oldest input. The pop is the value returned: the input moves
+    /// The next ordinary input: an observed acknowledgement first, while
+    /// the round's budget of them lasts, then the oldest input. Each
+    /// acknowledgement queued when a round starts is selected at most once
+    /// in it (`ack_budget`): one the core refused waits for the next round,
+    /// and the ordinary inputs, which may hold the result that releases
+    /// it, have their turn. The pop is the value returned: the input moves
     /// once, from its lane to the caller's slot.
     #[inline]
-    fn pop_ordinary_input(&mut self) -> Option<Input> {
-        if !self.ack_inputs.is_empty() {
+    fn pop_ordinary_input(&mut self, ack_budget: &mut usize) -> Option<Input> {
+        if *ack_budget > 0 && !self.ack_inputs.is_empty() {
+            *ack_budget -= 1;
             return self.ack_inputs.pop_front();
         }
         if let Some(Input::WorkAvailable { session }) = self.inputs.front() {
@@ -2422,6 +2427,7 @@ impl Runtime<'_> {
         terminal_budget: &mut usize,
         expiry_budget: &mut usize,
         expiry_turn: &mut bool,
+        ack_budget: &mut usize,
     ) -> Option<Input> {
         // A wake serves the oldest packet that waits, ahead of everything
         // else and without moving the others.
@@ -2459,7 +2465,7 @@ impl Runtime<'_> {
             *expiry_turn = false;
             return self.message_expiry_input.take();
         }
-        self.pop_ordinary_input()
+        self.pop_ordinary_input(ack_budget)
     }
 
     fn retain_deferred(&mut self, mut keep: impl FnMut(&Input) -> bool) {
@@ -3508,6 +3514,9 @@ impl Runtime<'_> {
         let mut closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
         let mut terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
         let mut expiry_budget = self.expiry_inputs.len().min(4);
+        // Each observed acknowledgement queued when a round starts is
+        // selected at most once in it (`pop_ordinary_input`).
+        let mut ack_budget = self.ack_inputs.len();
         // The message expiry, as a control input, has one turn per round.
         let mut expiry_turn = self.message_expiry_input.is_some();
         let mut step_budget = (self.inputs.len()
@@ -3536,7 +3545,7 @@ impl Runtime<'_> {
                     && self.expiry_inputs.is_empty()
                     && self.message_expiry_input.is_none()
                 {
-                    self.pop_ordinary_input()
+                    self.pop_ordinary_input(&mut ack_budget)
                 } else {
                     self.pop_selected_input(
                         &mut from_retry,
@@ -3545,6 +3554,7 @@ impl Runtime<'_> {
                         &mut terminal_budget,
                         &mut expiry_budget,
                         &mut expiry_turn,
+                        &mut ack_budget,
                     )
                 };
                 let Some(input) = input_slot.as_mut() else {
@@ -4394,6 +4404,7 @@ impl Runtime<'_> {
                 break;
             }
             control_budget = self.control_inputs.len().min(crate::writer::CONTROL_QUEUE);
+            ack_budget = self.ack_inputs.len();
             expiry_turn = self.message_expiry_input.is_some();
             closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
             terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
