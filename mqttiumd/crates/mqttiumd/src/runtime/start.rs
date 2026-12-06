@@ -1089,7 +1089,7 @@ pub(super) fn run_inner_with(
     // Every session can hold a window of exchanges only its client ends:
     // the table is sized for the sessions, not for the connections (record
     // 0061).
-    let max_exchanges = crate::writer::SESSIONS * crate::receiving::MAXIMUM;
+    let max_exchanges = super::OWNER_DELIVERY_ROWS;
     let mut runtime = runtime_on_boot(
         writer,
         boot,
@@ -1553,7 +1553,7 @@ pub(super) fn runtime_on_boot<'a>(
     // Every session can hold a window of exchanges only its client ends:
     // the table is sized for the sessions, not for the connections (record
     // 0061).
-    let max_exchanges = crate::writer::SESSIONS * crate::receiving::MAXIMUM;
+    let max_exchanges = super::OWNER_DELIVERY_ROWS;
     let mut owner = Owner::new(
         OwnerConfig {
             max_sessions: nz(crate::writer::SESSIONS as u32),

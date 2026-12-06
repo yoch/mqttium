@@ -957,7 +957,7 @@ impl ShardPool {
         let mut shards = Vec::with_capacity(outboxes.len());
         let mut ready_rxs = Vec::with_capacity(outboxes.len());
 
-        let max_exchanges = crate::writer::SESSIONS * crate::receiving::MAXIMUM;
+        let max_exchanges = crate::runtime::OWNER_DELIVERY_ROWS;
         let shard_owner_config = OwnerConfig {
             max_sessions: NonZeroU32::new(crate::writer::SESSIONS as u32).expect("nonzero"),
             max_routes: NonZeroU32::new(1).expect("nonzero"),

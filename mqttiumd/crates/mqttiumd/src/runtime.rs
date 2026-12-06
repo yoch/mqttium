@@ -74,6 +74,10 @@ pub(super) const fn page_quota(in_flight: usize) -> usize {
 }
 const DEADLINE_INPUTS: usize = 4;
 const ORDINARY_INPUTS: usize = 92;
+/// The rows of an owner's delivery table: every session's window of
+/// exchanges (`start.rs`, `delivery_shard.rs`), the bound of the outgoing
+/// bindings (`Limits::outgoing_bindings`).
+pub(crate) const OWNER_DELIVERY_ROWS: usize = crate::writer::SESSIONS * crate::receiving::MAXIMUM;
 /// Maximum concurrent distinct non-destructive session openings in flight on
 /// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
 const LIFECYCLE_IN_FLIGHT: usize = 16;
@@ -252,9 +256,9 @@ pub(super) enum Reserved {
     /// a Will read: a place of the writer's reply storage.
     Reply,
     /// An outgoing packet identifier bound to its delivery: not reserved,
-    /// bounded. Each connection that is a peer holds no more than its
-    /// outgoing window, the box's PUBLISH and PUBREL frames included, and
-    /// the table holds every peer's.
+    /// bounded. Each binding, and each PUBLISH or PUBREL frame waiting in
+    /// the box, names a distinct live delivery row of the owner, whose
+    /// table has `OWNER_DELIVERY_ROWS` rows at most.
     Bindings,
 }
 
@@ -363,12 +367,13 @@ pub struct Limits {
     ordinary_inputs: usize,
     /// Effects the core may hold between two dispatches.
     effect_box: usize,
-    /// Outgoing packet identifiers in flight: the whole outgoing window of
-    /// every connection (`MAX_OUTGOING_WINDOW`). A binding lives only while
-    /// its connection is a peer (`Runtime::close` drops a closed
-    /// generation's) and its delivery awaits an acknowledgement, and the
-    /// core claims no more deliveries for a connection than its window: the
-    /// table never refuses a binding (`Runtime::check_reservations`).
+    /// Outgoing packet identifiers in flight: the rows of an owner's
+    /// delivery table (`OWNER_DELIVERY_ROWS`). Each binding, and each PUBLISH
+    /// or PUBREL waiting in the box, names a distinct live delivery row of
+    /// the owner that emitted it: a connection's window does not bound
+    /// them, since the PUBRELs sent again on a resumed session take no
+    /// place of the new connection's PUBLISH window. The table never
+    /// refuses a binding (`Runtime::check_reservations`).
     pub(crate) outgoing_bindings: usize,
     pub(crate) timers: usize,
     /// Concurrent business commands/work reads allowed in flight to the writer.
@@ -443,7 +448,7 @@ impl Limits {
             // is never what keeps a window-respecting client waiting.
             ordinary_inputs: ORDINARY_INPUTS * scale + connections * crate::receiving::MAXIMUM,
             effect_box,
-            outgoing_bindings: connections * mqttiumd_core::owner::MAX_OUTGOING_WINDOW as usize,
+            outgoing_bindings: OWNER_DELIVERY_ROWS,
             timers: TIMERS * scale,
             in_flight,
             pass_facts,
@@ -2476,48 +2481,61 @@ impl Runtime<'_> {
                 ]
             }
             Reserved::Bindings => {
-                let mut by_generation: BTreeMap<ConnectionGeneration, usize> = BTreeMap::new();
+                // Each binding and each PUBLISH or PUBREL frame waiting in
+                // the box names a distinct delivery, live in the owner's
+                // table (whose deliveries a delivery shard holds, with
+                // shards, the coordinator does not see).
+                let mut rows: BTreeMap<DeliveryId, &str> = BTreeMap::new();
                 let mut queued = 0;
                 for effect in self.owner.outbox().pending() {
-                    let connection = match effect.effect() {
-                        Effect::EmitPublish { connection, .. }
+                    let (connection, delivery) = match effect.effect() {
+                        Effect::EmitPublish {
+                            connection,
+                            delivery,
+                            ..
+                        }
                         | Effect::EmitFrame {
                             connection,
-                            pubrel: Some(_),
+                            pubrel: Some((delivery, _)),
                             ..
-                        } => connection,
+                        } => (connection, *delivery),
                         _ => continue,
                     };
-                    if self.peers.contains_key(&connection.generation) {
-                        queued += 1;
-                        *by_generation.entry(connection.generation).or_default() += 1;
+                    if !self.peers.contains_key(&connection.generation) {
+                        continue;
+                    }
+                    queued += 1;
+                    if let Some(earlier) = rows.insert(delivery, "a frame in the box") {
+                        panic!("{earlier} and a frame in the box name {delivery:?}");
                     }
                 }
-                for (connection, _) in self.outgoing_bindings.keys() {
+                for ((connection, packet_id), target) in self.outgoing_bindings.iter() {
                     assert!(
                         self.peers.contains_key(&connection.generation),
                         "a binding of {:?}, no longer a peer",
                         connection.generation
                     );
-                    *by_generation.entry(connection.generation).or_default() += 1;
+                    if let Some(earlier) = rows.insert(target.delivery, "a binding") {
+                        panic!(
+                            "{earlier} and the binding of {packet_id:?} name {:?}",
+                            target.delivery
+                        );
+                    }
                 }
-                let window = usize::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW);
-                let mut quotas: Vec<Quota> = by_generation
-                    .into_values()
-                    .map(|held| Quota {
-                        name: "a connection's outgoing window",
-                        queued: 0,
-                        held,
-                        total: window,
-                    })
-                    .collect();
-                quotas.push(Quota {
+                if self.shards.is_none() {
+                    for delivery in rows.keys() {
+                        assert!(
+                            self.owner.live_delivery_row(*delivery).is_some(),
+                            "a binding or frame of {delivery:?}, no live delivery"
+                        );
+                    }
+                }
+                vec![Quota {
                     name: "binding table",
                     queued,
                     held: self.outgoing_bindings.len(),
                     total: self.limits.outgoing_bindings,
-                });
-                quotas
+                }]
             }
             // With delivery shards the reads of work take the storage as
             // they are dispatched, unreserved: no quota is checked there.

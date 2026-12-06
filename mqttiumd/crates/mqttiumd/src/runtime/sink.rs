@@ -662,28 +662,6 @@ impl EffectSink for Sink<'_, '_> {
             } => {
                 let (connection, frame) = (*connection, *frame);
                 let receive_serial = *publish_order;
-                let binding = match (*pubrel, frame) {
-                    (Some((delivery, claim)), OutboundFrame::Pubrel { packet_id }) => {
-                        let key = (connection, packet_id);
-                        if self.outgoing_bindings.len() >= self.limits.outgoing_bindings {
-                            return offer.refuse(SubmitBlock::InFlightLimit);
-                        }
-                        if self.outgoing_bindings.contains_key(&key) {
-                            self.error = Some(Failure::plain("pubrel_binding_conflict"));
-                            return offer.refuse(SubmitBlock::InFlightLimit);
-                        }
-                        Some((
-                            key,
-                            PubackTarget {
-                                delivery,
-                                claim,
-                                frame: id,
-                            },
-                        ))
-                    }
-                    (None, _) => None,
-                    (Some(_), _) => unreachable!("only PUBREL binds an outgoing occurrence here"),
-                };
                 let terminal = match frame {
                     OutboundFrame::Puback { .. } => Some(Terminal::Puback),
                     OutboundFrame::Pubcomp { .. } => Some(Terminal::Pubcomp),
@@ -738,6 +716,31 @@ impl EffectSink for Sink<'_, '_> {
                         progress: FrameProgress::Failed,
                     });
                     return offer.accept_mut(|_| {});
+                };
+                // A PUBREL binds its identifier to its delivery, once its
+                // generation is found usable: a stale one fails above
+                // without taking a binding or waiting for one.
+                let binding = match (*pubrel, frame) {
+                    (Some((delivery, claim)), OutboundFrame::Pubrel { packet_id }) => {
+                        let key = (connection, packet_id);
+                        if self.outgoing_bindings.len() >= self.limits.outgoing_bindings {
+                            return offer.refuse(SubmitBlock::InFlightLimit);
+                        }
+                        if self.outgoing_bindings.contains_key(&key) {
+                            self.error = Some(Failure::plain("pubrel_binding_conflict"));
+                            return offer.refuse(SubmitBlock::InFlightLimit);
+                        }
+                        Some((
+                            key,
+                            PubackTarget {
+                                delivery,
+                                claim,
+                                frame: id,
+                            },
+                        ))
+                    }
+                    (None, _) => None,
+                    (Some(_), _) => unreachable!("only PUBREL binds an outgoing occurrence here"),
                 };
                 // The answer of one unit request of a larger SUBSCRIBE or
                 // UNSUBSCRIBE: it is kept for the one acknowledgement of

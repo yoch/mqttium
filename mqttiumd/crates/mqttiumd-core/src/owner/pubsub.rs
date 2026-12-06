@@ -2030,6 +2030,14 @@ impl Owner {
         })
     }
 
+    /// The row of the delivery `delivery` while it is live: what a
+    /// binding of its packet identifier, or its frame waiting in the box,
+    /// stands for. For checks.
+    #[must_use]
+    pub fn live_delivery_row(&self, delivery: DeliveryId) -> Option<usize> {
+        self.pubsub.deliveries.slot_of(delivery)
+    }
+
     /// Fused check used by runtime outgoing-binding pruning: verifies in a
     /// single lookup whether `(connection, packet_id)` still resolves to
     /// `target` for either QoS 1 PUBACK or QoS 2 PUBREC.
