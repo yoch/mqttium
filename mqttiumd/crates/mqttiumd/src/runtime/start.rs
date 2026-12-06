@@ -1703,6 +1703,12 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(test)]
         force_ack_capacity: None,
         #[cfg(test)]
+        force_pubrec_capacity: None,
+        #[cfg(test)]
+        hold_delivery_started: false,
+        #[cfg(test)]
+        held_results: Vec::new(),
+        #[cfg(test)]
         immediate_reply_off: false,
         #[cfg(test)]
         immediate_replies: 0,
