@@ -1660,7 +1660,7 @@ pub(super) fn runtime_on_boot<'a>(
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         ready_raw: Vec::new(),
-        pending_peers: FlatSet::new(),
+        pending_peers: PendingPeers::new(),
         capacity_waiters: 0,
         retiring: Vec::new(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
