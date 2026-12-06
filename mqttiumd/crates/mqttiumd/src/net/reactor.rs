@@ -3278,7 +3278,9 @@ mod tests {
 
     impl Driven for Scripted {
         fn descriptor(&self) -> RawFd {
-            self.pipe.as_ref().map_or(-1, |(reader, _)| reader.as_raw_fd())
+            self.pipe
+                .as_ref()
+                .map_or(-1, |(reader, _)| reader.as_raw_fd())
         }
         fn turn(
             &mut self,
@@ -3437,7 +3439,9 @@ mod tests {
             time: Duration::ZERO,
             bytes: 0,
         };
-        let _ = fx.lp.run_ready(Some((spent, Instant::now(), moved_bytes())));
+        let _ = fx
+            .lp
+            .run_ready(Some((spent, Instant::now(), moved_bytes())));
         assert_eq!(fx.runs(), ["A"]);
 
         // The counter at its last value: two refused registrations take
