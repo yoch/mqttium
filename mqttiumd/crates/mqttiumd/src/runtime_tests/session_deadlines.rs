@@ -340,35 +340,56 @@ fn an_accepted_checkpoint_left_unanswered_degrades_at_its_instant() {
     });
 }
 
-/// On the system clock, a coordinator parked with no earlier bound is
-/// signalled when a detached session's expiry comes, and not much later.
+/// On the system clock, a waiter parked on the boot-time timer's own
+/// `Wake`, which nothing else signals, with no earlier bound, is signalled
+/// when a detached session's expiry comes, and not much later; with the
+/// signal omitted after the timer's task read the expiration, it waits to
+/// its bound. Either way the next pass expires the session.
 #[test]
 fn a_parked_coordinator_is_signalled_at_a_session_expiry() {
-    with_runtime(128, |runtime, _| {
-        let session = detached(runtime, b"boot-timer-threaded", 1);
-        runtime.turn_at(Instant::now()).unwrap();
-        let due = deadline_of(runtime, session);
-        let logical = runtime.session_now().unwrap();
-        let due_at = Instant::now() + Duration::from_nanos(due.saturating_sub(logical));
-        let bound = Instant::now() + Duration::from_secs(10);
-        let woken = loop {
-            let signalled = runtime.wake.wait_until(Some(bound));
-            if Instant::now() >= bound {
-                break None;
+    for silent in [false, true] {
+        with_runtime(128, |runtime, _| {
+            let isolated = crate::wake::Wake::new();
+            runtime.session_deadlines.open_boot_timer_on(
+                crate::net::reactor::Reactors::shared().unwrap(),
+                &isolated,
+            );
+            if silent {
+                runtime.session_deadlines.silence_boot_timer();
             }
-            if signalled && runtime.session_now().unwrap() >= due {
-                break Some(Instant::now());
+            let session = detached(runtime, b"boot-timer-threaded", 1);
+            runtime.turn_at(Instant::now()).unwrap();
+            let due = deadline_of(runtime, session);
+            let logical = runtime.session_now().unwrap();
+            let due_at = Instant::now() + Duration::from_nanos(due.saturating_sub(logical));
+            let bound = due_at + Duration::from_secs(2);
+            let woken = loop {
+                if isolated.wait_until(Some(bound)) {
+                    break Some(Instant::now());
+                }
+                if Instant::now() >= bound {
+                    break None;
+                }
+            };
+            if silent {
+                assert_eq!(woken, None, "a silent timer signalled its waiter");
+                assert_eq!(runtime.session_deadlines.boot_timer_fired(), 1);
+            } else {
+                let woken = woken.expect("no signal at the session's expiry");
+                assert!(
+                    runtime.session_now().unwrap() >= due,
+                    "signalled before the expiry"
+                );
+                assert!(
+                    woken < due_at + Duration::from_millis(500),
+                    "signalled {:?} after the expiry",
+                    woken.saturating_duration_since(due_at)
+                );
             }
-        };
-        let woken = woken.expect("no signal at the session's expiry");
-        assert!(
-            woken < due_at + Duration::from_millis(500),
-            "signalled {:?} after the expiry",
-            woken.saturating_duration_since(due_at)
-        );
-        runtime.turn_at(Instant::now()).unwrap();
-        assert!(queued(runtime, session));
-    });
+            runtime.turn_at(Instant::now()).unwrap();
+            assert!(queued(runtime, session));
+        });
+    }
 }
 
 /// In the single-owner mode, the owner parked in its poll with no other
