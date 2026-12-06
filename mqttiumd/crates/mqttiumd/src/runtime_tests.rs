@@ -5004,7 +5004,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
         let _ = runtime.wake.take();
         assert_eq!(
             super::start::owner_wait(runtime, false, false),
-            Duration::MAX,
+            None,
             "an idle runtime owes a summary"
         );
         let producer = runtime.events.at_level_for_test(crate::events::Level::Ops);
@@ -5022,9 +5022,10 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
         let counted = Instant::now();
         runtime.turn_at(counted).unwrap();
         let wait = super::start::owner_wait(runtime, false, false);
-        assert!(
-            wait <= COUNTERS_INTERVAL && wait + Duration::from_millis(500) > COUNTERS_INTERVAL,
-            "the summary is owed {wait:?} after the count"
+        assert_eq!(
+            wait,
+            Some(counted + COUNTERS_INTERVAL),
+            "the summary is owed one interval after the count"
         );
         assert!(counters_records(directory).is_empty(), "written early");
         runtime.turn_at(counted + COUNTERS_INTERVAL).unwrap();
@@ -5035,7 +5036,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
         );
         assert_eq!(
             super::start::owner_wait(runtime, false, false),
-            Duration::MAX,
+            None,
             "a written summary is still owed"
         );
         runtime.turn_at(counted + 2 * COUNTERS_INTERVAL).unwrap();
