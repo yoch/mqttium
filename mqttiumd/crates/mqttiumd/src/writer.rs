@@ -110,6 +110,14 @@ impl StoreBackend {
         }
     }
 
+    #[cfg(feature = "bench-stats")]
+    fn log_wal_len(&self) -> Option<u64> {
+        match self {
+            Self::Log(s) => Some(s.wal_len()),
+            _ => None,
+        }
+    }
+
     fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
         match self {
             Self::Durable(s) => s.has_will_for_client(client),
@@ -1310,9 +1318,17 @@ impl WriterStart {
             match turn {
                 WriterTurn::Again => {}
                 WriterTurn::Wait { timeout, .. } => {
+                    #[cfg(feature = "bench-stats")]
+                    {
+                        writer.bench_stats.wait_returns += 1;
+                    }
                     writer.requests.wait_for(timeout);
                 }
-                WriterTurn::Exit(result) => return result,
+                WriterTurn::Exit(result) => {
+                    #[cfg(feature = "bench-stats")]
+                    writer.bench_stats.emit();
+                    return result;
+                }
             }
         }
     }
@@ -1381,7 +1397,98 @@ impl WriterStart {
             cancel_announced: false,
             #[cfg(feature = "test-hooks")]
             duplicate_control: None,
+            #[cfg(feature = "bench-stats")]
+            bench_stats: BenchWriterStats::new(),
         })
+    }
+}
+
+#[cfg(feature = "bench-stats")]
+struct BenchWriterStats {
+    started: Instant,
+    turns: u64,
+    wait_returns: u64,
+    groups: u64,
+    members: u64,
+    /// Buckets: 1, 2, 3..4, 5..8, 9..16, 17..32, 33..64, 65..128, 129+
+    group_buckets: [u64; 9],
+    apply_group_ns_total: u64,
+    apply_group_ns_max: u64,
+    /// `(elapsed_ms, wal_len_before, pause_us)` whenever `LogStore` compacts inline.
+    checkpoints: Vec<(u64, u64, u64)>,
+}
+
+#[cfg(feature = "bench-stats")]
+impl BenchWriterStats {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            turns: 0,
+            wait_returns: 0,
+            groups: 0,
+            members: 0,
+            group_buckets: [0; 9],
+            apply_group_ns_total: 0,
+            apply_group_ns_max: 0,
+            checkpoints: Vec::new(),
+        }
+    }
+
+    fn record_group(
+        &mut self,
+        len: usize,
+        dur: Duration,
+        wal_before: Option<u64>,
+        wal_after: Option<u64>,
+    ) {
+        self.groups += 1;
+        self.members += len as u64;
+        let b = match len {
+            0 | 1 => 0,
+            2 => 1,
+            3..=4 => 2,
+            5..=8 => 3,
+            9..=16 => 4,
+            17..=32 => 5,
+            33..=64 => 6,
+            65..=128 => 7,
+            _ => 8,
+        };
+        self.group_buckets[b] += 1;
+        let ns = u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX);
+        self.apply_group_ns_total = self.apply_group_ns_total.saturating_add(ns);
+        self.apply_group_ns_max = self.apply_group_ns_max.max(ns);
+        if let (Some(before), Some(after)) = (wal_before, wal_after)
+            && after < before
+        {
+            let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.checkpoints.push((elapsed_ms, before, ns / 1_000));
+        }
+    }
+
+    fn emit(&self) {
+        let payload = json!({
+            "turns": self.turns,
+            "wait_returns": self.wait_returns,
+            "groups": self.groups,
+            "members": self.members,
+            "mean_group": if self.groups == 0 { 0.0 } else { self.members as f64 / self.groups as f64 },
+            "wakes_per_member": if self.members == 0 { 0.0 } else { self.wait_returns as f64 / self.members as f64 },
+            "group_buckets_1_2_4_8_16_32_64_128_256": self.group_buckets,
+            "mean_group_us": if self.groups == 0 { 0.0 } else { self.apply_group_ns_total as f64 / 1e3 / self.groups as f64 },
+            "max_group_us": self.apply_group_ns_max as f64 / 1e3,
+            "checkpoints_ms_wal_us": self.checkpoints,
+        });
+        let line = format!("BENCH_WRITER_STATS {payload}\n");
+        if let Ok(path) = std::env::var("MQTTIUMD_BENCH_STATS_PATH") {
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        } else {
+            eprint!("{line}");
+        }
     }
 }
 
@@ -1443,6 +1550,8 @@ pub(crate) struct WriterLoop {
     cancel_announced: bool,
     #[cfg(feature = "test-hooks")]
     duplicate_control: Option<ControlResponse>,
+    #[cfg(feature = "bench-stats")]
+    bench_stats: BenchWriterStats,
 }
 
 impl WriterLoop {
@@ -1507,8 +1616,14 @@ impl WriterLoop {
             shard_rr,
             #[cfg(feature = "test-hooks")]
             duplicate_control,
+            #[cfg(feature = "bench-stats")]
+            bench_stats,
             ..
         } = self;
+        #[cfg(feature = "bench-stats")]
+        {
+            bench_stats.turns += 1;
+        }
         let (idle, group) = (*idle, *group);
         #[cfg(feature = "test-hooks")]
         if replay_controls(store, state, hooks, events).is_err() {
@@ -2018,7 +2133,17 @@ impl WriterLoop {
                 writer_step(WriterStep::StopTaken);
             }
             if !members.is_empty() {
+                #[cfg(feature = "bench-stats")]
+                let (bench_len, bench_start, bench_wal_before) =
+                    (members.len(), Instant::now(), store.log_wal_len());
                 group_responses_into(store, members, events, cancel, lanes);
+                #[cfg(feature = "bench-stats")]
+                bench_stats.record_group(
+                    bench_len,
+                    bench_start.elapsed(),
+                    bench_wal_before,
+                    store.log_wal_len(),
+                );
                 members.clear();
                 worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
             }
@@ -5074,7 +5199,8 @@ fn bootstrap_bound(
             let mut random = [0u8; 8];
             getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
             let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
-            let log_store = mqttiumd_store_volatile::LogStore::open_or_create(
+            #[cfg_attr(not(feature = "bench-stats"), allow(unused_mut))]
+            let mut log_store = mqttiumd_store_volatile::LogStore::open_or_create(
                 path,
                 incarnation,
                 limits(),
@@ -5082,6 +5208,12 @@ fn bootstrap_bound(
                 require_existing,
             )
             .map_err(database_open_error)?;
+            #[cfg(feature = "bench-stats")]
+            if let Ok(raw) = std::env::var("MQTTIUMD_BENCH_CHECKPOINT_BYTES")
+                && let Ok(bytes) = raw.parse::<u64>()
+            {
+                log_store.set_checkpoint_bytes(bytes);
+            }
             StoreBackend::Log(log_store)
         }
         StorageMode::Volatile {

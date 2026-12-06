@@ -34,7 +34,14 @@ serde_json = "1"
 # The kill points of the bench (plan L7-kill-inside-a-transaction). Off by
 # default; a build of the product never enables it.
 kill-points = ["rusqlite/hooks"]
+# Statement-level SQLite profile trace for tests/benchmarks only. Off by
+# default; never enabled in distribution builds.
+stmt-trace = ["rusqlite/trace"]
 
 [[test]]
 name = "kill_points"
 required-features = ["kill-points"]
+
+[[test]]
+name = "stmt_profile"
+required-features = ["stmt-trace"]
