@@ -1863,3 +1863,42 @@ fn a_checkpoint_whose_last_promotion_left_a_failing_repair_is_not_reported_done(
     }
     .recovers("after a repair left by the last promotion of a checkpoint");
 }
+
+/// One bit changed in the flags byte of the sealed `.mlog`, beside a
+/// `.mlog.next` holding acknowledged frames: no single-bit change may turn
+/// the sealed header back into one the older binary reads, which would
+/// replay `.mlog` alone and omit the frames of `.mlog.next`. This binary
+/// refuses the pair or recovers every acknowledged frame.
+#[test]
+fn a_single_bit_change_of_the_seal_never_lets_the_older_binary_omit_the_suffix() {
+    let crashed = crash_at(StorePoint::Promoting, |_| Vec::new());
+    assert!(logical_len(&crashed.next()) > HEADER, "frames in the suffix");
+    for bit in 0..8 {
+        let copy = crashed.copy("seal-bit");
+        flip_bit(&copy.wal(), 7, bit);
+        let read = older_binary_reads(&copy.wal());
+        assert!(read.is_err(), "bit {bit}: the older binary reads `.mlog`");
+        match copy.open() {
+            Ok(store) => assert_eq!(store.snapshot().unwrap(), copy.expected, "bit {bit}"),
+            Err(error) => assert!(
+                matches!(error, OpenError::Corrupt | OpenError::UnsupportedLogFormat),
+                "bit {bit}: {error:?}"
+            ),
+        }
+    }
+}
+
+fn flip_bit(path: &Path, at: u64, bit: u8) {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut byte = [0u8; 1];
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.read_exact(&mut byte).unwrap();
+    byte[0] ^= 1 << bit;
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.write_all(&byte).unwrap();
+    file.sync_all().unwrap();
+}
