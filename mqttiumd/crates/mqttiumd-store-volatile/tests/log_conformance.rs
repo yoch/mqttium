@@ -532,10 +532,11 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
     );
     let a1 = world.admission(1, 7, &[b'x'; 512], &[world.b]);
     assert!(world.store.apply(&a1).committed_now());
-    // The write started the automatic checkpoint: its image is written off
-    // the writer. The explicit checkpoint joins it and completes the
+    // The writes started the automatic checkpoint: its image is written off
+    // the writer, and a later write may already have completed it. The
+    // explicit checkpoint joins a running worker and completes the
     // rotation, leaving the log header-only.
-    assert!(dir.join("secured.sqlite.mlog.next").exists());
+    assert!(world.store.checkpoint_stats().rotations >= 1);
     world
         .store
         .compact()
