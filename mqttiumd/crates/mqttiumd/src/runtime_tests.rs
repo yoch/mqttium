@@ -11256,6 +11256,10 @@ mod peer_deadlines;
 mod ready_turns;
 #[path = "runtime_tests/session_deadlines.rs"]
 mod session_deadlines;
+#[path = "runtime_tests/scalar_maintenance.rs"]
+mod scalar_maintenance;
+#[path = "runtime_tests/scalar_waits.rs"]
+mod scalar_waits;
 #[path = "runtime_tests/session_debt.rs"]
 mod session_debt;
 #[path = "runtime_tests/settled_wait.rs"]
