@@ -5569,6 +5569,11 @@ impl Runtime<'_> {
                     if wake_control {
                         self.writer.wake_control();
                     }
+                    // The effects the step submitted inline took their
+                    // charges without passing through the box: the check
+                    // of the dispatch runs at their submission too.
+                    #[cfg(test)]
+                    self.check_reservations("inline dispatch");
                     outcome
                 } else if let Some(shards) = self.shards.as_mut() {
                     self.owner.step_in_place_with_oracle(
