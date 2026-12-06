@@ -755,3 +755,98 @@ fn the_binding_table_at_its_bound() {
     assert!(bytes <= 8 << 20, "{bytes} bytes");
 }
 
+
+/// A CONNACK at the head of the box with no ordinary place left: its work
+/// notification waits with the others for a place (`pending_work`), and the
+/// CONNACK does not wait for the lane, whose packets may wait for the box
+/// it holds. Each pass of steps and dispatch finds the ordinary lane
+/// without a place (the transports are read with it); the socket is writable
+/// and no answer of the store is outstanding: the CONNACK must arrive, and
+/// its notification is served once places return.
+fn a_connack_takes_no_ordinary_place(mode: Mode) {
+    with_mode(mode, |runtime| {
+        let (generation, mut client) = peer(runtime);
+        let connect = codec::Connect {
+            keep_alive: 0,
+            ..connect_packet(b"placeless")
+        };
+        runtime.connect(generation, connect).unwrap();
+        let places = runtime.limits.ordinary_inputs;
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !frames.iter().any(|(kind, _)| *kind == 0x20) && Instant::now() < deadline {
+            runtime.writer_results().unwrap();
+            runtime.connections().unwrap();
+            runtime.due_deadlines_at(Instant::now()).unwrap();
+            runtime.limits.ordinary_inputs = 0;
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            runtime.limits.ordinary_inputs = places;
+            frames.extend(super::page_admission::received(&mut client));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            frames.iter().any(|(kind, _)| *kind == 0x20),
+            "{mode:?}: {} effects in the box; {}",
+            runtime.owner.outbox().len(),
+            runtime.rest_report()
+        );
+        // Places return: the notification waiting for one is served.
+        for _ in 0..8 {
+            round(runtime, Instant::now());
+        }
+        assert!(runtime.pending_work.is_empty(), "{}", runtime.rest_report());
+    });
+}
+
+#[test]
+fn direct_a_connack_takes_no_ordinary_place() {
+    a_connack_takes_no_ordinary_place(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_connack_takes_no_ordinary_place() {
+    a_connack_takes_no_ordinary_place(Mode::Threaded);
+}
+
+/// A `Continue` at the head of the box with no ordinary place left: it
+/// keeps a place of its own. A QoS 0 publication is queued for a
+/// subscriber, then the ordinary lane is given no place at all; its step
+/// asks for the continuation that serves the subscriber. The socket is
+/// writable and no answer of the store is outstanding: the delivery must
+/// arrive.
+fn a_continuation_takes_no_ordinary_place(mode: Mode) {
+    with_mode(mode, |runtime| {
+        let (_, mut subscriber) = super::page_admission::subscriber(
+            runtime,
+            b"continued",
+            8,
+            SessionExpiry::Never,
+            b'k',
+        );
+        let (publisher, _publisher_client) =
+            connected_without_keep_alive(runtime, b"continuing");
+        runtime
+            .packet(publisher, 0x30, vec![0, 1, b'k', 0, b'v'])
+            .unwrap();
+        runtime.limits.ordinary_inputs = 0;
+        let delivered = frames_of(runtime, &mut subscriber, 0x30, 1);
+        assert_eq!(
+            delivered,
+            1,
+            "{mode:?}: {} effects in the box; {}",
+            runtime.owner.outbox().len(),
+            runtime.rest_report()
+        );
+    });
+}
+
+#[test]
+fn direct_a_continuation_takes_no_ordinary_place() {
+    a_continuation_takes_no_ordinary_place(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_continuation_takes_no_ordinary_place() {
+    a_continuation_takes_no_ordinary_place(Mode::Threaded);
+}
