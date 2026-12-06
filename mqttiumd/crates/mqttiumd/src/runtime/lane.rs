@@ -173,4 +173,30 @@ mod tests {
         lane.forget_refusals();
         assert_eq!(lane.untried(), 3);
     }
+
+    /// Removing a refused input does not hide an untried one: of
+    /// `[untried A, refused B]`, removing B leaves A untried, whether by
+    /// position or by a predicate; removing A leaves B refused.
+    #[test]
+    fn removing_a_refused_input_leaves_the_untried_ones_untried() {
+        let mut lane = Lane::default();
+        lane.push_back(input(1));
+        lane.refuse_back(input(2));
+        assert_eq!((lane.untried(), lane.refused()), (1, 1));
+        let removed = lane.remove(1);
+        assert_eq!(removed, Some(input(2)));
+        assert_eq!(lane.untried(), 1, "removing B hid A");
+
+        let mut lane = Lane::default();
+        lane.push_back(input(1));
+        lane.refuse_back(input(2));
+        lane.retain(|queued| *queued != input(2));
+        assert_eq!(lane.untried(), 1, "retaining A hid it");
+
+        let mut lane = Lane::default();
+        lane.push_back(input(1));
+        lane.refuse_back(input(2));
+        lane.retain(|queued| *queued != input(1));
+        assert_eq!((lane.untried(), lane.refused()), (0, 1), "B is still refused");
+    }
 }
