@@ -470,34 +470,186 @@ fn with_a_page_parked_with_an_expiring_row(
     };
     let clock = Arc::new(crate::session_time::testing::FakeClock::new(start));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
-        let (a, mut a_client) = silent(runtime, b"expiry-room-a");
-        let (b, mut b_client) = silent(runtime, b"expiry-room-b");
-        let (publisher, mut publishing) = silent(runtime, b"expiry-room-publisher");
-        for (session, client, topic) in [(a, &mut a_client, b'a'), (b, &mut b_client, b'b')] {
-            runtime
-                .packet(session, 0x82, vec![0, 1, 0, 0, 1, topic, 1])
-                .unwrap();
-            assert_eq!(served_frame(runtime, client).0, 0x90);
-        }
-        let mut publish = |runtime: &mut Runtime<'_>, id: u8, topic: u8, properties: &[u8]| {
-            let body = [&[0, 1, topic, 0, id][..], properties, b"0123456789"].concat();
-            runtime.packet(publisher, 0x32, body).unwrap();
-            assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
-        };
-        publish(runtime, 1, b'a', &[0]);
-        let (kind, _) = served_frame(runtime, &mut a_client);
-        assert_eq!(kind & 0xf6, 0x32, "A's QoS 1 PUBLISH");
-        publish(runtime, 2, b'b', &[5, 0x02, 0, 0, 0, 1]);
-        until(runtime, |r| !r.parked_pages.is_empty());
-        let mut page = ExpiringPage {
-            a,
-            _a_client: a_client,
-            b_client,
-            _publishing: publishing,
-        };
+        let mut page = park_an_expiring_page(runtime);
         test(runtime, &clock, start, &mut page);
     });
     PAYLOAD_BYTES.with(|bytes| bytes.set(None));
+}
+
+/// The set-up of `with_a_page_parked_with_an_expiring_row`, on the session
+/// clock of `runtime`, whose payload cache holds sixteen bytes.
+fn park_an_expiring_page(runtime: &mut Runtime<'_>) -> ExpiringPage {
+    let (a, mut a_client) = silent(runtime, b"expiry-room-a");
+    let (b, mut b_client) = silent(runtime, b"expiry-room-b");
+    let (publisher, mut publishing) = silent(runtime, b"expiry-room-publisher");
+    for (session, client, topic) in [(a, &mut a_client, b'a'), (b, &mut b_client, b'b')] {
+        runtime
+            .packet(session, 0x82, vec![0, 1, 0, 0, 1, topic, 1])
+            .unwrap();
+        assert_eq!(served_frame(runtime, client).0, 0x90);
+    }
+    let mut publish = |runtime: &mut Runtime<'_>, id: u8, topic: u8, properties: &[u8]| {
+        let body = [&[0, 1, topic, 0, id][..], properties, b"0123456789"].concat();
+        runtime.packet(publisher, 0x32, body).unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
+    };
+    publish(runtime, 1, b'a', &[0]);
+    let (kind, _) = served_frame(runtime, &mut a_client);
+    assert_eq!(kind & 0xf6, 0x32, "A's QoS 1 PUBLISH");
+    publish(runtime, 2, b'b', &[5, 0x02, 0, 0, 0, 1]);
+    until(runtime, |r| !r.parked_pages.is_empty());
+    ExpiringPage {
+        a,
+        _a_client: a_client,
+        b_client,
+        _publishing: publishing,
+    }
+}
+
+/// Whether `page` received no publication, the parked page's row having
+/// expired: the frames B reads while turns run for 50 ms.
+fn no_publication_to_b(runtime: &mut Runtime<'_>, page: &mut ExpiringPage) -> Vec<(u8, Vec<u8>)> {
+    let read = frames_turning(
+        runtime,
+        &mut page.b_client,
+        Duration::from_millis(50),
+        |read| !read.is_empty(),
+    );
+    read.into_iter()
+        .filter(|(kind, _)| kind & 0xf0 == 0x30)
+        .collect()
+}
+
+/// Without delivery shards, on the system clock, with no detached session:
+/// a page parked for the payload cache with a row that expires arms the
+/// boot-time timer at that expiry. A waiter parked on the timer's own
+/// `Wake`, which nothing else signals, is signalled when the row expires
+/// on the session clock while the coordinator's clock stands still, as
+/// across a suspend of the host; the pass after the signal, at the same
+/// instant of the coordinator's clock, takes the page up and disposes of
+/// the expired row (MQTT-3.3.2-5).
+#[test]
+fn a_parked_pages_expiry_is_armed_on_the_boot_time_clock() {
+    PAYLOAD_BYTES.with(|bytes| bytes.set(Some(16)));
+    with_runtime(128, |runtime, _| {
+        let isolated = crate::wake::Wake::new();
+        runtime
+            .session_deadlines
+            .open_boot_timer_on(crate::net::reactor::Reactors::shared().unwrap(), &isolated);
+        let mut page = park_an_expiring_page(runtime);
+        assert!(runtime.expiry_timers.is_empty(), "a detached session");
+        let frozen = crate::mono::Frozen::at(Instant::now());
+        runtime.turn_at(frozen.now()).unwrap();
+        let parked_before = runtime.parked_pages.len();
+        let bound = Instant::now() + Duration::from_secs(5);
+        let signalled = loop {
+            if isolated.wait_until(Some(bound)) {
+                break true;
+            }
+            if Instant::now() >= bound {
+                break false;
+            }
+        };
+        runtime.turn_at(frozen.now()).unwrap();
+        let parked_after = runtime.parked_pages.len();
+        drop(frozen);
+        let published = no_publication_to_b(runtime, &mut page);
+        assert_eq!(parked_before, 1, "the page was taken up before its expiry");
+        assert!(signalled, "no signal of the boot-time timer at the row's expiry");
+        assert_eq!(
+            parked_after, 0,
+            "the pass after the expiry, its instant unchanged, left the page parked"
+        );
+        assert!(published.is_empty(), "B received the expired publication: {published:x?}");
+    });
+    PAYLOAD_BYTES.with(|bytes| bytes.set(None));
+}
+
+/// A session clock that stops one nanosecond before a parked page's row
+/// expires, the coordinator asleep for each wait it decides: no wait is
+/// shorter than a millisecond (the projection of the expiry onto the
+/// coordinator's clock, missed, is not taken again at once), and the page
+/// stays parked.
+#[test]
+fn a_session_clock_stopped_before_a_parked_rows_expiry_makes_no_short_waits() {
+    let _uncapped = super::peer_deadlines::Uncapped::on();
+    with_a_page_parked_with_an_expiring_row(|runtime, clock, start, _| {
+        clock.set(SessionClockReading {
+            domain: start.domain,
+            tick: start.tick + 1_000_000_000 - 1,
+        });
+        let frozen = crate::mono::Frozen::at(Instant::now());
+        let (mut waits, mut short) = (0, 0);
+        for _ in 0..200 {
+            let now = frozen.now();
+            let before = runtime.progress;
+            runtime.turn_at(now).unwrap();
+            let idle = runtime.progress == before;
+            let _ = runtime.wake.take();
+            match runtime.after_pass(idle, true, now).wait_until() {
+                None => {}
+                Some(None) => break,
+                Some(Some(until)) => {
+                    let left = until.saturating_duration_since(now);
+                    waits += 1;
+                    if left < Duration::from_millis(1) {
+                        short += 1;
+                    }
+                    frozen.advance(left);
+                }
+            }
+        }
+        drop(frozen);
+        assert_eq!(runtime.parked_pages.len(), 1, "the page was taken up");
+        assert!(
+            short <= 1,
+            "{short} of {waits} waits were shorter than a millisecond"
+        );
+    });
+}
+
+/// A change of the session clock's domain reconsiders every parked page,
+/// also one whose rows yield no deadline in the domain the owner last
+/// judged. B's page is parked in the domain of its row; the clock moves to
+/// another domain, where the row's expiry is uncertain and the page still
+/// does not fit; it moves back past the row's expiry: the page is taken
+/// up, and the expired row is disposed of (MQTT-3.3.2-5).
+#[test]
+fn a_change_of_clock_domain_reconsiders_every_parked_page() {
+    with_a_page_parked_with_an_expiring_row(|runtime, clock, start, page| {
+        let elsewhere = SessionClockReading {
+            domain: [0x7f; 32],
+            tick: 5_000_000_000,
+        };
+        // The store's message-expiry sweep would refuse a reading of
+        // another domain: none falls due during these passes.
+        let pass_with_work = |runtime: &mut Runtime<'_>, a: ConnectionGeneration| {
+            runtime.message_expiry_scan = Instant::now();
+            runtime.packet(a, 0xc0, Vec::new()).unwrap();
+            for _ in 0..4 {
+                runtime.turn_at(Instant::now()).unwrap();
+            }
+        };
+        clock.set(elsewhere);
+        pass_with_work(runtime, page.a);
+        let parked_elsewhere = runtime.parked_pages.len();
+        clock.set(SessionClockReading {
+            domain: start.domain,
+            tick: start.tick + 2_000_000_000,
+        });
+        pass_with_work(runtime, page.a);
+        let parked_back = runtime.parked_pages.len();
+        let published = no_publication_to_b(runtime, page);
+        assert_eq!(
+            parked_elsewhere, 1,
+            "the page fits in a domain where its row's expiry is uncertain"
+        );
+        assert_eq!(
+            parked_back, 0,
+            "back in its row's domain past the expiry, the page stays parked"
+        );
+        assert!(published.is_empty(), "B received the expired publication: {published:x?}");
+    });
 }
 
 /// Without delivery shards, a page of work that does not fit the payload
