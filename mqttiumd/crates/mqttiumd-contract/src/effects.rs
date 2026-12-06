@@ -938,41 +938,52 @@ struct ControlCounts {
     will: u32,
     /// The lifecycle and Will `Persist`s, of either kind above.
     persist: u32,
+    /// The effects whose answer the business lane of the store adapter
+    /// keeps: the other `Persist`s, the Will reads, and the resolutions
+    /// (a lifecycle or Will resolution counted with them).
+    replies: u32,
+    /// The resolutions, of any operation.
+    resolutions: u32,
 }
 
 impl ControlCounts {
-    /// Receipt, session and Will control, and whether it is a lifecycle or
-    /// Will `Persist`.
-    fn classify(effect: &Effect) -> (bool, bool, bool, bool) {
+    /// Receipt, session and Will control, whether it is a lifecycle or
+    /// Will `Persist`, and whether its answer is a business reply.
+    fn classify(effect: &Effect) -> (bool, bool, bool, bool, bool) {
         match effect {
-            Effect::CollectReceipts { .. } => (true, false, false, false),
+            Effect::CollectReceipts { .. } => (true, false, false, false, false),
             Effect::CloseConnection { .. }
             | Effect::SessionChanged { .. }
-            | Effect::SessionRefused { .. } => (false, true, false, false),
-            Effect::LoadWills { .. } => (false, false, true, false),
+            | Effect::SessionRefused { .. } => (false, true, false, false, false),
+            Effect::LoadWills { .. } => (false, false, true, false, true),
             Effect::Persist { command } => match command.recipe.get() {
-                crate::command::Recipe::SessionLifecycle(_) => (false, true, false, true),
-                crate::command::Recipe::WillPublication(_) => (false, false, true, true),
-                _ => (false, false, false, false),
+                crate::command::Recipe::SessionLifecycle(_) => (false, true, false, true, false),
+                crate::command::Recipe::WillPublication(_) => (false, false, true, true, false),
+                _ => (false, false, false, false, true),
             },
-            _ => (false, false, false, false),
+            Effect::ResolveAndFence { .. } => (false, false, false, false, true),
+            _ => (false, false, false, false, false),
         }
     }
 
     fn add(&mut self, effect: &Effect) {
-        let (r, s, w, p) = Self::classify(effect);
+        let (r, s, w, p, b) = Self::classify(effect);
         self.receipt += u32::from(r);
         self.session += u32::from(s);
         self.will += u32::from(w);
         self.persist += u32::from(p);
+        self.replies += u32::from(b);
+        self.resolutions += u32::from(matches!(effect, Effect::ResolveAndFence { .. }));
     }
 
     fn sub(&mut self, effect: &Effect) {
-        let (r, s, w, p) = Self::classify(effect);
+        let (r, s, w, p, b) = Self::classify(effect);
         self.receipt -= u32::from(r);
         self.session -= u32::from(s);
         self.will -= u32::from(w);
         self.persist -= u32::from(p);
+        self.replies -= u32::from(b);
+        self.resolutions -= u32::from(matches!(effect, Effect::ResolveAndFence { .. }));
     }
 }
 
@@ -1047,6 +1058,21 @@ impl Outbox {
     #[must_use]
     pub fn control_persists(&self) -> usize {
         self.controls.persist as usize
+    }
+
+    /// The effects the box holds, not yet accepted by an adapter, whose
+    /// answer the business lane of the store adapter keeps: business
+    /// `Persist`s, Will reads and resolutions, a lifecycle or Will
+    /// resolution included.
+    #[must_use]
+    pub fn business_replies(&self) -> usize {
+        self.controls.replies as usize
+    }
+
+    /// The resolutions the box holds, not yet accepted by an adapter.
+    #[must_use]
+    pub fn resolutions(&self) -> usize {
+        self.controls.resolutions as usize
     }
 
     fn pop_front_tracked(&mut self) -> Option<OwnedEffect> {
