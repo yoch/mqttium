@@ -306,6 +306,16 @@ impl SessionDeadlines {
         }))
     }
 
+    /// Plants the omission of the boot-time timer's signal after each
+    /// expiration its task reads (tests).
+    #[cfg(test)]
+    pub(super) fn silence_boot_timer(&self) {
+        let Boot::Open(timer) = &self.boot else {
+            panic!("no boot-time timer")
+        };
+        timer.shared.silent.store(true, Ordering::SeqCst);
+    }
+
     /// The expirations the boot-time timer's task read (tests).
     #[cfg(test)]
     pub(super) fn boot_timer_fired(&self) -> u64 {
@@ -403,6 +413,9 @@ struct TimerShared {
     ended: AtomicBool,
     #[cfg(test)]
     fired: std::sync::atomic::AtomicU64,
+    /// Planted (tests): an expiration read signals nobody.
+    #[cfg(test)]
+    silent: AtomicBool,
 }
 
 impl BootTimer {
@@ -419,6 +432,8 @@ impl BootTimer {
             ended: AtomicBool::new(false),
             #[cfg(test)]
             fired: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            silent: AtomicBool::new(false),
         });
         let link = pool.link(wake.clone());
         pool.register(
@@ -474,7 +489,12 @@ impl Driven for TimerTask {
         match self.shared.fd.wait() {
             Ok(()) => {
                 #[cfg(test)]
-                self.shared.fired.fetch_add(1, Ordering::SeqCst);
+                {
+                    self.shared.fired.fetch_add(1, Ordering::SeqCst);
+                    if self.shared.silent.load(Ordering::SeqCst) {
+                        return Ok(Turn::default());
+                    }
+                }
                 self.wake.wake();
             }
             Err(Errno::EAGAIN) => {}
