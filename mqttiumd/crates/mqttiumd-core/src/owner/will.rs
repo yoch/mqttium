@@ -441,6 +441,9 @@ impl Owner {
         else {
             return Err(IMPOSSIBLE);
         };
+        if !self.resolution_admitted(flight.in_flight.operation) {
+            return Err(super::sessions::no_resolution_room());
+        }
         let effect = draft.emit(|| Effect::ResolveAndFence {
             operation: flight.in_flight.operation,
         })?;

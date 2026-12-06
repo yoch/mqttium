@@ -73,6 +73,10 @@ const LIFECYCLE_IN_FLIGHT: usize = 16;
 /// at most `LIFECYCLE_RESOLVE_IN_FLIGHT` unanswered lifecycle probes exist at
 /// the writer even if a late `Persist` reply settles a flight first (ADR 0071).
 const LIFECYCLE_RESOLVE_IN_FLIGHT: usize = mqttiumd_core::owner::PROMPT_OPEN_RESOLUTIONS;
+// A resolution the core admitted with a free resolution permit (`Owner::
+// set_resolution_room`) also finds the writer's recovery credit free: each
+// probe at the writer holds a permit until its answer is disposed of.
+const _: () = assert!(crate::writer::permits::Pool::Resolve.total() <= LIFECYCLE_RESOLVE_IN_FLIGHT);
 
 /// The time a connection has to be established, from its acceptance to
 /// its CONNACK: a connection still pending after it is closed, silently
@@ -228,6 +232,11 @@ const COUNTERS_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGE_EXPIRY_RETRIES: u8 = 3;
 #[cfg(test)]
 thread_local! {
+    /// Whether the core of this thread's coordinator emits resolutions
+    /// without room for their answers, as before the room was told: a
+    /// test's way to a resolution that waits in the box.
+    pub(super) static RESOLUTIONS_UNBOUNDED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// Whether `Runtime::settled` of this thread judges the state instead of
     /// keeping every confirming pass: set only by the tests of the wait
     /// decision, which use no std-channel peer.
@@ -2089,7 +2098,13 @@ impl Runtime<'_> {
             }
         }
         if let Some(index) = found {
-            drop(self.answer_permits.swap_remove(index));
+            let (_, permit) = self.answer_permits.swap_remove(index);
+            // The room of a resolution's answer: the deadlines handed back
+            // for want of it are taken up again.
+            if permit.pool() == Some(crate::writer::permits::Pool::Resolve) {
+                self.control_inputs.forget_refusals();
+            }
+            drop(permit);
         }
     }
 
@@ -4511,6 +4526,19 @@ impl Runtime<'_> {
                         _ => None,
                     }
                 };
+                // A deadline or a lifecycle answer may ask for a resolution:
+                // the core emits one only with room for its answer.
+                if answer_effect.is_some() || matches!(&*input, Input::Deadline { .. }) {
+                    #[cfg(test)]
+                    let unbounded = RESOLUTIONS_UNBOUNDED.with(std::cell::Cell::get);
+                    #[cfg(not(test))]
+                    let unbounded = false;
+                    self.owner.set_resolution_room(if unbounded {
+                        mqttiumd_core::owner::ResolutionRoom::UNBOUNDED
+                    } else {
+                        self.reply_pools.resolution_room()
+                    });
+                }
                 let mut wakes_business = false;
                 let mut collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)> =
                     None;
@@ -5147,6 +5175,7 @@ impl Runtime<'_> {
                         if ((need.resource == Resource::ReceiptSlots
                             && !matches!(input, Input::Packet { .. }))
                             || (need.resource == Resource::ResultSlots
+                                && need.wake == WakeCondition::ResultDelivered
                                 && self.owner.control_receipts_full()))
                             && self.owner.receipt_status().is_some()
                         {

@@ -923,13 +923,23 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
                 LIFECYCLE_RESOLVE_IN_FLIGHT,
                 "writer still holds all 4 unfinished probes"
             );
+            // The four held probes hold every resolution permit: the fifth
+            // open's probe is not emitted (it would wait in the outbox, ahead
+            // of what returns the permits), its deadline is handed back.
             assert!(
-                runtime
+                !runtime
                     .owner
                     .outbox()
                     .pending()
                     .any(|e| matches!(e.effect(), Effect::ResolveAndFence { .. })),
-                "fifth open's probe must wait in outbox while writer holds 4"
+                "fifth open's probe must not be emitted while writer holds 4"
+            );
+            assert!(
+                runtime
+                    .control_inputs
+                    .iter()
+                    .any(|input| matches!(input, Input::Deadline { .. })),
+                "fifth open's deadline must wait for a returned permit"
             );
             assert!(
                 !runtime
@@ -1020,7 +1030,9 @@ fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() 
             // 2) Submit 5 opens with held Persist replies and hold the writer
             // on ResolveAndFence so the 5th open's probe waits in the outbox
             // behind the blocked business Persist and enters
-            // `outbox_lifecycle_resolves`.
+            // `outbox_lifecycle_resolves`. The core is let emit it without
+            // room for its answer (a probe that waits in the outbox).
+            let _unbounded = UnboundedResolutions::on();
             let mut held_opens = Vec::new();
             for n in 0..5 {
                 let (g, c) = peer(runtime);
@@ -2123,4 +2135,21 @@ fn a_resolution_answered_across_shutdown_reaches_the_owner() {
             );
         },
     );
+}
+
+/// Lets the core of this thread emit resolutions without room for their
+/// answers while it lives.
+struct UnboundedResolutions;
+
+impl UnboundedResolutions {
+    fn on() -> Self {
+        crate::runtime::RESOLUTIONS_UNBOUNDED.with(|u| u.set(true));
+        Self
+    }
+}
+
+impl Drop for UnboundedResolutions {
+    fn drop(&mut self) {
+        crate::runtime::RESOLUTIONS_UNBOUNDED.with(|u| u.set(false));
+    }
 }

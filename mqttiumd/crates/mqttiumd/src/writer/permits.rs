@@ -66,6 +66,10 @@ impl Pool {
 /// never take every recovery slot.
 pub(crate) const RESOLVES_PER_OPERATION: usize = 2;
 
+// Every resolution permit taken names its operation in the room the core
+// reads (`ReplyPools::resolution_room`).
+const _: () = assert!(Pool::Resolve.total() <= mqttiumd_core::owner::PROMPT_OPEN_RESOLUTIONS);
+
 /// Where a permit is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Stage {
@@ -166,6 +170,28 @@ impl ReplyPools {
                 operation,
             }),
         })
+    }
+
+    /// The room left for the answers of resolutions, as the core plans
+    /// them (`Owner::set_resolution_room`): the free resolution permits
+    /// and the operation of each one taken. A permit returned while this
+    /// reads may be missed (its operation leaves the list before the
+    /// permit is free), never counted twice: the room read is never more
+    /// than the room there is.
+    pub(crate) fn resolution_room(&self) -> mqttiumd_core::owner::ResolutionRoom {
+        let resolving = self
+            .resolving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = [None; mqttiumd_core::owner::PROMPT_OPEN_RESOLUTIONS];
+        for (slot, operation) in held.iter_mut().zip(resolving.iter()) {
+            *slot = Some(*operation);
+        }
+        mqttiumd_core::owner::ResolutionRoom {
+            free: self.free[Pool::Resolve.index()].load(Ordering::Acquire),
+            per_operation: RESOLVES_PER_OPERATION,
+            held,
+        }
     }
 
     /// The permits of `pool`, read together: free, then held at each

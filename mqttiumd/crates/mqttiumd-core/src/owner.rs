@@ -71,7 +71,7 @@ mod shard;
 mod will;
 pub use deliveries::{OUTGOING_PI_BITMAP_BITS, outgoing_pi_candidate_limit};
 pub use pubsub::{MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW};
-pub use sessions::{PROMPT_OPEN_RESOLUTIONS, SessionStatus};
+pub use sessions::{PROMPT_OPEN_RESOLUTIONS, ResolutionRoom, SessionStatus};
 pub use shard::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
     InlineClaimOracle, ShardAckProgress, ShardLimits, ShardStepOutcome,
@@ -1291,6 +1291,9 @@ pub struct Owner {
     /// The store adapter answers a business `Persist` when it accepts it,
     /// before any later input: no deadline runs for it (record 0001).
     persist_answered_on_accept: bool,
+    /// The adapter's room for the answers of lifecycle and Will
+    /// resolutions, as it last said (`set_resolution_room`).
+    resolution_room: ResolutionRoom,
     pubsub: pubsub::State,
     receipts: receipts::State,
     wills: will::State,
@@ -1535,6 +1538,7 @@ impl Owner {
             resolution_delay: config.resolution_delay,
             open_resolution_delay: config.resolution_delay,
             persist_answered_on_accept: false,
+            resolution_room: ResolutionRoom::UNBOUNDED,
             pubsub,
             receipts,
             wills: will::State::new(),
@@ -1588,6 +1592,14 @@ impl Owner {
     /// prompt resolution (ADR 0071). Defaults to `OwnerConfig::resolution_delay`.
     pub fn set_open_resolution_delay(&mut self, delay: LogicalDuration) {
         self.open_resolution_delay = delay;
+    }
+
+    /// Sets the adapter's room for the answers of lifecycle and Will
+    /// resolutions, before a step that may ask for one: a resolution is
+    /// emitted only with room for its answer, so that none waits in the
+    /// box for room that only later effects of the box can return.
+    pub fn set_resolution_room(&mut self, room: ResolutionRoom) {
+        self.resolution_room = room;
     }
 
     /// The box of the owner. It is always present: a renewal replaces it

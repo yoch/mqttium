@@ -35,6 +35,47 @@ pub const MAX_CONCURRENT_SESSION_OPENS: usize = 16;
 /// the full resolution delay.
 pub const PROMPT_OPEN_RESOLUTIONS: usize = 4;
 
+/// The adapter's room for the answers of lifecycle and Will resolutions
+/// (`ResolveAndFence`), as it stands before a step
+/// (`Owner::set_resolution_room`). The adapter reserves the room of an
+/// answer when it accepts the resolution and returns it once the answer is
+/// disposed of; a resolution it cannot admit waits in the box, and with it
+/// every control and effect the box holds behind it, among which the
+/// session changes whose answers would return that room. So a resolution
+/// is emitted only when the room left, less the resolutions already
+/// waiting in the box, admits it: a deadline that finds none is handed
+/// back and taken up again once an answer is disposed of; an undecided
+/// answer that finds none keeps the open's prompt permission, as when its
+/// places are all taken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ResolutionRoom {
+    /// The answers the adapter can admit now.
+    pub free: usize,
+    /// The answers one operation may hold at once.
+    pub per_operation: usize,
+    /// The operation of each answer admitted and not yet disposed of.
+    pub held: [Option<OperationId>; PROMPT_OPEN_RESOLUTIONS],
+}
+
+impl ResolutionRoom {
+    /// No bound: an adapter that says nothing admits every resolution.
+    pub const UNBOUNDED: Self = Self {
+        free: usize::MAX,
+        per_operation: usize::MAX,
+        held: [None; PROMPT_OPEN_RESOLUTIONS],
+    };
+}
+
+/// A deadline whose resolution finds no room for its answer: it waits for
+/// an answer to be disposed of.
+pub(super) fn no_resolution_room() -> Stop {
+    Stop::Need(CapacityNeed {
+        resource: Resource::ResultSlots,
+        amount: 1,
+        wake: WakeCondition::ResourceReleased,
+    })
+}
+
 /// The one prompt resolution a session open may have (ADR 0071): either
 /// its first deadline, which falls after the open resolution delay, or an
 /// undecided answer, whichever comes first, spends it when a place among
@@ -144,6 +185,37 @@ fn waiting() -> Stop {
 }
 
 impl Owner {
+    /// Whether a resolution of `operation`, a lifecycle or Will operation,
+    /// finds room for its answer beside the resolutions of live lifecycle
+    /// and Will operations already waiting in the box (`ResolutionRoom`).
+    pub(super) fn resolution_admitted(&self, operation: OperationId) -> bool {
+        let room = &self.resolution_room;
+        if room.free == usize::MAX {
+            return true;
+        }
+        if room.free == 0 {
+            return false;
+        }
+        let (mut waiting, mut own) = (0usize, 0usize);
+        for effect in self.outbox.pending() {
+            if let Effect::ResolveAndFence { operation: waits } = effect.effect()
+                && (self.will_operation_is_live(*waits)
+                    || self
+                        .lifecycle
+                        .iter()
+                        .any(|f| f.in_flight.operation == *waits))
+            {
+                waiting += 1;
+                own += usize::from(*waits == operation);
+            }
+        }
+        let held = room
+            .held
+            .iter()
+            .filter(|held| **held == Some(operation))
+            .count();
+        waiting < room.free && held + own < room.per_operation
+    }
     pub(super) fn session_metadata_valid(
         &self,
         expiry: SessionExpiry,
@@ -1014,7 +1086,9 @@ impl Owner {
             .iter()
             .filter(|f| matches!(f.prompt, Prompt::Probing(_)))
             .count();
-        let (resolution, prompt, delay) = if probing < PROMPT_OPEN_RESOLUTIONS {
+        let (resolution, prompt, delay) = if probing < PROMPT_OPEN_RESOLUTIONS
+            && self.resolution_admitted(operation)
+        {
             let effect = draft.emit(|| Effect::ResolveAndFence { operation })?;
             (Some(effect), Prompt::Probing(effect), self.resolution_delay)
         } else {
@@ -1193,12 +1267,17 @@ impl Owner {
         else {
             return Err(IMPOSSIBLE);
         };
+        // No room for the answer of a resolution: the deadline waits for
+        // an answer to be disposed of, whatever resolution it would ask for.
+        let operation = flight.in_flight.operation;
+        if !self.resolution_admitted(operation) {
+            return Err(no_resolution_room());
+        }
         // The first deadline of an open no answer reached: its prompt
         // resolution (ADR 0071).
         if flight.prompt == Prompt::Allowed {
             return self.plan_prompt_resolution(flight, phase, draft).map(Some);
         }
-        let operation = flight.in_flight.operation;
         let effect = draft.emit(|| Effect::ResolveAndFence { operation })?;
         let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
         draft.emit(|| Effect::ArmDeadline {
