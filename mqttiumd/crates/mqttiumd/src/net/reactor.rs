@@ -41,22 +41,25 @@ pub(super) const TURNS: usize = 64;
 /// milliseconds, and 64 of them kept the other tasks of the thread waiting
 /// for 350 ms. A task always gets its first turn of a pass.
 pub(super) const BURST_TIME: Duration = Duration::from_micros(500);
+/// Consecutive due-deadline tasks run before an ordinary ready task gets
+/// reserved service, preventing successive due cohorts from starving ordinary
+/// work while keeping timely deadline priority.
+const DUE_SHARE: usize = 4;
 const WAKER: Token = Token(usize::MAX);
 
-/// Readiness interests registered on every transport descriptor.
-/// On Linux/Android, `Interest::PRIORITY` (`EPOLLPRI`) notifies the reactor of
-/// TCP urgent data so plain-TCP tasks disable short-read rest before an urgent
-/// mark can split a short read ahead of already-queued ordinary bytes.
+/// Readiness interests registered on a transport descriptor.
+/// On Linux/Android, `Interest::PRIORITY` (`EPOLLPRI`) is requested only for
+/// plain-TCP tasks that may rest after a short read without a confirming
+/// `EAGAIN` (`Driven::wants_priority_events`); TLS tasks always drain to
+/// `EAGAIN` and stay on `READABLE | WRITABLE`.
 #[inline]
-fn registration_interest() -> Interest {
+fn registration_interest(priority: bool) -> Interest {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        Interest::READABLE | Interest::WRITABLE | Interest::PRIORITY
+    if priority {
+        return Interest::READABLE | Interest::WRITABLE | Interest::PRIORITY;
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        Interest::READABLE | Interest::WRITABLE
-    }
+    let _ = priority;
+    Interest::READABLE | Interest::WRITABLE
 }
 const UNREGISTERED_GEN: u64 = u64::MAX;
 static CONFIGURED_THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -113,10 +116,18 @@ pub(crate) trait Driven: Send {
     /// rest for the rest of that connection.
     fn readable(&mut self, _must_drain: bool) {}
     /// Whether one turn of this task is a short, bounded plain-socket step
-    /// that may run under the reactor pass's coordinator-wake hold. Tasks whose
-    /// turns can perform heavier work (such as TLS handshakes or record crypto)
-    /// return `false` so earlier publications flush before entering `turn`.
+    /// with a non-blocking system clock that may run under the reactor pass's
+    /// coordinator-wake hold. Tasks whose turns can perform heavier work (such
+    /// as TLS handshakes/crypto or caller-supplied clocks) return `false` so
+    /// earlier publications flush before entering `turn`.
     fn may_hold_core_wakes(&self) -> bool {
+        false
+    }
+    /// Whether this task needs `EPOLLPRI` (`Interest::PRIORITY`) readiness on
+    /// Linux/Android because it rests on short reads without a confirming
+    /// `EAGAIN`. Tasks that always drain to `EAGAIN` (TLS, adopted streams)
+    /// return `false`.
+    fn wants_priority_events(&self) -> bool {
         false
     }
     /// Publishes the terminal facts of the task. Called once, last.
@@ -644,7 +655,20 @@ struct Entry {
     task: Box<dyn Driven>,
     descriptor: RawFd,
     generation: u32,
-    queued: bool,
+    /// Monotonic per-loop registration epoch guarding `(slot, epoch)` queue
+    /// entries against slot reuse when a promoted task leaves a stale entry in
+    /// the ordinary ready queue.
+    slot_epoch: u64,
+    /// Cached `task.may_hold_core_wakes()`, read once at registration to avoid
+    /// dynamic dispatch per task in `Loop::run_ready`.
+    may_hold: bool,
+    /// Whether `(slot, slot_epoch)` is currently present in `Loop::ready`.
+    in_ready: bool,
+    /// Whether `(slot, slot_epoch)` is currently present in `Loop::due`.
+    in_due: bool,
+    /// Whether the task needs a run; cleared when it begins executing so a
+    /// stale copy remaining in `Loop::ready` after promotion is skipped in O(1).
+    run_needed: bool,
     /// The deadline the last turn reported (`Turn::deadline`), armed in
     /// `Loop::deadlines` when it changed.
     deadline: Option<Instant>,
@@ -844,12 +868,15 @@ fn apply_message(
     poll: &Poll,
     slots: &mut Vec<Option<Entry>>,
     free: &mut Vec<usize>,
-    ready: &mut VecDeque<usize>,
+    ready: &mut VecDeque<(usize, u64)>,
     next_gen: &mut u32,
+    next_epoch: &mut u64,
 ) -> bool {
     match message {
         Message::Register(link, task) => {
             let descriptor = task.descriptor();
+            let may_hold = task.may_hold_core_wakes();
+            let priority = task.wants_priority_events();
             let slot = free.pop().unwrap_or_else(|| {
                 slots.push(None);
                 slots.len() - 1
@@ -864,12 +891,18 @@ fn apply_message(
             } else {
                 0
             };
+            let slot_epoch = *next_epoch;
+            *next_epoch = slot_epoch.wrapping_add(1);
             let mut entry = Entry {
                 link,
                 task,
                 descriptor,
                 generation,
-                queued: true,
+                slot_epoch,
+                may_hold,
+                in_ready: true,
+                in_due: false,
+                run_needed: true,
                 deadline: None,
             };
             if poll
@@ -877,7 +910,7 @@ fn apply_message(
                 .register(
                     &mut SourceFd(&descriptor),
                     Token(slot),
-                    registration_interest(),
+                    registration_interest(priority),
                 )
                 .is_err()
             {
@@ -891,7 +924,7 @@ fn apply_message(
             entry.link.mark_busy();
             entry.link.slot_gen.store(packed, Ordering::SeqCst);
             slots[slot] = Some(entry);
-            ready.push_back(slot);
+            ready.push_back((slot, slot_epoch));
         }
         Message::Run(link) => {
             #[cfg(test)]
@@ -904,10 +937,12 @@ fn apply_message(
                 let raw_slot = (packed as u32) as usize;
                 if let Some(Some(entry)) = slots.get_mut(raw_slot)
                     && Arc::ptr_eq(&entry.link, &link)
-                    && !entry.queued
                 {
-                    entry.queued = true;
-                    ready.push_back(raw_slot);
+                    entry.run_needed = true;
+                    if !entry.in_ready {
+                        entry.in_ready = true;
+                        ready.push_back((raw_slot, entry.slot_epoch));
+                    }
                 }
             }
         }
@@ -921,9 +956,10 @@ fn apply_message(
                 #[cfg(test)]
                 entry.link.mark_busy();
                 entry.link.dirty.store(0, Ordering::SeqCst);
-                if !entry.queued {
-                    entry.queued = true;
-                    ready.push_back(raw_slot);
+                entry.run_needed = true;
+                if !entry.in_ready {
+                    entry.in_ready = true;
+                    ready.push_back((raw_slot, entry.slot_epoch));
                 }
             }
         }
@@ -953,9 +989,16 @@ struct Loop {
     events: Events,
     slots: Vec<Option<Entry>>,
     free: Vec<usize>,
-    ready: VecDeque<usize>,
+    /// Ordinary ready tasks in FIFO order.
+    ready: VecDeque<(usize, u64)>,
+    /// Due-deadline tasks in earliest-first FIFO order; bounded ahead of
+    /// `ready` by `DUE_SHARE` so successive due cohorts cannot starve ordinary
+    /// work.
+    due: VecDeque<(usize, u64)>,
+    due_streak: usize,
     messages: Vec<Message>,
     next_gen: u32,
+    next_epoch: u64,
     // Reusable scratch read/batch buffers shared across all tasks of this
     // loop so idle connections hold zero I/O buffer RAM.
     scratch: super::ReactorScratch,
@@ -1000,77 +1043,6 @@ fn commit_deferred_runs(deferred: &mut Vec<(Arc<Link>, bool, bool)>) {
     }
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn run_task_turns(
-    entry: &mut Entry,
-    scratch: &mut super::ReactorScratch,
-    start: Option<(Budget, Instant, u64)>,
-    pass: Instant,
-    may_hold: bool,
-    spent: &mut bool,
-    ended: &mut Option<&'static str>,
-    #[cfg(test)] idle: &mut bool,
-    #[cfg(test)] deferred_runs: &mut Vec<(Arc<Link>, bool, bool)>,
-) {
-    for turn in 0..TURNS {
-        // A panic ends one connection, not every task of the thread.
-        let outcome = catch_unwind(AssertUnwindSafe(|| entry.task.turn(scratch)))
-            .unwrap_or(Err("task_panicked"));
-        match outcome {
-            Ok(done) => {
-                entry.deadline = done.deadline;
-                #[cfg(test)]
-                {
-                    *idle = (!done.progress || done.settled) && done.deadline.is_none();
-                }
-                if !done.progress || done.settled {
-                    break;
-                }
-                // A turn that advanced moved bytes: its cost dwarfs reading the
-                // clock. The first advancing turn of a task is followed by a
-                // second one, which usually finds nothing: the clock is read
-                // from the second advancing turn on in the single-owner pass; a
-                // reactor thread reads it after every turn.
-                if turn + 1 == TURNS
-                    || ((turn > 0 || start.is_none()) && pass.elapsed() >= BURST_TIME)
-                {
-                    entry.queued = true;
-                    // The inline budget's time is the burst time, counted from
-                    // the same start: it is spent too.
-                    *spent |= start.is_some() && turn + 1 != TURNS;
-                    break;
-                }
-                // The inline budget is spent inside one busy task too: it goes
-                // to the back of the line and the pass ends, so the
-                // coordinator's own step and its timers run before this task's
-                // next turn.
-                if let Some((budget, at, bytes)) = start
-                    && (moved_bytes().wrapping_sub(bytes) >= budget.bytes
-                        || (turn > 0 && at.elapsed() >= budget.time))
-                {
-                    entry.queued = true;
-                    *spent = true;
-                    break;
-                }
-                // A held task that did not settle on its first turn is entering
-                // a multi-turn burst (or retrying an interrupted/timed-out
-                // read): flush earlier held publications before continuing so
-                // they never wait behind up to TURNS / BURST_TIME of work.
-                if may_hold && turn == 0 {
-                    super::flush_core_wakes();
-                    #[cfg(test)]
-                    commit_deferred_runs(deferred_runs);
-                }
-            }
-            Err(code) => {
-                *ended = Some(code);
-                break;
-            }
-        }
-    }
-}
-
 impl Loop {
     fn new(poll: Poll) -> Self {
         Self {
@@ -1079,14 +1051,77 @@ impl Loop {
             slots: Vec::new(),
             free: Vec::new(),
             ready: VecDeque::new(),
+            due: VecDeque::new(),
+            due_streak: 0,
             messages: Vec::with_capacity(64),
             next_gen: 1,
+            next_epoch: 1,
             scratch: super::ReactorScratch::new(),
             deadlines: BinaryHeap::new(),
             armed: 0,
             spent_pass: None,
             #[cfg(test)]
             pre_core_flush: None,
+        }
+    }
+
+    fn prune_front(queue: &mut VecDeque<(usize, u64)>, slots: &mut [Option<Entry>], is_due: bool) {
+        while let Some(&(slot, epoch)) = queue.front() {
+            let live = slots
+                .get_mut(slot)
+                .and_then(Option::as_mut)
+                .filter(|e| e.slot_epoch == epoch);
+            match live {
+                Some(entry) if entry.run_needed => break,
+                Some(entry) => {
+                    if is_due {
+                        entry.in_due = false;
+                    } else {
+                        entry.in_ready = false;
+                    }
+                    queue.pop_front();
+                }
+                None => {
+                    queue.pop_front();
+                }
+            }
+        }
+    }
+
+    fn has_runnable(&mut self) -> bool {
+        Self::prune_front(&mut self.due, &mut self.slots, true);
+        Self::prune_front(&mut self.ready, &mut self.slots, false);
+        !self.due.is_empty() || !self.ready.is_empty()
+    }
+
+    fn has_runnable_readonly(&self) -> bool {
+        let is_live = |&(slot, epoch): &(usize, u64)| {
+            self.slots
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| e.slot_epoch == epoch && e.run_needed)
+        };
+        self.due.iter().any(is_live) || self.ready.iter().any(is_live)
+    }
+
+    fn pop_next(&mut self) -> Option<(usize, u64, bool, usize)> {
+        Self::prune_front(&mut self.due, &mut self.slots, true);
+        Self::prune_front(&mut self.ready, &mut self.slots, false);
+        let take_due = match (!self.due.is_empty(), !self.ready.is_empty()) {
+            (true, false) => true,
+            (false, true) => false,
+            (false, false) => return None,
+            (true, true) => self.due_streak < DUE_SHARE,
+        };
+        let prev_streak = self.due_streak;
+        if take_due {
+            self.due_streak = self.due_streak.saturating_add(1);
+            self.due.pop_front().map(|(s, e)| (s, e, true, prev_streak))
+        } else {
+            self.due_streak = 0;
+            self.ready
+                .pop_front()
+                .map(|(s, e)| (s, e, false, prev_streak))
         }
     }
 
@@ -1116,6 +1151,7 @@ impl Loop {
                 &mut self.free,
                 &mut self.ready,
                 &mut self.next_gen,
+                &mut self.next_epoch,
             ) {
                 return false;
             }
@@ -1128,7 +1164,7 @@ impl Loop {
     /// before the next task once it is spent and leaves it first in line.
     /// Returns whether a task ran.
     fn run_ready(&mut self, budget: Option<(Budget, Instant, u64)>) -> (bool, bool) {
-        if self.ready.is_empty() {
+        if !self.has_runnable() {
             return (false, false);
         }
         let pass = budget.map_or_else(Instant::now, |(_, at, _)| at);
@@ -1140,14 +1176,13 @@ impl Loop {
             return (false, true);
         }
         // Coalesce reactor -> coordinator ReadyQueue pushes and Wake signals
-        // across a multi-task threaded pass; single-task passes publish
-        // directly to avoid Arc refcount traffic and extra wake latency.
-        // Dropped on normal exit, BURST_TIME yield, or unwind (and flushed
-        // before non-held turns, multi-turn bursts, and mid-pass retire).
-        let _core_hold = (start.is_none() && self.ready.len() > 1).then(super::hold_core_wakes);
+        // lazily starting on the first task that may hold wakes when another
+        // task follows in the pass; pure-TLS and single-task passes never
+        // activate the hold.
+        let mut core_hold: Option<super::CoreWakeHold> = None;
         #[cfg(test)]
         let mut deferred_runs: Vec<(Arc<Link>, bool, bool)> = Vec::new();
-        while let Some(slot) = self.ready.pop_front() {
+        while let Some((slot, epoch, from_due, prev_due_streak)) = self.pop_next() {
             // The pass budget is checked between tasks: inline checks bytes
             // always and the clock every fourth task; a threaded pass also
             // checks `BURST_TIME` every fourth task so a batch of settled tasks
@@ -1162,67 +1197,111 @@ impl Loop {
                     None => tasks.is_multiple_of(4) && pass.elapsed() >= BURST_TIME,
                 };
                 if yield_pass {
-                    self.ready.push_front(slot);
+                    self.due_streak = prev_due_streak;
+                    if from_due {
+                        self.due.push_front((slot, epoch));
+                    } else {
+                        self.ready.push_front((slot, epoch));
+                    }
                     spent = true;
                     break;
                 }
             }
             tasks += 1;
-            let Some(entry) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
-                continue;
+            let entry_may_hold = {
+                let Some(entry) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
+                    continue;
+                };
+                if entry.slot_epoch != epoch {
+                    continue;
+                }
+                if from_due {
+                    entry.in_due = false;
+                } else {
+                    entry.in_ready = false;
+                }
+                if !entry.run_needed {
+                    continue;
+                }
+                // Kept for its gate: its link stays busy until the run it gets
+                // once the gate opens.
+                #[cfg(test)]
+                if entry
+                    .link
+                    .gate
+                    .as_ref()
+                    .is_some_and(|gate| gate.defer(&entry.link))
+                {
+                    entry.run_needed = false;
+                    continue;
+                }
+                entry.run_needed = false;
+                entry.may_hold
             };
-            // Kept for its gate: its link stays busy until the run it gets
-            // once the gate opens.
-            #[cfg(test)]
-            if entry
-                .link
-                .gate
-                .as_ref()
-                .is_some_and(|gate| gate.defer(&entry.link))
-            {
-                entry.queued = false;
-                continue;
-            }
             ran = true;
-            entry.queued = false;
-            let may_hold = _core_hold.is_some() && entry.task.may_hold_core_wakes();
+            let may_hold = if start.is_none() && entry_may_hold {
+                if core_hold.is_none() && self.has_runnable() {
+                    core_hold = Some(super::hold_core_wakes());
+                }
+                core_hold.is_some()
+            } else {
+                if let Some(hold) = core_hold.take() {
+                    drop(hold);
+                    #[cfg(test)]
+                    commit_deferred_runs(&mut deferred_runs);
+                }
+                false
+            };
+            let entry = self.slots[slot].as_mut().expect("verified slot live above");
             let reported = entry.deadline;
             let mut ended = None;
+            let mut yielded = false;
             #[cfg(test)]
             let mut idle = false;
             let scratch = &mut self.scratch;
-            if _core_hold.is_some() && !may_hold {
-                super::without_core_wake_hold(|| {
-                    #[cfg(test)]
-                    commit_deferred_runs(&mut deferred_runs);
-                    run_task_turns(
-                        entry,
-                        scratch,
-                        start,
-                        pass,
-                        false,
-                        &mut spent,
-                        &mut ended,
+            for turn in 0..TURNS {
+                // A panic ends one connection, not every task of the thread.
+                let outcome = catch_unwind(AssertUnwindSafe(|| entry.task.turn(scratch)))
+                    .unwrap_or(Err("task_panicked"));
+                match outcome {
+                    Ok(done) => {
+                        entry.deadline = done.deadline;
                         #[cfg(test)]
-                        &mut idle,
-                        #[cfg(test)]
-                        &mut deferred_runs,
-                    );
-                });
-            } else {
-                run_task_turns(
-                    entry,
-                    scratch,
-                    start,
-                    pass,
-                    may_hold,
-                    &mut spent,
-                    &mut ended,
-                    #[cfg(test)]
-                    &mut idle,
-                    #[cfg(test)]
-                    &mut deferred_runs,
-                );
+                        {
+                            idle = (!done.progress || done.settled) && done.deadline.is_none();
+                        }
+                        if !done.progress || done.settled {
+                            break;
+                        }
+                        if turn + 1 == TURNS
+                            || ((turn > 0 || start.is_none()) && pass.elapsed() >= BURST_TIME)
+                        {
+                            yielded = true;
+                            spent |= start.is_some() && turn + 1 != TURNS;
+                            break;
+                        }
+                        if let Some((budget, at, bytes)) = start
+                            && (moved_bytes().wrapping_sub(bytes) >= budget.bytes
+                                || (turn > 0 && at.elapsed() >= budget.time))
+                        {
+                            yielded = true;
+                            spent = true;
+                            break;
+                        }
+                        // A held task that did not settle on its first turn is
+                        // entering a multi-turn burst (or retrying a read):
+                        // flush earlier held publications before continuing.
+                        if may_hold && turn == 0 {
+                            super::flush_core_wakes();
+                            #[cfg(test)]
+                            commit_deferred_runs(&mut deferred_runs);
+                        }
+                    }
+                    Err(code) => {
+                        ended = Some(code);
+                        break;
+                    }
+                }
             }
             if let Some(code) = ended {
                 // A task that ended publishes terminal facts: an input.
@@ -1230,18 +1309,21 @@ impl Loop {
                 if reported.is_some() {
                     self.armed -= 1;
                 }
+                if let Some(hold) = core_hold.take() {
+                    drop(hold);
+                    #[cfg(test)]
+                    commit_deferred_runs(&mut deferred_runs);
+                }
                 if let Some(entry) = self.slots[slot].take() {
-                    super::without_core_wake_hold(|| {
-                        #[cfg(test)]
-                        commit_deferred_runs(&mut deferred_runs);
-                        retire(&self.poll, entry, code);
-                    });
+                    retire(&self.poll, entry, code);
                 }
                 self.free.push(slot);
                 continue;
             }
+            if yielded {
+                entry.run_needed = true;
+            }
             let deadline = entry.deadline;
-            let queued = entry.queued;
             self.arm(slot, reported, deadline);
             #[cfg(test)]
             {
@@ -1249,23 +1331,28 @@ impl Loop {
                 if may_hold {
                     // Defer test-visible rest until strictly after the batch
                     // flush publishes ReadyQueue IDs and coordinator Wake.
-                    deferred_runs.push((Arc::clone(&entry.link), entry.queued, idle));
+                    deferred_runs.push((Arc::clone(&entry.link), entry.run_needed, idle));
                 } else {
-                    commit_run(&entry.link, entry.queued, idle);
+                    commit_run(&entry.link, entry.run_needed, idle);
                 }
             }
-            if queued {
-                self.ready.push_back(slot);
+            if yielded {
+                if let Some(Some(entry)) = self.slots.get_mut(slot)
+                    && !entry.in_ready
+                {
+                    entry.in_ready = true;
+                    self.ready.push_back((slot, epoch));
+                }
                 // Messages and readiness of other tasks are taken between
                 // the bounded bursts of a busy one.
                 break;
             }
         }
         #[cfg(test)]
-        if _core_hold.is_some() {
+        if core_hold.is_some() {
             self.pause_before_core_flush();
         }
-        drop(_core_hold);
+        drop(core_hold);
         #[cfg(test)]
         commit_deferred_runs(&mut deferred_runs);
         if spent && start.is_some() {
@@ -1327,7 +1414,7 @@ impl Loop {
     /// of its tasks (now while a task is ready), or `None` when only an
     /// event can give it work (readiness, a message, a wake-up).
     fn deadline(&mut self) -> Option<Instant> {
-        if !self.ready.is_empty() {
+        if self.has_runnable() {
             Some(Instant::now())
         } else {
             self.next_deadline()
@@ -1379,6 +1466,8 @@ impl Loop {
             // No index outlives the slots it named.
             self.free.clear();
             self.ready.clear();
+            self.due.clear();
+            self.due_streak = 0;
             self.deadlines.clear();
             self.armed = 0;
             return None;
@@ -1400,27 +1489,31 @@ impl Loop {
                 }
                 #[cfg(test)]
                 entry.link.mark_busy();
-                if !entry.queued {
-                    entry.queued = true;
-                    self.ready.push_back(slot);
+                entry.run_needed = true;
+                if !entry.in_ready {
+                    entry.in_ready = true;
+                    self.ready.push_back((slot, entry.slot_epoch));
                 }
             }
         }
-        // A deadline reached is taken from the heap and placed ahead of any
-        // yielded ready backlog so due timers fire on the next pass rather than
-        // waiting behind remaining tasks.
+        // A deadline reached is taken from the heap in earliest-first order and
+        // promoted once into `self.due` (even if socket readiness already
+        // queued the slot in `self.ready`), while `DUE_SHARE` reserves service
+        // for ordinary ready work.
         while let Some(&Reverse((at, slot))) = self.deadlines.peek()
             && at <= now
         {
             self.deadlines.pop();
             if self.current(slot, at)
                 && let Some(Some(entry)) = self.slots.get_mut(slot)
-                && !entry.queued
             {
                 #[cfg(test)]
                 entry.link.mark_busy();
-                entry.queued = true;
-                self.ready.push_front(slot);
+                entry.run_needed = true;
+                if !entry.in_due {
+                    entry.in_due = true;
+                    self.due.push_back((slot, entry.slot_epoch));
+                }
             }
         }
         Some(now)
@@ -1592,7 +1685,7 @@ pub(crate) fn inline_drive(start: &PassStart) -> Drive {
         let Some(owned) = guard.as_mut() else {
             return Drive::default();
         };
-        if !owned.lp.take(&owned.shared) || owned.lp.ready.is_empty() {
+        if !owned.lp.take(&owned.shared) || !owned.lp.has_runnable() {
             return Drive::default();
         }
         let (ran, spent) = owned
@@ -1607,7 +1700,7 @@ pub(crate) fn inline_drive(start: &PassStart) -> Drive {
 pub(crate) fn inline_has_work() -> bool {
     OWNED.with(|owned| {
         owned.borrow().as_ref().is_some_and(|owned| {
-            !owned.lp.ready.is_empty()
+            owned.lp.has_runnable_readonly()
                 || owned
                     .shared
                     .queue
@@ -2151,8 +2244,9 @@ mod tests {
         ));
         let mut slots: Vec<Option<Entry>> = Vec::new();
         let mut free: Vec<usize> = Vec::new();
-        let mut ready: VecDeque<usize> = VecDeque::new();
+        let mut ready: VecDeque<(usize, u64)> = VecDeque::new();
         let mut next_gen: u32 = 1;
+        let mut next_epoch: u64 = 1;
 
         let make_task = || {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2190,6 +2284,7 @@ mod tests {
             &mut free,
             &mut ready,
             &mut next_gen,
+            &mut next_epoch,
         ));
         let stale_wake = link1.slot_gen.load(Ordering::SeqCst);
         assert_ne!(stale_wake, UNREGISTERED_GEN);
@@ -2210,6 +2305,7 @@ mod tests {
             &mut free,
             &mut ready,
             &mut next_gen,
+            &mut next_epoch,
         ));
         retire(&poll, slots[0].take().unwrap(), "eof");
         free.push(0);
@@ -2223,13 +2319,18 @@ mod tests {
             &mut free,
             &mut ready,
             &mut next_gen,
+            &mut next_epoch,
         ));
         ready.clear();
-        slots[0].as_mut().unwrap().queued = false;
+        {
+            let entry = slots[0].as_mut().unwrap();
+            entry.in_ready = false;
+            entry.run_needed = false;
+        }
         link3.dirty.store(ASKED, Ordering::SeqCst);
 
         // 3. Delivering the stale RunSlot from connection 1 must NOT touch the
-        //    replacement's dirty flag, queued flag, or ready queue.
+        //    replacement's dirty flag, queued flags, or ready queue.
         assert!(apply_message(
             Message::RunSlot(stale_wake),
             &poll,
@@ -2237,14 +2338,19 @@ mod tests {
             &mut free,
             &mut ready,
             &mut next_gen,
+            &mut next_epoch,
         ));
         assert!(
             link3.dirty.load(Ordering::SeqCst) != 0,
             "stale wake must not clear replacement dirty flag"
         );
         assert!(
-            !slots[0].as_ref().unwrap().queued,
+            !slots[0].as_ref().unwrap().in_ready,
             "stale wake must not mark replacement queued"
+        );
+        assert!(
+            !slots[0].as_ref().unwrap().run_needed,
+            "stale wake must not mark replacement runnable"
         );
         assert!(
             ready.is_empty(),
@@ -2265,10 +2371,12 @@ mod tests {
                 &mut free,
                 &mut ready,
                 &mut next_gen,
+                &mut next_epoch,
             ));
         }
-        assert!(slots[0].as_ref().unwrap().queued);
-        assert_eq!(ready.pop_front(), Some(0));
+        assert!(slots[0].as_ref().unwrap().in_ready);
+        assert!(slots[0].as_ref().unwrap().run_needed);
+        assert_eq!(ready.pop_front().map(|(slot, _)| slot), Some(0));
 
         // Clean up slot 0.
         retire(&poll, slots[0].take().unwrap(), "cancelled");

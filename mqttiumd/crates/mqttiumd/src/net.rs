@@ -1562,44 +1562,48 @@ impl ConnCore {
         } else {
             None
         };
-        let held = HOLDING_CORE_WAKES.get();
-        if held {
-            HAS_HELD_WAKES.set(true);
-            CORE_WAKES.with(|cell| {
-                let mut batch = cell.borrow_mut();
-                if let Some((ready, id)) = push_ready {
-                    match &mut batch.ready {
-                        Some((existing, ids)) if Arc::ptr_eq(existing, ready) => {
+        if HOLDING_CORE_WAKES.get() {
+            self.buffer_core_wake(push_ready);
+            return;
+        }
+        if let Some((ready, id)) = push_ready {
+            ready.push(*id);
+        }
+        self.wake.wake();
+    }
+
+    #[inline(never)]
+    fn buffer_core_wake(&self, push_ready: Option<&(Arc<ReadyQueue>, u64)>) {
+        HAS_HELD_WAKES.set(true);
+        CORE_WAKES.with(|cell| {
+            let mut batch = cell.borrow_mut();
+            if let Some((ready, id)) = push_ready {
+                match &mut batch.ready {
+                    Some((existing, ids)) if Arc::ptr_eq(existing, ready) => {
+                        ids.push(*id);
+                    }
+                    None => {
+                        let mut ids = std::mem::take(&mut batch.spare_ids);
+                        ids.push(*id);
+                        batch.ready = Some((Arc::clone(ready), ids));
+                    }
+                    Some(_) => {
+                        if let Some((_, ids)) = batch
+                            .extra_ready
+                            .iter_mut()
+                            .find(|(existing, _)| Arc::ptr_eq(existing, ready))
+                        {
                             ids.push(*id);
-                        }
-                        None => {
-                            let mut ids = std::mem::take(&mut batch.spare_ids);
-                            ids.push(*id);
-                            batch.ready = Some((Arc::clone(ready), ids));
-                        }
-                        Some(_) => {
-                            if let Some((_, ids)) = batch
-                                .extra_ready
-                                .iter_mut()
-                                .find(|(existing, _)| Arc::ptr_eq(existing, ready))
-                            {
-                                ids.push(*id);
-                            } else {
-                                batch.extra_ready.push((Arc::clone(ready), vec![*id]));
-                            }
+                        } else {
+                            batch.extra_ready.push((Arc::clone(ready), vec![*id]));
                         }
                     }
                 }
-                if !batch.wakes.iter().any(|w| w.same_as(&self.wake)) {
-                    batch.wakes.push(self.wake.clone());
-                }
-            });
-        } else {
-            if let Some((ready, id)) = push_ready {
-                ready.push(*id);
             }
-            self.wake.wake();
-        }
+            if !batch.wakes.iter().any(|w| w.same_as(&self.wake)) {
+                batch.wakes.push(self.wake.clone());
+            }
+        });
     }
 
     /// With `model-trace`, `record_traced`.
@@ -3326,24 +3330,6 @@ impl Drop for CoreWakeHold {
     }
 }
 
-/// Flushes any buffered coordinator publications and wakes, suspends the
-/// per-pass hold across `f` (used around mid-pass `retire`), and restores the
-/// hold state even if `f` unwinds.
-pub(super) fn without_core_wake_hold<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            HOLDING_CORE_WAKES.set(self.0);
-        }
-    }
-    let outer = HOLDING_CORE_WAKES.replace(false);
-    if outer {
-        flush_core_wakes();
-    }
-    let _restore = Restore(outer);
-    f()
-}
-
 /// Debug/test invariant check: no hold or buffered coordinator wake may
 /// remain active when a reactor enters `wait_with`.
 #[cfg(any(test, debug_assertions))]
@@ -3488,30 +3474,77 @@ fn open_on(
 ///
 /// Precondition: `stream` must keep the OS default 1-byte `SO_RCVLOWAT`
 /// receive low-water mark.
+///
+/// Publicly adopted streams keep confirming `EAGAIN` reads (`short_rests: false`)
+/// because a prior owner may have consumed TCP out-of-band data while leaving
+/// ordinary bytes queued before the urgent mark, and disable coordinator wake
+/// holding (`may_hold_wakes: false`) because `clock` may be caller-supplied.
 pub fn spawn_with_wake(
     stream: TcpStream,
     clock: Arc<dyn SessionClock>,
     wake: Wake,
 ) -> io::Result<Connection> {
-    spawn_plain(stream, clock, wake, None)
+    spawn_with_wake_on(Reactors::shared()?, stream, clock, wake)
 }
 
+fn spawn_with_wake_on(
+    pool: &Reactors,
+    stream: TcpStream,
+    clock: Arc<dyn SessionClock>,
+    wake: Wake,
+) -> io::Result<Connection> {
+    spawn_plain_on_pool(pool, stream, clock, wake, None, false, false)
+}
+
+/// Spawns a freshly broker-accepted plain-TCP connection on the shared reactor
+/// pool. `system_clock` is `true` only when the broker proved `clock` is the
+/// host `SystemClock` (never a caller-supplied `SessionClock`).
 pub(crate) fn spawn_with_ready(
     stream: TcpStream,
     clock: Arc<dyn SessionClock>,
     wake: Wake,
     ready: (Arc<ReadyQueue>, u64),
+    system_clock: bool,
 ) -> io::Result<Connection> {
-    spawn_plain(stream, clock, wake, Some(ready))
+    spawn_with_ready_on(
+        Reactors::shared()?,
+        stream,
+        clock,
+        wake,
+        ready,
+        system_clock,
+    )
 }
 
-fn spawn_plain(
+fn spawn_with_ready_on(
+    pool: &Reactors,
+    stream: TcpStream,
+    clock: Arc<dyn SessionClock>,
+    wake: Wake,
+    ready: (Arc<ReadyQueue>, u64),
+    system_clock: bool,
+) -> io::Result<Connection> {
+    spawn_plain_on_pool(
+        pool,
+        stream,
+        clock,
+        wake,
+        Some(ready),
+        SHORT_RESTS_SUPPORTED,
+        system_clock,
+    )
+}
+
+fn spawn_plain_on_pool(
+    pool: &Reactors,
     stream: TcpStream,
     clock: Arc<dyn SessionClock>,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
+    short_rests: bool,
+    may_hold_wakes: bool,
 ) -> io::Result<Connection> {
-    let (core, connection) = open(stream, wake, ready, false)?;
+    let (core, connection) = open_on(pool, stream, wake, ready, false)?;
     let task = Task {
         core: core.clone(),
         clock,
@@ -3520,11 +3553,12 @@ fn spawn_plain(
         stalled: None,
         active: None,
         read_owed: true,
-        short_rests: SHORT_RESTS_SUPPORTED,
+        short_rests,
+        may_hold_wakes,
         #[cfg(test)]
         paused: None,
     };
-    Reactors::shared()?.register(&core.link, Box::new(task));
+    pool.register(&core.link, Box::new(task));
     Ok(connection)
 }
 
@@ -5048,14 +5082,19 @@ struct Task {
     /// does not call `recv` on a socket it already drained.
     read_owed: bool,
     /// A short read ends the read debt (`input_turn`), in both threaded and
-    /// single-owner modes since both drive plain TCP tasks through
-    /// `Loop::wait_with` -> `Driven::readable(closed)`. Sound while no edge
-    /// reported the end of the stream or an error: edge-triggered epoll
-    /// queues a new edge for every arrival after the event was taken, and an
-    /// end or an error queued before it is in the event itself (`EPOLLRDHUP`,
-    /// `EPOLLHUP`, `EPOLLERR`), which clears this rule for the rest of the
-    /// task's life (`Driven::readable`).
+    /// single-owner modes for freshly accepted broker sockets, since both drive
+    /// plain TCP tasks through `Loop::wait_with` -> `Driven::readable(must_drain)`.
+    /// Sound while no edge reported the end of the stream, an error, or TCP
+    /// urgent data (`EPOLLRDHUP`, `EPOLLHUP`, `EPOLLERR`, `EPOLLPRI`), which
+    /// clears this rule for the rest of the task's life (`Driven::readable`).
+    /// Disabled on publicly adopted streams whose prior owner could have
+    /// consumed `MSG_OOB` and cleared `EPOLLPRI` ahead of queued ordinary bytes.
     short_rests: bool,
+    /// Whether this task may run under a reactor pass's `CoreWakeHold`. True
+    /// only when the broker proved `clock` is the host `SystemClock`, so turn 0
+    /// cannot invoke a caller-supplied `SessionClock` that might wait for a
+    /// coordinator wake held from an earlier peer.
+    may_hold_wakes: bool,
     #[cfg(test)]
     paused: Option<Instant>,
 }
@@ -5638,8 +5677,12 @@ impl Driven for Task {
         }
     }
 
+    fn wants_priority_events(&self) -> bool {
+        self.short_rests
+    }
+
     fn may_hold_core_wakes(&self) -> bool {
-        true
+        self.may_hold_wakes
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
@@ -6482,6 +6525,7 @@ mod tests {
             active: None,
             read_owed: true,
             short_rests: false,
+            may_hold_wakes: false,
             paused: None,
         };
         let (first, key) = correlation(1).unwrap();
@@ -6577,6 +6621,7 @@ mod tests {
             active: None,
             read_owed: true,
             short_rests: false,
+            may_hold_wakes: false,
             paused: None,
         }
     }
@@ -7422,20 +7467,7 @@ mod tests {
         stream: TcpStream,
         clock: Arc<dyn SessionClock>,
     ) -> Connection {
-        let (core, connection) = open_on(pool, stream, Wake::new(), None, false).unwrap();
-        let task = Task {
-            core: core.clone(),
-            clock,
-            leftover: None,
-            parser: Parser::default(),
-            stalled: None,
-            active: None,
-            read_owed: true,
-            short_rests: true,
-            paused: None,
-        };
-        pool.register(&core.link, Box::new(task));
-        connection
+        spawn_plain_on_pool(pool, stream, clock, Wake::new(), None, true, false).unwrap()
     }
 
     /// Every write of a frame is interrupted by a signal while another
@@ -8701,6 +8733,7 @@ mod tests {
                 active: None,
                 read_owed: true,
                 short_rests: true,
+                may_hold_wakes: true,
                 paused: None,
             };
             self.pool().register(&core.link, Box::new(task));
@@ -8898,20 +8931,7 @@ mod tests {
         wake: Wake,
         ready: (Arc<ReadyQueue>, u64),
     ) -> Connection {
-        let (core, connection) = open_on(pool, stream, wake, Some(ready), false).unwrap();
-        let task = Task {
-            core: core.clone(),
-            clock,
-            leftover: None,
-            parser: Parser::default(),
-            stalled: None,
-            active: None,
-            read_owed: true,
-            short_rests: true,
-            paused: None,
-        };
-        pool.register(&core.link, Box::new(task));
-        connection
+        spawn_with_ready_on(pool, stream, clock, wake, ready, true).unwrap()
     }
 
     fn wait_task_rests(connection: &Connection, what: &str) {
@@ -10249,67 +10269,82 @@ mod tests {
             }
         }
 
-        let pool = Reactors::new(1).unwrap();
-        let sys_clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
-        let ready = ReadyQueue::new();
-        let wake = Wake::new();
-        let armed = Arc::new(AtomicBool::new(false));
-        let saw_earlier_wake = Arc::new(AtomicBool::new(false));
-        let custom_clock: Arc<dyn SessionClock> = Arc::new(WakeWaitingClock {
-            inner: SystemClock::new().unwrap(),
-            armed: Arc::clone(&armed),
-            ready: Arc::clone(&ready),
-            wake: wake.clone(),
-            saw_earlier_wake: Arc::clone(&saw_earlier_wake),
-        });
+        for via_public_entry in [false, true] {
+            let pool = Reactors::new(1).unwrap();
+            let sys_clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let ready = ReadyQueue::new();
+            let wake = Wake::new();
+            let armed = Arc::new(AtomicBool::new(false));
+            let saw_earlier_wake = Arc::new(AtomicBool::new(false));
+            let custom_clock: Arc<dyn SessionClock> = Arc::new(WakeWaitingClock {
+                inner: SystemClock::new().unwrap(),
+                armed: Arc::clone(&armed),
+                ready: Arc::clone(&ready),
+                wake: wake.clone(),
+                saw_earlier_wake: Arc::clone(&saw_earlier_wake),
+            });
 
-        let gate = Arc::new(reactor::StepGate::default());
-        reactor::gate_new_links_for_test(Arc::clone(&gate));
-        let (s1, mut peer1) = socket_pair();
-        let (s2, mut peer2) = socket_pair();
-        let mut conn1 =
-            spawn_plain_ready_on(&pool, s1, sys_clock, wake.clone(), (Arc::clone(&ready), 71));
-        let mut conn2 = spawn_plain_ready_on(
-            &pool,
-            s2,
-            custom_clock,
-            wake.clone(),
-            (Arc::clone(&ready), 72),
-        );
-        reactor::ungate_new_links_for_test(&gate);
+            let gate = Arc::new(reactor::StepGate::default());
+            reactor::gate_new_links_for_test(Arc::clone(&gate));
+            let (s1, mut peer1) = socket_pair();
+            let (s2, mut peer2) = socket_pair();
+            let mut conn1 = spawn_with_ready_on(
+                &pool,
+                s1,
+                sys_clock,
+                wake.clone(),
+                (Arc::clone(&ready), 71),
+                true,
+            )
+            .unwrap();
+            let mut conn2 = if via_public_entry {
+                spawn_with_wake_on(&pool, s2, custom_clock, wake.clone()).unwrap()
+            } else {
+                spawn_with_ready_on(
+                    &pool,
+                    s2,
+                    custom_clock,
+                    wake.clone(),
+                    (Arc::clone(&ready), 72),
+                    false,
+                )
+                .unwrap()
+            };
+            reactor::ungate_new_links_for_test(&gate);
 
-        wait_task_rests(&conn1, "custom-clock conn1 initial");
-        wait_task_rests(&conn2, "custom-clock conn2 initial");
-        assert_eq!(pool.blocked_bound_for_test(0), None);
-        let mut drained = Vec::new();
-        ready.drain_into(&mut drained);
-        let _ = conn1.take_activity();
-        let _ = conn2.take_activity();
-        let _ = wake.take();
+            wait_task_rests(&conn1, "custom-clock conn1 initial");
+            wait_task_rests(&conn2, "custom-clock conn2 initial");
+            assert_eq!(pool.blocked_bound_for_test(0), None);
+            let mut drained = Vec::new();
+            ready.drain_into(&mut drained);
+            let _ = conn1.take_activity();
+            let _ = conn2.take_activity();
+            let _ = wake.take();
 
-        gate.close();
-        peer1.write_all(&[0xc0, 0]).unwrap();
-        wait_gate_deferred(&gate, 1, "custom-clock conn1 deferred first");
-        armed.store(true, Ordering::SeqCst);
-        peer2.write_all(&[0xc0, 0]).unwrap();
-        wait_gate_deferred(&gate, 2, "custom-clock conn2 deferred second");
-        assert_eq!(pool.blocked_bound_for_test(0), None);
+            gate.close();
+            peer1.write_all(&[0xc0, 0]).unwrap();
+            wait_gate_deferred(&gate, 1, "custom-clock conn1 deferred first");
+            armed.store(true, Ordering::SeqCst);
+            peer2.write_all(&[0xc0, 0]).unwrap();
+            wait_gate_deferred(&gate, 2, "custom-clock conn2 deferred second");
+            assert_eq!(pool.blocked_bound_for_test(0), None);
 
-        {
-            let _hold = pool.hold();
-            gate.open();
+            {
+                let _hold = pool.hold();
+                gate.open();
+            }
+
+            wait_task_rests(&conn2, "custom-clock conn2 after pass");
+            assert!(
+                saw_earlier_wake.load(Ordering::SeqCst),
+                "custom-clock plain task (via_public_entry={via_public_entry}) ran while earlier peer's coordinator wake was still held"
+            );
+
+            conn1.close();
+            conn2.close();
+            finish(&mut conn1);
+            finish(&mut conn2);
         }
-
-        wait_task_rests(&conn2, "custom-clock conn2 after pass");
-        assert!(
-            saw_earlier_wake.load(Ordering::SeqCst),
-            "custom-clock plain task ran while earlier peer's coordinator wake was still held"
-        );
-
-        conn1.close();
-        conn2.close();
-        finish(&mut conn1);
-        finish(&mut conn2);
     }
 
     /// Simultaneous readability + expiry behind a backlog witness: when peer

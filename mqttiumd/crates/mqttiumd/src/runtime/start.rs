@@ -1639,6 +1639,7 @@ pub(super) fn runtime_on_boot<'a>(
         last_message_clock_sync: crate::mono::now(),
         message_clock_needed: true,
         clock: boot.clock,
+        system_clock: boot.system_clock,
         clock_anchor: boot.clock_anchor,
         clock_checkpoint: None,
         last_clock_checkpoint: crate::mono::now(),

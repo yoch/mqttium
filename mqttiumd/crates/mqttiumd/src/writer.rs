@@ -664,6 +664,7 @@ pub struct Boot {
     pub sqlite: Option<mqttiumd_store_sqlite::Settings>,
     pub storage_mode: StorageMode,
     pub clock: Arc<dyn SessionClock>,
+    pub(crate) system_clock: bool,
     pub clock_anchor: SessionClockAnchor,
 }
 pub enum Request {
@@ -970,7 +971,18 @@ impl Writer {
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, Failure> {
         let clock = Arc::new(SystemClock::new().map_err(|error| Failure::plain(error.code()))?);
-        Self::spawn_with_clock(path, events, hooks, cancel, clock)
+        Self::spawn_bound(
+            path,
+            events,
+            hooks,
+            cancel,
+            clock,
+            true,
+            None,
+            false,
+            StorageMode::Durable,
+            0,
+        )
     }
 
     pub fn spawn_with_clock(
@@ -986,6 +998,7 @@ impl Writer {
             hooks,
             cancel,
             clock,
+            false,
             None,
             false,
             StorageMode::Durable,
@@ -1009,6 +1022,7 @@ impl Writer {
             hooks,
             cancel,
             clock,
+            false,
             None,
             false,
             StorageMode::Durable,
@@ -1034,6 +1048,7 @@ impl Writer {
             hooks,
             cancel,
             clock,
+            true,
             policy,
             require_existing,
             storage_mode,
@@ -1101,6 +1116,7 @@ impl Writer {
         hooks: Hooks,
         cancel: Arc<AtomicBool>,
         clock: Arc<dyn SessionClock>,
+        system_clock: bool,
         policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
         require_existing: bool,
         storage_mode: StorageMode,
@@ -1112,6 +1128,7 @@ impl Writer {
             hooks,
             cancel,
             clock,
+            system_clock,
             policy,
             require_existing,
             storage_mode,
@@ -1151,6 +1168,7 @@ impl Writer {
             hooks,
             cancel,
             clock,
+            false,
             policy,
             require_existing,
             storage_mode,
@@ -1175,6 +1193,7 @@ impl Writer {
         hooks: Hooks,
         cancel: Arc<AtomicBool>,
         clock: Arc<dyn SessionClock>,
+        system_clock: bool,
         policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
         require_existing: bool,
         storage_mode: StorageMode,
@@ -1270,6 +1289,7 @@ impl Writer {
             WriterStart {
                 path,
                 clock,
+                system_clock,
                 policy,
                 require_existing,
                 storage_mode,
@@ -1317,6 +1337,7 @@ impl Writer {
 pub(crate) struct WriterStart {
     path: PathBuf,
     clock: Arc<dyn SessionClock>,
+    system_clock: bool,
     policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
     require_existing: bool,
     storage_mode: StorageMode,
@@ -1364,6 +1385,7 @@ impl WriterStart {
         let WriterStart {
             path,
             clock,
+            system_clock,
             policy,
             require_existing,
             storage_mode,
@@ -1377,14 +1399,20 @@ impl WriterStart {
             worker_resolve_pending,
             idle,
         } = self;
-        let (store, boot) =
-            match bootstrap_bound(&path, clock, policy, require_existing, storage_mode) {
-                Ok(value) => value,
-                Err(error) => {
-                    let _ = btx.send(Err(error));
-                    return None;
-                }
-            };
+        let (store, boot) = match bootstrap_bound(
+            &path,
+            clock,
+            system_clock,
+            policy,
+            require_existing,
+            storage_mode,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = btx.send(Err(error));
+                return None;
+            }
+        };
         worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
         if btx.send(Ok(boot)).is_err() {
             return None;
@@ -2308,15 +2336,24 @@ impl DirectWriter {
         let clock: Arc<dyn SessionClock> =
             Arc::new(SystemClock::new().map_err(|error| Failure::plain(error.code()))?);
         #[cfg(test)]
-        let clock = match TEST_CLOCK_READING.with(std::cell::Cell::get) {
+        let (clock, system_clock) = match TEST_CLOCK_READING.with(std::cell::Cell::get) {
             Some(reading) => {
                 let fake = Arc::new(crate::session_time::testing::FakeClock::new(reading));
                 TEST_CLOCK.with(|slot| *slot.borrow_mut() = Some(fake.clone()));
-                fake
+                (fake as Arc<dyn SessionClock>, false)
             }
-            None => clock,
+            None => (clock, true),
         };
-        let (store, boot) = bootstrap_bound(&path, clock, policy, require_existing, storage_mode)?;
+        #[cfg(not(test))]
+        let system_clock = true;
+        let (store, boot) = bootstrap_bound(
+            &path,
+            clock,
+            system_clock,
+            policy,
+            require_existing,
+            storage_mode,
+        )?;
         Ok((
             Self {
                 store,
@@ -5160,7 +5197,7 @@ fn bootstrap_with_clock(
     path: &Path,
     clock: Arc<dyn SessionClock>,
 ) -> Result<(StoreBackend, Boot), Failure> {
-    bootstrap_bound(path, clock, None, false, StorageMode::Durable)
+    bootstrap_bound(path, clock, false, None, false, StorageMode::Durable)
 }
 
 fn create_store(
@@ -5205,6 +5242,7 @@ pub fn initialize_secured(
 fn bootstrap_bound(
     path: &Path,
     clock: Arc<dyn SessionClock>,
+    system_clock: bool,
     policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
     require_existing: bool,
     storage_mode: StorageMode,
@@ -5395,6 +5433,7 @@ fn bootstrap_bound(
             sqlite,
             storage_mode,
             clock,
+            system_clock,
             clock_anchor,
         },
     ))
@@ -7382,6 +7421,85 @@ mod tests {
             clock.advance(interval);
         }
         drop(clock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_clock_provenance_is_true_only_for_host_clock_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-clock-provenance-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let events = Events::open(&dir.join("events.jsonl")).unwrap();
+
+        let stop = |mut writer: Writer, cancel: &AtomicBool| {
+            cancel.store(true, Ordering::Release);
+            let _ = writer.sender.send(Request::Stop);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !writer.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            writer.join_finished().unwrap();
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let host = Writer::spawn(
+            dir.join("host.sqlite"),
+            events.clone(),
+            Hooks::default(),
+            cancel.clone(),
+        )
+        .unwrap();
+        let host_boot = host
+            .boot
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert!(
+            host_boot.system_clock,
+            "Writer::spawn must prove host SystemClock provenance"
+        );
+        stop(host, &cancel);
+
+        let cancel_custom = Arc::new(AtomicBool::new(false));
+        let custom_clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let custom = Writer::spawn_with_clock(
+            dir.join("custom.sqlite"),
+            events.clone(),
+            Hooks::default(),
+            cancel_custom.clone(),
+            custom_clock,
+        )
+        .unwrap();
+        let custom_boot = custom
+            .boot
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert!(
+            !custom_boot.system_clock,
+            "Writer::spawn_with_clock must treat caller-supplied clock as non-proven"
+        );
+        stop(custom, &cancel_custom);
+
+        let cancel_direct = Arc::new(AtomicBool::new(false));
+        let (_direct, direct_boot) = DirectWriter::open(
+            dir.join("direct.sqlite"),
+            events,
+            Hooks::default(),
+            cancel_direct,
+            None,
+            false,
+            StorageMode::Durable,
+        )
+        .unwrap();
+        assert!(
+            direct_boot.system_clock,
+            "DirectWriter::open must prove host SystemClock provenance"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

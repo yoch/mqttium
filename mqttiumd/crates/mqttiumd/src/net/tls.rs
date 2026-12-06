@@ -1013,6 +1013,13 @@ impl Driven for Task {
         false
     }
 
+    // TLS always drains ciphertext to confirming `EAGAIN` (never rests on a
+    // short read), so the Linux TCP urgent-mark short-read hazard does not
+    // apply and `EPOLLPRI` registration is not needed.
+    fn wants_priority_events(&self) -> bool {
+        false
+    }
+
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
         if self.core.is_cancelled() {
             return Err("cancelled");
@@ -1679,6 +1686,7 @@ mod tests {
                 active: None,
                 read_owed: true,
                 short_rests: true,
+                may_hold_wakes: true,
                 paused: None,
             }),
         );
