@@ -920,3 +920,28 @@ fn direct_a_held_answer_keeps_its_charge() {
 fn threaded_a_held_answer_keeps_its_charge() {
     a_held_answer_keeps_its_charge(Mode::Threaded);
 }
+
+/// The reservation check runs where the steps submit their effects inline,
+/// not only at the dispatch of the box: the runtime is made to announce
+/// unbounded reply room (`FORCE_REPLY_ROOM`), a deliberate undercharge,
+/// and five QoS 1 publications are queued for the four places before any
+/// is served. The fifth `Persist` is offered inline beyond the quota, and
+/// the check at that submission reports it. Without the `test-hooks`
+/// feature only: with it, the steps never dispatch inline.
+#[cfg(not(feature = "test-hooks"))]
+#[test]
+#[should_panic(expected = "inline dispatch: Reply")]
+fn an_undercharged_inline_effect_trips_the_check_at_its_submission() {
+    with_mode(Mode::Direct, |runtime| {
+        runtime.limits.in_flight = WRITER_INPUTS - ROOM;
+        let (publisher, _client) = connected(runtime, b"undercharged");
+        FORCE_REPLY_ROOM.with(|room| room.set(Some(usize::MAX)));
+        for id in 1..=ROOM as u8 + 1 {
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b'u', 0, id, 0, b'v'])
+                .unwrap();
+        }
+        round(runtime, Instant::now());
+        FORCE_REPLY_ROOM.with(|room| room.set(None));
+    });
+}
