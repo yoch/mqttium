@@ -448,14 +448,16 @@ impl Shared {
         }
     }
 
-    /// The reactor blocks until an event, a wake-up or `timeout`, if it
+    /// The reactor blocks until an event, a wake-up or `deadline`, if it
     /// has one (`ReactorSleep`, `ReactorRecheck`, `ReactorPoll`,
-    /// `ReactorAwake`).
+    /// `ReactorAwake`). The time left is read after the recheck of the
+    /// queue, whose lock may have been held meanwhile, immediately before
+    /// the poll.
     fn sleep(
         &self,
         poll: &mut Poll,
         events: &mut Events,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
         also: &dyn Fn() -> bool,
     ) -> io::Result<()> {
         self.sleeping.store(true, Ordering::SeqCst);
@@ -463,7 +465,7 @@ impl Shared {
         let timeout = if pending {
             Some(Duration::ZERO)
         } else {
-            timeout
+            deadline.map(|at| at.saturating_duration_since(Instant::now()))
         };
         #[cfg(test)]
         let bound = (timeout != Some(Duration::ZERO)).then_some(timeout);
@@ -1156,41 +1158,40 @@ impl Loop {
         None
     }
 
-    /// How long the loop may wait for readiness: until the earliest
-    /// deadline of its tasks, or `None` when only an event can give it work
-    /// (readiness, a message, a wake-up).
-    fn timeout(&mut self) -> Option<Duration> {
+    /// Until when the loop may wait for readiness: the earliest deadline
+    /// of its tasks (now while a task is ready), or `None` when only an
+    /// event can give it work (readiness, a message, a wake-up).
+    fn deadline(&mut self) -> Option<Instant> {
         if !self.ready.is_empty() {
-            Some(Duration::ZERO)
+            Some(Instant::now())
         } else {
             self.next_deadline()
-                .map(|at| at.saturating_duration_since(Instant::now()))
         }
     }
 
-    /// Waits at most `timeout`, or for an event only with `None` (no wait
+    /// Waits until `deadline`, or for an event only with `None` (no wait
     /// when a message is queued or `also` holds), then queues the tasks the
     /// poll reported and those whose deadline it reached. `false`: the loop
     /// ends.
     fn wait(
         &mut self,
         shared: &Shared,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
         also: &dyn Fn() -> bool,
     ) -> bool {
-        self.wait_with(shared, Some(timeout), also).is_some()
+        self.wait_with(shared, Some(deadline), also).is_some()
     }
 
-    /// `wait` with `Some(timeout)`, or with `None` a poll that does not
+    /// `wait` with `Some(deadline)`, or with `None` a poll that does not
     /// block and does not advertise sleep (`Shared::poll_now`).
     fn wait_with(
         &mut self,
         shared: &Shared,
-        timeout: Option<Option<Duration>>,
+        deadline: Option<Option<Instant>>,
         also: &dyn Fn() -> bool,
     ) -> Option<Instant> {
-        let polled = match timeout {
-            Some(timeout) => shared.sleep(&mut self.poll, &mut self.events, timeout, also),
+        let polled = match deadline {
+            Some(deadline) => shared.sleep(&mut self.poll, &mut self.events, deadline, also),
             None => shared.poll_now(&mut self.poll, &mut self.events),
         };
         #[cfg(test)]
@@ -1262,8 +1263,8 @@ fn run(poll: Poll, shared: &Shared) {
             return;
         }
         lp.run_ready(None);
-        let timeout = lp.timeout();
-        if !lp.wait(shared, timeout, &|| false) {
+        let deadline = lp.deadline();
+        if !lp.wait(shared, deadline, &|| false) {
             return;
         }
     }
@@ -1463,11 +1464,17 @@ pub(crate) fn inline_wait(timeout: Duration) -> io::Result<Instant> {
         let Some(state) = guard.as_mut() else {
             return Err(io::Error::other("the single-owner loop is not installed"));
         };
-        let timeout = state.lp.timeout().map_or(timeout, |own| timeout.min(own));
+        // An instant from here on: what follows (the queue's lock in
+        // `Shared::sleep`) takes from the bound, it does not add to it.
+        let bound = Instant::now().checked_add(timeout);
+        let deadline = match (bound, state.lp.deadline()) {
+            (Some(bound), Some(own)) => Some(bound.min(own)),
+            (bound, own) => bound.or(own),
+        };
         let wake = state.wake.clone();
         let now = state
             .lp
-            .wait_with(&state.shared, Some(Some(timeout)), &|| wake.is_pending());
+            .wait_with(&state.shared, Some(deadline), &|| wake.is_pending());
         let _ = wake.take();
         match now {
             Some(now) => Ok(now),
@@ -2669,7 +2676,7 @@ mod tests {
                     .sleep(
                         &mut poll,
                         &mut events,
-                        Some(Duration::from_secs(2)),
+                        Instant::now().checked_add(Duration::from_secs(2)),
                         &|| wake.is_pending(),
                     )
                     .unwrap();
