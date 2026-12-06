@@ -176,7 +176,27 @@ impl StoreBackend {
         }
     }
 
-    fn maybe_snapshot(&mut self, events: &Events, force: bool) -> Result<(), Failure> {
+    /// The last snapshot (or attempt), the interval and whether the store
+    /// is dirty, for a volatile store with an interval (tests).
+    #[cfg(test)]
+    fn snapshot_state(&self) -> Option<(Instant, Duration, bool)> {
+        match self {
+            Self::Volatile {
+                snapshot_interval: Some(interval),
+                last_snapshot,
+                dirty,
+                ..
+            } => Some((*last_snapshot, *interval, *dirty)),
+            _ => None,
+        }
+    }
+
+    fn maybe_snapshot(
+        &mut self,
+        events: &Events,
+        force: bool,
+        now: Instant,
+    ) -> Result<(), Failure> {
         match self {
             Self::Durable(_) => Ok(()),
             Self::Log(store) => {
@@ -205,12 +225,13 @@ impl StoreBackend {
                 last_snapshot,
                 dirty,
             } => {
-                if !*dirty || (!force && crate::mono::since(*last_snapshot) < *interval) {
+                if !*dirty || (!force && now.saturating_duration_since(*last_snapshot) < *interval)
+                {
                     return Ok(());
                 }
                 match handle.save_snapshot() {
                     Ok(()) => {
-                        *last_snapshot = crate::mono::now();
+                        *last_snapshot = now;
                         *dirty = false;
                         let _ = events.emit(
                             "volatile_snapshot_saved",
@@ -219,7 +240,7 @@ impl StoreBackend {
                         Ok(())
                     }
                     Err(error) => {
-                        *last_snapshot = crate::mono::now();
+                        *last_snapshot = now;
                         let read_err = error.read_error();
                         let _ = events.emit(
                             "volatile_snapshot_failed",
@@ -1661,7 +1682,7 @@ impl WriterLoop {
                             return WriterTurn::Exit(if *stopping {
                                 std::mem::replace(stop_result, Ok(()))
                             } else {
-                                store.maybe_snapshot(events, true)
+                                store.maybe_snapshot(events, true, crate::mono::now())
                             });
                         }
                         lane.closed = true;
@@ -1693,7 +1714,7 @@ impl WriterLoop {
                             return WriterTurn::Exit(if *stopping {
                                 std::mem::replace(stop_result, Ok(()))
                             } else {
-                                store.maybe_snapshot(events, true)
+                                store.maybe_snapshot(events, true, crate::mono::now())
                             });
                         }
                         lane.closed = true;
@@ -1835,7 +1856,7 @@ impl WriterLoop {
                                     return WriterTurn::Exit(if *stopping {
                                         std::mem::replace(stop_result, Ok(()))
                                     } else {
-                                        store.maybe_snapshot(events, true)
+                                        store.maybe_snapshot(events, true, crate::mono::now())
                                     });
                                 }
                             }
@@ -1919,7 +1940,7 @@ impl WriterLoop {
                                     return WriterTurn::Exit(if *stopping {
                                         std::mem::replace(stop_result, Ok(()))
                                     } else {
-                                        store.maybe_snapshot(events, true)
+                                        store.maybe_snapshot(events, true, crate::mono::now())
                                     });
                                 }
                                 lane.closed = true;
@@ -1932,7 +1953,7 @@ impl WriterLoop {
                             return WriterTurn::Exit(if *stopping {
                                 std::mem::replace(stop_result, Ok(()))
                             } else {
-                                store.maybe_snapshot(events, true)
+                                store.maybe_snapshot(events, true, crate::mono::now())
                             });
                         }
                         lane.closed = true;
@@ -2126,7 +2147,7 @@ impl WriterLoop {
                 // The planted defect: the coordinator's Stop is handled
                 // before the commit of the group formed in the same pass.
                 other = None;
-                *stop_result = store.maybe_snapshot(events, true);
+                *stop_result = store.maybe_snapshot(events, true, crate::mono::now());
                 lanes[0].pending.push_back(Response::Stopped);
                 *stopping = true;
                 crate::model_trace::emit(|| Some(trace_stop_taken()));
@@ -2154,7 +2175,7 @@ impl WriterLoop {
             match other {
                 Some((owner_idx, Err(Request::Stop))) => {
                     if owner_idx == 0 {
-                        *stop_result = store.maybe_snapshot(events, true);
+                        *stop_result = store.maybe_snapshot(events, true, crate::mono::now());
                         lanes[0].pending.push_back(Response::Stopped);
                         *stopping = true;
                         crate::model_trace::emit(|| Some(trace_stop_taken()));
@@ -2176,7 +2197,7 @@ impl WriterLoop {
                 None => {}
             }
             if coord_closed && lanes[0].pending.is_empty() {
-                return WriterTurn::Exit(store.maybe_snapshot(events, true));
+                return WriterTurn::Exit(store.maybe_snapshot(events, true, crate::mono::now()));
             }
             // All request lanes signal `requests`. Any reply produced
             // in this turn is published on the next loop pass before waiting.
@@ -2185,7 +2206,7 @@ impl WriterLoop {
         // The snapshot is scheduled whether or not the ordinary lanes
         // were served: a parked answer does not postpone it.
         if !*stopping {
-            let _ = store.maybe_snapshot(events, false);
+            let _ = store.maybe_snapshot(events, false, crate::mono::now());
             // Owed later, if at all: this pass took what was due.
             let owed = store
                 .snapshot_due()
@@ -2226,7 +2247,6 @@ pub(crate) struct DirectWriter {
     state: BusinessState,
     responses: VecDeque<Response>,
     control_responses: VecDeque<ControlResponse>,
-    last_snapshot_check: Instant,
     /// Scripted store answers of the runtime tests (`ScriptedReply`).
     #[cfg(test)]
     pub(crate) script: Option<StoreScript>,
@@ -2302,7 +2322,6 @@ impl DirectWriter {
                 state: BusinessState::default(),
                 responses: VecDeque::new(),
                 control_responses: VecDeque::new(),
-                last_snapshot_check: crate::mono::now(),
                 #[cfg(test)]
                 script: None,
                 #[cfg(test)]
@@ -2458,15 +2477,18 @@ impl DirectWriter {
         self.control_responses.push_back(response);
     }
 
+    /// Takes the periodic snapshot owed at `now`, the clock reading of the
+    /// coordinator's pass: the instant `StoreBackend::snapshot_due` names,
+    /// for which the coordinator's wait ends.
     pub(crate) fn maybe_periodic_snapshot(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.last_snapshot_check) >= Duration::from_millis(100) {
-            self.last_snapshot_check = now;
-            let _ = self.store.maybe_snapshot(&self.events, false);
+        if self.store.snapshot_due().is_some_and(|due| due <= now) {
+            let _ = self.store.maybe_snapshot(&self.events, false, now);
         }
     }
 
     pub(crate) fn finish(mut self) -> Result<(), Failure> {
-        self.store.maybe_snapshot(&self.events, true)
+        self.store
+            .maybe_snapshot(&self.events, true, crate::mono::now())
     }
 
     /// The whole in-memory store, for differential runtime tests.
@@ -2698,6 +2720,25 @@ impl StoreHandle<'_> {
     pub(crate) fn maybe_periodic_snapshot(&mut self, now: Instant) {
         if let Self::Direct(direct) = self {
             direct.maybe_periodic_snapshot(now);
+        }
+    }
+
+    /// When the coordinator owes the periodic snapshot of a direct store:
+    /// a threaded writer owns its own (`StoreBackend::snapshot_due`).
+    #[inline]
+    pub(crate) fn next_snapshot_due(&self) -> Option<Instant> {
+        match self {
+            Self::Direct(direct) => direct.store.snapshot_due(),
+            Self::Threaded(_) => None,
+        }
+    }
+
+    /// `StoreBackend::snapshot_state` of a direct store (tests).
+    #[cfg(test)]
+    pub(crate) fn snapshot_state(&self) -> Option<(Instant, Duration, bool)> {
+        match self {
+            Self::Direct(direct) => direct.store.snapshot_state(),
+            Self::Threaded(_) => None,
         }
     }
 

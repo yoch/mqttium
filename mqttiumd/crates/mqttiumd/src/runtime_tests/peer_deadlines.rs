@@ -478,7 +478,6 @@ fn without_the_tick_an_idle_coordinator_waits_for_a_signal_only() {
             }
             thread::sleep(Duration::from_millis(1));
         }
-        SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|s| s.set(false));
         assert!(runtime.peers.contains_key(&generation), "the client stays");
         assert_eq!(
             end.wait_until(),
@@ -498,6 +497,7 @@ fn without_the_tick_an_idle_coordinator_waits_for_a_signal_only() {
                 && until <= Instant::now() + Duration::from_millis(1)),
             "a parked write completion lost its bound: {deferred:?}"
         );
+        SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|s| s.set(false));
     });
 }
 
