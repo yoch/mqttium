@@ -1410,8 +1410,13 @@ fn stage_publication_with_claim(
     }
 
     let will_install_retained = retained_mask.is_some() && length > 0 && !expired;
-    let skip_transient_pub =
-        !exactly_once && targets.is_empty() && inline_claims.is_empty() && !will_install_retained;
+    // A retained clear without targets stages no publication row: it would
+    // be deleted again in this transaction. Any other admission stages it.
+    let skip_transient_pub = retained_mask.is_some()
+        && length == 0
+        && !exactly_once
+        && targets.is_empty()
+        && inline_claims.is_empty();
     let retained_warm = caches.retained.is_some();
     if retained_mask.is_some()
         && let Some(base) = caches.retained.as_ref()
