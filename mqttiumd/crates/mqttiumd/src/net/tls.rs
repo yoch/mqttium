@@ -136,7 +136,7 @@ impl io::Read for Ciphertext<'_> {
 
 /// The socket as rustls writes its control records to it. An interrupted
 /// write is asked again within the control output's budget
-/// (`super::retry_interrupted`).
+/// (`super::retry_interrupted`): a control record has no expiry.
 struct CiphertextOut<'a> {
     core: &'a ConnCore,
     budget: Option<Instant>,
@@ -144,7 +144,7 @@ struct CiphertextOut<'a> {
 
 impl io::Write for CiphertextOut<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.core.send_bytes(bytes, &[], self.budget)
+        super::retry_interrupted(self.budget, || self.core.send_bytes(bytes, &[]))
     }
 
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
@@ -690,12 +690,12 @@ impl Task {
         } else {
             ciphertext
         };
-        let count = match self
-            .core
-            .send_bytes(ciphertext, &[], Some(encoded.deadline))
-        {
+        let count = match self.core.send_bytes(ciphertext, &[]) {
             Ok(0) => return Err("tls_write_zero"),
             Ok(count) => count,
+            // Nothing left: the next attempt, at once, checks the expiry of
+            // an unstarted frame and the deadline first.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(true),
             Err(error) if retryable(&error) => return Ok(false),
             Err(_) => return Err("tls_write_io"),
         };
