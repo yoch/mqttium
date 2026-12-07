@@ -374,7 +374,8 @@ fn a_reopen_syncs_the_directory_of_a_kept_log_before_exposing_its_frames() {
 /// renamed over a stale one whose directory sync failed, then a restart.
 /// No frame is acknowledged in it before the directory is synced under the
 /// lease, or a power loss restoring the stale name would lose it (the next
-/// open replaces a log based before the checkpoint).
+/// open replaces a log based before the checkpoint). The log holds no
+/// frame (one with frames has its directory synced by the open).
 #[test]
 fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
     let dir = temp_dir("reopen-sync");
@@ -387,6 +388,7 @@ fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
             .admin(session(&format!("before-{n}")))
             .expect("acknowledged");
     }
+    store.compact().expect("the log is emptied into a checkpoint");
     drop(store);
     let broken = Arc::new(Mutex::new(true));
     let mut store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
