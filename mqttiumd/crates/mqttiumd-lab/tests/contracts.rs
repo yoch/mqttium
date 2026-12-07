@@ -623,13 +623,21 @@ fn covering<'a>(
         .expect("rules")
         .iter()
         .filter(|rule| {
-            rule["machine"] == machine && rule["state_class"] == state && rule["event_class"] == event
+            rule["machine"] == machine
+                && rule["state_class"] == state
+                && rule["event_class"] == event
         })
         .filter(|rule| {
             point.iter().all(|(dimension, value)| {
                 rule["guard_partition"]
                     .get(*dimension)
-                    .is_none_or(|values| values.as_array().expect("values").iter().any(|v| v == value))
+                    .is_none_or(|values| {
+                        values
+                            .as_array()
+                            .expect("values")
+                            .iter()
+                            .any(|v| v == value)
+                    })
             })
         })
         .collect();
@@ -682,12 +690,21 @@ fn the_release_wake_is_one_owner_continuation_that_selects_when_stepped() {
         .iter()
         .map(|value| value["value"].as_str().expect("a value"))
         .collect();
-    assert_eq!(values, ["fenced_retry", "requested", "other_control", "none"]);
+    assert_eq!(
+        values,
+        ["fenced_retry", "requested", "other_control", "none"]
+    );
     const MACHINE: &str = "release_continuation";
     let sufficient = ("effect_capacity", "sufficient");
     let insufficient = ("effect_capacity", "insufficient");
     // One continuation outstanding: asking again draws no second one.
-    let again = covering(&registry, MACHINE, "WakeOutstanding", "ReleaseWakeAsked", &[]);
+    let again = covering(
+        &registry,
+        MACHINE,
+        "WakeOutstanding",
+        "ReleaseWakeAsked",
+        &[],
+    );
     assert!(names_of(&again["forbidden_effects"]).contains(&"Continue"));
     for selected in ["fenced_retry", "requested", "other_control"] {
         let draw = covering(
@@ -698,7 +715,11 @@ fn the_release_wake_is_one_owner_continuation_that_selects_when_stepped() {
             &[("selection", selected)],
         );
         assert_eq!(draw["next_state_class"], "WakeOutstanding", "{selected}");
-        assert_eq!(names_of(&draw["required_effects"]), ["Continue"], "{selected}");
+        assert_eq!(
+            names_of(&draw["required_effects"]),
+            ["Continue"],
+            "{selected}"
+        );
     }
     // Stepped, it serves a fenced retry first, else a requested release:
     // either is one submission, after which the continuation is consumed.
@@ -712,7 +733,11 @@ fn the_release_wake_is_one_owner_continuation_that_selects_when_stepped() {
         );
         assert_eq!(step["disposition"], "TRANSITION", "{selected}");
         assert_eq!(step["next_state_class"], "WakeIdle", "{selected}");
-        assert_eq!(names_of(&step["required_effects"]), ["Persist"], "{selected}");
+        assert_eq!(
+            names_of(&step["required_effects"]),
+            ["Persist"],
+            "{selected}"
+        );
         let short = covering(
             &registry,
             MACHINE,
@@ -734,7 +759,12 @@ fn the_release_wake_is_one_owner_continuation_that_selects_when_stepped() {
     assert!(names_of(&none["forbidden_effects"]).contains(&"Persist"));
     // The attempt after selection: only an exchange in ReleaseRequested is
     // ever selected.
-    for state in ["Absent", "AdmissionPending", "AwaitPubrel", "ReleasePending"] {
+    for state in [
+        "Absent",
+        "AdmissionPending",
+        "AwaitPubrel",
+        "ReleasePending",
+    ] {
         let rule = covering(&registry, "inbound_qos2", state, "ReleaseWake", &[]);
         assert_eq!(rule["disposition"], "UNREACHABLE", "{state}");
     }
@@ -787,7 +817,10 @@ fn release_capacity_is_what_the_core_checks_before_it_submits() {
         "a receipt",
         "pending control result",
     ] {
-        assert!(sufficient.contains(part), "{part:?} missing from {sufficient:?}");
+        assert!(
+            sufficient.contains(part),
+            "{part:?} missing from {sufficient:?}"
+        );
     }
     let insufficient = meaning(&catalog, "effect_capacity", "insufficient");
     assert!(insufficient.contains("temporarily"), "{insufficient:?}");
@@ -882,7 +915,11 @@ fn a_consumed_pubrel_forbids_every_effect_of_the_catalogue() {
             .iter()
             .find(|rule| rule["id"] == id)
             .expect("the rule");
-        assert_eq!(names_of(&rule["required_effects"]), Vec::<&str>::new(), "{id}");
+        assert_eq!(
+            names_of(&rule["required_effects"]),
+            Vec::<&str>::new(),
+            "{id}"
+        );
         let forbidden = names_of(&rule["forbidden_effects"]);
         for effect in &every {
             assert!(forbidden.contains(effect), "{id} does not forbid {effect}");

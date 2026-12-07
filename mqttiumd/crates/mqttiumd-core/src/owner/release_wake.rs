@@ -94,10 +94,16 @@ fn a_four_slot_box_submits_the_release_of_a_held_repeat_and_the_answers_follow()
     let y = applied(&mut owner, publish(20, 1));
     assert_eq!(kinds(&y), ["Persist", "ArmDeadline"]);
     let c = applied(&mut owner, publish(21, 2));
-    assert!(applied(&mut owner, publish(1, 3)).is_empty(), "A's PUBREC waits");
+    assert!(
+        applied(&mut owner, publish(1, 3)).is_empty(),
+        "A's PUBREC waits"
+    );
     assert_eq!(phase(&owner, 1), Some(ExchangePhase::AnswerHeld));
     let b = applied(&mut owner, publish(22, 4));
-    assert!(admit(&mut owner, &c, 21).is_empty(), "C's PUBREC waits for Y");
+    assert!(
+        admit(&mut owner, &c, 21).is_empty(),
+        "C's PUBREC waits for Y"
+    );
     assert!(admit(&mut owner, &b, 22).is_empty(), "B's PUBREC waits");
     // Y's commit answers Y and releases C's PUBREC; A's repeated PUBREC is
     // now eligible but still held, B's waits behind it.
@@ -495,7 +501,10 @@ fn a_publish_of_a_requested_identifier_waits_behind_a_pending_control_then_close
     owner.set_reply_room(ReplyRoom { free: 0 });
     assert!(applied(&mut owner, pubrel(3, 1)).is_empty());
     owner.set_reply_room(ReplyRoom::UNBOUNDED);
-    assert_eq!(kinds(&applied(&mut owner, publish(3, 2))), ["CloseConnection"]);
+    assert_eq!(
+        kinds(&applied(&mut owner, publish(3, 2))),
+        ["CloseConnection"]
+    );
     assert_eq!(phase(&owner, 3), Some(ExchangePhase::ReleaseRequested));
 }
 
@@ -568,27 +577,43 @@ fn late(owner: &mut Owner, answer: &Admission, outcome: StoreOutcome) -> StepOut
 /// and ReleasePending, the neighbouring states, judge the same way.
 #[test]
 fn a_late_admission_result_is_judged_against_the_history_it_names() {
-    let contradiction = |operation| StepOutcome::Fatal(CoreFault::ContradictoryOutcome { operation });
+    let contradiction =
+        |operation| StepOutcome::Fatal(CoreFault::ContradictoryOutcome { operation });
     for at in [
         ExchangePhase::ReleaseRequested,
         ExchangePhase::AwaitPubrel,
         ExchangePhase::ReleasePending,
     ] {
         let (mut owner, first, second) = reused(at);
-        let refused = StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(
-            Resource::PayloadBytes,
-        ));
+        let refused =
+            StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(Resource::PayloadBytes));
         let outcome = late(&mut owner, &first, refused);
-        assert!(matches!(outcome, StepOutcome::Applied { .. }), "{at:?}: {outcome:?}");
-        assert!(super::release_requested::taken(&mut owner).is_empty(), "{at:?}");
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{at:?}: {outcome:?}"
+        );
+        assert!(
+            super::release_requested::taken(&mut owner).is_empty(),
+            "{at:?}"
+        );
         let outcome = late(&mut owner, &second, StoreOutcome::Committed(second.2));
-        assert!(matches!(outcome, StepOutcome::Applied { .. }), "{at:?}: {outcome:?}");
-        assert!(super::release_requested::taken(&mut owner).is_empty(), "{at:?}");
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{at:?}: {outcome:?}"
+        );
+        assert!(
+            super::release_requested::taken(&mut owner).is_empty(),
+            "{at:?}"
+        );
         assert_eq!(phase(&owner, 5), Some(at));
 
         let (mut owner, first, _) = reused(at);
         let outcome = late(&mut owner, &first, StoreOutcome::Committed(first.2));
-        assert_eq!(outcome, contradiction(first.1), "{at:?}: the first's commit");
+        assert_eq!(
+            outcome,
+            contradiction(first.1),
+            "{at:?}: the first's commit"
+        );
 
         let (mut owner, _, second) = reused(at);
         let CommitFacts::PublicationAdmitted { exchange, .. } = second.2 else {

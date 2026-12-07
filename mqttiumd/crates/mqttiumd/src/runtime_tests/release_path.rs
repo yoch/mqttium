@@ -485,7 +485,11 @@ fn a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot(mode:
         // A PINGREQ publishes one effect and leaves the places receipt
         // maintenance keeps, if any: with one place more than those left it
         // still fits, the release, which publishes two, no longer does.
-        let kept = if runtime.owner.receipt_status().is_some() { 2 } else { 0 };
+        let kept = if runtime.owner.receipt_status().is_some() {
+            2
+        } else {
+            0
+        };
         let mut pings = 0;
         while runtime.owner.outbox().free_slots() > 1 + kept
             && runtime.deferred_inputs.len() == 1
@@ -496,7 +500,10 @@ fn a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot(mode:
             pings += 1;
         }
         assert_eq!(
-            (runtime.owner.outbox().free_slots(), runtime.deferred_inputs.len()),
+            (
+                runtime.owner.outbox().free_slots(),
+                runtime.deferred_inputs.len()
+            ),
             (1 + kept, 1),
             "{mode:?}: the box filled with no PINGREQ waiting; {}",
             runtime.rest_report()
