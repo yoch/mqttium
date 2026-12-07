@@ -6181,6 +6181,8 @@ mod held_repeat;
 #[cfg(test)]
 mod ready_work;
 #[cfg(test)]
+mod registry_guards;
+#[cfg(test)]
 mod release_requested;
 #[cfg(test)]
 mod release_wake;
