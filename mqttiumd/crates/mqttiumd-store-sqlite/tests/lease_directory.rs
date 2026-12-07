@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use mqttiumd_store_sqlite::{acquire_writer_lock, remove_state_sidecars};
+use mqttiumd_store_sqlite::{OpenError, acquire_writer_lock, remove_state_sidecars};
 
 const CASE: &str = "MQTTIUMD_LEASE_DIRECTORY_CASE";
 const NAME: &str = "state.sqlite";
@@ -21,13 +21,38 @@ fn sidecars(dir: &Path) -> [PathBuf; 2] {
     ]
 }
 
+/// Whether a directory is reached through `/proc/self/fd/<fd>` of a
+/// descriptor held on it: the route a lease takes when it can.
+fn proc_route_usable(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(handle), Ok(own)) = (std::fs::File::open(dir), std::fs::metadata(dir)) else {
+            return false;
+        };
+        std::fs::metadata(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+            .is_ok_and(|seen| (seen.dev(), seen.ino()) == (own.dev(), own.ino()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 /// The child: takes the lease of the relative name in `a`, moves to `b`
-/// and asks for the sidecars of the same relative name to be removed.
+/// and asks for the sidecars of the same relative name to be removed,
+/// which is refused.
 fn child(a: &Path, b: &Path) {
     std::env::set_current_dir(a).expect("into a");
     let lease = acquire_writer_lock(Path::new(NAME)).expect("the lease of a's store");
     std::env::set_current_dir(b).expect("into b");
-    let _ = remove_state_sidecars(Path::new(NAME), &lease);
+    let refused = remove_state_sidecars(Path::new(NAME), &lease);
+    assert!(
+        matches!(refused, Err(OpenError::WriterAlive)),
+        "the removal of another directory's sidecars is refused: {refused:?}"
+    );
     drop(lease);
 }
 
@@ -43,8 +68,8 @@ fn a_lease_taken_in_one_directory_removes_no_sidecar_of_another() {
     let (a, b) = (root.join("a"), root.join("b"));
     std::fs::create_dir_all(&a).expect("a");
     std::fs::create_dir_all(&b).expect("b");
-    for sidecar in sidecars(&b) {
-        std::fs::write(&sidecar, b"live").expect("b's sidecar");
+    for sidecar in sidecars(&a).into_iter().chain(sidecars(&b)) {
+        std::fs::write(&sidecar, b"live").expect("a sidecar");
     }
     let status = Command::new(std::env::current_exe().expect("this test binary"))
         .args([
@@ -55,11 +80,11 @@ fn a_lease_taken_in_one_directory_removes_no_sidecar_of_another() {
         .env(CASE, &root)
         .status()
         .expect("the child runs");
-    assert!(status.success(), "the child completes");
-    for sidecar in sidecars(&b) {
+    assert!(status.success(), "the child's removal is refused");
+    for sidecar in sidecars(&a).into_iter().chain(sidecars(&b)) {
         assert!(
             sidecar.exists(),
-            "{} survives a lease of another directory",
+            "{} survives a refused removal",
             sidecar.display()
         );
     }
@@ -70,14 +95,25 @@ const OWN_CASE: &str = "MQTTIUMD_LEASE_OWN_DIRECTORY_CASE";
 
 /// The child: takes the lease of the relative name in `a`, moves to `b`,
 /// then renames `a` to `moved` and removes the sidecars through the path
-/// that reaches the store's directory now.
+/// that reaches the store's directory now. Through the descriptor the
+/// lease holds (`/proc` usable) the removal succeeds; through the canonical
+/// path it was taken under, which reaches nothing once renamed, it is
+/// refused (a test of the store crate exercises that fallback alone).
 fn own_child(root: &Path) {
     let (a, b, moved) = (root.join("a"), root.join("b"), root.join("moved"));
     std::env::set_current_dir(&a).expect("into a");
     let lease = acquire_writer_lock(Path::new(NAME)).expect("the lease of a's store");
     std::env::set_current_dir(&b).expect("into b");
     std::fs::rename(&a, &moved).expect("a moves");
-    remove_state_sidecars(&moved.join(NAME), &lease).expect("the store's own sidecars");
+    let removed = remove_state_sidecars(&moved.join(NAME), &lease);
+    if proc_route_usable(&moved) {
+        removed.expect("the store's own sidecars, through the held descriptor");
+    } else {
+        assert!(
+            matches!(removed, Err(OpenError::WriterLock(_))),
+            "without /proc the removal is refused: {removed:?}"
+        );
+    }
     drop(lease);
 }
 
@@ -107,8 +143,15 @@ fn a_lease_removes_the_sidecars_of_its_own_directory_however_it_is_reached() {
         .status()
         .expect("the child runs");
     assert!(status.success(), "the child completes");
-    for sidecar in sidecars(&root.join("moved")) {
-        assert!(!sidecar.exists(), "{} is removed", sidecar.display());
+    let moved = root.join("moved");
+    let removed = proc_route_usable(&moved);
+    for sidecar in sidecars(&moved) {
+        assert_eq!(
+            !sidecar.exists(),
+            removed,
+            "{} is removed exactly when /proc reaches the held descriptor",
+            sidecar.display()
+        );
     }
     for sidecar in sidecars(&b) {
         assert!(sidecar.exists(), "{} survives", sidecar.display());
