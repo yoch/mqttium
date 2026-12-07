@@ -217,7 +217,9 @@ fn a_sealed_generation_never_defers(mode: Mode, fresh: bool) {
         assert_eq!(requested(runtime), 1, "{label}: {report}");
         runtime.force_result_slots = None;
         let (b, mut b_client) = peer(runtime);
-        runtime.connect(b, connect_packet(b"sealed-cutoff")).unwrap();
+        runtime
+            .connect(b, connect_packet(b"sealed-cutoff"))
+            .unwrap();
         successor_held(runtime, directory, session, b, &mut b_client, &label);
         release_the_room(runtime);
         let frames = serve_frames(
@@ -285,8 +287,12 @@ fn a_successor_behind_a_withheld_open_is_closed_at_its_connect_deadline() {
         let (a, _a_client) = peer(runtime);
         let (b, mut b_client) = peer(runtime);
         runtime.hold_barrier_of = Some(a);
-        runtime.connect(a, connect_packet(b"withheld-open")).unwrap();
-        runtime.connect(b, connect_packet(b"withheld-open")).unwrap();
+        runtime
+            .connect(a, connect_packet(b"withheld-open"))
+            .unwrap();
+        runtime
+            .connect(b, connect_packet(b"withheld-open"))
+            .unwrap();
         let patience = Instant::now() + PATIENCE;
         while runtime.held_barrier.is_none() {
             assert!(Instant::now() < patience, "A's barrier was never answered");
@@ -297,9 +303,15 @@ fn a_successor_behind_a_withheld_open_is_closed_at_its_connect_deadline() {
         clock.advance(due - Duration::from_millis(1) - clock.now());
         runtime.turn_at(clock.now()).unwrap();
         let now = clock.now();
-        assert!(runtime.peers.contains_key(&b), "B closed before its deadline");
         assert!(
-            runtime.will_connects.get(&b).is_some_and(|pending| !pending.awaiting),
+            runtime.peers.contains_key(&b),
+            "B closed before its deadline"
+        );
+        assert!(
+            runtime
+                .will_connects
+                .get(&b)
+                .is_some_and(|pending| !pending.awaiting),
             "B's barrier was sent over A's outstanding open"
         );
         let until = super::scalar_waits::wait_after(runtime, now);
@@ -309,11 +321,17 @@ fn a_successor_behind_a_withheld_open_is_closed_at_its_connect_deadline() {
         );
         clock.advance(due - clock.now());
         runtime.turn_at(clock.now()).unwrap();
-        assert!(runtime.peers.contains_key(&b), "B closed at, not past, its deadline");
+        assert!(
+            runtime.peers.contains_key(&b),
+            "B closed at, not past, its deadline"
+        );
         clock.advance(Duration::from_nanos(1));
         runtime.turn_at(clock.now()).unwrap();
         assert!(
-            runtime.peers.get(&b).is_none_or(|peer| peer.retire_code().is_some()),
+            runtime
+                .peers
+                .get(&b)
+                .is_none_or(|peer| peer.retire_code().is_some()),
             "B is open past its deadline"
         );
         b_client
@@ -352,9 +370,10 @@ fn three_overlapping_connects_of_one_client_open_in_their_order() {
                     .will_connects
                     .get(&generations[later])
                     .is_none_or(|pending| pending.awaiting);
-                let earlier_opening = runtime.session_requests.values().any(|request| {
-                    generations[..later].contains(&request.connection)
-                });
+                let earlier_opening = runtime
+                    .session_requests
+                    .values()
+                    .any(|request| generations[..later].contains(&request.connection));
                 assert!(
                     !(sent && earlier_opening),
                     "connection {later}'s barrier was sent over an earlier open; {}",
