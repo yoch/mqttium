@@ -129,3 +129,305 @@ fn a_four_slot_box_submits_the_release_of_a_held_repeat_and_the_answers_follow()
     assert_eq!(phase(&owner, 22), Some(ExchangePhase::AwaitPubrel));
     assert_eq!(owner.releases_requested(), 0);
 }
+
+// The wake is one continuation the owner shares between every deferred
+// release: it selects what it serves when it is stepped, not when it is
+// drawn.
+
+/// An owner whose box has 64 places and whose sessions, recovered from
+/// `sessions` (identifier, client identifier, expiry), each hold one QoS 2
+/// exchange awaiting its PUBREL (identifier 1); session `n` is connected
+/// again on connection `n`, and the first receipt collection is answered.
+fn sessions_resumed(sessions: &[(u64, &[u8], crate::contract::session::SessionExpiry)]) -> Owner {
+    use crate::contract::command::StartupNonce;
+    use crate::contract::effects::{InboundPhase, OwnerAuthority};
+    use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
+    use crate::contract::receipts::ReceiptCollectionReply;
+    let bound = |count: u32| NonZeroU32::new(count).expect("at least one");
+    let incarnation = StoreIncarnation::new(1);
+    let epoch = RunEpoch::new(2);
+    let mut opening = EpochOpening::new(incarnation, StartupNonce::new([9; 16]));
+    let command = opening.submit(RunEpoch::new(1)).expect("first");
+    let reply = OpeningReply {
+        command,
+        outcome: OpeningOutcome::Committed(EpochOpened { incarnation, epoch }),
+    };
+    assert!(opening.observe(reply).is_ok());
+    let grant = opening.hand_over().expect("committed");
+    let mut authority = OwnerAuthority::from_grant(grant, bound(1)).expect("small");
+    let outbox = authority
+        .create_outbox(
+            LogicalOwnerId::new(0),
+            NonZeroUsize::new(64).unwrap(),
+            bound(64),
+        )
+        .expect("first box");
+    let config = OwnerConfig {
+        max_sessions: bound(4),
+        max_routes: bound(4),
+        max_exchanges: bound(16),
+        session_qos2_exchanges: bound(8),
+        account: AccountId::new(1),
+        payload_bytes: PayloadBytes::new(1024 * 1024),
+        resolution_delay: LogicalDuration::new(10_000),
+        retained_operations: bound(16),
+        remembered_connections: bound(8),
+    };
+    let mut owner = Owner::new(config, outbox).expect("large enough");
+    let mut facts = alloc::vec![
+        RecoveredFact::Epoch { incarnation, epoch },
+        RecoveredFact::Limits {
+            max_targets_per_admission: routing::MAX_TARGETS as u32,
+            max_topic_bytes: 64,
+            max_payload_bytes: PayloadBytes::new(32_768),
+        },
+        RecoveredFact::RouteTable {
+            revision: Revision::new(1),
+        },
+    ];
+    for (session, client, expiry) in sessions {
+        facts.push(RecoveredFact::Session {
+            session: SessionId::new(*session),
+            client_id: super::release_requested::bytes(client),
+            revision: Revision::new(1),
+            expiry: *expiry,
+            opened_by: None,
+            detached: None,
+        });
+    }
+    for (session, _, _) in sessions {
+        facts.push(RecoveredFact::InboundExchange {
+            exchange: exchange_of(*session),
+            packet_id: super::release_requested::id(1),
+            publication: PublicationId::new(
+                incarnation,
+                RunEpoch::new(1),
+                LogicalOwnerId::new(0),
+                PublicationSeq::new(*session),
+            ),
+            phase: InboundPhase::AwaitPubrel,
+        });
+    }
+    let page = Input::Recovery {
+        facts: BoundedVec::from_slice(&facts, facts.len()).expect("fits"),
+        last: true,
+    };
+    assert!(applied(&mut owner, page).is_empty());
+    for (session, client, _) in sessions {
+        applied(
+            &mut owner,
+            Input::Packet {
+                connection: ConnectionGeneration::new(*session),
+                ingress_order: 0,
+                packet: InboundPacket::ConnectResume {
+                    client_id: super::release_requested::bytes(client),
+                },
+            },
+        );
+    }
+    let effects = applied(&mut owner, Input::MaintainReceipts);
+    let (effect, collection) = effects
+        .iter()
+        .find_map(|(effect, taken)| match taken {
+            Effect::CollectReceipts { collection } => Some((*effect, *collection)),
+            _ => None,
+        })
+        .expect("the collection");
+    applied(
+        &mut owner,
+        Input::ReceiptsCollected {
+            effect,
+            collection,
+            reply: ReceiptCollectionReply::Applied {
+                closure: collection.closure,
+                removed: 0,
+                retained: 0,
+                more: false,
+            },
+        },
+    );
+    assert!(owner.collection_ready());
+    owner
+}
+
+fn exchange_of(session: u64) -> ExchangeId {
+    ExchangeId {
+        session: SessionId::new(session),
+        generation: ExchangeGeneration::new(session),
+    }
+}
+
+/// The PUBREL of the exchange of `session`, on its connection.
+fn pubrel_of(session: u64, order: u64) -> Input {
+    Input::Packet {
+        connection: ConnectionGeneration::new(session),
+        ingress_order: order,
+        packet: InboundPacket::Pubrel {
+            packet_id: super::release_requested::id(1),
+        },
+    }
+}
+
+fn phase_of(owner: &Owner, session: u64) -> Option<ExchangePhase> {
+    owner
+        .exchange(SessionId::new(session), super::release_requested::id(1))
+        .map(|(_, phase)| phase)
+}
+
+/// The sessions whose releases are among `effects`, in order.
+fn released_sessions(effects: &[(EffectId, Effect)]) -> Vec<u64> {
+    effects
+        .iter()
+        .filter_map(|(_, effect)| match effect {
+            Effect::Persist { command } => match command.recipe.get() {
+                Recipe::ReleaseInbound(release) => Some(release.source_session.get()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two requested releases share one wake. The exchange the wake would have
+/// served first ends with its session before the wake is stepped: the wake
+/// then submits the other one. A wake is not addressed to an exchange.
+#[test]
+fn a_shared_wake_submits_a_surviving_request_after_another_one_ended() {
+    use crate::contract::session::{SessionCancellations, SessionChange, SessionExpiry};
+    let mut owner = sessions_resumed(&[
+        (1, b"1", SessionExpiry::OnDisconnect),
+        (2, b"2", SessionExpiry::Never),
+    ]);
+    owner.set_reply_room(ReplyRoom { free: 0 });
+    assert!(applied(&mut owner, pubrel_of(1, 1)).is_empty());
+    assert!(applied(&mut owner, pubrel_of(2, 1)).is_empty());
+    assert_eq!(phase_of(&owner, 1), Some(ExchangePhase::ReleaseRequested));
+    assert_eq!(phase_of(&owner, 2), Some(ExchangePhase::ReleaseRequested));
+    owner.set_reply_room(ReplyRoom::UNBOUNDED);
+    let continuation = asked_wake(&mut owner);
+    // Session 1 ends with its connection: its requested release goes.
+    let close = applied(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: ConnectionGeneration::new(1),
+        },
+    );
+    let (effect, operation) = close
+        .iter()
+        .find_map(|(effect, taken)| match taken {
+            Effect::Persist { command } => Some((*effect, command.recipe.operation())),
+            _ => None,
+        })
+        .expect("the close of session 1");
+    applied(
+        &mut owner,
+        Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+                SessionChange::Closed {
+                    session: SessionId::new(1),
+                    route_revision: Revision::new(1),
+                    cancelled: SessionCancellations::default(),
+                },
+            ))),
+        },
+    );
+    assert_eq!(phase_of(&owner, 1), None, "the exchange of session 1 ended");
+    assert_eq!(owner.releases_requested(), 1);
+    // The wake, stepped, serves the request that survives.
+    let submitted = applied(&mut owner, step_wake(continuation));
+    assert_eq!(released_sessions(&submitted), [2]);
+    assert_eq!(kinds(&submitted), ["ReleaseInbound", "ArmDeadline"]);
+    assert_eq!(phase_of(&owner, 2), Some(ExchangePhase::ReleasePending));
+    assert_eq!(owner.releases_requested(), 0);
+}
+
+/// A known fenced release awaiting its fresh preparation takes precedence
+/// over a requested release when the shared wake is stepped: the wake
+/// prepares the fenced one again, the request stays and owes a new wake,
+/// which submits it.
+#[test]
+fn a_fenced_retry_takes_precedence_over_a_requested_release() {
+    use crate::contract::receipts::{MAX_COLLECTION_ROWS, RECEIPT_WINDOW};
+    use crate::contract::session::SessionExpiry;
+    let mut owner = sessions_resumed(&[
+        (1, b"1", SessionExpiry::Never),
+        (2, b"2", SessionExpiry::Never),
+    ]);
+    // Session 2's release is submitted, then refused as fenced while no
+    // control receipt is left: its fresh preparation is deferred.
+    let release = applied(&mut owner, pubrel_of(2, 1));
+    assert_eq!(released_sessions(&release), [2]);
+    let (effect, operation) = release
+        .iter()
+        .find_map(|(effect, taken)| match taken {
+            Effect::Persist { command } => Some((*effect, command.recipe.operation())),
+            _ => None,
+        })
+        .expect("the release");
+    // Session 1's PUBREL finds no room for its answer: requested.
+    owner.set_reply_room(ReplyRoom { free: 0 });
+    assert!(applied(&mut owner, pubrel_of(1, 1)).is_empty());
+    owner.set_reply_room(ReplyRoom::UNBOUNDED);
+    assert_eq!(phase_of(&owner, 1), Some(ExchangePhase::ReleaseRequested));
+    owner.receipts.test_fill_consumed_window();
+    owner.counters.operation = Some(OperationSeq::new(RECEIPT_WINDOW as u64 + 1));
+    let kept = applied(
+        &mut owner,
+        Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
+        },
+    );
+    let Some((_, Effect::ArmDeadline { token, .. })) = kept.first() else {
+        panic!("the deadline of the reissue: {kept:?}")
+    };
+    assert!(
+        applied(
+            &mut owner,
+            Input::Deadline {
+                token: *token,
+                now: crate::contract::ids::LogicalTime::new(100),
+            },
+        )
+        .is_empty(),
+        "the reissue waits for a control receipt"
+    );
+    assert_eq!(phase_of(&owner, 2), Some(ExchangePhase::ReleasePending));
+    // The shared wake is drawn for the request, then the collection frees
+    // the control receipts.
+    let continuation = asked_wake(&mut owner);
+    let maintenance = applied(&mut owner, Input::MaintainReceipts);
+    let (effect, collection) = maintenance
+        .iter()
+        .find_map(|(effect, taken)| match taken {
+            Effect::CollectReceipts { collection } => Some((*effect, *collection)),
+            _ => None,
+        })
+        .expect("a collection");
+    let removed = MAX_COLLECTION_ROWS;
+    applied(
+        &mut owner,
+        Input::ReceiptsCollected {
+            effect,
+            collection,
+            reply: crate::contract::receipts::ReceiptCollectionReply::Applied {
+                closure: collection.closure,
+                removed,
+                retained: RECEIPT_WINDOW as u64 - u64::from(removed),
+                more: false,
+            },
+        },
+    );
+    // Stepped, the wake prepares the fenced release again first.
+    let retry = applied(&mut owner, step_wake(continuation));
+    assert_eq!(released_sessions(&retry), [2], "the fenced retry first");
+    assert_eq!(phase_of(&owner, 1), Some(ExchangePhase::ReleaseRequested));
+    assert!(owner.release_wake_owed());
+    let continuation = asked_wake(&mut owner);
+    let submitted = applied(&mut owner, step_wake(continuation));
+    assert_eq!(released_sessions(&submitted), [1]);
+    assert_eq!(phase_of(&owner, 1), Some(ExchangePhase::ReleasePending));
+}
