@@ -596,3 +596,154 @@ fn a_pubrel_short_of_capacity_is_consumed_into_a_requested_release() {
         }
     }
 }
+
+/// The P1 catalogue and registry.
+fn p1() -> (Value, Value) {
+    let read = |path: &str| -> Value {
+        let bytes = fs::read(root().join(path)).expect("readable");
+        serde_json::from_slice(&bytes).expect("JSON")
+    };
+    (
+        read("contracts/v1/p1.catalog.json"),
+        read("contracts/v1/p1.transitions.json"),
+    )
+}
+
+/// The one rule of `machine` that covers `point` of the cell `state` x
+/// `event`; a dimension absent from `point` is not constrained.
+fn covering<'a>(
+    registry: &'a Value,
+    machine: &str,
+    state: &str,
+    event: &str,
+    point: &[(&str, &str)],
+) -> &'a Value {
+    let rules: Vec<&Value> = registry["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .filter(|rule| {
+            rule["machine"] == machine && rule["state_class"] == state && rule["event_class"] == event
+        })
+        .filter(|rule| {
+            point.iter().all(|(dimension, value)| {
+                rule["guard_partition"]
+                    .get(*dimension)
+                    .is_none_or(|values| values.as_array().expect("values").iter().any(|v| v == value))
+            })
+        })
+        .collect();
+    assert_eq!(rules.len(), 1, "{machine} {state} x {event} {point:?}");
+    rules[0]
+}
+
+fn names_of(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|item| item.as_str().expect("a name"))
+        .collect()
+}
+
+/// Record 0074, as amended: the wake of the requested releases is one
+/// continuation the owner shares with the known fenced releases awaiting
+/// their fresh preparation (and the control work of deliveries). It selects
+/// what it serves when it is stepped, a fenced retry first: it is modelled
+/// at owner level. The per-exchange `ReleaseWake` is the attempt made for
+/// the exchange it selected, which is in `ReleaseRequested`; no other state
+/// of an exchange receives it.
+#[test]
+fn the_release_wake_is_one_owner_continuation_that_selects_when_stepped() {
+    let (catalog, registry) = p1();
+    let machine = catalog["machines"]
+        .as_array()
+        .expect("machines")
+        .iter()
+        .find(|machine| machine["name"] == "release_continuation")
+        .expect("the shared continuation is a machine of the owner");
+    assert_eq!(
+        names_of(&machine["state_classes"]),
+        ["WakeIdle", "WakeOutstanding"]
+    );
+    assert_eq!(
+        names_of(&machine["event_classes"]),
+        ["ReleaseWakeAsked", "ReleaseContinuation"]
+    );
+    let selection = catalog["guard_dimensions"]
+        .as_array()
+        .expect("dimensions")
+        .iter()
+        .find(|dimension| dimension["name"] == "selection")
+        .expect("what a step selects");
+    let values: Vec<&str> = selection["values"]
+        .as_array()
+        .expect("values")
+        .iter()
+        .map(|value| value["value"].as_str().expect("a value"))
+        .collect();
+    assert_eq!(values, ["fenced_retry", "requested", "other_control", "none"]);
+    const MACHINE: &str = "release_continuation";
+    let sufficient = ("effect_capacity", "sufficient");
+    let insufficient = ("effect_capacity", "insufficient");
+    // One continuation outstanding: asking again draws no second one.
+    let again = covering(&registry, MACHINE, "WakeOutstanding", "ReleaseWakeAsked", &[]);
+    assert!(names_of(&again["forbidden_effects"]).contains(&"Continue"));
+    for selected in ["fenced_retry", "requested", "other_control"] {
+        let draw = covering(
+            &registry,
+            MACHINE,
+            "WakeIdle",
+            "ReleaseWakeAsked",
+            &[("selection", selected)],
+        );
+        assert_eq!(draw["next_state_class"], "WakeOutstanding", "{selected}");
+        assert_eq!(names_of(&draw["required_effects"]), ["Continue"], "{selected}");
+    }
+    // Stepped, it serves a fenced retry first, else a requested release:
+    // either is one submission, after which the continuation is consumed.
+    for selected in ["fenced_retry", "requested"] {
+        let step = covering(
+            &registry,
+            MACHINE,
+            "WakeOutstanding",
+            "ReleaseContinuation",
+            &[("selection", selected), sufficient],
+        );
+        assert_eq!(step["disposition"], "TRANSITION", "{selected}");
+        assert_eq!(step["next_state_class"], "WakeIdle", "{selected}");
+        assert_eq!(names_of(&step["required_effects"]), ["Persist"], "{selected}");
+        let short = covering(
+            &registry,
+            MACHINE,
+            "WakeOutstanding",
+            "ReleaseContinuation",
+            &[("selection", selected), insufficient],
+        );
+        assert_eq!(short["disposition"], "DEFER", "{selected}");
+        assert_eq!(short["next_state_class"], "WakeOutstanding", "{selected}");
+    }
+    let none = covering(
+        &registry,
+        MACHINE,
+        "WakeOutstanding",
+        "ReleaseContinuation",
+        &[("selection", "none"), sufficient],
+    );
+    assert_eq!(none["next_state_class"], "WakeIdle");
+    assert!(names_of(&none["forbidden_effects"]).contains(&"Persist"));
+    // The attempt after selection: only an exchange in ReleaseRequested is
+    // ever selected.
+    for state in ["Absent", "AdmissionPending", "AwaitPubrel", "ReleasePending"] {
+        let rule = covering(&registry, "inbound_qos2", state, "ReleaseWake", &[]);
+        assert_eq!(rule["disposition"], "UNREACHABLE", "{state}");
+    }
+    let attempt = covering(
+        &registry,
+        "inbound_qos2",
+        "ReleaseRequested",
+        "ReleaseWake",
+        &[sufficient],
+    );
+    assert_eq!(attempt["next_state_class"], "ReleasePending");
+}
