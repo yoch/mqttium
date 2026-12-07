@@ -432,6 +432,20 @@ impl SessionDeadlines {
         }
     }
 
+    /// Pauses the drop of the boot-time timer's last holder, once the count
+    /// of holders is zero and before its descriptor is closed (tests).
+    #[cfg(test)]
+    pub(super) fn pause_boot_timer_drop(&self) -> Arc<DropPause> {
+        let shared = match &self.boot {
+            Boot::Open(timer) => timer.shared.clone(),
+            Boot::Closed(shared, _) => shared.upgrade().expect("a timer held"),
+            Boot::Unopened | Boot::Unavailable => panic!("no boot-time timer"),
+        };
+        let pause = Arc::new(DropPause::default());
+        *shared.drop_pause.lock().unwrap() = Some(pause.clone());
+        pause
+    }
+
     /// Ends the task of the open boot-time timer as if it failed: it ends
     /// at its loop's next turn and signals the coordinator, and the timer
     /// stays open, its task ended (tests).
@@ -581,6 +595,52 @@ struct TimerShared {
     /// Planted (tests): the next turn of the task fails.
     #[cfg(test)]
     failed: AtomicBool,
+    /// Planted (tests): the drop of the last holder waits here, the count
+    /// of holders at zero and the descriptor still open, until released.
+    #[cfg(test)]
+    drop_pause: std::sync::Mutex<Option<Arc<DropPause>>>,
+}
+
+/// Where the drop of a `TimerShared` waits (tests).
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct DropPause {
+    state: std::sync::Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl DropPause {
+    /// Whether the drop has reached the pause, waiting up to `bound`.
+    pub(super) fn reached(&self, bound: Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, bound, |(reached, _)| !*reached)
+            .unwrap();
+        state.0
+    }
+
+    /// Lets the drop go on.
+    pub(super) fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl Drop for TimerShared {
+    fn drop(&mut self) {
+        let pause = self.drop_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let mut state = pause.state.lock().unwrap();
+            state.0 = true;
+            pause.changed.notify_all();
+            while !state.1 {
+                state = pause.changed.wait(state).unwrap();
+            }
+        }
+    }
 }
 
 impl BootTimer {
@@ -605,6 +665,8 @@ impl BootTimer {
             silent: AtomicBool::new(false),
             #[cfg(test)]
             failed: AtomicBool::new(false),
+            #[cfg(test)]
+            drop_pause: std::sync::Mutex::new(None),
         });
         let link = pool.link(wake.clone());
         pool.register(
