@@ -43,6 +43,12 @@ pub(super) struct Machine {
     /// calls `recv` only while it is set; EAGAIN clears it, a readiness
     /// report of the reactor sets it.
     read_owed: bool,
+    /// A short ciphertext read with nothing left in the TLS state ends the
+    /// read debt (`input_turn`), as for a freshly accepted plain-TCP socket
+    /// (`net::Task::short_rests`): every TLS transport is one. An edge that
+    /// reported the end of the stream, an error or TCP urgent data clears it
+    /// for the rest of the task's life (`Driven::readable`).
+    short_rests: bool,
 }
 
 impl Machine {
@@ -58,6 +64,7 @@ impl Machine {
             control_pending: None,
             unsealed: Vec::new(),
             read_owed: true,
+            short_rests: super::SHORT_RESTS_SUPPORTED,
             eof: false,
             eof_reported: false,
         }
@@ -108,6 +115,9 @@ impl io::Read for Ciphertext<'_> {
     /// `TURNS` / `BURST_TIME` bounds rather than looping unboundedly inside
     /// one turn.
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        let mut asked = into.len();
+        #[cfg(not(test))]
         let asked = into.len();
         #[cfg(test)]
         self.core.socket_reads.fetch_add(1, Ordering::Relaxed);
@@ -118,7 +128,8 @@ impl io::Read for Ciphertext<'_> {
             }
             Some(super::ScriptedRead::TimedOut) => Err(io::Error::from(io::ErrorKind::TimedOut)),
             Some(super::ScriptedRead::AtMost(most)) => {
-                (&self.core.stream).read(&mut into[..most.min(asked)])
+                asked = most.min(asked);
+                (&self.core.stream).read(&mut into[..asked])
             }
             None => {
                 if let Some((reached, release)) = self.core.read_hold.lock().unwrap().take() {
@@ -839,9 +850,10 @@ impl Task {
         let mut parse_err: Option<&'static str> = None;
         let mut iterations = 0usize;
         // A read that returned less than it asked for took what the socket
-        // held. The turn reads no more; it reports progress, so its reactor
-        // runs it again and that turn's read sees EAGAIN before the task
-        // rests, as edge-triggered readiness requires (`ScratchSource::short`).
+        // held: the turn reads no more. Once the parser has taken every byte
+        // of plaintext, that read ends the read debt (`Machine::short_rests`)
+        // and the task may rest without a confirming EAGAIN; otherwise the
+        // next turn reads again.
         let mut short = false;
         while scratch.incoming_batch.len() < limit && iterations < BURST {
             iterations += 1;
@@ -865,6 +877,16 @@ impl Task {
                 }
             }
             if short {
+                // The parser stopped for want of plaintext, and the TLS state
+                // holds none (`wants_read`: no plaintext and no close_notify).
+                // What it may hold is the start of a record, which only more
+                // ciphertext completes: the short read proves the socket held
+                // none at that instant (Linux, default `SO_RCVLOWAT`, no
+                // urgent mark, end or error reported, `Machine::short_rests`),
+                // so its arrival raises a new edge.
+                if self.machine.short_rests && self.state.wants_read() {
+                    self.machine.read_owed = false;
+                }
                 break;
             }
             match self.read_ciphertext(READ_CHUNK, false) {
@@ -965,10 +987,32 @@ impl Task {
             self.machine.control_pending = None;
         }
         progress |= self.input_turn(scratch)?;
+        // Nothing a follow-up turn could act on without an event: the read
+        // debt is paid (EAGAIN or a short rest, so the TLS state holds no
+        // plaintext), no frame or control record is pending, no lane is
+        // stalled, no packet is partial and the lane has no frame queued.
+        let mut settled = !self.machine.read_owed
+            && !self.machine.eof
+            && self.machine.output.is_none()
+            && self.machine.control_pending.is_none()
+            && self.stalled.is_none()
+            && self.machine.parser.is_idle()
+            && !self.core.outgoing_pending.load(Ordering::Acquire);
+        if settled {
+            // A key update the peer asked for in what was just read waits
+            // inside the TLS state until the next write: queue its answer
+            // as a control record (`next_write`), which the next turn sends.
+            let _ = self
+                .state
+                .writer()
+                .write(&[])
+                .map_err(|_| "tls_control_encode")?;
+            settled = !self.state.wants_write();
+        }
         Ok(Turn {
             progress,
             deadline: self.deadline(),
-            settled: false,
+            settled,
         })
     }
 
@@ -1003,8 +1047,14 @@ impl Driven for Task {
         self.core.stream.as_raw_fd()
     }
 
-    fn readable(&mut self, _must_drain: bool) {
+    fn readable(&mut self, must_drain: bool) {
         self.machine.read_owed = true;
+        // The edge carried the end of the stream, an error or TCP urgent
+        // data: a short read can stop ahead of queued bytes or the end with
+        // no further edge, so the task drains to EAGAIN for life.
+        if must_drain {
+            self.machine.short_rests = false;
+        }
     }
 
     // TLS turns may execute handshake or record crypto; never keep earlier
@@ -1013,11 +1063,10 @@ impl Driven for Task {
         false
     }
 
-    // TLS always drains ciphertext to confirming `EAGAIN` (never rests on a
-    // short read), so the Linux TCP urgent-mark short-read hazard does not
-    // apply and `EPOLLPRI` registration is not needed.
+    // A task that rests on short reads needs `EPOLLPRI`: an urgent mark
+    // stops a read short with ordinary bytes queued behind it.
     fn wants_priority_events(&self) -> bool {
-        false
+        self.machine.short_rests
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
@@ -1926,5 +1975,208 @@ mod tests {
         conn2.close();
         let _ = ended(&pool, &conn1, Instant::now(), 0);
         let _ = ended(&pool, &conn2, Instant::now(), 0);
+    }
+
+    /// Waits until the task of `connection` rests.
+    fn rested(connection: &Connection, what: &str) {
+        within(what, || connection.core.link.rests());
+    }
+
+    /// Takes the packets of `connection` until `count` PINGREQs came, and
+    /// fails on anything else.
+    fn pings(connection: &Connection, count: usize, what: &str) {
+        let mut seen = 0;
+        let mut incoming = VecDeque::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        while seen < count {
+            assert!(Instant::now() < end, "{what}: {seen} of {count}");
+            connection.drain_incoming(&mut incoming, 64);
+            for packet in incoming.drain(..) {
+                assert!(
+                    matches!(packet, Incoming::Packet { first: 0xc0, .. }),
+                    "{what}: unexpected {packet:?}"
+                );
+                seen += 1;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(seen, count, "{what}");
+    }
+
+    /// The records `plaintext` makes, sealed by `client` and not sent.
+    fn sealed(
+        client: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        client.conn.writer().write_all(plaintext).unwrap();
+        let mut records = Vec::new();
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut records).unwrap();
+        }
+        records
+    }
+
+    /// An established transport past its authentication: its receipt taken
+    /// and its task at rest.
+    fn quiet(
+        pool: &Reactors,
+        pki: &Pki,
+    ) -> (
+        Connection,
+        rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    ) {
+        let (connection, client) = established(pool, pki);
+        let mut init = VecDeque::new();
+        connection.drain_incoming(&mut init, 8);
+        assert!(
+            matches!(init.front(), Some(Incoming::Authenticated { .. })),
+            "{init:?}"
+        );
+        rested(
+            &connection,
+            "the transport never rested after its handshake",
+        );
+        (connection, client)
+    }
+
+    /// A record that arrives whole is read by one `recv`: the read is short,
+    /// the TLS state holds no plaintext once the parser took the packet, and
+    /// the task rests without a second turn whose only result is EAGAIN. The
+    /// next record raises a new edge and costs one `recv` again.
+    #[test]
+    fn a_short_tls_read_rests_without_a_confirming_eagain() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let before = connection.socket_reads();
+        client.write_all(&[0xc0, 0]).unwrap();
+        client.flush().unwrap();
+        pings(&connection, 1, "the first PINGREQ never came");
+        rested(
+            &connection,
+            "the transport never rested after the first record",
+        );
+        assert_eq!(
+            connection.socket_reads() - before,
+            1,
+            "a short TLS read made a confirming EAGAIN recv"
+        );
+        client.write_all(&[0xc0, 0]).unwrap();
+        client.flush().unwrap();
+        pings(&connection, 1, "the record after the rest was never read");
+        rested(
+            &connection,
+            "the transport never rested after the second record",
+        );
+        assert_eq!(connection.socket_reads() - before, 2);
+        connection.close();
+        let _ = ended(&pool, &connection, Instant::now(), 0);
+    }
+
+    /// One record carrying more packets than one turn takes leaves plaintext
+    /// in the TLS state after a short read: the task does not rest on it,
+    /// and every packet comes without another arrival. A rest on any short
+    /// read would strand the rest of the record until the next edge.
+    #[test]
+    fn a_short_tls_read_does_not_rest_on_plaintext_left_in_the_session() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        const PINGS: usize = 3000;
+        let records = sealed(&mut client, &[0xc0, 0].repeat(PINGS));
+        assert_eq!(records.len(), 2 * PINGS + RECORD_OVERHEAD, "one record");
+        client.sock.write_all(&records).unwrap();
+        pings(&connection, PINGS, "packets of the record were stranded");
+        rested(&connection, "the transport never rested");
+        connection.close();
+        let _ = ended(&pool, &connection, Instant::now(), 0);
+    }
+
+    /// A last record and the end of the stream behind one edge: the short
+    /// read that takes the record does not prove the socket drained, since
+    /// the edge reported the end; the end is read, and the transport ends,
+    /// with no further edge. Both when the task rested before and when it
+    /// had not started yet.
+    #[test]
+    fn a_last_tls_record_and_the_end_behind_one_edge_end_the_transport() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let records = sealed(&mut client, &[0xc0, 0]);
+        client.sock.write_all(&records).unwrap();
+        client.sock.shutdown(std::net::Shutdown::Write).unwrap();
+        within("the end behind the last record was never read", || {
+            connection.is_finished()
+        });
+        let mut incoming = VecDeque::new();
+        connection.drain_incoming(&mut incoming, 8);
+        assert!(
+            matches!(incoming.front(), Some(Incoming::Packet { first: 0xc0, .. })),
+            "the last PINGREQ was not read: {incoming:?}"
+        );
+        assert_eq!(connection.terminal_reason(), Some("tls_eof"));
+    }
+
+    /// A short read stops at a TCP urgent mark with ordinary bytes queued
+    /// behind it under the same edge. The transport that rests on short
+    /// reads asks for `EPOLLPRI`, whose report makes it drain to EAGAIN:
+    /// the record behind the mark is read with no further arrival.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_tls_record_behind_a_tcp_urgent_mark_is_read_without_another_arrival() {
+        struct Barrier {
+            stream: TcpStream,
+            hold: Option<super::FinishHold>,
+        }
+        impl Driven for Barrier {
+            fn descriptor(&self) -> RawFd {
+                self.stream.as_raw_fd()
+            }
+            fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+                if let Some((reached, release)) = self.hold.take() {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+                Err("barrier_done")
+            }
+            fn finish(self: Box<Self>, _code: &'static str) {}
+        }
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let first = sealed(&mut client, &[0xc0, 0]);
+        let second = sealed(&mut client, &[0xc0, 0]);
+        // The reactor waits inside another task while the record, the
+        // urgent byte and the next record queue behind one edge.
+        let (other, _peer) = socket_pair();
+        other.set_nonblocking(true).unwrap();
+        let (reached, at_barrier) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let link = pool.link(Wake::new());
+        pool.register(
+            &link,
+            Box::new(Barrier {
+                stream: other,
+                hold: Some((reached, held)),
+            }),
+        );
+        at_barrier
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the reactor never reached the barrier");
+        client.sock.write_all(&first).unwrap();
+        socket2::SockRef::from(&client.sock)
+            .send_out_of_band(&[0xff])
+            .unwrap();
+        client.sock.write_all(&second).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        release.send(()).unwrap();
+        pings(
+            &connection,
+            2,
+            "the record behind the urgent mark was stranded",
+        );
+        assert!(!connection.is_finished());
+        connection.close();
+        let _ = ended(&pool, &connection, Instant::now(), 0);
     }
 }
