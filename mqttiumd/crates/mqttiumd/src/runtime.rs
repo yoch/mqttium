@@ -3993,12 +3993,19 @@ impl Runtime<'_> {
         }
     }
 
-    /// A PUBREL step recorded a release that found no room for its answer:
-    /// the disposition of a business answer asks for its wake
-    /// (`reply_room_returned`, `retry_deferred`).
+    /// A PUBREL step recorded a release it could not submit, for want of
+    /// room for its answer, of effect slots or of receipts: whichever of
+    /// them comes back asks for its wake (`retry_deferred`): the disposition
+    /// of a business answer (`reply_room_returned`), a dispatch that hands
+    /// effects on (`effects_awaited`), a receipt collection applied (an
+    /// applied business step), which a full window asks for.
     #[cold]
     fn release_requested(&mut self) {
         self.reply_room_waits = true;
+        self.effects_awaited = true;
+        if self.owner.control_receipts_full() && self.owner.receipt_status().is_some() {
+            self.maintenance_needed = true;
+        }
     }
 
     /// Whether a test keeps every effect in the box (`hold_effects`).
