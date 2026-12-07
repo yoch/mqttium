@@ -8,7 +8,7 @@ use super::*;
 
 /// Serves the runtime until `done` holds for the frames each client read,
 /// or `within` elapsed; returns those frames.
-fn serve_frames(
+pub(super) fn serve_frames(
     runtime: &mut Runtime<'_>,
     clients: &mut [&mut TcpStream],
     within: Duration,
@@ -26,7 +26,7 @@ fn serve_frames(
     frames
 }
 
-fn has(frames: &[(u8, Vec<u8>)], kind: u8, id: u8) -> bool {
+pub(super) fn has(frames: &[(u8, Vec<u8>)], kind: u8, id: u8) -> bool {
     frames
         .iter()
         .any(|(first, body)| *first == kind && body.get(..2) == Some(&[0, id][..]))
@@ -44,7 +44,7 @@ fn has(frames: &[(u8, Vec<u8>)], kind: u8, id: u8) -> bool {
 /// Brings the reply room of business answers to one place and has a
 /// delivery's start answer, held back by the test, take it: a subscriber
 /// of `r` and a publisher, whose expiring publication is acknowledged.
-fn hold_the_last_reply_place(runtime: &mut Runtime<'_>, mode: Mode) -> (TcpStream, TcpStream) {
+pub(super) fn hold_the_last_reply_place(runtime: &mut Runtime<'_>, mode: Mode) -> (TcpStream, TcpStream) {
     let (_, subscriber) = super::page_admission::subscriber(
         runtime,
         b"room-subscriber",
@@ -78,7 +78,7 @@ fn hold_the_last_reply_place(runtime: &mut Runtime<'_>, mode: Mode) -> (TcpStrea
 
 /// A client whose session expires as `expiry` says, and whose QoS 2
 /// exchange 7 reaches PUBREC.
-fn at_pubrec(
+pub(super) fn at_pubrec(
     runtime: &mut Runtime<'_>,
     mode: Mode,
     client_id: &[u8],
@@ -99,7 +99,7 @@ fn at_pubrec(
 }
 
 /// Puts back the answer the test held: its disposition returns the room.
-fn release_the_room(runtime: &mut Runtime<'_>) {
+pub(super) fn release_the_room(runtime: &mut Runtime<'_>) {
     for held in std::mem::take(&mut runtime.held_results) {
         runtime.queue(held).unwrap();
     }
@@ -110,7 +110,7 @@ fn release_the_room(runtime: &mut Runtime<'_>) {
 /// ordinary lane has not answered it yet holds it, and serves the runtime
 /// until that answer is held: the release has committed, its answer not
 /// applied.
-fn release_the_room_holding_the_release(runtime: &mut Runtime<'_>) {
+pub(super) fn release_the_room_holding_the_release(runtime: &mut Runtime<'_>) {
     runtime.hold_inbound_released = true;
     release_the_room(runtime);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -126,7 +126,7 @@ fn release_the_room_holding_the_release(runtime: &mut Runtime<'_>) {
 }
 
 /// Serves the runtime for `within`.
-fn serve_for(runtime: &mut Runtime<'_>, within: Duration) {
+pub(super) fn serve_for(runtime: &mut Runtime<'_>, within: Duration) {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
         round(runtime, Instant::now());
@@ -198,7 +198,7 @@ fn threaded_a_pubrel_without_reply_room_passes_a_publication_waiting_for_its_slo
 
 /// The durable inbound record of `session`'s exchange 7, read from the
 /// store, once `ready` holds for the store's state.
-fn durable_exchange_once(
+pub(super) fn durable_exchange_once(
     runtime: &mut Runtime<'_>,
     directory: &Path,
     session: SessionId,
