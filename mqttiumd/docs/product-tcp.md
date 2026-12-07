@@ -190,6 +190,12 @@ a lost answer cannot cause a second replacement. The durable attachment token
 and transport generation guard later closes independently of reusable ClientID.
 A takeover closes the old transport first. An old zero-retention session ends
 before Clean Start handling, so Clean Start 0 then creates a new session/SP0.
+The successor's 3 s CONNECT deadline runs from its acceptance, and the old
+connection's close may take up to its 2 s flush fallback when its output cannot
+be written: the store then has about 1 s to answer the open. If it does not,
+the successor is closed silently with cause `connect_deadline` and no CONNACK;
+the old connection is gone by then, so the client's retry waits for no flush
+(an accepted limit, [open conditions](reception/open-conditions.md)).
 
 A DISCONNECT of any reason code a client may send ends the connection and is
 never answered ([ADR 0058](decisions/0058-client-disconnect-reasons-and-tls-close-notify.md)):
