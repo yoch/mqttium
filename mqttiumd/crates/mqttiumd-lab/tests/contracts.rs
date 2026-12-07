@@ -1174,6 +1174,17 @@ fn values_of<'a>(catalog: &'a Value, dimension: &str) -> Vec<&'a str> {
         .unwrap_or_default()
 }
 
+/// The guard dimensions of the event class `event`.
+fn dimensions_of<'a>(catalog: &'a Value, event: &str) -> Vec<&'a str> {
+    catalog["event_classes"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .find(|item| item["name"] == event)
+        .map(|item| names_of(&item["guard_dimensions"]))
+        .expect("the event")
+}
+
 /// Record 0074, as amended: a PUBLISH that carries the identifier of a
 /// SUBSCRIBE or UNSUBSCRIBE waiting for its result on the same connection
 /// closes the connection before the guard every PUBLISH meets is examined
@@ -1242,4 +1253,68 @@ fn an_identifier_collision_precedes_the_publish_gate() {
     );
     let held = meaning(&catalog, "publish_gate", "held");
     assert!(held.contains("collision"), "{held:?}");
+}
+
+/// Record 0074, as amended (record 0013, line 4): the first fenced refusal
+/// of a release arms the deadline of its reissue and leaves the release
+/// pending with its refusal retained. A second one, current, answered,
+/// consistent and fenced, is the same point of the old guards, but the
+/// owner absorbs it with no effect and the original deadline survives
+/// (`Owner::plan_result`). A release awaiting its first terminal answer is
+/// not one that retains it until its reissue.
+#[test]
+fn a_fenced_refusal_retained_until_reissue_arms_no_second_deadline() {
+    let (catalog, registry) = p1();
+    let every = names_of(&catalog["effects"]);
+    let point = |answer: &'static str, outcome: &'static str, refusal: &'static str| {
+        [
+            ("identity", "current"),
+            ("outcome", outcome),
+            ("correlation", "answered"),
+            ("history", "consistent"),
+            ("refusal", refusal),
+            ("effect_capacity", "sufficient"),
+            ("terminal_answer", answer),
+        ]
+    };
+    let cell = |point: &[(&str, &str)]| {
+        covering(
+            &registry,
+            "inbound_qos2",
+            "ReleasePending",
+            "ReleaseResult",
+            point,
+        )
+    };
+    let again = cell(&point("retained", "rejected_certain", "fenced"));
+    let context = format!("{}", again["id"]);
+    assert_eq!(
+        names_of(&again["required_effects"]),
+        Vec::<&str>::new(),
+        "{context}: the repeat arms no second deadline"
+    );
+    assert_eq!(again["disposition"], "IGNORE_STALE", "{context}");
+    assert_eq!(again["next_state_class"], "ReleasePending", "{context}");
+    let forbidden = names_of(&again["forbidden_effects"]);
+    for effect in &every {
+        assert!(forbidden.contains(effect), "{context}: {effect}");
+    }
+    let first = cell(&point("awaited", "rejected_certain", "fenced"));
+    assert_eq!(names_of(&first["required_effects"]), ["ArmDeadline"]);
+    for (outcome, refusal) in [("rejected_certain", "definitive"), ("unknown", "fenced")] {
+        let rule = cell(&point("retained", outcome, refusal));
+        assert_eq!(rule["disposition"], "IGNORE_STALE", "{outcome} {refusal}");
+        let rule = cell(&point("awaited", outcome, refusal));
+        assert_ne!(rule["disposition"], "IGNORE_STALE", "{outcome} {refusal}");
+    }
+    let rule = cell(&point("retained", "committed", "fenced"));
+    assert_eq!(
+        rule["disposition"], "UNREACHABLE",
+        "a commit contradicts it"
+    );
+    assert!(dimensions_of(&catalog, "ReleaseResult").contains(&"terminal_answer"));
+    assert_eq!(
+        values_of(&catalog, "terminal_answer"),
+        ["awaited", "retained"]
+    );
 }
