@@ -281,7 +281,11 @@ pub(super) fn wake(owner: &mut Owner) -> Vec<(EffectId, Effect)> {
 }
 
 /// Commits the release among `effects`, the `Persist` of `raw`'s exchange.
-pub(super) fn commit(owner: &mut Owner, effects: &[(EffectId, Effect)], raw: u16) -> Vec<(EffectId, Effect)> {
+pub(super) fn commit(
+    owner: &mut Owner,
+    effects: &[(EffectId, Effect)],
+    raw: u16,
+) -> Vec<(EffectId, Effect)> {
     let (effect, operation) = effects
         .iter()
         .find_map(|(effect, taken)| match taken {
@@ -536,7 +540,10 @@ const RELEASE_NEEDS: usize = 4;
 
 /// Holds all but `free` places of the box, as effects an adapter has not
 /// taken would: the reservation to give back.
-pub(super) fn squeeze(owner: &mut Owner, free: usize) -> crate::contract::effects::EffectReservation {
+pub(super) fn squeeze(
+    owner: &mut Owner,
+    free: usize,
+) -> crate::contract::effects::EffectReservation {
     let hold = NonZeroUsize::new(owner.outbox.free_slots() - free).expect("room to hold");
     let key = owner.outbox.reserve(hold).expect("free");
     assert_eq!(owner.outbox.free_slots(), free);
