@@ -328,3 +328,13 @@ Lot 15; WebSocket listeners are a candidate to move earlier, for adoption.
 11): an efficiency profile (single-owner mode, at most 1.5x Mosquitto's CPU
 per delivery at a matched rate below saturation, with a p99 guard) and a
 peak-throughput profile (threaded mode, sustained peak).
+
+## Lot 15 as run, 5 to 7 December 2026
+
+Lot 15 was run with a different subject from mission L15, which is not
+started: an idle broker without a periodic pass, CPU work on the
+per-message path, a batched re-certification of the conformance register,
+and an end-of-lot verification with a comparison against the lot's base.
+Report [0053](../reports/0053-lot15-idle-broker-and-end-of-lot-verification.md)
+(draft). The capacity line and the log checkpoint rotation it started are
+left to the next lot (report 0053, section 6).
