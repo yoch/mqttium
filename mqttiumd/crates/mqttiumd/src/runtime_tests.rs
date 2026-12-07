@@ -227,6 +227,7 @@ fn with_runtime_at(
         message_expiry_observation: None,
         message_expiry_after: None,
         message_expiry_scan: Instant::now(),
+        scalar_bound: std::cell::Cell::new(None),
         message_expiry_input: None,
         message_scan_left: false,
         session_scan_left: false,
@@ -10878,6 +10879,7 @@ fn direct_runtime<'a>(
         message_expiry_observation: None,
         message_expiry_after: None,
         message_expiry_scan: Instant::now(),
+        scalar_bound: std::cell::Cell::new(None),
         message_expiry_input: None,
         message_scan_left: false,
         session_scan_left: false,
@@ -11400,6 +11402,8 @@ mod ping_wakes;
 mod ready_turns;
 #[path = "runtime_tests/reply_permits.rs"]
 mod reply_permits;
+#[path = "runtime_tests/scalar_bound.rs"]
+mod scalar_bound;
 #[path = "runtime_tests/scalar_maintenance.rs"]
 mod scalar_maintenance;
 #[path = "runtime_tests/scalar_message_expiry.rs"]

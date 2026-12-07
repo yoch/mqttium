@@ -1155,6 +1155,10 @@ struct Runtime<'a> {
     message_expiry_after: Option<PublicationId>,
     message_expiry_scan: Instant,
     message_expiry_input: Option<Input>,
+    /// The stored part of the scalar obligations' bound
+    /// (`scalar_deadlines::StoredScalars`), `None` once one of its inputs
+    /// changed (`Runtime::scalars_moved`).
+    scalar_bound: std::cell::Cell<Option<scalar_deadlines::StoredScalars>>,
     /// A message-expiry scan can go on at once and no producer announces
     /// it: a page left a cursor to the next one, or an unknown answer asks
     /// for the page again. The next request clears it.
@@ -1507,7 +1511,10 @@ impl Runtime<'_> {
     /// allocating a historical timer or an operation receipt.
     fn expire_messages_at(&mut self, now_instant: Instant) -> Result<(), Failure> {
         // Set again below if the lane refuses what this pass submits.
-        self.message_expiry_blocked = false;
+        if self.message_expiry_blocked {
+            self.message_expiry_blocked = false;
+            self.scalars_moved();
+        }
         if let Some((now, after)) = self.message_expiry_request {
             if self.message_expiry_retry {
                 if self.message_expiry_retry_attempts >= MESSAGE_EXPIRY_RETRIES {
@@ -1530,6 +1537,7 @@ impl Runtime<'_> {
                         // store's answer waits in its local queue, unsignalled.
                         self.progress = self.progress.wrapping_add(1);
                         self.message_expiry_retry = false;
+                        self.scalars_moved();
                         self.message_expiry_retry_attempts = self
                             .message_expiry_retry_attempts
                             .checked_add(1)
@@ -1540,7 +1548,10 @@ impl Runtime<'_> {
                             .emit("message_expiry_retry", json!({"details":details}))
                             .map_err(event_failure)?;
                     }
-                    Err(TrySendError::Full(_)) => self.message_expiry_blocked = true,
+                    Err(TrySendError::Full(_)) => {
+                        self.message_expiry_blocked = true;
+                        self.scalars_moved();
+                    }
                     Err(TrySendError::Disconnected(_)) => {
                         return Err(Failure::plain("writer_control_disconnected"));
                     }
@@ -1565,6 +1576,7 @@ impl Runtime<'_> {
                 // Reusing a completed header could give an old duplicated page
                 // authority over a later scan while the provider is stopped.
                 self.message_expiry_scan = now_instant;
+                self.scalars_moved();
                 return Ok(());
             }
             if skips_empty_message_expiry_sweeps()
@@ -1574,6 +1586,7 @@ impl Runtime<'_> {
             {
                 self.message_expiry_scan = now_instant;
                 self.message_expiry_observation = Some(now);
+                self.scalars_moved();
                 return Ok(());
             }
             now
@@ -1593,8 +1606,12 @@ impl Runtime<'_> {
                 self.message_expiry_request = Some((now, after));
                 self.message_expiry_observation = Some(now);
                 self.message_expiry_retry_attempts = 0;
+                self.scalars_moved();
             }
-            Err(TrySendError::Full(_)) => self.message_expiry_blocked = true,
+            Err(TrySendError::Full(_)) => {
+                self.message_expiry_blocked = true;
+                self.scalars_moved();
+            }
             Err(TrySendError::Disconnected(_)) => {
                 return Err(Failure::plain("writer_control_disconnected"));
             }
@@ -3607,6 +3624,7 @@ impl Runtime<'_> {
         }
         if *expiry_turn && self.message_expiry_input.is_some() {
             *expiry_turn = false;
+            self.scalars_moved();
             return self.message_expiry_input.take();
         }
         self.pop_ordinary_input()
@@ -6237,6 +6255,7 @@ impl Runtime<'_> {
             expiry @ Input::MessagesExpired { .. } => {
                 self.message_expiry_input = Some(expiry);
                 self.message_expiry_refused = true;
+                self.scalars_moved();
             }
             packet @ Input::Packet { .. }
                 if matches!(
@@ -6783,6 +6802,7 @@ impl Runtime<'_> {
                 }
                 self.message_expiry_retry = true;
                 self.message_scan_left = true;
+                self.scalars_moved();
             }
             ControlResponse::MessageExpiry { now, after, result } => {
                 if self.message_expiry_request != Some((now, after))
@@ -6812,6 +6832,7 @@ impl Runtime<'_> {
                 self.message_expiry_request = None;
                 self.message_expiry_retry = false;
                 self.message_expiry_retry_attempts = 0;
+                self.scalars_moved();
                 if !removed.is_empty() {
                     if let Some(shards) = self.shards.as_mut() {
                         shards.send_messages_expired(removed.as_slice());
