@@ -1,47 +1,49 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 07c0c686..cc47c61f 100644
+index 8ddb40ca..c7699fde 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -1623,6 +1623,9 @@ impl Owner {
+@@ -3387,6 +3387,10 @@ impl Owner {
          let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
              return Err(IMPOSSIBLE);
          };
 +        let recipe_source = recipe
++            .get()
 +            .admission()
 +            .map(|admit| (admit.source.session, admit.source.packet_id));
-         let recipe = FrozenRecipe::freeze(recipe).map_err(|error| match error {
-             RecipeError::AllocationFailed => Stop::from(AllocationFailed),
-             _ => IMPOSSIBLE,
-@@ -1631,10 +1634,28 @@ impl Owner {
+         let answered = self.persist_answered_on_accept
+             && !matches!(
+                 recipe.get(),
+@@ -3395,10 +3399,29 @@ impl Owner {
+         let persist = draft.emit(|| Effect::Persist {
              command: Command { recipe, payload },
          })?;
-         let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
--        draft.emit(Effect::ArmDeadline {
--            token: deadline,
--            after: self.resolution_delay,
--        })?;
+-        let deadline = if answered {
+-            NO_DEADLINE
+-        } else {
+-            self.arm_deadline_after(delay, draft)?
 +        // MUTANT M3: PUBREC Success with the submission, before any commit.
 +        let early = match recipe_source {
 +            Some((session, packet_id)) => self
 +                .connection_of(session)
-+                .map(|generation| (crate::contract::ids::ConnectionKey { session, generation }, packet_id)),
++                .map(|generation| (ConnectionKey { session, generation }, packet_id)),
 +            None => None,
 +        };
-+        match early {
-+            Some((connection, packet_id)) => draft.emit(Effect::EmitFrame {
-+                connection,
-+                publish_order: None,
-+                pubrel: None,
-+                frame: OutboundFrame::Pubrec {
-+                    packet_id,
-+                    reason: AckReason::Success,
-+                },
-+            })?,
-+            None => draft.emit(Effect::ArmDeadline {
-+                token: deadline,
-+                after: self.resolution_delay,
-+            })?,
-+        };
++        let deadline = match early {
++            Some((connection, packet_id)) => {
++                let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
++                draft.emit(|| Effect::EmitFrame {
++                    connection,
++                    publish_order: None,
++                    pubrel: None,
++                    frame: OutboundFrame::Pubrec {
++                        packet_id,
++                        reason: AckReason::Success,
++                    },
++                })?;
++                deadline
++            }
++            None if answered => NO_DEADLINE,
++            None => self.arm_deadline_after(delay, draft)?,
+         };
          Ok(InFlight {
              operation,
-             phase,
