@@ -27,9 +27,9 @@
 //! expiring messages). Receipt maintenance and the Will barriers are kept
 //! only while none is owed: an owed one also reads the control lane, the
 //! owner's receipt window or the connections, and is computed again. A
-//! test build (and the `test-hooks` feature) computes the bound again
-//! the old way at every wait and requires the same instant
-//! (`Runtime::check_scalar_bound`).
+//! test build (and the `test-hooks` feature) computes the whole bound
+//! again at every wait and requires the same instant
+//! (`Runtime::check_wait_bound`).
 use super::{IDLE_TICK, Input, Runtime};
 use std::time::{Duration, Instant};
 
@@ -100,16 +100,30 @@ pub(super) fn forget_store_read() {
     STORE_SKIPS_READ.with(|read| read.set(None));
 }
 
+/// The reading of the store the wait made, if any (tests).
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn store_read() -> Option<bool> {
+    STORE_SKIPS_READ.with(std::cell::Cell::get)
+}
+
 /// Replays one reading of the store in place of new ones until dropped
 /// (tests).
 #[cfg(any(test, feature = "test-hooks"))]
-struct ReplayStoreSkips;
+pub(super) struct ReplayStoreSkips;
 
 #[cfg(any(test, feature = "test-hooks"))]
 impl ReplayStoreSkips {
-    fn of(skips: bool) -> Self {
+    pub(super) fn of(skips: bool) -> Self {
         STORE_SKIPS_REPLAYED.with(|replayed| replayed.set(Some(skips)));
         Self
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl ReplayStoreSkips {
+    /// Records `skips` as the reading of the store the wait made.
+    pub(super) fn record(skips: bool) {
+        STORE_SKIPS_READ.with(|read| read.set(Some(skips)));
     }
 }
 
@@ -130,28 +144,6 @@ impl Runtime<'_> {
             .into_iter()
             .filter_map(|kind| self.scalar_due_of(kind, now))
             .min()
-    }
-
-    /// The oracle of the stored instants, at every wait of a test build:
-    /// the bound computed again from every obligation, reading the store
-    /// as the wait read it, is the same instant (an instant at or before
-    /// `now` counts as `now`). A stored instant later than it would delay
-    /// an obligation; an earlier one would make a spurious pass.
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub(super) fn check_scalar_bound(&self, now: Instant, due: Option<Instant>) {
-        let read = STORE_SKIPS_READ.with(std::cell::Cell::get);
-        let recomputed = {
-            let _replay = read.map(ReplayStoreSkips::of);
-            self.scalar_due_recomputed(now)
-        };
-        STORE_SKIPS_READ.with(|cell| cell.set(read.or(cell.get())));
-        assert!(
-            due.map(|at| at.max(now)) == recomputed.map(|at| at.max(now)),
-            "the stored scalar bound is {:?} from now and the obligations give {:?}: stored {:?}",
-            due.map(|at| at.saturating_duration_since(now)),
-            recomputed.map(|at| at.saturating_duration_since(now)),
-            self.wait_bound.get(),
-        );
     }
 
     /// The scalar obligation whose instant is `until` (tests: the wake

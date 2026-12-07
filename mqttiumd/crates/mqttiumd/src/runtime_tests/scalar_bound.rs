@@ -1,7 +1,7 @@
 //! The stored part of the scalar obligations' bound
 //! (`wait_bound::WaitBound`): a wait at rest keeps it, and the
 //! oracle that computes the bound again at every wait
-//! (`Runtime::check_scalar_bound`) catches a stored instant that an input
+//! (`Runtime::check_wait_bound`) catches a stored instant that an input
 //! changed without discarding it.
 use super::scalar_waits::*;
 use super::*;
@@ -35,7 +35,7 @@ fn a_stored_scalar_bound_that_an_input_moved_is_caught_by_the_oracle() {
         .and_then(|payload| payload.downcast_ref::<String>().cloned())
         .expect("a stale stored scalar bound passed the oracle");
         assert!(
-            message.contains("the stored scalar bound"),
+            message.contains("the stored wait bound is late"),
             "caught for another reason: {message}"
         );
         // Discarded, the bound is computed again: the sweep is due now.
