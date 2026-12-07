@@ -431,3 +431,70 @@ fn a_fenced_retry_takes_precedence_over_a_requested_release() {
     assert_eq!(released_sessions(&submitted), [1]);
     assert_eq!(phase_of(&owner, 1), Some(ExchangePhase::ReleasePending));
 }
+
+// The capacity that selects submission or a request: everything the
+// release consumes, receipts included (`rule_pubrel_request_receipts_short`
+// in `release_requested.rs`). A PUBLISH meets first the guard every PUBLISH
+// meets: it waits while a control result is pending.
+
+/// A SUBSCRIBE of `filter` on `CONN`, its own packet identifier `raw`.
+fn subscribe(raw: u16, order: u64) -> Input {
+    use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
+    let filters = [SubscriptionFilter {
+        filter: super::release_requested::bytes(b"p1/other"),
+        qos: Qos::AtLeastOnce,
+        options: SubscriptionOptions::DEFAULT,
+    }];
+    Input::Packet {
+        connection: ConnectionGeneration::new(super::release_requested::CONN),
+        ingress_order: order,
+        packet: InboundPacket::Subscribe {
+            denied: 0,
+            packet_id: super::release_requested::id(raw),
+            filters: FilterList::copy_from(&filters).expect("one"),
+        },
+    }
+}
+
+/// Record 0074, as amended: a PUBLISH of the identifier of a requested
+/// release is the protocol error it is at ReleasePending, past the guard
+/// every PUBLISH meets first. While an unrelated SUBSCRIBE waits for its
+/// result, the PUBLISH waits for that result and is handed back intact,
+/// with room to close: the connection stays open and the request is kept.
+/// With no control result pending, it closes the connection.
+#[test]
+fn a_publish_of_a_requested_identifier_waits_behind_a_pending_control_then_closes() {
+    let mut owner = super::release_requested::resumed(64);
+    owner.set_reply_room(ReplyRoom { free: 0 });
+    assert!(applied(&mut owner, pubrel(3, 1)).is_empty());
+    owner.set_reply_room(ReplyRoom::UNBOUNDED);
+    applied(
+        &mut owner,
+        Input::ConnectionSettings {
+            connection: ConnectionGeneration::new(super::release_requested::CONN),
+            receive_maximum: 8,
+            maximum_packet_size: 65536,
+        },
+    );
+    let subscribed = applied(&mut owner, subscribe(40, 2));
+    assert!(kinds(&subscribed).contains(&"Persist"), "{subscribed:?}");
+    let counters = owner.counters;
+    let outcome = owner.step_checked(publish(3, 3), WHOLE);
+    let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(input, publish(3, 3), "handed back intact");
+    assert_eq!(need.resource, Resource::ResultSlots);
+    assert_eq!(need.wake, WakeCondition::ResultDelivered);
+    assert_eq!(owner.counters, counters, "nothing drawn");
+    assert_eq!(owner.outbox().len(), 0, "nothing emitted: no close");
+    assert_eq!(phase(&owner, 3), Some(ExchangePhase::ReleaseRequested));
+    assert_eq!(owner.releases_requested(), 1);
+
+    let mut owner = super::release_requested::resumed(64);
+    owner.set_reply_room(ReplyRoom { free: 0 });
+    assert!(applied(&mut owner, pubrel(3, 1)).is_empty());
+    owner.set_reply_room(ReplyRoom::UNBOUNDED);
+    assert_eq!(kinds(&applied(&mut owner, publish(3, 2))), ["CloseConnection"]);
+    assert_eq!(phase(&owner, 3), Some(ExchangePhase::ReleaseRequested));
+}
