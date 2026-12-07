@@ -44,8 +44,12 @@ fn a_full_control_lane_does_not_hold_a_takeover_close() {
         let (x, _x_client) = peer(runtime);
         let (b, mut b_client) = peer(runtime);
         assert!(a < x && x < b, "the sockets were accepted A, X, B");
-        runtime.connect(a, connect_packet(b"lane-takeover")).unwrap();
-        runtime.connect(b, connect_packet(b"lane-takeover")).unwrap();
+        runtime
+            .connect(a, connect_packet(b"lane-takeover"))
+            .unwrap();
+        runtime
+            .connect(b, connect_packet(b"lane-takeover"))
+            .unwrap();
         let deadline = Instant::now() + PATIENCE;
         loop {
             let submitted = runtime
@@ -113,7 +117,10 @@ fn a_full_control_lane_does_not_hold_a_takeover_close() {
         let mut b_frames = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while connack(&b_frames).is_none() && Instant::now() < deadline {
-            served_pass(runtime, (Instant::now() + Duration::from_millis(10)).min(deadline));
+            served_pass(
+                runtime,
+                (Instant::now() + Duration::from_millis(10)).min(deadline),
+            );
             a_frames.extend(super::page_admission::received(&mut a_client));
             b_frames.extend(super::page_admission::received(&mut b_client));
         }

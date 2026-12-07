@@ -126,12 +126,13 @@ fn a_successor_does_not_resume_a_session_its_predecessor_ended() {
             "B resumed the session A ended: {frames:?}; {}",
             runtime.rest_report()
         );
-        runtime
-            .packet(c, 0x30, vec![0, 1, b't', 0, b'x'])
-            .unwrap();
-        let frames = serve(runtime, &mut [&mut b_client], Duration::from_millis(300), |frames| {
-            frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30)
-        });
+        runtime.packet(c, 0x30, vec![0, 1, b't', 0, b'x']).unwrap();
+        let frames = serve(
+            runtime,
+            &mut [&mut b_client],
+            Duration::from_millis(300),
+            |frames| frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
+        );
         assert!(
             !frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
             "B received a publication through A's ended subscription: {frames:?}"
