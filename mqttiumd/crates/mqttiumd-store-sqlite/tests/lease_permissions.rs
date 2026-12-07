@@ -23,10 +23,9 @@ impl Drop for Root {
 
 #[test]
 fn a_store_reopens_in_a_directory_it_may_search_and_write_but_not_list() {
-    let root = Root(std::env::temp_dir().join(format!(
-        "mqttiumd-lease-permissions-{}",
-        std::process::id()
-    )));
+    let root = Root(
+        std::env::temp_dir().join(format!("mqttiumd-lease-permissions-{}", std::process::id())),
+    );
     let dir = root.0.join("db");
     std::fs::create_dir_all(&dir).expect("the store's directory");
     let path = dir.join("store.sqlite");
