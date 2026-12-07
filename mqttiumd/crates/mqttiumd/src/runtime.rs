@@ -9306,7 +9306,14 @@ impl Runtime<'_> {
                 let _released = p.io.shrink_idle_queues();
                 #[cfg(test)]
                 start::census_shrink(_released);
-                p.shrink_listed = false;
+                // A queue whose lock was held is left grown: the shrink is
+                // retried once the connection has been idle that long again.
+                p.shrink_listed = p.io.queues_grown();
+                if p.shrink_listed {
+                    p.active_ns =
+                        u64::try_from(now.saturating_duration_since(self.started).as_nanos())
+                            .unwrap_or(u64::MAX);
+                }
                 if p.receiving.as_ref().is_some_and(|w| w.is_empty()) {
                     p.receiving = None;
                 }
