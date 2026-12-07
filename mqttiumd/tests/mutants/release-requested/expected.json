@@ -1,7 +1,7 @@
 {
   "format": "mqttiumd.release-requested-mutants",
   "schema_version": 1,
-  "scope": "pure Owner transition controls of record 0074 as amended (rules inbound_qos2.await_pubrel.pubrel.request, inbound_qos2.release_requested.*, inbound_qos2.*.publish.held, inbound_qos2.*.publish.collision, the late-result rows of AwaitPubrel and ReleasePending, release_continuation.*); not network or independent oracle qualification",
+  "scope": "pure Owner transition controls of record 0074 as amended (rules inbound_qos2.await_pubrel.pubrel.request, inbound_qos2.release_requested.*, inbound_qos2.*.publish.held, inbound_qos2.*.publish.collision, the PUBLISH rows of AdmissionPending and AwaitPubrel, the late-result rows of AwaitPubrel and ReleasePending, release_continuation.*); not network or independent oracle qualification",
   "mutants": [
     {
       "name": "reply-room-only",
@@ -100,6 +100,27 @@
       "patch": "fenced-refusal-rearmed.mutant",
       "test": "owner::registry_fidelity::a_second_fenced_refusal_of_a_release_arms_no_second_deadline",
       "reason": "a_repeated_fenced_refusal_of_a_retained_release_arms_a_second_deadline"
+    },
+    {
+      "name": "repeat-answer-overtakes",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "repeat-answer-overtakes.mutant",
+      "test": "owner::registry_fidelity::a_repeated_pubrec_behind_an_unanswered_publication_is_held_not_emitted",
+      "reason": "a_pubrec_sent_again_past_an_unanswered_earlier_publication"
+    },
+    {
+      "name": "repeat-releases-no-held-answer",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "repeat-releases-no-held-answer.mutant",
+      "test": "owner::registry_fidelity::a_repeat_of_a_pending_admission_releases_another_exchanges_held_answer",
+      "reason": "a_repeat_of_a_pending_admission_releases_no_eligible_held_answer"
+    },
+    {
+      "name": "held-answer-dropped-without-room",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "held-answer-dropped-without-room.mutant",
+      "test": "owner::registry_fidelity::a_repeat_of_a_pending_admission_releases_another_exchanges_held_answer",
+      "reason": "a_repeat_short_of_room_for_a_held_answer_absorbed_instead_of_handed_back"
     }
   ]
 }

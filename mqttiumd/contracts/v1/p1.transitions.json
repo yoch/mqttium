@@ -159,6 +159,9 @@
         ],
         "connection": [
           "resumed"
+        ],
+        "effect_capacity": [
+          "sufficient"
         ]
       },
       "disposition": "TRANSITION",
@@ -182,7 +185,7 @@
         "DEM-MU-04",
         "MU-01"
       ],
-      "justification": "ADR 0001: the replay creates no command and no acknowledgement. The pending resolution continues, and PUBREC goes to the connection that is current when it completes. Past the guard every PUBLISH meets first: while it holds the PUBLISH back, the packet is handed back intact (inbound_qos2.admission_pending.publish.held)."
+      "justification": "ADR 0001: the replay creates no command and no acknowledgement. The pending resolution continues, and PUBREC goes to the connection that is current when it completes. Past the guard every PUBLISH meets first: while it holds the PUBLISH back, the packet is handed back intact (inbound_qos2.admission_pending.publish.held). Beside it, the step releases the oldest held answer of another exchange of the session that nothing precedes any more (record 0050): that answer is the other exchange's, not an effect of this row, but the box must hold it (inbound_qos2.admission_pending.publish.defer)."
     },
     {
       "id": "inbound_qos2.admission_pending.publish.repeat_on_live_connection",
@@ -195,6 +198,9 @@
         ],
         "connection": [
           "same"
+        ],
+        "effect_capacity": [
+          "sufficient"
         ]
       },
       "disposition": "TRANSITION",
@@ -218,7 +224,49 @@
         "DEM-MU-04",
         "MU-01"
       ],
-      "justification": "ADR 0001: a client may not resend on a live connection (MQTT 5, section 4.4), and nothing it sends can restart a stalled admission. The packet is absorbed like a replay: the exchange already owns its admission, and the only answer owed is the PUBREC of its resolution. Past the guard every PUBLISH meets first: while it holds the PUBLISH back, the packet is handed back intact (inbound_qos2.admission_pending.publish.held)."
+      "justification": "ADR 0001: a client may not resend on a live connection (MQTT 5, section 4.4), and nothing it sends can restart a stalled admission. The packet is absorbed like a replay: the exchange already owns its admission, and the only answer owed is the PUBREC of its resolution. Past the guard every PUBLISH meets first: while it holds the PUBLISH back, the packet is handed back intact (inbound_qos2.admission_pending.publish.held). Beside it, the step releases the oldest held answer of another exchange of the session that nothing precedes any more (record 0050): that answer is the other exchange's, not an effect of this row, but the box must hold it (inbound_qos2.admission_pending.publish.defer)."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.publish.defer",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
+        "effect_capacity": [
+          "insufficient"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0050; record 0074, as amended: the repeat releases the held answer of another exchange that nothing precedes any more, and the box lacks the room for it for now. The PUBLISH is handed back intact and nothing changes: the held answer stays held. With no held answer to release the repeat consumes nothing and its capacity is sufficient. An empty effect set."
     },
     {
       "id": "inbound_qos2.admission_pending.publish.held",
@@ -377,6 +425,9 @@
         ],
         "effect_capacity": [
           "sufficient"
+        ],
+        "answer_order": [
+          "first"
         ]
       },
       "disposition": "TRANSITION",
@@ -397,7 +448,8 @@
       ],
       "mutations": [
         "DEM-MU-04"
-      ]
+      ],
+      "justification": "ADR 0001, record 0050: the repeat of a committed admission sends PUBREC again and creates no command. Nothing received earlier on the connection is unanswered, so the PUBREC leaves with this step (answer_order: first); otherwise it is held (inbound_qos2.await_pubrel.publish.replay_held)."
     },
     {
       "id": "inbound_qos2.await_pubrel.publish.defer",
@@ -410,6 +462,9 @@
         ],
         "effect_capacity": [
           "insufficient"
+        ],
+        "answer_order": [
+          "first"
         ]
       },
       "disposition": "DEFER",
@@ -429,6 +484,49 @@
       "mutations": [
         "MU-25"
       ]
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.publish.replay_held",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
+        "answer_order": [
+          "preceded"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-006",
+        "ARC-011",
+        "ACK-001"
+      ],
+      "witnesses": [
+        "P1-02"
+      ],
+      "mutations": [
+        "DEM-MU-04"
+      ],
+      "justification": "Record 0050: an earlier publication of the connection is unanswered, so the PUBREC sent again is held for reception order, whatever the capacity: the step emits nothing and creates no command. The held PUBREC leaves with a later step of the session, beside that step's own effects, once the answers before it have left; until then the exchange still awaits its PUBREL. An empty effect set."
     },
     {
       "id": "inbound_qos2.await_pubrel.publish.held",

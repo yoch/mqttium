@@ -21,6 +21,9 @@ with the patch applied and pass without it.
 | `released-history-not-judged` | `inbound_qos2.{await_pubrel,release_requested,release_pending}.release_result.contradiction`: a late result of a committed release is absorbed, as if every stale release result were | `a_late_refusal_of_a_committed_release_still_retained_is_a_fault` |
 | `collision-behind-gate` | `inbound_qos2.absent.publish.collision`: the guard every PUBLISH meets is examined before the identifier collision, and a PUBLISH of the identifier of a pending SUBSCRIBE is handed back instead of closing the connection | `a_publish_of_the_identifier_of_a_pending_subscribe_closes_before_the_gate` |
 | `fenced-refusal-rearmed` | `inbound_qos2.release_pending.release_result.retained`: a fenced refusal repeated on a release that retains its first one until reissue arms a second deadline, and the original one goes stale | `a_second_fenced_refusal_of_a_release_arms_no_second_deadline` |
+| `repeat-answer-overtakes` | `inbound_qos2.await_pubrel.publish.replay_held`: a PUBREC sent again leaves past an unanswered earlier publication of its connection instead of being held for reception order | `a_repeated_pubrec_behind_an_unanswered_publication_is_held_not_emitted` |
+| `repeat-releases-no-held-answer` | `inbound_qos2.admission_pending.publish.repeat_on_live_connection` and `.replay_after_reconnect`: the repeat of a pending admission no longer releases, beside its row, another exchange's eligible held answer | `a_repeat_of_a_pending_admission_releases_another_exchanges_held_answer` |
+| `held-answer-dropped-without-room` | `inbound_qos2.admission_pending.publish.defer`: a repeat short of room for the held answer it would release is absorbed instead of handed back | `a_repeat_of_a_pending_admission_releases_another_exchanges_held_answer` |
 
 From the repository root:
 

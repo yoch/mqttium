@@ -2331,9 +2331,17 @@ mod tests {
             [(vec!["held"], "DEFER"), (vec!["collision"], "UNREACHABLE")],
             "one row for a held PUBLISH, one for a collision"
         );
+        // Past the gate the repeat is absorbed; it is handed back only
+        // when the box lacks room for the held answer of another exchange
+        // it releases beside it (record 0050).
         for (guard, disposition, required, forbidden) in rules {
             assert_eq!(names(guard, "publish_gate"), ["open"], "{guard}");
-            assert_eq!(disposition, "TRANSITION", "{guard}");
+            let absorbed = if names(guard, "effect_capacity") == ["insufficient"] {
+                "DEFER"
+            } else {
+                "TRANSITION"
+            };
+            assert_eq!(disposition, absorbed, "{guard}");
             assert!(required.is_empty(), "{guard}: nothing is emitted");
             assert!(forbidden.contains(&"Persist"), "{guard}: no command");
             assert!(forbidden.contains(&"EmitPubrec"), "{guard}: no ack");
@@ -2779,7 +2787,14 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, UNKNOWN, ANSWERED, CONSISTENT, INSUFFICIENT, AWAITED],
+                point: &[
+                    CURRENT,
+                    UNKNOWN,
+                    ANSWERED,
+                    CONSISTENT,
+                    INSUFFICIENT,
+                    AWAITED,
+                ],
                 disposition: "TRANSITION",
                 next: "ReleasePending",
                 required: &[],
