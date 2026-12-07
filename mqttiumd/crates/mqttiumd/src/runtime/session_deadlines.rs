@@ -147,9 +147,9 @@ enum Boot {
     /// An open timer given up: its task ended or its arm failed (the
     /// cause), or the run retired it at its end
     /// (`SessionDeadlines::retire_boot_timer`). The descriptor is released
-    /// when its task ends, at its loop's next turn
-    /// (`SessionDeadlines::boot_timer_released`).
-    Closed(std::sync::Weak<TimerShared>, Fallback),
+    /// when its task ends, at its loop's next turn, and the flag says when
+    /// the descriptor is closed (`SessionDeadlines::boot_timer_released`).
+    Closed(std::sync::Weak<TimerShared>, Arc<AtomicBool>, Fallback),
 }
 
 /// Why a deadline owed on a clock that a suspend advances has no live
@@ -352,7 +352,11 @@ impl SessionDeadlines {
     /// loop's next turn, which releases the descriptor.
     fn close_boot_timer(&mut self, cause: Fallback) {
         if let Boot::Open(timer) = &self.boot {
-            self.boot = Boot::Closed(Arc::downgrade(&timer.shared), cause);
+            self.boot = Boot::Closed(
+                Arc::downgrade(&timer.shared),
+                timer.shared.closed_fd.0.clone(),
+                cause,
+            );
         }
     }
 
@@ -374,7 +378,7 @@ impl SessionDeadlines {
             Boot::Open(timer) if timer.armed == Some(owed) => None,
             Boot::Open(_) | Boot::Unopened => Some(Fallback::Unarmed),
             Boot::Unavailable => Some(Fallback::Unavailable),
-            Boot::Closed(_, cause) => Some(*cause),
+            Boot::Closed(_, _, cause) => Some(*cause),
         }
     }
 
@@ -384,8 +388,8 @@ impl SessionDeadlines {
     pub(super) fn retire_boot_timer(&mut self) {
         match &self.boot {
             Boot::Open(_) => self.close_boot_timer(Fallback::Retired),
-            Boot::Closed(shared, _) => {
-                self.boot = Boot::Closed(shared.clone(), Fallback::Retired);
+            Boot::Closed(shared, closed, _) => {
+                self.boot = Boot::Closed(shared.clone(), closed.clone(), Fallback::Retired);
             }
             Boot::Unopened | Boot::Unavailable => {}
         }
@@ -405,11 +409,14 @@ impl SessionDeadlines {
     }
 
     /// Whether no boot-time timer is held any more: none was opened, or
-    /// the task of the one given up or retired ended and released it.
+    /// the task of the one given up or retired ended and its descriptor
+    /// is closed. The last holder's drop closes the descriptor after the
+    /// count of holders has reached zero: the flag that drop sets once it
+    /// is closed says so, the count does not.
     pub(super) fn boot_timer_released(&self) -> bool {
         match &self.boot {
             Boot::Open(_) => false,
-            Boot::Closed(shared, _) => shared.strong_count() == 0,
+            Boot::Closed(_, closed, _) => closed.load(Ordering::Acquire),
             Boot::Unopened | Boot::Unavailable => true,
         }
     }
@@ -427,7 +434,7 @@ impl SessionDeadlines {
     pub(super) fn hold_boot_timer(&self) -> Box<dyn std::any::Any> {
         match &self.boot {
             Boot::Open(timer) => Box::new(timer.shared.clone()),
-            Boot::Closed(shared, _) => Box::new(shared.upgrade().expect("a timer held")),
+            Boot::Closed(shared, _, _) => Box::new(shared.upgrade().expect("a timer held")),
             Boot::Unopened | Boot::Unavailable => panic!("no boot-time timer"),
         }
     }
@@ -438,7 +445,7 @@ impl SessionDeadlines {
     pub(super) fn pause_boot_timer_drop(&self) -> Arc<DropPause> {
         let shared = match &self.boot {
             Boot::Open(timer) => timer.shared.clone(),
-            Boot::Closed(shared, _) => shared.upgrade().expect("a timer held"),
+            Boot::Closed(shared, _, _) => shared.upgrade().expect("a timer held"),
             Boot::Unopened | Boot::Unavailable => panic!("no boot-time timer"),
         };
         let pause = Arc::new(DropPause::default());
@@ -599,6 +606,18 @@ struct TimerShared {
     /// of holders at zero and the descriptor still open, until released.
     #[cfg(test)]
     drop_pause: std::sync::Mutex<Option<Arc<DropPause>>>,
+    /// Set once `fd` is closed: declared after it, it is dropped after it.
+    closed_fd: ClosedFd,
+}
+
+/// Sets its flag when dropped: as the last field of `TimerShared`, once
+/// the timer's descriptor, an earlier field, is closed.
+struct ClosedFd(Arc<AtomicBool>);
+
+impl Drop for ClosedFd {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// Where the drop of a `TimerShared` waits (tests).
@@ -667,6 +686,7 @@ impl BootTimer {
             failed: AtomicBool::new(false),
             #[cfg(test)]
             drop_pause: std::sync::Mutex::new(None),
+            closed_fd: ClosedFd(Arc::new(AtomicBool::new(false))),
         });
         let link = pool.link(wake.clone());
         pool.register(
