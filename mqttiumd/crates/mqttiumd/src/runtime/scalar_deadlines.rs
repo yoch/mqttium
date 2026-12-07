@@ -109,18 +109,28 @@ impl Runtime<'_> {
     /// census).
     #[cfg(test)]
     pub(super) fn scalar_source(&self, now: Instant, until: Instant) -> &'static str {
-        match Scalar::ALL
+        self.scalar_sources(now, until)
+            .first()
+            .copied()
+            .unwrap_or("scalar")
+    }
+
+    /// Every scalar obligation whose instant is `until`, by the names of
+    /// `scalar_source` (tests: the deadlines tied at a wait's bound).
+    #[cfg(test)]
+    pub(super) fn scalar_sources(&self, now: Instant, until: Instant) -> Vec<&'static str> {
+        Scalar::ALL
             .into_iter()
-            .find(|kind| self.scalar_due_of(*kind, now) == Some(until))
-        {
-            Some(Scalar::Maintenance) => "maintenance",
-            Some(Scalar::WillDiscovery) => "will-discovery",
-            Some(Scalar::WillBarrier) => "will-barrier",
-            Some(Scalar::DirectSnapshot) => "direct-snapshot",
-            Some(Scalar::MessageExpiry) => "message-expiry",
-            Some(Scalar::ParkedPage) => "parked-page",
-            None => "scalar",
-        }
+            .filter(|kind| self.scalar_due_of(*kind, now) == Some(until))
+            .map(|kind| match kind {
+                Scalar::Maintenance => "maintenance",
+                Scalar::WillDiscovery => "will-discovery",
+                Scalar::WillBarrier => "will-barrier",
+                Scalar::DirectSnapshot => "direct-snapshot",
+                Scalar::MessageExpiry => "message-expiry",
+                Scalar::ParkedPage => "parked-page",
+            })
+            .collect()
     }
 
     fn scalar_due_of(&self, kind: Scalar, now: Instant) -> Option<Instant> {

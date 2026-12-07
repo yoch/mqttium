@@ -65,6 +65,31 @@ fn start_up_is_scheduled_one_step_at_a_time() {
     run(&world, START_UP, &no_actions());
     let expected = as_executed_in_this_mode(&START_UP_OUTCOMES.join("\n"));
     assert_eq!(world.borrow().outcomes().join("\n"), expected);
+    // The start-up waits' deadline without the tick: the Will discovery
+    // and the message-expiry sweep, both due at start-up + 100 ms, two
+    // virtual milliseconds of registration after the start; no other
+    // deadline is due there or before.
+    let world = world.borrow();
+    let runtime = world.runtime.as_ref().unwrap();
+    let now = crate::mono::now();
+    let until = now + Duration::from_millis(98);
+    assert_eq!(runtime.scalar_sources(now, until), START_UP_SOURCES);
+    assert_eq!(runtime.scalar_due(now), Some(until));
+    for (source, due) in [
+        ("timer", runtime.timers_due(now)),
+        ("connection", runtime.peer_deadlines.earliest()),
+        ("session", runtime.session_wait_until(now)),
+        ("counters", runtime.counters_due),
+    ] {
+        assert!(
+            due.is_none_or(|due| due > until),
+            "{source} due in {:?}, not after the start-up waits' bound",
+            due.map(|due| due.saturating_duration_since(now))
+        );
+    }
+    if uncapped() {
+        assert_eq!(world.coord_state, State::Waiting { until: Some(until) });
+    }
 }
 
 #[test]
