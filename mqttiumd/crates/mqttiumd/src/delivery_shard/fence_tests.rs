@@ -960,6 +960,124 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
     socket.close();
 }
 
+/// A PUBREL of a generation that is no longer usable fails as a frame of
+/// that generation, before the binding gate, as the coordinator's sink
+/// does: a deliberately full table of the shard does not hand it back to
+/// wait for a binding it will never take.
+#[test]
+fn a_stale_pubrel_fails_before_the_shards_full_binding_table() {
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (_requests, _reply, _control, _control_reply),
+    } = harness("stale-pubrel-binding");
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let session = SessionId::new(1);
+    let generation = ConnectionGeneration::new(10);
+    let lease = InlineClaimLease::new();
+    let dirty_seq = lease.mark_dirty();
+    commands
+        .send(CoordToShard::Attach {
+            session,
+            revision: Revision::new(1),
+            generation,
+            receive_maximum: 8,
+            maximum_packet_size: 1024,
+            version: Version::V5,
+            outgoing: socket.outgoing_handle(),
+            lease,
+            dirty_seq,
+        })
+        .unwrap();
+    worker.drain_coord_messages().unwrap();
+    let live = ConnectionKey {
+        session,
+        generation,
+    };
+    let source = LogicalOwnerId::new(1);
+    let delivery = DeliveryId {
+        publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
+        index: 0,
+    };
+    let claim = OperationId::new(incarnation, epoch, source, OperationSeq::new(1));
+    let effect_id = |sequence| EffectId {
+        epoch,
+        owner: source,
+        sequence: mqttiumd_contract::ids::EffectSeq::new(sequence),
+    };
+    // The table is full, with the live generation's binding.
+    worker.outgoing_bindings.insert(
+        (live, OutboundPacketId::new(3).unwrap()),
+        PubackTarget {
+            delivery,
+            claim,
+            frame: effect_id(1),
+        },
+    );
+    worker.limits.outgoing_bindings = 1;
+    // A PUBREL of an earlier generation of the session.
+    let stale = ConnectionKey {
+        session,
+        generation: ConnectionGeneration::new(9),
+    };
+    let effect = OwnedEffect::new(
+        effect_id(2),
+        Effect::EmitFrame {
+            connection: stale,
+            frame: OutboundFrame::Pubrel {
+                packet_id: OutboundPacketId::new(4).unwrap(),
+            },
+            publish_order: None,
+            pubrel: Some((delivery, claim)),
+        },
+    );
+    let mut close_notices = Vec::new();
+    let mut sink = ShardSink {
+        store: &mut worker.store,
+        sessions: &mut worker.sessions,
+        outgoing_bindings: &mut worker.outgoing_bindings,
+        frames: &mut worker.frames,
+        inflight: &mut worker.inflight,
+        work_reads: &mut worker.work_reads,
+        pages_held: worker.pages_held,
+        timers: &mut worker.timers,
+        next_timer_due: &mut worker.next_timer_due,
+        inputs: &mut worker.inputs,
+        terminal_inputs: &mut worker.terminal_inputs,
+        terminal_by_conn: &mut worker.terminal_by_conn,
+        events: &worker.events,
+        limits: worker.limits,
+        close_notices: &mut close_notices,
+        error: None,
+    };
+    let result = sink.try_submit(effect);
+    let error = sink.error.map(|failure| failure.code);
+    assert!(
+        matches!(result, SubmitResult::Accepted),
+        "a stale PUBREL waits for a binding: {result:?}"
+    );
+    assert_eq!(error, None);
+    assert!(
+        worker.terminal_inputs.iter().any(|input| matches!(
+            input,
+            Input::FrameResult {
+                effect,
+                connection,
+                progress: FrameProgress::Failed,
+            } if *effect == effect_id(2) && *connection == stale
+        )),
+        "the stale PUBREL's frame did not fail"
+    );
+    assert_eq!(worker.outgoing_bindings.len(), 1);
+    socket.close();
+}
+
 /// The coordinator may send a committed inline claim for a generation and,
 /// right after, the detach of that generation. The shard reads both in one
 /// pass and completes the detach before it applies the claim. The claim is
