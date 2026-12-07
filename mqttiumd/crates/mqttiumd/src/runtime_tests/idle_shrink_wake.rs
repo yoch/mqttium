@@ -1,6 +1,7 @@
 //! The idle shrink of a connection's queues (`PeerDeadline::IdleShrink`)
 //! wakes the coordinator once, at the instant it is due: 200 ms after the
-//! last visit that found the connection active.
+//! last visit that found the connection active, and only when a queue
+//! grew beyond its idle capacity.
 //!
 //! Driven on the real runtime with its coordinator's clock frozen
 //! (`mono::Frozen`): a client sends a burst of PINGREQs, the visit that
@@ -90,7 +91,7 @@ fn the_idle_shrink_is_armed_at_its_due_instant_after_activity_moved_it() {
         let peer = &runtime.peers[&generation];
         let capacities = peer.io.queue_capacities();
         assert!(
-            capacities.iter().all(|&capacity| capacity >= BURST),
+            capacities.iter().all(|&capacity| capacity > IDLE_CAPACITY),
             "the burst grew the queues: {capacities:?}"
         );
         assert_eq!(peer.idle_since(runtime.started), completed_at);
@@ -103,5 +104,71 @@ fn the_idle_shrink_is_armed_at_its_due_instant_after_activity_moved_it() {
                 .head()
                 .map(|(at, _)| at.saturating_duration_since(read_at)),
         );
+    });
+}
+
+/// A connection whose queues a burst grew is shrunk once idle for 200 ms:
+/// not one nanosecond before, and then its queues hold no backing array
+/// above their idle capacity.
+#[test]
+fn queues_a_burst_grew_are_shrunk_after_200_ms_idle() {
+    with_runtime(128, |runtime, _| {
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, mut socket) = established(runtime, b"shrink-burst");
+        clock.advance(Duration::from_secs(1));
+        let (_, completed_at) = exchange(runtime, &clock, generation, &mut socket, BURST);
+        let due = completed_at + IDLE_SHRINK;
+        clock.advance(due - Duration::from_nanos(1) - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        let grown = runtime.peers[&generation].io.queue_capacities();
+        assert!(
+            grown.iter().all(|&capacity| capacity > IDLE_CAPACITY),
+            "shrunk before 200 ms idle: {grown:?}"
+        );
+        clock.advance(Duration::from_nanos(1));
+        runtime.turn_at(clock.now()).unwrap();
+        let peer = &runtime.peers[&generation];
+        let shrunk = peer.io.queue_capacities();
+        assert!(
+            shrunk.iter().all(|&capacity| capacity <= IDLE_CAPACITY),
+            "not shrunk after 200 ms idle: {shrunk:?}"
+        );
+        assert!(!peer.shrink_listed, "still listed for a shrink");
+    });
+}
+
+/// The capacity a queue keeps when idle: one element, what one ping puts
+/// in each of the three.
+const IDLE_CAPACITY: usize = 1;
+
+/// A connection that only pings, once its handshake is past (its queues
+/// then keep their backing arrays when drained), owes no idle shrink: one
+/// PINGREQ and its PINGRESP grow no queue beyond its idle capacity, and a
+/// shrink would release only arrays the next ping allocates again.
+#[test]
+fn a_connection_that_only_pings_owes_no_idle_shrink() {
+    with_runtime(128, |runtime, _| {
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, mut socket) = established(runtime, b"shrink-ping");
+        for ping in 0..4 {
+            clock.advance(Duration::from_secs(1));
+            exchange(runtime, &clock, generation, &mut socket, 1);
+            let peer = &runtime.peers[&generation];
+            let capacities = peer.io.queue_capacities();
+            assert!(
+                capacities.iter().all(|&capacity| capacity <= IDLE_CAPACITY),
+                "ping {ping} grew a queue beyond its idle capacity: {capacities:?}"
+            );
+            let owed: Vec<_> = runtime
+                .peer_deadlines
+                .entries()
+                .filter(|(_, g, kind)| *g == generation && *kind == PeerDeadline::IdleShrink)
+                .map(|(at, ..)| at.saturating_duration_since(clock.now()))
+                .collect();
+            assert!(
+                owed.is_empty() && !peer.shrink_listed,
+                "ping {ping}: an idle shrink is owed in {owed:?}, with queues of capacities {capacities:?}"
+            );
+        }
     });
 }
