@@ -45,8 +45,13 @@ fn has(frames: &[(u8, Vec<u8>)], kind: u8, id: u8) -> bool {
 /// delivery's start answer, held back by the test, take it: a subscriber
 /// of `r` and a publisher, whose expiring publication is acknowledged.
 fn hold_the_last_reply_place(runtime: &mut Runtime<'_>, mode: Mode) -> (TcpStream, TcpStream) {
-    let (_, subscriber) =
-        super::page_admission::subscriber(runtime, b"room-subscriber", 8, SessionExpiry::Never, b'r');
+    let (_, subscriber) = super::page_admission::subscriber(
+        runtime,
+        b"room-subscriber",
+        8,
+        SessionExpiry::Never,
+        b'r',
+    );
     let (publisher, mut publisher_client) = connected(runtime, b"room-publisher");
     // A publication that expires: its delivery's start is stored, and the
     // answer of that command is held back.
@@ -79,7 +84,8 @@ fn at_pubrec(
     client_id: &[u8],
     expiry: SessionExpiry,
 ) -> (ConnectionGeneration, TcpStream, SessionId) {
-    let (releaser, mut releaser_client) = super::settled_wait::connected(runtime, client_id, expiry);
+    let (releaser, mut releaser_client) =
+        super::settled_wait::connected(runtime, client_id, expiry);
     let session = runtime.sessions[client_id].id;
     runtime.packet(releaser, 0x34, publish_body(7)).unwrap();
     let frames = serve_frames(
@@ -136,7 +142,12 @@ fn a_pubrel_without_reply_room_passes_a_publication_waiting_for_its_slot(mode: M
             at_pubrec(runtime, mode, b"slot-releaser", SessionExpiry::Never);
         // One place of reply room is left, which the held answer takes.
         runtime.limits.in_flight = WRITER_INPUTS - 1;
-        assert_eq!(runtime.reply_room(), 0, "{mode:?}: {}", runtime.rest_report());
+        assert_eq!(
+            runtime.reply_room(),
+            0,
+            "{mode:?}: {}",
+            runtime.rest_report()
+        );
         let (waiter, mut waiter_client) = connected(runtime, b"slot-waiter");
         runtime.packet(waiter, 0x34, publish_body(8)).unwrap();
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
@@ -199,7 +210,11 @@ fn durable_exchange_once(
         let state =
             mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
         if ready(&state) || Instant::now() >= deadline {
-            assert!(ready(&state), "the store never got there; {}", runtime.rest_report());
+            assert!(
+                ready(&state),
+                "the store never got there; {}",
+                runtime.rest_report()
+            );
             return state
                 .inbound
                 .get(&(session, InboundPacketId::new(7).unwrap()))
@@ -224,7 +239,8 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() 
     with_runtime(128, |runtime, directory| {
         let mode = Mode::Threaded;
         let _clients = hold_the_last_reply_place(runtime, mode);
-        let (releaser, _releaser_client, session) = at_pubrec(runtime, mode, b"disconnecting", SessionExpiry::After(3600));
+        let (releaser, _releaser_client, session) =
+            at_pubrec(runtime, mode, b"disconnecting", SessionExpiry::After(3600));
         runtime.limits.in_flight = WRITER_INPUTS - 1;
         assert_eq!(runtime.reply_room(), 0, "{}", runtime.rest_report());
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
@@ -234,7 +250,10 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() 
             round(runtime, Instant::now());
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(!runtime.peers.contains_key(&releaser), "the transport closed");
+        assert!(
+            !runtime.peers.contains_key(&releaser),
+            "the transport closed"
+        );
         // The control lane is served while the release's answer is not:
         // the detach must wait for that answer.
         release_the_room_holding_the_release(runtime);
@@ -252,7 +271,10 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() 
                 .get(&session)
                 .is_some_and(|record| record.detached.is_some())
         });
-        assert_eq!(record, None, "the detach committed with the exchange at AwaitPubrel");
+        assert_eq!(
+            record, None,
+            "the detach committed with the exchange at AwaitPubrel"
+        );
     });
 }
 
@@ -267,7 +289,8 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover() {
     with_runtime(128, |runtime, directory| {
         let mode = Mode::Threaded;
         let _clients = hold_the_last_reply_place(runtime, mode);
-        let (releaser, _releaser_client, session) = at_pubrec(runtime, mode, b"taken-over", SessionExpiry::Never);
+        let (releaser, _releaser_client, session) =
+            at_pubrec(runtime, mode, b"taken-over", SessionExpiry::Never);
         runtime.limits.in_flight = WRITER_INPUTS - 1;
         assert_eq!(runtime.reply_room(), 0, "{}", runtime.rest_report());
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
@@ -283,7 +306,10 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover() {
             round(runtime, Instant::now());
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(!runtime.peers.contains_key(&releaser), "the old transport closed");
+        assert!(
+            !runtime.peers.contains_key(&releaser),
+            "the old transport closed"
+        );
         // The control lane is served while the release's answer is not:
         // the takeover must wait for that answer.
         release_the_room_holding_the_release(runtime);
@@ -332,7 +358,12 @@ fn a_repeated_pubrel_waiting_for_room_is_absorbed(mode: Mode) {
         let (releaser, mut releaser_client, session) =
             at_pubrec(runtime, mode, b"repeating", SessionExpiry::Never);
         runtime.limits.in_flight = WRITER_INPUTS - 1;
-        assert_eq!(runtime.reply_room(), 0, "{mode:?}: {}", runtime.rest_report());
+        assert_eq!(
+            runtime.reply_room(),
+            0,
+            "{mode:?}: {}",
+            runtime.rest_report()
+        );
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         for _ in 0..8 {
@@ -362,7 +393,12 @@ fn a_repeated_pubrel_waiting_for_room_is_absorbed(mode: Mode) {
             .flatten()
             .filter(|(kind, _)| *kind == 0x70)
             .count();
-        assert_eq!(pubcomps, 1, "{mode:?}: {frames:?}; {}", runtime.rest_report());
+        assert_eq!(
+            pubcomps,
+            1,
+            "{mode:?}: {frames:?}; {}",
+            runtime.rest_report()
+        );
         assert_eq!(
             runtime
                 .owner

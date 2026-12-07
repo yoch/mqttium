@@ -11398,10 +11398,10 @@ mod peer_deadlines;
 mod per_pass;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
-#[path = "runtime_tests/reply_permits.rs"]
-mod reply_permits;
 #[path = "runtime_tests/release_path.rs"]
 mod release_path;
+#[path = "runtime_tests/reply_permits.rs"]
+mod reply_permits;
 #[path = "runtime_tests/scalar_maintenance.rs"]
 mod scalar_maintenance;
 #[path = "runtime_tests/scalar_message_expiry.rs"]

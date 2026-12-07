@@ -19,9 +19,9 @@ use mqttiumd_contract::effects::{
 };
 use mqttiumd_contract::flat_map::{FlatMap, FlatSet, ScopedSeqMap};
 use mqttiumd_contract::ids::{
-    AccountId, ConnectionGeneration, InboundPacketId, ConnectionKey, DeadlineToken, DeliveryId, EffectId,
-    LogicalDuration, LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId,
-    PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
+    AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, DeliveryId, EffectId,
+    InboundPacketId, LogicalDuration, LogicalOwnerId, LogicalTime, OperationId, OperationSeq,
+    OutboundPacketId, PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
@@ -2547,7 +2547,9 @@ impl Runtime<'_> {
             .chain(self.control_inputs.iter())
             .chain(self.deferred_inputs.iter())
             .chain(self.held_results.iter())
-            .filter(|input| matches!(input, Input::WillPage { effect, .. } if Some(*effect) == read))
+            .filter(
+                |input| matches!(input, Input::WillPage { effect, .. } if Some(*effect) == read),
+            )
             .count();
         match read {
             Some(read) => assert!(
@@ -3950,7 +3952,10 @@ impl Runtime<'_> {
         for queued in &self.deferred_releases {
             if let Input::Packet {
                 connection: queued_connection,
-                packet: InboundPacket::Pubrel { packet_id: queued_id },
+                packet:
+                    InboundPacket::Pubrel {
+                        packet_id: queued_id,
+                    },
                 ..
             } = queued
                 && *queued_connection == connection

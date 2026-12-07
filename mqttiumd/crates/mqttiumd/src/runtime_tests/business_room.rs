@@ -772,7 +772,10 @@ fn a_connack_takes_no_ordinary_place(mode: Mode) {
             round(runtime, Instant::now());
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(!runtime.peers.contains_key(&left), "{mode:?}: the subscriber left");
+        assert!(
+            !runtime.peers.contains_key(&left),
+            "{mode:?}: the subscriber left"
+        );
         let (publisher, mut publisher_client) = connected_without_keep_alive(runtime, b"storing");
         runtime
             .packet(publisher, 0x32, vec![0, 1, b'p', 0, 1, 0, b'v'])
@@ -806,8 +809,7 @@ fn a_connack_takes_no_ordinary_place(mode: Mode) {
         );
         // The notification waits for a place, with the others.
         assert!(
-            runtime.pending_work_set.contains(&session)
-                && runtime.pending_work.contains(&session),
+            runtime.pending_work_set.contains(&session) && runtime.pending_work.contains(&session),
             "{mode:?}: the CONNACK's notification is not waiting; {}",
             runtime.rest_report()
         );
