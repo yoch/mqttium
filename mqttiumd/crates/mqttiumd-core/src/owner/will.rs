@@ -115,6 +115,18 @@ impl Owner {
     pub fn will_discovery_owed(&self) -> bool {
         self.wills.owed()
     }
+    /// Whether a read of the Will inventory is owed and the owner would
+    /// start it now (`plan_will_discover`): no read and no admission of a
+    /// Will in flight, no session lifecycle operation and no subscription
+    /// change pending. A request for one meanwhile changes nothing.
+    #[must_use]
+    pub fn will_discovery_startable(&self) -> bool {
+        self.wills.owed()
+            && self.wills.read.is_none()
+            && self.wills.flight.is_none()
+            && self.lifecycle.is_empty()
+            && !self.pubsub.control_pending()
+    }
     /// Whether `token` is a deadline of the Wills.
     #[must_use]
     pub fn will_deadline_is_live(&self, token: DeadlineToken) -> bool {
