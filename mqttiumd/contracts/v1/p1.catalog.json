@@ -126,6 +126,13 @@
       ]
     },
     {
+      "name": "ReleaseWake",
+      "meaning": "The capacity-return wake of a requested release: the one coalesced continuation the owner draws for its requested releases, stepped once the room, the effect slots or the receipts the release lacked may be back. It serves one exchange in ReleaseRequested, in turn (record 0074).",
+      "guard_dimensions": [
+        "effect_capacity"
+      ]
+    },
+    {
       "name": "Submit",
       "meaning": "The owner hands the frozen command to its effect box.",
       "guard_dimensions": [
@@ -174,13 +181,15 @@
         "Absent",
         "AdmissionPending",
         "AwaitPubrel",
+        "ReleaseRequested",
         "ReleasePending"
       ],
       "event_classes": [
         "PublishQos2",
         "Pubrel",
         "AdmissionResult",
-        "ReleaseResult"
+        "ReleaseResult",
+        "ReleaseWake"
       ]
     },
     {

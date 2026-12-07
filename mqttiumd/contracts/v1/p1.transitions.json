@@ -291,7 +291,7 @@
       ]
     },
     {
-      "id": "inbound_qos2.await_pubrel.pubrel.defer",
+      "id": "inbound_qos2.await_pubrel.pubrel.request",
       "machine": "inbound_qos2",
       "state_class": "AwaitPubrel",
       "event_class": "Pubrel",
@@ -300,23 +300,29 @@
           "insufficient"
         ]
       },
-      "disposition": "DEFER",
-      "next_state_class": "AwaitPubrel",
+      "disposition": "TRANSITION",
+      "next_state_class": "ReleaseRequested",
       "required_effects": [],
       "forbidden_effects": [
         "Persist",
-        "EmitPubcomp"
+        "ArmDeadline",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection"
       ],
       "resource_delta_class": "none",
       "requirements": [
-        "DEM-006"
+        "DEM-006",
+        "ADM-005",
+        "ACK-001"
       ],
       "witnesses": [
         "P1-19"
       ],
       "mutations": [
         "MU-25"
-      ]
+      ],
+      "justification": "Record 0074, an amendment of revision 1. A PUBREL of a known exchange whose release lacks a temporary capacity (effect slots, the room for the answer of its Persist, receipts, alone or together) is consumed into the volatile state ReleaseRequested: no operation, receipt, Persist, deadline or PUBCOMP, nothing else changed (P1-19). DEM-006 holds: the input is applied. Its wake submits the release once (inbound_qos2.release_requested.wake.submit), or is handed back while still short (inbound_qos2.release_requested.wake.defer). An input that releases a held resource does not wait behind one that acquires it. A refused work grant still hands the PUBREL back before any plan. After a crash the exchange is recovered at AwaitPubrel and the client sends PUBREL again."
     },
     {
       "id": "inbound_qos2.await_pubrel.late_unknown.ignore",
@@ -2075,6 +2081,449 @@
         "MU-17"
       ],
       "justification": "ARC-011: the late result of an older release does not end the exchange that waits for its own."
+    },
+    {
+      "id": "inbound_qos2.release_requested.publish.close",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "effect_capacity": [
+          "sufficient"
+        ]
+      },
+      "disposition": "CLOSE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [
+        "CloseConnection"
+      ],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-006",
+        "ADM-005",
+        "ARC-011"
+      ],
+      "witnesses": [],
+      "mutations": [
+        "DEM-MU-04"
+      ],
+      "justification": "ADM-006: as at ReleasePending, the client has sent its PUBREL and may only resend PUBREL; a PUBLISH of the identifier is a protocol error, the connection is closed and the requested release is kept."
+    },
+    {
+      "id": "inbound_qos2.release_requested.publish.defer",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "effect_capacity": [
+          "insufficient"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "CloseConnection",
+        "EmitPubrec"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ]
+    },
+    {
+      "id": "inbound_qos2.release_requested.pubrel.repeat",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "Pubrel",
+      "guard_partition": {},
+      "disposition": "TRANSITION",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ACK-001",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-05",
+        "MU-25"
+      ],
+      "justification": "Record 0074: a repeated PUBREL adds nothing to a requested release, whether what it lacked is still missing or back: no second request, no submission and no PUBCOMP. The wake submits the release once."
+    },
+    {
+      "id": "inbound_qos2.release_requested.admission_result.repeat",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "outcome": [
+          "committed",
+          "unknown",
+          "retired"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010",
+        "V3-003"
+      ],
+      "witnesses": [
+        "P1-10"
+      ],
+      "mutations": [
+        "MU-17",
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: the admission of the exchange is known committed; no later answer about an admission changes the requested release."
+    },
+    {
+      "id": "inbound_qos2.release_requested.admission_result.rejected_stale",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "stale"
+        ],
+        "outcome": [
+          "rejected_certain"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ]
+    },
+    {
+      "id": "inbound_qos2.release_requested.admission_result.contradiction",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "rejected_certain"
+        ]
+      },
+      "disposition": "FAULT",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [],
+      "mutations": [],
+      "justification": "DEM-010: two contradictory terminal results for one recipe are an internal fault, with a stop and a diagnostic."
+    },
+    {
+      "id": "inbound_qos2.release_requested.release_result.stale",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "stale"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "MU-04",
+        "MU-17"
+      ],
+      "justification": "ARC-011: the late result of the release of an earlier exchange does not touch the exchange whose release is requested."
+    },
+    {
+      "id": "inbound_qos2.release_requested.release_result.current",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-03"
+      ],
+      "mutations": [],
+      "justification": "Record 0074: a requested release has issued no operation; its release is submitted only when it leaves ReleaseRequested, so no result of a release of this exchange can arrive while it is requested."
+    },
+    {
+      "id": "inbound_qos2.release_requested.wake.submit",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "ReleaseWake",
+      "guard_partition": {
+        "effect_capacity": [
+          "sufficient"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "ReleasePending",
+      "required_effects": [
+        "Persist"
+      ],
+      "forbidden_effects": [
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ARC-011",
+        "ACK-001",
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19",
+        "P1-10"
+      ],
+      "mutations": [
+        "MU-01",
+        "MU-17"
+      ],
+      "justification": "Record 0074: the wake submits the requested release once, by the ordinary path of inbound_qos2.await_pubrel.pubrel.release: one ReleaseInbound under a new OperationId, its deadline, and no PUBCOMP before the commit (ACK-001). The exchange leaves ReleaseRequested, so no later wake or repeated PUBREL submits it again (MU-17)."
+    },
+    {
+      "id": "inbound_qos2.release_requested.wake.defer",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "ReleaseWake",
+      "guard_partition": {
+        "effect_capacity": [
+          "insufficient"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074: a wake that still finds what the release lacks missing (effect slots, the room for the answer, receipts) is handed back whole with nothing drawn or emitted, as any command submission short of capacity (command.prepared.submit.defer); the request stands and the same wake is stepped again when what it waits for is released."
+    },
+    {
+      "id": "inbound_qos2.absent.wake.stale",
+      "machine": "inbound_qos2",
+      "state_class": "Absent",
+      "event_class": "ReleaseWake",
+      "guard_partition": {},
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "Absent",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [],
+      "mutations": [],
+      "justification": "A wake serves only an exchange in ReleaseRequested. When the requested exchange is gone (its session ended), the wake finds none and is consumed without effect; it never creates or touches another exchange."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.wake.unreachable",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "ReleaseWake",
+      "guard_partition": {},
+      "disposition": "UNREACHABLE",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19",
+        "P1-02"
+      ],
+      "mutations": [],
+      "justification": "A wake is addressed only to an exchange in ReleaseRequested; an exchange whose admission is pending has received no PUBREL and holds no request."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.wake.unreachable",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "ReleaseWake",
+      "guard_partition": {},
+      "disposition": "UNREACHABLE",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19",
+        "P1-03"
+      ],
+      "mutations": [],
+      "justification": "A wake is addressed only to an exchange in ReleaseRequested; at AwaitPubrel no PUBREL was consumed and no request exists. After a crash a requested release is recovered here, with no wake owed: the client sends PUBREL again."
+    },
+    {
+      "id": "inbound_qos2.release_pending.wake.unreachable",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseWake",
+      "guard_partition": {},
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-005",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19",
+        "P1-10"
+      ],
+      "mutations": [],
+      "justification": "A wake is addressed only to an exchange in ReleaseRequested; a wake that submitted the release consumed itself, and a release pending is reissued only by its own result or deadline, never by a wake."
     },
     {
       "id": "command.prepared.result.unreachable",

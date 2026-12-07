@@ -519,3 +519,71 @@ fn a_release_refused_for_good_is_never_prepared_again() {
         }
     }
 }
+
+/// A PUBREL of a known exchange whose release lacks capacity is consumed
+/// into a requested release with no effect, and submitted later by a wake
+/// (record 0074, an amendment of revision 1). Before it, the row handed the
+/// PUBREL back (`DEFER`), and a publication waiting at the head of the
+/// deferred packets for the slot that exchange holds waited for ever.
+#[test]
+fn a_pubrel_short_of_capacity_is_consumed_into_a_requested_release() {
+    let bytes = fs::read(root().join("contracts/v1/p1.transitions.json")).expect("registry");
+    let registry: Value = serde_json::from_slice(&bytes).expect("JSON");
+    let rules = registry["rules"].as_array().expect("rules");
+    assert!(
+        rules
+            .iter()
+            .all(|rule| rule["id"] != "inbound_qos2.await_pubrel.pubrel.defer")
+    );
+    let request = rules
+        .iter()
+        .find(|rule| rule["id"] == "inbound_qos2.await_pubrel.pubrel.request")
+        .expect("the amended row");
+    assert_eq!(request["state_class"], "AwaitPubrel");
+    assert_eq!(request["event_class"], "Pubrel");
+    assert_eq!(
+        request["guard_partition"],
+        serde_json::json!({"effect_capacity": ["insufficient"]})
+    );
+    assert_eq!(request["disposition"], "TRANSITION");
+    assert_eq!(request["next_state_class"], "ReleaseRequested");
+    assert_eq!(request["required_effects"], serde_json::json!([]));
+    for effect in ["Persist", "ArmDeadline", "EmitPubcomp", "EmitPubcompNotFound"] {
+        assert!(
+            request["forbidden_effects"]
+                .as_array()
+                .expect("effects")
+                .iter()
+                .any(|forbidden| forbidden == effect),
+            "the request must forbid {effect}"
+        );
+    }
+    // The requested state leaves only by its wake, which submits the
+    // release (a Persist, no PUBCOMP); no other rule of its cells requires
+    // a Persist, a deadline or a PUBCOMP.
+    let submit = rules
+        .iter()
+        .find(|rule| rule["id"] == "inbound_qos2.release_requested.wake.submit")
+        .expect("the wake");
+    assert_eq!(submit["state_class"], "ReleaseRequested");
+    assert_eq!(submit["event_class"], "ReleaseWake");
+    assert_eq!(submit["next_state_class"], "ReleasePending");
+    assert_eq!(submit["required_effects"], serde_json::json!(["Persist"]));
+    for rule in rules.iter().filter(|rule| {
+        rule["state_class"] == "ReleaseRequested"
+            && rule["id"] != "inbound_qos2.release_requested.wake.submit"
+    }) {
+        assert_eq!(rule["next_state_class"], "ReleaseRequested", "{}", rule["id"]);
+        for effect in ["Persist", "ArmDeadline", "EmitPubcomp"] {
+            assert!(
+                !rule["required_effects"]
+                    .as_array()
+                    .expect("effects")
+                    .iter()
+                    .any(|required| required == effect),
+                "{} requires {effect}",
+                rule["id"]
+            );
+        }
+    }
+}

@@ -2526,6 +2526,66 @@ mod tests {
                 required: &[],
                 forbidden: &["Persist", "EmitPubcomp"],
             },
+            // A PUBREL whose release lacks capacity is consumed into a
+            // requested release, with no effect (record 0074); a repeated
+            // one adds nothing, and a PUBLISH of the identifier is the
+            // protocol error it is at ReleasePending.
+            Expected {
+                state: "AwaitPubrel",
+                event: "Pubrel",
+                point: &[INSUFFICIENT],
+                disposition: "TRANSITION",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "Pubrel",
+                point: &[SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "Pubrel",
+                point: &[INSUFFICIENT],
+                disposition: "TRANSITION",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "PublishQos2",
+                point: &[("connection", "same"), SUFFICIENT],
+                disposition: "CLOSE",
+                next: "ReleaseRequested",
+                required: &["CloseConnection"],
+                forbidden: &["Persist", "EmitPubrec"],
+            },
+            // Its wake submits the release once capacity is back, and is
+            // handed back while it is not.
+            Expected {
+                state: "ReleaseRequested",
+                event: "ReleaseWake",
+                point: &[SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "ReleasePending",
+                required: &["Persist"],
+                forbidden: &["EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "ReleaseWake",
+                point: &[INSUFFICIENT],
+                disposition: "DEFER",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
+            },
             // A replayed PUBREL asks for no second release (ADM-005).
             Expected {
                 state: "ReleasePending",
@@ -2714,6 +2774,7 @@ mod tests {
             ("Absent", "ReleaseResult"),
             ("AdmissionPending", "ReleaseResult"),
             ("AwaitPubrel", "ReleaseResult"),
+            ("ReleaseRequested", "ReleaseResult"),
         ] {
             for outcome in [COMMITTED, REJECTED, UNKNOWN, RETIRED] {
                 for capacity in [SUFFICIENT, INSUFFICIENT] {

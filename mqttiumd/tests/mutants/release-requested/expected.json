@@ -1,0 +1,21 @@
+{
+  "format": "mqttiumd.release-requested-mutants",
+  "schema_version": 1,
+  "scope": "pure Owner transition controls of record 0074 (rules inbound_qos2.await_pubrel.pubrel.request and inbound_qos2.release_requested.wake.submit); not network or independent oracle qualification",
+  "mutants": [
+    {
+      "name": "reply-room-only",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "reply-room-only.mutant",
+      "test": "owner::release_requested::rule_pubrel_request_effect_slots_short",
+      "reason": "pubrel_short_of_effect_slots_handed_back_instead_of_recorded"
+    },
+    {
+      "name": "wake-submits-nothing",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "wake-submits-nothing.mutant",
+      "test": "owner::release_requested::rule_pubrel_request_wake_waits_then_submits",
+      "reason": "requested_release_never_submitted_by_its_wake"
+    }
+  ]
+}
