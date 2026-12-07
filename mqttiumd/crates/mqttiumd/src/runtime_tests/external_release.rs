@@ -178,26 +178,78 @@ fn arrived(client: &mut TcpStream, seen: &mut Vec<u8>, kind: u8, count: usize) -
     seen.iter().filter(|first| **first == kind).count() >= count
 }
 
-/// The writer consuming its channel of business requests. The channel has
-/// one place, taken by a publisher's first QoS 1 `Persist`, which the
-/// writer does not read; the second one is refused for want of room and
-/// stands at the head of the box. The release: the writer reads its
-/// channel (the test forwards what the channel holds to it). Both PUBACKs
-/// must arrive.
+/// The releasing side of a writer lane the test holds: takes the first
+/// request alone, which frees the lane's one place and signals its space,
+/// and withholds it from the writer until the coordinator has submitted
+/// the next one, so that no answer of the writer can be what woke the
+/// coordinator; then forwards everything to the writer until the case is
+/// over. Whether the next submission was seen with the first withheld is
+/// recorded in `seen`.
+fn take_first_and_withhold<T>(
+    lane: crate::wake::LaneReceiver<T>,
+    writer: crate::wake::Signalled<T>,
+    seen: Arc<AtomicBool>,
+) -> impl FnOnce(Release) + Send + 'static
+where
+    T: Send + 'static,
+{
+    move |release| {
+        release.released();
+        let first = lane
+            .try_recv()
+            .ok()
+            .expect("the lane holds the first request");
+        let limit = Instant::now() + WOKEN_WITHIN * 4;
+        while !lane.ready_to_receive() && Instant::now() < limit && !release.over() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        seen.store(lane.ready_to_receive(), Ordering::SeqCst);
+        let forward = |mut request: T| loop {
+            match writer.try_send(request) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(back)) => {
+                    request = back;
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        };
+        if !forward(first) {
+            return;
+        }
+        while !release.over() {
+            while let Ok(request) = lane.try_recv() {
+                if !forward(request) {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// The writer consuming its channel of business requests. The coordinator's
+/// business lane, built as the writer builds it
+/// (`writer::owner_request_lanes`, signalling the coordinator's `Wake` for
+/// space) but of one place, holds a publisher's first QoS 1 `Persist`; the
+/// second is refused for want of room and stands at the head of the box.
+/// The release: the first request is taken, and withheld from the writer
+/// until the second is submitted. Both PUBACKs must then arrive.
 #[test]
 fn the_writer_reading_its_channel_releases_a_full_channel() {
     with_runtime(128, |runtime, _| {
         let (publisher, mut client) = connected(runtime, b"lane-publisher", SessionExpiry::Never);
         let requests = crate::wake::Wake::new();
-        let (held, lane) = crate::wake::signalled_with_space(1, &requests, &runtime.wake.clone());
+        let ((held, lane), _control) =
+            crate::writer::owner_request_lanes(1, 1, &requests, &runtime.wake);
         let original = std::mem::replace(&mut runtime.writer.threaded_mut().sender, held);
-        let writer = original.clone();
+        let seen = Arc::new(AtomicBool::new(false));
         for id in 1..=2u8 {
             runtime
                 .packet(publisher, 0x32, vec![0, 1, b'l', 0, id, 0, b'v'])
                 .unwrap();
         }
-        let mut seen = Vec::new();
+        let mut frames = Vec::new();
         released_from_a_wait(
             runtime,
             "business channel",
@@ -208,47 +260,31 @@ fn the_writer_reading_its_channel_releases_a_full_channel() {
                     .pending()
                     .any(|effect| matches!(effect.effect(), Effect::Persist { .. }))
             },
-            move |release| {
-                let mut released = false;
-                while !release.over() {
-                    while let Ok(request) = lane.try_recv() {
-                        let mut request = request;
-                        loop {
-                            match writer.try_send(request) {
-                                Ok(()) => break,
-                                Err(TrySendError::Full(back)) => {
-                                    request = back;
-                                    thread::sleep(Duration::from_millis(1));
-                                }
-                                Err(TrySendError::Disconnected(_)) => return,
-                            }
-                        }
-                        if !released {
-                            released = true;
-                            release.released();
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                }
-            },
-            |_| arrived(&mut client, &mut seen, 0x40, 2),
+            take_first_and_withhold(lane, original.clone(), seen.clone()),
+            |_| arrived(&mut client, &mut frames, 0x40, 2),
+        );
+        assert!(
+            seen.load(Ordering::SeqCst),
+            "the second request was not submitted while the first was withheld"
         );
         runtime.writer.threaded_mut().sender = original;
     });
 }
 
-/// The writer consuming its control channel. The channel has one place,
-/// taken by a first client's session open, which the writer does not
-/// read; a second client's open is refused for want of room and stands
-/// at the head of the box. The release: the writer reads its control
-/// channel. Both CONNACKs must arrive.
+/// The writer consuming its control channel. The coordinator's control
+/// lane, built as the writer builds it but of one place, holds a first
+/// client's session open (its Will barrier); a second client's is refused
+/// for want of room and stands at the head of the box. The release: the
+/// first request is taken, and withheld from the writer until the second
+/// is submitted. Both CONNACKs must then arrive.
 #[test]
 fn the_writer_reading_its_control_channel_releases_a_full_one() {
     with_runtime(128, |runtime, _| {
         let requests = crate::wake::Wake::new();
-        let (held, lane) = crate::wake::signalled_with_space(1, &requests, &runtime.wake.clone());
+        let (_business, (held, lane)) =
+            crate::writer::owner_request_lanes(1, 1, &requests, &runtime.wake);
         let original = std::mem::replace(&mut runtime.writer.threaded_mut().control_sender, held);
-        let writer = original.clone();
+        let seen = Arc::new(AtomicBool::new(false));
         let mut clients = Vec::new();
         for client_id in [&b"control-first"[..], b"control-second"] {
             let (generation, client) = peer(runtime);
@@ -270,34 +306,16 @@ fn the_writer_reading_its_control_channel_releases_a_full_one() {
                         .pending()
                         .any(|effect| matches!(effect.effect(), Effect::Persist { .. }))
             },
-            move |release| {
-                let mut released = false;
-                while !release.over() {
-                    while let Ok(request) = lane.try_recv() {
-                        let mut request = request;
-                        loop {
-                            match writer.try_send(request) {
-                                Ok(()) => break,
-                                Err(TrySendError::Full(back)) => {
-                                    request = back;
-                                    thread::sleep(Duration::from_millis(1));
-                                }
-                                Err(TrySendError::Disconnected(_)) => return,
-                            }
-                        }
-                        if !released {
-                            released = true;
-                            release.released();
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                }
-            },
+            take_first_and_withhold(lane, original.clone(), seen.clone()),
             |_| {
                 clients
                     .iter_mut()
                     .all(|(client, seen)| arrived(client, seen, 0x20, 1))
             },
+        );
+        assert!(
+            seen.load(Ordering::SeqCst),
+            "the second request was not submitted while the first was withheld"
         );
         runtime.writer.threaded_mut().control_sender = original;
     });

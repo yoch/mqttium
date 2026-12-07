@@ -501,6 +501,33 @@ impl DurableStore for StoreBackend {
 
 pub const QUEUE: usize = 1024;
 pub const CONTROL_QUEUE: usize = 32;
+
+/// What an owner sends the worker on: its business lane and its control
+/// lane, of `slots` and `control_slots` places. The worker waits on
+/// `requests` for either; the owner, refused for want of room, waits on
+/// `space`, which the worker's take that frees a place signals: nothing
+/// else need wake it for that place.
+#[allow(clippy::type_complexity)]
+pub(crate) fn owner_request_lanes(
+    slots: usize,
+    control_slots: usize,
+    requests: &crate::wake::Wake,
+    space: &crate::wake::Wake,
+) -> (
+    (
+        crate::wake::Signalled<Request>,
+        crate::wake::LaneReceiver<Request>,
+    ),
+    (
+        crate::wake::Signalled<ControlRequest>,
+        crate::wake::LaneReceiver<ControlRequest>,
+    ),
+) {
+    (
+        crate::wake::signalled_with_space(slots, requests, space),
+        crate::wake::signalled_with_space(control_slots, requests, space),
+    )
+}
 /// Commands one transaction may carry: bounded by both request lane and SQLite group cap.
 const GROUP: usize = if QUEUE < mqttiumd_store_sqlite::MAX_GROUP {
     QUEUE
@@ -1221,10 +1248,9 @@ impl Writer {
         // refused it is signalled on its own wake by the worker's take.
         let requests = crate::wake::Wake::new();
         let wake = crate::wake::Wake::new();
-        let (tx, rx) = crate::wake::signalled_with_space(QUEUE, &requests, &wake);
+        let ((tx, rx), (ctx, crx)) = owner_request_lanes(QUEUE, CONTROL_QUEUE, &requests, &wake);
         let (rtx, rrx) = crate::wake::bounded_with_space(QUEUE * 2, &requests);
         let (btx, brx) = mpsc::sync_channel(1);
-        let (ctx, crx) = crate::wake::signalled_with_space(CONTROL_QUEUE, &requests, &wake);
         // File-polled test controls have no producer to signal the worker:
         // they are polled every millisecond. Otherwise only the store's
         // own deadline bounds a wait (`StoreBackend::snapshot_due`).
