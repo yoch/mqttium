@@ -1607,6 +1607,15 @@ fn silent_client_closed_after(keep_alive: u16) -> Duration {
     let sent = std::time::Instant::now();
     client.send(&[0xc0, 0]);
     assert_eq!(client.read(), Read1::Packet(0xd0, vec![]), "a PINGRESP");
+    // The broker received the packet between `sent` and now. A sample in
+    // which that took 400 ms or more is refused: the two acceptance windows
+    // are 500 ms apart, so with a shorter exchange no fixed timeout can fall
+    // in both, whatever the client's own pauses.
+    let answered = sent.elapsed();
+    assert!(
+        answered < Duration::from_millis(400),
+        "conformance-guard: prompt-exchange (PINGRESP read {answered:?} after the PINGREQ was written)"
+    );
     let mut rest = Vec::new();
     let end = loop {
         match client.read() {
