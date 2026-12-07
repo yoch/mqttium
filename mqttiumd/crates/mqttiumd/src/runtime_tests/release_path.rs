@@ -155,3 +155,115 @@ fn direct_a_pubrel_without_reply_room_passes_a_publication_waiting_for_its_slot(
 fn threaded_a_pubrel_without_reply_room_passes_a_publication_waiting_for_its_slot() {
     a_pubrel_without_reply_room_passes_a_publication_waiting_for_its_slot(Mode::Threaded);
 }
+
+/// The durable inbound record of `session`'s exchange 7, read from the
+/// store, once `ready` holds for the store's state.
+fn durable_exchange_once(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    session: SessionId,
+    ready: impl Fn(&mqttiumd_store_api::DurableState) -> bool,
+) -> Option<mqttiumd_store_api::InboundRecord> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        round(runtime, Instant::now());
+        let state =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        if ready(&state) || Instant::now() >= deadline {
+            assert!(ready(&state), "the store never got there; {}", runtime.rest_report());
+            return state
+                .inbound
+                .get(&(session, InboundPacketId::new(7).unwrap()))
+                .cloned();
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Major: a decoded PUBREL must not disappear before the session's
+/// detach. A releaser whose session expires an hour after its connection
+/// ends, its exchange is at PUBREC, the last reply
+/// place is held, then the releaser sends PUBREL and a normal DISCONNECT:
+/// the PUBREL finds no room for its answer. The transport closes; only
+/// then is the room released. When the store has committed the detach,
+/// the exchange must be released there (no inbound record left at
+/// AwaitPubrel), the client never having sent its PUBREL again.
+#[test]
+fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() {
+    with_runtime(128, |runtime, directory| {
+        let mode = Mode::Threaded;
+        let _clients = hold_the_last_reply_place(runtime, mode);
+        let (releaser, _releaser_client, session) = at_pubrec(runtime, mode, b"disconnecting", SessionExpiry::After(3600));
+        runtime.limits.in_flight = WRITER_INPUTS - 1;
+        assert_eq!(runtime.reply_room(), 0, "{}", runtime.rest_report());
+        runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
+        runtime.packet(releaser, 0xe0, Vec::new()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.peers.contains_key(&releaser) && Instant::now() < deadline {
+            round(runtime, Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!runtime.peers.contains_key(&releaser), "the transport closed");
+        release_the_room(runtime);
+        let record = durable_exchange_once(runtime, directory, session, |state| {
+            state
+                .sessions
+                .get(&session)
+                .is_some_and(|record| record.detached.is_some())
+        });
+        assert_eq!(record, None, "the detach committed with the exchange at AwaitPubrel");
+    });
+}
+
+/// Major: the same with a takeover. The PUBREL waits for room, then the
+/// client connects again on a new socket: the old transport closes, and
+/// only then is the room released. When the new connection has its
+/// CONNACK, the exchange must be released in the store, the client never
+/// having sent its PUBREL again.
+#[test]
+fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover() {
+    with_runtime(128, |runtime, directory| {
+        let mode = Mode::Threaded;
+        let _clients = hold_the_last_reply_place(runtime, mode);
+        let (releaser, _releaser_client, session) = at_pubrec(runtime, mode, b"taken-over", SessionExpiry::Never);
+        runtime.limits.in_flight = WRITER_INPUTS - 1;
+        assert_eq!(runtime.reply_room(), 0, "{}", runtime.rest_report());
+        runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
+        for _ in 0..4 {
+            round(runtime, Instant::now());
+        }
+        let (successor, mut successor_client) = peer(runtime);
+        runtime
+            .connect(successor, connect_packet(b"taken-over"))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.peers.contains_key(&releaser) && Instant::now() < deadline {
+            round(runtime, Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!runtime.peers.contains_key(&releaser), "the old transport closed");
+        release_the_room(runtime);
+        let frames = serve_frames(
+            runtime,
+            &mut [&mut successor_client],
+            Duration::from_secs(5),
+            |frames| frames[0].iter().any(|(kind, _)| *kind == 0x20),
+        );
+        let connack = frames[0].iter().find(|(kind, _)| *kind == 0x20);
+        assert_eq!(
+            connack.map(|(_, body)| body[..2].to_vec()),
+            Some(vec![1, 0]),
+            "the session is resumed: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        let state =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert_eq!(
+            state
+                .inbound
+                .get(&(session, InboundPacketId::new(7).unwrap())),
+            None,
+            "the takeover committed with the exchange at AwaitPubrel"
+        );
+    });
+}
