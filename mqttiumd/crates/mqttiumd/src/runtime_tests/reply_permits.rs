@@ -542,6 +542,8 @@ fn a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(mode
         assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
         let (wire, _wire_client) = connected(runtime, b"wire-peer");
         let (page, _will_client) = held_will_page(runtime);
+        // Held by the test, within the runtime: its read stays correlated.
+        runtime.held_results.push(page);
         runtime.force_result_slots = Some(refused_result);
         REFUSED.with(|r| r.set(true));
         let mut clients = Vec::new();
@@ -570,6 +572,12 @@ fn a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(mode
             runtime.persist_room(answer).free,
         );
         // The Will's page is taken up behind the sixteen opens.
+        let index = runtime
+            .held_results
+            .iter()
+            .position(|input| matches!(input, Input::WillPage { .. }))
+            .expect("the page the test holds");
+        let page = runtime.held_results.remove(index);
         runtime.inputs.push_back(page);
         round(runtime, Instant::now());
         let io = &runtime.peers[&wire].io;

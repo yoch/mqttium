@@ -2509,6 +2509,7 @@ impl Runtime<'_> {
     /// Tests.
     #[cfg(test)]
     pub(super) fn check_reservations(&self, at: &str) {
+        self.check_will_discovery(at);
         for resource in Reserved::ALL {
             for quota in self.reservations(resource) {
                 assert!(
@@ -2520,6 +2521,43 @@ impl Runtime<'_> {
                     quota.total
                 );
             }
+        }
+    }
+
+    /// The discovery of the Wills is one correlated read: while the owner
+    /// awaits the page of a read, exactly that read is outstanding, queued
+    /// in the box (`LoadWills`), in flight at the writer (`will_reads`) or
+    /// returned (its `WillPage` in a lane or held by a test), until its page
+    /// steps; while it awaits none, no read is queued or in flight (a page
+    /// of no read the owner awaits is discarded at its step). Tests.
+    #[cfg(test)]
+    fn check_will_discovery(&self, at: &str) {
+        let read = self.owner.will_read();
+        let reads: Vec<EffectId> = self
+            .owner
+            .outbox()
+            .pending()
+            .filter(|effect| matches!(effect.effect(), Effect::LoadWills { .. }))
+            .map(mqttiumd_core::contract::effects::OwnedEffect::id)
+            .chain(self.will_reads)
+            .collect();
+        let pages = self
+            .inputs
+            .all()
+            .chain(self.control_inputs.iter())
+            .chain(self.deferred_inputs.iter())
+            .chain(self.held_results.iter())
+            .filter(|input| matches!(input, Input::WillPage { effect, .. } if Some(*effect) == read))
+            .count();
+        match read {
+            Some(read) => assert!(
+                reads.iter().all(|id| *id == read) && reads.len() + pages == 1,
+                "{at}: Will discovery of {read:?}: reads {reads:?} queued or in flight, {pages} pages returned"
+            ),
+            None => assert!(
+                reads.is_empty(),
+                "{at}: Will reads {reads:?} queued or in flight, none awaited"
+            ),
         }
     }
 
