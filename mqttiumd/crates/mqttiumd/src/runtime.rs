@@ -2044,14 +2044,8 @@ impl Runtime<'_> {
     /// fallback (`tick_bound`). `idle`: the pass
     /// made no progress; `now` is its clock reading.
     pub(super) fn after_pass(&self, idle: bool, accepts_drained: bool, now: Instant) -> PassEnd {
-        if self.message_scan_left || self.session_scan_left {
-            return PassEnd::Again(Runnable::ScanLeft);
-        }
-        if !idle && !(accepts_drained && self.settled()) {
-            return PassEnd::Again(Runnable::Progress);
-        }
-        if self.untried_inputs() != 0 {
-            return PassEnd::Again(Runnable::Untried);
+        if let Some(runnable) = self.pass_runnable(idle, accepts_drained) {
+            return PassEnd::Again(runnable);
         }
         #[cfg(test)]
         self.check_peer_deadlines(now);
@@ -2073,6 +2067,22 @@ impl Runtime<'_> {
             Some(blocked) => PassEnd::WaitFor(blocked, until),
             None => PassEnd::WaitUntil(until),
         }
+    }
+
+    /// What ends a pass in another pass at once (`after_pass`), decided
+    /// without the wait's bound, which only a pass that waits needs.
+    #[inline]
+    pub(super) fn pass_runnable(&self, idle: bool, accepts_drained: bool) -> Option<Runnable> {
+        if self.message_scan_left || self.session_scan_left {
+            return Some(Runnable::ScanLeft);
+        }
+        if !idle && !(accepts_drained && self.settled()) {
+            return Some(Runnable::Progress);
+        }
+        if self.untried_inputs() != 0 {
+            return Some(Runnable::Untried);
+        }
+        None
     }
 
     /// The inputs of the core's lanes a pass would take: none of them may
