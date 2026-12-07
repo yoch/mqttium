@@ -1490,6 +1490,12 @@ struct Runtime<'a> {
     /// (`held_results`): the read stays outstanding in the owner.
     #[cfg(test)]
     hold_will_page: bool,
+    /// A test holds the answer of this connection's Will barrier back
+    /// (`held_barrier`) and applies it itself.
+    #[cfg(test)]
+    hold_barrier_of: Option<ConnectionGeneration>,
+    #[cfg(test)]
+    held_barrier: Option<ControlResponse>,
     #[cfg(test)]
     held_results: Vec<Input>,
     /// Test-only switch: the queued variant of the differential harness.
@@ -7847,6 +7853,14 @@ impl Runtime<'_> {
                     return Err(Failure::plain("writer_control_disconnected"));
                 }
             };
+            #[cfg(test)]
+            if let ControlResponse::WillBarrier { connection, .. } = &response
+                && self.hold_barrier_of == Some(*connection)
+            {
+                self.hold_barrier_of = None;
+                self.held_barrier = Some(response);
+                continue;
+            }
             self.apply_control_response(response)?;
         }
         #[cfg(test)]

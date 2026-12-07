@@ -330,6 +330,10 @@ fn with_runtime_at(
         #[cfg(test)]
         hold_will_page: false,
         #[cfg(test)]
+        hold_barrier_of: None,
+        #[cfg(test)]
+        held_barrier: None,
+        #[cfg(test)]
         force_result_slots: None,
         #[cfg(test)]
         force_work_capacity: None,
@@ -11133,6 +11137,10 @@ fn direct_runtime<'a>(
         #[cfg(test)]
         hold_will_page: false,
         #[cfg(test)]
+        hold_barrier_of: None,
+        #[cfg(test)]
+        held_barrier: None,
+        #[cfg(test)]
         force_result_slots: None,
         #[cfg(test)]
         force_work_capacity: None,
@@ -11581,6 +11589,10 @@ mod reply_permits;
 mod requested_release_wake;
 #[path = "runtime_tests/scalar_bound.rs"]
 mod scalar_bound;
+#[path = "runtime_tests/closing_record.rs"]
+mod closing_record;
+#[path = "runtime_tests/release_close.rs"]
+mod release_close;
 #[path = "runtime_tests/release_held.rs"]
 mod release_held;
 #[path = "runtime_tests/release_path.rs"]
