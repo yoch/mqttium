@@ -305,10 +305,16 @@
       "required_effects": [],
       "forbidden_effects": [
         "Persist",
-        "ArmDeadline",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
         "EmitPubcomp",
         "EmitPubcompNotFound",
-        "CloseConnection"
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
@@ -2155,9 +2161,16 @@
       "required_effects": [],
       "forbidden_effects": [
         "Persist",
-        "ArmDeadline",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
         "EmitPubcomp",
-        "EmitPubcompNotFound"
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
