@@ -2762,7 +2762,9 @@ impl Runtime<'_> {
             .chain(self.control_inputs.iter())
             .chain(self.deferred_inputs.iter())
             .chain(self.held_results.iter())
-            .filter(|input| matches!(input, Input::WillPage { effect, .. } if Some(*effect) == read))
+            .filter(
+                |input| matches!(input, Input::WillPage { effect, .. } if Some(*effect) == read),
+            )
             .count();
         match read {
             Some(read) => assert!(
@@ -4211,7 +4213,10 @@ impl Runtime<'_> {
         for queued in &self.deferred_releases {
             if let Input::Packet {
                 connection: queued_connection,
-                packet: InboundPacket::Pubrel { packet_id: queued_id },
+                packet:
+                    InboundPacket::Pubrel {
+                        packet_id: queued_id,
+                    },
                 ..
             } = queued
                 && *queued_connection == connection
