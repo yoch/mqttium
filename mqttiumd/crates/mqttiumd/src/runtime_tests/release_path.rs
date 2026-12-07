@@ -44,7 +44,10 @@ pub(super) fn has(frames: &[(u8, Vec<u8>)], kind: u8, id: u8) -> bool {
 /// Brings the reply room of business answers to one place and has a
 /// delivery's start answer, held back by the test, take it: a subscriber
 /// of `r` and a publisher, whose expiring publication is acknowledged.
-pub(super) fn hold_the_last_reply_place(runtime: &mut Runtime<'_>, mode: Mode) -> (TcpStream, TcpStream) {
+pub(super) fn hold_the_last_reply_place(
+    runtime: &mut Runtime<'_>,
+    mode: Mode,
+) -> (TcpStream, TcpStream) {
     let (_, subscriber) = super::page_admission::subscriber(
         runtime,
         b"room-subscriber",
@@ -159,7 +162,7 @@ fn a_pubrel_without_reply_room_passes_a_publication_waiting_for_its_slot(mode: M
                 .owner
                 .exchange(releaser_session, InboundPacketId::new(7).unwrap())
                 .map(|(_, phase)| phase),
-            Some(ExchangePhase::AwaitPubrel),
+            Some(ExchangePhase::ReleaseRequested),
             "{mode:?}: the PUBREL waits for room"
         );
         // Only the room is released.
@@ -370,7 +373,7 @@ fn a_repeated_pubrel_waiting_for_room_is_absorbed(mode: Mode) {
             round(runtime, Instant::now());
         }
         assert_eq!(
-            runtime.deferred_releases.len(),
+            runtime.owner.releases_requested(),
             1,
             "{mode:?}: {}",
             runtime.rest_report()
