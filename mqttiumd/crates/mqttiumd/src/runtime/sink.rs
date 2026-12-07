@@ -24,7 +24,10 @@ impl Sink<'_, '_> {
         } else {
             page_quota(self.limits.in_flight)
         };
-        let pending = self.inflight.len() + pages + usize::from(self.will_reads.is_some());
+        let pending = self.inflight.len()
+            + pages
+            + super::reply_storage_taken()
+            + usize::from(self.will_reads.is_some());
         if self.inputs.total() + pending < WRITER_INPUTS {
             return true;
         }
