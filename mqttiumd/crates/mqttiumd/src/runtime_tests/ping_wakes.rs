@@ -240,11 +240,12 @@ fn ping_wakes_single_owner() {
     check(&tally);
 }
 
-/// What every census must show.
+/// What every census must show: no wake-up of the idle shrink that finds
+/// nothing due.
 fn check(tally: &Tally) {
-    let (shrink_timeouts, _) = tally.idle_shrink_timeouts();
-    assert!(
-        shrink_timeouts <= u64::from(PINGS) * 2,
-        "more idle shrink wake-ups than two per ping"
+    let (_, nothing) = tally.idle_shrink_timeouts();
+    assert_eq!(
+        nothing, 0,
+        "idle shrink wake-ups that found nothing due, over {PINGS} pings"
     );
 }
