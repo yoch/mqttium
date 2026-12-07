@@ -408,6 +408,9 @@ pub(crate) struct ReactorScratch {
     pub(crate) write_batch: Vec<Write>,
     pub(crate) coalesce_bytes: Vec<u8>,
     pub(crate) reports_batch: Vec<Report>,
+    /// The record a TLS transport sealed, before its first write: at most
+    /// one record (`tls::Next::Sealed`).
+    pub(crate) ciphertext: Vec<u8>,
 }
 
 impl ReactorScratch {
@@ -418,6 +421,7 @@ impl ReactorScratch {
             write_batch: Vec::with_capacity(MAX_COALESCE_FRAMES),
             coalesce_bytes: Vec::with_capacity(COALESCE_BYTES),
             reports_batch: Vec::with_capacity(BURST),
+            ciphertext: Vec::new(),
         }
     }
 }

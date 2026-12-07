@@ -237,11 +237,61 @@ impl Encoded {
     }
 }
 
+/// Seals one frame into `ciphertext`, which it clears first.
+/// What `Task::next_write` made of the output lane.
+enum Next {
+    /// No frame; whether the attempt advanced anything all the same.
+    Idle(bool),
+    /// A frame with message expiry or beyond one record, sealed and boxed
+    /// with its write budget.
+    Boxed(Box<Encoded>),
+    /// One record in `ReactorScratch::ciphertext` sealing the frames left
+    /// in `ReactorScratch::write_batch`: one frame without message expiry,
+    /// or a coalesced batch. Boxed only if its first write does not take it
+    /// whole (`Task::write_sealed`).
+    Sealed,
+}
+
+/// The frames of a record sealed into the scratch that its first write did
+/// not take whole, boxed with what remains and the write budget, which
+/// starts at that attempt.
+#[cold]
+#[inline(never)]
+fn spill(scratch: &mut ReactorScratch, offset: usize) -> Box<Encoded> {
+    let (frame, batch) = if scratch.write_batch.len() == 1 {
+        (scratch.write_batch.pop().expect("len == 1"), Vec::new())
+    } else {
+        let batch = scratch
+            .write_batch
+            .drain(..)
+            .map(|f| (f.correlation, f.report, f.total_len()))
+            .collect();
+        let frame = Write {
+            correlation: None,
+            bytes: FrameBytes::empty(),
+            payload: None,
+            expiry: None,
+            report: WriteReport::None,
+        };
+        (frame, batch)
+    };
+    Box::new(Encoded {
+        frame,
+        batch,
+        ciphertext: std::mem::take(&mut scratch.ciphertext),
+        offset,
+        deadline: Instant::now() + WRITE_TIMEOUT,
+        #[cfg(feature = "test-hooks")]
+        fragment: false,
+    })
+}
+
 fn frame_ciphertext(
     tls: &mut ServerConnection,
     header: &[u8],
     payload: Option<&[u8]>,
-) -> Result<Vec<u8>, &'static str> {
+    ciphertext: &mut Vec<u8>,
+) -> Result<(), &'static str> {
     let payload = payload.unwrap_or(&[]);
     let total = header
         .len()
@@ -251,7 +301,7 @@ fn frame_ciphertext(
         return Err("tls_application_boundary");
     }
     let expected = total + total.div_ceil(RECORD_BODY) * RECORD_OVERHEAD;
-    let mut ciphertext = Vec::new();
+    ciphertext.clear();
     ciphertext
         .try_reserve_exact(expected)
         .map_err(|_| "allocation_failed")?;
@@ -299,7 +349,7 @@ fn frame_ciphertext(
         }
     }
     let mut sink = BoundedCiphertext {
-        bytes: &mut ciphertext,
+        bytes: ciphertext,
         limit: expected,
     };
     // The default Write::write_vectored accepts only its first nonempty
@@ -319,7 +369,7 @@ fn frame_ciphertext(
     if tls.wants_write() || ciphertext.len() != expected {
         return Err("tls_application_boundary");
     }
-    Ok(ciphertext)
+    Ok(())
 }
 
 /// Cap the extraction sink even if the upstream representation changes.
@@ -574,12 +624,8 @@ impl Task {
         })
     }
 
-    /// The next frame, sealed. The flag says whether the attempt advanced
-    /// anything although no frame came out of it.
-    fn next_write(
-        &mut self,
-        scratch: &mut ReactorScratch,
-    ) -> Result<(Option<Box<Encoded>>, bool), &'static str> {
+    /// The next frame, sealed.
+    fn next_write(&mut self, scratch: &mut ReactorScratch) -> Result<Next, &'static str> {
         // Empty plaintext flushes a queued peer KeyUpdate response into the
         // control lane without creating an application record.
         let _ = self
@@ -588,10 +634,10 @@ impl Task {
             .write(&[])
             .map_err(|_| "tls_control_encode")?;
         if self.state.wants_write() {
-            return Ok((None, self.flush_control()? != Flush::Sent(0)));
+            return Ok(Next::Idle(self.flush_control()? != Flush::Sent(0)));
         }
         if self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty()) {
-            return Ok((None, false));
+            return Ok(Next::Idle(false));
         }
         self.core
             .pop_outgoing_batch(
@@ -602,14 +648,47 @@ impl Task {
             )
             .map_err(|()| "output_producer_closed")?;
         if scratch.write_batch.is_empty() {
-            return Ok((None, false));
+            return Ok(Next::Idle(false));
+        }
+        // A coalesced batch, or one frame without expiry within one record:
+        // sealed into the scratch, with no box and no clock reading unless
+        // its first write leaves some of it (`write_sealed`).
+        if scratch.write_batch.len() > 1
+            || (scratch.write_batch[0].expiry.is_none()
+                && scratch.write_batch[0].total_len() <= RECORD_BODY)
+        {
+            let sealed = if let [frame] = scratch.write_batch.as_slice() {
+                frame_ciphertext(
+                    &mut self.state,
+                    &frame.bytes,
+                    frame.payload.as_ref().map(SharedBytes::as_slice),
+                    &mut scratch.ciphertext,
+                )
+            } else {
+                scratch.coalesce_bytes.clear();
+                for f in &scratch.write_batch {
+                    f.append_to_vec(&mut scratch.coalesce_bytes);
+                }
+                frame_ciphertext(
+                    &mut self.state,
+                    &scratch.coalesce_bytes,
+                    None,
+                    &mut scratch.ciphertext,
+                )
+            };
+            if let Err(code) = sealed {
+                self.machine
+                    .unsealed
+                    .extend(scratch.write_batch.drain(..).map(|f| f.correlation));
+                return Err(code);
+            }
+            return Ok(Next::Sealed);
         }
         #[cfg(feature = "test-hooks")]
         let mut deadline = Instant::now() + WRITE_TIMEOUT;
         #[cfg(not(feature = "test-hooks"))]
         let deadline = Instant::now() + WRITE_TIMEOUT;
-        let mut batch = Vec::new();
-        let (frame, ciphertext) = if scratch.write_batch.len() == 1 {
+        let (frame, ciphertext) = {
             let mut frame = scratch.write_batch.pop().expect("len == 1");
             if let Some(expiry) = frame.expiry.as_deref().copied() {
                 match prepare_expiry(&mut frame.bytes, expiry, self.clock.as_ref()) {
@@ -621,7 +700,7 @@ impl Task {
                                 correlation: frame.correlation,
                                 reason,
                             }));
-                        return Ok((None, true));
+                        return Ok(Next::Idle(true));
                     }
                     Err(WriteFailure::Failed(code)) => {
                         self.machine.unsealed.push(frame.correlation);
@@ -629,41 +708,16 @@ impl Task {
                     }
                 }
             }
-            let ciphertext = match frame_ciphertext(
+            let mut ciphertext = Vec::new();
+            if let Err(code) = frame_ciphertext(
                 &mut self.state,
                 &frame.bytes,
                 frame.payload.as_ref().map(SharedBytes::as_slice),
+                &mut ciphertext,
             ) {
-                Ok(ciphertext) => ciphertext,
-                Err(code) => {
-                    self.machine.unsealed.push(frame.correlation);
-                    return Err(code);
-                }
-            };
-            (frame, ciphertext)
-        } else {
-            scratch.coalesce_bytes.clear();
-            for f in scratch.write_batch.drain(..) {
-                batch.push((f.correlation, f.report, f.total_len()));
-                f.append_to_vec(&mut scratch.coalesce_bytes);
+                self.machine.unsealed.push(frame.correlation);
+                return Err(code);
             }
-            let ciphertext = match frame_ciphertext(&mut self.state, &scratch.coalesce_bytes, None)
-            {
-                Ok(ciphertext) => ciphertext,
-                Err(code) => {
-                    self.machine
-                        .unsealed
-                        .extend(batch.into_iter().map(|(c, _, _)| c));
-                    return Err(code);
-                }
-            };
-            let frame = Write {
-                correlation: None,
-                bytes: FrameBytes::empty(),
-                payload: None,
-                expiry: None,
-                report: WriteReport::None,
-            };
             (frame, ciphertext)
         };
         #[cfg(feature = "test-hooks")]
@@ -688,18 +742,57 @@ impl Task {
                 deadline = Instant::now() + WRITE_TIMEOUT;
             }
         }
-        Ok((
-            Some(Box::new(Encoded {
-                frame,
-                batch,
-                ciphertext,
-                offset: 0,
-                deadline,
-                #[cfg(feature = "test-hooks")]
-                fragment,
-            })),
-            true,
-        ))
+        Ok(Next::Boxed(Box::new(Encoded {
+            frame,
+            batch: Vec::new(),
+            ciphertext,
+            offset: 0,
+            deadline,
+            #[cfg(feature = "test-hooks")]
+            fragment,
+        })))
+    }
+
+    /// The first write of a record sealed into the scratch (`Next::Sealed`).
+    /// Taken whole, it completes its frames: nothing was boxed and the clock
+    /// was not read. Otherwise its frames are boxed with what remains
+    /// (`spill`) and their write budget starts now, as for a frame that
+    /// was boxed when sealed; the outcome is the same as that frame's
+    /// first attempt (`output_turn`).
+    fn write_sealed(
+        &mut self,
+        output: &mut Option<Box<Encoded>>,
+        scratch: &mut ReactorScratch,
+    ) -> Result<bool, &'static str> {
+        let count = match self.core.send_bytes(&scratch.ciphertext, &[]) {
+            Ok(count) if count == scratch.ciphertext.len() => {
+                for f in scratch.write_batch.drain(..) {
+                    super::Task::push_completion(
+                        &mut scratch.reports_batch,
+                        f.correlation,
+                        f.report,
+                        f.total_len(),
+                    );
+                }
+                return Ok(true);
+            }
+            Ok(0) => {
+                *output = Some(spill(scratch, 0));
+                return Err("tls_write_zero");
+            }
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
+            Err(error) if retryable(&error) => {
+                *output = Some(spill(scratch, 0));
+                return Ok(false);
+            }
+            Err(_) => {
+                *output = Some(spill(scratch, 0));
+                return Err("tls_write_io");
+            }
+        };
+        *output = Some(spill(scratch, count));
+        Ok(true)
     }
 
     /// One attempt at the output: the control records, or the next
@@ -715,10 +808,10 @@ impl Task {
             return Err("cancelled");
         }
         if output.is_none() {
-            let (next, advanced) = self.next_write(scratch)?;
-            *output = next;
-            if output.is_none() {
-                return Ok(advanced);
+            match self.next_write(scratch)? {
+                Next::Idle(advanced) => return Ok(advanced),
+                Next::Boxed(next) => *output = Some(next),
+                Next::Sealed => return self.write_sealed(output, scratch),
             }
         }
         let Some(encoded) = output.as_mut() else {
