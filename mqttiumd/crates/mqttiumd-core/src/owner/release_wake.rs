@@ -498,3 +498,112 @@ fn a_publish_of_a_requested_identifier_waits_behind_a_pending_control_then_close
     assert_eq!(kinds(&applied(&mut owner, publish(3, 2))), ["CloseConnection"]);
     assert_eq!(phase(&owner, 3), Some(ExchangePhase::ReleaseRequested));
 }
+
+// Late admission results are judged against the terminal history the owner
+// retains for the operation they name before anything else: a stale
+// identity does not make a contradiction harmless.
+
+/// An admission's answer: its effect, its operation and the facts of its
+/// commit.
+type Admission = (EffectId, OperationId, CommitFacts);
+
+/// The identifier 5 refused once, then reused: the second admission is
+/// committed and, at `at`, its PUBREL recorded (ReleaseRequested), its
+/// release submitted (ReleasePending), or not yet received (AwaitPubrel).
+fn reused(at: ExchangePhase) -> (Owner, Admission, Admission) {
+    let mut owner = resumed_with(64, 0);
+    let effects = applied(&mut owner, publish(5, 1));
+    let first = admission(&effects, 5);
+    let refused = applied(
+        &mut owner,
+        Input::StoreResult {
+            effect: first.0,
+            operation: first.1,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                RejectReason::CapacityExceeded(Resource::PayloadBytes),
+            )),
+        },
+    );
+    assert_eq!(kinds(&refused), ["PUBREC"], "a refusing PUBREC");
+    assert_eq!(phase(&owner, 5), None, "the refused exchange ended");
+    let effects = applied(&mut owner, publish(5, 2));
+    let second = admission(&effects, 5);
+    assert_eq!(kinds(&admit(&mut owner, &effects, 5)), ["PUBREC"]);
+    match at {
+        ExchangePhase::AwaitPubrel => {}
+        ExchangePhase::ReleaseRequested => {
+            owner.set_reply_room(ReplyRoom { free: 0 });
+            assert!(applied(&mut owner, pubrel(5, 3)).is_empty());
+            owner.set_reply_room(ReplyRoom::UNBOUNDED);
+        }
+        ExchangePhase::ReleasePending => {
+            assert_eq!(
+                kinds(&applied(&mut owner, pubrel(5, 3))),
+                ["ReleaseInbound", "ArmDeadline"]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(phase(&owner, 5), Some(at));
+    (owner, first, second)
+}
+
+fn late(owner: &mut Owner, answer: &Admission, outcome: StoreOutcome) -> StepOutcome {
+    owner.step_checked(
+        Input::StoreResult {
+            effect: answer.0,
+            operation: answer.1,
+            reply: StoreReply::Outcome(outcome),
+        },
+        WHOLE,
+    )
+}
+
+/// The first admission of a reused identifier was refused for good and its
+/// history is retained; the second was committed and its release requested.
+/// A late refusal of the first, as it ended, is absorbed; a late commit of
+/// the first, with its actual effect and facts, contradicts its history and
+/// is a fault, stale as its identity is. A repeated commit of the second is
+/// absorbed when its facts agree and a fault when they differ. AwaitPubrel
+/// and ReleasePending, the neighbouring states, judge the same way.
+#[test]
+fn a_late_admission_result_is_judged_against_the_history_it_names() {
+    let contradiction = |operation| StepOutcome::Fatal(CoreFault::ContradictoryOutcome { operation });
+    for at in [
+        ExchangePhase::ReleaseRequested,
+        ExchangePhase::AwaitPubrel,
+        ExchangePhase::ReleasePending,
+    ] {
+        let (mut owner, first, second) = reused(at);
+        let refused = StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(
+            Resource::PayloadBytes,
+        ));
+        let outcome = late(&mut owner, &first, refused);
+        assert!(matches!(outcome, StepOutcome::Applied { .. }), "{at:?}: {outcome:?}");
+        assert!(super::release_requested::taken(&mut owner).is_empty(), "{at:?}");
+        let outcome = late(&mut owner, &second, StoreOutcome::Committed(second.2));
+        assert!(matches!(outcome, StepOutcome::Applied { .. }), "{at:?}: {outcome:?}");
+        assert!(super::release_requested::taken(&mut owner).is_empty(), "{at:?}");
+        assert_eq!(phase(&owner, 5), Some(at));
+
+        let (mut owner, first, _) = reused(at);
+        let outcome = late(&mut owner, &first, StoreOutcome::Committed(first.2));
+        assert_eq!(outcome, contradiction(first.1), "{at:?}: the first's commit");
+
+        let (mut owner, _, second) = reused(at);
+        let CommitFacts::PublicationAdmitted { exchange, .. } = second.2 else {
+            panic!("an admission")
+        };
+        let other = CommitFacts::PublicationAdmitted {
+            publication: PublicationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(2),
+                LogicalOwnerId::new(0),
+                PublicationSeq::new(999),
+            ),
+            exchange,
+        };
+        let outcome = late(&mut owner, &second, StoreOutcome::Committed(other));
+        assert_eq!(outcome, contradiction(second.1), "{at:?}: other facts");
+    }
+}
