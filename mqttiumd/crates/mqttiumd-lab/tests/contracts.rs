@@ -913,6 +913,163 @@ fn the_publish_gate_precedes_every_publish_row() {
     );
 }
 
+/// The states that follow a committed admission: ReleaseRequested and its
+/// two neighbours.
+const FOLLOWING: [&str; 3] = ["ReleaseRequested", "AwaitPubrel", "ReleasePending"];
+
+/// Record 0074, as amended (ADR 0001): a late result is first judged by
+/// the effect it answers. One that answers no effect the owner retains for
+/// the operation it names (a resolution no longer retained) is absorbed,
+/// whatever it reports: a refusal naming the admission of the exchange,
+/// known committed, on such an effect is reachable and absorbed at
+/// ReleaseRequested and in its neighbouring states, and so is a late result
+/// of an older release. At ReleasePending, the release the exchange waits
+/// for is judged the same way.
+#[test]
+fn a_late_result_answering_no_retained_effect_is_absorbed() {
+    let (_, registry) = p1();
+    for state in FOLLOWING {
+        // The consistent history first: the registry called this point
+        // unreachable at ReleaseRequested.
+        for history in ["consistent", "contradictory"] {
+            for identity in ["current", "stale"] {
+                for outcome in ["rejected_certain", "committed", "unknown", "retired"] {
+                    let rule = covering(
+                        &registry,
+                        "inbound_qos2",
+                        state,
+                        "AdmissionResult",
+                        &[
+                            ("identity", identity),
+                            ("outcome", outcome),
+                            ("correlation", "unanswered"),
+                            ("history", history),
+                        ],
+                    );
+                    let context = format!("{state} {identity} {outcome} {history}: {}", rule["id"]);
+                    assert_eq!(rule["disposition"], "IGNORE_STALE", "{context}");
+                    assert_eq!(rule["next_state_class"], state, "{context}");
+                    assert_eq!(
+                        names_of(&rule["required_effects"]),
+                        Vec::<&str>::new(),
+                        "{context}"
+                    );
+                }
+            }
+            let identities: &[&str] = if state == "ReleasePending" {
+                &["stale", "current"]
+            } else {
+                &["stale"]
+            };
+            for identity in identities {
+                let rule = covering(
+                    &registry,
+                    "inbound_qos2",
+                    state,
+                    "ReleaseResult",
+                    &[
+                        ("identity", identity),
+                        ("outcome", "committed"),
+                        ("correlation", "unanswered"),
+                        ("history", history),
+                    ],
+                );
+                let context = format!("{state} {identity} {history}: {}", rule["id"]);
+                assert_eq!(rule["disposition"], "IGNORE_STALE", "{context}");
+                assert_eq!(
+                    names_of(&rule["required_effects"]),
+                    Vec::<&str>::new(),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// Record 0074, as amended (DEM-010): a late result that answers a retained
+/// effect of the operation it names and contradicts what the owner retains
+/// of it is a fault, whatever its identity: a refusal of the release of an
+/// earlier exchange of the identifier, whose committed history is retained,
+/// faults at ReleaseRequested and in its neighbouring states; so does a
+/// commit of an admission refused for good, or one whose facts differ.
+#[test]
+fn a_late_result_contradicting_a_retained_history_faults_whatever_its_identity() {
+    let (catalog, registry) = p1();
+    for state in FOLLOWING {
+        for (event, identities) in [
+            ("ReleaseResult", &["stale"][..]),
+            ("AdmissionResult", &["stale", "current"][..]),
+        ] {
+            for identity in identities {
+                for outcome in ["rejected_certain", "committed"] {
+                    let rule = covering(
+                        &registry,
+                        "inbound_qos2",
+                        state,
+                        event,
+                        &[
+                            ("identity", identity),
+                            ("outcome", outcome),
+                            ("correlation", "answered"),
+                            ("history", "contradictory"),
+                        ],
+                    );
+                    let context = format!("{state} {event} {identity} {outcome}: {}", rule["id"]);
+                    assert_eq!(rule["disposition"], "FAULT", "{context}");
+                    let forbidden = names_of(&rule["forbidden_effects"]);
+                    for effect in ["Persist", "EmitPubrec", "EmitPubrecRefusal", "EmitPubcomp"] {
+                        assert!(forbidden.contains(&effect), "{context}: {effect}");
+                    }
+                }
+            }
+        }
+    }
+    // A consistent answer on a retained effect is absorbed; a refusal of
+    // the committed admission of the exchange on a retained effect is never
+    // consistent.
+    for state in FOLLOWING {
+        let rule = covering(
+            &registry,
+            "inbound_qos2",
+            state,
+            "ReleaseResult",
+            &[
+                ("identity", "stale"),
+                ("outcome", "committed"),
+                ("correlation", "answered"),
+                ("history", "consistent"),
+            ],
+        );
+        assert_eq!(rule["disposition"], "IGNORE_STALE", "{state}");
+        let rule = covering(
+            &registry,
+            "inbound_qos2",
+            state,
+            "AdmissionResult",
+            &[
+                ("identity", "current"),
+                ("outcome", "rejected_certain"),
+                ("correlation", "answered"),
+                ("history", "consistent"),
+            ],
+        );
+        assert_eq!(rule["disposition"], "UNREACHABLE", "{state}");
+    }
+    for event in ["AdmissionResult", "ReleaseResult"] {
+        let dimensions = catalog["event_classes"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .find(|item| item["name"] == event)
+            .map(|item| names_of(&item["guard_dimensions"]))
+            .expect("the event");
+        assert!(
+            dimensions.contains(&"correlation") && dimensions.contains(&"history"),
+            "{event}: {dimensions:?}"
+        );
+    }
+}
+
 /// Record 0074, as amended (DEM-010): a late admission result is judged
 /// against the terminal history the owner retains for the operation it
 /// names before anything else. A stale identity does not make a

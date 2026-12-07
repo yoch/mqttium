@@ -12,7 +12,11 @@ use alloc::vec::Vec;
 
 /// Commits the admission among `effects`, the `Persist` of `raw`'s
 /// PUBLISH, with the facts its recipe names.
-fn admit(owner: &mut Owner, effects: &[(EffectId, Effect)], raw: u16) -> Vec<(EffectId, Effect)> {
+pub(super) fn admit(
+    owner: &mut Owner,
+    effects: &[(EffectId, Effect)],
+    raw: u16,
+) -> Vec<(EffectId, Effect)> {
     let (effect, operation, facts) = admission(effects, raw);
     applied(
         owner,
@@ -26,7 +30,10 @@ fn admit(owner: &mut Owner, effects: &[(EffectId, Effect)], raw: u16) -> Vec<(Ef
 
 /// The admission among `effects` for `raw`: its effect, its operation and
 /// the facts of its commit.
-fn admission(effects: &[(EffectId, Effect)], raw: u16) -> (EffectId, OperationId, CommitFacts) {
+pub(super) fn admission(
+    effects: &[(EffectId, Effect)],
+    raw: u16,
+) -> (EffectId, OperationId, CommitFacts) {
     effects
         .iter()
         .find_map(|(effect, taken)| match taken {
@@ -514,7 +521,7 @@ fn a_publish_of_a_requested_identifier_waits_behind_a_pending_control_then_close
 
 /// An admission's answer: its effect, its operation and the facts of its
 /// commit.
-type Admission = (EffectId, OperationId, CommitFacts);
+pub(super) type Admission = (EffectId, OperationId, CommitFacts);
 
 /// The identifier 5 refused once, then reused: the second admission is
 /// committed and, at `at`, its PUBREL recorded (ReleaseRequested), its
@@ -557,7 +564,7 @@ fn reused(at: ExchangePhase) -> (Owner, Admission, Admission) {
     (owner, first, second)
 }
 
-fn late(owner: &mut Owner, answer: &Admission, outcome: StoreOutcome) -> StepOutcome {
+pub(super) fn late(owner: &mut Owner, answer: &Admission, outcome: StoreOutcome) -> StepOutcome {
     owner.step_checked(
         Input::StoreResult {
             effect: answer.0,
