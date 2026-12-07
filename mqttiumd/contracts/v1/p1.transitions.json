@@ -470,6 +470,12 @@
       "guard_partition": {
         "outcome": [
           "unknown"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -501,6 +507,12 @@
         ],
         "outcome": [
           "committed"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ],
         "effect_capacity": [
           "sufficient"
@@ -537,6 +549,12 @@
         ],
         "outcome": [
           "committed"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ],
         "effect_capacity": [
           "insufficient"
@@ -1643,6 +1661,12 @@
       "guard_partition": {
         "identity": [
           "stale"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -1668,7 +1692,82 @@
         "MU-04",
         "MU-17"
       ],
-      "justification": "ARC-011: the late result of the release of an earlier exchange does not touch the exchange that reuses its Packet Identifier."
+      "justification": "ARC-011: the late result of the release of an earlier exchange of the identifier that answers one of its retained effects and agrees with the history the owner retains of it, or whose history is no longer retained, does not touch the exchange that reuses the identifier."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.release_result.contradiction",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "stale"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "contradictory"
+        ]
+      },
+      "disposition": "FAULT",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a late result of the release of an earlier exchange of the identifier, whose committed history the owner still retains, that answers one of its retained effects and contradicts that history (a refusal, a commit whose facts differ) is an internal fault, with a stop and a diagnostic: a stale identity does not make it harmless."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.release_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "stale"
+        ],
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a release result that answers no effect the owner retains for the operation it names is absorbed, whatever it reports."
     },
     {
       "id": "inbound_qos2.await_pubrel.release_result.current",
@@ -1710,6 +1809,12 @@
         "outcome": [
           "committed",
           "retired"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -1746,6 +1851,12 @@
         ],
         "outcome": [
           "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -1766,7 +1877,8 @@
       ],
       "mutations": [
         "MU-04"
-      ]
+      ],
+      "justification": "ARC-011: a late refusal of an older admission of the identifier that answers one of its retained effects and agrees with what the owner retains of it, or whose history is no longer retained, does not touch the exchange that reuses the identifier."
     },
     {
       "id": "inbound_qos2.await_pubrel.admission_result.contradiction",
@@ -1774,11 +1886,11 @@
       "state_class": "AwaitPubrel",
       "event_class": "AdmissionResult",
       "guard_partition": {
-        "identity": [
-          "current"
+        "correlation": [
+          "answered"
         ],
-        "outcome": [
-          "rejected_certain"
+        "history": [
+          "contradictory"
         ]
       },
       "disposition": "FAULT",
@@ -1795,9 +1907,86 @@
       "requirements": [
         "DEM-010"
       ],
-      "witnesses": [],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a result that answers a retained effect of the operation it names and contradicts the terminal history the owner retains of it (a refusal of the committed admission of the exchange, a commit of an admission refused for good whose identifier was reused since, a repeated commit whose facts differ) is an internal fault, with a stop and a diagnostic, whatever its identity."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.admission_result.rejected_current",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-10"
+      ],
       "mutations": [],
-      "justification": "DEM-010: two contradictory terminal results for one recipe are an internal fault, with a stop and a diagnostic."
+      "justification": "The admission of the exchange is known committed and its history is retained with the exchange: a refusal of it that answers one of its retained effects always contradicts that history (inbound_qos2.await_pubrel.admission_result.contradiction); on any other effect it is absorbed (inbound_qos2.await_pubrel.admission_result.unanswered)."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.admission_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a result that answers no effect the owner retains for the operation it names (a resolution no longer retained, an effect of something else) is absorbed before anything else, whatever its identity, outcome and history: a late refusal of the admission of the exchange, known committed, on a resolution the owner no longer retains is absorbed, not a contradiction."
     },
     {
       "id": "inbound_qos2.release_pending.publish.close",
@@ -1944,6 +2133,12 @@
           "committed",
           "unknown",
           "retired"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -1981,6 +2176,12 @@
         ],
         "outcome": [
           "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -2003,7 +2204,8 @@
       ],
       "mutations": [
         "MU-04"
-      ]
+      ],
+      "justification": "ARC-011: a late refusal of an older admission of the identifier that answers one of its retained effects and agrees with what the owner retains of it, or whose history is no longer retained, does not touch the exchange that reuses the identifier."
     },
     {
       "id": "inbound_qos2.release_pending.admission_result.contradiction",
@@ -2011,11 +2213,11 @@
       "state_class": "ReleasePending",
       "event_class": "AdmissionResult",
       "guard_partition": {
-        "identity": [
-          "current"
+        "correlation": [
+          "answered"
         ],
-        "outcome": [
-          "rejected_certain"
+        "history": [
+          "contradictory"
         ]
       },
       "disposition": "FAULT",
@@ -2032,9 +2234,86 @@
       "requirements": [
         "DEM-010"
       ],
-      "witnesses": [],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a result that answers a retained effect of the operation it names and contradicts the terminal history the owner retains of it (a refusal of the committed admission of the exchange, a commit of an admission refused for good whose identifier was reused since, a repeated commit whose facts differ) is an internal fault, with a stop and a diagnostic, whatever its identity."
+    },
+    {
+      "id": "inbound_qos2.release_pending.admission_result.rejected_current",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-10"
+      ],
       "mutations": [],
-      "justification": "DEM-010: two contradictory terminal results for one recipe are an internal fault, with a stop and a diagnostic."
+      "justification": "The admission of the exchange is known committed and its history is retained with the exchange: a refusal of it that answers one of its retained effects always contradicts that history (inbound_qos2.release_pending.admission_result.contradiction); on any other effect it is absorbed (inbound_qos2.release_pending.admission_result.unanswered)."
+    },
+    {
+      "id": "inbound_qos2.release_pending.admission_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a result that answers no effect the owner retains for the operation it names (a resolution no longer retained, an effect of something else) is absorbed before anything else, whatever its identity, outcome and history: a late refusal of the admission of the exchange, known committed, on a resolution the owner no longer retains is absorbed, not a contradiction."
     },
     {
       "id": "inbound_qos2.release_pending.rejected.prepare_again",
@@ -2047,6 +2326,12 @@
         ],
         "outcome": [
           "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ],
         "refusal": [
           "fenced"
@@ -2094,6 +2379,12 @@
         "outcome": [
           "rejected_certain"
         ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
         "refusal": [
           "fenced"
         ],
@@ -2132,6 +2423,12 @@
         "outcome": [
           "rejected_certain"
         ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
         "refusal": [
           "definitive"
         ]
@@ -2168,6 +2465,12 @@
         ],
         "outcome": [
           "unknown"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "TRANSITION",
@@ -2206,6 +2509,12 @@
         ],
         "outcome": [
           "retired"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "UNREACHABLE",
@@ -2237,6 +2546,12 @@
       "guard_partition": {
         "identity": [
           "stale"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -2262,7 +2577,76 @@
         "MU-04",
         "MU-17"
       ],
-      "justification": "ARC-011: the late result of an older release does not end the exchange that waits for its own."
+      "justification": "ARC-011: the late result of the release of an earlier exchange of the identifier that answers one of its retained effects and agrees with the history the owner retains of it, or whose history is no longer retained, does not touch the exchange that reuses the identifier."
+    },
+    {
+      "id": "inbound_qos2.release_pending.release_result.contradiction",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "contradictory"
+        ]
+      },
+      "disposition": "FAULT",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a late result of the release of an earlier exchange of the identifier, whose committed history the owner still retains, that answers one of its retained effects and contradicts that history (a refusal, a commit whose facts differ) is an internal fault, with a stop and a diagnostic: a stale identity does not make it harmless. The release the exchange waits for is judged the same way: a commit whose facts differ from those its recipe names, or a commit of a fenced release the owner kept refused for its reissue, is a fault."
+    },
+    {
+      "id": "inbound_qos2.release_pending.release_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a release result that answers no effect the owner retains for the operation it names is absorbed, whatever it reports. An answer to a resolution of the release the exchange waits for that the owner no longer retains changes nothing: the next resolution answers again."
     },
     {
       "id": "inbound_qos2.release_requested.publish.close",
@@ -2413,6 +2797,9 @@
       "state_class": "ReleaseRequested",
       "event_class": "AdmissionResult",
       "guard_partition": {
+        "correlation": [
+          "answered"
+        ],
         "history": [
           "contradictory"
         ]
@@ -2438,7 +2825,7 @@
       "mutations": [
         "DEM-MU-05"
       ],
-      "justification": "DEM-010: the terminal history the owner retains for the operation a result names is judged first, whatever the identity: a late result that contradicts it (a commit of an admission refused for good, whose identifier was reused since; a repeated commit whose facts differ) is an internal fault, with a stop and a diagnostic. A stale identity does not make it harmless."
+      "justification": "DEM-010: a result that answers a retained effect of the operation it names and contradicts the terminal history the owner retains of it (a refusal of the committed admission of the exchange, a commit of an admission refused for good whose identifier was reused since, a repeated commit whose facts differ) is an internal fault, with a stop and a diagnostic, whatever its identity."
     },
     {
       "id": "inbound_qos2.release_requested.admission_result.repeat",
@@ -2453,6 +2840,9 @@
           "committed",
           "unknown",
           "retired"
+        ],
+        "correlation": [
+          "answered"
         ],
         "history": [
           "consistent"
@@ -2494,6 +2884,9 @@
         "outcome": [
           "rejected_certain"
         ],
+        "correlation": [
+          "answered"
+        ],
         "history": [
           "consistent"
         ]
@@ -2516,7 +2909,7 @@
         "P1-10"
       ],
       "mutations": [],
-      "justification": "The admission of the exchange is known committed and its history is retained with the exchange: a refusal of it always contradicts that history (inbound_qos2.release_requested.admission_result.contradiction)."
+      "justification": "The admission of the exchange is known committed and its history is retained with the exchange: a refusal of it that answers one of its retained effects always contradicts that history (inbound_qos2.release_requested.admission_result.contradiction); on any other effect it is absorbed (inbound_qos2.release_requested.admission_result.unanswered)."
     },
     {
       "id": "inbound_qos2.release_requested.admission_result.stale",
@@ -2526,6 +2919,9 @@
       "guard_partition": {
         "identity": [
           "stale"
+        ],
+        "correlation": [
+          "answered"
         ],
         "history": [
           "consistent"
@@ -2552,7 +2948,40 @@
       "mutations": [
         "MU-04"
       ],
-      "justification": "ARC-011: a late result of an older operation of the identifier that agrees with what the owner retains of it, or whose history is no longer retained, does not touch the requested release."
+      "justification": "ARC-011: a late result of an older operation of the identifier that answers one of its retained effects and agrees with what the owner retains of it, or whose history is no longer retained, does not touch the requested release."
+    },
+    {
+      "id": "inbound_qos2.release_requested.admission_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a result that answers no effect the owner retains for the operation it names (a resolution no longer retained, an effect of something else) is absorbed before anything else, whatever its identity, outcome and history: a late refusal of the admission of the exchange, known committed, on a resolution the owner no longer retains is absorbed, not a contradiction."
     },
     {
       "id": "inbound_qos2.release_requested.release_result.stale",
@@ -2562,6 +2991,12 @@
       "guard_partition": {
         "identity": [
           "stale"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -2587,7 +3022,82 @@
         "MU-04",
         "MU-17"
       ],
-      "justification": "ARC-011: the late result of the release of an earlier exchange does not touch the exchange whose release is requested."
+      "justification": "ARC-011: the late result of the release of an earlier exchange of the identifier that answers one of its retained effects and agrees with the history the owner retains of it, or whose history is no longer retained, does not touch the exchange that reuses the identifier."
+    },
+    {
+      "id": "inbound_qos2.release_requested.release_result.contradiction",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "stale"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "contradictory"
+        ]
+      },
+      "disposition": "FAULT",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a late result of the release of an earlier exchange of the identifier, whose committed history the owner still retains, that answers one of its retained effects and contradicts that history (a refusal, a commit whose facts differ) is an internal fault, with a stop and a diagnostic: a stale identity does not make it harmless."
+    },
+    {
+      "id": "inbound_qos2.release_requested.release_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "stale"
+        ],
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a release result that answers no effect the owner retains for the operation it names is absorbed, whatever it reports."
     },
     {
       "id": "inbound_qos2.release_requested.release_result.current",

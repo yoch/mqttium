@@ -1100,6 +1100,7 @@ fn a_late_admission_result_meets_its_history_first() {
                 &[
                     ("identity", identity),
                     ("outcome", outcome),
+                    ("correlation", "answered"),
                     ("history", "contradictory"),
                 ],
             );
@@ -1115,6 +1116,7 @@ fn a_late_admission_result_meets_its_history_first() {
             &[
                 ("identity", identity),
                 ("outcome", "committed"),
+                ("correlation", "answered"),
                 ("history", "consistent"),
             ],
         );

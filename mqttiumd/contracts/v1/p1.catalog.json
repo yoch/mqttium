@@ -38,15 +38,28 @@
       ]
     },
     {
+      "name": "correlation",
+      "values": [
+        {
+          "value": "answered",
+          "meaning": "The result answers an effect the owner retains for the operation it names, pending or terminated: its Persist or one of the resolutions it still retains (record 0074, as amended)."
+        },
+        {
+          "value": "unanswered",
+          "meaning": "The result answers no effect the owner retains for the operation it names: a resolution it no longer retains, an effect emitted for something else, or an operation of which nothing is retained. It is absorbed whatever it reports: it neither applies nor contradicts anything, whatever its identity (ADR 0001)."
+        }
+      ]
+    },
+    {
       "name": "history",
       "values": [
         {
           "value": "consistent",
-          "meaning": "The result agrees with the terminal history the owner retains for the operation it names, answers no effect of that operation, or names an operation whose history is no longer retained."
+          "meaning": "Nothing the owner retains of the operation the result names contradicts it: the operation is pending and a commit reports the facts its recipe names, the terminal history of the operation is no longer retained, or the result agrees with that history (a repeated commit with the same facts, a repeated refusal, a late unknown answer, an answer after collection)."
         },
         {
           "value": "contradictory",
-          "meaning": "The owner retains the terminal history of the operation the result names, the result answers an effect of that operation, and it contradicts that history: another terminal class, or a commit whose facts differ (DEM-010)."
+          "meaning": "The result contradicts what the owner retains of the operation it names: for an operation whose terminal history is retained, another terminal class or a commit whose facts differ; for a pending one, a commit whose facts differ from those its recipe names (DEM-010). Whether it is judged depends on the effect it answers (guard correlation)."
         }
       ]
     },
@@ -160,6 +173,7 @@
       "guard_dimensions": [
         "identity",
         "outcome",
+        "correlation",
         "history",
         "effect_capacity"
       ]
@@ -170,6 +184,8 @@
       "guard_dimensions": [
         "identity",
         "outcome",
+        "correlation",
+        "history",
         "effect_capacity",
         "refusal"
       ]

@@ -2413,6 +2413,9 @@ mod tests {
     const UNKNOWN: (&str, &str) = ("outcome", "unknown");
     const RETIRED: (&str, &str) = ("outcome", "retired");
     const OPEN: (&str, &str) = ("publish_gate", "open");
+    const ANSWERED: (&str, &str) = ("correlation", "answered");
+    const CONSISTENT: (&str, &str) = ("history", "consistent");
+    const CONTRADICTORY: (&str, &str) = ("history", "contradictory");
 
     /// ARC-011, ADM-005, ADM-006, ACK-001, DEM-010: what the inbound QoS 2
     /// machine owes outside the nominal path.
@@ -2511,7 +2514,7 @@ mod tests {
             Expected {
                 state: "AwaitPubrel",
                 event: "AdmissionResult",
-                point: &[CURRENT, COMMITTED, SUFFICIENT],
+                point: &[CURRENT, COMMITTED, ANSWERED, CONSISTENT, SUFFICIENT],
                 disposition: "IGNORE_STALE",
                 next: "AwaitPubrel",
                 required: &[],
@@ -2520,7 +2523,7 @@ mod tests {
             Expected {
                 state: "AwaitPubrel",
                 event: "AdmissionResult",
-                point: &[CURRENT, REJECTED, SUFFICIENT],
+                point: &[CURRENT, REJECTED, ANSWERED, CONTRADICTORY, SUFFICIENT],
                 disposition: "FAULT",
                 next: "AwaitPubrel",
                 required: &[],
@@ -2529,7 +2532,7 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "AdmissionResult",
-                point: &[CURRENT, REJECTED, INSUFFICIENT],
+                point: &[CURRENT, REJECTED, ANSWERED, CONTRADICTORY, INSUFFICIENT],
                 disposition: "FAULT",
                 next: "ReleasePending",
                 required: &[],
@@ -2602,7 +2605,13 @@ mod tests {
             Expected {
                 state: "ReleaseRequested",
                 event: "AdmissionResult",
-                point: &[STALE, COMMITTED, ("history", "contradictory"), SUFFICIENT],
+                point: &[
+                    STALE,
+                    COMMITTED,
+                    ANSWERED,
+                    ("history", "contradictory"),
+                    SUFFICIENT,
+                ],
                 disposition: "FAULT",
                 next: "ReleaseRequested",
                 required: &[],
@@ -2611,7 +2620,13 @@ mod tests {
             Expected {
                 state: "ReleaseRequested",
                 event: "AdmissionResult",
-                point: &[STALE, COMMITTED, ("history", "consistent"), SUFFICIENT],
+                point: &[
+                    STALE,
+                    COMMITTED,
+                    ANSWERED,
+                    ("history", "consistent"),
+                    SUFFICIENT,
+                ],
                 disposition: "IGNORE_STALE",
                 next: "ReleaseRequested",
                 required: &[],
@@ -2620,7 +2635,13 @@ mod tests {
             Expected {
                 state: "ReleaseRequested",
                 event: "AdmissionResult",
-                point: &[CURRENT, COMMITTED, ("history", "contradictory"), SUFFICIENT],
+                point: &[
+                    CURRENT,
+                    COMMITTED,
+                    ANSWERED,
+                    ("history", "contradictory"),
+                    SUFFICIENT,
+                ],
                 disposition: "FAULT",
                 next: "ReleaseRequested",
                 required: &[],
@@ -2713,7 +2734,14 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, REJECTED, ("refusal", "fenced"), SUFFICIENT],
+                point: &[
+                    CURRENT,
+                    REJECTED,
+                    ANSWERED,
+                    CONSISTENT,
+                    ("refusal", "fenced"),
+                    SUFFICIENT,
+                ],
                 disposition: "TRANSITION",
                 next: "ReleasePending",
                 required: &["ArmDeadline"],
@@ -2724,7 +2752,14 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, REJECTED, ("refusal", "definitive"), INSUFFICIENT],
+                point: &[
+                    CURRENT,
+                    REJECTED,
+                    ANSWERED,
+                    CONSISTENT,
+                    ("refusal", "definitive"),
+                    INSUFFICIENT,
+                ],
                 disposition: "FAULT",
                 next: "ReleasePending",
                 required: &[],
@@ -2733,7 +2768,7 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, UNKNOWN, INSUFFICIENT],
+                point: &[CURRENT, UNKNOWN, ANSWERED, CONSISTENT, INSUFFICIENT],
                 disposition: "TRANSITION",
                 next: "ReleasePending",
                 required: &[],
@@ -2742,7 +2777,7 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[STALE, COMMITTED, SUFFICIENT],
+                point: &[STALE, COMMITTED, ANSWERED, CONSISTENT, SUFFICIENT],
                 disposition: "IGNORE_STALE",
                 next: "ReleasePending",
                 required: &[],
@@ -2877,13 +2912,23 @@ mod tests {
         ] {
             for outcome in [COMMITTED, REJECTED, UNKNOWN, RETIRED] {
                 for capacity in [SUFFICIENT, INSUFFICIENT] {
-                    let rule = rule_at(&registry, state, event, &[CURRENT, outcome, capacity]);
+                    let rule = rule_at(
+                        &registry,
+                        state,
+                        event,
+                        &[CURRENT, outcome, capacity, ANSWERED, CONSISTENT],
+                    );
                     assert_eq!(
                         text(rule, "disposition"),
                         "UNREACHABLE",
                         "{state} x {event}"
                     );
-                    let rule = rule_at(&registry, state, event, &[STALE, outcome, capacity]);
+                    let rule = rule_at(
+                        &registry,
+                        state,
+                        event,
+                        &[STALE, outcome, capacity, ANSWERED, CONSISTENT],
+                    );
                     assert_eq!(
                         text(rule, "disposition"),
                         "IGNORE_STALE",
