@@ -140,3 +140,203 @@ fn a_successor_does_not_resume_a_session_its_predecessor_ended() {
         assert!(runtime.peers.contains_key(&b), "B closed");
     });
 }
+
+/// A persistent session `ended-a` with a subscription to `t` and no Will,
+/// then, effects held in the owner's box, an unrelated open (C's) in
+/// flight; A sends DISCONNECT with `disconnect` as its body and its
+/// transport's close is applied; B then requests `ended-a` with Clean
+/// Start false. Effects are still held. Returns B, C and their clients.
+fn successor_behind_an_unrelated_open(
+    runtime: &mut Runtime<'_>,
+    disconnect: Vec<u8>,
+) -> (ConnectionGeneration, TcpStream, ConnectionGeneration, TcpStream) {
+    let (a, mut a_client) = peer(runtime);
+    runtime.connect(a, connect_packet(b"ended-a")).unwrap();
+    let frames = serve(runtime, &mut [&mut a_client], PATIENCE, |frames| {
+        connack(&frames[0]).is_some()
+    });
+    assert_eq!(
+        connack(&frames[0]).map(|body| body[..2].to_vec()),
+        Some(vec![0, 0])
+    );
+    runtime
+        .packet(a, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+        .unwrap();
+    let frames = serve(runtime, &mut [&mut a_client], PATIENCE, |frames| {
+        frames[0].iter().any(|(kind, _)| *kind == 0x90)
+    });
+    assert!(
+        frames[0].iter().any(|(kind, _)| *kind == 0x90),
+        "A's SUBACK: {frames:?}"
+    );
+    runtime.hold_effects = true;
+    let (c, c_client) = peer(runtime);
+    runtime.connect(c, connect_packet(b"ended-c")).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while !submitted(runtime, c) {
+        assert!(
+            Instant::now() < deadline,
+            "C's open was never submitted; {}",
+            runtime.rest_report()
+        );
+        round(runtime);
+        thread::sleep(Duration::from_millis(1));
+    }
+    runtime.packet(a, 0xe0, disconnect).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.peers.contains_key(&a) {
+        assert!(Instant::now() < deadline, "A's transport never closed");
+        round(runtime);
+        thread::sleep(Duration::from_millis(1));
+    }
+    for _ in 0..20 {
+        round(runtime);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (b, b_client) = peer(runtime);
+    runtime.connect(b, connect_packet(b"ended-a")).unwrap();
+    (b, b_client, c, c_client)
+}
+
+/// Whether the session open of `connection` was submitted.
+fn submitted(runtime: &Runtime<'_>, connection: ConnectionGeneration) -> bool {
+    runtime
+        .session_requests
+        .values()
+        .any(|request| request.connection == connection && request.operation.is_some())
+}
+
+/// Takes A's Close out of the owner's box as if the store received it, so
+/// that the store never executes it, and leaves every other effect in its
+/// place: a frame behind its connection's wire queue, anything else
+/// behind a full queue.
+struct SwallowClose {
+    taken: Option<(EffectId, OperationId)>,
+}
+
+impl EffectSink for SwallowClose {
+    fn offer<'a>(
+        &mut self,
+        offer: mqttiumd_contract::effects::EffectOffer<'a>,
+    ) -> mqttiumd_contract::effects::SubmitDecision<'a> {
+        let effect = offer.effect();
+        if self.taken.is_none()
+            && let Effect::Persist { command } = effect.effect()
+            && let Recipe::SessionLifecycle(lifecycle) = command.recipe.get()
+            && matches!(lifecycle.action, SessionAction::Close { .. })
+        {
+            self.taken = Some((effect.id(), lifecycle.operation));
+            return offer.accept_mut(|_| {});
+        }
+        let reason = if effect.effect().wire_generation().is_some() {
+            SubmitBlock::TransportBackpressure
+        } else {
+            SubmitBlock::QueueFull
+        };
+        offer.refuse(reason)
+    }
+}
+
+/// Whether the owner's box holds a session Close.
+fn close_in_box(runtime: &Runtime<'_>) -> bool {
+    runtime.owner.outbox().pending().any(|pending| {
+        matches!(pending.effect(), Effect::Persist { command }
+            if matches!(command.recipe.get(), Recipe::SessionLifecycle(lifecycle)
+                if matches!(lifecycle.action, SessionAction::Close { .. })))
+    })
+}
+
+/// One round whose effects are dispatched only at its start.
+fn held_round(runtime: &mut Runtime<'_>) -> Result<(), Failure> {
+    runtime.hold_effects = false;
+    runtime.dispatch()?;
+    runtime.hold_effects = true;
+    runtime.writer_results()?;
+    runtime.connections()?;
+    runtime.due_deadlines_at(Instant::now())?;
+    runtime.drain_inputs()
+}
+
+/// As above, A sends DISCONNECT with Session Expiry Interval 0, but the
+/// store definitively refuses its Close (nothing of it executed: A's
+/// subscription and session stay stored). The end of a session its client
+/// ended is then neither done nor owed again: the broker must stop
+/// observably, as it does for a refused Detach or Expire, before B is
+/// accepted, rather than let B resume the session with Session Present 1
+/// and inherit A's subscription.
+#[test]
+fn a_definitive_refusal_of_an_end_stops_before_a_successor_resumes() {
+    with_runtime(128, |runtime, directory| {
+        let (_b, mut b_client, _c, _c_client) =
+            successor_behind_an_unrelated_open(runtime, vec![0, 5, 0x11, 0, 0, 0, 0]);
+        for _ in 0..50 {
+            round(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        // One step per drain: the effects of the step that answers C's
+        // open leave the box before A's end is planned.
+        runtime.limits.drain_steps = 1;
+        let mut refused = None;
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + PATIENCE;
+        let failure = loop {
+            assert!(
+                Instant::now() < deadline,
+                "neither stopped nor answered B: refused {refused:?}, B read {frames:?}; {}",
+                runtime.rest_report()
+            );
+            if let Err(failure) = held_round(runtime) {
+                break failure;
+            }
+            if refused.is_none() && close_in_box(runtime) {
+                let mut sink = SwallowClose { taken: None };
+                let _ = runtime.owner.dispatch(&mut sink);
+                let (effect, operation) = sink.taken.unwrap_or_else(|| {
+                    panic!(
+                        "A's Close is behind another effect: {:?}",
+                        runtime
+                            .owner
+                            .outbox()
+                            .pending()
+                            .map(|pending| format!("{:?}", pending.effect()))
+                            .collect::<Vec<_>>()
+                    )
+                });
+                runtime
+                    .queue(Input::StoreResult {
+                        effect,
+                        operation,
+                        reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                            mqttiumd_contract::outcome::RejectReason::PreconditionFailed,
+                        )),
+                    })
+                    .unwrap();
+                refused = Some(operation);
+            }
+            frames.extend(super::page_admission::received(&mut b_client));
+            if let Some(body) = connack(&frames) {
+                assert_ne!(
+                    body.get(1),
+                    Some(&0),
+                    "B was accepted with Session Present {} after the store refused the end \
+                     of the session A ended (refused {refused:?}); {}",
+                    body[0],
+                    runtime.rest_report()
+                );
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert!(
+            refused.is_some(),
+            "stopped before the refusal: {}",
+            failure.code
+        );
+        assert_eq!(failure.code, "session_close_rejected");
+        let state =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert!(
+            !state.sessions.is_empty(),
+            "the refused Close ended the stored session"
+        );
+    });
+}
