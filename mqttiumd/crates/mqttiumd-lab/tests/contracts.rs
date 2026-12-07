@@ -861,3 +861,31 @@ fn a_late_admission_result_meets_its_history_first() {
         assert_eq!(rule["disposition"], "IGNORE_STALE", "{identity}");
     }
 }
+
+/// Record 0074: a PUBREL consumed into a requested release, and a repeated
+/// one, emit nothing at all. A row states an empty effect set by forbidding
+/// every effect of the catalogue; otherwise a repeat that closed the
+/// connection would satisfy it. The owner witness that checks it observes
+/// no effect, identity or reservation (`recorded` in the core's
+/// `release_requested.rs`).
+#[test]
+fn a_consumed_pubrel_forbids_every_effect_of_the_catalogue() {
+    let (catalog, registry) = p1();
+    let every = names_of(&catalog["effects"]);
+    for id in [
+        "inbound_qos2.await_pubrel.pubrel.request",
+        "inbound_qos2.release_requested.pubrel.repeat",
+    ] {
+        let rule = registry["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .find(|rule| rule["id"] == id)
+            .expect("the rule");
+        assert_eq!(names_of(&rule["required_effects"]), Vec::<&str>::new(), "{id}");
+        let forbidden = names_of(&rule["forbidden_effects"]);
+        for effect in &every {
+            assert!(forbidden.contains(effect), "{id} does not forbid {effect}");
+        }
+    }
+}
