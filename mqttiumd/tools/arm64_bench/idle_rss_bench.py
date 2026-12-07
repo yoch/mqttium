@@ -83,6 +83,7 @@ def run_idle_test(
     pki: Path | None,
     ready_ev: Path | None,
     log_path: Path,
+    pings: int = 0,
 ) -> list[dict]:
     with log_path.open("wb") as logf:
         proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
@@ -127,6 +128,20 @@ def run_idle_test(
                 if len(data) < 4 or data[0] != 0x20:
                     raise RuntimeError(f"{label} conn {idx}: bad CONNACK {data!r}")
                 socks.append(s)
+            # Each connection pings `pings` times, one round over all of
+            # them at a time, as idle clients do every Keep Alive.
+            for _ in range(pings):
+                for s in socks:
+                    s.sendall(b"\xc0\x00")
+                for idx, s in enumerate(socks):
+                    data = b""
+                    while len(data) < 2:
+                        chunk = s.recv(2 - len(data))
+                        if not chunk:
+                            raise RuntimeError(f"{label} conn {idx}: closed before PINGRESP")
+                        data += chunk
+                    if data != b"\xd0\x00":
+                        raise RuntimeError(f"{label} conn {idx}: bad PINGRESP {data!r}")
             time.sleep(0.35)
             m = proc_metrics(proc.pid)
             delta_rss = (m["vm_rss_kb"] - base["vm_rss_kb"]) * 1024 / target
@@ -164,6 +179,12 @@ def main() -> None:
     ap.add_argument("--mtls-counts", default="128,256,400")
     ap.add_argument("--delivery-shards", type=int, default=0)
     ap.add_argument("--only-mqttiumd", action="store_true")
+    ap.add_argument("--skip-mtls", action="store_true")
+    ap.add_argument(
+        "--pings", type=int, default=0, help="PINGREQ rounds per connection before each reading"
+    )
+    ap.add_argument("--io-threads", default="2")
+    ap.add_argument("--max-connections", default="1024")
     args = ap.parse_args()
 
     plain_counts = [int(x) for x in args.plain_counts.split(",")]
@@ -171,7 +192,11 @@ def main() -> None:
     shard_args = ["--delivery-shards", str(args.delivery_shards)] if args.delivery_shards > 0 else []
     tmp = Path(tempfile.mkdtemp(prefix="mqttiumd-idle-rss-"))
     try:
-        pki = bench.make_pki(tmp, max(max(plain_counts), max(mtls_counts), 1024))
+        pki = (
+            None
+            if args.skip_mtls
+            else bench.make_pki(tmp, max(max(plain_counts), max(mtls_counts), 1024))
+        )
         results = {}
         if not args.only_mqttiumd:
             results["mosquitto_reference"] = bench.mosquitto_identity(args.mosquitto)
@@ -191,9 +216,9 @@ def main() -> None:
                 "--storage-mode",
                 "volatile",
                 "--max-connections",
-                "1024",
+                args.max_connections,
                 "--io-threads",
-                "2",
+                args.io_threads,
                 *shard_args,
             ],
             p,
@@ -201,6 +226,7 @@ def main() -> None:
             None,
             ev,
             tmp / "m_plain.log",
+            args.pings,
         )
 
         if not args.only_mqttiumd:
@@ -218,11 +244,12 @@ def main() -> None:
                 None,
                 None,
                 tmp / "mosq_plain.log",
+                args.pings,
             )
 
         p = bench.free_port()
         ev2 = tmp / "m_mtls.ev"
-        results["mqttiumd_mtls"] = run_idle_test(
+        results["mqttiumd_mtls"] = [] if args.skip_mtls else run_idle_test(
             "mqttiumd_mtls",
             [
                 args.binary,
@@ -235,9 +262,9 @@ def main() -> None:
                 "--storage-mode",
                 "volatile",
                 "--max-connections",
-                "1024",
+                args.max_connections,
                 "--io-threads",
-                "2",
+                args.io_threads,
                 *shard_args,
                 "--tls-cert",
                 str(pki / "server.crt"),
@@ -255,7 +282,7 @@ def main() -> None:
             tmp / "m_mtls.log",
         )
 
-        if not args.only_mqttiumd:
+        if not args.only_mqttiumd and not args.skip_mtls:
             p = bench.free_port()
             mconf2 = tmp / "mosq_mtls.conf"
             mconf2.write_text(
