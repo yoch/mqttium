@@ -176,13 +176,20 @@ pub(super) fn uncapped() -> bool {
 const TICKED_WAIT: &str = " wait 20ms";
 const UNTICKED_WAIT: &str = " wait 98ms";
 
+/// The deadlines that bound the coordinator's start-up waits without the
+/// tick, tied at start-up + 100 ms: the initial Will discovery and the
+/// message-expiry sweep (`Runtime::scalar_sources`).
+pub(super) const START_UP_SOURCES: [&str; 2] = ["will-discovery", "message-expiry"];
+
 /// A transcript kept with the 20 ms tick, as this run must execute it.
 /// With the tick, the text itself. Without it, the same text with each
-/// coordinator wait the tick bounded (`coord # … wait 20ms`) bounded
-/// instead at 98 ms; every other line is the same, so a kept schedule that
-/// needed the tick to make progress (a wait ended by time-out) fails here.
-/// A kept transcript with no such wait, or a wait ended by time-out, is
-/// refused.
+/// start-up wait the tick bounded bounded instead at 98 ms: a coordinator
+/// wait (`coord # … wait 20ms`) after `registered; listening` with no
+/// virtual time advanced since, where `START_UP_SOURCES` are due. Every
+/// other line is the same, a later 20 ms wait included, so a kept
+/// schedule that needed the tick to make progress (a wait ended by
+/// time-out, or a later tick) fails here. A kept transcript with no such
+/// wait, or a wait ended by time-out, is refused.
 pub(super) fn as_executed_in_this_mode(kept: &str) -> String {
     assert!(
         kept.lines()
@@ -196,10 +203,21 @@ pub(super) fn as_executed_in_this_mode(kept: &str) -> String {
     if !uncapped() {
         return kept.to_owned();
     }
+    // Listening, and no virtual time advanced since.
+    let mut at_start_up = false;
     kept.lines()
-        .map(|line| match line.strip_suffix(TICKED_WAIT) {
-            Some(head) if line.starts_with("coord # ") => format!("{head}{UNTICKED_WAIT}"),
-            _ => line.to_owned(),
+        .map(|line| {
+            if line.starts_with("coord # ") && line.ends_with("registered; listening") {
+                at_start_up = true;
+            } else if line.starts_with("advance ") {
+                at_start_up = false;
+            }
+            match line.strip_suffix(TICKED_WAIT) {
+                Some(head) if at_start_up && line.starts_with("coord # ") => {
+                    format!("{head}{UNTICKED_WAIT}")
+                }
+                _ => line.to_owned(),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
