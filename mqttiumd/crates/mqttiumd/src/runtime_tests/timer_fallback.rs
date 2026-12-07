@@ -107,14 +107,46 @@ fn queued(runtime: &Runtime<'_>, session: SessionId) -> bool {
 }
 
 /// A wait the coordinator decided: its time bound (`None` for a wait only
-/// a signal ends), and whether the fallback's re-check bounded it.
-type Wait = (Option<Duration>, bool);
+/// a signal ends), whether the fallback's re-check bounded it, whether it
+/// ran to that bound with no signal ending it, and when it ended.
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    bound: Option<Duration>,
+    rechecked: bool,
+    timed_out: bool,
+    ended: Instant,
+}
 
-/// Serves the coordinator as its threaded loop does, a pass then the wait
-/// it decides on its `Wake`, until `done` or for `bound`; returns whether
-/// `done` held, when, and each wait decided.
+/// The wait implementation of a serving mode: the threaded loop's on the
+/// coordinator's `Wake` (`start::served_wait`), or the single-owner
+/// loop's poll of its own reactor (`start::owner_poll`), which runs the
+/// boot-time timer's task.
+enum Mode {
+    Threaded,
+    Owner(crate::net::reactor::InlinePool),
+}
+
+impl Mode {
+    /// Waits until `until` at the latest; whether a signal or an event
+    /// ended the wait before it.
+    fn wait(&self, runtime: &Runtime<'_>, until: Instant) -> bool {
+        match self {
+            Self::Threaded => runtime.wake.wait_until(Some(until)),
+            Self::Owner(pool) => {
+                let _ = crate::wake::take_owner_signal();
+                pool.pass(until.saturating_duration_since(Instant::now()));
+                crate::wake::take_owner_signal() || Instant::now() < until
+            }
+        }
+    }
+}
+
+/// Serves the coordinator as the loop of `mode` does, a pass then the wait
+/// it decides, until `done` or for `bound`; returns whether `done` held,
+/// when, and each wait decided.
 fn serve(
     runtime: &mut Runtime<'_>,
+    mode: &Mode,
     bound: Duration,
     done: impl Fn(&Runtime<'_>) -> bool,
 ) -> (Option<Instant>, Vec<Wait>) {
@@ -132,13 +164,15 @@ fn serve(
         runtime.turn_at(now).unwrap();
         let idle = runtime.progress == before;
         if let Some(until) = runtime.after_pass(idle, true, now).wait_until() {
-            waits.push((
-                until.map(|until| until.saturating_duration_since(now)),
-                !runtime.tick_obligations(now).is_empty(),
-            ));
-            runtime
-                .wake
-                .wait_until(Some(until.map_or(end, |until| until.min(end))));
+            let rechecked = !runtime.tick_obligations(now).is_empty();
+            let bounded = until.map_or(end, |until| until.min(end));
+            let signalled = mode.wait(runtime, bounded);
+            waits.push(Wait {
+                bound: until.map(|until| until.saturating_duration_since(now)),
+                rechecked,
+                timed_out: !signalled && until.is_some_and(|until| until <= end),
+                ended: Instant::now(),
+            });
         }
     }
 }
@@ -179,6 +213,16 @@ enum State {
 /// with its cause, and its next re-check expires the session soon after
 /// the resume, with no tick.
 fn a_suspend_in_the_fallback_is_served(state: State, expected: Fallback) {
+    for owner in [false, true] {
+        a_suspend_in_the_fallback_is_served_in(state, expected, owner);
+    }
+}
+
+/// `a_suspend_in_the_fallback_is_served` in the threaded mode or, if
+/// `owner`, in the single-owner mode, whose poll runs the timer's task.
+/// The re-check must run out with no signal at least once before the
+/// suspend, and the expiry come only after it.
+fn a_suspend_in_the_fallback_is_served_in(state: State, expected: Fallback, owner: bool) {
     let clock = Arc::new(SuspendClock::new());
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
         let _untick = Untick::on(match state {
@@ -187,6 +231,18 @@ fn a_suspend_in_the_fallback_is_served(state: State, expected: Fallback) {
             State::NotArmed => Planted::Unconverted,
             State::TaskEnded => Planted::None,
         });
+        let mode = if owner {
+            let pool = crate::net::reactor::Reactors::inline_for_test();
+            let wake = runtime.wake.clone();
+            if !matches!(state, State::NotCreated) {
+                runtime.session_deadlines.open_boot_timer_on(&pool.0, &wake);
+                // The registration is taken by the owner's first pass.
+                pool.pass(Duration::ZERO);
+            }
+            Mode::Owner(pool)
+        } else {
+            Mode::Threaded
+        };
         let session = detached(runtime, b"fallback", 600);
         runtime.turn_at(Instant::now()).unwrap();
         if let State::TaskEnded = state {
@@ -194,7 +250,7 @@ fn a_suspend_in_the_fallback_is_served(state: State, expected: Fallback) {
             runtime.session_deadlines.end_boot_timer_task();
             // The task's end signals the coordinator: its next pass gives
             // the timer up and journals the fallback.
-            let (entered, _) = serve(runtime, Duration::from_secs(5), |_| {
+            let (entered, _) = serve(runtime, &mode, Duration::from_secs(5), |_| {
                 !fallback_records(directory).is_empty()
             });
             assert!(entered.is_some(), "the task's end was not seen");
@@ -217,20 +273,29 @@ fn a_suspend_in_the_fallback_is_served(state: State, expected: Fallback) {
                 Instant::now()
             })
         };
-        let (served, waits) = serve(runtime, Duration::from_secs(5), |runtime| {
+        let (served, waits) = serve(runtime, &mode, Duration::from_secs(5), |runtime| {
             queued(runtime, session)
         });
         let resumed = suspender.join().unwrap();
         let served = served.unwrap_or_else(|| panic!("{state:?}: not expired; waits {waits:?}"));
+        assert!(served >= resumed, "{state:?}: expired before the suspend");
         let late = served.saturating_duration_since(resumed);
         assert!(
             late < Duration::from_millis(500),
-            "{state:?}: expired {late:?} after the resume"
+            "{state:?}, owner {owner}: expired {late:?} after the resume"
         );
         assert!(
-            waits.iter().all(|(wait, rechecked)| *rechecked
-                && wait.is_some_and(|wait| wait <= Duration::from_millis(20))),
-            "{state:?}: a wait not bounded by the re-check: {waits:?}"
+            waits
+                .iter()
+                .any(|wait| wait.rechecked && wait.timed_out && wait.ended < resumed),
+            "{state:?}, owner {owner}: no re-check ran out before the suspend: {waits:?}"
+        );
+        assert!(
+            waits.iter().all(|wait| wait.rechecked
+                && wait
+                    .bound
+                    .is_some_and(|bound| bound <= TIMER_FALLBACK_RECHECK)),
+            "{state:?}, owner {owner}: a wait not bounded by the re-check: {waits:?}"
         );
         runtime.expiry_inputs.clear();
     });
@@ -269,18 +334,20 @@ fn a_healthy_timer_makes_no_bounded_wait() {
         detached(runtime, b"healthy", 600);
         runtime.turn_at(Instant::now()).unwrap();
         assert_eq!(runtime.session_deadlines.fallback(&*clock), None);
-        let (_, waits) = serve(runtime, Duration::from_millis(300), |_| false);
+        let (_, waits) = serve(runtime, &Mode::Threaded, Duration::from_millis(300), |_| {
+            false
+        });
         // The first waits may end at a maintenance owed after the steps
         // that detached the session; none is a re-check, and the last one
         // ends at a signal or far away.
         assert!(
-            waits.iter().all(|(_, rechecked)| !rechecked),
+            waits.iter().all(|wait| !wait.rechecked),
             "a re-check with a live timer armed: {waits:?}"
         );
         assert!(
-            waits
-                .last()
-                .is_some_and(|(wait, _)| wait.is_none_or(|wait| wait > Duration::from_secs(1))),
+            waits.last().is_some_and(|wait| wait
+                .bound
+                .is_none_or(|bound| bound > Duration::from_secs(1))),
             "a short wait with a live timer armed: {waits:?}"
         );
         assert!(fallback_records(directory).is_empty());
@@ -302,5 +369,70 @@ fn a_healthy_timer_makes_no_bounded_wait() {
             ]
         );
         drop(untick);
+    });
+}
+
+/// The re-check is the longest a wait in the fallback lasts: a nearer
+/// instant owed (here the counters' summary, 5 ms away) ends it first.
+#[test]
+fn a_nearer_instant_shortens_the_re_check() {
+    let clock = Arc::new(SuspendClock::new());
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let _untick = Untick::on(Planted::OpenFails);
+        detached(runtime, b"nearer", 600);
+        runtime.counters_due = None;
+        // Passes until what the detach left owed is done: the re-check
+        // alone bounds the wait.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let now = loop {
+            let now = Instant::now();
+            assert!(now < deadline, "the re-check never bounds the wait alone");
+            runtime.turn_at(now).unwrap();
+            runtime.counters_due = None;
+            if runtime.wait_until(now) == Some(now + TIMER_FALLBACK_RECHECK) {
+                break now;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(
+            runtime.session_deadlines.fallback(&*clock),
+            Some(Fallback::Unavailable)
+        );
+        runtime.counters_due = Some(now + Duration::from_millis(5));
+        assert_eq!(
+            runtime.wait_until(now),
+            Some(now + Duration::from_millis(5)),
+            "a nearer instant does not shorten the re-check"
+        );
+    });
+}
+
+/// With a live boot-time timer armed at a detached session's expiry and
+/// no fallback, the coordinator's own wait is ended by the timer's signal
+/// at the expiry: the timer fired, every wait was for a signal or the
+/// projected expiry, none a re-check, and the expiry was served at once
+/// after the fire. A timer whose task reads the expiration and signals
+/// nobody (`silence_boot_timer`) leaves that wait to its bound.
+#[test]
+fn a_healthy_timer_fires_and_wakes_the_coordinator() {
+    with_runtime(128, |runtime, _| {
+        let _untick = Untick::on(Planted::None);
+        let session = detached(runtime, b"healthy-fire", 1);
+        runtime.turn_at(Instant::now()).unwrap();
+        assert_eq!(runtime.session_deadlines.fallback(&*runtime.clock), None);
+        let (served, waits) = serve(
+            runtime,
+            &Mode::Threaded,
+            Duration::from_secs(5),
+            |runtime| queued(runtime, session),
+        );
+        assert!(served.is_some(), "not expired: {waits:?}");
+        assert!(
+            runtime.session_deadlines.boot_timer_fired() >= 1,
+            "the timer did not fire"
+        );
+        assert!(waits.iter().all(|wait| !wait.rechecked), "{waits:?}");
+        assert_eq!(runtime.session_deadlines.fallback(&*runtime.clock), None);
+        runtime.expiry_inputs.clear();
     });
 }
