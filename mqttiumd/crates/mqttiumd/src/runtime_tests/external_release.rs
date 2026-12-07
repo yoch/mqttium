@@ -11,10 +11,10 @@ use std::sync::atomic::AtomicBool;
 
 /// The 20 ms tick removed and the message-expiry sweeps skipped while the
 /// store holds no expiring message, for this thread until dropped.
-struct Untick(bool, bool);
+pub(super) struct Untick(bool, bool);
 
 impl Untick {
-    fn on() -> Self {
+    pub(super) fn on() -> Self {
         Self(
             UNCAPPED_IDLE.with(|uncapped| uncapped.replace(true)),
             SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.replace(true)),
@@ -31,7 +31,7 @@ impl Drop for Untick {
 
 /// A client connected with no Keep Alive, whose session outlives its
 /// connection unless `expiry` says otherwise.
-fn connected(
+pub(super) fn connected(
     runtime: &mut Runtime<'_>,
     client_id: &[u8],
     expiry: SessionExpiry,
@@ -50,7 +50,7 @@ fn connected(
 
 /// One served round of the coordinator, its deadlines due at `now`: the
 /// set-up of a case, before the coordinator is served with its waits.
-fn round(runtime: &mut Runtime<'_>, now: Instant) {
+pub(super) fn round(runtime: &mut Runtime<'_>, now: Instant) {
     runtime.writer_results().unwrap();
     runtime.connections().unwrap();
     runtime.due_deadlines_at(now).unwrap();
@@ -61,13 +61,13 @@ fn round(runtime: &mut Runtime<'_>, now: Instant) {
 /// What the releasing thread tells the coordinator's test: when it
 /// released the producer, and when the test is over.
 #[derive(Clone, Default)]
-struct Release {
+pub(super) struct Release {
     at: Arc<std::sync::Mutex<Option<Instant>>>,
     over: Arc<AtomicBool>,
 }
 
 impl Release {
-    fn released(&self) {
+    pub(super) fn released(&self) {
         *self.at.lock().unwrap() = Some(Instant::now());
     }
 
@@ -75,17 +75,17 @@ impl Release {
         *self.at.lock().unwrap()
     }
 
-    fn over(&self) -> bool {
+    pub(super) fn over(&self) -> bool {
         self.over.load(Ordering::SeqCst)
     }
 }
 
 /// How long the coordinator may sleep after the release before the case
 /// fails: a producer's signal ends its wait at once.
-const WOKEN_WITHIN: Duration = Duration::from_secs(1);
+pub(super) const WOKEN_WITHIN: Duration = Duration::from_secs(1);
 /// How far the instant of the wait the case starts from must be, at
 /// least: no instant but a signal ends it within `WOKEN_WITHIN`.
-const QUIET: Duration = Duration::from_secs(2);
+pub(super) const QUIET: Duration = Duration::from_secs(2);
 
 /// The case: serves the coordinator until a pass ends in a wait with
 /// `standing` true and no time bound within `quiet`; starts
@@ -96,7 +96,7 @@ const QUIET: Duration = Duration::from_secs(2);
 /// requires the coordinator, waiting on its `Wake` meanwhile, to be woken
 /// within `WOKEN_WITHIN` of the release, and within half of `quiet`; then
 /// serves it, with its waits, until `done`.
-fn released_from_a_wait(
+pub(super) fn released_from_a_wait(
     runtime: &mut Runtime<'_>,
     what: &str,
     quiet: Duration,
@@ -179,7 +179,7 @@ fn released_from_a_wait(
 
 /// Whether `client` has received `count` frames of `kind` in all, its
 /// frames so far added to `seen`.
-fn arrived(client: &mut TcpStream, seen: &mut Vec<u8>, kind: u8, count: usize) -> bool {
+pub(super) fn arrived(client: &mut TcpStream, seen: &mut Vec<u8>, kind: u8, count: usize) -> bool {
     seen.extend(
         super::page_admission::received(client)
             .into_iter()

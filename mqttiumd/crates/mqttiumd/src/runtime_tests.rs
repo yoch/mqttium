@@ -11378,6 +11378,8 @@ mod idle_discovery;
 mod idle_shrink_wake;
 #[path = "runtime_tests/immediate_reply.rs"]
 mod immediate_reply;
+#[path = "runtime_tests/inflight_release.rs"]
+mod inflight_release;
 #[path = "runtime_tests/message_clock_retry.rs"]
 mod message_clock_retry;
 #[path = "runtime_tests/open_resolution.rs"]
