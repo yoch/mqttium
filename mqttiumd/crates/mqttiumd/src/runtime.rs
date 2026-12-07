@@ -9203,7 +9203,10 @@ impl Runtime<'_> {
         }
         // The barriers are enqueued without a signal; the writer is
         // signalled once for them on every exit, an error included. A
-        // refusal of the lane leaves the barriers due waiting for a place.
+        // refusal of the lane leaves the barriers due waiting for a place;
+        // the closes selected after it still go: a close takes no place in
+        // the lane, and the incumbent's due deadline would otherwise turn
+        // the coordinator pass after pass.
         self.will_barrier_blocked = false;
         let mut sent = false;
         let result = 'pump: {
@@ -9212,6 +9215,9 @@ impl Runtime<'_> {
                     if let Err(failure) = self.ensure_takeover_closing(old) {
                         break 'pump Err(failure);
                     }
+                    continue;
+                }
+                if self.will_barrier_blocked {
                     continue;
                 }
                 let pending = self
@@ -9232,7 +9238,6 @@ impl Runtime<'_> {
                     }
                     Err(TrySendError::Full(_)) => {
                         self.will_barrier_blocked = true;
-                        break;
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         break 'pump Err(Failure::plain("writer_control_disconnected"));
