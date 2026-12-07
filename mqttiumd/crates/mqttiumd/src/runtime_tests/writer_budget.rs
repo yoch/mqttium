@@ -258,7 +258,7 @@ fn the_sink_refuses_an_ordinary_request_at_the_budget_and_admits_one_per_answer_
             }
         };
         let deadline = Instant::now() + PATIENCE;
-        while !(runtime.inflight.len() >= 1
+        while !(!runtime.inflight.is_empty()
             && runtime.inflight.len() + persists(runtime) == 3
             && runtime.will_reads.is_none()
             && runtime.work_reads.is_empty())
