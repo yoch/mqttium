@@ -521,23 +521,62 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
     }
 }
 
-/// The faulted seed of the next test without the coordinator's 20 ms tick
-/// (the default run): of the seeds 0..300 of the qos2 family, K = 0, with
-/// faults, the only one whose run reaches every precondition of the test.
-/// Seed 14 was kept for the schedules the generator made with the tick;
-/// without it, its run diverges at the coordinator's first served wait
-/// (bounded at 98 ms instead of 20 ms, so the draws that follow make
-/// another schedule), S answers both m0 and m1 with PUBCOMP before the
-/// stop, and the stop finds nothing stored for `s`.
-const UNCAPPED_PUBREL_SEED: u64 = 95;
+/// The faulted seeds of the next test, with the coordinator's 20 ms tick
+/// (`MQTTIUMD_CAPPED_IDLE=1`) and without it (the default run): the first
+/// seeds of the qos2 family, K = 0, with faults, whose run reaches every
+/// precondition of the test (`search_recovered_pubrel_seeds`). With the
+/// tick, seeds 200, 201 and 298 of 0..300 meet them; seed 14, kept before,
+/// no longer does once no Will discovery is due while a Will read, an
+/// admission, a lifecycle operation or a subscription change is pending
+/// (the stop finds nothing stored for `s`). Without it, no seed of 0..300
+/// meets them, and the first above are seeds 446 and 463; seed 95, kept
+/// before, no longer does on the same revision (the stop finds only m1
+/// stored for `s`).
+const CAPPED_PUBREL_SEED: u64 = 200;
+const UNCAPPED_PUBREL_SEED: u64 = 446;
+
+/// Whether the faulted run of `seed` reaches the preconditions of the next
+/// test: two executions, m0 and m1 stored for `s` at the stop, m0 claimed,
+/// m1 read by S before the stop, PUBREL 1 read by R0 after the reopen, and
+/// no oracle failed.
+fn reaches_a_recovered_pubrel(seed: u64) -> bool {
+    let outcome = run_seed(spec(Family::Qos2, 0, true), seed, Mutant::None);
+    let held = outcome.stored_at_stop.get("s").cloned().unwrap_or_default();
+    outcome.executed.len() == 2
+        && held.contains(&"m0".to_owned())
+        && held.contains(&"m1".to_owned())
+        && outcome.claimed_at_stop.contains("m0")
+        && outcome.executed[0]
+            .lines()
+            .any(|line| line.starts_with("read S ") && line.contains(" m1"))
+        && outcome.executed[1]
+            .lines()
+            .any(|line| line.starts_with("read R0 ") && line.contains("PUBREL 1"))
+        && outcome.failures.is_empty()
+}
+
+/// Searches the faulted seeds of the next test in this run's mode
+/// (`MQTTIUMD_CAPPED_IDLE=1` for the tick), seeds 0..600.
+#[test]
+#[ignore = "a search for the seeds the recovered PUBREL test names"]
+fn search_recovered_pubrel_seeds() {
+    let found: Vec<u64> = (0..600)
+        .filter(|seed| reaches_a_recovered_pubrel(*seed))
+        .collect();
+    eprintln!(
+        "uncapped {}: a recovered PUBREL at seeds {found:?}",
+        uncapped()
+    );
+}
 
 /// Kept seeds of the qos2 family (`s6-uniform/6`, the run of
 /// `s6-uniform/5`, K = 0) where the store
 /// reopens on a session whose first delivery awaits its PUBCOMP: seed 266
 /// with no fault (the next delivery queued, never sent), and with faults
-/// seed 14 with the 20 ms tick (`MQTTIUMD_CAPPED_IDLE=1`) or
+/// `CAPPED_PUBREL_SEED` with the 20 ms tick (`MQTTIUMD_CAPPED_IDLE=1`) or
 /// `UNCAPPED_PUBREL_SEED` without it (the next one sent before the stop
-/// and unanswered; seed 200
+/// and unanswered; with the tick, seed 14 until no Will discovery was due
+/// while a lifecycle operation was pending, seed 200
 /// until the Will inventory was read only when owed, 199 until the writer
 /// waited for a signal only). Both runs
 /// execute; the store at the stop holds m0 claimed (its PUBREL due: the
@@ -547,7 +586,11 @@ const UNCAPPED_PUBREL_SEED: u64 = 95;
 #[test]
 fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
     let mut failing = Vec::new();
-    let faulted = if uncapped() { UNCAPPED_PUBREL_SEED } else { 14 };
+    let faulted = if uncapped() {
+        UNCAPPED_PUBREL_SEED
+    } else {
+        CAPPED_PUBREL_SEED
+    };
     for (faults, seed, m1_sent) in [(false, 266, false), (true, faulted, true)] {
         let outcome = run_seed(spec(Family::Qos2, 0, faults), seed, Mutant::None);
         let held = outcome.stored_at_stop.get("s").cloned().unwrap_or_default();
