@@ -164,11 +164,22 @@ fn serve(
         runtime.turn_at(now).unwrap();
         let idle = runtime.progress == before;
         if let Some(until) = runtime.after_pass(idle, true, now).wait_until() {
-            let rechecked = !runtime.tick_obligations(now).is_empty();
+            // The single-owner loop bounds its parked poll by its own
+            // reading of the clock (`start::owner_wait`), not by
+            // `after_pass`'s; its bound is measured from a reading taken
+            // after that one.
+            let (until, read) = match mode {
+                Mode::Threaded => (until, now),
+                Mode::Owner(_) => (
+                    super::super::start::owner_wait(runtime, false, false),
+                    Instant::now(),
+                ),
+            };
+            let rechecked = !runtime.tick_obligations(read).is_empty();
             let bounded = until.map_or(end, |until| until.min(end));
             let signalled = mode.wait(runtime, bounded);
             waits.push(Wait {
-                bound: until.map(|until| until.saturating_duration_since(now)),
+                bound: until.map(|until| until.saturating_duration_since(read)),
                 rechecked,
                 timed_out: !signalled && until.is_some_and(|until| until <= end),
                 ended: Instant::now(),
@@ -269,8 +280,11 @@ fn a_suspend_in_the_fallback_is_served_in(state: State, expected: Fallback, owne
             let clock = clock.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(200));
+                // Read before the jump is published: a service seen after
+                // this instant cannot precede the suspend.
+                let resumed = Instant::now();
                 clock.suspend(601 * SECOND);
-                Instant::now()
+                resumed
             })
         };
         let (served, waits) = serve(runtime, &mode, Duration::from_secs(5), |runtime| {
