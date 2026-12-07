@@ -129,3 +129,57 @@ a separate decision.
   (`crates/mqttiumd/src/runtime_tests/release_path.rs`).
 - The runtime's close structure around a requested release, resource-typed
   wake bits and fairness among wakes are not part of this decision.
+
+## Amendment of 7 December 2026: corrections of the amended registry
+
+A reading of the amendment as implemented found four rows or definitions
+that did not state what the core does, and one plan the core could not
+complete. They are corrected in place, in the same revision; each moved the
+contract digest, recorded in the ledger of `contracts/README.md`.
+
+- **A plan the box can never hold.** With receipts collected, a box of four
+  places holds a release, its deadline and the two places receipt
+  maintenance keeps. A PUBREL that served a held repeated PUBREC while
+  another held answer became eligible planned that answer beside the
+  release: five places, recorded as a request whose wake was refused even
+  with the box empty. A held answer now leaves with a change only when the
+  box, less the maintenance places, can ever hold the plan with it
+  (`Owner::plan_held_release`); a later result of the session releases it.
+- **The wake is the owner's, not an exchange's.** The wake is one
+  continuation the owner draws for every deferred release, the known fenced
+  ones awaiting their fresh preparation included; it selects what it serves
+  when it is stepped, a fenced retry first, then the requested release after
+  the last one served. The catalogue gains the machine
+  `release_continuation` (WakeIdle, WakeOutstanding), its events
+  ReleaseWakeAsked and ReleaseContinuation and the guard dimension
+  `selection`. ReleaseWake is now the attempt for the exchange the
+  continuation selected; an exchange that is not requested is never
+  selected, so `absent.wake.stale` is replaced by `absent.wake.unreachable`.
+  A requested exchange that ends before the step is not served, and the
+  step serves another one.
+- **Capacity as the core checks it.** `effect_capacity: sufficient` now
+  names everything the core checks before it submits: the places receipt
+  maintenance keeps, a reservation of the box, the room for the answers of
+  the commands, a receipt for each, and for a PUBLISH no pending control
+  result or lifecycle transition. A permanent refusal is not a lack. The
+  rows of a PUBLISH at ReleaseRequested apply after the guard every PUBLISH
+  meets: within it the PUBLISH is handed back intact.
+- **History before identity.** AdmissionResult gains the guard dimension
+  `history`. At ReleaseRequested a result that contradicts the terminal
+  history the owner retains for the operation it names is a fault whatever
+  its identity: a late commit of an admission refused for good whose
+  identifier was reused, or a repeated commit with other facts
+  (`.admission_result.contradiction`); consistent answers are absorbed
+  (`.repeat`, `.stale`), and a consistent refusal of the committed admission
+  is unreachable (`.rejected_current`). The neighbouring cells AwaitPubrel
+  and ReleasePending have the same gap in the registry, while the core
+  judges the same way in all three states; they are not changed by this
+  amendment.
+- **An empty effect set.** The request and the repeated PUBREL forbid every
+  effect of the catalogue.
+
+The core witnesses are in `crates/mqttiumd-core/src/owner/release_wake.rs`,
+the contract tests in `crates/mqttiumd-lab/tests/contracts.rs`, and six more
+mutants in `tests/mutants/release-requested/`. The runtime witness of the
+effect-capacity case isolates the request as the only waiter for effect
+slots and returns one effect without a frame report.
