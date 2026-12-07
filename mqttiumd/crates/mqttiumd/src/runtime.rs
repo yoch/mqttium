@@ -2813,6 +2813,24 @@ impl Runtime<'_> {
         }
     }
 
+    /// Which source of `wait_until` sets `until` (tests: the wake census).
+    #[cfg(test)]
+    pub(super) fn wait_source(&self, now: Instant, until: Instant) -> &'static str {
+        [
+            ("timer", self.timers_due(now)),
+            ("session", self.session_wait_until(now)),
+            ("counters", self.counters_due),
+            ("scalar", self.scalar_due(now)),
+            ("tick", self.tick_bound(now)),
+        ]
+        .into_iter()
+        .find(|(_, at)| *at == Some(until))
+        .map_or("other", |(name, _)| match name {
+            "scalar" => self.scalar_source(now, until),
+            name => name,
+        })
+    }
+
     /// The earliest instant of a core deadline a pass can queue: a token
     /// already due at `now` whose lane has no room for it stays among the
     /// timers and waits for that room, not for its past instant. The room
@@ -9386,7 +9404,9 @@ impl Runtime<'_> {
                 && now.saturating_duration_since(p.idle_since(self.started))
                     >= peer_deadlines::IDLE_SHRINK
             {
-                p.io.shrink_idle_queues();
+                let _released = p.io.shrink_idle_queues();
+                #[cfg(test)]
+                start::census_shrink(_released);
                 p.shrink_listed = false;
                 if p.receiving.as_ref().is_some_and(|w| w.is_empty()) {
                     p.receiving = None;
