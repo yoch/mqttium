@@ -133,6 +133,19 @@
       ]
     },
     {
+      "name": "terminal_answer",
+      "values": [
+        {
+          "value": "awaited",
+          "meaning": "The release the slot holds waits for its first terminal answer: no certain refusal of its operation is known. A current result applies as its outcome and its refusal say."
+        },
+        {
+          "value": "retained",
+          "meaning": "The release the slot holds already received a fenced refusal, which armed the deadline of its reissue: until that deadline prepares it again under a new operation, the slot retains the refusal, and a further result of the operation is judged as a late answer of a finished one. A repeated refusal, whatever its reason, or a late unknown answer is absorbed and arms nothing; the original deadline stands. A commit contradicts the refusal (record 0013, line 4, as amended; record 0074, as amended)."
+        }
+      ]
+    },
+    {
       "name": "selection",
       "values": [
         {
@@ -191,7 +204,8 @@
         "correlation",
         "history",
         "effect_capacity",
-        "refusal"
+        "refusal",
+        "terminal_answer"
       ]
     },
     {

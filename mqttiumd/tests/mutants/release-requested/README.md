@@ -20,6 +20,7 @@ with the patch applied and pass without it.
 | `in-flight-answer-uncorrelated-applied` | `inbound_qos2.release_pending.release_result.unanswered` for the release the exchange waits for: an answer to a resolution no longer retained is applied | `the_release_waited_for_is_judged_by_the_effect_it_answers_then_by_its_facts` |
 | `released-history-not-judged` | `inbound_qos2.{await_pubrel,release_requested,release_pending}.release_result.contradiction`: a late result of a committed release is absorbed, as if every stale release result were | `a_late_refusal_of_a_committed_release_still_retained_is_a_fault` |
 | `collision-behind-gate` | `inbound_qos2.absent.publish.collision`: the guard every PUBLISH meets is examined before the identifier collision, and a PUBLISH of the identifier of a pending SUBSCRIBE is handed back instead of closing the connection | `a_publish_of_the_identifier_of_a_pending_subscribe_closes_before_the_gate` |
+| `fenced-refusal-rearmed` | `inbound_qos2.release_pending.release_result.retained`: a fenced refusal repeated on a release that retains its first one until reissue arms a second deadline, and the original one goes stale | `a_second_fenced_refusal_of_a_release_arms_no_second_deadline` |
 
 From the repository root:
 

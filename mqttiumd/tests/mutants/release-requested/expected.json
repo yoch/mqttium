@@ -93,6 +93,13 @@
       "patch": "collision-behind-gate.mutant",
       "test": "owner::registry_fidelity::a_publish_of_the_identifier_of_a_pending_subscribe_closes_before_the_gate",
       "reason": "a_publish_of_the_identifier_of_a_pending_subscribe_handed_back_instead_of_closing"
+    },
+    {
+      "name": "fenced-refusal-rearmed",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "fenced-refusal-rearmed.mutant",
+      "test": "owner::registry_fidelity::a_second_fenced_refusal_of_a_release_arms_no_second_deadline",
+      "reason": "a_repeated_fenced_refusal_of_a_retained_release_arms_a_second_deadline"
     }
   ]
 }

@@ -2424,6 +2424,7 @@ mod tests {
     const ANSWERED: (&str, &str) = ("correlation", "answered");
     const CONSISTENT: (&str, &str) = ("history", "consistent");
     const CONTRADICTORY: (&str, &str) = ("history", "contradictory");
+    const AWAITED: (&str, &str) = ("terminal_answer", "awaited");
 
     /// ARC-011, ADM-005, ADM-006, ACK-001, DEM-010: what the inbound QoS 2
     /// machine owes outside the nominal path.
@@ -2736,9 +2737,9 @@ mod tests {
             },
             // A fenced release is kept and prepared again under a new
             // identity one resolution delay later, without a bound
-            // (DEM-009; record 0013, line 4, as amended): the result arms
-            // that deadline and persists nothing. PUBCOMP still waits for
-            // a commit (ACK-001).
+            // (DEM-009; record 0013, line 4, as amended): its first
+            // terminal answer arms that deadline and persists nothing.
+            // PUBCOMP still waits for a commit (ACK-001).
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
@@ -2749,6 +2750,7 @@ mod tests {
                     CONSISTENT,
                     ("refusal", "fenced"),
                     SUFFICIENT,
+                    AWAITED,
                 ],
                 disposition: "TRANSITION",
                 next: "ReleasePending",
@@ -2767,6 +2769,7 @@ mod tests {
                     CONSISTENT,
                     ("refusal", "definitive"),
                     INSUFFICIENT,
+                    AWAITED,
                 ],
                 disposition: "FAULT",
                 next: "ReleasePending",
@@ -2776,7 +2779,7 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, UNKNOWN, ANSWERED, CONSISTENT, INSUFFICIENT],
+                point: &[CURRENT, UNKNOWN, ANSWERED, CONSISTENT, INSUFFICIENT, AWAITED],
                 disposition: "TRANSITION",
                 next: "ReleasePending",
                 required: &[],
