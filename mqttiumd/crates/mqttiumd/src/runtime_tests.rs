@@ -11380,6 +11380,8 @@ mod fenced_release;
 mod fenced_retained;
 #[path = "runtime_tests/fenced_will.rs"]
 mod fenced_will;
+#[path = "runtime_tests/held_repeat_seal.rs"]
+mod held_repeat_seal;
 #[path = "runtime_tests/idle_discovery.rs"]
 mod idle_discovery;
 #[path = "runtime_tests/immediate_reply.rs"]
