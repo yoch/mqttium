@@ -79,8 +79,10 @@ const QUIET: Duration = Duration::from_secs(2);
 
 /// The case: serves the coordinator until a pass ends in a wait with
 /// `standing` true and no time bound within `quiet`; starts
-/// `release` on another thread, which releases the producer
-/// (`Release::released`) and may go on serving it until the case is over;
+/// `release` on another thread, which records the release
+/// (`Release::released`) before it releases the producer, since the
+/// coordinator may run as soon as the producer is released, and may go on
+/// serving it until the case is over;
 /// requires the coordinator, waiting on its `Wake` meanwhile, to be woken
 /// within `WOKEN_WITHIN` of the release, and within half of `quiet`; then
 /// serves it, with its waits, until `done`.
@@ -332,11 +334,250 @@ fn a_write_completion_releases_the_frame_limit() {
             QUIET,
             |r| r.frames.len() == 1 && r.peers.contains_key(&second),
             move |release| {
-                output.hold_output(false);
                 release.released();
+                output.hold_output(false);
             },
             |_| arrived(&mut second_client, &mut seen, 0xd0, 1),
         );
         assert!(!super::page_admission::received(&mut first_client).is_empty());
+    });
+}
+
+/// A take-over: the incumbent is told DISCONNECT 0x8E and closes once that
+/// is flushed, and the new connection's session open waits for that close.
+/// The incumbent's output is held, so that its flush does not complete;
+/// returns the incumbent, its output's handle and client, and the new
+/// connection with its client, the open waiting.
+fn takeover_with_a_held_flush(
+    runtime: &mut Runtime<'_>,
+    client_id: &[u8],
+) -> (
+    ConnectionGeneration,
+    crate::net::WirePause,
+    TcpStream,
+    ConnectionGeneration,
+    TcpStream,
+) {
+    let (incumbent, incumbent_client) = connected(runtime, client_id, SessionExpiry::Never);
+    until(runtime, |r| !r.peers[&incumbent].io.has_pending_written());
+    let output = runtime.peers[&incumbent].io.wire_pause();
+    output.hold_output(true);
+    let (successor, successor_client) = peer(runtime);
+    let connect = codec::Connect {
+        keep_alive: 0,
+        ..connect_packet(client_id)
+    };
+    runtime.connect(successor, connect).unwrap();
+    assert!(
+        runtime.peers[&incumbent].closing().is_some()
+            && runtime
+                .will_connects
+                .get(&successor)
+                .is_some_and(|pending| !pending.awaiting),
+        "the open does not wait for the incumbent"
+    );
+    (
+        incumbent,
+        output,
+        incumbent_client,
+        successor,
+        successor_client,
+    )
+}
+
+/// Whether the successor's session open has gone on: the incumbent has
+/// left and the successor's Will barrier, the first step of its open, is
+/// with the writer or answered. This is the coordinator's own step after
+/// the close; what follows waits for the store.
+fn open_went_on(
+    runtime: &Runtime<'_>,
+    incumbent: ConnectionGeneration,
+    successor: ConnectionGeneration,
+) -> bool {
+    !runtime.peers.contains_key(&incumbent)
+        && runtime.peers.contains_key(&successor)
+        && runtime
+            .will_connects
+            .get(&successor)
+            .is_none_or(|pending| pending.awaiting)
+}
+
+/// The cause the journal gives for the close of `generation`, if it was
+/// closed.
+fn close_cause(directory: &Path, generation: ConnectionGeneration) -> Option<String> {
+    std::fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| {
+            event["kind"] == "connection_closed"
+                && event["connection"] == generation.get().to_string()
+        })
+        .map(|event| {
+            event["details"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+}
+
+/// The end of the successor's open, once it has gone on: its CONNACK. The
+/// store's answers come from the writer, which the test does not control:
+/// a writer that has not answered by the successor's CONNECT deadline
+/// (3 s from its acceptance, of which the close took up to 2 s) closes it
+/// silently at that deadline (record 0071), which the case accepts as the
+/// only other end, at that instant.
+fn successor_ends(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    successor: ConnectionGeneration,
+    client: &mut TcpStream,
+) {
+    let accepted = runtime.peers[&successor].created_instant(runtime.started);
+    let mut seen = Vec::new();
+    let (ended, end) = super::page_admission::served(runtime, PATIENCE, |r| {
+        arrived(client, &mut seen, 0x20, 1) || !r.peers.contains_key(&successor)
+    });
+    assert!(
+        ended,
+        "the successor's open did not end ({end:?}); {}",
+        runtime.rest_report()
+    );
+    if !seen.contains(&0x20) {
+        let cause = close_cause(directory, successor);
+        assert_eq!(
+            cause.as_deref(),
+            Some("connect_deadline"),
+            "the successor was closed without its CONNACK"
+        );
+        assert!(
+            accepted.elapsed() > CONNECT_DEADLINE,
+            "closed for its CONNECT deadline before it"
+        );
+    }
+}
+
+/// The closing peer's flush. The incumbent of a take-over flushes its
+/// DISCONNECT 0x8E, which its held output does not write; the successor's
+/// session open waits for its close. The release: the incumbent's output
+/// is written. The successor's open must go on, well before the close's
+/// fallback.
+#[test]
+fn the_closing_peers_flush_releases_its_successors_open() {
+    with_runtime(128, |runtime, directory| {
+        let (incumbent, output, _incumbent_client, successor, mut successor_client) =
+            takeover_with_a_held_flush(runtime, b"flush-takeover");
+        let started = Instant::now();
+        // The close's fallback bounds the wait: the release comes well
+        // before it.
+        released_from_a_wait(
+            runtime,
+            "closing flush",
+            CLOSE_FLUSH_FALLBACK / 2,
+            |r| r.peers.contains_key(&incumbent),
+            move |release| {
+                release.released();
+                output.hold_output(false);
+            },
+            |r| open_went_on(r, incumbent, successor),
+        );
+        assert!(
+            started.elapsed() < CLOSE_FLUSH_FALLBACK,
+            "released by the fallback, {:?} after the take-over",
+            started.elapsed()
+        );
+        successor_ends(runtime, directory, successor, &mut successor_client);
+    });
+}
+
+/// The closing peer's fallback timer. The same take-over, its output held
+/// for good: the close's 2 s fallback ends it. The coordinator's waits
+/// meanwhile end at that instant, not at a tick, and the successor's open
+/// goes on at once after it.
+#[test]
+fn the_closing_peers_fallback_releases_its_successors_open() {
+    with_runtime(128, |runtime, directory| {
+        let _untick = Untick::on();
+        let (incumbent, _output, _incumbent_client, successor, mut successor_client) =
+            takeover_with_a_held_flush(runtime, b"fallback-takeover");
+        let since = runtime.peers[&incumbent].closing().expect("closing").1;
+        let mut waits = 0;
+        let deadline = since + CLOSE_FLUSH_FALLBACK * 3;
+        loop {
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "the incumbent did not end; {}",
+                runtime.rest_report()
+            );
+            let before = runtime.progress;
+            runtime.turn_at(now).unwrap();
+            if open_went_on(runtime, incumbent, successor) {
+                break;
+            }
+            let idle = runtime.progress == before;
+            if let Some(until) = runtime.after_pass(idle, true, now).wait_until() {
+                waits += 1;
+                runtime
+                    .wake
+                    .wait_until(Some(until.map_or(deadline, |until| until.min(deadline))));
+            }
+        }
+        let late = since.elapsed().saturating_sub(CLOSE_FLUSH_FALLBACK);
+        assert!(
+            since.elapsed() > CLOSE_FLUSH_FALLBACK && late < Duration::from_millis(500),
+            "the open went on {:?} after the incumbent's close began",
+            since.elapsed()
+        );
+        // A tick would have made about a hundred waits in two seconds.
+        assert!(waits < 30, "{waits} waits before the fallback");
+        successor_ends(runtime, directory, successor, &mut successor_client);
+    });
+}
+
+/// What the successor of a take-over is left when the store is slow: the
+/// incumbent's close takes its 2 s fallback, and the store, held from then
+/// on, does not answer the open's first step. The successor is closed
+/// silently at its CONNECT deadline, 3 s from its acceptance, not before
+/// and not later: no CONNACK, the cause `connect_deadline`.
+#[test]
+fn a_successor_the_store_does_not_answer_ends_at_its_connect_deadline() {
+    with_runtime(128, |runtime, directory| {
+        let _untick = Untick::on();
+        let (incumbent, _output, _incumbent_client, successor, mut successor_client) =
+            takeover_with_a_held_flush(runtime, b"slow-takeover");
+        let accepted = runtime.peers[&successor].created_instant(runtime.started);
+        let (tx, held) = crate::wake::signalled_with_space(
+            crate::writer::CONTROL_QUEUE,
+            &crate::wake::Wake::new(),
+            &runtime.wake,
+        );
+        let writer = std::mem::replace(&mut runtime.writer.threaded_mut().control_sender, tx);
+        let (ended, end) =
+            super::page_admission::served(runtime, PATIENCE, |r| !r.peers.contains_key(&successor));
+        let closed = accepted.elapsed();
+        assert!(
+            ended,
+            "the successor stays ({end:?}); {}",
+            runtime.rest_report()
+        );
+        assert!(!runtime.peers.contains_key(&incumbent));
+        assert!(
+            held.ready_to_receive(),
+            "the open's first step did not reach the writer"
+        );
+        assert_eq!(
+            close_cause(directory, successor).as_deref(),
+            Some("connect_deadline")
+        );
+        assert!(
+            closed > CONNECT_DEADLINE && closed < CONNECT_DEADLINE + Duration::from_millis(500),
+            "closed {closed:?} after its acceptance"
+        );
+        assert!(super::page_admission::received(&mut successor_client).is_empty());
+        while let Ok(request) = held.try_recv() {
+            let _ = writer.try_send(request);
+        }
+        runtime.writer.threaded_mut().control_sender = writer;
     });
 }
