@@ -2572,6 +2572,25 @@ impl Owner {
         })
     }
 
+    /// Whether a PUBREL of `packet_id` on `session` is owed an answer: its
+    /// exchange awaits the PUBREL, or holds a PUBREC sent again behind the
+    /// answers of earlier publications (a held repeat: the client may
+    /// already hold the first one). Not an exchange whose first answer is
+    /// not out (its admission unanswered, or its first PUBREC held), one
+    /// already released, nor an identifier of no exchange. `exchange`
+    /// reports a held repeat and a held first answer alike (`AnswerHeld`).
+    #[must_use]
+    pub fn awaits_release(&self, session: SessionId, packet_id: InboundPacketId) -> bool {
+        self.slot_of(session, packet_id)
+            .and_then(|slot| self.slots.get(slot))
+            .is_some_and(|slot| {
+                matches!(
+                    slot.state,
+                    SlotState::AwaitPubrel | SlotState::AnswerHeld { resent: true, .. }
+                )
+            })
+    }
+
     /// Whether a release of an exchange of `session` is unresolved: its
     /// PUBREL recorded and its termination not yet submitted, submitted
     /// and its answer not yet applied, or fenced and owed again. The
@@ -6157,6 +6176,8 @@ mod close_work;
 mod collector_room;
 #[cfg(test)]
 mod grant_pins;
+#[cfg(test)]
+mod held_repeat;
 #[cfg(test)]
 mod ready_work;
 #[cfg(test)]
