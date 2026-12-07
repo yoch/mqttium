@@ -183,3 +183,44 @@ the contract tests in `crates/mqttiumd-lab/tests/contracts.rs`, and six more
 mutants in `tests/mutants/release-requested/`. The runtime witness of the
 effect-capacity case isolates the request as the only waiter for effect
 slots and returns one effect without a frame report.
+
+## Amendment of 7 December 2026 (second): guards the registry left implicit
+
+A second reading of the amended registry found two guards it did not
+state, although the core applies them. The core is unchanged. Both are
+corrected in place, in the same revision, each with one row in the digest
+ledger of `contracts/README.md`.
+
+- **The guard every PUBLISH meets is a guard of its own.** While a control
+  result is pending or a lifecycle transition is under way, the owner hands
+  every PUBLISH back intact before it examines the slot of its identifier.
+  The previous amendment folded that guard into `effect_capacity`, but the
+  AdmissionPending rows matched both capacity values and absorbed the
+  repeat it hands back. PublishQos2 gains the guard dimension
+  `publish_gate` (open, held), and `effect_capacity` no longer names it.
+  Each inbound state has a row `.publish.held` (DEFER, an empty effect
+  set) that precedes its other PUBLISH rows, which are scoped to an open
+  gate. Only AdmissionPending changed meaning; the other four states
+  already agreed.
+- **Effect correlation before terminal contradiction.** The value
+  `history: consistent` covered both a result that agrees with the
+  retained history and one that answers no retained effect, so two verdicts
+  could not be stated. A refusal of the committed admission of the exchange
+  that answers a resolution the owner no longer retains is absorbed, but
+  was called unreachable. A refusal of the committed release of an earlier
+  exchange of the identifier, whose history is still retained, faults on
+  its own effect, but every stale release result was ignored.
+  AdmissionResult and ReleaseResult gain the guard dimension `correlation`
+  (answered, unanswered), and `history`, which ReleaseResult gains too,
+  only says whether the result contradicts what the owner retains of the
+  operation. At ReleaseRequested and in its neighbours AwaitPubrel and
+  ReleasePending, an unanswered result is absorbed (`.unanswered`); an
+  answered contradiction is a fault whatever its identity
+  (`.contradiction`, now also for release results); and a refusal of the
+  committed admission on a retained effect is unreachable
+  (`.rejected_current`). The neighbours had the same gap and are corrected
+  in the same ledger entry. Absent and AdmissionPending keep their rows.
+
+The core witnesses are in `crates/mqttiumd-core/src/owner/registry_guards.rs`,
+the contract tests in `crates/mqttiumd-lab/tests/contracts.rs`, and four
+more mutants in `tests/mutants/release-requested/`.
