@@ -149,6 +149,7 @@ fn answers_behind_a_full_box(writers: Writers) {
             runtime,
             &what,
             QUIET,
+            super::external_release::write_completion(),
             standing,
             move |release| {
                 release.released();

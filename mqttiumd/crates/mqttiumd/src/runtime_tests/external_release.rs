@@ -48,6 +48,58 @@ pub(super) fn connected(
     (generation, client)
 }
 
+/// A call site of `Wake::wake` (through `#[track_caller]`), as a file
+/// suffix and a line: the line of `call` inside `context`, which occurs
+/// once in `source`, the text of `file`.
+pub(super) fn wake_site(
+    file: &'static str,
+    source: &str,
+    context: &str,
+    call: &str,
+) -> (&'static str, u32) {
+    assert_eq!(source.matches(context).count(), 1, "{file}: {context}");
+    let at = source.find(context).unwrap() + context.find(call).unwrap();
+    let line = u32::try_from(source[..at].matches('\n').count() + 1).unwrap();
+    (file, line)
+}
+
+/// The writer's call that announces the answers it moved into an
+/// owner's business reply lane.
+pub(super) fn answer_flush() -> (&'static str, u32) {
+    wake_site(
+        "src/writer.rs",
+        include_str!("../writer.rs"),
+        "            if woke {\n                lane.wake.wake();\n            }\n            if !lane.pending_control.is_empty()",
+        "lane.wake.wake();",
+    )
+}
+
+/// A lane's announcement of the space a receiver freed for a refused
+/// sender (`LaneReceiver::try_recv`).
+pub(super) fn lane_space() -> (&'static str, u32) {
+    wake_site(
+        "src/wake.rs",
+        include_str!("../wake.rs"),
+        "            self.shared.space_freed(owed);\n            Ok(value)",
+        "self.shared.space_freed(owed);",
+    )
+}
+
+/// A transport's announcement of the write receipts it published.
+pub(super) fn write_completion() -> (&'static str, u32) {
+    wake_site(
+        "src/net.rs",
+        include_str!("../net.rs"),
+        "            if pushed_written || pushed_progress {\n                moved = true;\n                if let Some(st) = stalled.as_mut() {\n                    st.stalled_since = None;\n                }\n                #[cfg(test)]\n                self.changed.notify_one();\n                self.mark_active();",
+        "self.mark_active();",
+    )
+}
+
+/// Whether `set` was made at `site`.
+fn made_at(set: &crate::wake::WakeSet, site: (&'static str, u32)) -> bool {
+    set.site.file().ends_with(site.0) && set.site.line() == site.1
+}
+
 /// One served round of the coordinator, its deadlines due at `now`: the
 /// set-up of a case, before the coordinator is served with its waits.
 pub(super) fn round(runtime: &mut Runtime<'_>, now: Instant) {
@@ -64,6 +116,7 @@ pub(super) fn round(runtime: &mut Runtime<'_>, now: Instant) {
 pub(super) struct Release {
     at: Arc<std::sync::Mutex<Option<Instant>>>,
     over: Arc<AtomicBool>,
+    credited: Arc<AtomicBool>,
 }
 
 impl Release {
@@ -77,6 +130,12 @@ impl Release {
 
     pub(super) fn over(&self) -> bool {
         self.over.load(Ordering::SeqCst)
+    }
+
+    /// Whether the coordinator's `Wake` was set by the producer's own call
+    /// since the release.
+    pub(super) fn credited(&self) -> bool {
+        self.credited.load(Ordering::SeqCst)
     }
 }
 
@@ -93,12 +152,15 @@ pub(super) const QUIET: Duration = Duration::from_secs(2);
 /// requires every wait of the coordinator after the release, until the
 /// refusal is gone, to end by a signal on its `Wake`: before the instant
 /// the wait named, and within `PATIENCE`, the bound of a positive event on
-/// a loaded machine; then serves it, with its waits, until `done`, with
-/// the same patience.
+/// a loaded machine; requires the producer's own call (`producer`, a
+/// coalesced one included) among the sets of that `Wake` since the
+/// release, any other signal crediting nothing; then serves it, with its
+/// waits, until `done`, with the same patience.
 pub(super) fn released_from_a_wait(
     runtime: &mut Runtime<'_>,
     what: &str,
     quiet: Duration,
+    producer: (&'static str, u32),
     standing: impl Fn(&Runtime<'_>) -> bool,
     release: impl FnOnce(Release) + Send + 'static,
     mut done: impl FnMut(&mut Runtime<'_>) -> bool,
@@ -139,13 +201,29 @@ pub(super) fn released_from_a_wait(
     let signal = Release::default();
     let releaser = {
         let signal = signal.clone();
+        let wake = runtime.wake.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
+            let _ = wake.take_sets_for_test();
             release(signal);
         })
     };
     let asleep = Instant::now() + PATIENCE;
     let mut until = until;
+    // The sets of the coordinator's `Wake` since the release, the releasing
+    // thread having discarded the older ones; whether one is the
+    // producer's own call is published to it (`Release::credited`).
+    let mut sets = Vec::new();
+    let credited = signal.credited.clone();
+    let wake = runtime.wake.clone();
+    let take_sets = |sets: &mut Vec<crate::wake::WakeSet>| {
+        sets.extend(wake.take_sets_for_test());
+        let found = sets.iter().any(|set| made_at(set, producer));
+        if found {
+            credited.store(true, Ordering::SeqCst);
+        }
+        found
+    };
     loop {
         let bound = until.map_or(asleep, |until| until.min(asleep));
         let signalled = runtime.wake.wait_until(Some(bound));
@@ -155,6 +233,7 @@ pub(super) fn released_from_a_wait(
         // `now` was sampled leaves this return before it.
         let after = signal.at().is_some_and(|released| released <= now);
         if after {
+            take_sets(&mut sets);
             assert!(
                 signalled && now < asleep && until.is_none_or(|until| now < until),
                 "{what}: a wait after the release ended without a signal (signalled {signalled}, its wait named {until:?}); {}",
@@ -167,6 +246,9 @@ pub(super) fn released_from_a_wait(
         // wait after the release must again end by a signal: a signal that
         // came before the producer's release leaves it standing.
         let next = loop {
+            if after {
+                take_sets(&mut sets);
+            }
             let now = Instant::now();
             let before = runtime.progress;
             runtime.turn_at(now).unwrap();
@@ -182,6 +264,20 @@ pub(super) fn released_from_a_wait(
         match next {
             None => {
                 assert!(after, "{what}: released before the release");
+                // The producer's own call may follow the publication the
+                // pass read: it is awaited, within the patience.
+                while !take_sets(&mut sets) {
+                    assert!(
+                        Instant::now() < asleep,
+                        "{what}: the refusal was released without the producer's own wake ({}:{}); the sets since the release: {:?}",
+                        producer.0,
+                        producer.1,
+                        sets.iter()
+                            .map(|set| (set.site.to_string(), set.thread.clone(), set.raised))
+                            .collect::<Vec<_>>()
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
                 break;
             }
             Some(next) => until = next,
@@ -288,6 +384,7 @@ fn the_writer_reading_its_channel_releases_a_full_channel() {
             runtime,
             "business channel",
             QUIET,
+            lane_space(),
             |r| {
                 r.owner
                     .outbox()
@@ -333,6 +430,7 @@ fn the_writer_reading_its_control_channel_releases_a_full_one() {
             runtime,
             "control channel",
             QUIET,
+            lane_space(),
             |r| {
                 !r.session_requests.is_empty()
                     || r.owner
@@ -384,6 +482,7 @@ fn a_write_completion_releases_the_frame_limit() {
             runtime,
             "frame limit",
             QUIET,
+            write_completion(),
             |r| r.frames.len() == 1 && r.peers.contains_key(&second),
             move |release| {
                 release.released();
@@ -526,6 +625,7 @@ fn the_closing_peers_flush_releases_its_successors_open() {
             runtime,
             "closing flush",
             CLOSE_FLUSH_FALLBACK / 2,
+            write_completion(),
             |r| r.peers.contains_key(&incumbent),
             move |release| {
                 release.released();
@@ -699,6 +799,7 @@ fn the_writer_answering_a_route_operation_releases_a_session_close() {
             runtime,
             "route operation",
             QUIET,
+            answer_flush(),
             ending,
             move |release| {
                 release.released();

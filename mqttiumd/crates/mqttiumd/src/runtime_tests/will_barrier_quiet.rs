@@ -161,6 +161,7 @@ fn a_refused_will_barrier_waits_quietly_and_goes_on_the_space_signal() {
             runtime,
             "refused barrier",
             CONNECT_LEFT,
+            super::external_release::lane_space(),
             barrier_refused,
             release,
             |_| {
