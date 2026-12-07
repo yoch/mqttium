@@ -1395,7 +1395,7 @@ struct Runtime<'a> {
     sessions: BTreeMap<SharedBytes, Session>,
     session_ids: BTreeSet<SessionId>,
     session_revisions: FlatMap<SessionId, Revision>,
-    session_requests: BTreeMap<u64, PendingSession>,
+    session_requests: SessionRequests,
     will_connects: BTreeMap<ConnectionGeneration, PendingWillConnect>,
     /// The CONNECTs of `will_connects` whose last Will check answered that
     /// their client's Will is still stored (`will_connect_waits`).
@@ -4316,21 +4316,22 @@ impl Runtime<'_> {
     }
 
     /// The generation a CONNECT of `successor` for `client_id` waits for,
-    /// if any: an earlier connection of the same Client Identifier whose
-    /// open is outstanding; the incumbent of the session the identifier
+    /// if any: the connection of an earlier CONNECT of the same Client
+    /// Identifier (earlier by arrival, `SessionRequests`, whatever the
+    /// order of the sockets) whose open is outstanding; the incumbent of the session the identifier
     /// names while its peer is in the table, unbound by the owner or not
     /// (the barrier pump closes it, `live_incumbent`); or that incumbent
     /// sealed while its close condition does not hold. The Will barrier is
-    /// sent, its answer consumed and its next deadline computed
-    /// (`will_barrier_due`) only while it is none.
+    /// sent, its answer consumed, its open stepped and its next deadline
+    /// computed (`will_barrier_due`) only while it is none.
     fn takeover_blocked_by(
         &self,
         client_id: &[u8],
         successor: ConnectionGeneration,
     ) -> Option<ConnectionGeneration> {
-        if let Some(earlier) = self.session_requests.values().find(|request| {
-            request.connection < successor && request.client_id.as_slice() == client_id
-        }) {
+        if let Some(earlier) = self.session_requests.earliest_of(client_id)
+            && earlier.connection != successor
+        {
             return Some(earlier.connection);
         }
         let old = self.incumbent_of(client_id, successor)?;
@@ -5074,9 +5075,8 @@ impl Runtime<'_> {
             {
                 self.queue(input)?;
             }
-            self.session_requests.retain(|_, pending| {
-                pending.connection != generation || pending.operation.is_some()
-            });
+            self.session_requests
+                .retain(|pending| pending.connection != generation || pending.operation.is_some());
             // Accepted writes may have completed or failed before their local
             // receipt was collected. Closure ends each exact attempt, never
             // granting a volatile retry or abandoning its bounded owner row.
@@ -5399,7 +5399,7 @@ impl Runtime<'_> {
                             .and_then(|pending| pending.close_intent)
                     });
                     self.session_requests
-                        .retain(|_, pending| pending.connection != generation);
+                        .retain(|pending| pending.connection != generation);
                     if let Some(peer) = self.peers.get_mut(&generation) {
                         if peer.session.is_some_and(|original| original != session)
                             || peer
@@ -5949,22 +5949,40 @@ impl Runtime<'_> {
                         if !self.peers.contains_key(connection) {
                             let conn = *connection;
                             self.session_requests
-                                .retain(|_, pending| pending.connection != conn);
+                                .retain(|pending| pending.connection != conn);
                             self.closing_inputs.forget_refusals();
                             continue;
                         }
                     }
                     Input::OpenSessionWillAt {
-                        connection, now, ..
+                        connection,
+                        now,
+                        client_id,
+                        ..
                     }
                     | Input::OpenSessionAt {
-                        connection, now, ..
+                        connection,
+                        now,
+                        client_id,
+                        ..
                     } => {
                         if !self.peers.contains_key(connection) {
                             let conn = *connection;
                             self.session_requests
-                                .retain(|_, pending| pending.connection != conn);
+                                .retain(|pending| pending.connection != conn);
                             self.closing_inputs.forget_refusals();
+                            continue;
+                        }
+                        // The takeover is checked again each time the open
+                        // is taken, a retry after a refusal included: one
+                        // that is blocked now waits as a pending CONNECT,
+                        // its barrier sent again once nothing blocks it.
+                        if self
+                            .takeover_blocked_by(client_id.as_slice(), *connection)
+                            .is_some()
+                        {
+                            let open = input_slot.take().expect("taken above");
+                            self.open_blocked_again(open)?;
                             continue;
                         }
                         *now = self.session_now()?;
@@ -7293,7 +7311,7 @@ impl Runtime<'_> {
     ) -> Result<(), Failure> {
         if settled {
             self.session_requests
-                .retain(|_, pending| pending.operation != Some(operation));
+                .retain(|pending| pending.operation != Some(operation));
             if !self.closing_generations.is_empty() {
                 self.resolve_sealed_opens();
             }
@@ -8956,6 +8974,63 @@ impl Runtime<'_> {
             expiry: connect.expiry,
             will: connect.will,
         })
+    }
+    /// A queued open found blocked when it is taken (`takeover_blocked_by`)
+    /// waits again as a pending CONNECT: its session request is kept, an
+    /// incumbent still open is closed for it, and its Will barrier is sent
+    /// again once nothing blocks it. A pending CONNECT is read only for its
+    /// Client Identifier, Clean Start, expiry and Will; the rest is the
+    /// peer's. Cold: the CONNECT order (`SessionRequests`) leaves nothing
+    /// to block an open between its barrier's answer and its step.
+    #[cold]
+    #[inline(never)]
+    fn open_blocked_again(&mut self, open: Input) -> Result<(), Failure> {
+        let (connection, client_id, clean_start, expiry, will) = match open {
+            Input::OpenSessionWillAt {
+                connection,
+                client_id,
+                clean_start,
+                expiry,
+                will,
+                ..
+            } => (connection, client_id, clean_start, expiry, will),
+            Input::OpenSessionAt {
+                connection,
+                client_id,
+                clean_start,
+                expiry,
+                ..
+            } => (connection, client_id, clean_start, expiry, None),
+            _ => return Err(Failure::plain("open_blocked_again_input")),
+        };
+        let Some(peer) = self.peers.get(&connection) else {
+            return Ok(());
+        };
+        let connect = codec::Connect {
+            version: peer.version.unwrap_or_default(),
+            will,
+            client_id,
+            clean_start,
+            expiry,
+            keep_alive: peer.keep_alive,
+            max_packet_size: peer.max_packet,
+            receive_maximum: peer.receive_maximum,
+            topic_alias_maximum: 0,
+            request_problem_information: true,
+        };
+        if let Some(old) = self.live_incumbent(connect.client_id.as_slice(), connection) {
+            self.ensure_takeover_closing(old)?;
+        }
+        self.will_connects.insert(
+            connection,
+            PendingWillConnect {
+                connect,
+                awaiting: false,
+                reported_pending: false,
+                retry_at: self.clock_now(),
+            },
+        );
+        Ok(())
     }
     /// Sends the Will barriers due whose takeover nothing blocks
     /// (`takeover_blocked_by`), and closes an incumbent still open that a
@@ -11871,6 +11946,7 @@ mod lane;
 mod peer_deadlines;
 mod scalar_deadlines;
 mod session_deadlines;
+mod session_requests;
 mod sink;
 mod start;
 mod timers;
@@ -11880,6 +11956,7 @@ use lane::{Lane, Ordered, Park, Releases};
 use peer_deadlines::PeerDeadline;
 use peer_deadlines::PeerDeadlines;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
+use session_requests::SessionRequests;
 pub use start::run;
 
 #[cfg(all(test, not(loom)))]
