@@ -74,11 +74,14 @@ fn a_recorded_release_is_not_awaited_from_a_resumed_client(mode: Mode) {
             Duration::from_secs(5),
             |frames| has(&frames[0], 0x70, 1) && has(&frames[0], 0x50, 9),
         );
-        let report = || format!("{mode:?}: {frames:?}; {}", runtime.rest_report());
-        assert!(has(&frames[0], 0x70, 1), "PUBCOMP: {}", report());
-        assert!(has(&frames[0], 0x50, 9), "PUBREC: {}", report());
-        assert!(!closed(&frames[0]), "{}", report());
-        assert!(runtime.peers.contains_key(&second), "{}", report());
+        // The served rounds are partial passes: the deadlines a pass would
+        // settle at its end are settled before the report reads them.
+        runtime.settle_peer_deadlines(Instant::now());
+        let report = format!("{mode:?}: {frames:?}; {}", runtime.rest_report());
+        assert!(has(&frames[0], 0x70, 1), "PUBCOMP: {report}");
+        assert!(has(&frames[0], 0x50, 9), "PUBREC: {report}");
+        assert!(!closed(&frames[0]), "{report}");
+        assert!(runtime.peers.contains_key(&second), "{report}");
     });
 }
 
@@ -152,17 +155,12 @@ fn nine_unknown_pubrels_wait_as_ordinary_responses(mode: Mode) {
             .collect();
         let mut expected: Vec<(u8, Vec<u8>)> =
             (20..29u8).map(|id| (0x70, vec![0, id, 0x92])).collect();
-        expected.push((0x40, vec![0, 40]));
-        assert_eq!(answers.len(), expected.len(), "{}", report());
-        for ((kind, body), (want, wanted)) in answers.iter().zip(&expected) {
-            assert_eq!(*kind, *want, "{}", report());
-            assert_eq!(
-                body[..wanted.len().min(body.len())],
-                wanted[..wanted.len().min(body.len())],
-                "{}",
-                report()
-            );
-        }
+        // No subscriber matches the publication: its PUBACK says so (0x10).
+        expected.push((0x40, vec![0, 40, 0x10]));
+        // Each answer decoded whole: the identifier and, for a PUBCOMP,
+        // the reason Packet Identifier not found (0x92), which a success
+        // would omit.
+        assert_eq!(answers, expected, "{}", report());
         assert!(runtime.peers.contains_key(&unknown), "{}", report());
         assert!(runtime.deferred_inputs.is_empty(), "{}", report());
     });
