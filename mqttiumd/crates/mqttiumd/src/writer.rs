@@ -195,12 +195,22 @@ impl StoreBackend {
         }
     }
 
+    /// Reports once that a log store stalled: it writes nothing more until
+    /// it is reopened. The stall can happen in a checkpoint the store
+    /// started by itself, whose error no caller sees.
+    fn report_stall(&mut self, events: &Events) {
+        if let Self::Log(store) = self {
+            report_log_stall(store, events);
+        }
+    }
+
     fn maybe_snapshot(
         &mut self,
         events: &Events,
         force: bool,
         now: Instant,
     ) -> Result<(), Failure> {
+        self.report_stall(events);
         match self {
             Self::Durable(_) => Ok(()),
             Self::Log(store) => {
@@ -219,6 +229,7 @@ impl StoreBackend {
                             "log_checkpoint_failed",
                             json!({"details":{"cause":read_err.code(),"forced":true}}),
                         );
+                        report_log_stall(store, events);
                         Err(Failure::read(read_err, ReadPhase::Snapshot))
                     }
                 }
@@ -281,6 +292,16 @@ impl StoreBackend {
         if let Self::Durable(s) = self {
             s.set_receipt_hook(hook);
         }
+    }
+}
+
+/// Reports once that `store` stalled, with a reopen as the recovery.
+fn report_log_stall(store: &mut mqttiumd_store_volatile::LogStore, events: &Events) {
+    if store.take_stall_notice() {
+        let _ = events.emit(
+            "log_store_stalled",
+            json!({"details":{"cause":"checkpoint_rename_undetermined","recovery":"reopen"}}),
+        );
     }
 }
 
@@ -2542,6 +2563,7 @@ impl DirectWriter {
     /// coordinator's pass: the instant `StoreBackend::snapshot_due` names,
     /// for which the coordinator's wait ends.
     pub(crate) fn maybe_periodic_snapshot(&mut self, now: Instant) {
+        self.store.report_stall(&self.events);
         if self.store.snapshot_due().is_some_and(|due| due <= now) {
             let _ = self.store.maybe_snapshot(&self.events, false, now);
         }
@@ -7510,6 +7532,74 @@ mod tests {
             [true, true],
             "a shard lane took a request after Stop was accepted"
         );
+    }
+
+    /// A log store that stalls in a checkpoint it started by itself (its
+    /// image gone before the rename) is reported once, at Ops level, with
+    /// a reopen as the recovery, whatever the number of writer passes.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_stalled_log_store_is_reported_once_with_reopen_as_the_recovery() {
+        use mqttiumd_store_volatile::log::StorePoint;
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-log-stall-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = dir.join("events.jsonl");
+        let events = Events::open_at(&journal, crate::events::Level::Ops).unwrap();
+        let path = dir.join("store.sqlite");
+        let mut log = mqttiumd_store_volatile::LogStore::open_or_create(
+            &path,
+            StoreIncarnation::new(1),
+            limits(),
+            None,
+            false,
+        )
+        .unwrap();
+        let scanned = dir.clone();
+        log.set_store_hook(Some(Box::new(move |point| {
+            if point == StorePoint::CheckpointRenaming {
+                for entry in std::fs::read_dir(&scanned)? {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.contains(".snapshot.") && name.ends_with(".tmp") {
+                        std::fs::remove_file(entry.path())?;
+                    }
+                }
+            }
+            Ok(())
+        })));
+        log.set_checkpoint_bytes(0);
+        let mut store = StoreBackend::Log(log);
+        assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
+        // The write that reaches the threshold is acknowledged; the
+        // checkpoint it starts stalls the store and returns no error.
+        assert!(
+            store
+                .admin(mqttiumd_store_api::AdminCommand::CreateSession {
+                    client_id: b"stalls".to_vec(),
+                })
+                .is_ok()
+        );
+        for _ in 0..3 {
+            assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
+        }
+        assert!(store.maybe_snapshot(&events, true, Instant::now()).is_err());
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|row: &serde_json::Value| row["kind"] == "log_store_stalled")
+            .collect();
+        assert_eq!(rows.len(), 1, "reported once: {rows:?}");
+        assert_eq!(
+            rows[0]["details"],
+            json!({"cause":"checkpoint_rename_undetermined","recovery":"reopen"})
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A periodic snapshot that fails after longer than its interval: the

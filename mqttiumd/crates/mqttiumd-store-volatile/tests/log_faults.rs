@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
 use mqttiumd_contract::ids::StoreIncarnation;
-use mqttiumd_lab::store::conformance::fixture_limits;
-use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
+use mqttiumd_lab::store::conformance::{World, fixture_limits};
+use mqttiumd_store_api::{AdminCommand, Applied, DurableState, DurableStore, Limits, UnknownCause};
 use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{LogWritePoint, StoreHook, StorePoint};
 
@@ -197,6 +197,23 @@ fn a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced() {
     );
     drop(again);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A hook that removes the prepared checkpoint image of the store in `dir`
+/// before its rename.
+fn image_vanishes(dir: PathBuf) -> StoreHook {
+    Box::new(move |point| {
+        if point == StorePoint::CheckpointRenaming {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.contains(".snapshot.") && name.ends_with(".tmp") {
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The prepared checkpoint image disappears before its rename: the rename
@@ -388,7 +405,9 @@ fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
             .admin(session(&format!("before-{n}")))
             .expect("acknowledged");
     }
-    store.compact().expect("the log is emptied into a checkpoint");
+    store
+        .compact()
+        .expect("the log is emptied into a checkpoint");
     drop(store);
     let broken = Arc::new(Mutex::new(true));
     let mut store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
@@ -410,5 +429,58 @@ fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
         .expect("reopen");
     assert_eq!(again.snapshot().unwrap(), expected);
     drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A checkpoint the store starts by itself at its threshold stalls it (its
+/// image gone before the rename): the write that reached the threshold is
+/// acknowledged and the checkpoint's error goes to no caller. The stall is
+/// reported once, and every later write is answered unknown with the
+/// stall as its cause, nothing written.
+#[test]
+fn a_stall_in_a_threshold_checkpoint_is_reported_once_and_named_by_later_writes() {
+    let dir = temp_dir("threshold-stall");
+    let path = dir.join("store.sqlite");
+    let mut log_path = path.clone().into_os_string();
+    log_path.push(".mlog");
+    let mut world = World::with_limits(
+        &|incarnation, limits| {
+            LogStore::open_or_create(&path, incarnation, limits, None, false).expect("log")
+        },
+        limits(),
+    );
+    world
+        .store
+        .set_store_hook(Some(image_vanishes(dir.clone())));
+    world.store.set_checkpoint_bytes(0);
+    assert!(
+        !world.store.take_stall_notice(),
+        "a healthy store has no stall"
+    );
+    let first = world.admission(1, 1, b"first", &[world.b]);
+    assert!(
+        world.store.apply(&first).committed_now(),
+        "the write that reached the threshold is acknowledged"
+    );
+    assert!(world.store.is_stalled());
+    assert!(world.store.take_stall_notice(), "the stall is reported");
+    assert!(!world.store.take_stall_notice(), "once");
+    let held = world.store.snapshot().unwrap();
+    let stalled_log = std::fs::read(&log_path).expect("the log");
+    let second = world.admission(2, 2, b"second", &[world.b]);
+    assert_eq!(
+        world.store.apply(&second),
+        Applied::unknown(UnknownCause::Stalled)
+    );
+    let third = world.admission(3, 3, b"third", &[world.b]);
+    let group = world
+        .store
+        .apply_group(&[&second, &third])
+        .expect("a group");
+    assert_eq!(group, [Applied::unknown(UnknownCause::Stalled); 2]);
+    assert_eq!(std::fs::read(&log_path).expect("the log"), stalled_log);
+    assert_eq!(world.store.snapshot().unwrap(), held);
+    assert!(!world.store.take_stall_notice(), "still reported once");
+    drop(world);
     let _ = std::fs::remove_dir_all(&dir);
 }

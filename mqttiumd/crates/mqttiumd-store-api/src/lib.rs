@@ -499,6 +499,10 @@ pub enum UnknownCause {
     /// The engine dropped the transaction of a group under a member, or a
     /// savepoint of it could not be closed: no member may be committed.
     TransactionLost,
+    /// The store has stopped writing until it is reopened (the log store,
+    /// after a checkpoint whose rename it could not tell took effect):
+    /// nothing was written.
+    Stalled,
 }
 
 impl UnknownCause {
@@ -517,6 +521,7 @@ impl UnknownCause {
             Self::RevisionExhausted => "revision_exhausted",
             Self::Commit => "commit",
             Self::TransactionLost => "transaction_lost",
+            Self::Stalled => "store_stalled",
         }
     }
 
@@ -524,7 +529,7 @@ impl UnknownCause {
     /// hint for the operator, never an input of the core or of a wire
     /// decision. False when the attempt wrote nothing (it failed before or
     /// without a write: `Begin`, `Read(_)`, `NoReceiptRoom`,
-    /// `RevisionExhausted`, `FailingMedium`); true, conservatively, when
+    /// `RevisionExhausted`, `FailingMedium`, `Stalled`); true, conservatively, when
     /// it failed at or after its commit (`Commit`, `TransactionLost`).
     /// Like the cause, it describes this attempt only: an operation an
     /// earlier attempt committed is answered `false` when, for instance,
@@ -536,7 +541,8 @@ impl UnknownCause {
             | Self::Begin
             | Self::Read(_)
             | Self::NoReceiptRoom
-            | Self::RevisionExhausted => false,
+            | Self::RevisionExhausted
+            | Self::Stalled => false,
             Self::Commit | Self::TransactionLost => true,
         }
     }
@@ -983,6 +989,7 @@ mod tests {
             UnknownCause::RevisionExhausted,
             UnknownCause::Commit,
             UnknownCause::TransactionLost,
+            UnknownCause::Stalled,
         ];
         let codes: BTreeSet<&str> = causes.iter().map(|cause| cause.code()).collect();
         assert_eq!(codes.len(), causes.len());
@@ -1004,6 +1011,7 @@ mod tests {
             UnknownCause::RevisionExhausted,
             UnknownCause::Commit,
             UnknownCause::TransactionLost,
+            UnknownCause::Stalled,
         ]
         .into_iter()
         .filter(|cause| cause.attempt_may_have_committed())

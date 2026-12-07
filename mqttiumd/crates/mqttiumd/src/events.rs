@@ -71,6 +71,7 @@ const OPS_KINDS: &[&str] = &[
     "log_checkpoint_failed",
     "log_checkpoint_saved",
     "log_rotated",
+    "log_store_stalled",
     "message_expiry_clock",
     "message_expiry_retry_exhausted",
     "packet_refused",
