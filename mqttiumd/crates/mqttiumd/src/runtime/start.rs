@@ -1868,7 +1868,7 @@ pub(super) fn runtime_on_boot<'a>(
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions,
         sessions: boot.sessions,
-        session_requests: BTreeMap::new(),
+        session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
         closing_generations: BTreeMap::new(),
