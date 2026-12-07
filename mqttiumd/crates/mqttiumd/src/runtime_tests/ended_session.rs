@@ -149,7 +149,12 @@ fn a_successor_does_not_resume_a_session_its_predecessor_ended() {
 fn successor_behind_an_unrelated_open(
     runtime: &mut Runtime<'_>,
     disconnect: Vec<u8>,
-) -> (ConnectionGeneration, TcpStream, ConnectionGeneration, TcpStream) {
+) -> (
+    ConnectionGeneration,
+    TcpStream,
+    ConnectionGeneration,
+    TcpStream,
+) {
     let (a, mut a_client) = peer(runtime);
     runtime.connect(a, connect_packet(b"ended-a")).unwrap();
     let frames = serve(runtime, &mut [&mut a_client], PATIENCE, |frames| {
