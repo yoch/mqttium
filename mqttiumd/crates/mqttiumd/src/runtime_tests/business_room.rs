@@ -754,12 +754,30 @@ fn the_binding_table_at_its_bound() {
 /// A CONNACK at the head of the box with no ordinary place left: its work
 /// notification waits with the others for a place (`pending_work`), and the
 /// CONNACK does not wait for the lane, whose packets may wait for the box
-/// it holds. Each pass of steps and dispatch finds the ordinary lane
-/// without a place (the transports are read with it); the socket is writable
-/// and no answer of the store is outstanding: the CONNACK must arrive, and
-/// its notification is served once places return.
+/// it holds. A persistent subscriber left with one stored publication
+/// connects again; each pass of steps and dispatch finds the ordinary lane
+/// without a place (the transports are read with it); the socket is
+/// writable and no answer of the store is outstanding: the CONNACK must
+/// arrive while its session waits in `pending_work`, and once places
+/// return the notification is served: the stored publication arrives
+/// within a few passes.
 fn a_connack_takes_no_ordinary_place(mode: Mode) {
     with_mode(mode, |runtime| {
+        let (left, _) =
+            super::page_admission::subscriber(runtime, b"placeless", 8, SessionExpiry::Never, b'p');
+        let session = runtime.sessions[b"placeless".as_slice()].id;
+        runtime.packet(left, 0xe0, Vec::new()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.peers.contains_key(&left) && Instant::now() < deadline {
+            round(runtime, Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!runtime.peers.contains_key(&left), "{mode:?}: the subscriber left");
+        let (publisher, mut publisher_client) = connected_without_keep_alive(runtime, b"storing");
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b'p', 0, 1, 0, b'v'])
+            .unwrap();
+        assert_eq!(frames_of(runtime, &mut publisher_client, 0x40, 1), 1);
         let (generation, mut client) = peer(runtime);
         let connect = codec::Connect {
             keep_alive: 0,
@@ -786,10 +804,26 @@ fn a_connack_takes_no_ordinary_place(mode: Mode) {
             runtime.owner.outbox().len(),
             runtime.rest_report()
         );
-        // Places return: the notification waiting for one is served.
-        for _ in 0..8 {
+        // The notification waits for a place, with the others.
+        assert!(
+            runtime.pending_work_set.contains(&session)
+                && runtime.pending_work.contains(&session),
+            "{mode:?}: the CONNACK's notification is not waiting; {}",
+            runtime.rest_report()
+        );
+        // Places return: the notification is served, and the stored
+        // publication is read and delivered.
+        let mut delivered = super::page_admission::publications(&frames, b'v');
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while delivered == 0 && Instant::now() < deadline {
             round(runtime, Instant::now());
+            delivered += super::page_admission::publications(
+                &super::page_admission::received(&mut client),
+                b'v',
+            );
+            thread::sleep(Duration::from_millis(1));
         }
+        assert_eq!(delivered, 1, "{mode:?}: {}", runtime.rest_report());
         assert!(runtime.pending_work.is_empty(), "{}", runtime.rest_report());
     });
 }
