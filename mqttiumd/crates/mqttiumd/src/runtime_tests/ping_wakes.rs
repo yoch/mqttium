@@ -17,6 +17,9 @@ use std::collections::BTreeMap;
 /// Set in the child process that runs the single-owner census.
 const CHILD: &str = "MQTTIUMD_PING_WAKES_CHILD";
 const PINGS: u32 = 6;
+/// The capacity a queue keeps when idle: one element, what one ping puts
+/// in each of the three.
+const IDLE_CAPACITY: usize = 1;
 const PERIOD: Duration = Duration::from_millis(600);
 
 /// The wake-ups of one run, per cause: how many, how many found nothing
@@ -27,6 +30,9 @@ struct Tally {
     by_cause: BTreeMap<String, [u64; 3]>,
     shrinks: u64,
     released: usize,
+    /// The queues' capacities (incoming, written, outgoing) at the last
+    /// wait before the first ping and at the last wait of the census.
+    capacities: [[usize; 3]; 2],
 }
 
 impl Tally {
@@ -66,6 +72,16 @@ impl Tally {
         }
         lines.push(format!("  total                  {:>5.2}/ping", per(total)));
         lines.push(format!(
+            "  queue capacities (incoming, written, outgoing) {:?} before the pings, {:?} after; elements of {:?} bytes",
+            self.capacities[0],
+            self.capacities[1],
+            [
+                std::mem::size_of::<net::Incoming>(),
+                std::mem::size_of::<net::Written>(),
+                std::mem::size_of::<net::Write>(),
+            ]
+        ));
+        lines.push(format!(
             "  shrinks {} releasing {} bytes ({} per shrink)",
             self.shrinks,
             self.released,
@@ -100,8 +116,8 @@ fn ready_address(events: &Path) -> std::net::SocketAddr {
     }
 }
 
-/// The client: an MQTT 3.1.1 CONNECT with a Keep Alive of 60 s, a pause,
-/// then `PINGS` exchanges `PERIOD` apart. Returns the census window: from
+/// The client: an MQTT 3.1.1 CONNECT with a Keep Alive of 60 s, three
+/// pings past the handshake, then `PINGS` exchanges `PERIOD` apart. Returns the census window: from
 /// the first PINGREQ to `PERIOD` after the last.
 fn pinger(address: std::net::SocketAddr) -> (Instant, Instant) {
     let mut stream = TcpStream::connect(address).unwrap();
@@ -114,6 +130,14 @@ fn pinger(address: std::net::SocketAddr) -> (Instant, Instant) {
     let mut connack = [0u8; 4];
     stream.read_exact(&mut connack).unwrap();
     assert_eq!(connack, [0x20, 2, 0, 0], "CONNACK");
+    // Past the handshake, which frees a queue's array once it is drained
+    // until three elements went through it.
+    for _ in 0..3 {
+        thread::sleep(PERIOD);
+        stream.write_all(&[0xc0, 0]).unwrap();
+        let mut pingresp = [0u8; 2];
+        stream.read_exact(&mut pingresp).unwrap();
+    }
     thread::sleep(PERIOD);
     let start = Instant::now();
     for _ in 0..PINGS {
@@ -175,7 +199,17 @@ fn census_run() -> Tally {
         .filter(|wake| wake.at >= from && wake.at < to)
         .cloned()
         .collect();
-    Tally::of(&wakes, &census)
+    let mut tally = Tally::of(&wakes, &census);
+    let at = |instant: Instant| {
+        census
+            .capacities
+            .iter()
+            .take_while(|(at, _)| *at < instant)
+            .last()
+            .map_or([0; 3], |(_, capacities)| *capacities)
+    };
+    tally.capacities = [at(from), at(to)];
+    tally
 }
 
 /// The single-owner census, run in a child process of this test binary.
@@ -187,6 +221,12 @@ fn single_owner_census(test: &str) -> Option<Tally> {
             println!("CENSUS {cause} {wakes} {nothing} {shrank}");
         }
         println!("SHRINKS {} {}", tally.shrinks, tally.released);
+        for (n, capacities) in tally.capacities.iter().enumerate() {
+            println!(
+                "CAPACITIES {n} {} {} {}",
+                capacities[0], capacities[1], capacities[2]
+            );
+        }
         return None;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -209,6 +249,13 @@ fn single_owner_census(test: &str) -> Option<Tally> {
                     (*cause).to_owned(),
                     [wakes.parse().unwrap(), nothing.parse().unwrap(), shrank.parse().unwrap()],
                 );
+            }
+            ["CAPACITIES", n, incoming, written, outgoing] => {
+                tally.capacities[n.parse::<usize>().unwrap()] = [
+                    incoming.parse().unwrap(),
+                    written.parse().unwrap(),
+                    outgoing.parse().unwrap(),
+                ];
             }
             ["SHRINKS", shrinks, released] => {
                 tally.shrinks = shrinks.parse().unwrap();
@@ -240,12 +287,24 @@ fn ping_wakes_single_owner() {
     check(&tally);
 }
 
-/// What every census must show: no wake-up of the idle shrink that finds
-/// nothing due.
+/// What every census must show: no wake-up of the idle shrink, and no
+/// queue grown by the pings. A ping grows no queue beyond its idle
+/// capacity, which the handshake left allocated: it allocates nothing and
+/// there is nothing to shrink.
 fn check(tally: &Tally) {
-    let (_, nothing) = tally.idle_shrink_timeouts();
+    let [before, after] = tally.capacities;
     assert_eq!(
-        nothing, 0,
-        "idle shrink wake-ups that found nothing due, over {PINGS} pings"
+        before, after,
+        "the pings changed the queues' capacities (incoming, written, outgoing)"
+    );
+    assert!(
+        after.iter().all(|&capacity| capacity <= IDLE_CAPACITY),
+        "queues above their idle capacity after the pings: {after:?}"
+    );
+    let (wakes, nothing) = tally.idle_shrink_timeouts();
+    assert_eq!(
+        (wakes, nothing),
+        (0, 0),
+        "idle shrink wake-ups (all, finding nothing due) over {PINGS} pings"
     );
 }
