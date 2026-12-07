@@ -1,7 +1,13 @@
 //! The coordinator's wake-ups for an idle connection that pings, in both
 //! serving modes: the threaded default and the single-owner mode
 //! (`--io-threads 0`, a process-wide selection, so its run is a child
-//! process of this test binary).
+//! process of this test binary). A measurement, run on demand
+//! (`--ignored`): its run is real, on the wall clock. That a ping leaves
+//! no queue above its idle capacity and arms no idle shrink holds only
+//! while the coordinator takes each packet and write receipt before the
+//! next ping, 600 ms later, which a loaded machine does not promise
+//! (two receipts queued grow a queue, legitimately). The decision itself
+//! is kept, on a frozen clock, in `idle_shrink_wake`.
 //!
 //! A real run on the log store serves one client over TCP that connects
 //! with a Keep Alive of a minute and then sends a PINGREQ every 600 ms. The
@@ -232,7 +238,14 @@ fn single_owner_census(test: &str) -> Option<Tally> {
         return None;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture", "--test-threads", "1"])
+        .args([
+            "--exact",
+            test,
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
         .env(CHILD, "1")
         .output()
         .unwrap();
@@ -279,6 +292,7 @@ fn single_owner_census(test: &str) -> Option<Tally> {
 
 /// The census of the threaded mode, reported.
 #[test]
+#[ignore = "a measurement on the wall clock, run on demand"]
 fn ping_wakes_threaded() {
     let tally = census_run();
     eprintln!("threaded, {PINGS} pings:\n{}", tally.report());
@@ -287,6 +301,7 @@ fn ping_wakes_threaded() {
 
 /// The census of the single-owner mode, reported.
 #[test]
+#[ignore = "a measurement on the wall clock, run on demand"]
 fn ping_wakes_single_owner() {
     let Some(tally) = single_owner_census("runtime::tests::ping_wakes::ping_wakes_single_owner")
     else {

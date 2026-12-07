@@ -503,6 +503,9 @@ struct ToCoreState {
     /// Saturating count of drained write receipts; while `< 3` an empty
     /// written queue frees its backing buffer immediately.
     written_seen: u8,
+    /// Write receipts the task published (tests).
+    #[cfg(test)]
+    written_published: usize,
     /// `model-trace`: the holdings of this lock its recorded holders
     /// counted (a section `rl:<n>` of a record).
     #[cfg(feature = "model-trace")]
@@ -1490,6 +1493,8 @@ impl ConnCore {
                 alive: ALIVE_ALL,
                 incoming_seen: 0,
                 written_seen: 0,
+                #[cfg(test)]
+                written_published: 0,
                 #[cfg(feature = "model-trace")]
                 sections: 0,
             }),
@@ -2387,6 +2392,10 @@ impl ConnCore {
                         #[cfg(feature = "model-trace")]
                         published.push(receipt_entry(&w));
                         push_kept(&mut state.written, w);
+                        #[cfg(test)]
+                        {
+                            state.written_published += 1;
+                        }
                         self.note_capacity(state.written.capacity());
                         pushed_written = true;
                     }
@@ -2982,6 +2991,10 @@ impl ConnCore {
                             #[cfg(feature = "model-trace")]
                             published.push(receipt_entry(&w));
                             push_kept(&mut state.written, w);
+                            #[cfg(test)]
+                            {
+                                state.written_published += 1;
+                            }
                             self.note_capacity(state.written.capacity());
                         }
                         Report::Progress(p) => {
@@ -3874,6 +3887,12 @@ impl Connection {
             state.written.capacity(),
             out.queue.capacity(),
         ]
+    }
+
+    /// The write receipts its task published so far.
+    #[cfg(test)]
+    pub(crate) fn written_published(&self) -> usize {
+        self.core.to_core.lock().unwrap().written_published
     }
 
     /// The packets its task framed that wait for the coordinator.
