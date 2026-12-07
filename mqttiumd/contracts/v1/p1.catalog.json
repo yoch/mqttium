@@ -80,12 +80,16 @@
       "name": "publish_gate",
       "values": [
         {
-          "value": "open",
-          "meaning": "No control result is pending and no lifecycle transition is under way: the PUBLISH reaches the slot of its identifier, where the other guards of the event decide."
+          "value": "collision",
+          "meaning": "The PUBLISH carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE that waits for its store result on the same connection: the identifier is in use, and the connection is closed for the protocol error before the guard held and the slot of the identifier are examined. It takes precedence over every other guard of a PUBLISH (record 0074, as amended). Only an Absent slot meets it: a SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending no PUBLISH of its identifier on its connection creates an exchange."
         },
         {
           "value": "held",
-          "meaning": "A pending control result (a SUBSCRIBE or UNSUBSCRIBE that waits for its store result) or a lifecycle transition under way holds every PUBLISH back: before the slot of its identifier is examined, the PUBLISH is handed back intact and waits for the result to be delivered. It takes precedence over every other guard of a PUBLISH, in every state (record 0074, as amended)."
+          "meaning": "No identifier collision, and a pending control result (a SUBSCRIBE or UNSUBSCRIBE that waits for its store result) or a lifecycle transition under way holds every PUBLISH back: before the slot of its identifier is examined, the PUBLISH is handed back intact and waits for the result to be delivered. It takes precedence over every other guard of a PUBLISH but the identifier collision, in every state (record 0074, as amended)."
+        },
+        {
+          "value": "open",
+          "meaning": "No identifier collision, no control result pending and no lifecycle transition under way: the PUBLISH reaches the slot of its identifier, where the other guards of the event decide."
         }
       ]
     },

@@ -2316,13 +2316,21 @@ mod tests {
             BTreeSet::from(["resumed", "same"]),
             "one row after a reconnect and one on a live connection"
         );
-        // Past the guard every PUBLISH meets first (record 0074, as
+        // Past the identifier collision, which no exchange in this state
+        // meets, and the guard every PUBLISH meets first (record 0074, as
         // amended): while it holds the PUBLISH back, it is handed back.
-        let (held, rules): (Vec<_>, Vec<_>) = rules
+        let (gated, rules): (Vec<_>, Vec<_>) = rules
             .into_iter()
-            .partition(|(guard, ..)| names(guard, "publish_gate") == ["held"]);
-        assert_eq!(held.len(), 1, "one row for a held PUBLISH");
-        assert_eq!(held[0].1, "DEFER");
+            .partition(|(guard, ..)| names(guard, "publish_gate") != ["open"]);
+        let gates: Vec<(Vec<&str>, &str)> = gated
+            .iter()
+            .map(|(guard, disposition, ..)| (names(guard, "publish_gate"), *disposition))
+            .collect();
+        assert_eq!(
+            gates,
+            [(vec!["held"], "DEFER"), (vec!["collision"], "UNREACHABLE")],
+            "one row for a held PUBLISH, one for a collision"
+        );
         for (guard, disposition, required, forbidden) in rules {
             assert_eq!(names(guard, "publish_gate"), ["open"], "{guard}");
             assert_eq!(disposition, "TRANSITION", "{guard}");

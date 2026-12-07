@@ -106,7 +106,47 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.absent.publish.collision). The packet emits nothing."
+    },
+    {
+      "id": "inbound_qos2.absent.publish.collision",
+      "machine": "inbound_qos2",
+      "state_class": "Absent",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ]
+      },
+      "disposition": "CLOSE",
+      "next_state_class": "Absent",
+      "required_effects": [
+        "CloseConnection"
+      ],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: a PUBLISH that carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE waiting for its result on the same connection uses an identifier in use. The owner closes the connection for the protocol error before the guard every PUBLISH meets is examined, whatever the capacity: the collision takes precedence over inbound_qos2.absent.publish.held and every other PUBLISH row of the state. Nothing else is emitted and no exchange is created."
     },
     {
       "id": "inbound_qos2.admission_pending.publish.replay_after_reconnect",
@@ -216,7 +256,43 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.admission_pending.publish.collision). The packet emits nothing."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.publish.collision",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [],
+      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
     },
     {
       "id": "inbound_qos2.admission_pending.committed.authorize",
@@ -390,7 +466,43 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.await_pubrel.publish.collision). The packet emits nothing."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.publish.collision",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [],
+      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
     },
     {
       "id": "inbound_qos2.await_pubrel.pubrel.release",
@@ -2091,7 +2203,43 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.release_pending.publish.collision). The packet emits nothing."
+    },
+    {
+      "id": "inbound_qos2.release_pending.publish.collision",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [],
+      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
     },
     {
       "id": "inbound_qos2.release_pending.pubrel.replay",
@@ -2752,7 +2900,43 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.release_requested.publish.collision). The packet emits nothing."
+    },
+    {
+      "id": "inbound_qos2.release_requested.publish.collision",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [],
+      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
     },
     {
       "id": "inbound_qos2.release_requested.pubrel.repeat",

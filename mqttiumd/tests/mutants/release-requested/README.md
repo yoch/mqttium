@@ -2,7 +2,7 @@
 
 Each patch breaks one rule of the amendment in the pure core; the named
 test in `crates/mqttiumd-core/src/owner/release_requested.rs`,
-`release_wake.rs` or `registry_guards.rs` must fail
+`release_wake.rs`, `registry_guards.rs` or `registry_fidelity.rs` must fail
 with the patch applied and pass without it.
 
 | Mutant | Rule it breaks | Test that detects it |
@@ -19,11 +19,12 @@ with the patch applied and pass without it.
 | `late-answer-uncorrelated-judged` | `inbound_qos2.{await_pubrel,release_requested,release_pending}.admission_result.unanswered` and `.release_result.unanswered`: a late result is judged against the history of its operation whatever effect it answers | `a_late_refusal_of_the_admission_on_a_resolution_no_longer_retained_is_absorbed` (also `a_late_refusal_of_a_committed_release_still_retained_is_a_fault`) |
 | `in-flight-answer-uncorrelated-applied` | `inbound_qos2.release_pending.release_result.unanswered` for the release the exchange waits for: an answer to a resolution no longer retained is applied | `the_release_waited_for_is_judged_by_the_effect_it_answers_then_by_its_facts` |
 | `released-history-not-judged` | `inbound_qos2.{await_pubrel,release_requested,release_pending}.release_result.contradiction`: a late result of a committed release is absorbed, as if every stale release result were | `a_late_refusal_of_a_committed_release_still_retained_is_a_fault` |
+| `collision-behind-gate` | `inbound_qos2.absent.publish.collision`: the guard every PUBLISH meets is examined before the identifier collision, and a PUBLISH of the identifier of a pending SUBSCRIBE is handed back instead of closing the connection | `a_publish_of_the_identifier_of_a_pending_subscribe_closes_before_the_gate` |
 
 From the repository root:
 
 ```bash
 git apply mqttiumd/tests/mutants/release-requested/<name>.mutant
-cargo test -p mqttiumd-core -- owner::release_requested owner::release_wake owner::registry_guards   # from mqttiumd/: must fail
+cargo test -p mqttiumd-core -- owner::release_requested owner::release_wake owner::registry_guards owner::registry_fidelity   # from mqttiumd/: must fail
 git apply -R mqttiumd/tests/mutants/release-requested/<name>.mutant
 ```

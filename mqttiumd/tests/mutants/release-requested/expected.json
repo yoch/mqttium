@@ -1,7 +1,7 @@
 {
   "format": "mqttiumd.release-requested-mutants",
   "schema_version": 1,
-  "scope": "pure Owner transition controls of record 0074 as amended (rules inbound_qos2.await_pubrel.pubrel.request, inbound_qos2.release_requested.*, inbound_qos2.*.publish.held, the late-result rows of AwaitPubrel and ReleasePending, release_continuation.*); not network or independent oracle qualification",
+  "scope": "pure Owner transition controls of record 0074 as amended (rules inbound_qos2.await_pubrel.pubrel.request, inbound_qos2.release_requested.*, inbound_qos2.*.publish.held, inbound_qos2.*.publish.collision, the late-result rows of AwaitPubrel and ReleasePending, release_continuation.*); not network or independent oracle qualification",
   "mutants": [
     {
       "name": "reply-room-only",
@@ -86,6 +86,13 @@
       "patch": "released-history-not-judged.mutant",
       "test": "owner::registry_guards::a_late_refusal_of_a_committed_release_still_retained_is_a_fault",
       "reason": "a_late_refusal_of_a_retained_committed_release_absorbed"
+    },
+    {
+      "name": "collision-behind-gate",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "collision-behind-gate.mutant",
+      "test": "owner::registry_fidelity::a_publish_of_the_identifier_of_a_pending_subscribe_closes_before_the_gate",
+      "reason": "a_publish_of_the_identifier_of_a_pending_subscribe_handed_back_instead_of_closing"
     }
   ]
 }
