@@ -402,17 +402,16 @@ fn maintenance_asked_by_a_refused_packet_is_taken_before_a_wait() {
     });
 }
 
-/// A close queued behind a packet of its connection that then waits for a
-/// store result cannot be taken before that packet: it rotates in its lane
-/// without reaching the core. It is refused by its dependency, not
-/// untried, also after another connection's input made a pass
-/// productive: the pass waits instead of turning for ever. The release (the
-/// retry a delivered result grants) takes the packet, then the close.
+/// A close queued behind a packet of its connection that then needs a
+/// store result: the connection is sealed, so the packet refused is
+/// discarded, never deferred where no peer and no timer would wake it.
+/// The close is taken only after the packet (it never overtakes it), and
+/// the passes come to a wait with neither left.
 #[test]
-fn a_close_behind_a_packet_that_waits_for_a_result_waits_with_it() {
+fn a_close_behind_a_packet_refused_after_the_seal_goes_once_it_is_discarded() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
         let (generation, _socket) = connected(runtime, b"close-behind", SessionExpiry::Never);
-        let (other, _other_socket) = connected(runtime, b"unrelated", SessionExpiry::Never);
+        let (_other, _other_socket) = connected(runtime, b"unrelated", SessionExpiry::Never);
         quiesce(runtime);
         runtime.force_packet_capacity = Some((generation, Resource::ResultSlots));
         // The packet is queued, then its transport ends: the close is
@@ -423,33 +422,16 @@ fn a_close_behind_a_packet_that_waits_for_a_result_waits_with_it() {
             .unwrap();
         runtime.close(generation, "test_lost").unwrap();
         assert!(!runtime.closing_inputs.is_empty(), "the close was queued");
-        let passes = passes_until_wait(runtime);
-        assert!(
-            !runtime.closing_inputs.is_empty() && runtime.deferred_inputs.len() == 1,
-            "a wait after {passes} passes: the close or the packet left early: {}",
-            runtime.rest_report()
-        );
-        // Another connection's input makes a pass productive: what the
-        // passes before it refused is forgotten, and the close is still
-        // behind the packet.
-        runtime
-            .packet(other, 0x30, unmatched_publication(1))
-            .unwrap();
-        let passes = passes_until_wait(runtime);
-        assert!(
-            !runtime.closing_inputs.is_empty() && runtime.deferred_inputs.len() == 1,
-            "a wait after {passes} passes: the close or the packet left early: {}",
-            runtime.rest_report()
-        );
-        runtime.force_packet_capacity = None;
         runtime.selection_trace = Some(Vec::new());
-        runtime.deferred_retries = runtime.deferred_inputs.len();
         let passes = passes_until_wait(runtime);
         let trace = runtime.selection_trace.take().unwrap_or_default();
         assert!(
             runtime.closing_inputs.is_empty() && runtime.deferred_inputs.is_empty(),
-            "a wait after {passes} passes after the release left the packet or the close"
+            "a wait after {passes} passes left the packet or the close: {}",
+            runtime.rest_report()
         );
+        assert!(runtime.closing_generations.is_empty(), "not retired");
+        runtime.force_packet_capacity = None;
         let selected = |what: &str| {
             trace
                 .iter()

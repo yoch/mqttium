@@ -271,6 +271,8 @@ fn with_runtime_at(
         sessions: boot.sessions,
         session_requests: BTreeMap::new(),
         will_connects: BTreeMap::new(),
+        closing_generations: BTreeMap::new(),
+        incumbents: FlatMap::new(),
         will_reads: None,
         last_will_deferred: None,
         next_session_request: 0,
@@ -9918,14 +9920,9 @@ fn overlapping_same_client_will_connects_leave_the_replacement_connected() {
                 will_connect(b"overlap-will", SessionExpiry::Never),
             )
             .unwrap();
-        // Both authentic SQLite barrier reads precede either Open submission.
+        // The first's authentic SQLite barrier read precedes its Open; the
+        // replacement's barrier waits for that open, then takes it over.
         let one = runtime
-            .writer
-            .threaded_mut()
-            .control_receiver
-            .recv_timeout(PATIENCE)
-            .unwrap();
-        let two = runtime
             .writer
             .threaded_mut()
             .control_receiver
@@ -9934,20 +9931,11 @@ fn overlapping_same_client_will_connects_leave_the_replacement_connected() {
         assert!(matches!(
             &one,
             ControlResponse::WillBarrier {
+                connection,
                 result: Ok(false),
-                ..
-            }
-        ));
-        assert!(matches!(
-            &two,
-            ControlResponse::WillBarrier {
-                result: Ok(false),
-                ..
-            }
+            } if *connection == first
         ));
         runtime.apply_control_response(one).unwrap();
-        runtime.drain_inputs().unwrap();
-        runtime.apply_control_response(two).unwrap();
         runtime.drain_inputs().unwrap();
         until(runtime, |r| {
             r.session_requests.is_empty()
@@ -10929,6 +10917,8 @@ fn direct_runtime<'a>(
         sessions: boot.sessions,
         session_requests: BTreeMap::new(),
         will_connects: BTreeMap::new(),
+        closing_generations: BTreeMap::new(),
+        incumbents: FlatMap::new(),
         will_reads: None,
         last_will_deferred: None,
         next_session_request: 0,
@@ -11372,6 +11362,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
 
 #[path = "runtime_tests/business_room.rs"]
 mod business_room;
+#[path = "runtime_tests/closing_record.rs"]
+mod closing_record;
 #[path = "runtime_tests/combined_charging.rs"]
 mod combined_charging;
 #[path = "runtime_tests/expiry_batch.rs"]
@@ -11404,8 +11396,6 @@ mod peer_deadlines;
 mod per_pass;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
-#[path = "runtime_tests/closing_record.rs"]
-mod closing_record;
 #[path = "runtime_tests/release_close.rs"]
 mod release_close;
 #[path = "runtime_tests/release_held.rs"]

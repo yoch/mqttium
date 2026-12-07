@@ -6,13 +6,19 @@ use super::scalar_waits::*;
 use super::*;
 
 /// A connection with a Will whose barrier waits for its retry at
-/// `retry_at`, taking over `previous`.
+/// `retry_at`, taking over `previous` (the incumbent of its session,
+/// whose Client Identifier it then has).
 fn pending_barrier(
     runtime: &mut Runtime<'_>,
     client: &[u8],
     retry_at: Instant,
     previous: Option<ConnectionGeneration>,
 ) -> (ConnectionGeneration, TcpStream) {
+    let client = if previous.is_some() {
+        &b"barrier-incumbent"[..]
+    } else {
+        client
+    };
     let (generation, socket) = peer(runtime);
     let connect = codec::Connect {
         keep_alive: 0,
@@ -28,7 +34,6 @@ fn pending_barrier(
         generation,
         PendingWillConnect {
             connect,
-            previous,
             awaiting: false,
             reported_pending: true,
             retry_at,

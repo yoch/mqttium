@@ -939,7 +939,6 @@ struct PendingFrame {
 }
 struct PendingWillConnect {
     connect: codec::Connect,
-    previous: Option<ConnectionGeneration>,
     awaiting: bool,
     reported_pending: bool,
     retry_at: Instant,
@@ -950,6 +949,45 @@ struct PendingSession {
     operation: Option<OperationId>,
     close_intent: Option<CloseIntent>,
 }
+/// A generation between the loss of its transport (its seal, at
+/// `finish_close`) and its logical retirement (its last closing fact
+/// applied): what its close and a takeover of its session wait for, read
+/// from here and never inferred from the owner's binding, which a protocol
+/// close drops early.
+struct ClosingGeneration {
+    /// The session it was opened on, fixed at the seal, or at the open's
+    /// commit when it was sealed while its open was outstanding.
+    session: Option<SessionId>,
+    /// What its close ends or detaches, fixed at the seal.
+    close_intent: Option<CloseIntent>,
+    /// Its inputs in `inputs` and `ack_inputs` not yet disposed of: none
+    /// of it is ever deferred once sealed.
+    undisposed_inputs: u32,
+    /// The packet identifiers of fresh publications of it that were
+    /// discarded, sealed: a later PUBREL of one is discarded too.
+    suppressed_pubrels: BTreeSet<mqttiumd_contract::ids::InboundPacketId>,
+    /// Its session open was outstanding at the seal and is not yet
+    /// resolved: its commit queues its closing facts then.
+    opening: bool,
+}
+
+impl ClosingGeneration {
+    /// The close condition: every accepted input of the generation is
+    /// disposed of, and no release of its session is unresolved (none
+    /// recorded and not submitted, none submitted and unanswered, none
+    /// fenced and owed again). The release's `Persist` goes to the
+    /// writer's ordinary lane and the close's detach or end to its control
+    /// lane, which the writer serves first: only the answer proves the
+    /// release committed.
+    #[inline]
+    fn is_settled(&self, owner: &Owner) -> bool {
+        self.undisposed_inputs == 0
+            && self
+                .session
+                .is_none_or(|session| !owner.releases_unresolved(session))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CloseIntent {
     expiry: SessionExpiry,
@@ -1276,6 +1314,13 @@ struct Runtime<'a> {
     session_revisions: FlatMap<SessionId, Revision>,
     session_requests: BTreeMap<u64, PendingSession>,
     will_connects: BTreeMap<ConnectionGeneration, PendingWillConnect>,
+    /// The generations sealed and not yet retired (`ClosingGeneration`):
+    /// empty while no connection is closing.
+    closing_generations: BTreeMap<ConnectionGeneration, ClosingGeneration>,
+    /// The incumbent generation of each session, from the commit of its
+    /// open to the retirement of its closing record or the commit of a
+    /// successor's open: an unbind does not clear it.
+    incumbents: FlatMap<SessionId, ConnectionGeneration>,
     will_reads: Option<EffectId>,
     last_will_deferred: Option<(OperationId, mqttiumd_core::owner::WillDeferredReason)>,
     next_session_request: u64,
@@ -3644,6 +3689,13 @@ impl Runtime<'_> {
         } else if self.ordinary_room() == 0 {
             return Err(Failure::plain("core_input_budget"));
         }
+        // A sealed generation queues nothing more: its inputs were
+        // counted once at its seal (`seal_inputs`).
+        debug_assert!(
+            input_connection(&input)
+                .is_none_or(|generation| !self.closing_generations.contains_key(&generation)),
+            "an input queued for a sealed generation"
+        );
         if matches!(
             input,
             Input::ObservedPuback { .. } | Input::ObservedQos2Ack { .. }
@@ -3942,31 +3994,234 @@ impl Runtime<'_> {
         }
     }
 
-    /// The close condition of `generation`, the one its logical close (its
-    /// session's detach or end), and the open of a session taking it over,
-    /// wait for. Sealed at its accepted ingress cut-off (what its transport
-    /// still holds is not read), every input of the connection the lanes
-    /// accepted is disposed of: none is queued, parked or deferred, a PUBREL
-    /// included and a publication of its identifier before it. And no
-    /// release of its session is unresolved: no PUBREL recorded and not yet
-    /// submitted, no release submitted whose answer the owner has not
-    /// applied, none fenced and owed again (`Owner::releases_unresolved`).
-    /// The release's `Persist` goes to the writer's ordinary lane and the
-    /// close's detach or end to its control lane, which the writer serves
-    /// first: only the answer proves the release committed. It holds after
-    /// the connection's peer is gone: the owner keeps the session's binding
-    /// until its close is applied.
-    fn generation_settled(&self, generation: ConnectionGeneration) -> bool {
-        !self
+    /// The close condition of `generation` (`ClosingGeneration::is_settled`),
+    /// which holds for a generation not sealed or already retired. Tests.
+    #[cfg(test)]
+    fn closing_settled(&self, generation: ConnectionGeneration) -> bool {
+        self.closing_generations
+            .get(&generation)
+            .is_none_or(|closing| closing.is_settled(&self.owner))
+    }
+
+    /// The generation a CONNECT of `successor` for `client_id` waits for,
+    /// if any: an earlier connection of the same Client Identifier whose
+    /// open is outstanding; the incumbent of the session the identifier
+    /// names while its peer is in the table, unbound by the owner or not
+    /// (the barrier pump closes it, `live_incumbent`); or that incumbent
+    /// sealed while its close condition does not hold. The Will barrier is
+    /// sent, its answer consumed and its next deadline computed
+    /// (`will_barrier_due`) only while it is none.
+    fn takeover_blocked_by(
+        &self,
+        client_id: &[u8],
+        successor: ConnectionGeneration,
+    ) -> Option<ConnectionGeneration> {
+        if let Some(earlier) = self.session_requests.values().find(|request| {
+            request.connection < successor && request.client_id.as_slice() == client_id
+        }) {
+            return Some(earlier.connection);
+        }
+        let old = self.incumbent_of(client_id, successor)?;
+        if self.peers.contains_key(&old)
+            || self
+                .closing_generations
+                .get(&old)
+                .is_some_and(|closing| !closing.is_settled(&self.owner))
+        {
+            return Some(old);
+        }
+        None
+    }
+
+    /// The incumbent of the session `client_id` names, other than
+    /// `successor`.
+    #[inline]
+    fn incumbent_of(
+        &self,
+        client_id: &[u8],
+        successor: ConnectionGeneration,
+    ) -> Option<ConnectionGeneration> {
+        let session = self.sessions.get(client_id)?.id;
+        self.incumbents
+            .get(&session)
+            .copied()
+            .filter(|old| *old != successor)
+    }
+
+    /// The incumbent of `client_id`'s session whose peer is still in the
+    /// table: a CONNECT taking the session over closes it.
+    fn live_incumbent(
+        &self,
+        client_id: &[u8],
+        successor: ConnectionGeneration,
+    ) -> Option<ConnectionGeneration> {
+        self.incumbent_of(client_id, successor)
+            .filter(|old| self.peers.contains_key(old))
+    }
+
+    /// Whether a publication of `packet_id` on `session` is fresh: no
+    /// exchange of it awaits its PUBREL (a duplicate of one is not).
+    fn fresh_publication(
+        &self,
+        session: Option<SessionId>,
+        packet_id: mqttiumd_contract::ids::InboundPacketId,
+    ) -> bool {
+        !session.is_some_and(|session| {
+            matches!(
+                self.owner.exchange(session, packet_id),
+                Some((_, mqttiumd_core::owner::ExchangePhase::AwaitPubrel))
+            )
+        })
+    }
+
+    /// Seals `generation` (I1): its deferred inputs leave `deferred_inputs`
+    /// in their order. A fresh publication is discarded and suppresses a
+    /// later PUBREL of its identifier; a PUBREL suppressed, or of no
+    /// exchange, is discarded; a PUBREL of a known exchange goes to the
+    /// front of the ordinary lane, ahead of its connection's later inputs,
+    /// where the core consumes it (a release short of capacity is recorded
+    /// on its exchange, never deferred). Then its inputs in the lanes are
+    /// counted once: its close waits for them.
+    #[cold]
+    #[inline(never)]
+    fn seal_inputs(&mut self, generation: ConnectionGeneration, closing: &mut ClosingGeneration) {
+        if !self.deferred_inputs.is_empty() {
+            let mut releases = Vec::new();
+            let mut index = 0;
+            let mut head_removed = false;
+            while index < self.deferred_inputs.len() {
+                if input_connection(&self.deferred_inputs[index]) != Some(generation) {
+                    index += 1;
+                    continue;
+                }
+                head_removed |= index == 0;
+                let input = self.deferred_inputs.remove(index).expect("indexed");
+                if deferral_connection(&input).is_some() {
+                    self.note_deferred_pop_of(generation);
+                }
+                match &input {
+                    Input::Packet {
+                        packet:
+                            InboundPacket::Publish {
+                                packet_id: Some(id),
+                                ..
+                            },
+                        ..
+                    } => {
+                        if self.fresh_publication(closing.session, *id) {
+                            closing.suppressed_pubrels.insert(*id);
+                        }
+                    }
+                    Input::Packet {
+                        packet: InboundPacket::Pubrel { packet_id },
+                        ..
+                    } if !closing.suppressed_pubrels.contains(packet_id)
+                        && closing.session.is_some_and(|session| {
+                            self.owner.exchange(session, *packet_id).is_some()
+                        }) =>
+                    {
+                        releases.push(input);
+                    }
+                    _ => {}
+                }
+            }
+            if head_removed {
+                self.deferred_retries = self.deferred_inputs.len();
+            }
+            for release in releases.into_iter().rev() {
+                self.inputs.push_front(release);
+            }
+        }
+        let undisposed = self
             .inputs
             .all()
             .chain(self.ack_inputs.iter())
-            .chain(self.deferred_inputs.iter())
-            .any(|older| input_connection(older) == Some(generation))
-            && self
-                .owner
-                .session_for_connection(generation)
-                .is_none_or(|session| !self.owner.releases_unresolved(session))
+            .filter(|input| input_connection(input) == Some(generation))
+            .count();
+        closing.undisposed_inputs = u32::try_from(undisposed).unwrap_or(u32::MAX);
+    }
+
+    /// An input taken from its lane while a generation is closing (cold):
+    /// one of a sealed generation is disposed of (`Some`), and discarded
+    /// here (`Some(true)`) when it is a PUBREL its generation suppressed.
+    #[cold]
+    #[inline(never)]
+    fn sealed_input_taken(&mut self, input: &Input) -> Option<bool> {
+        let generation = input_connection(input)?;
+        let closing = self.closing_generations.get_mut(&generation)?;
+        closing.undisposed_inputs = closing.undisposed_inputs.saturating_sub(1);
+        let discarded = matches!(
+            input,
+            Input::Packet {
+                packet: InboundPacket::Pubrel { packet_id },
+                ..
+            } if closing.suppressed_pubrels.contains(packet_id)
+        );
+        if closing.undisposed_inputs == 0 || discarded {
+            self.closing_inputs.forget_refusals();
+        }
+        Some(discarded)
+    }
+
+    /// The generation whose closing record retires once `input`, a fact of
+    /// the closing lane just taken, is applied: its last closing fact, its
+    /// open resolved (cold).
+    #[cold]
+    #[inline(never)]
+    fn terminal_closing_fact(&self, input: &Input) -> Option<ConnectionGeneration> {
+        let generation = closing_generation(input)?;
+        let closing = self.closing_generations.get(&generation)?;
+        (!closing.opening
+            && !self
+                .closing_inputs
+                .iter()
+                .any(|queued| closing_generation(queued) == Some(generation)))
+        .then_some(generation)
+    }
+
+    /// Retires the closing record of `generation`: exactly once, at its
+    /// last closing fact applied, or when its open resolves after it. Its
+    /// session's incumbent is cleared if it is still this generation.
+    #[cold]
+    #[inline(never)]
+    fn retire_closing(&mut self, generation: ConnectionGeneration) {
+        if let Some(closing) = self.closing_generations.remove(&generation)
+            && let Some(session) = closing.session
+            && self.incumbents.get(&session) == Some(&generation)
+        {
+            self.incumbents.remove(&session);
+        }
+    }
+
+    /// A sealed generation whose open was outstanding and is now resolved
+    /// with no commit, its closing facts all applied, retires (cold).
+    #[cold]
+    #[inline(never)]
+    fn resolve_sealed_opens(&mut self) {
+        let resolved: Vec<_> = self
+            .closing_generations
+            .iter()
+            .filter(|(generation, closing)| {
+                closing.opening
+                    && !self
+                        .session_requests
+                        .values()
+                        .any(|request| request.connection == **generation)
+            })
+            .map(|(generation, _)| *generation)
+            .collect();
+        for generation in resolved {
+            if let Some(closing) = self.closing_generations.get_mut(&generation) {
+                closing.opening = false;
+            }
+            if !self
+                .closing_inputs
+                .iter()
+                .any(|queued| closing_generation(queued) == Some(generation))
+            {
+                self.retire_closing(generation);
+            }
+        }
     }
 
     /// What deferred packets wait for may be there: they are tried again
@@ -4290,6 +4545,7 @@ impl Runtime<'_> {
                     on_loss
                 })),
             };
+            let mut opening = None;
             for pending in self
                 .session_requests
                 .values_mut()
@@ -4298,7 +4554,20 @@ impl Runtime<'_> {
                 if pending.close_intent.is_none() {
                     pending.close_intent = Some(intent);
                 }
+                if pending.operation.is_some() {
+                    opening = pending.close_intent;
+                }
             }
+            // The seal: the generation's identity is fixed here, its
+            // session the one it was opened on, whatever the owner did to
+            // its binding since.
+            let mut closing = ClosingGeneration {
+                session: peer.session,
+                close_intent: opening.or(peer.session.map(|_| intent)),
+                undisposed_inputs: 0,
+                suppressed_pubrels: BTreeSet::new(),
+                opening: opening.is_some(),
+            };
             if let Some(session) = peer.session
                 && let Some(input) = Self::closure_input(session, generation, opened_by, intent)
             {
@@ -4336,19 +4605,11 @@ impl Runtime<'_> {
                     })?;
                 }
             }
-            // A deferred PUBREL is not dropped with them: decoded before
-            // the close, it is applied in its turn, and the close of its
-            // session waits for it (`generation_settled`).
-            self.retain_deferred(|input| {
-                input_connection(input) != Some(generation)
-                    || matches!(
-                        input,
-                        Input::Packet {
-                            packet: InboundPacket::Pubrel { .. },
-                            ..
-                        }
-                    )
-            });
+            // Nothing of the sealed generation stays deferred: its
+            // deferred PUBRELs of known exchanges are consumed in the
+            // ordinary lane, the rest discarded (`seal_inputs`).
+            self.seal_inputs(generation, &mut closing);
+            self.closing_generations.insert(generation, closing);
             self.outgoing_bindings
                 .retain(|(connection, _), _| connection.generation != generation);
             peer.io.close();
@@ -4617,11 +4878,25 @@ impl Runtime<'_> {
                 self.session_revisions.insert(session, revision);
                 let origin = self.origin();
                 if let Some(generation) = connection {
-                    let close_intent = self
-                        .session_requests
-                        .values()
-                        .find(|pending| pending.connection == generation)
-                        .and_then(|pending| pending.close_intent);
+                    // The incumbent of the session from this commit on.
+                    self.incumbents.insert(session, generation);
+                    // Sealed while its open was outstanding: its record
+                    // learns its session, and its close the intent fixed
+                    // at the seal.
+                    let sealed = self
+                        .closing_generations
+                        .get_mut(&generation)
+                        .map(|closing| {
+                            closing.session = Some(session);
+                            closing.opening = false;
+                            closing.close_intent
+                        });
+                    let close_intent = sealed.flatten().or_else(|| {
+                        self.session_requests
+                            .values()
+                            .find(|pending| pending.connection == generation)
+                            .and_then(|pending| pending.close_intent)
+                    });
                     self.session_requests
                         .retain(|_, pending| pending.connection != generation);
                     if let Some(peer) = self.peers.get_mut(&generation) {
@@ -4798,28 +5073,14 @@ impl Runtime<'_> {
             .map_err(event_failure)
     }
 
-    /// Already collected TCP facts precede the logical close. The transport
-    /// itself is already shut down, and no later bytes are admitted this way.
-    fn queued_generation_is_current(
-        &self,
-        generation: ConnectionGeneration,
-    ) -> Result<bool, Failure> {
-        if self.closing_inputs.iter().any(|input| matches!(input, Input::ConnectionClosed { connection } if *connection == generation)) {
-            return Ok(true);
-        }
-        self.admit_generation(generation)
-    }
-
     fn pop_closing_input(&mut self) -> Option<Input> {
         let input = self.closing_inputs.pop_front()?;
-        let generation = match &input {
-            Input::ConnectionClosed { connection } => *connection,
-            Input::EndSessionWill { connection, .. }
-            | Input::EndSession { connection, .. }
-            | Input::DetachSession { connection, .. } => connection.generation,
-            _ => unreachable!("closing lane classification"),
-        };
-        if self.generation_settled(generation) {
+        let generation = closing_generation(&input).expect("closing lane classification");
+        if self
+            .closing_generations
+            .get(&generation)
+            .is_none_or(|closing| closing.is_settled(&self.owner))
+        {
             Some(input)
         } else {
             // Refused by the older input or the release: a release of that
@@ -5101,6 +5362,25 @@ impl Runtime<'_> {
                     self.held_results.push(input_slot.take().expect("selected"));
                     continue;
                 }
+                // While a generation is closing, an input of it taken is
+                // disposed of, and the last closing fact of one retires
+                // its record once applied.
+                // Already collected TCP facts of a sealed generation precede
+                // its logical close: they are current until it retires. Its
+                // transport is already shut down, and no later bytes are
+                // admitted this way.
+                let mut sealed = false;
+                let mut retires = None;
+                if !self.closing_generations.is_empty() {
+                    match self.sealed_input_taken(input) {
+                        Some(true) => continue,
+                        Some(false) => sealed = true,
+                        None => {}
+                    }
+                    if Self::closing_input(input) {
+                        retires = self.terminal_closing_fact(input);
+                    }
+                }
                 if !from_retry
                     && !self.deferred_by_conn.is_empty()
                     && let Some(connection) = deferral_connection(input)
@@ -5119,7 +5399,7 @@ impl Runtime<'_> {
                         target,
                     } => {
                         let (conn, pi, rsn) = (*connection, *packet_id, *reason);
-                        if !self.queued_generation_is_current(conn.generation)? {
+                        if !(sealed || self.admit_generation(conn.generation)?) {
                             self.journal_puback_ignored(
                                 conn,
                                 pi,
@@ -5149,7 +5429,7 @@ impl Runtime<'_> {
                         ..
                     } => return Err(Failure::plain("uncorrelated_puback_input")),
                     Input::Packet { connection, .. } => {
-                        if !self.queued_generation_is_current(*connection)? {
+                        if !(sealed || self.admit_generation(*connection)?) {
                             // A close behind it may go now.
                             self.closing_inputs.forget_refusals();
                             continue;
@@ -5989,6 +6269,11 @@ impl Runtime<'_> {
                         return Err(self.core_fault(fault));
                     }
                 }
+                if let Some(generation) = retires
+                    && applied
+                {
+                    self.retire_closing(generation);
+                }
                 if applied {
                     if self.shards.is_some() {
                         self.shard_post_step(was_rejected_certain);
@@ -6448,6 +6733,9 @@ impl Runtime<'_> {
         if settled {
             self.session_requests
                 .retain(|_, pending| pending.operation != Some(operation));
+            if !self.closing_generations.is_empty() {
+                self.resolve_sealed_opens();
+            }
             // A known no-effect result is not a completed detach/expiry.
             // Stop observably rather than silently losing the continuation
             // or manufacturing a second command while its outcome is unknown.
@@ -6592,6 +6880,38 @@ impl Runtime<'_> {
         business: Option<ConnectionGeneration>,
         from_retry: bool,
     ) -> Result<(), Failure> {
+        // A packet of a sealed generation is discarded, never deferred: no
+        // peer and no timer would wake it (I1). A fresh publication
+        // suppresses a later PUBREL of its identifier. A refused
+        // acknowledgement goes back to its lane, still undisposed.
+        if !self.closing_generations.is_empty()
+            && let Some(generation) = input_connection(&input)
+            && let Some(closing) = self.closing_generations.get(&generation)
+        {
+            if let Input::Packet { packet, .. } = &input {
+                if let InboundPacket::Publish {
+                    packet_id: Some(id),
+                    ..
+                } = packet
+                    && self.fresh_publication(closing.session, *id)
+                {
+                    self.closing_generations
+                        .get_mut(&generation)
+                        .expect("sealed")
+                        .suppressed_pubrels
+                        .insert(*id);
+                }
+                if from_retry {
+                    self.deferred_retries = self.deferred_inputs.len();
+                }
+                self.closing_inputs.forget_refusals();
+                return Ok(());
+            }
+            self.closing_generations
+                .get_mut(&generation)
+                .expect("sealed")
+                .undisposed_inputs += 1;
+        }
         match input {
             expiry @ Input::MessagesExpired { .. } => {
                 self.message_expiry_input = Some(expiry);
@@ -7034,30 +7354,19 @@ impl Runtime<'_> {
         match response {
             ControlResponse::WillBarrier { connection, result } => {
                 let pending = result?;
-                let earlier_open = self.will_connects.get(&connection).is_some_and(|waiting| {
-                    self.session_requests.values().any(|request| {
-                        request.connection < connection
-                            && request.client_id == waiting.connect.client_id
-                    })
+                // The incumbent is resolved again, by Client Identifier: the
+                // answer may come after the barrier was sent while none
+                // was there.
+                let blocked = self.will_connects.get(&connection).is_some_and(|waiting| {
+                    self.takeover_blocked_by(waiting.connect.client_id.as_slice(), connection)
+                        .is_some()
                 });
-                let attached = self
-                    .will_connects
-                    .get(&connection)
-                    .and_then(|waiting| self.sessions.get(waiting.connect.client_id.as_slice()))
-                    .and_then(|session| self.owner.connection_of(session.id))
-                    .is_some_and(|old| old != connection && self.peers.contains_key(&old));
-                // The incumbent's close condition is evaluated again: the
-                // answer may come after the barrier was sent while it held.
-                let unsettled = self
-                    .will_connects
-                    .get(&connection)
-                    .is_some_and(|waiting| !self.incumbent_closed(waiting));
                 if let Some(waiting) = self.will_connects.get_mut(&connection) {
                     if !waiting.awaiting {
                         return Err(Failure::plain("will_barrier_correlation"));
                     }
                     waiting.awaiting = false;
-                    if pending || earlier_open || attached || unsettled {
+                    if pending || blocked {
                         if !waiting.reported_pending {
                             self.events
                                 .emit_with("will_connect_deferred", || {
@@ -7824,18 +8133,13 @@ impl Runtime<'_> {
             peer.connect_expiry = connect.expiry;
             peer.will_managed = connect.will.is_some();
         }
-        let old = self
-            .sessions
-            .get(connect.client_id.as_slice())
-            .and_then(|session| self.owner.connection_of(session.id));
-        if let Some(old) = old.filter(|old| *old != generation) {
+        if let Some(old) = self.live_incumbent(connect.client_id.as_slice(), generation) {
             self.ensure_takeover_closing(old)?;
         }
         self.will_connects.insert(
             generation,
             PendingWillConnect {
                 connect,
-                previous: old.filter(|old| *old != generation),
                 awaiting: false,
                 reported_pending: false,
                 retry_at: self.clock_now(),
@@ -8006,45 +8310,40 @@ impl Runtime<'_> {
             will: connect.will,
         })
     }
-    /// Whether the connection a pending CONNECT takes over, if any, is
-    /// closed for it: its peer is gone and its close condition holds
-    /// (`generation_settled`). The Will barrier is sent, its answer
-    /// consumed and its next deadline computed (`will_barrier_due`) only
-    /// then: while it does not hold, nothing is due.
-    fn incumbent_closed(&self, pending: &PendingWillConnect) -> bool {
-        pending
-            .previous
-            .is_none_or(|old| !self.peers.contains_key(&old) && self.generation_settled(old))
-    }
+    /// Sends the Will barriers due whose takeover nothing blocks
+    /// (`takeover_blocked_by`), and closes an incumbent still open that a
+    /// due one takes over.
     fn pump_will_connects(&mut self) -> Result<(), Failure> {
+        if self.will_connects.is_empty() {
+            return Ok(());
+        }
         let now = self.clock_now();
-        let ready: Vec<_> = self
-            .will_connects
-            .iter()
-            .filter(|(_, pending)| {
-                !pending.awaiting && pending.retry_at <= now && self.incumbent_closed(pending)
-            })
-            .take(LIFECYCLE_IN_FLIGHT)
-            .map(|(id, _)| *id)
-            .collect();
+        // In their order: a barrier to send, or an incumbent still open to
+        // close first.
+        let mut ready = Vec::new();
+        let mut barriers = 0;
+        for (connection, pending) in &self.will_connects {
+            if pending.awaiting || pending.retry_at > now {
+                continue;
+            }
+            let client = pending.connect.client_id.as_slice();
+            if let Some(old) = self.live_incumbent(client, *connection) {
+                ready.push((*connection, Some(old)));
+            } else if self.takeover_blocked_by(client, *connection).is_none()
+                && barriers < LIFECYCLE_IN_FLIGHT
+            {
+                barriers += 1;
+                ready.push((*connection, None));
+            }
+        }
         // The barriers are enqueued without a signal; the writer is
         // signalled once for them on every exit, an error included. A
         // refusal of the lane leaves the barriers due waiting for a place.
         self.will_barrier_blocked = false;
         let mut sent = false;
         let result = 'pump: {
-            for connection in ready {
-                let current = self
-                    .will_connects
-                    .get(&connection)
-                    .and_then(|pending| self.sessions.get(pending.connect.client_id.as_slice()))
-                    .and_then(|session| self.owner.connection_of(session.id))
-                    .filter(|old| *old != connection && self.peers.contains_key(old));
-                if let Some(old) = current {
-                    self.will_connects
-                        .get_mut(&connection)
-                        .expect("pending connect")
-                        .previous = Some(old);
+            for (connection, incumbent) in ready {
+                if let Some(old) = incumbent {
                     if let Err(failure) = self.ensure_takeover_closing(old) {
                         break 'pump Err(failure);
                     }
@@ -10520,6 +10819,16 @@ struct Sink<'a, 'b> {
     wake_control: bool,
     session_change: Option<AppliedSessionChange>,
     error: Option<Failure>,
+}
+/// The generation of a fact of the closing lane.
+fn closing_generation(input: &Input) -> Option<ConnectionGeneration> {
+    match input {
+        Input::ConnectionClosed { connection } => Some(*connection),
+        Input::EndSessionWill { connection, .. }
+        | Input::EndSession { connection, .. }
+        | Input::DetachSession { connection, .. } => Some(connection.generation),
+        _ => None,
+    }
 }
 fn input_connection(input: &Input) -> Option<ConnectionGeneration> {
     match input {

@@ -189,19 +189,21 @@ impl Runtime<'_> {
     }
 
     /// When `pump_will_connects` sends a barrier: the earliest retry of a
-    /// barrier not sent whose incumbent connection is closed for it, gone
-    /// and settled (`incumbent_closed`); while it is not, nothing is due:
+    /// barrier not sent whose takeover nothing blocks
+    /// (`takeover_blocked_by`); while one does, nothing is due:
     /// the answer of what it waits for wakes the coordinator. A barrier due
     /// at `now` that the writer's control lane refused waits for a place.
     fn will_barrier_due(&self, now: Instant) -> Option<Instant> {
         self.will_connects
-            .values()
-            .filter(|pending| {
-                !pending.awaiting
-                    && self.incumbent_closed(pending)
-                    && !(self.will_barrier_blocked && pending.retry_at <= now)
+            .iter()
+            .filter(|(_, pending)| {
+                !pending.awaiting && !(self.will_barrier_blocked && pending.retry_at <= now)
             })
-            .map(|pending| pending.retry_at)
+            .filter(|(connection, pending)| {
+                self.takeover_blocked_by(pending.connect.client_id.as_slice(), **connection)
+                    .is_none()
+            })
+            .map(|(_, pending)| pending.retry_at)
             .min()
     }
 
@@ -370,10 +372,12 @@ impl Runtime<'_> {
         }
         // The Will barriers: `pump_will_connects`, of which a barrier the
         // writer's lane refused waits for a place.
-        for pending in self.will_connects.values() {
-            let previous_gone = self.incumbent_closed(pending);
+        for (connection, pending) in &self.will_connects {
+            let unblocked = self
+                .takeover_blocked_by(pending.connect.client_id.as_slice(), *connection)
+                .is_none();
             let refused = self.will_barrier_blocked && pending.retry_at <= now;
-            if !pending.awaiting && previous_gone && !refused {
+            if !pending.awaiting && unblocked && !refused {
                 owed.push((Scalar::WillBarrier, pending.retry_at));
             }
         }
