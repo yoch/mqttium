@@ -294,6 +294,25 @@ jobs:
         run: |
           cargo clippy -p mqttiumd --all-targets --features test-hooks --locked -- -D warnings
           cargo test -p mqttiumd --features test-hooks --locked
+      # The runs above serve the coordinator without its 20 ms tick, as the
+      # product does at K = 0. The replays whose transcripts or seeds were
+      # kept with the tick also run with it, comparing the historical texts
+      # as kept (runtime_tests/replay/mod.rs says which run executes what).
+      - name: The replays kept with the 20 ms tick
+        env:
+          MQTTIUMD_CAPPED_IDLE: "1"
+        # Each named test must execute: a renamed one would match nothing.
+        run: |
+          cargo test -p mqttiumd --features test-hooks --locked --lib -- --exact \
+            runtime::replay::selftests::start_up_is_scheduled_one_step_at_a_time \
+            runtime::replay::r1::r1_a_lost_open_answer_of_a_group_is_resolved_from_its_own_receipt \
+            runtime::replay::r1::r1_control_a_withheld_open_is_fenced_and_refused \
+            runtime::replay::r1::r1b_an_open_resolved_after_its_connect_deadline_is_reconciled_without_a_connack \
+            runtime::replay::r1::r1b_executes_the_same_after_a_real_delay_before_the_open \
+            runtime::replay::r1::r1_kept_as_executed_replays_to_itself \
+            runtime::replay::campaign::tests::a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel \
+            2>&1 | tee "$RUNNER_TEMP/capped-replays.log"
+          grep -q '^test result: ok. 7 passed' "$RUNNER_TEMP/capped-replays.log"
       - name: The distribution profile builds
         run: cargo build -p mqttiumd --profile dist --locked
       # ADR 0072: R2 and R1 recorded again under the test-only feature
