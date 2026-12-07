@@ -3157,10 +3157,13 @@ impl Runtime<'_> {
                 generation.get(),
             );
         }
-        // The wait ends at the earliest entry: an idle shrink there is
-        // armed at the instant it is due, not at an earlier one at which
-        // the coordinator would wake only to arm it again.
+        // The wait ends at the earliest entry: an idle shrink there, once
+        // the pass settled the index at `now` (`PeerDeadlines::prune`,
+        // nothing visited or armed since), is armed at the instant it is
+        // due, not at an earlier one at which the coordinator would wake
+        // only to arm it again.
         if let Some((at, generation, PeerDeadline::IdleShrink)) = self.peer_deadlines.first()
+            && self.peer_deadlines.settled == Some(now)
             && at > revalidated
             && let Some(peer) = self.peers.get(&generation)
         {
