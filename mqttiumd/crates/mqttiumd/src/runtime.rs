@@ -606,8 +606,9 @@ struct Peer {
     pending: bool,
     will_managed: bool,
     has_opened_by: bool,
-    /// Active since its queues were last shrunk: they are shrunk once it
-    /// has been idle long enough (`PeerDeadline::IdleShrink`).
+    /// Active since its queues were last shrunk with a queue above its
+    /// idle capacity or a receive window: they are shrunk once it has been
+    /// idle long enough (`PeerDeadline::IdleShrink`).
     shrink_listed: bool,
     /// The kinds of deadline with an entry in `Runtime::peer_deadlines`.
     armed: u8,
@@ -9211,8 +9212,12 @@ impl Runtime<'_> {
                 match self.peers.get_mut(&generation) {
                     Some(peer) => {
                         if active {
-                            peer.shrink_listed = true;
                             peer.active_ns = now_ns;
+                            // Something to shrink: a queue above its idle
+                            // capacity, or a receive window to drop.
+                            if peer.io.queues_grown() || peer.receiving.is_some() {
+                                peer.shrink_listed = true;
+                            }
                         }
                         self.peer_deadlines.arm(
                             generation,
