@@ -219,7 +219,8 @@ fn image_vanishes(dir: PathBuf) -> StoreHook {
 /// The prepared checkpoint image disappears before its rename: the rename
 /// fails and the temporary name is gone, which does not establish that the
 /// image was installed (here it was not). The compact must fail and keep
-/// the old log: every earlier acknowledgement is recovered.
+/// the old log, the stalled store must refuse another write and leave the
+/// log as it was, and every earlier acknowledgement is recovered.
 #[test]
 fn a_checkpoint_image_gone_before_its_rename_fails_the_compact_and_keeps_the_log() {
     let dir = temp_dir("image-gone");
@@ -233,23 +234,24 @@ fn a_checkpoint_image_gone_before_its_rename_fails_the_compact_and_keeps_the_log
             .expect("acknowledged");
     }
     let expected = store.snapshot().unwrap();
-    let scanned = dir.clone();
-    store.set_store_hook(Some(Box::new(move |point| {
-        if point == StorePoint::CheckpointRenaming {
-            for entry in std::fs::read_dir(&scanned)? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.contains(".snapshot.") && name.ends_with(".tmp") {
-                    std::fs::remove_file(entry.path())?;
-                }
-            }
-        }
-        Ok(())
-    })));
+    let mut log_path = path.clone().into_os_string();
+    log_path.push(".mlog");
+    let old_log = std::fs::read(&log_path).expect("the log");
+    store.set_store_hook(Some(image_vanishes(dir.clone())));
     assert!(
         store.compact().is_err(),
         "a rename whose effect cannot be told fails the compact"
     );
+    assert!(
+        store.admin(session("after-stall")).is_err(),
+        "the stalled store refuses another write"
+    );
+    assert_eq!(
+        std::fs::read(&log_path).expect("the log"),
+        old_log,
+        "the old log is kept, and the refused write leaves it as it was"
+    );
+    assert_eq!(store.snapshot().unwrap(), expected, "nothing applied");
     drop(store);
     let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
         .expect("reopen");
@@ -266,7 +268,10 @@ fn a_checkpoint_image_gone_before_its_rename_fails_the_compact_and_keeps_the_log
 /// (`BeforeSync`): the frame is in the page cache only. A reopen replays it
 /// from a clean tail. It must not open if the log's sync fails, and the
 /// sync comes before the recovered outcome is visible, or a power loss
-/// after the open could erase an outcome the store has confirmed.
+/// after the open could erase an outcome the store has confirmed. The
+/// failure is injected through the operation that performs the sync (the
+/// point and the sync are one call): an open without that sync fails this
+/// witness.
 #[test]
 fn a_reopen_syncs_a_replayed_frame_before_exposing_it() {
     let dir = temp_dir("replayed-frame");

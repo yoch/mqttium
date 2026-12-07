@@ -122,6 +122,19 @@ impl Points {
         let _ = point;
         Ok(())
     }
+
+    /// Performs `sync`, the sync `point` stands for: the point and its sync
+    /// are one operation, and a hook's error at `point` takes the place of
+    /// the sync's result.
+    #[inline]
+    fn sync(
+        &mut self,
+        point: StorePoint,
+        sync: impl FnOnce() -> Result<(), OpenError>,
+    ) -> Result<(), OpenError> {
+        self.pass(point).map_err(OpenError::WriterLock)?;
+        sync()
+    }
 }
 
 /// Maximum commands committed in one `LogStore::apply_group` frame.
@@ -631,10 +644,7 @@ impl LogStore {
                 // copy of the writes since the checkpoint before, and a
                 // power loss after its replacement could restore that one.
                 drop(file);
-                points
-                    .pass(StorePoint::DirectorySync)
-                    .map_err(OpenError::WriterLock)?;
-                sync_parent_dir(path)?;
+                points.sync(StorePoint::DirectorySync, || sync_parent_dir(path))?;
                 let (wal, key) =
                     write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
                 (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN, false)
@@ -660,15 +670,14 @@ impl LogStore {
                 // stopped before its sync): the log is synced before any
                 // recovered outcome is exposed, or a power loss could erase
                 // an outcome the store confirmed.
-                points
-                    .pass(StorePoint::LogSync)
-                    .map_err(OpenError::WriterLock)?;
-                if cut {
-                    file.sync_all()
-                } else {
-                    file.sync_data()
-                }
-                .map_err(OpenError::WriterLock)?;
+                points.sync(StorePoint::LogSync, || {
+                    if cut {
+                        file.sync_all()
+                    } else {
+                        file.sync_data()
+                    }
+                    .map_err(OpenError::WriterLock)
+                })?;
                 // The log's name may be one whose directory sync failed
                 // before a restart (a writer that did not sync it at open
                 // could have written and confirmed frames there): a power
@@ -678,10 +687,7 @@ impl LogStore {
                 // for the first frame (`dir_sync_due`).
                 let replayed = valid_len > WAL_HEADER_LEN;
                 if replayed {
-                    points
-                        .pass(StorePoint::DirectorySync)
-                        .map_err(OpenError::WriterLock)?;
-                    sync_parent_dir(&wal_path)?;
+                    points.sync(StorePoint::DirectorySync, || sync_parent_dir(&wal_path))?;
                 }
                 let alloc_len = if cut { valid_len } else { file_len };
                 (file, key, valid_len, alloc_len, !replayed)
@@ -827,12 +833,9 @@ impl LogStore {
             return Err(OpenError::WriterLock(error));
         }
         self.rotation_due = Some((state.ledger.incarnation(), state.revision));
-        if let Err(error) = self
-            .points
-            .pass(StorePoint::CheckpointRenamed)
-            .map_err(OpenError::WriterLock)
-            .and_then(|()| sync_parent_dir(&self.path))
-        {
+        if let Err(error) = self.points.sync(StorePoint::CheckpointRenamed, || {
+            sync_parent_dir(&self.path)
+        }) {
             self.dir_sync_due = true;
             return Err(error);
         }
@@ -844,10 +847,9 @@ impl LogStore {
         if !self.dir_sync_due {
             return Ok(());
         }
+        let wal_path = &self.wal_path;
         self.points
-            .pass(StorePoint::DirectorySync)
-            .map_err(OpenError::WriterLock)?;
-        sync_parent_dir(&self.wal_path)?;
+            .sync(StorePoint::DirectorySync, || sync_parent_dir(wal_path))?;
         self.dir_sync_due = false;
         Ok(())
     }
