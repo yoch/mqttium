@@ -3797,6 +3797,19 @@ impl Connection {
             || matches!(self.wire_progress.receiver, InboundRx::Std(_))
     }
 
+    /// The capacities of its incoming, written and outgoing queues
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn queue_capacities(&self) -> [usize; 3] {
+        let state = self.core.to_core.lock().unwrap();
+        let out = self.core.outgoing.lock().unwrap();
+        [
+            state.incoming.capacity(),
+            state.written.capacity(),
+            out.queue.capacity(),
+        ]
+    }
+
     /// The packets its task framed that wait for the coordinator.
     #[cfg(test)]
     pub(crate) fn framed_waiting(&self) -> usize {
