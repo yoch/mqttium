@@ -457,7 +457,7 @@ fn threaded_a_refused_resolution_does_not_fence_the_answers_that_return_its_perm
 /// The Will of a connection lost, read from the store: its page, held back
 /// from the lanes before any step reads it (`hold_will_page`), and the
 /// Will's client.
-fn held_will_page(runtime: &mut Runtime<'_>) -> (Input, TcpStream) {
+pub(super) fn held_will_page(runtime: &mut Runtime<'_>) -> (Input, TcpStream) {
     let (generation, client) = peer(runtime);
     runtime
         .connect(
@@ -517,7 +517,7 @@ fn held_will_page(runtime: &mut Runtime<'_>) -> (Input, TcpStream) {
 }
 
 /// Whether the Will read was decided: no read, no admission, no deferral.
-fn will_decided(runtime: &Runtime<'_>) -> bool {
+pub(super) fn will_decided(runtime: &Runtime<'_>) -> bool {
     let status = runtime.owner.will_status();
     !status.reading && !status.admission_pending && status.deferred.is_none()
 }
