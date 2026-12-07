@@ -1,0 +1,14 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -4377,8 +4377,9 @@ impl Owner {
+     /// keeps when receipts are collected (the check of `step`). A plan
+     /// larger than this waits for ever, even with the box empty.
+     fn usable_effect_slots(&self) -> usize {
+-        let kept = if self.receipts.enabled { 2 } else { 0 };
+-        self.outbox.capacity().saturating_sub(kept)
++        // MUTANT held-answer-beyond-box: a held answer is planned beside
++        // the change whatever the box can ever hold.
++        usize::MAX
+     }
+ 
+     /// The frame that answers an exchange goes to the connection that is
