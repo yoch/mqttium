@@ -2566,8 +2566,9 @@ mod tests {
                 required: &["CloseConnection"],
                 forbidden: &["Persist", "EmitPubrec"],
             },
-            // Its wake submits the release once capacity is back, and is
-            // handed back while it is not.
+            // The attempt the shared continuation makes for the exchange it
+            // selected submits the release once capacity is back, and hands
+            // the continuation back while it is not.
             Expected {
                 state: "ReleaseRequested",
                 event: "ReleaseWake",
@@ -2585,6 +2586,65 @@ mod tests {
                 next: "ReleaseRequested",
                 required: &[],
                 forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
+            },
+            // Only a requested exchange is ever selected (record 0074, as
+            // amended).
+            Expected {
+                state: "Absent",
+                event: "ReleaseWake",
+                point: &[SUFFICIENT],
+                disposition: "UNREACHABLE",
+                next: "Absent",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            // The continuation is the owner's, shared by every deferred
+            // release: one outstanding at most, a fenced retry served
+            // before a requested release, handed back whole when short.
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseWakeAsked",
+                point: &[("selection", "requested")],
+                disposition: "TRANSITION",
+                next: "WakeOutstanding",
+                required: &[],
+                forbidden: &["Continue"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "fenced_retry"), SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "WakeIdle",
+                required: &["Persist"],
+                forbidden: &["EmitPubcomp"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "requested"), SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "WakeIdle",
+                required: &["Persist"],
+                forbidden: &["EmitPubcomp"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "requested"), INSUFFICIENT],
+                disposition: "DEFER",
+                next: "WakeOutstanding",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "Continue"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "none"), SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "WakeIdle",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline"],
             },
             // A replayed PUBREL asks for no second release (ADM-005).
             Expected {

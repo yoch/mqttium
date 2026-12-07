@@ -2375,7 +2375,7 @@
         "MU-01",
         "MU-17"
       ],
-      "justification": "Record 0074: the wake submits the requested release once, by the ordinary path of inbound_qos2.await_pubrel.pubrel.release: one ReleaseInbound under a new OperationId, its deadline, and no PUBCOMP before the commit (ACK-001). The exchange leaves ReleaseRequested, so no later wake or repeated PUBREL submits it again (MU-17)."
+      "justification": "Record 0074: the attempt for the selected exchange submits the requested release once, by the ordinary path of inbound_qos2.await_pubrel.pubrel.release: one ReleaseInbound under a new OperationId, its deadline, and no PUBCOMP before the commit (ACK-001). The exchange leaves ReleaseRequested, so no later attempt or repeated PUBREL submits it again (MU-17); the continuation is consumed (release_continuation.outstanding.continuation.requested)."
     },
     {
       "id": "inbound_qos2.release_requested.wake.defer",
@@ -2409,15 +2409,15 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074: a wake that still finds what the release lacks missing (effect slots, the room for the answer, receipts) is handed back whole with nothing drawn or emitted, as any command submission short of capacity (command.prepared.submit.defer); the request stands and the same wake is stepped again when what it waits for is released."
+      "justification": "Record 0074: an attempt that still finds what the release lacks missing (effect slots, the room for the answer, receipts) hands the whole continuation back with nothing drawn or emitted, as any command submission short of capacity (command.prepared.submit.defer); the request stands and the same continuation, stepped again, selects again (release_continuation.outstanding.continuation.defer)."
     },
     {
-      "id": "inbound_qos2.absent.wake.stale",
+      "id": "inbound_qos2.absent.wake.unreachable",
       "machine": "inbound_qos2",
       "state_class": "Absent",
       "event_class": "ReleaseWake",
       "guard_partition": {},
-      "disposition": "IGNORE_STALE",
+      "disposition": "UNREACHABLE",
       "next_state_class": "Absent",
       "required_effects": [],
       "forbidden_effects": [
@@ -2431,11 +2431,13 @@
       "resource_delta_class": "none",
       "requirements": [
         "ARC-011",
-        "DEM-010"
+        "DEM-015"
       ],
-      "witnesses": [],
+      "witnesses": [
+        "P1-19"
+      ],
       "mutations": [],
-      "justification": "A wake serves only an exchange in ReleaseRequested. When the requested exchange is gone (its session ended), the wake finds none and is consumed without effect; it never creates or touches another exchange."
+      "justification": "The attempt is made only for the exchange the shared continuation selected when it was stepped, an exchange in ReleaseRequested (release_continuation.outstanding.continuation.requested). A requested exchange that ended with its session is no longer selectable: the continuation then serves another deferred release or none (P1-19)."
     },
     {
       "id": "inbound_qos2.admission_pending.wake.unreachable",
@@ -2464,7 +2466,7 @@
         "P1-02"
       ],
       "mutations": [],
-      "justification": "A wake is addressed only to an exchange in ReleaseRequested; an exchange whose admission is pending has received no PUBREL and holds no request."
+      "justification": "The attempt is made only for the exchange the shared continuation selected, an exchange in ReleaseRequested; an exchange whose admission is pending has received no PUBREL and is never selected."
     },
     {
       "id": "inbound_qos2.await_pubrel.wake.unreachable",
@@ -2493,7 +2495,7 @@
         "P1-03"
       ],
       "mutations": [],
-      "justification": "A wake is addressed only to an exchange in ReleaseRequested; at AwaitPubrel no PUBREL was consumed and no request exists. After a crash a requested release is recovered here, with no wake owed: the client sends PUBREL again."
+      "justification": "The attempt is made only for the exchange the shared continuation selected, an exchange in ReleaseRequested; at AwaitPubrel no PUBREL was consumed and the exchange is never selected. After a crash a requested release is recovered here, with no wake owed: the client sends PUBREL again."
     },
     {
       "id": "inbound_qos2.release_pending.wake.unreachable",
@@ -2523,7 +2525,293 @@
         "P1-10"
       ],
       "mutations": [],
-      "justification": "A wake is addressed only to an exchange in ReleaseRequested; a wake that submitted the release consumed itself, and a release pending is reissued only by its own result or deadline, never by a wake."
+      "justification": "The attempt is made only for the exchange the shared continuation selected, an exchange in ReleaseRequested; a release pending, or a known fenced one awaiting its fresh preparation, is never selected as a requested release. Its fresh preparation is selected as a fenced retry (release_continuation.outstanding.continuation.fenced_retry), never as this attempt."
+    },
+    {
+      "id": "release_continuation.idle.asked.draw",
+      "machine": "release_continuation",
+      "state_class": "WakeIdle",
+      "event_class": "ReleaseWakeAsked",
+      "guard_partition": {
+        "selection": [
+          "fenced_retry",
+          "requested",
+          "other_control"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeOutstanding",
+      "required_effects": [
+        "Continue"
+      ],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: the owner draws one continuation for all its deferred releases, the known fenced ones awaiting their fresh preparation and the requested ones. It is addressed to no exchange and selects what it serves only when it is stepped."
+    },
+    {
+      "id": "release_continuation.idle.asked.nothing",
+      "machine": "release_continuation",
+      "state_class": "WakeIdle",
+      "event_class": "ReleaseWakeAsked",
+      "guard_partition": {
+        "selection": [
+          "none"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeIdle",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Continue",
+        "Persist",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-015"
+      ],
+      "witnesses": [],
+      "mutations": [],
+      "justification": "Nothing is deferred: no continuation is drawn. Receipt maintenance asked by the same input is outside this registry."
+    },
+    {
+      "id": "release_continuation.outstanding.asked.coalesced",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseWakeAsked",
+      "guard_partition": {},
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeOutstanding",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Continue",
+        "Persist",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-015",
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074: one continuation is outstanding at most; asking again draws no second one, whatever has been deferred since."
+    },
+    {
+      "id": "release_continuation.outstanding.continuation.fenced_retry",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {
+        "selection": [
+          "fenced_retry"
+        ],
+        "effect_capacity": [
+          "sufficient"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeIdle",
+      "required_effects": [
+        "Persist"
+      ],
+      "forbidden_effects": [
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-005",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-17"
+      ],
+      "justification": "A known fenced release awaiting its fresh preparation takes precedence over every requested release: the continuation prepares it again under a new OperationId and is consumed. Every requested release stays in ReleaseRequested and owes a new wake."
+    },
+    {
+      "id": "release_continuation.outstanding.continuation.requested",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {
+        "selection": [
+          "requested"
+        ],
+        "effect_capacity": [
+          "sufficient"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeIdle",
+      "required_effects": [
+        "Persist"
+      ],
+      "forbidden_effects": [
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ARC-011",
+        "ACK-001",
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: with no fenced retry eligible, the continuation selects the requested release after the last one it served, whichever exchange was requested when it was drawn, and makes its attempt (inbound_qos2.release_requested.wake.submit); it is consumed. A requested exchange that ended meanwhile is not selected."
+    },
+    {
+      "id": "release_continuation.outstanding.continuation.defer",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {
+        "selection": [
+          "fenced_retry",
+          "requested",
+          "other_control"
+        ],
+        "effect_capacity": [
+          "insufficient"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "WakeOutstanding",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "Continue",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "What the selected work needs is still missing: the continuation is handed back whole with nothing drawn or emitted and stays outstanding; stepped again, it selects again."
+    },
+    {
+      "id": "release_continuation.outstanding.continuation.other_control",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {
+        "selection": [
+          "other_control"
+        ],
+        "effect_capacity": [
+          "sufficient"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeIdle",
+      "required_effects": [],
+      "forbidden_effects": [
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-015"
+      ],
+      "witnesses": [],
+      "mutations": [],
+      "justification": "No deferred release is eligible: the continuation serves the control work of outbound deliveries, outside this registry, and is consumed."
+    },
+    {
+      "id": "release_continuation.outstanding.continuation.none",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {
+        "selection": [
+          "none"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeIdle",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "Continue",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-015",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [],
+      "justification": "Nothing is eligible, for instance the only requested exchange ended with its session: the continuation is consumed without effect and touches no exchange."
+    },
+    {
+      "id": "release_continuation.idle.continuation.stale",
+      "machine": "release_continuation",
+      "state_class": "WakeIdle",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {},
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "WakeIdle",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "Continue",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [],
+      "mutations": [],
+      "justification": "A continuation already consumed, stepped again, serves nothing."
     },
     {
       "id": "command.prepared.result.unreachable",

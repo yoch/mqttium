@@ -88,6 +88,27 @@
           "meaning": "Any other reason of a certain refusal: a new preparation could not change it."
         }
       ]
+    },
+    {
+      "name": "selection",
+      "values": [
+        {
+          "value": "fenced_retry",
+          "meaning": "A known fenced release awaits its fresh preparation and a control receipt is available. It takes precedence over every requested release."
+        },
+        {
+          "value": "requested",
+          "meaning": "No fenced retry is eligible and at least one exchange is in ReleaseRequested: the continuation selects the first one after the last one it served, in turn."
+        },
+        {
+          "value": "other_control",
+          "meaning": "No deferred release is eligible, a control receipt is available and control work of outbound deliveries is pending: the same continuation serves it, outside this registry."
+        },
+        {
+          "value": "none",
+          "meaning": "Nothing the continuation serves is eligible: every requested release ended with its session or was served, and no fenced retry or control work is eligible."
+        }
+      ]
     }
   ],
   "event_classes": [
@@ -127,8 +148,23 @@
     },
     {
       "name": "ReleaseWake",
-      "meaning": "The capacity-return wake of a requested release: the one coalesced continuation the owner draws for its requested releases, stepped once the room, the effect slots or the receipts the release lacked may be back. It serves one exchange in ReleaseRequested, in turn (record 0074).",
+      "meaning": "The attempt the shared release continuation (machine release_continuation) makes for the one exchange it selected when it was stepped, an exchange in ReleaseRequested: its release is submitted, or the whole continuation is handed back. The attempt touches no other exchange (record 0074, as amended).",
       "guard_dimensions": [
+        "effect_capacity"
+      ]
+    },
+    {
+      "name": "ReleaseWakeAsked",
+      "meaning": "The adapter asks the owner for the wake of its deferred releases (MaintainReceipts), once the room, the effect slots or the receipts they lacked may be back.",
+      "guard_dimensions": [
+        "selection"
+      ]
+    },
+    {
+      "name": "ReleaseContinuation",
+      "meaning": "The one continuation the owner drew for its deferred releases is stepped. It is addressed to no exchange: it selects what it serves when it is stepped (record 0074, as amended).",
+      "guard_dimensions": [
+        "selection",
         "effect_capacity"
       ]
     },
@@ -190,6 +226,17 @@
         "AdmissionResult",
         "ReleaseResult",
         "ReleaseWake"
+      ]
+    },
+    {
+      "name": "release_continuation",
+      "state_classes": [
+        "WakeIdle",
+        "WakeOutstanding"
+      ],
+      "event_classes": [
+        "ReleaseWakeAsked",
+        "ReleaseContinuation"
       ]
     },
     {
