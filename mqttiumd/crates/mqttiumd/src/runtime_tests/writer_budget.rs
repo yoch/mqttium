@@ -134,8 +134,7 @@ fn answers_behind_a_full_box(writers: Writers) {
             r.frames.len() == 1 && (queued > 0 || !r.deferred_inputs.is_empty())
         };
         // The refusal reached, then the wait it leaves measured.
-        let (reached, end) =
-            super::page_admission::served(runtime, Duration::from_secs(5), |r| standing(r));
+        let (reached, end) = super::page_admission::served(runtime, PATIENCE, |r| standing(r));
         assert!(
             reached,
             "{what}: no business answer queued behind the full box, {end:?}; {}",
@@ -197,3 +196,4 @@ fn threaded_answers_behind_a_full_box_respect_the_writer_budget() {
 fn direct_answers_behind_a_full_box_respect_the_writer_budget() {
     answers_behind_a_full_box(Writers::Direct);
 }
+

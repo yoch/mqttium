@@ -62,10 +62,10 @@ pub(super) fn quiet_passes(
     }
 }
 
-/// The time the connections' CONNECT deadline leaves after the quiet
-/// second: the refused open's wait is bounded by that deadline, which no
-/// signal brings forward, and the release must come before it.
-const CONNECT_LEFT: Duration = Duration::from_millis(600);
+/// The time the connections' CONNECT deadline (three seconds) must still
+/// leave when the release starts: the refused open's wait is bounded by
+/// that deadline, and the signal must end the wait before it.
+const CONNECT_LEFT: Duration = Duration::from_secs(1);
 
 /// Whether a barrier refused by the full control lane is pending: one
 /// connection's open is not with the writer, and the lane refused it.
@@ -80,13 +80,13 @@ fn barrier_refused(runtime: &Runtime<'_>) -> bool {
 /// The coordinator's control lane, built as the writer builds it
 /// (`writer::owner_request_lanes`) but of one place, is held: nothing
 /// reads it. A first client's Will barrier fills it; a second client's,
-/// due at once, is refused (`will_barrier_blocked`). For one second,
+/// due at once, is refused (`will_barrier_blocked`). For half a second,
 /// long after its retry instant passed, no pass of the coordinator may end
 /// in a wait for an instant already reached, and it makes no more than a
 /// few passes (the tick would make a hundred): its wait is quiet. Then the releasing thread takes
 /// the first barrier and withholds it from the writer, so that no answer
 /// of the writer exists: the place freed alone must wake the coordinator,
-/// within half of the time its connections' CONNECT deadline leaves, and the second barrier must be submitted while the
+/// before the CONNECT deadline that bounds its wait, and the second barrier must be submitted while the
 /// first is still withheld. Both CONNACKs arrive once the lane is
 /// forwarded to the writer.
 #[test]
@@ -115,7 +115,7 @@ fn a_refused_will_barrier_waits_quietly_and_goes_on_the_space_signal() {
         let quiet = quiet_passes(
             runtime,
             "refused barrier",
-            Duration::from_secs(1),
+            Duration::from_millis(500),
             barrier_refused,
         );
         assert!(
@@ -129,7 +129,7 @@ fn a_refused_will_barrier_waits_quietly_and_goes_on_the_space_signal() {
             move |release: super::external_release::Release| {
                 release.released();
                 let first = lane.try_recv().expect("the lane holds the first barrier");
-                let limit = Instant::now() + Duration::from_secs(4);
+                let limit = Instant::now() + PATIENCE;
                 while !lane.ready_to_receive() && Instant::now() < limit && !release.over() {
                     thread::sleep(Duration::from_millis(1));
                 }

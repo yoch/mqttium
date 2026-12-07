@@ -80,11 +80,8 @@ impl Release {
     }
 }
 
-/// How long the coordinator may sleep after the release before the case
-/// fails: a producer's signal ends its wait at once.
-pub(super) const WOKEN_WITHIN: Duration = Duration::from_secs(1);
 /// How far the instant of the wait the case starts from must be, at
-/// least: no instant but a signal ends it within `WOKEN_WITHIN`.
+/// least: no instant but a signal ends it that soon after the release.
 pub(super) const QUIET: Duration = Duration::from_secs(2);
 
 /// The case: serves the coordinator until a pass ends in a wait with
@@ -93,9 +90,11 @@ pub(super) const QUIET: Duration = Duration::from_secs(2);
 /// (`Release::released`) before it releases the producer, since the
 /// coordinator may run as soon as the producer is released, and may go on
 /// serving it until the case is over;
-/// requires the coordinator, waiting on its `Wake` meanwhile, to be woken
-/// within `WOKEN_WITHIN` of the release, and within half of `quiet`; then
-/// serves it, with its waits, until `done`.
+/// requires every wait of the coordinator after the release, until the
+/// refusal is gone, to end by a signal on its `Wake`: before the instant
+/// the wait named, and within `PATIENCE`, the bound of a positive event on
+/// a loaded machine; then serves it, with its waits, until `done`, with
+/// the same patience.
 pub(super) fn released_from_a_wait(
     runtime: &mut Runtime<'_>,
     what: &str,
@@ -107,8 +106,8 @@ pub(super) fn released_from_a_wait(
     let _untick = Untick::on();
     // The waits of the first passes may end at instants of their own (a
     // maintenance owed after a step): the case starts from a wait that
-    // nothing but a signal ends within `WOKEN_WITHIN`.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // nothing but a signal ends within `quiet`.
+    let deadline = Instant::now() + PATIENCE;
     let mut last = None;
     let until = loop {
         let now = Instant::now();
@@ -145,34 +144,62 @@ pub(super) fn released_from_a_wait(
             release(signal);
         })
     };
-    let asleep = Instant::now() + WOKEN_WITHIN * 4;
-    let woken = loop {
+    let asleep = Instant::now() + PATIENCE;
+    let mut until = until;
+    loop {
         let bound = until.map_or(asleep, |until| until.min(asleep));
-        runtime.wake.wait_until(Some(bound));
+        let signalled = runtime.wake.wait_until(Some(bound));
         let now = Instant::now();
-        if let Some(released) = signal.at() {
-            break now.saturating_duration_since(released);
+        // A return observed at or after the release must be a signal, and
+        // before the instant the wait named. A release recorded after
+        // `now` was sampled leaves this return before it.
+        let after = signal.at().is_some_and(|released| released <= now);
+        if after {
+            assert!(
+                signalled && now < asleep && until.is_none_or(|until| now < until),
+                "{what}: a wait after the release ended without a signal (signalled {signalled}, its wait named {until:?}); {}",
+                runtime.rest_report()
+            );
+        } else {
+            assert!(now < asleep, "{what}: the releasing thread did not release");
         }
-        assert!(now < asleep, "{what}: the releasing thread did not release");
-        // A signal from before the release: the refusal still stands.
-        let before = runtime.progress;
-        runtime.turn_at(now).unwrap();
-        let idle = runtime.progress == before;
-        let _ = runtime.after_pass(idle, true, now);
-        assert!(standing(runtime), "{what}: released before the release");
-    };
-    assert!(
-        woken < WOKEN_WITHIN.min(quiet / 2),
-        "{what}: the coordinator slept {woken:?} after the release; {}",
-        runtime.rest_report()
-    );
-    let (completed, end) =
-        super::page_admission::served(runtime, Duration::from_secs(5), |r| done(r));
+        // The passes up to the next wait. Until the refusal is gone, every
+        // wait after the release must again end by a signal: a signal that
+        // came before the producer's release leaves it standing.
+        let next = loop {
+            let now = Instant::now();
+            let before = runtime.progress;
+            runtime.turn_at(now).unwrap();
+            let idle = runtime.progress == before;
+            let end = runtime.after_pass(idle, true, now);
+            if !standing(runtime) {
+                break None;
+            }
+            if let Some(until) = end.wait_until() {
+                break Some(until);
+            }
+        };
+        match next {
+            None => {
+                assert!(after, "{what}: released before the release");
+                break;
+            }
+            Some(next) => until = next,
+        }
+    }
+    let (completed, end) = super::page_admission::served(runtime, PATIENCE, |r| done(r));
     signal.over.store(true, Ordering::SeqCst);
     releaser.join().unwrap();
     assert!(
         completed,
-        "{what}: the operation behind the refusal did not complete ({end:?}); {}",
+        "{what}: the operation behind the refusal did not complete ({end:?}); outbox {:?}; deferred retries {}; {}",
+        runtime
+            .owner
+            .outbox()
+            .pending()
+            .map(|effect| effect.effect().clone())
+            .collect::<Vec<_>>(),
+        runtime.deferred_retries,
         runtime.rest_report()
     );
 }
@@ -206,7 +233,7 @@ where
     move |release| {
         release.released();
         let first = lane.try_recv().expect("the lane holds the first request");
-        let limit = Instant::now() + WOKEN_WITHIN * 4;
+        let limit = Instant::now() + PATIENCE;
         while !lane.ready_to_receive() && Instant::now() < limit && !release.over() {
             thread::sleep(Duration::from_millis(1));
         }

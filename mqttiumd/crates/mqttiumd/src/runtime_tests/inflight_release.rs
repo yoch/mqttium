@@ -13,12 +13,13 @@ use super::*;
 /// flight there, unanswered, and the second, refused for the limit, stands
 /// at the head of the box with another connection's PINGRESPs behind it.
 /// Once the coordinator waits with the refusal standing, the releasing
-/// thread first takes the request from the lane, which frees a place and
-/// signals space but answers nothing (the refusal still stands); then it
-/// hands that request alone to the writer, whose answer must wake the
-/// coordinator and release the head: both PUBACKs and every PINGRESP
-/// arrive. The later requests are forwarded only once the coordinator
-/// was woken.
+/// thread takes the request from the lane (a lane that never refused a
+/// request owes no space signal: nothing wakes the coordinator) and hands
+/// it alone to the writer, whose answer must wake the
+/// coordinator (a signal, before any instant of its wait) and release the
+/// head: both PUBACKs and every PINGRESP arrive. The later requests, which
+/// the limit holds back until that answer is read, are forwarded as they
+/// come.
 #[test]
 fn the_first_writer_answer_alone_releases_the_in_flight_limit() {
     with_runtime(128, |runtime, _| {
@@ -53,11 +54,10 @@ fn the_first_writer_answer_alone_releases_the_in_flight_limit() {
                         .any(|effect| matches!(effect.effect(), Effect::Persist { .. }))
             },
             move |release: Release| {
-                // The place freed signals space; the limit still refuses.
+                // No refusal of the lane: taking the request owes no signal.
                 let first = lane
                     .try_recv()
                     .expect("the lane holds the request in flight");
-                thread::sleep(Duration::from_millis(200));
                 release.released();
                 let forward = |mut request| loop {
                     match writer.try_send(request) {
