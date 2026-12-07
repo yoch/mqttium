@@ -392,49 +392,100 @@ fn a_reopen_syncs_the_directory_of_a_kept_log_before_exposing_its_frames() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The name of the log an open finds may not be durable: a fresh log
-/// renamed over a stale one whose directory sync failed, then a restart.
-/// No frame is acknowledged in it before the directory is synced under the
-/// lease, or a power loss restoring the stale name would lose it (the next
-/// open replaces a log based before the checkpoint). The log holds no
-/// frame (one with frames has its directory synced by the open).
+/// A log an open keeps with no frame, at the checkpoint's revision: its
+/// base matching the checkpoint does not make the checkpoint's name
+/// durable. A writer can stop after renaming a checkpoint and before
+/// syncing its directory, and an opener after replacing the stale log by an
+/// empty one based there and before its own directory sync: a power loss
+/// could then keep the older checkpoint beside the newer log, which the
+/// next open refuses. The open itself syncs the directory and fails if
+/// that sync fails. A torn first frame, cut by the open, leaves a log with
+/// no frame and the same uncertainty about the names.
 #[test]
-fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
-    let dir = temp_dir("reopen-sync");
-    let path = dir.join("store.sqlite");
-    let mut store =
-        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-            .expect("created");
-    for n in 0..2 {
+fn a_reopen_of_a_log_with_no_frame_syncs_its_directory_or_fails() {
+    for torn in [false, true] {
+        let dir = temp_dir("header-only");
+        let path = dir.join("store.sqlite");
+        let mut log_path = path.clone().into_os_string();
+        log_path.push(".mlog");
+        let mut store =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+                .expect("created");
+        for n in 0..2 {
+            store
+                .admin(session(&format!("before-{n}")))
+                .expect("acknowledged");
+        }
         store
-            .admin(session(&format!("before-{n}")))
-            .expect("acknowledged");
+            .compact()
+            .expect("the log is emptied into a checkpoint");
+        let expected = store.snapshot().unwrap();
+        drop(store);
+        let header = std::fs::read(&log_path).expect("the log");
+        if torn {
+            let mut log = header.clone();
+            // A frame cut short: a length, then fewer bytes than it says.
+            log.extend_from_slice(&64u32.to_be_bytes());
+            log.extend_from_slice(&[0x5a; 12]);
+            std::fs::write(&log_path, &log).expect("a torn first frame");
+        }
+        let broken = Arc::new(Mutex::new(true));
+        let refused = LogStore::open_or_create_with_store_hook(
+            &path,
+            StoreIncarnation::new(9),
+            limits(),
+            None,
+            true,
+            failing(StorePoint::DirectorySync, &broken),
+        );
+        assert!(
+            refused.is_err(),
+            "no open returns while the directory sync fails (torn first frame: {torn})"
+        );
+        drop(refused);
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        let mut store = LogStore::open_or_create_with_store_hook(
+            &path,
+            StoreIncarnation::new(9),
+            limits(),
+            None,
+            true,
+            Box::new(move |point| {
+                if point == StorePoint::DirectorySync {
+                    seen.lock().unwrap().push("directory sync");
+                }
+                Ok(())
+            }),
+        )
+        .expect("reopen");
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["directory sync"],
+            "one directory sync, in the open (torn first frame: {torn})"
+        );
+        assert_eq!(
+            std::fs::read(&log_path).expect("the log"),
+            header,
+            "the log is its header (torn first frame: {torn})"
+        );
+        assert_eq!(store.snapshot().unwrap(), expected);
+        store
+            .admin(session("after-reopen"))
+            .expect("the first frame owes no other directory sync");
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["directory sync"],
+            "no directory sync before the first frame (torn first frame: {torn})"
+        );
+        let expected = store.snapshot().unwrap();
+        drop(store);
+        let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+            .expect("reopen");
+        assert_eq!(again.snapshot().unwrap(), expected);
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    store
-        .compact()
-        .expect("the log is emptied into a checkpoint");
-    drop(store);
-    let broken = Arc::new(Mutex::new(true));
-    let mut store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-        .expect("reopen");
-    store.set_store_hook(Some(failing(StorePoint::DirectorySync, &broken)));
-    let held = store.snapshot().unwrap();
-    assert!(
-        store.admin(session("after-reopen")).is_err(),
-        "no frame before the directory is synced"
-    );
-    assert_eq!(store.snapshot().unwrap(), held);
-    *broken.lock().unwrap() = false;
-    store
-        .admin(session("after-reopen"))
-        .expect("written once the directory is synced");
-    let expected = store.snapshot().unwrap();
-    drop(store);
-    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-        .expect("reopen");
-    assert_eq!(again.snapshot().unwrap(), expected);
-    drop(again);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A checkpoint the store starts by itself at its threshold stalls it (its
