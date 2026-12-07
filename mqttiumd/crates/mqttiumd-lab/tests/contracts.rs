@@ -1155,3 +1155,91 @@ fn a_consumed_pubrel_forbids_every_effect_of_the_catalogue() {
         }
     }
 }
+
+/// The values of the guard dimension `dimension`, in catalogue order.
+fn values_of<'a>(catalog: &'a Value, dimension: &str) -> Vec<&'a str> {
+    catalog["guard_dimensions"]
+        .as_array()
+        .expect("dimensions")
+        .iter()
+        .find(|item| item["name"] == dimension)
+        .map(|item| {
+            item["values"]
+                .as_array()
+                .expect("values")
+                .iter()
+                .map(|value| value["value"].as_str().expect("a value"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Record 0074, as amended: a PUBLISH that carries the identifier of a
+/// SUBSCRIBE or UNSUBSCRIBE waiting for its result on the same connection
+/// closes the connection before the guard every PUBLISH meets is examined
+/// (`Owner::plan_packet`, `Owner::control_collision`). With SUBSCRIBE(40)
+/// pending, a valid QoS 2 PUBLISH(40) finds its slot Absent and the owner
+/// closes; the row the registry gives that point must say so. No other
+/// inbound state of the identifier can meet the collision.
+#[test]
+fn an_identifier_collision_precedes_the_publish_gate() {
+    let (catalog, registry) = p1();
+    let every = names_of(&catalog["effects"]);
+    // Where the registry puts the collision: its own value of the gate, or
+    // else `held`, the pending control result that holds every PUBLISH back.
+    let gate = values_of(&catalog, "publish_gate");
+    let collision = if gate.contains(&"collision") {
+        "collision"
+    } else {
+        "held"
+    };
+    for connection in ["same", "resumed"] {
+        for capacity in ["sufficient", "insufficient"] {
+            let rule = covering(
+                &registry,
+                "inbound_qos2",
+                "Absent",
+                "PublishQos2",
+                &[
+                    ("publish_gate", collision),
+                    ("connection", connection),
+                    ("effect_capacity", capacity),
+                ],
+            );
+            let context = format!("{connection} {capacity}: {}", rule["id"]);
+            assert_eq!(rule["disposition"], "CLOSE", "{context}: the owner closes");
+            assert_eq!(rule["next_state_class"], "Absent", "{context}");
+            assert_eq!(
+                names_of(&rule["required_effects"]),
+                ["CloseConnection"],
+                "{context}"
+            );
+            let forbidden = names_of(&rule["forbidden_effects"]);
+            for effect in every.iter().filter(|effect| **effect != "CloseConnection") {
+                assert!(forbidden.contains(effect), "{context}: {effect}");
+            }
+        }
+    }
+    for state in [
+        "AdmissionPending",
+        "AwaitPubrel",
+        "ReleaseRequested",
+        "ReleasePending",
+    ] {
+        let rule = covering(
+            &registry,
+            "inbound_qos2",
+            state,
+            "PublishQos2",
+            &[("publish_gate", "collision")],
+        );
+        assert_eq!(rule["disposition"], "UNREACHABLE", "{state}");
+    }
+    assert_eq!(
+        gate,
+        ["collision", "held", "open"],
+        "in order of precedence"
+    );
+    let held = meaning(&catalog, "publish_gate", "held");
+    assert!(held.contains("collision"), "{held:?}");
+}
