@@ -666,8 +666,7 @@ fn serve_frames_at(
 ) -> Vec<(u8, Vec<u8>)> {
     let mut frames = Vec::new();
     let deadline = Instant::now() + within;
-    while !frames.iter().any(|(kind, _): &(u8, Vec<u8>)| *kind == 0x20)
-        && Instant::now() < deadline
+    while !frames.iter().any(|(kind, _): &(u8, Vec<u8>)| *kind == 0x20) && Instant::now() < deadline
     {
         round(runtime, now);
         frames.extend(super::page_admission::received(client));
