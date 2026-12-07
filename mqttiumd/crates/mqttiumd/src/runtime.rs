@@ -8436,6 +8436,34 @@ impl Runtime<'_> {
         );
         Ok(())
     }
+    /// When the barrier pump has work for the pending CONNECT of
+    /// `connection` (`pump_will_connects`), if it has any: at its retry,
+    /// when an incumbent of its session is still open and not yet closing
+    /// (the pump closes it for it), or when nothing blocks its takeover and
+    /// the writer's control lane did not refuse its barrier at `now`.
+    /// Otherwise nothing: what it waits for (an earlier open's answer, the
+    /// incumbent's close, a release) wakes the coordinator.
+    fn will_connect_due(
+        &self,
+        connection: ConnectionGeneration,
+        pending: &PendingWillConnect,
+        now: Instant,
+    ) -> Option<Instant> {
+        if pending.awaiting {
+            return None;
+        }
+        let client = pending.connect.client_id.as_slice();
+        if let Some(old) = self.live_incumbent(client, connection) {
+            return self
+                .peers
+                .get(&old)
+                .is_some_and(|peer| peer.closing().is_none())
+                .then_some(pending.retry_at);
+        }
+        (!(self.will_barrier_blocked && pending.retry_at <= now)
+            && self.takeover_blocked_by(client, connection).is_none())
+        .then_some(pending.retry_at)
+    }
     /// Sends the Will barriers due whose takeover nothing blocks
     /// (`takeover_blocked_by`), and closes an incumbent still open that a
     /// due one takes over.
@@ -8455,8 +8483,8 @@ impl Runtime<'_> {
             let client = pending.connect.client_id.as_slice();
             if let Some(old) = self.live_incumbent(client, *connection) {
                 ready.push((*connection, Some(old)));
-            } else if self.takeover_blocked_by(client, *connection).is_none()
-                && barriers < LIFECYCLE_IN_FLIGHT
+            } else if barriers < LIFECYCLE_IN_FLIGHT
+                && self.takeover_blocked_by(client, *connection).is_none()
             {
                 barriers += 1;
                 ready.push((*connection, None));

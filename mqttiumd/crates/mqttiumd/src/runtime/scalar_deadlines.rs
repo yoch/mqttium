@@ -188,22 +188,17 @@ impl Runtime<'_> {
         self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
     }
 
-    /// When `pump_will_connects` sends a barrier: the earliest retry of a
-    /// barrier not sent whose takeover nothing blocks
-    /// (`takeover_blocked_by`); while one does, nothing is due:
-    /// the answer of what it waits for wakes the coordinator. A barrier due
-    /// at `now` that the writer's control lane refused waits for a place.
+    /// When `pump_will_connects` has work: the earliest retry of a pending
+    /// CONNECT whose barrier nothing blocks (`takeover_blocked_by`), or
+    /// whose incumbent is still open and not yet closing, which the pump
+    /// closes (`will_connect_due`). While something else blocks it, nothing
+    /// is due: the answer of what it waits for wakes the coordinator. A
+    /// barrier due at `now` that the writer's control lane refused waits
+    /// for a place.
     fn will_barrier_due(&self, now: Instant) -> Option<Instant> {
         self.will_connects
             .iter()
-            .filter(|(_, pending)| {
-                !pending.awaiting && !(self.will_barrier_blocked && pending.retry_at <= now)
-            })
-            .filter(|(connection, pending)| {
-                self.takeover_blocked_by(pending.connect.client_id.as_slice(), **connection)
-                    .is_none()
-            })
-            .map(|(_, pending)| pending.retry_at)
+            .filter_map(|(connection, pending)| self.will_connect_due(*connection, pending, now))
             .min()
     }
 
@@ -370,14 +365,26 @@ impl Runtime<'_> {
                 self.last_will_scan + Duration::from_millis(100),
             ));
         }
-        // The Will barriers: `pump_will_connects`, of which a barrier the
-        // writer's lane refused waits for a place.
+        // The Will barriers: `pump_will_connects`, which closes an
+        // incumbent still open for a pending CONNECT, and sends a barrier
+        // nothing blocks, of which one the writer's lane refused waits for
+        // a place.
         for (connection, pending) in &self.will_connects {
-            let unblocked = self
-                .takeover_blocked_by(pending.connect.client_id.as_slice(), *connection)
-                .is_none();
-            let refused = self.will_barrier_blocked && pending.retry_at <= now;
-            if !pending.awaiting && unblocked && !refused {
+            if pending.awaiting {
+                continue;
+            }
+            let client = pending.connect.client_id.as_slice();
+            let open_incumbent = self
+                .live_incumbent(client, *connection)
+                .map(|old| self.peers[&old].closing().is_none());
+            let owed_now = match open_incumbent {
+                Some(not_closing) => not_closing,
+                None => {
+                    !(self.will_barrier_blocked && pending.retry_at <= now)
+                        && self.takeover_blocked_by(client, *connection).is_none()
+                }
+            };
+            if owed_now {
                 owed.push((Scalar::WillBarrier, pending.retry_at));
             }
         }
