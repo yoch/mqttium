@@ -227,12 +227,13 @@ fn threaded_a_packet_refused_after_the_close_does_not_hold_it() {
 /// A barrier sent before its incumbent existed can no longer be: A and
 /// B connect with one Client Identifier at once, B's barrier answer to
 /// be held. B's barrier is not sent while A's open is outstanding (A's
-/// request precedes B's). A opens; B then takes it over: A reads its
+/// CONNECT precedes B's). A opens; B then takes it over: A reads its
 /// CONNACK, then DISCONNECT 0x8E, and its transport is gone before B's
 /// barrier is sent. Once B's answer is applied, B has its CONNACK with
-/// Session Present.
+/// Session Present. This is the rule of the pump; the check at the
+/// answer is `a_barrier_answered_while_its_incumbent_is_open_defers_its_open`.
 #[test]
-fn a_barrier_sent_before_its_incumbent_opened_waits_for_its_release() {
+fn a_barrier_is_not_sent_before_an_earlier_open_and_its_takeover_end() {
     with_store(Mode::Threaded, 128, |runtime, _directory| {
         let (a, mut a_client) = peer(runtime);
         let (b, mut b_client) = peer(runtime);
@@ -287,5 +288,89 @@ fn a_barrier_sent_before_its_incumbent_opened_waits_for_its_release() {
             "{frames:?}; {}",
             runtime.rest_report()
         );
+    });
+}
+
+/// The answer of a Will barrier is consumed only while nothing blocks its
+/// takeover (`takeover_blocked_by`, checked again at the answer). No order
+/// of CONNECTs lets a barrier go and its takeover become blocked before
+/// its answer any more: the CONNECT order (`SessionRequests`) keeps every
+/// later CONNECT of the identifier behind an open outstanding, and a
+/// settled close stays settled. So the state is built by hand: A is open
+/// on the session; B's CONNECT for the same identifier is recorded as if
+/// its barrier had gone before A's open committed. B's answer then defers
+/// B: no open is begun while A is open. The pump closes A for B (A reads
+/// DISCONNECT 0x8E), and B opens with Session Present once A is gone.
+#[test]
+fn a_barrier_answered_while_its_incumbent_is_open_defers_its_open() {
+    with_runtime(128, |runtime, _| {
+        let (a, mut a_client) = connected(runtime, b"answer-check");
+        let (b, mut b_client) = peer(runtime);
+        let connect = connect_packet(b"answer-check");
+        if let Some(peer) = runtime.peers.get_mut(&b) {
+            peer.version = Some(connect.version);
+            peer.pending = true;
+            peer.connect_expiry = connect.expiry;
+        }
+        runtime
+            .queue(Input::ConnectionSettings {
+                connection: b,
+                receive_maximum: connect.receive_maximum,
+                maximum_packet_size: connect.max_packet_size,
+            })
+            .unwrap();
+        runtime.next_session_request += 1;
+        runtime.session_requests.insert(
+            runtime.next_session_request,
+            PendingSession {
+                client_id: connect.client_id.clone(),
+                connection: b,
+                operation: None,
+                close_intent: None,
+            },
+        );
+        runtime.will_connects.insert(
+            b,
+            PendingWillConnect {
+                connect,
+                awaiting: true,
+                reported_pending: false,
+                retry_at: Instant::now(),
+            },
+        );
+        runtime
+            .apply_control_response(ControlResponse::WillBarrier {
+                connection: b,
+                result: Ok(false),
+            })
+            .unwrap();
+        assert!(
+            runtime
+                .will_connects
+                .get(&b)
+                .is_some_and(|pending| !pending.awaiting),
+            "B's open was begun while A was open; {}",
+            runtime.rest_report()
+        );
+        assert!(runtime.peers.contains_key(&a), "A was closed by the answer");
+        let frames = serve_frames(
+            runtime,
+            &mut [&mut b_client, &mut a_client],
+            Duration::from_secs(5),
+            |frames| connack(&frames[0]).is_some(),
+        );
+        assert_eq!(
+            connack(&frames[0]).map(|body| body[..2].to_vec()),
+            Some(vec![1, 0]),
+            "{frames:?}; {}",
+            runtime.rest_report()
+        );
+        assert!(
+            frames[1]
+                .iter()
+                .any(|(kind, body)| *kind == 0xe0 && body.first() == Some(&0x8e)),
+            "A was not taken over: {frames:?}"
+        );
+        assert!(!runtime.peers.contains_key(&a), "A still open");
     });
 }
