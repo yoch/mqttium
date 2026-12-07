@@ -1917,6 +1917,7 @@ pub(super) fn runtime_on_boot<'a>(
         deferred_route_packets: 0,
         deferred_releases: VecDeque::new(),
         release_retries: 0,
+        releasing: FlatMap::new(),
         effects_awaited: false,
         deferred_retries: 0,
         credit_progress: crate::mono::now(),
