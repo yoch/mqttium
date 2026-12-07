@@ -5874,6 +5874,8 @@ mod ready_work;
 #[cfg(test)]
 mod release_requested;
 #[cfg(test)]
+mod release_wake;
+#[cfg(test)]
 mod route_work;
 #[cfg(test)]
 mod tests;
