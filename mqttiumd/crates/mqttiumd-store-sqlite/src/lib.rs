@@ -2514,8 +2514,10 @@ fn entry_id(path: &Path) -> std::io::Result<DirId> {
 /// the moment.
 #[derive(Debug)]
 struct LeaseDirectory {
-    /// The directory, held open.
-    handle: File,
+    /// The directory, held open when this process may read it. The SQLite
+    /// store needs only search and write permission on its directory: one
+    /// it may not list is reached through its canonical path.
+    handle: Option<File>,
     /// Its absolute, canonical path when the lease was taken.
     path: PathBuf,
     /// Its identity.
@@ -2535,7 +2537,11 @@ impl LeaseDirectory {
             .ok_or_else(|| std::io::Error::other("store_path_without_file_name"))?
             .to_os_string();
         let parent = parent_dir(path);
-        let handle = File::open(parent)?;
+        let handle = match File::open(parent) {
+            Ok(handle) => Some(handle),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
+            Err(error) => return Err(error),
+        };
         let canonical = std::fs::canonicalize(parent)?;
         let id = entry_id(&canonical)?;
         let directory = Self {
@@ -2548,9 +2554,14 @@ impl LeaseDirectory {
         {
             use std::os::unix::fs::MetadataExt;
             let held = lock.metadata()?;
-            let opened = directory.handle.metadata()?;
-            if !opened.is_dir()
-                || (opened.dev(), opened.ino()) != directory.id
+            let opened = match &directory.handle {
+                Some(handle) => {
+                    let opened = handle.metadata()?;
+                    opened.is_dir() && (opened.dev(), opened.ino()) == directory.id
+                }
+                None => true,
+            };
+            if !opened
                 || entry_id(&directory.entry(".writer-lock")?)? != (held.dev(), held.ino())
             {
                 return Err(std::io::Error::other("store_directory_changed"));
@@ -2563,13 +2574,15 @@ impl LeaseDirectory {
 
     /// A path reaching this directory now. On Linux it goes through the
     /// descriptor held, which reaches the directory itself whatever its
-    /// name is now; elsewhere, or without `/proc`, through its canonical
-    /// path, while that path still reaches it.
+    /// name is now; elsewhere, without a descriptor or without `/proc`,
+    /// through its canonical path, while that path still reaches it.
     fn reach(&self) -> std::io::Result<PathBuf> {
         #[cfg(target_os = "linux")]
+        if let Some(handle) = &self.handle
+            && proc_route()
         {
             use std::os::fd::AsRawFd;
-            let held = PathBuf::from(format!("/proc/self/fd/{}", self.handle.as_raw_fd()));
+            let held = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
             if entry_id(&held).is_ok_and(|id| id == self.id) {
                 return Ok(held);
             }
@@ -2595,6 +2608,23 @@ impl LeaseDirectory {
         path.file_name() == Some(self.name.as_os_str())
             && entry_id(parent_dir(path)).is_ok_and(|id| id == self.id)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test of this thread: the lease's directory is reached as
+    /// without `/proc`.
+    static NO_PROC_ROUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the lease's directory may be reached through `/proc`.
+#[cfg(target_os = "linux")]
+fn proc_route() -> bool {
+    #[cfg(test)]
+    if NO_PROC_ROUTE.with(std::cell::Cell::get) {
+        return false;
+    }
+    true
 }
 
 /// Closing one descriptor does not release a lock while a descriptor inherited
@@ -4680,6 +4710,38 @@ mod writer_lease_tests {
         drop(reopened);
         drop(SqliteStore::open(&path).expect("the next owner also releases its lease"));
         std::fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    /// Without the route through `/proc` the lease reaches its directory by
+    /// the canonical path it was taken under: once the directory is renamed
+    /// that path reaches nothing, and the removal of its sidecars is
+    /// refused, every sidecar kept.
+    #[test]
+    fn a_lease_without_the_proc_route_refuses_to_remove_sidecars_of_a_moved_directory() {
+        NO_PROC_ROUTE.with(|off| off.set(true));
+        let root = std::env::temp_dir().join(format!(
+            "mqttiumd-lease-fallback-{}",
+            std::process::id()
+        ));
+        let (a, moved) = (root.join("a"), root.join("moved"));
+        std::fs::create_dir_all(&a).expect("isolated directory");
+        let lease = acquire_writer_lock(&a.join("state.sqlite")).expect("the lease");
+        std::fs::rename(&a, &moved).expect("the directory moves");
+        let sidecars = [moved.join("state.sqlite-wal"), moved.join("state.sqlite-shm")];
+        for sidecar in &sidecars {
+            std::fs::write(sidecar, b"live").expect("a sidecar");
+        }
+        let removed = snapshot::remove_state_sidecars(&moved.join("state.sqlite"), &lease);
+        assert!(
+            matches!(removed, Err(OpenError::WriterLock(_))),
+            "the removal is refused: {removed:?}"
+        );
+        for sidecar in &sidecars {
+            assert!(sidecar.exists(), "{} is kept", sidecar.display());
+        }
+        drop(lease);
+        NO_PROC_ROUTE.with(|off| off.set(false));
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 }
 
