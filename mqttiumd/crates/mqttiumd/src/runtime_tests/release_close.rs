@@ -224,70 +224,57 @@ fn threaded_a_packet_refused_after_the_close_does_not_hold_it() {
     a_packet_refused_after_the_close_does_not_hold_it(Mode::Threaded);
 }
 
-/// A barrier sent before its incumbent existed: A and B connect with one
-/// Client Identifier at once, both barriers are sent, and B's answer is
-/// held. A opens, its exchange 7 reaches PUBREC, its PUBREL is recorded
-/// for want of reply room, and its transport is lost. B's answer is then
-/// applied: B's open is not submitted while A's release is requested;
-/// once the room returns, B has its CONNACK with Session Present and the
-/// exchange is released in the store.
+/// A barrier sent before its incumbent existed can no longer be: A and
+/// B connect with one Client Identifier at once, B's barrier answer to
+/// be held. B's barrier is not sent while A's open is outstanding (A's
+/// request precedes B's). A opens; B then takes it over: A reads its
+/// CONNACK, then DISCONNECT 0x8E, and its transport is gone before B's
+/// barrier is sent. Once B's answer is applied, B has its CONNACK with
+/// Session Present.
 #[test]
 fn a_barrier_sent_before_its_incumbent_opened_waits_for_its_release() {
-    with_store(Mode::Threaded, 128, |runtime, directory| {
-        let _clients = hold_the_last_reply_place(runtime, Mode::Threaded);
+    with_store(Mode::Threaded, 128, |runtime, _directory| {
         let (a, mut a_client) = peer(runtime);
         let (b, mut b_client) = peer(runtime);
         runtime.hold_barrier_of = Some(b);
-        runtime.connect(a, connect_packet(b"overlap")).unwrap();
-        runtime.connect(b, connect_packet(b"overlap")).unwrap();
+        let mut connect = connect_packet(b"overlap");
+        connect.expiry = SessionExpiry::Never;
+        runtime.connect(a, connect.clone()).unwrap();
+        runtime.connect(b, connect).unwrap();
         let mut a_frames = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !(connack(&a_frames).is_some() && runtime.held_barrier.is_some())
-            && Instant::now() < deadline
-        {
+        while runtime.held_barrier.is_none() && Instant::now() < deadline {
+            let opening = runtime
+                .session_requests
+                .values()
+                .any(|request| request.connection == a);
+            let sent = runtime
+                .will_connects
+                .get(&b)
+                .is_none_or(|pending| pending.awaiting);
+            assert!(
+                !(opening && sent),
+                "B's barrier was sent while A's open was outstanding: {a_frames:?}; {}",
+                runtime.rest_report()
+            );
             round(runtime, Instant::now());
             a_frames.extend(super::page_admission::received(&mut a_client));
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(connack(&a_frames).is_some(), "A opened: {a_frames:?}");
-        assert!(runtime.held_barrier.is_some(), "B's barrier answer held");
-        let session = runtime.sessions[b"overlap".as_slice()].id;
-        runtime.packet(a, 0x34, publish_body(7)).unwrap();
-        let frames = serve_frames(
-            runtime,
-            &mut [&mut a_client],
-            Duration::from_secs(5),
-            |frames| has(&frames[0], 0x50, 7),
+        assert!(runtime.held_barrier.is_some(), "B's barrier never went");
+        assert!(
+            connack(&a_frames).is_some() && !runtime.peers.contains_key(&a),
+            "A opened and was gone before B's barrier: {a_frames:?}"
         );
-        assert!(has(&frames[0], 0x50, 7), "no PUBREC: {frames:?}");
-        no_reply_room(runtime, Mode::Threaded);
-        runtime.packet(a, 0x62, vec![0, 7]).unwrap();
-        for _ in 0..4 {
-            round(runtime, Instant::now());
-        }
-        assert_eq!(requested(runtime), 1, "{}", runtime.rest_report());
-        runtime.close(a, "transport_error").unwrap();
-        until_gone(runtime, a, "A's transport closed");
+        a_frames.extend(super::page_admission::received(&mut a_client));
+        assert!(
+            a_frames
+                .iter()
+                .any(|(kind, body)| *kind == 0xe0 && body.first() == Some(&0x8e)),
+            "A was not taken over: {a_frames:?}"
+        );
         let held = runtime.held_barrier.take().unwrap();
         runtime.apply_control_response(held).unwrap();
-        let mut b_frames = Vec::new();
-        let until = Instant::now() + Duration::from_millis(300);
-        let mut submitted = false;
-        while Instant::now() < until {
-            round(runtime, Instant::now());
-            submitted |= runtime
-                .session_requests
-                .values()
-                .any(|request| request.connection == b);
-            b_frames.extend(super::page_admission::received(&mut b_client));
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            !submitted && connack(&b_frames).is_none(),
-            "B's open was submitted while A's release was requested: {b_frames:?}; {}",
-            runtime.rest_report()
-        );
-        release_the_room(runtime);
         let frames = serve_frames(
             runtime,
             &mut [&mut b_client],
@@ -300,6 +287,5 @@ fn a_barrier_sent_before_its_incumbent_opened_waits_for_its_release() {
             "{frames:?}; {}",
             runtime.rest_report()
         );
-        assert_eq!(record(directory, session), None);
     });
 }

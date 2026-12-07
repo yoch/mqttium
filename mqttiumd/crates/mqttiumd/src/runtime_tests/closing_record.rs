@@ -269,3 +269,139 @@ fn direct_a_sealed_generation_never_defers_a_duplicate_publication() {
 fn threaded_a_sealed_generation_never_defers_a_duplicate_publication() {
     a_sealed_generation_never_defers(Mode::Threaded, false);
 }
+
+/// Two overlapping CONNECTs of one Client Identifier, the first's open
+/// withheld (its Will barrier's answer held): the second waits behind it
+/// with its barrier unsent, the coordinator sleeping until the second's
+/// CONNECT deadline (no pass again and again), and the second is closed
+/// silently, no CONNACK, at the first instant past that deadline.
+#[test]
+fn a_successor_behind_a_withheld_open_is_closed_at_its_connect_deadline() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = super::scalar_waits::Uncapped::on();
+        let _skips = super::scalar_waits::SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        super::scalar_waits::rest(runtime, &clock);
+        let (a, _a_client) = peer(runtime);
+        let (b, mut b_client) = peer(runtime);
+        runtime.hold_barrier_of = Some(a);
+        runtime.connect(a, connect_packet(b"withheld-open")).unwrap();
+        runtime.connect(b, connect_packet(b"withheld-open")).unwrap();
+        let patience = Instant::now() + PATIENCE;
+        while runtime.held_barrier.is_none() {
+            assert!(Instant::now() < patience, "A's barrier was never answered");
+            runtime.turn_at(clock.now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let due = runtime.peers[&b].created_instant(runtime.started) + CONNECT_DEADLINE;
+        clock.advance(due - Duration::from_millis(1) - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        let now = clock.now();
+        assert!(runtime.peers.contains_key(&b), "B closed before its deadline");
+        assert!(
+            runtime.will_connects.get(&b).is_some_and(|pending| !pending.awaiting),
+            "B's barrier was sent over A's outstanding open"
+        );
+        let until = super::scalar_waits::wait_after(runtime, now);
+        assert!(
+            matches!(until, Some(Some(until)) if until > now && until <= due + Duration::from_millis(1)),
+            "B's wait does not end at its deadline: {until:?}, now {now:?}, due {due:?}"
+        );
+        clock.advance(due - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(runtime.peers.contains_key(&b), "B closed at, not past, its deadline");
+        clock.advance(Duration::from_nanos(1));
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(
+            runtime.peers.get(&b).is_none_or(|peer| peer.retire_code().is_some()),
+            "B is open past its deadline"
+        );
+        b_client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            std::io::Read::read(&mut b_client, &mut byte).unwrap(),
+            0,
+            "B was not closed silently: {byte:?}"
+        );
+    });
+}
+
+/// Three overlapping CONNECTs of one Client Identifier, A, B and C in
+/// that order: each waits for every earlier one whose open is
+/// outstanding, so they open in their order, each taking the one before
+/// over: A and B read their CONNACK then DISCONNECT 0x8E, and no barrier
+/// is sent while an earlier connection's open is outstanding, no CONNACK
+/// while an earlier connection is open. C stays connected.
+#[test]
+fn three_overlapping_connects_of_one_client_open_in_their_order() {
+    with_runtime(128, |runtime, _| {
+        let mut clients: Vec<_> = (0..3).map(|_| peer(runtime)).collect();
+        let generations: Vec<_> = clients.iter().map(|(generation, _)| *generation).collect();
+        for generation in &generations {
+            runtime
+                .connect(*generation, connect_packet(b"three-overlap"))
+                .unwrap();
+        }
+        let mut frames = vec![Vec::new(); 3];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for later in 1..3 {
+                let sent = runtime
+                    .will_connects
+                    .get(&generations[later])
+                    .is_none_or(|pending| pending.awaiting);
+                let earlier_opening = runtime.session_requests.values().any(|request| {
+                    generations[..later].contains(&request.connection)
+                });
+                assert!(
+                    !(sent && earlier_opening),
+                    "connection {later}'s barrier was sent over an earlier open; {}",
+                    runtime.rest_report()
+                );
+            }
+            round(runtime, Instant::now());
+            for (index, (_, client)) in clients.iter_mut().enumerate() {
+                let new = super::page_admission::received(client);
+                if connack(&new).is_some() {
+                    assert!(
+                        generations[..index]
+                            .iter()
+                            .all(|earlier| !runtime.peers.contains_key(earlier)),
+                        "connection {index} opened while an earlier one was open"
+                    );
+                }
+                frames[index].extend(new);
+            }
+            if connack(&frames[2]).is_some() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..20 {
+            round(runtime, Instant::now());
+            for (index, (_, client)) in clients.iter_mut().enumerate() {
+                frames[index].extend(super::page_admission::received(client));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        for (index, seen) in frames.iter().enumerate() {
+            assert!(connack(seen).is_some(), "connection {index}: {frames:?}");
+        }
+        for (index, seen) in frames[..2].iter().enumerate() {
+            assert!(
+                seen.iter()
+                    .any(|(kind, body)| *kind == 0xe0 && body.first() == Some(&0x8e)),
+                "connection {index} was not taken over: {frames:?}"
+            );
+        }
+        assert!(
+            runtime
+                .peers
+                .get(&generations[2])
+                .is_some_and(|peer| peer.connected),
+            "C was not left connected"
+        );
+    });
+}
