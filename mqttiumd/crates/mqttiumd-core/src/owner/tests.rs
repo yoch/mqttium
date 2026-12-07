@@ -2554,8 +2554,32 @@ fn rule_inbound_qos2_await_pubrel_pubrel_release() {
 }
 
 #[test]
-fn rule_inbound_qos2_await_pubrel_pubrel_defer() {
-    handed_back(World::await_pubrel, &|_| pubrel(7), 2);
+fn rule_inbound_qos2_await_pubrel_pubrel_request() {
+    // A refused work grant hands the PUBREL back whole.
+    let mut world = World::await_pubrel();
+    let before = world.snapshot();
+    let outcome = world.owner.step(
+        pubrel(7),
+        TurnGrant {
+            work_limit: WorkUnits::ZERO,
+        },
+    );
+    let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(input, pubrel(7));
+    assert_eq!(need.resource, Resource::Work);
+    assert_eq!(world.snapshot(), before);
+    // One effect slot short: the request is recorded, with no effect.
+    let mut world = World::await_pubrel();
+    let hold = nonzero(world.outbox().free_slots() - 1);
+    let held = world.outbox().reserve(hold).expect("free");
+    let counters = world.owner.counters;
+    world.applied(pubrel(7));
+    assert_eq!(world.phase(7), Some(ExchangePhase::ReleaseRequested));
+    assert_eq!(world.owner.counters, counters);
+    assert_eq!(world.outbox().release(held), Ok(hold.get()));
+    assert!(world.drain().is_empty());
 }
 
 #[test]
@@ -2998,11 +3022,11 @@ fn a_deadline_starts_a_resolution_and_arms_the_next_deadline() {
 }
 
 // command.prepared.submit.defer: a submission whose slots are missing
-// is handed back before the command exists.
+// is handed back before the command exists. A PUBREL short of them
+// submits nothing: it is recorded (`rule_inbound_qos2_await_pubrel_pubrel_request`).
 #[test]
 fn rule_command_prepared_submit_defer() {
     handed_back(World::connected, &|_| publish(7), 2);
-    handed_back(World::await_pubrel, &|_| pubrel(7), 2);
 }
 
 // command.submitted.timeout.defer
