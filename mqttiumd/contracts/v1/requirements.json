@@ -92,7 +92,7 @@
     {
       "decision": "0013",
       "path": "docs/decisions/0013-broker-behaviours-left-open.md",
-      "sha256": "bbde877a1c7b3db0f5a6111716907c7610fc3192051407255dded82ffab8ab39"
+      "sha256": "cb76a8786465fa54a30d7ff1c458864c0ecad09cf3bfbd21618821226b422a09"
     },
     {
       "decision": "0014",
@@ -357,12 +357,22 @@
     {
       "decision": "0071",
       "path": "docs/decisions/0071-undecided-store-answers-and-session-open-resolution.md",
-      "sha256": "6274d01c7e10472e89994ffd7957b13932b84f44c0aaee9a08f9d30a998e7278"
+      "sha256": "cde6c2e6da7c0c68372ffd02013e4328bc6e2519cdaf624ded658215c4ed4850"
+    },
+    {
+      "decision": "0072",
+      "path": "docs/decisions/0072-lot14-loom-and-trace-evidence-seams.md",
+      "sha256": "05377b49a3119b95bc4684e450105ac5ee7ab333640dc63fb1d55cac8c803eb2"
     },
     {
       "decision": "0073",
       "path": "docs/decisions/0073-owner-step-absorption-hint.md",
       "sha256": "f52ec21d6ece9cab2a109031d9ffdb9ced025f1ee9a6b1434e1e4bfdf376729a"
+    },
+    {
+      "decision": "0074",
+      "path": "docs/decisions/0074-requested-release-amendment.md",
+      "sha256": "49a7f3f5263368313e740d5b94dfa79b9383df381c3299feeead46bab9c0ccc1"
     }
   ],
   "entries": [
