@@ -16,7 +16,7 @@ const TURN: TurnGrant = TurnGrant {
 };
 
 /// The release command the owner's box holds, not yet dispatched.
-fn pending_release(runtime: &Runtime<'_>) -> Option<(EffectId, OperationId)> {
+pub(super) fn pending_release(runtime: &Runtime<'_>) -> Option<(EffectId, OperationId)> {
     runtime
         .owner
         .outbox()
@@ -34,7 +34,7 @@ fn pending_release(runtime: &Runtime<'_>) -> Option<(EffectId, OperationId)> {
 /// A real resolution reaches the writer before the release's `Persist`:
 /// its durable fence proves that the release never executed. Its answer
 /// is applied, and nothing stops.
-fn fence_pending_release(runtime: &mut Runtime<'_>) {
+pub(super) fn fence_pending_release(runtime: &mut Runtime<'_>) {
     let (effect, operation) = pending_release(runtime).expect("a release waits in the box");
     runtime
         .writer

@@ -448,3 +448,230 @@ fn direct_a_repeated_pubrel_waiting_for_room_is_absorbed() {
 fn threaded_a_repeated_pubrel_waiting_for_room_is_absorbed() {
     a_repeated_pubrel_waiting_for_room_is_absorbed(Mode::Threaded);
 }
+
+/// The PUBREL of `releaser`'s exchange 7 stepped on the owner as the
+/// runtime steps it (its release noted for the connection's close), its
+/// release then fenced by a real resolution that reaches the store first
+/// (`fenced_release`). Returns the instant the fence's answer was applied
+/// and the deadline it armed: the owner's retry, one resolution delay later.
+fn fenced_pubrel(runtime: &mut Runtime<'_>, releaser: ConnectionGeneration) -> (Instant, Instant) {
+    let packet_id = InboundPacketId::new(7).unwrap();
+    let source = runtime.peers.get_mut(&releaser).unwrap();
+    source.ingress += 1;
+    let mut input = Input::Packet {
+        connection: releaser,
+        ingress_order: source.ingress,
+        packet: InboundPacket::Pubrel { packet_id },
+    };
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match runtime.owner.step(
+            input,
+            TurnGrant {
+                work_limit: WorkUnits::new(65536),
+            },
+        ) {
+            StepOutcome::Applied { .. } => break,
+            StepOutcome::NeedCapacity { input: back, .. } if Instant::now() < deadline => {
+                input = back;
+                pump(runtime);
+                thread::sleep(Duration::from_millis(1));
+            }
+            outcome => panic!("{outcome:?}"),
+        }
+    }
+    runtime.note_release(releaser, packet_id);
+    let before: Vec<_> = runtime.timers.keys().copied().collect();
+    let fenced_at = Instant::now();
+    super::fenced_release::fence_pending_release(runtime);
+    let applied_at = Instant::now();
+    assert!(
+        super::fenced_release::pending_release(runtime).is_none(),
+        "the fenced release is issued again at once"
+    );
+    let retries: Vec<Instant> = runtime
+        .timers
+        .iter()
+        .filter(|(token, _)| !before.contains(token))
+        .map(|(_, due)| *due)
+        .collect();
+    let Some(retry) = retries.iter().max().copied() else {
+        panic!("the fence armed no deadline");
+    };
+    // One resolution delay (the owner's, ten seconds) after the fence.
+    assert!(
+        retry >= fenced_at + Duration::from_secs(9)
+            && retry <= applied_at + Duration::from_millis(10_050),
+        "the retry is due {:?} after the fence",
+        retry.saturating_duration_since(fenced_at)
+    );
+    (applied_at, retry)
+}
+
+/// Serves the runtime with its deadlines due at `now` for `within` of
+/// real time, or until `done` holds; whether it held.
+fn serve_at(
+    runtime: &mut Runtime<'_>,
+    now: Instant,
+    within: Duration,
+    done: impl Fn(&mut Runtime<'_>) -> bool,
+) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        round(runtime, now);
+        if done(runtime) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whether the store has committed the detach of `session`.
+fn detached(directory: &Path, session: SessionId) -> bool {
+    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+        .unwrap()
+        .sessions
+        .get(&session)
+        .is_some_and(|record| record.detached.is_some())
+}
+
+/// The release a PUBREL started, fenced by the store, makes the close of
+/// its connection wait for the owner's retry: a releaser whose session
+/// expires an hour after its connection ends has its exchange at PUBREC;
+/// its PUBREL's release is fenced, then it sends a normal DISCONNECT. The
+/// deadlines are scripted: until the retry's deadline (one resolution
+/// delay after the fence's answer was applied) nothing commits the
+/// detach, however long the runtime is served; at that deadline the
+/// release is issued again, commits, and the detach follows with the
+/// exchange released in the store. The close's wait is therefore bounded
+/// by one resolution delay after the fence, plus the retry's commit.
+#[test]
+fn a_disconnect_behind_a_release_the_store_fenced_waits_one_resolution_delay() {
+    with_runtime(128, |runtime, directory| {
+        let (releaser, _releaser_client, session) = at_pubrec(
+            runtime,
+            Mode::Threaded,
+            b"fenced-disconnect",
+            SessionExpiry::After(3600),
+        );
+        let (_, retry) = fenced_pubrel(runtime, releaser);
+        runtime.packet(releaser, 0xe0, Vec::new()).unwrap();
+        // Served with the clock short of the retry: the close waits.
+        let before = retry - Duration::from_millis(1);
+        let early = serve_at(runtime, before, Duration::from_millis(300), |_| {
+            detached(directory, session)
+        });
+        assert!(
+            !early,
+            "the detach committed before the fenced release was retried"
+        );
+        assert!(
+            runtime.release_outstanding(releaser),
+            "the close no longer waits; {}",
+            runtime.rest_report()
+        );
+        // At the retry's deadline: the release, then the detach.
+        let done = serve_at(runtime, retry, Duration::from_secs(5), |_| {
+            detached(directory, session)
+        });
+        assert!(
+            done,
+            "the detach did not follow the retry; {}",
+            runtime.rest_report()
+        );
+        let state =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert_eq!(
+            state
+                .inbound
+                .get(&(session, InboundPacketId::new(7).unwrap())),
+            None,
+            "the detach committed with the exchange at AwaitPubrel"
+        );
+    });
+}
+
+/// The same with a takeover: the client connects again on a new socket
+/// once its release is fenced. Its old transport closes, but the new
+/// connection has no CONNACK while the clock is short of the retry's
+/// deadline; at that deadline the release commits, then the session is
+/// resumed (CONNACK with Session Present) with the exchange released in
+/// the store.
+#[test]
+fn a_takeover_behind_a_release_the_store_fenced_waits_one_resolution_delay() {
+    with_runtime(128, |runtime, directory| {
+        let (releaser, _releaser_client, session) = at_pubrec(
+            runtime,
+            Mode::Threaded,
+            b"fenced-takeover",
+            SessionExpiry::Never,
+        );
+        let (_, retry) = fenced_pubrel(runtime, releaser);
+        let (successor, mut successor_client) = peer(runtime);
+        runtime
+            .connect(successor, connect_packet(b"fenced-takeover"))
+            .unwrap();
+        let before = retry - Duration::from_millis(1);
+        let closed = serve_at(runtime, before, Duration::from_secs(5), |r| {
+            !r.peers.contains_key(&releaser)
+        });
+        assert!(closed, "the old transport closed");
+        let mut frames = Vec::new();
+        serve_at(runtime, before, Duration::from_millis(300), |_| false);
+        frames.extend(super::page_admission::received(&mut successor_client));
+        assert!(
+            !frames.iter().any(|(kind, _)| *kind == 0x20),
+            "the takeover completed before the fenced release was retried: {frames:?}"
+        );
+        assert!(
+            runtime.release_outstanding(releaser),
+            "the takeover no longer waits; {}",
+            runtime.rest_report()
+        );
+        let frames = serve_frames_at(
+            runtime,
+            retry,
+            &mut successor_client,
+            Duration::from_secs(5),
+        );
+        let connack = frames.iter().find(|(kind, _)| *kind == 0x20);
+        assert_eq!(
+            connack.map(|(_, body)| body[..2].to_vec()),
+            Some(vec![1, 0]),
+            "the session is resumed: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        let state =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert_eq!(
+            state
+                .inbound
+                .get(&(session, InboundPacketId::new(7).unwrap())),
+            None,
+            "the takeover committed with the exchange at AwaitPubrel"
+        );
+    });
+}
+
+/// The frames `client` reads while the runtime is served with its
+/// deadlines due at `now`, until a CONNACK or `within` elapsed.
+fn serve_frames_at(
+    runtime: &mut Runtime<'_>,
+    now: Instant,
+    client: &mut TcpStream,
+    within: Duration,
+) -> Vec<(u8, Vec<u8>)> {
+    let mut frames = Vec::new();
+    let deadline = Instant::now() + within;
+    while !frames.iter().any(|(kind, _): &(u8, Vec<u8>)| *kind == 0x20)
+        && Instant::now() < deadline
+    {
+        round(runtime, now);
+        frames.extend(super::page_admission::received(client));
+        thread::sleep(Duration::from_millis(1));
+    }
+    frames
+}
