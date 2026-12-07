@@ -100,6 +100,7 @@ pub(super) fn publications(frames: &[(u8, Vec<u8>)], last: u8) -> usize {
 /// in the core's outbox, at the writer, as a page queued in a lane or
 /// parked for the payload cache. Each holds one page permit until its
 /// page is disposed of.
+#[cfg(feature = "test-hooks")]
 pub(super) fn charged_reads(runtime: &Runtime<'_>) -> usize {
     let mut effects: Vec<EffectId> = runtime.work_reads.iter().map(|(id, _)| id).collect();
     effects.extend(
@@ -197,6 +198,7 @@ impl Publisher {
 /// acknowledgement making room for the next page. Every subscriber
 /// receives the publication, with no tick, and no more than two reads are
 /// charged at any pass.
+#[cfg(feature = "test-hooks")]
 pub(super) fn six_subscribers_wait_for_page_permits(writers: Writers) {
     with_writers(writers, 16, 2, |runtime| {
         let (a, mut a_client) = subscriber(runtime, b"charge-a", 8, SessionExpiry::Never, b'a');

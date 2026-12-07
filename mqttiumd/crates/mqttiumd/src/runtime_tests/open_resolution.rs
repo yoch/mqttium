@@ -2139,8 +2139,10 @@ fn a_resolution_answered_across_shutdown_reaches_the_owner() {
 
 /// Lets the core of this thread emit resolutions without room for their
 /// answers while it lives.
+#[cfg(feature = "test-hooks")]
 struct UnboundedResolutions;
 
+#[cfg(feature = "test-hooks")]
 impl UnboundedResolutions {
     fn on() -> Self {
         crate::runtime::RESOLUTIONS_UNBOUNDED.with(|u| u.set(true));
@@ -2148,6 +2150,7 @@ impl UnboundedResolutions {
     }
 }
 
+#[cfg(feature = "test-hooks")]
 impl Drop for UnboundedResolutions {
     fn drop(&mut self) {
         crate::runtime::RESOLUTIONS_UNBOUNDED.with(|u| u.set(false));
