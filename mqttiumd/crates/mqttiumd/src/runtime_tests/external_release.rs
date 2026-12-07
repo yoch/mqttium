@@ -48,6 +48,16 @@ fn connected(
     (generation, client)
 }
 
+/// One served round of the coordinator, its deadlines due at `now`: the
+/// set-up of a case, before the coordinator is served with its waits.
+fn round(runtime: &mut Runtime<'_>, now: Instant) {
+    runtime.writer_results().unwrap();
+    runtime.connections().unwrap();
+    runtime.due_deadlines_at(now).unwrap();
+    runtime.drain_inputs().unwrap();
+    runtime.dispatch().unwrap();
+}
+
 /// What the releasing thread tells the coordinator's test: when it
 /// released the producer, and when the test is over.
 #[derive(Clone, Default)]
@@ -338,7 +348,7 @@ fn a_write_completion_releases_the_frame_limit() {
         let deadline = Instant::now() + Duration::from_secs(5);
         while runtime.frames.len() != 1 {
             assert!(Instant::now() < deadline, "{}", runtime.rest_report());
-            super::business_room::round(runtime, Instant::now());
+            round(runtime, Instant::now());
             thread::sleep(Duration::from_millis(1));
         }
         runtime.packet(second, 0xc0, Vec::new()).unwrap();
@@ -646,7 +656,7 @@ fn the_writer_answering_a_route_operation_releases_a_session_close() {
         let deadline = Instant::now() + PATIENCE;
         while !lane.ready_to_receive() {
             assert!(Instant::now() < deadline, "the admission was not submitted");
-            super::business_room::round(runtime, Instant::now());
+            round(runtime, Instant::now());
             thread::sleep(Duration::from_millis(1));
         }
         runtime.close(leaving, "test_lost").unwrap();
@@ -791,7 +801,7 @@ fn a_timer_firing_releases_the_timer_limit() {
                         Instant::now() < deadline,
                         "the first open armed no deadline"
                     );
-                    super::business_room::round(runtime, Instant::now());
+                    round(runtime, Instant::now());
                     thread::sleep(Duration::from_millis(1));
                 }
                 first = runtime
