@@ -571,6 +571,107 @@ fn a_parked_pages_expiry_is_armed_on_the_boot_time_clock() {
     PAYLOAD_BYTES.with(|bytes| bytes.set(None));
 }
 
+/// Passes at `now` until one makes no progress and decides a wait, then
+/// the signals they left drained: nothing unrelated to the boot-time timer
+/// is left to wake the coordinator.
+fn quiet(runtime: &mut Runtime<'_>, now: Instant) {
+    for _ in 0..1_000 {
+        let before = runtime.progress;
+        runtime.turn_at(now).unwrap();
+        if runtime.progress == before && runtime.after_pass(true, true, now).wait_until().is_some()
+        {
+            let _ = runtime.wake.take();
+            let _ = crate::wake::take_owner_signal();
+            return;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the coordinator never settled: {}", runtime.rest_report());
+}
+
+/// The coordinator's own wait for a parked page's expiry, on the
+/// boot-time timer bound to the runtime's `Wake`: the coordinator's clock
+/// stands still, so its projection of the expiry never ends a wait, and
+/// the test's wait bound lies beyond the timer's real fire. In the
+/// threaded mode the wait on the runtime's `Wake` returns by signal once
+/// the timer fired, and the pass after it, at the same instant of the
+/// coordinator's clock, disposes of the expired row (MQTT-3.3.2-5); with
+/// the signal omitted after the timer's task read the expiration
+/// (`silence_boot_timer`), the fire is counted and the wait runs to the
+/// test's guard. In the single-owner mode the timer is a task of the
+/// owner's own poll: its descriptor's readiness ends the poll before the
+/// guard, and the pass after it disposes of the row.
+#[test]
+fn the_coordinators_wait_for_a_parked_pages_expiry_ends_by_the_timers_signal() {
+    for (owner, silent) in [(false, false), (false, true), (true, false)] {
+        PAYLOAD_BYTES.with(|bytes| bytes.set(Some(16)));
+        with_runtime(128, |runtime, _| {
+            let wake = runtime.wake.clone();
+            let inline = owner.then(crate::net::reactor::Reactors::inline_for_test);
+            match &inline {
+                Some(pool) => {
+                    runtime.session_deadlines.open_boot_timer_on(&pool.0, &wake);
+                    // The registration is taken by the owner's first pass.
+                    pool.pass(Duration::ZERO);
+                }
+                None => runtime
+                    .session_deadlines
+                    .open_boot_timer_on(crate::net::reactor::Reactors::shared().unwrap(), &wake),
+            }
+            if silent {
+                runtime.session_deadlines.silence_boot_timer();
+            }
+            let mut page = park_an_expiring_page(runtime);
+            assert!(runtime.expiry_timers.is_empty(), "a detached session");
+            let frozen = crate::mono::Frozen::at(Instant::now());
+            quiet(runtime, frozen.now());
+            assert_eq!(runtime.parked_pages.len(), 1, "the page was taken up");
+            let fired = runtime.session_deadlines.boot_timer_fired();
+            assert_eq!(fired, 0, "the timer fired before the row's expiry");
+            // The row expires one second after its publication.
+            let guard = Instant::now() + Duration::from_secs(3);
+            let ended_by_signal = loop {
+                let ended = match &inline {
+                    Some(pool) => {
+                        pool.pass(guard.saturating_duration_since(Instant::now()));
+                        Instant::now() < guard
+                    }
+                    None => runtime.wake.wait_until(Some(guard)),
+                };
+                // A wait ended before the fire was not the timer's.
+                let fired_now = runtime.session_deadlines.boot_timer_fired() > fired;
+                if (ended && fired_now) || Instant::now() >= guard {
+                    break ended;
+                }
+            };
+            let fired = runtime.session_deadlines.boot_timer_fired() > fired;
+            if silent {
+                assert!(fired, "the silent timer did not fire before the guard");
+                assert!(!ended_by_signal, "a silent timer signalled the coordinator");
+            } else {
+                assert!(
+                    ended_by_signal && fired,
+                    "owner {owner}: the wait was not ended by the timer's fire"
+                );
+                runtime.turn_at(frozen.now()).unwrap();
+                assert_eq!(
+                    runtime.parked_pages.len(),
+                    0,
+                    "owner {owner}: the pass after the fire left the page parked"
+                );
+            }
+            drop(frozen);
+            let published = no_publication_to_b(runtime, &mut page);
+            assert!(
+                silent || published.is_empty(),
+                "B received the expired publication: {published:x?}"
+            );
+            drop(inline);
+        });
+        PAYLOAD_BYTES.with(|bytes| bytes.set(None));
+    }
+}
+
 /// A session clock that stops one nanosecond before a parked page's row
 /// expires, the coordinator asleep for each wait it decides: no wait is
 /// shorter than a millisecond (the projection of the expiry onto the
