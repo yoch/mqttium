@@ -41,9 +41,10 @@ fn eventually(mut condition: impl FnMut() -> bool, what: &str) {
 }
 
 /// `pings` PINGREQs sent at once and framed, read by a pass at
-/// `clock.now()`, their PINGRESPs received, then their write completions
-/// taken by a pass one millisecond later. Returns the instants of the two
-/// passes.
+/// `clock.now()`, their PINGRESPs received and every write receipt
+/// published, then those receipts taken by a pass one millisecond later.
+/// Returns the instants of the two passes. Each step waits for what it
+/// needs, not for a time: a loaded machine changes no instant.
 fn exchange(
     runtime: &mut Runtime<'_>,
     clock: &crate::mono::Frozen,
@@ -51,6 +52,7 @@ fn exchange(
     socket: &mut TcpStream,
     pings: usize,
 ) -> (Instant, Instant) {
+    let published = runtime.peers[&generation].io.written_published();
     socket.write_all(&[0xc0, 0].repeat(pings)).unwrap();
     eventually(
         || runtime.peers[&generation].io.framed_waiting() == pings,
@@ -62,11 +64,9 @@ fn exchange(
         assert_eq!(read_frame(socket).0, 0xd0, "PINGRESP");
     }
     eventually(
-        || runtime.peers[&generation].io.has_pending_written(),
-        "the PINGRESP write completions",
+        || runtime.peers[&generation].io.written_published() == published + pings,
+        "the PINGRESP write receipts",
     );
-    // The completions of the frames written after the first.
-    thread::sleep(Duration::from_millis(20));
     clock.advance(Duration::from_millis(1));
     let completed_at = clock.now();
     runtime.turn_at(completed_at).unwrap();
@@ -89,10 +89,12 @@ fn the_idle_shrink_is_armed_at_its_due_instant_after_activity_moved_it() {
         clock.advance(Duration::from_secs(1));
         let (read_at, completed_at) = exchange(runtime, &clock, generation, &mut socket, BURST);
         let peer = &runtime.peers[&generation];
+        // Framed before the pass that read them, the burst grew the
+        // incoming queue whatever the timing of the others.
         let capacities = peer.io.queue_capacities();
         assert!(
-            capacities.iter().all(|&capacity| capacity > IDLE_CAPACITY),
-            "the burst grew the queues: {capacities:?}"
+            capacities[0] > IDLE_CAPACITY,
+            "the burst grew no queue: {capacities:?}"
         );
         assert_eq!(peer.idle_since(runtime.started), completed_at);
         assert_eq!(
@@ -122,7 +124,7 @@ fn queues_a_burst_grew_are_shrunk_after_200_ms_idle() {
         runtime.turn_at(clock.now()).unwrap();
         let grown = runtime.peers[&generation].io.queue_capacities();
         assert!(
-            grown.iter().all(|&capacity| capacity > IDLE_CAPACITY),
+            grown[0] > IDLE_CAPACITY,
             "shrunk before 200 ms idle: {grown:?}"
         );
         clock.advance(Duration::from_nanos(1));
