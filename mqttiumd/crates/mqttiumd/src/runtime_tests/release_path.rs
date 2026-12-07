@@ -267,3 +267,63 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover() {
         );
     });
 }
+
+/// A PUBREL repeated while the first waits for room is absorbed, as the
+/// core absorbs one while its release is pending: one waits, and one
+/// PUBCOMP answers both. Both writers.
+fn a_repeated_pubrel_waiting_for_room_is_absorbed(mode: Mode) {
+    with_exchanges(mode, 128, |runtime| {
+        let _clients = hold_the_last_reply_place(runtime, mode);
+        let (releaser, mut releaser_client, session) =
+            at_pubrec(runtime, mode, b"repeating", SessionExpiry::Never);
+        runtime.limits.in_flight = WRITER_INPUTS - 1;
+        assert_eq!(runtime.reply_room(), 0, "{mode:?}: {}", runtime.rest_report());
+        runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
+        runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
+        for _ in 0..8 {
+            round(runtime, Instant::now());
+        }
+        assert_eq!(
+            runtime.deferred_releases.len(),
+            1,
+            "{mode:?}: {}",
+            runtime.rest_report()
+        );
+        release_the_room(runtime);
+        let mut frames = serve_frames(
+            runtime,
+            &mut [&mut releaser_client],
+            Duration::from_secs(3),
+            |frames| has(&frames[0], 0x70, 7),
+        );
+        frames.extend(serve_frames(
+            runtime,
+            &mut [&mut releaser_client],
+            Duration::from_millis(200),
+            |_| false,
+        ));
+        let pubcomps = frames
+            .iter()
+            .flatten()
+            .filter(|(kind, _)| *kind == 0x70)
+            .count();
+        assert_eq!(pubcomps, 1, "{mode:?}: {frames:?}; {}", runtime.rest_report());
+        assert_eq!(
+            runtime
+                .owner
+                .exchange(session, InboundPacketId::new(7).unwrap()),
+            None,
+            "{mode:?}"
+        );
+    });
+}
+
+#[test]
+fn direct_a_repeated_pubrel_waiting_for_room_is_absorbed() {
+    a_repeated_pubrel_waiting_for_room_is_absorbed(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_repeated_pubrel_waiting_for_room_is_absorbed() {
+    a_repeated_pubrel_waiting_for_room_is_absorbed(Mode::Threaded);
+}
