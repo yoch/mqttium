@@ -120,7 +120,6 @@ fn the_oracle_catches_each_defect_of_the_will_barriers() {
         let now = clock.now();
         let pending = |awaiting, retry_at| PendingWillConnect {
             connect: connect_packet(b"oracle-barrier"),
-            previous: None,
             awaiting,
             reported_pending: true,
             retry_at,
@@ -191,7 +190,6 @@ fn the_oracle_catches_an_omission_hidden_behind_an_earlier_obligation() {
             generation,
             PendingWillConnect {
                 connect: connect_packet(b"oracle-hidden-barrier"),
-                previous: None,
                 awaiting: false,
                 reported_pending: true,
                 retry_at: now + Duration::from_millis(80),

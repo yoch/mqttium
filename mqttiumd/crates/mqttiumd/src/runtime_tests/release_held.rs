@@ -7,19 +7,19 @@
 //! disposition, and the durable state and the successor's wire show it.
 //! Both writers wherever the scenario does not script the store itself.
 use super::business_room::{Mode, round, with_exchanges};
-use super::release_path::{
-    at_pubrec, has, hold_the_last_reply_place, release_the_room,
-    release_the_room_holding_the_release, serve_frames, serve_for,
-};
 use super::release_close::{
     at_await_pubrel, connack, detached, no_reply_room, record, requested, until_gone, with_store,
+};
+use super::release_path::{
+    at_pubrec, has, hold_the_last_reply_place, release_the_room,
+    release_the_room_holding_the_release, serve_for, serve_frames,
 };
 use super::*;
 use mqttiumd_contract::outcome::RejectReason;
 
 /// Whether the close condition of `generation` holds.
 fn settled(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
-    runtime.generation_settled(generation)
+    runtime.closing_settled(generation)
 }
 
 /// What closes the releasing connection.
@@ -98,8 +98,7 @@ fn a_held_release_holds_the_close(mode: Mode, close: Close) {
             Close::Disconnect => SessionExpiry::After(3600),
             Close::Takeover | Close::LostThenReconnect => SessionExpiry::Never,
         };
-        let (releaser, _releaser_client, session) =
-            at_pubrec(runtime, mode, b"held-close", expiry);
+        let (releaser, _releaser_client, session) = at_pubrec(runtime, mode, b"held-close", expiry);
         no_reply_room(runtime, mode);
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         for _ in 0..4 {
@@ -214,11 +213,7 @@ fn a_held_release_holds_the_close(mode: Mode, close: Close) {
                     .iter()
                     .find(|(kind, _)| *kind == 0x70)
                     .map(|(_, body)| body.clone());
-                assert_eq!(
-                    pubcomp,
-                    Some(vec![0, 7, 0x92]),
-                    "{label}: {answer:?}"
-                );
+                assert_eq!(pubcomp, Some(vec![0, 7, 0x92]), "{label}: {answer:?}");
             }
         }
     });
@@ -485,12 +480,8 @@ fn shutdown_with_a_requested_release(mode: Mode, room_returned: bool) {
     with_store(mode, 128, |runtime, directory| {
         let label = format!("{mode:?}, room returned {room_returned}");
         let _clients = hold_the_last_reply_place(runtime, mode);
-        let (releaser, mut client, session) = at_pubrec(
-            runtime,
-            mode,
-            b"shutdown-held",
-            SessionExpiry::After(3600),
-        );
+        let (releaser, mut client, session) =
+            at_pubrec(runtime, mode, b"shutdown-held", SessionExpiry::After(3600));
         no_reply_room(runtime, mode);
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         for _ in 0..8 {
@@ -725,12 +716,8 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
     let slots = if behind_a_waiter { 1 } else { 128 };
     with_store(mode, slots, |runtime, directory| {
         let label = format!("{mode:?}, behind a waiter {behind_a_waiter}");
-        let (releaser, _client, session) = at_pubrec(
-            runtime,
-            mode,
-            b"same-id-close",
-            SessionExpiry::After(3600),
-        );
+        let (releaser, _client, session) =
+            at_pubrec(runtime, mode, b"same-id-close", SessionExpiry::After(3600));
         let mut waiter = None;
         if behind_a_waiter {
             let (generation, client) = connected(runtime, b"same-id-waiter");
