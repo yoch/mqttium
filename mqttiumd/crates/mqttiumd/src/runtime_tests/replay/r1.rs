@@ -191,7 +191,8 @@ expect closed A
 expect closed B
 ";
 
-/// R1 as executed: a kept schedule, each line with its outcome.
+/// R1 as executed with the 20 ms tick: a kept schedule, each line with its
+/// outcome (`as_executed_in_this_mode` gives it without the tick).
 const R1_EXECUTED: &str = "
 mqttiumd-replay/v1 scenario=r1-lost-open-answer k=0 store=sqlite
 writer # boot offered
@@ -240,7 +241,7 @@ expect closed A # closed, nothing received
 expect closed B # closed, nothing received
 ";
 
-/// R1b as executed.
+/// R1b as executed with the 20 ms tick.
 const R1B_EXECUTED: &str = "
 mqttiumd-replay/v1 scenario=r1b-lost-open-answer-past-connect-deadline k=0 store=sqlite
 writer # boot offered
@@ -293,7 +294,7 @@ expect closed A # closed, nothing received
 expect closed B # closed, nothing received
 ";
 
-/// The refused control as executed.
+/// The refused control as executed with the 20 ms tick.
 const CONTROL_EXECUTED: &str = "
 mqttiumd-replay/v1 scenario=r1-withheld-open k=0 store=sqlite
 writer # boot offered
@@ -564,17 +565,14 @@ fn connacks(executed: &str) -> Vec<&str> {
 
 #[test]
 fn r1_a_lost_open_answer_of_a_group_is_resolved_from_its_own_receipt() {
-    if left_out_without_the_tick(
-        "r1_a_lost_open_answer_of_a_group_is_resolved_from_its_own_receipt",
-        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
-    ) {
-        return;
-    }
     let dir = Directory::new("r1");
     let _faults = Faults;
     let (result, executed) = replay(&dir, &r1_schedule());
     result.unwrap();
-    assert_eq!(executed.trim(), R1_EXECUTED.trim());
+    assert_eq!(
+        executed.trim(),
+        as_executed_in_this_mode(R1_EXECUTED.trim())
+    );
     let journal = journal(&dir);
     // One lifecycle group of both opens.
     let groups: Vec<_> = rows(&journal, "store_group")
@@ -618,17 +616,14 @@ fn reopened_with_both_sessions(dir: &Directory) {
 
 #[test]
 fn r1_control_a_withheld_open_is_fenced_and_refused() {
-    if left_out_without_the_tick(
-        "r1_control_a_withheld_open_is_fenced_and_refused",
-        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
-    ) {
-        return;
-    }
     let dir = Directory::new("r1-control");
     let _faults = Faults;
     let (result, executed) = replay(&dir, &control_schedule());
     result.unwrap();
-    assert_eq!(executed.trim(), CONTROL_EXECUTED.trim());
+    assert_eq!(
+        executed.trim(),
+        as_executed_in_this_mode(CONTROL_EXECUTED.trim())
+    );
     let journal = journal(&dir);
     let lost = lost_open(&journal);
     assert_eq!(resolutions(&journal, &lost), ["rejectedcertain"]);
@@ -650,13 +645,10 @@ fn r1_control_a_withheld_open_is_fenced_and_refused() {
 
 #[test]
 fn r1b_an_open_resolved_after_its_connect_deadline_is_reconciled_without_a_connack() {
-    if left_out_without_the_tick(
-        "r1b_an_open_resolved_after_its_connect_deadline_is_reconciled_without_a_connack",
-        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
-    ) {
-        return;
-    }
-    r1b(&r1b_schedule(), R1B_EXECUTED.trim());
+    r1b(
+        &r1b_schedule(),
+        &as_executed_in_this_mode(R1B_EXECUTED.trim()),
+    );
 }
 
 /// R1b with three seconds of real time between the freezing of the virtual
@@ -664,12 +656,6 @@ fn r1b_an_open_resolved_after_its_connect_deadline_is_reconciled_without_a_conna
 /// the virtual clock, so the replay executes as R1b does.
 #[test]
 fn r1b_executes_the_same_after_a_real_delay_before_the_open() {
-    if left_out_without_the_tick(
-        "r1b_executes_the_same_after_a_real_delay_before_the_open",
-        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
-    ) {
-        return;
-    }
     const SLEEP: &str = "real-sleep 3000";
     let schedule = r1b_schedule().replacen(
         "send A connect r1-a\n",
@@ -681,7 +667,7 @@ fn r1b_executes_the_same_after_a_real_delay_before_the_open() {
         &format!("{SLEEP} # 3000ms of real time passed\nsend A connect r1-a # "),
         1,
     );
-    r1b(&schedule, &expected);
+    r1b(&schedule, &as_executed_in_this_mode(&expected));
 }
 
 /// One run of an R1b schedule, which must execute to `expected`.
@@ -779,17 +765,12 @@ fn r1b_fails_when_the_session_change_of_a_closed_connection_is_dropped() {
 /// R1 executes to the same text.
 #[test]
 fn r1_kept_as_executed_replays_to_itself() {
-    if left_out_without_the_tick(
-        "r1_kept_as_executed_replays_to_itself",
-        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
-    ) {
-        return;
-    }
     let dir = Directory::new("r1-kept");
     let _faults = Faults;
-    let (result, executed) = replay(&dir, R1_EXECUTED);
+    let kept = as_executed_in_this_mode(R1_EXECUTED.trim());
+    let (result, executed) = replay(&dir, &kept);
     result.unwrap();
-    assert_eq!(executed.trim(), R1_EXECUTED.trim());
+    assert_eq!(executed.trim(), kept);
 }
 
 /// R1 with the trace of `models/session-open-batch` recorded (ADR 0072 §4):
