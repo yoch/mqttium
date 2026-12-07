@@ -553,7 +553,10 @@ pub(super) fn recorded(owner: &mut Owner, input: Input, raw: u16) {
     let queued = owner.outbox().len();
     let free = owner.outbox().free_slots();
     let outcome = owner.step_checked(input, WHOLE);
-    assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
     assert_eq!(phase(owner, raw), Some(ExchangePhase::ReleaseRequested));
     assert_eq!(owner.counters, counters, "no identity drawn");
     assert_eq!(owner.receipt_status(), receipts, "no receipt charged");
