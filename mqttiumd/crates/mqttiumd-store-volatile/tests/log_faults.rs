@@ -1,6 +1,7 @@
 //! Faults of the `log` store around its inline checkpoint and its open: a
 //! rename whose directory sync failed, a name a power loss could still
-//! undo, a creator delayed before the lease. A failed step is an error a
+//! undo, a checkpoint image gone before its rename, a replayed frame never
+//! synced, a creator delayed before the lease. A failed step is an error a
 //! hook returns at a store point in place of the call or its result.
 
 #![cfg(feature = "log-write-points")]
