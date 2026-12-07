@@ -101,7 +101,7 @@ pub fn save_state_atomic(
     lease: &WriterLease,
 ) -> Result<(), OpenError> {
     let tmp = prepare_state_image(path, state, policy, lease)?;
-    if let Err(error) = remove_state_sidecars(path) {
+    if let Err(error) = remove_state_sidecars(path, lease) {
         let _ = remove_file(&tmp);
         return Err(error);
     }
@@ -158,8 +158,12 @@ pub fn prepare_state_image(
 
 /// Removes any stale WAL/SHM sidecars of `path` before an image replaces
 /// it, so that no reader or next opener sees a mismatched WAL header.
-/// The caller must hold the exclusive `WriterLease` for `path`.
-pub fn remove_state_sidecars(path: &Path) -> Result<(), OpenError> {
+/// The caller presents the exclusive `WriterLease` of `path`: a lease of
+/// another path is refused before anything is removed.
+pub fn remove_state_sidecars(path: &Path, lease: &WriterLease) -> Result<(), OpenError> {
+    if lease.lock_path() != writer_lock_path(path) {
+        return Err(OpenError::WriterAlive);
+    }
     remove_if_exists(&sidecar_path(path, "-wal"))
         .and_then(|()| remove_if_exists(&sidecar_path(path, "-shm")))
 }
@@ -508,6 +512,29 @@ mod tests {
         ));
         drop(link_lease);
         drop(lease);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_the_sidecars_requires_the_lease_of_the_store() {
+        let dir = temp_dir("sidecars-lease");
+        let db = dir.join("state.sqlite");
+        let other = dir.join("other.sqlite");
+        let other_lease = acquire_writer_lock(&other).unwrap();
+        let wal = sidecar_path(&db, "-wal");
+        let shm = sidecar_path(&db, "-shm");
+        std::fs::write(&wal, b"live").unwrap();
+        std::fs::write(&shm, b"live").unwrap();
+        assert!(matches!(
+            remove_state_sidecars(&db, &other_lease),
+            Err(OpenError::WriterAlive)
+        ));
+        assert!(wal.exists() && shm.exists(), "nothing removed");
+        let lease = acquire_writer_lock(&db).unwrap();
+        remove_state_sidecars(&db, &lease).unwrap();
+        assert!(!wal.exists() && !shm.exists());
+        drop(lease);
+        drop(other_lease);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
