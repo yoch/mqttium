@@ -1894,8 +1894,11 @@ impl Runtime<'_> {
     }
 
     /// Before a wait after a pass at `now`: the earliest connection
-    /// deadline is made exact, so that the wait ends at its instant, not
-    /// at an older one that activity has moved (`PeerDeadlines::settle`).
+    /// deadline is settled, exact or less than a cell of `SETTLE_GRID`
+    /// early, so that the wait ends at its instant or within its cell, not
+    /// at an older one that activity has moved a cell or more
+    /// (`PeerDeadlines::settle`). A wait that ends early within the cell
+    /// finds nothing due and moves the entry to its instant.
     pub(super) fn settle_wait(&mut self, now: Instant) {
         self.peer_deadlines
             .settle(now, &mut self.peers, self.started, self.credit_progress);

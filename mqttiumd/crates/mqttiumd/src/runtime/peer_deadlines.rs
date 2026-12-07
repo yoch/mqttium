@@ -48,10 +48,14 @@ pub(super) const IDLE_SHRINK: Duration = Duration::from_millis(200);
 /// connection's entry is then moved about once per cell instead of after
 /// every packet, and a wait never ends later than a deadline nor earlier
 /// than it by a cell or more, except to move the entry to its instant.
-/// Shorter than every period a connection's deadline slides by when it
-/// is quiet (Keep Alive, from one second; the idle shrink): such a slide
-/// always crosses a cell, so a quiet connection's entry stays exact and
-/// adds no wake-up.
+/// Shorter than every period a quiet connection's Keep Alive slides by
+/// (one second or more): such a slide always crosses a cell, so the entry
+/// of a connection that only pings stays exact and adds no wake-up. The
+/// last burst of a connection may cost one: activity that moves its idle
+/// shrink later within the cell (a read at 210 ms, its write completions
+/// at 211 ms) leaves the entry at the first instant (410 ms), where the
+/// wait ends, finds nothing due and moves the entry to its instant
+/// (411 ms): two wake-ups for one shrink.
 pub(super) const SETTLE_GRID: Duration = Duration::from_millis(100);
 
 /// Whether `a` and `b` lie in the same cell of `SETTLE_GRID`.

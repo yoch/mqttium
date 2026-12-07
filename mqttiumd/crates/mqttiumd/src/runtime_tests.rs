@@ -11376,6 +11376,8 @@ mod fenced_retained;
 mod fenced_will;
 #[path = "runtime_tests/idle_discovery.rs"]
 mod idle_discovery;
+#[path = "runtime_tests/idle_shrink_grid.rs"]
+mod idle_shrink_grid;
 #[path = "runtime_tests/idle_shrink_retry.rs"]
 mod idle_shrink_retry;
 #[path = "runtime_tests/idle_shrink_wake.rs"]
