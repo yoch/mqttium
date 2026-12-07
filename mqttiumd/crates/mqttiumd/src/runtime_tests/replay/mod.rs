@@ -87,8 +87,8 @@
 //! exactly the tests whose transcripts or seeds were kept with the tick,
 //! and they compare the historical texts as kept: the start-up self-test,
 //! R1, its refused control, R1b, R1b after a real delay, R1 replayed to
-//! itself, and the qos2 seeds of a recovered PUBREL (seed 14 there, seed
-//! `UNCAPPED_PUBREL_SEED` of `campaign/tests.rs` without the tick).
+//! itself, and the qos2 seeds of a recovered PUBREL (`CAPPED_PUBREL_SEED`
+//! of `campaign/tests.rs` there, `UNCAPPED_PUBREL_SEED` without the tick).
 //!
 //! What the replays do not establish: anything about Keep Alive (every
 //! client asks for none, and reception times are real), OS scheduling and
