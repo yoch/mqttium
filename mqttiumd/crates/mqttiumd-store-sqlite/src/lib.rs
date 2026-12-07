@@ -2561,9 +2561,7 @@ impl LeaseDirectory {
                 }
                 None => true,
             };
-            if !opened
-                || entry_id(&directory.entry(".writer-lock")?)? != (held.dev(), held.ino())
-            {
+            if !opened || entry_id(&directory.entry(".writer-lock")?)? != (held.dev(), held.ino()) {
                 return Err(std::io::Error::other("store_directory_changed"));
             }
         }
@@ -4719,15 +4717,16 @@ mod writer_lease_tests {
     #[test]
     fn a_lease_without_the_proc_route_refuses_to_remove_sidecars_of_a_moved_directory() {
         NO_PROC_ROUTE.with(|off| off.set(true));
-        let root = std::env::temp_dir().join(format!(
-            "mqttiumd-lease-fallback-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("mqttiumd-lease-fallback-{}", std::process::id()));
         let (a, moved) = (root.join("a"), root.join("moved"));
         std::fs::create_dir_all(&a).expect("isolated directory");
         let lease = acquire_writer_lock(&a.join("state.sqlite")).expect("the lease");
         std::fs::rename(&a, &moved).expect("the directory moves");
-        let sidecars = [moved.join("state.sqlite-wal"), moved.join("state.sqlite-shm")];
+        let sidecars = [
+            moved.join("state.sqlite-wal"),
+            moved.join("state.sqlite-shm"),
+        ];
         for sidecar in &sidecars {
             std::fs::write(sidecar, b"live").expect("a sidecar");
         }
