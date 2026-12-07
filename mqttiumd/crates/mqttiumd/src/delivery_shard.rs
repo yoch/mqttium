@@ -4333,18 +4333,6 @@ impl EffectSink for ShardSink<'_> {
                     )),
                     _ => None,
                 };
-                // As the coordinator's sink: a PUBREL binds its identifier to
-                // the delivery; one already bound is a fault, and the table
-                // is bounded.
-                if let Some((key, _)) = binding {
-                    if self.outgoing_bindings.len() >= self.limits.outgoing_bindings {
-                        return refused(effect, SubmitBlock::InFlightLimit);
-                    }
-                    if self.outgoing_bindings.contains_key(&key) {
-                        self.error = Some(Failure::plain("shard_pubrel_binding_conflict"));
-                        return refused(effect, SubmitBlock::InFlightLimit);
-                    }
-                }
                 let Some(sess) = self.sessions.get_mut(&connection.session).filter(|s| {
                     s.generation == connection.generation
                         && !s.outgoing.is_cancelled()
@@ -4359,6 +4347,19 @@ impl EffectSink for ShardSink<'_> {
                     });
                     return SubmitResult::Accepted;
                 };
+                // As the coordinator's sink: a PUBREL binds its identifier to
+                // the delivery once its generation is found usable (a stale
+                // one fails above, without waiting for a binding); one
+                // already bound is a fault, and the table is bounded.
+                if let Some((key, _)) = binding {
+                    if self.outgoing_bindings.len() >= self.limits.outgoing_bindings {
+                        return refused(effect, SubmitBlock::InFlightLimit);
+                    }
+                    if self.outgoing_bindings.contains_key(&key) {
+                        self.error = Some(Failure::plain("shard_pubrel_binding_conflict"));
+                        return refused(effect, SubmitBlock::InFlightLimit);
+                    }
+                }
                 let Ok(bytes) = codec::encode_frame_bytes(sess.version, frame) else {
                     // The failure is terminal for this frame only: the
                     // connection is closed, and its detach unbinds it.
