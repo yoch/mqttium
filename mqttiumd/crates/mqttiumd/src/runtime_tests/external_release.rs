@@ -507,7 +507,8 @@ fn the_closing_peers_flush_releases_its_successors_open() {
 
 /// The closing peer's fallback timer. The same take-over, its output held
 /// for good: the close's 2 s fallback ends it. The coordinator's waits
-/// meanwhile end at that instant, not at a tick, and the successor's open
+/// meanwhile end at that instant, not at a tick: one runs out there with
+/// no signal, the incumbent's output still held; and the successor's open
 /// goes on at once after it.
 #[test]
 fn the_closing_peers_fallback_releases_its_successors_open() {
@@ -516,7 +517,15 @@ fn the_closing_peers_fallback_releases_its_successors_open() {
         let (incumbent, _output, _incumbent_client, successor, mut successor_client) =
             takeover_with_a_held_flush(runtime, b"fallback-takeover");
         let since = runtime.peers[&incumbent].closing().expect("closing").1;
-        let mut waits = 0;
+        // The close's fallback instant (strict: one nanosecond after).
+        let fires = since + CLOSE_FLUSH_FALLBACK + Duration::from_nanos(1);
+        // The incumbent is closing, its DISCONNECT still in its held output.
+        let held = |r: &Runtime<'_>| {
+            r.peers.get(&incumbent).is_some_and(|peer| {
+                peer.closing().is_some() && peer.io.queued_first_bytes().contains(&0xe0)
+            })
+        };
+        let (mut waits, mut ran_out_at_fire, mut seen) = (0, false, Vec::new());
         let deadline = since + CLOSE_FLUSH_FALLBACK * 3;
         loop {
             let now = Instant::now();
@@ -533,9 +542,16 @@ fn the_closing_peers_fallback_releases_its_successors_open() {
             let idle = runtime.progress == before;
             if let Some(until) = runtime.after_pass(idle, true, now).wait_until() {
                 waits += 1;
-                runtime
+                let held_now = held(runtime);
+                let signalled = runtime
                     .wake
                     .wait_until(Some(until.map_or(deadline, |until| until.min(deadline))));
+                ran_out_at_fire |= held_now && until == Some(fires) && !signalled;
+                seen.push((
+                    until.map(|until| until.saturating_duration_since(since)),
+                    held_now,
+                    signalled,
+                ));
             }
         }
         let late = since.elapsed().saturating_sub(CLOSE_FLUSH_FALLBACK);
@@ -543,6 +559,11 @@ fn the_closing_peers_fallback_releases_its_successors_open() {
             since.elapsed() > CLOSE_FLUSH_FALLBACK && late < Duration::from_millis(500),
             "the open went on {:?} after the incumbent's close began",
             since.elapsed()
+        );
+        assert!(
+            ran_out_at_fire,
+            "no wait with the output held ran out at the fallback's instant \
+             (bound after the close began, output held, signalled): {seen:?}"
         );
         // A tick would have made about a hundred waits in two seconds.
         assert!(waits < 30, "{waits} waits before the fallback");
