@@ -93,6 +93,13 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Forgets the reading of the store the last wait made (tests): the
+/// next wait records its own.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn forget_store_read() {
+    STORE_SKIPS_READ.with(|read| read.set(None));
+}
+
 /// Replays one reading of the store in place of new ones until dropped
 /// (tests).
 #[cfg(any(test, feature = "test-hooks"))]
@@ -113,87 +120,12 @@ impl Drop for ReplayStoreSkips {
     }
 }
 
-/// The earliest instant of the scalar obligations whose inputs only the
-/// coordinator's fields hold, as last computed (`Runtime::scalar_due`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct StoredScalars {
-    /// The earliest of the receipt maintenance (none, as none is owed
-    /// while it is kept), the Will barriers (none, likewise) and the
-    /// message-expiry sweep when its instant does not depend on whether
-    /// an empty sweep is skipped.
-    at: Option<Instant>,
-    /// The instant of a fresh sweep, which a skipped empty sweep (read
-    /// at each wait) withholds.
-    fresh_sweep: Option<Instant>,
-}
-
 impl Runtime<'_> {
-    /// The earliest instant at which a pass acts on one of the scalar
-    /// obligations, if any is owed and not blocked.
-    pub(super) fn scalar_due(&self, now: Instant) -> Option<Instant> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        STORE_SKIPS_READ.with(|read| read.set(None));
-        let due = self.scalar_due_stored(now);
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.check_scalar_bound(now, due);
-        due
-    }
-
-    /// One of the inputs of the stored scalar instants changed: the next
-    /// wait computes them again.
-    #[inline]
-    pub(super) fn scalars_moved(&self) {
-        self.scalar_bound.set(None);
-    }
-
-    /// `scalar_due` from the stored instants, computed again when an input
-    /// changed, when one is due, or while maintenance or a Will barrier is
-    /// owed (whose inputs are not only the coordinator's fields).
-    #[inline]
-    fn scalar_due_stored(&self, now: Instant) -> Option<Instant> {
-        #[cfg(test)]
-        if PLANTED.with(std::cell::Cell::get) != Planted::None {
-            return self.scalar_due_recomputed(now);
-        }
-        let kept = !self.maintenance_needed && self.will_connects.is_empty();
-        let stored = match self.scalar_bound.get() {
-            Some(stored)
-                if kept
-                    && stored.at.is_none_or(|at| at > now)
-                    && stored.fresh_sweep.is_none_or(|at| at > now) =>
-            {
-                stored
-            }
-            _ => {
-                let (sweep, fresh_sweep) = self.message_expiry_parts(now);
-                let stored = StoredScalars {
-                    at: [self.maintenance_due(now), self.will_barrier_due(now), sweep]
-                        .into_iter()
-                        .flatten()
-                        .min(),
-                    fresh_sweep,
-                };
-                self.scalar_bound.set(kept.then_some(stored));
-                stored
-            }
-        };
-        let sweep = stored.fresh_sweep.filter(|_| !self.empty_sweep_skipped());
-        [
-            stored.at,
-            sweep,
-            self.will_discovery_due(),
-            self.writer.next_snapshot_due(),
-            self.parked_page_due,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-    }
-
-    /// `scalar_due` computed from every obligation (the oracle of the
-    /// stored instants, and the planted defects of the tests).
+    /// The scalar obligations' part of the bound computed from every
+    /// obligation (the oracle of the stored instants, and the planted
+    /// defects of the tests).
     #[cfg(any(test, feature = "test-hooks"))]
-    fn scalar_due_recomputed(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn scalar_due_recomputed(&self, now: Instant) -> Option<Instant> {
         Scalar::ALL
             .into_iter()
             .filter_map(|kind| self.scalar_due_of(kind, now))
@@ -206,7 +138,7 @@ impl Runtime<'_> {
     /// `now` counts as `now`). A stored instant later than it would delay
     /// an obligation; an earlier one would make a spurious pass.
     #[cfg(any(test, feature = "test-hooks"))]
-    fn check_scalar_bound(&self, now: Instant, due: Option<Instant>) {
+    pub(super) fn check_scalar_bound(&self, now: Instant, due: Option<Instant>) {
         let read = STORE_SKIPS_READ.with(std::cell::Cell::get);
         let recomputed = {
             let _replay = read.map(ReplayStoreSkips::of);
@@ -218,7 +150,7 @@ impl Runtime<'_> {
             "the stored scalar bound is {:?} from now and the obligations give {:?}: stored {:?}",
             due.map(|at| at.saturating_duration_since(now)),
             recomputed.map(|at| at.saturating_duration_since(now)),
-            self.scalar_bound.get(),
+            self.wait_bound.get(),
         );
     }
 
@@ -321,7 +253,7 @@ impl Runtime<'_> {
     /// throttle after the last. Nothing while none can start (none owed,
     /// or the owner would discard it: `will_discovery_startable`), while
     /// one is queued, or while the control lane has no room.
-    fn will_discovery_due(&self) -> Option<Instant> {
+    pub(super) fn will_discovery_due(&self) -> Option<Instant> {
         if !self.will_discovery_startable()
             || self.control_room() == 0
             || self
@@ -338,7 +270,7 @@ impl Runtime<'_> {
     /// When `pump_will_connects` sends a barrier: the earliest retry of a
     /// barrier not sent whose incumbent connection is gone. A barrier due
     /// at `now` that the writer's control lane refused waits for a place.
-    fn will_barrier_due(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn will_barrier_due(&self, now: Instant) -> Option<Instant> {
         self.will_connects
             .values()
             .filter(|pending| {
@@ -382,7 +314,7 @@ impl Runtime<'_> {
     /// coordinator's fields set, and the instant of a fresh sweep, owed
     /// unless an empty sweep is skipped (`empty_sweep_skipped`, which
     /// also reads the owner and the store).
-    fn message_expiry_parts(&self, now: Instant) -> (Option<Instant>, Option<Instant>) {
+    pub(super) fn message_expiry_parts(&self, now: Instant) -> (Option<Instant>, Option<Instant>) {
         if self.message_expiry_blocked {
             return (None, None);
         }
@@ -405,7 +337,7 @@ impl Runtime<'_> {
     /// empty one, the last observation of the message clock is in the
     /// anchor's domain, and neither the owner nor the store holds
     /// anything that can expire.
-    fn empty_sweep_skipped(&self) -> bool {
+    pub(super) fn empty_sweep_skipped(&self) -> bool {
         super::skips_empty_message_expiry_sweeps()
             && self
                 .message_expiry_observation

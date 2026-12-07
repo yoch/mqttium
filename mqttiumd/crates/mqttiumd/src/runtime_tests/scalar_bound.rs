@@ -1,5 +1,5 @@
 //! The stored part of the scalar obligations' bound
-//! (`scalar_deadlines::StoredScalars`): a wait at rest keeps it, and the
+//! (`wait_bound::WaitBound`): a wait at rest keeps it, and the
 //! oracle that computes the bound again at every wait
 //! (`Runtime::check_scalar_bound`) catches a stored instant that an input
 //! changed without discarding it.
@@ -16,7 +16,7 @@ fn a_stored_scalar_bound_that_an_input_moved_is_caught_by_the_oracle() {
         let now = clock.now();
         assert_eq!(wait_after(runtime, now), Some(None), "not at rest");
         assert!(
-            runtime.scalar_bound.get().is_some(),
+            runtime.wait_bound.get().valid,
             "a wait at rest did not keep the scalar bound"
         );
         // A continuation of a sweep is owed at once, and the stored bound

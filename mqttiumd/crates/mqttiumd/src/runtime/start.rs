@@ -1763,7 +1763,7 @@ pub(super) fn runtime_on_boot<'a>(
         message_expiry_observation: None,
         message_expiry_after: None,
         message_expiry_scan: crate::mono::now(),
-        scalar_bound: std::cell::Cell::new(None),
+        wait_bound: std::cell::Cell::default(),
         message_expiry_input: None,
         message_scan_left: false,
         session_scan_left: false,

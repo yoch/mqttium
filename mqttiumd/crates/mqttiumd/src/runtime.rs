@@ -1157,10 +1157,9 @@ struct Runtime<'a> {
     message_expiry_after: Option<PublicationId>,
     message_expiry_scan: Instant,
     message_expiry_input: Option<Input>,
-    /// The stored part of the scalar obligations' bound
-    /// (`scalar_deadlines::StoredScalars`), `None` once one of its inputs
-    /// changed (`Runtime::scalars_moved`).
-    scalar_bound: std::cell::Cell<Option<scalar_deadlines::StoredScalars>>,
+    /// The kept part of a wait's bound (`wait_bound::WaitBound`),
+    /// discarded once one of its inputs changed (`Runtime::scalars_moved`).
+    wait_bound: std::cell::Cell<wait_bound::WaitBound>,
     /// A message-expiry scan can go on at once and no producer announces
     /// it: a page left a cursor to the next one, or an unknown answer asks
     /// for the page again. The next request clears it.
@@ -2081,7 +2080,7 @@ impl Runtime<'_> {
         self.check_peer_deadlines(now);
         #[cfg(test)]
         self.check_session_deadlines(now);
-        let until = self.wait_until(now);
+        let until = self.wait_bound(now);
         #[cfg(test)]
         self.check_scalar_deadlines(now, until);
         #[cfg(test)]
@@ -2712,35 +2711,14 @@ impl Runtime<'_> {
         None
     }
 
-    /// The instant a wait after a pass at `now` ends without a signal: the
-    /// earliest core deadline, connection deadline, session expiry, clock
-    /// checkpoint, counters summary or scalar obligation
-    /// (`scalar_deadlines`), and the tick while it applies.
-    fn wait_until(&self, now: Instant) -> Option<Instant> {
-        let due = [
-            self.timers_due(now),
-            self.peer_deadlines.earliest(),
-            self.session_wait_until(now),
-            self.counters_due,
-            self.scalar_due(now),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        match (due, self.tick_bound(now)) {
-            (Some(due), Some(ticked)) => Some(due.min(ticked)),
-            (due, ticked) => due.or(ticked),
-        }
-    }
-
-    /// Which source of `wait_until` sets `until` (tests: the wake census).
+    /// Which source of `wait_bound` sets `until` (tests: the wake census).
     #[cfg(test)]
     pub(super) fn wait_source(&self, now: Instant, until: Instant) -> &'static str {
         [
             ("timer", self.timers_due(now)),
             ("session", self.session_wait_until(now)),
             ("counters", self.counters_due),
-            ("scalar", self.scalar_due(now)),
+            ("scalar", self.scalar_due_recomputed(now)),
             ("tick", self.tick_bound(now)),
         ]
         .into_iter()
@@ -3257,7 +3235,7 @@ impl Runtime<'_> {
         self.check_peer_deadlines(now);
         #[cfg(test)]
         self.check_session_deadlines(now);
-        let until = self.wait_until(now);
+        let until = self.wait_bound(now);
         #[cfg(test)]
         self.check_scalar_deadlines(now, until);
         until
@@ -10496,6 +10474,7 @@ mod session_deadlines;
 mod sink;
 mod start;
 mod timers;
+mod wait_bound;
 use lane::{Lane, Ordered, Park, Releases};
 #[cfg(test)]
 use peer_deadlines::PeerDeadline;
