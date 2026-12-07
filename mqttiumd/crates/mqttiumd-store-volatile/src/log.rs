@@ -646,13 +646,24 @@ impl LogStore {
             } else {
                 let key = key.ok_or(OpenError::Corrupt)?;
                 let (valid_len, clean_tail) = replay_wal(&mut file, file_len, &mut store, &key)?;
-                let alloc_len = if !clean_tail && valid_len < file_len {
+                let cut = !clean_tail && valid_len < file_len;
+                if cut {
                     file.set_len(valid_len).map_err(OpenError::WriterLock)?;
-                    file.sync_all().map_err(OpenError::WriterLock)?;
-                    valid_len
+                }
+                // A replayed frame may be in the page cache only (its writer
+                // stopped before its sync): the log is synced before any
+                // recovered outcome is exposed, or a power loss could erase
+                // an outcome the store confirmed.
+                points
+                    .pass(StorePoint::LogSync)
+                    .map_err(OpenError::WriterLock)?;
+                if cut {
+                    file.sync_all()
                 } else {
-                    file_len
-                };
+                    file.sync_data()
+                }
+                .map_err(OpenError::WriterLock)?;
+                let alloc_len = if cut { valid_len } else { file_len };
                 (file, key, valid_len, alloc_len)
             }
         };
