@@ -438,7 +438,7 @@ fn a_fenced_retry_takes_precedence_over_a_requested_release() {
 // meets: it waits while a control result is pending.
 
 /// A SUBSCRIBE of `filter` on `CONN`, its own packet identifier `raw`.
-fn subscribe(raw: u16, order: u64) -> Input {
+pub(super) fn subscribe(raw: u16, order: u64) -> Input {
     use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
     let filters = [SubscriptionFilter {
         filter: super::release_requested::bytes(b"p1/other"),
