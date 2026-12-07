@@ -216,6 +216,10 @@ pub(super) struct PeerDeadlines {
     /// has popped yet).
     #[cfg(test)]
     pub(super) revalidated: Option<Instant>,
+    /// The instant of the last `prune` when no visit, arming or firing
+    /// came after it (tests): only then is the earliest entry exact.
+    #[cfg(test)]
+    pub(super) settled: Option<Instant>,
 }
 
 impl PeerDeadlines {
@@ -270,6 +274,10 @@ impl PeerDeadlines {
         started: Instant,
         credit_progress: Instant,
     ) {
+        #[cfg(test)]
+        {
+            self.settled = None;
+        }
         let missing = may_owe(peer) & !peer.armed;
         if missing == 0 {
             return;
@@ -314,6 +322,10 @@ impl PeerDeadlines {
         credit_progress: Instant,
         keys: &mut Vec<ConnectionGeneration>,
     ) {
+        #[cfg(test)]
+        {
+            self.settled = None;
+        }
         self.revalidate(now, peers, started, credit_progress, Some(keys));
     }
 
@@ -338,6 +350,10 @@ impl PeerDeadlines {
             self.revalidate(now, peers, started, credit_progress, None);
         }
         self.settle_head(peers, started, credit_progress);
+        #[cfg(test)]
+        {
+            self.settled = Some(now);
+        }
     }
 
     /// Moves the earliest entry to the instant its deadline has now, until
