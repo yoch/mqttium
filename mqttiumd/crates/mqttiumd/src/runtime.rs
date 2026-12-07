@@ -1301,8 +1301,10 @@ struct Runtime<'a> {
     /// each for an exchange awaiting its release (a repetition is absorbed,
     /// as the core absorbs one while its release is pending): a connection
     /// has at most its Receive Maximum (`receiving::MAXIMUM`) here, within
-    /// the ordinary places it is given (`Limits::ordinary_inputs`). A close
-    /// of their connection waits for them (`pop_closing_input`).
+    /// the ordinary places it is given (`Limits::ordinary_inputs`). They
+    /// outlive their transport: the logical close of their connection (its
+    /// session's detach or end, its takeover) waits for them
+    /// (`pop_closing_input`), so the release is applied before it.
     deferred_releases: VecDeque<Input>,
     /// How many deferred releases may be tried again, from the oldest; as
     /// `deferred_retries`, the first still refused stops them.
@@ -4234,9 +4236,10 @@ impl Runtime<'_> {
                     })?;
                 }
             }
+            // A deferred PUBREL is not dropped with them: decoded before
+            // the close, it is applied in its turn, and the close of its
+            // session waits for it (`pop_closing_input`).
             self.retain_deferred(|input| input_connection(input) != Some(generation));
-            self.deferred_releases
-                .retain(|input| input_connection(input) != Some(generation));
             self.outgoing_bindings
                 .retain(|(connection, _), _| connection.generation != generation);
             peer.io.close();
