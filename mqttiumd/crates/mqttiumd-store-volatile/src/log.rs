@@ -729,7 +729,9 @@ impl LogStore {
 
     /// Whether the store has stalled: a checkpoint's rename could not be
     /// told to have taken effect or not, and nothing more is written (every
-    /// write answers `PendingOrUnknown` with [`UnknownCause::Stalled`])
+    /// command submission answers `PendingOrUnknown` with
+    /// [`UnknownCause::Stalled`], an administrative write
+    /// `AdminRefused::WriteFailed`)
     /// until the store is reopened, which reads which checkpoint holds.
     #[must_use]
     pub fn is_stalled(&self) -> bool {
