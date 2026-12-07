@@ -18,10 +18,12 @@ use mqttiumd_contract::effects::{
     RecoveredFact, SubmitBlock, SubmitResult,
 };
 use mqttiumd_contract::flat_map::{FlatMap, FlatSet, ScopedSeqMap};
+#[cfg(test)]
+use mqttiumd_contract::ids::DeadlineToken;
 use mqttiumd_contract::ids::{
-    AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, DeliveryId, EffectId,
-    LogicalDuration, LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId,
-    PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
+    AccountId, ConnectionGeneration, ConnectionKey, DeliveryId, EffectId, LogicalDuration,
+    LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId, PublicationId,
+    Revision, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
@@ -1353,7 +1355,7 @@ struct Runtime<'a> {
     /// run, whose steps of the core are recorded.
     #[cfg(feature = "model-trace")]
     takeover_trace: Option<TakeoverTrace>,
-    timers: BTreeMap<DeadlineToken, Instant>,
+    timers: timers::Timers,
     inflight: ScopedSeqMap<EffectId, OperationId>,
     /// Subset of `inflight` ordinary-lane commands that depend on or mutate
     /// `route_revision` or target session presence; control-lane lifecycle and
@@ -2756,7 +2758,7 @@ impl Runtime<'_> {
     /// step that makes the pass productive, so that the next pass queues
     /// the token (`due_deadlines_at`).
     fn timers_due(&self, now: Instant) -> Option<Instant> {
-        let earliest = self.timers.values().min().copied()?;
+        let earliest = self.timers.earliest()?;
         if earliest > now {
             return Some(earliest);
         }
@@ -10161,7 +10163,7 @@ struct Sink<'a, 'b> {
     emission_barriers: &'a mut VecDeque<HeldEmission>,
     #[cfg(feature = "test-hooks")]
     releasing_qos0: bool,
-    timers: &'a mut BTreeMap<DeadlineToken, Instant>,
+    timers: &'a mut timers::Timers,
     inputs: &'a mut Ordered,
     queued_work_sessions: &'a mut FlatSet<SessionId>,
     terminal_inputs: &'a mut Lane,
@@ -10493,6 +10495,7 @@ mod scalar_deadlines;
 mod session_deadlines;
 mod sink;
 mod start;
+mod timers;
 use lane::{Lane, Ordered, Park, Releases};
 #[cfg(test)]
 use peer_deadlines::PeerDeadline;
