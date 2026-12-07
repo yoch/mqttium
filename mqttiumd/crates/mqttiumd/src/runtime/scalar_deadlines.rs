@@ -175,7 +175,7 @@ impl Runtime<'_> {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    fn scalar_due_of(&self, kind: Scalar, now: Instant) -> Option<Instant> {
+    pub(super) fn scalar_due_of(&self, kind: Scalar, now: Instant) -> Option<Instant> {
         #[cfg(test)]
         match PLANTED.with(std::cell::Cell::get) {
             Planted::Missing(planted) if planted == kind => return None,
