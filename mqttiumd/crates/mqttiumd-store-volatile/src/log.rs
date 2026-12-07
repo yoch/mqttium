@@ -748,18 +748,16 @@ impl LogStore {
         let _ = self.points.pass(StorePoint::CheckpointRenaming);
         if let Err(error) = std::fs::rename(&tmp, &self.path) {
             // An error of the rename is no proof it did not happen: the
-            // image still under its temporary name says it did not.
-            match tmp.try_exists() {
-                Ok(true) => {
-                    let _ = remove_file(&tmp);
-                    return Err(OpenError::WriterLock(error));
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    self.stalled = true;
-                    return Err(OpenError::WriterLock(error));
-                }
+            // image still under its temporary name says it did not. Any
+            // other answer (the name gone, or no answer) does not say it
+            // did: the old log is kept and nothing more is written until a
+            // reopen reads which checkpoint holds.
+            if matches!(tmp.try_exists(), Ok(true)) {
+                let _ = remove_file(&tmp);
+            } else {
+                self.stalled = true;
             }
+            return Err(OpenError::WriterLock(error));
         }
         self.rotation_due = Some((state.ledger.incarnation(), state.revision));
         if let Err(error) = self
