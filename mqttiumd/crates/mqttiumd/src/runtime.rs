@@ -3035,6 +3035,27 @@ impl Runtime<'_> {
                 generation.get(),
             );
         }
+        // The wait ends at the earliest entry: an idle shrink there is
+        // armed at the instant it is due, not at an earlier one at which
+        // the coordinator would wake only to arm it again.
+        if let Some((at, generation, PeerDeadline::IdleShrink)) = self.peer_deadlines.first()
+            && at > revalidated
+            && let Some(peer) = self.peers.get(&generation)
+        {
+            owed.clear();
+            self.scan_peer_deadlines(peer, now, &mut owed);
+            let due = owed
+                .iter()
+                .find(|(kind, _)| *kind == PeerDeadline::IdleShrink)
+                .map(|(_, due)| *due);
+            assert!(
+                due.is_none_or(|due| due <= at),
+                "connection {} owes its idle shrink at now + {:?}, yet the wait ends earlier, at now + {:?}",
+                generation.get(),
+                due.map(|due| due.saturating_duration_since(now)),
+                at.saturating_duration_since(now),
+            );
+        }
     }
 
     /// Each deadline `peer` owes, by kind, past ones included, by the
