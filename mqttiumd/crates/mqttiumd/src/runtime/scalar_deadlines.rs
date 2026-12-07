@@ -189,16 +189,16 @@ impl Runtime<'_> {
     }
 
     /// When `pump_will_connects` sends a barrier: the earliest retry of a
-    /// barrier not sent whose incumbent connection is gone. A barrier due
+    /// barrier not sent whose incumbent connection is closed for it, gone
+    /// and settled (`incumbent_closed`); while it is not, nothing is due:
+    /// the answer of what it waits for wakes the coordinator. A barrier due
     /// at `now` that the writer's control lane refused waits for a place.
     fn will_barrier_due(&self, now: Instant) -> Option<Instant> {
         self.will_connects
             .values()
             .filter(|pending| {
                 !pending.awaiting
-                    && pending
-                        .previous
-                        .is_none_or(|old| !self.peers.contains_key(&old))
+                    && self.incumbent_closed(pending)
                     && !(self.will_barrier_blocked && pending.retry_at <= now)
             })
             .map(|pending| pending.retry_at)
@@ -371,10 +371,7 @@ impl Runtime<'_> {
         // The Will barriers: `pump_will_connects`, of which a barrier the
         // writer's lane refused waits for a place.
         for pending in self.will_connects.values() {
-            let previous_gone = match pending.previous {
-                Some(old) => !self.peers.contains_key(&old),
-                None => true,
-            };
+            let previous_gone = self.incumbent_closed(pending);
             let refused = self.will_barrier_blocked && pending.retry_at <= now;
             if !pending.awaiting && previous_gone && !refused {
                 owed.push((Scalar::WillBarrier, pending.retry_at));

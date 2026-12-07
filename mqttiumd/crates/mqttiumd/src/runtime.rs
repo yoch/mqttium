@@ -20,8 +20,8 @@ use mqttiumd_contract::effects::{
 use mqttiumd_contract::flat_map::{FlatMap, FlatSet, ScopedSeqMap};
 use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, DeliveryId, EffectId,
-    InboundPacketId, LogicalDuration, LogicalOwnerId, LogicalTime, OperationId, OperationSeq,
-    OutboundPacketId, PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
+    LogicalDuration, LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId,
+    PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
@@ -37,7 +37,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionChange, SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard,
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
-use mqttiumd_core::owner::{ExchangePhase, Owner, OwnerConfig};
+use mqttiumd_core::owner::{Owner, OwnerConfig};
 use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1292,32 +1292,6 @@ struct Runtime<'a> {
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
     deferred_by_conn: FlatMap<ConnectionGeneration, usize>,
-    /// The PUBRELs the core handed back for want of capacity (room for
-    /// their answer, effect slots, a result or receipt slot). Each releases
-    /// an exchange, whose slot a deferred publication may wait for: they
-    /// wait here, apart from `deferred_inputs`, and are retried on every
-    /// release of their own (`release_retries`), never behind a publication.
-    /// One per connection and packet identifier, the core having refused
-    /// each for an exchange awaiting its release (a repetition is absorbed,
-    /// as the core absorbs one while its release is pending): a connection
-    /// has at most its Receive Maximum (`receiving::MAXIMUM`) here, within
-    /// the ordinary places it is given (`Limits::ordinary_inputs`). They
-    /// outlive their transport: the logical close of their connection (its
-    /// session's detach or end, its takeover) waits for them
-    /// (`pop_closing_input`), so the release is applied before it.
-    deferred_releases: VecDeque<Input>,
-    /// How many deferred releases may be tried again, from the oldest; as
-    /// `deferred_retries`, the first still refused stops them.
-    release_retries: usize,
-    /// The releases a PUBREL of each connection started whose answer the
-    /// owner has not applied yet (`note_release`): the logical close of
-    /// that connection waits for their answers (`pop_closing_input`). The
-    /// release's `Persist` goes to the writer's ordinary lane and the
-    /// close's detach or end to its control lane, which the writer serves
-    /// first: only the answer proves the release committed. At most the
-    /// session's exchanges, eight, per connection; pruned at each new one
-    /// and dropped with the connection's last close input.
-    releasing: FlatMap<ConnectionGeneration, Vec<(SessionId, InboundPacketId)>>,
     /// Work pages refused for room (`Resource::PayloadBytes`) that no
     /// eviction could make fit, and the room (`Owner::work_page_room`) at
     /// the last refusal. They wait for a release, not for the next pass:
@@ -2076,7 +2050,6 @@ impl Runtime<'_> {
             && self.message_expiry_input.is_none()
             && self.deferred_retries == 0
             && self.deferred_inputs.is_empty()
-            && self.deferred_releases.is_empty()
             && self.pending_work.is_empty()
             && self.will_connects.is_empty()
             && !self.stale_frames_dirty
@@ -2144,7 +2117,6 @@ impl Runtime<'_> {
             + self.expiry_inputs.untried()
             + usize::from(self.message_expiry_input.is_some() && !self.message_expiry_refused)
             + self.deferred_retries.min(self.deferred_inputs.len())
-            + self.release_retries.min(self.deferred_releases.len())
     }
 
     /// Every input of the core's lanes, tried or not.
@@ -2870,7 +2842,7 @@ impl Runtime<'_> {
     /// `settled` say: `None` when nothing is left.
     fn remainder(&self) -> Option<Blocked> {
         let queued = self.queued_inputs();
-        let deferred = self.deferred_inputs.len() + self.deferred_releases.len();
+        let deferred = self.deferred_inputs.len();
         if let Some(resource) = self.last_refusal
             && queued + deferred != 0
         {
@@ -3366,7 +3338,7 @@ impl Runtime<'_> {
             })
             .collect();
         format!(
-            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} expiry={:?} message_expiry={:?} deferred={:?} retries={} releases={:?} release_retries={} pending_work={:?} parked_pages={} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} untried={} end={:?} tick={:?} peers=[{}]",
+            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} expiry={:?} message_expiry={:?} deferred={:?} retries={} requested_releases={} pending_work={:?} parked_pages={} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} untried={} end={:?} tick={:?} peers=[{}]",
             self.inputs,
             self.ack_inputs,
             self.control_inputs,
@@ -3376,8 +3348,7 @@ impl Runtime<'_> {
             self.message_expiry_input,
             self.deferred_inputs,
             self.deferred_retries,
-            self.deferred_releases,
-            self.release_retries,
+            self.owner.releases_requested(),
             self.pending_work,
             self.parked_pages.len(),
             self.owner.outbox().len(),
@@ -3668,7 +3639,7 @@ impl Runtime<'_> {
     }
 
     fn note_deferred_push(&mut self, input: &Input) {
-        if let Some(conn) = business_connection(input) {
+        if let Some(conn) = deferral_connection(input) {
             *self.deferred_by_conn.get_or_insert_default(conn) += 1;
         }
     }
@@ -3680,6 +3651,30 @@ impl Runtime<'_> {
                 self.deferred_by_conn.remove(&conn);
             }
         }
+    }
+
+    /// Whether `input` of `connection`, which has deferred inputs, waits
+    /// behind them. A business packet does. A PUBREL commutes with every
+    /// packet of its connection but the PUBLISH of its own identifier: it
+    /// passes a deferred publication of another identifier (whose slot its
+    /// release may free), and waits behind one of its own, which the
+    /// client sent before it and which must be judged before the release.
+    #[cold]
+    fn waits_behind_deferred(&self, connection: ConnectionGeneration, input: &Input) -> bool {
+        let Input::Packet {
+            packet: InboundPacket::Pubrel { packet_id },
+            ..
+        } = input
+        else {
+            return true;
+        };
+        self.deferred_inputs.iter().any(|deferred| {
+            matches!(deferred, Input::Packet {
+                connection: waiting,
+                packet: InboundPacket::Publish { packet_id: Some(id), .. },
+                ..
+            } if *waiting == connection && id == packet_id)
+        })
     }
 
     fn push_deferred_back(&mut self, input: Input) {
@@ -3694,7 +3689,7 @@ impl Runtime<'_> {
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
         let front = self.deferred_inputs.front()?;
-        if let Some(conn) = business_connection(front) {
+        if let Some(conn) = deferral_connection(front) {
             self.note_deferred_pop_of(conn);
         }
         self.deferred_inputs.pop_front()
@@ -3745,15 +3740,8 @@ impl Runtime<'_> {
         expiry_budget: &mut usize,
         expiry_turn: &mut bool,
     ) -> Option<Input> {
-        // A wake serves the oldest release that waits, then the oldest
-        // packet, ahead of everything else and without moving the others.
-        if self.release_retries > 0 {
-            self.release_retries -= 1;
-            if let Some(release) = self.deferred_releases.pop_front() {
-                *from_retry = true;
-                return Some(release);
-            }
-        }
+        // A wake serves the oldest packet that waits, ahead of everything
+        // else and without moving the others.
         if self.deferred_retries > 0 {
             self.deferred_retries -= 1;
             if !self.deferred_inputs.is_empty() {
@@ -3806,7 +3794,7 @@ impl Runtime<'_> {
             head_removed |= head && !kept;
             head = false;
             if !kept
-                && let Some(conn) = business_connection(input)
+                && let Some(conn) = deferral_connection(input)
                 && let Some(count) = counts.get_mut(&conn)
             {
                 *count = count.saturating_sub(1);
@@ -3915,15 +3903,6 @@ impl Runtime<'_> {
     /// retried head goes back to the head, and the retries stop: what is
     /// behind it waits for the same thing or for its turn.
     fn defer(&mut self, packet: Input, retried: bool) {
-        if let Input::Packet {
-            connection,
-            packet: InboundPacket::Pubrel { packet_id },
-            ..
-        } = &packet
-        {
-            let (connection, packet_id) = (*connection, *packet_id);
-            return self.defer_release(packet, connection, packet_id, retried);
-        }
         if retried {
             self.deferred_retries = 0;
             self.push_deferred_front(packet);
@@ -3931,103 +3910,76 @@ impl Runtime<'_> {
             self.push_deferred_back(packet);
         }
     }
-    /// A PUBREL handed back waits with the releases (`deferred_releases`):
-    /// one the retry served goes back to their head and stops the retries
-    /// (all wait for the same releases); a repetition of one that waits is
-    /// absorbed.
-    #[cold]
-    fn defer_release(
-        &mut self,
-        packet: Input,
-        connection: ConnectionGeneration,
-        packet_id: mqttiumd_contract::ids::InboundPacketId,
-        retried: bool,
-    ) {
-        if retried {
-            self.release_retries = 0;
-            self.deferred_releases.push_front(packet);
-            return;
-        }
-        let mut waiting = 0;
-        for queued in &self.deferred_releases {
-            if let Input::Packet {
-                connection: queued_connection,
-                packet:
-                    InboundPacket::Pubrel {
-                        packet_id: queued_id,
-                    },
-                ..
-            } = queued
-                && *queued_connection == connection
-            {
-                if *queued_id == packet_id {
-                    return;
-                }
-                waiting += 1;
-            }
-        }
-        // Each waits for an exchange of its connection's session awaiting
-        // its release, and a session has at most the Receive Maximum the
-        // broker announces of them.
-        debug_assert!(
-            waiting < crate::receiving::MAXIMUM,
-            "a connection's deferred releases beyond its Receive Maximum"
-        );
-        self.deferred_releases.push_back(packet);
+
+    /// The close condition of `generation`, the one its logical close (its
+    /// session's detach or end), and the open of a session taking it over,
+    /// wait for. Sealed at its accepted ingress cut-off (what its transport
+    /// still holds is not read), every input of the connection the lanes
+    /// accepted is disposed of: none is queued, parked or deferred, a PUBREL
+    /// included and a publication of its identifier before it. And no
+    /// release of its session is unresolved: no PUBREL recorded and not yet
+    /// submitted, no release submitted whose answer the owner has not
+    /// applied, none fenced and owed again (`Owner::releases_unresolved`).
+    /// The release's `Persist` goes to the writer's ordinary lane and the
+    /// close's detach or end to its control lane, which the writer serves
+    /// first: only the answer proves the release committed. It holds after
+    /// the connection's peer is gone: the owner keeps the session's binding
+    /// until its close is applied.
+    fn generation_settled(&self, generation: ConnectionGeneration) -> bool {
+        !self
+            .inputs
+            .all()
+            .chain(self.ack_inputs.iter())
+            .chain(self.deferred_inputs.iter())
+            .any(|older| input_connection(older) == Some(generation))
+            && self
+                .owner
+                .session_for_connection(generation)
+                .is_none_or(|session| !self.owner.releases_unresolved(session))
     }
 
-    /// A PUBREL of `connection` was applied: when it started the release of
-    /// its exchange (rather than being absorbed or answered at once), the
-    /// close of the connection waits for that release's answer.
-    fn note_release(&mut self, connection: ConnectionGeneration, packet_id: InboundPacketId) {
-        let owner = &self.owner;
-        let Some(session) = owner.session_for_connection(connection) else {
-            return;
-        };
-        let pending = |session: SessionId, packet_id: InboundPacketId| {
-            owner
-                .exchange(session, packet_id)
-                .is_some_and(|(_, phase)| phase == ExchangePhase::ReleasePending)
-        };
-        if !pending(session, packet_id) {
-            return;
-        }
-        let started = self.releasing.get_or_insert_default(connection);
-        started.retain(|(session, packet_id)| pending(*session, *packet_id));
-        if !started.contains(&(session, packet_id)) {
-            started.push((session, packet_id));
-        }
-    }
-
-    /// Whether a release a PUBREL of `generation` asks for is outstanding:
-    /// the PUBREL deferred, or the release it started not yet answered. The
-    /// logical close of the connection and the open of a session taking it
-    /// over wait for it.
-    fn release_outstanding(&self, generation: ConnectionGeneration) -> bool {
-        self.deferred_releases
-            .iter()
-            .any(|release| input_connection(release) == Some(generation))
-            || self.releasing.get(&generation).is_some_and(|started| {
-                started.iter().any(|(session, packet_id)| {
-                    self.owner
-                        .exchange(*session, *packet_id)
-                        .is_some_and(|(_, phase)| phase == ExchangePhase::ReleasePending)
-                })
-            })
-    }
-
-    /// What deferred packets and releases wait for may be there: each kind
-    /// is tried again from its oldest.
+    /// What deferred packets wait for may be there: they are tried again
+    /// from the oldest. So may the room, the receipt or the effect slot a
+    /// requested release waits for: its wake is asked for.
     fn retry_deferred(&mut self) {
         self.deferred_retries = self.deferred_inputs.len();
-        self.release_retries = self.deferred_releases.len();
+        if self.owner.release_wake_owed() {
+            self.wake_requested_releases();
+        }
+    }
+
+    /// Asks the owner for the one wake of its requested releases, unless
+    /// one is queued: the receipt maintenance plans it first
+    /// (`Owner::plan_release_wake`). With the control lane full, the
+    /// maintenance owed asks for it in its turn.
+    #[cold]
+    fn wake_requested_releases(&mut self) {
+        if self
+            .control_inputs
+            .iter()
+            .any(|input| matches!(input, Input::MaintainReceipts))
+        {
+            return;
+        }
+        if self.control_room() > 0 {
+            self.control_inputs.push_back(Input::MaintainReceipts);
+        } else {
+            self.maintenance_needed = true;
+        }
+    }
+
+    /// A PUBREL step recorded a release that found no room for its answer:
+    /// the disposition of a business answer asks for its wake
+    /// (`reply_room_returned`, `retry_deferred`).
+    #[cold]
+    fn release_requested(&mut self) {
+        self.reply_room_waits = true;
     }
 
     fn ordinary_room(&self) -> usize {
         ordinary_room(
             &self.inputs,
             self.deferred_inputs.len()
-                + self.deferred_releases.len()
                 + self.will_connects.len()
                 + self.ack_inputs.len()
                 + self.aside_ordinary(),
@@ -4335,8 +4287,17 @@ impl Runtime<'_> {
             }
             // A deferred PUBREL is not dropped with them: decoded before
             // the close, it is applied in its turn, and the close of its
-            // session waits for it (`pop_closing_input`).
-            self.retain_deferred(|input| input_connection(input) != Some(generation));
+            // session waits for it (`generation_settled`).
+            self.retain_deferred(|input| {
+                input_connection(input) != Some(generation)
+                    || matches!(
+                        input,
+                        Input::Packet {
+                            packet: InboundPacket::Pubrel { .. },
+                            ..
+                        }
+                    )
+            });
             self.outgoing_bindings
                 .retain(|(connection, _), _| connection.generation != generation);
             peer.io.close();
@@ -4403,7 +4364,7 @@ impl Runtime<'_> {
                 && self.inputs.total() == 0
                 && self.ack_inputs.is_empty()
                 && self.deferred_inputs.is_empty()
-                && self.deferred_releases.is_empty()
+                && self.owner.releases_requested() == 0
                 && self.control_inputs.is_empty()
                 && self.clock_checkpoint.is_none()
                 && self.expiry_inputs.is_empty()
@@ -4807,23 +4768,14 @@ impl Runtime<'_> {
             | Input::DetachSession { connection, .. } => connection.generation,
             _ => unreachable!("closing lane classification"),
         };
-        if self
-            .inputs
-            .all()
-            .chain(self.ack_inputs.iter())
-            .chain(self.deferred_inputs.iter())
-            .any(|older| input_connection(older) == Some(generation))
-            || self.release_outstanding(generation)
-        {
-            // Refused by the older input: a release of that input, or
-            // its removal, lets the close be tried again.
+        if self.generation_settled(generation) {
+            Some(input)
+        } else {
+            // Refused by the older input or the release: a release of that
+            // input, its removal or the release's answer lets the close be
+            // tried again.
             self.closing_inputs.refuse_back(input);
             None
-        } else {
-            if matches!(input, Input::ConnectionClosed { .. }) {
-                self.releasing.remove(&generation);
-            }
-            Some(input)
         }
     }
 
@@ -4976,8 +4928,7 @@ impl Runtime<'_> {
             && self.terminal_inputs.is_empty()
             && self.expiry_inputs.is_empty()
             && self.message_expiry_input.is_none()
-            && self.deferred_retries.min(self.deferred_inputs.len()) == 0
-            && self.release_retries.min(self.deferred_releases.len()) == 0)
+            && self.deferred_retries.min(self.deferred_inputs.len()) == 0)
         {
             clock_read = true;
             self.refresh_message_clock()?;
@@ -5011,8 +4962,7 @@ impl Runtime<'_> {
             + terminal_budget
             + expiry_budget
             + usize::from(self.message_expiry_input.is_some())
-            + self.deferred_retries
-            + self.release_retries)
+            + self.deferred_retries)
             .min(self.limits.drain_steps);
         let mut steps_taken = 0usize;
         let mut outbox_len_at_dispatch = self.owner.outbox().len();
@@ -5036,7 +4986,6 @@ impl Runtime<'_> {
                 // steps in place: every check below borrows it there.
                 let mut from_retry = false;
                 let mut input_slot = if self.deferred_retries == 0
-                    && self.release_retries == 0
                     && self.control_inputs.is_empty()
                     && self.closing_inputs.is_empty()
                     && self.terminal_inputs.is_empty()
@@ -5103,8 +5052,9 @@ impl Runtime<'_> {
                 }
                 if !from_retry
                     && !self.deferred_by_conn.is_empty()
-                    && let Some(connection) = business_connection(input)
+                    && let Some(connection) = deferral_connection(input)
                     && self.deferred_by_conn.contains_key(&connection)
+                    && self.waits_behind_deferred(connection, input)
                 {
                     let input = input_slot.take().expect("taken above");
                     self.push_deferred_back(input);
@@ -5280,7 +5230,7 @@ impl Runtime<'_> {
                 let mut is_receipt_collected = false;
                 let mut may_change_timers = false;
                 let mut fast_batch_step = false;
-                let mut stepped_release: Option<(ConnectionGeneration, InboundPacketId)> = None;
+                let mut stepped_release = false;
                 let mut zero_effect_step = false;
                 let has_outgoing_bindings = !self.outgoing_bindings.is_empty();
                 let has_timers = !self.timers.is_empty();
@@ -5293,10 +5243,10 @@ impl Runtime<'_> {
                             business = Some(*connection);
                             fast_batch_step = !matches!(qos, Qos::AtMostOnce);
                         }
-                        InboundPacket::Pubrel { packet_id } => {
+                        InboundPacket::Pubrel { .. } => {
                             fast_batch_step = true;
                             may_change_timers = has_timers;
-                            stepped_release = Some((*connection, *packet_id));
+                            stepped_release = true;
                         }
                         InboundPacket::Subscribe { .. } | InboundPacket::Unsubscribe { .. } => {
                             business = Some(*connection);
@@ -5756,7 +5706,6 @@ impl Runtime<'_> {
                         terminal_inputs: &mut self.terminal_inputs,
                         terminal_effects: &mut self.terminal_effects,
                         ordinary_reserved: self.deferred_inputs.len()
-                            + self.deferred_releases.len()
                             + self.will_connects.len()
                             + self.ack_inputs.len()
                             + aside,
@@ -5833,8 +5782,8 @@ impl Runtime<'_> {
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
-                        if let Some((connection, packet_id)) = stepped_release {
-                            self.note_release(connection, packet_id);
+                        if stepped_release && self.owner.release_wake_owed() {
+                            self.release_requested();
                         }
                         if let Some(effect) = page_effect {
                             self.dispose_page(effect);
@@ -6145,8 +6094,7 @@ impl Runtime<'_> {
                 + self.control_inputs.len()
                 + self.closing_inputs.len().min(self.limits.pass_facts)
                 + self.terminal_inputs.len().min(self.limits.pass_facts)
-                + self.deferred_retries
-                + self.release_retries;
+                + self.deferred_retries;
             if extra == 0 || steps_taken >= self.limits.drain_steps {
                 break;
             }
@@ -6175,9 +6123,6 @@ impl Runtime<'_> {
         }
         if self.deferred_inputs.is_empty() {
             self.deferred_inputs.clear();
-        }
-        if self.deferred_releases.is_empty() {
-            self.deferred_releases.clear();
         }
         self.schedule_maintenance();
         let deferred = self.owner.will_status().deferred;
@@ -6674,25 +6619,6 @@ impl Runtime<'_> {
                 }
                 self.defer(packet, from_retry)
             }
-            // A PUBREL whose `ReleaseInbound` finds no room for its answer
-            // (`Owner::set_reply_room`) waits for a business answer's
-            // disposition, which takes the deferred releases up again
-            // (`reply_room_returned`): it waits outside the ordinary lane,
-            // which holds those answers, and apart from the deferred
-            // packets (`defer_release`), where a publication waiting for
-            // the exchange slot this PUBREL frees would stop it. A PUBREL
-            // commutes with every packet of its connection but the PUBLISH
-            // of its own identifier (`Peer::overtakes_deferred`), which its
-            // client may send only after the PUBCOMP this PUBREL waits to
-            // produce; a copy of it comes only on a later connection.
-            packet @ Input::Packet {
-                packet: InboundPacket::Pubrel { .. },
-                ..
-            } if need.resource == Resource::ResultSlots
-                && need.wake == WakeCondition::ResourceReleased =>
-            {
-                self.defer(packet, from_retry)
-            }
             Input::Packet { connection, .. } => {
                 // No transition applied and no effect was submitted for this packet.
                 // Close its transport rather than reorder its positive acknowledgements.
@@ -6928,7 +6854,6 @@ impl Runtime<'_> {
             terminal_inputs: &mut self.terminal_inputs,
             terminal_effects: &mut self.terminal_effects,
             ordinary_reserved: self.deferred_inputs.len()
-                + self.deferred_releases.len()
                 + self.will_connects.len()
                 + self.ack_inputs.len()
                 + aside,
@@ -7065,12 +6990,18 @@ impl Runtime<'_> {
                     .and_then(|waiting| self.sessions.get(waiting.connect.client_id.as_slice()))
                     .and_then(|session| self.owner.connection_of(session.id))
                     .is_some_and(|old| old != connection && self.peers.contains_key(&old));
+                // The incumbent's close condition is evaluated again: the
+                // answer may come after the barrier was sent while it held.
+                let unsettled = self
+                    .will_connects
+                    .get(&connection)
+                    .is_some_and(|waiting| !self.incumbent_closed(waiting));
                 if let Some(waiting) = self.will_connects.get_mut(&connection) {
                     if !waiting.awaiting {
                         return Err(Failure::plain("will_barrier_correlation"));
                     }
                     waiting.awaiting = false;
-                    if pending || earlier_open || attached {
+                    if pending || earlier_open || attached || unsettled {
                         if !waiting.reported_pending {
                             self.events
                                 .emit_with("will_connect_deferred", || {
@@ -8011,17 +7942,23 @@ impl Runtime<'_> {
             will: connect.will,
         })
     }
+    /// Whether the connection a pending CONNECT takes over, if any, is
+    /// closed for it: its peer is gone and its close condition holds
+    /// (`generation_settled`). The Will barrier is sent, its answer
+    /// consumed and its next deadline computed (`will_barrier_due`) only
+    /// then: while it does not hold, nothing is due.
+    fn incumbent_closed(&self, pending: &PendingWillConnect) -> bool {
+        pending
+            .previous
+            .is_none_or(|old| !self.peers.contains_key(&old) && self.generation_settled(old))
+    }
     fn pump_will_connects(&mut self) -> Result<(), Failure> {
         let now = self.clock_now();
         let ready: Vec<_> = self
             .will_connects
             .iter()
             .filter(|(_, pending)| {
-                !pending.awaiting
-                    && pending.retry_at <= now
-                    && pending.previous.is_none_or(|old| {
-                        !self.peers.contains_key(&old) && !self.release_outstanding(old)
-                    })
+                !pending.awaiting && pending.retry_at <= now && self.incumbent_closed(pending)
             })
             .take(LIFECYCLE_IN_FLIGHT)
             .map(|(id, _)| *id)
@@ -10636,6 +10573,21 @@ fn business_connection(input: &Input) -> Option<ConnectionGeneration> {
             ..
         } => Some(*connection),
         _ => None,
+    }
+}
+/// The connection whose later packets a deferred input keeps in order
+/// (`Runtime::waits_behind_deferred`): a business packet's, or a PUBREL's,
+/// which the core hands back only when it answers no exchange (Packet
+/// Identifier not found, decided before the identifier's next use) or
+/// closes the connection.
+fn deferral_connection(input: &Input) -> Option<ConnectionGeneration> {
+    match input {
+        Input::Packet {
+            connection,
+            packet: InboundPacket::Pubrel { .. },
+            ..
+        } => Some(*connection),
+        _ => business_connection(input),
     }
 }
 fn hex_domain(domain: [u8; 32]) -> String {
