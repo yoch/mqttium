@@ -42,11 +42,11 @@
       "values": [
         {
           "value": "sufficient",
-          "meaning": "The effect box and the result reserve can hold what the transition publishes."
+          "meaning": "Everything the transition consumes is available: the effect box can hold what it publishes and still keep the two places receipt maintenance keeps when receipts are collected, a reservation of the box is available, the result reserve has room for the answers of the commands it submits, a receipt can be taken for each of them, and, for a PUBLISH, no pending control result or lifecycle transition holds it back (record 0074, as amended)."
         },
         {
           "value": "insufficient",
-          "meaning": "At least one needed slot is missing."
+          "meaning": "At least one of these is temporarily missing. A permanent refusal is not a lack: a plan the box, less the places receipt maintenance keeps, can never hold, or a reservation refused for good, is a refusal of the step. A refused work grant precedes every rule."
         }
       ]
     },

@@ -2112,7 +2112,7 @@
       "mutations": [
         "DEM-MU-04"
       ],
-      "justification": "ADM-006: as at ReleasePending, the client has sent its PUBREL and may only resend PUBREL; a PUBLISH of the identifier is a protocol error, the connection is closed and the requested release is kept."
+      "justification": "ADM-006, past the guard every PUBLISH meets first (no pending control result or lifecycle transition; within it the PUBLISH is handed back intact by inbound_qos2.release_requested.publish.defer): as at ReleasePending, the client has sent its PUBREL and may only resend PUBREL; a PUBLISH of the identifier is a protocol error, the connection is closed and the requested release is kept."
     },
     {
       "id": "inbound_qos2.release_requested.publish.defer",
@@ -2141,7 +2141,8 @@
       ],
       "mutations": [
         "MU-25"
-      ]
+      ],
+      "justification": "DEM-006: short of capacity, which for a PUBLISH includes the guard every PUBLISH meets first (a pending control result or lifecycle transition: it waits for the result to be delivered), the PUBLISH is handed back intact, with room to close or not: the connection stays open and the request is kept."
     },
     {
       "id": "inbound_qos2.release_requested.pubrel.repeat",
