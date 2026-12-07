@@ -11579,6 +11579,8 @@ mod reply_permits;
 mod requested_release_wake;
 #[path = "runtime_tests/scalar_bound.rs"]
 mod scalar_bound;
+#[path = "runtime_tests/release_held.rs"]
+mod release_held;
 #[path = "runtime_tests/release_path.rs"]
 mod release_path;
 #[path = "runtime_tests/release_requested.rs"]
