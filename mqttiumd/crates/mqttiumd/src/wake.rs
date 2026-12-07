@@ -99,6 +99,10 @@ pub(crate) struct WakeSet {
     pub(crate) thread: Option<String>,
     /// It raised the signal; otherwise it coalesced into a pending one.
     pub(crate) raised: bool,
+    /// The answers this call announces, as its caller declared them just
+    /// before it (`announce_answers_for_test`): the effects of the replies
+    /// a writer's flush transferred to the lane this wake belongs to.
+    pub(crate) answers: Vec<mqttiumd_contract::ids::EffectId>,
 }
 
 #[cfg(test)]
@@ -115,7 +119,11 @@ impl std::fmt::Display for WakeSet {
             } else {
                 format!("thread {}", self.thread.as_deref().unwrap_or("unnamed"))
             }
-        )
+        )?;
+        if !self.answers.is_empty() {
+            write!(f, " announcing {:?}", self.answers)?;
+        }
+        Ok(())
     }
 }
 
@@ -127,6 +135,17 @@ const KEPT_SETS: usize = 32;
 thread_local! {
     /// This thread steps the actors of a replay.
     static SCHEDULER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The answers the next `Wake::wake` of this thread announces.
+    static ANNOUNCED: std::cell::RefCell<Vec<mqttiumd_contract::ids::EffectId>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: declares the answers the calling thread's next `Wake::wake`
+/// announces, recorded with that call's `WakeSet`; the call takes them
+/// whether or not it records a set.
+#[cfg(test)]
+pub(crate) fn announce_answers_for_test(answers: Vec<mqttiumd_contract::ids::EffectId>) {
+    ANNOUNCED.with(|announced| *announced.borrow_mut() = answers);
 }
 
 /// Tests: marks the calling thread as the one that steps a replay's actors.
@@ -228,12 +247,13 @@ impl Wake {
 
     #[cfg(test)]
     #[track_caller]
-    fn record_set(&self, raised: bool) {
+    fn record_set(&self, raised: bool, answers: Vec<mqttiumd_contract::ids::EffectId>) {
         let set = WakeSet {
             site: std::panic::Location::caller(),
             scheduler: SCHEDULER.with(std::cell::Cell::get),
             thread: std::thread::current().name().map(str::to_owned),
             raised,
+            answers,
         };
         let mut sets = self.0.sets.lock().unwrap_or_else(|e| e.into_inner());
         if sets.len() == KEPT_SETS {
@@ -246,6 +266,8 @@ impl Wake {
     #[inline]
     #[cfg_attr(test, track_caller)]
     pub fn wake(&self) {
+        #[cfg(test)]
+        let answers = ANNOUNCED.with(std::cell::RefCell::take);
         // Single-owner mode: the owner signalling itself is awake.
         if self.0.alert.0.get().is_some() && OWNER.with(std::cell::Cell::get) {
             OWNER_SIGNAL.with(|signal| signal.set(true));
@@ -254,7 +276,7 @@ impl Wake {
         // Recorded before the signal is raised: a reader that sees it
         // pending finds its setter.
         #[cfg(test)]
-        self.record_set(!self.0.pending.load(Ordering::SeqCst));
+        self.record_set(!self.0.pending.load(Ordering::SeqCst), answers);
         if !self.0.pending.load(Ordering::SeqCst) && !self.0.pending.swap(true, Ordering::SeqCst) {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit_in("wake", || {

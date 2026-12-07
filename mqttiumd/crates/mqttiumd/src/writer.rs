@@ -1754,13 +1754,20 @@ impl WriterLoop {
         let mut idle_turn = true;
         for (idx, lane) in lanes.iter_mut().enumerate() {
             let mut woke = false;
+            // Tests: the effects whose answers this flush transferred.
+            #[cfg(test)]
+            let mut answers = Vec::new();
             while let Some(reply) = lane.pending_control.pop_front() {
                 #[cfg(feature = "model-trace")]
                 let traced = trace_transfer(idx, &reply);
+                #[cfg(test)]
+                let answer = control_answer_for_test(&reply);
                 match lane.cctx.try_send(reply) {
                     Ok(()) => {
                         #[cfg(feature = "model-trace")]
                         crate::model_trace::emit(|| traced);
+                        #[cfg(test)]
+                        answers.extend(answer);
                         woke = true;
                     }
                     Err(TrySendError::Full(reply)) => {
@@ -1787,12 +1794,16 @@ impl WriterLoop {
             if !lane.pending.is_empty() {
                 #[cfg(feature = "model-trace")]
                 let traced = trace_releases(idx, &lane.pending);
+                #[cfg(test)]
+                let answering: Vec<_> = lane.pending.iter().map(answer_for_test).collect();
                 match lane.rtx.try_send_drain(&mut lane.pending) {
                     Some(moved) => {
                         #[cfg(feature = "model-trace")]
                         for traced in traced.into_iter().take(moved) {
                             crate::model_trace::emit(|| Some(traced));
                         }
+                        #[cfg(test)]
+                        answers.extend(answering.into_iter().take(moved).flatten());
                         if moved > 0 {
                             woke = true;
                         }
@@ -1814,6 +1825,8 @@ impl WriterLoop {
                 }
             }
             if woke {
+                #[cfg(test)]
+                crate::wake::announce_answers_for_test(answers);
                 lane.wake.wake();
             }
             if !lane.pending_control.is_empty() {
@@ -4054,6 +4067,26 @@ fn trace_answer(operation: OperationId, reply: &StoreReply) -> crate::model_trac
     };
     let obs = json!({"op": crate::model_trace::operation(operation), "reply": reply});
     crate::model_trace::Record::new(crate::model_trace::Actor::Writer, "Answer", obs)
+}
+
+/// Tests: the effect a business reply answers, if it answers one.
+#[cfg(test)]
+fn answer_for_test(response: &Response) -> Option<EffectId> {
+    match response {
+        Response::Wills { effect, .. }
+        | Response::Store { effect, .. }
+        | Response::Work { effect, .. } => Some(*effect),
+        Response::Recovery(_) | Response::Session { .. } | Response::Stopped => None,
+    }
+}
+
+/// Tests: the effect a control reply answers, if it answers one.
+#[cfg(test)]
+fn control_answer_for_test(reply: &ControlResponse) -> Option<EffectId> {
+    match reply {
+        ControlResponse::Lifecycle { effect, .. } => Some(*effect),
+        _ => None,
+    }
 }
 
 /// The family of the group commit of the business lanes (MGroupCommit): its
