@@ -3474,6 +3474,22 @@ impl WirePause {
         }
         self.0.link.notify();
     }
+
+    /// Holds the lock of the queue of packets for the coordinator on
+    /// another thread until the returned sender sends or is dropped;
+    /// returns once the lock is held.
+    pub fn hold_incoming_lock(&self) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let core = Arc::clone(&self.0);
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = core.to_core.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+        is_held.recv().unwrap();
+        (release, holder)
+    }
 }
 
 /// Configures the I/O reactor thread pool size prior to first socket spawn.

@@ -10,10 +10,13 @@
 use super::*;
 use crate::runtime::peer_deadlines::IDLE_SHRINK;
 
-const BURST: usize = 8;
+pub(super) const BURST: usize = 8;
 
 /// An established connection of MQTT 5.0 with a Keep Alive of a minute.
-fn established(runtime: &mut Runtime<'_>, client: &[u8]) -> (ConnectionGeneration, TcpStream) {
+pub(super) fn established(
+    runtime: &mut Runtime<'_>,
+    client: &[u8],
+) -> (ConnectionGeneration, TcpStream) {
     let (generation, mut socket) = peer(runtime);
     runtime
         .connect(
@@ -45,7 +48,7 @@ fn eventually(mut condition: impl FnMut() -> bool, what: &str) {
 /// published, then those receipts taken by a pass one millisecond later.
 /// Returns the instants of the two passes. Each step waits for what it
 /// needs, not for a time: a loaded machine changes no instant.
-fn exchange(
+pub(super) fn exchange(
     runtime: &mut Runtime<'_>,
     clock: &crate::mono::Frozen,
     generation: ConnectionGeneration,
@@ -141,7 +144,7 @@ fn queues_a_burst_grew_are_shrunk_after_200_ms_idle() {
 
 /// The capacity a queue keeps when idle: one element, what one ping puts
 /// in each of the three.
-const IDLE_CAPACITY: usize = 1;
+pub(super) const IDLE_CAPACITY: usize = 1;
 
 /// A connection that only pings, once its handshake is past (its queues
 /// then keep their backing arrays when drained), owes no idle shrink: one
