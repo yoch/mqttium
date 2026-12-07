@@ -11366,6 +11366,8 @@ mod business_room;
 mod closing_record;
 #[path = "runtime_tests/combined_charging.rs"]
 mod combined_charging;
+#[path = "runtime_tests/contenders.rs"]
+mod contenders;
 #[path = "runtime_tests/expiry_batch.rs"]
 mod expiry_batch;
 #[path = "runtime_tests/expiry_wake.rs"]
