@@ -112,3 +112,95 @@ fn a_later_connect_on_an_older_socket_waits_for_the_outstanding_open() {
         );
     });
 }
+
+/// A and B connect with one Client Identifier, A's CONNECT first, and the
+/// coordinator runs as its served loop does with no tick: a pass, then a
+/// wait for a signal or the instant the pass named. B waits behind A's
+/// open; A's open commits during a pass, and A is then the live incumbent
+/// B takes over, which only the barrier pump closes, at the start of a
+/// pass. After that pass, B's pump is due at once (`will_barrier_due`):
+/// the wait does not rely on another cause to end (today, a productive
+/// pass with a pending CONNECT is never settled), and every wait taken
+/// in that state ends at once. Without it and without the tick, B would
+/// wait until its CONNECT deadline. Then B opens and A reads DISCONNECT
+/// 0x8E.
+#[test]
+fn a_successor_behind_an_open_that_commits_opens_from_the_wait() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = super::scalar_waits::Uncapped::on();
+        let (a, mut a_client) = peer(runtime);
+        let (b, mut b_client) = peer(runtime);
+        runtime
+            .connect(a, connect_packet(b"from-the-wait"))
+            .unwrap();
+        runtime
+            .connect(b, connect_packet(b"from-the-wait"))
+            .unwrap();
+        let mut waits_behind_a = Vec::new();
+        let mut checked = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !runtime.peers.get(&b).is_some_and(|peer| peer.connected) {
+            assert!(
+                Instant::now() < deadline,
+                "B did not open; waits behind A {waits_behind_a:?}; {}",
+                runtime.rest_report()
+            );
+            let now = Instant::now();
+            let before = runtime.progress;
+            runtime.turn_at(now).unwrap();
+            let behind_a = runtime.incumbents.values().any(|old| *old == a)
+                && runtime
+                    .peers
+                    .get(&a)
+                    .is_some_and(|peer| peer.closing().is_none())
+                && runtime
+                    .will_connects
+                    .get(&b)
+                    .is_some_and(|pending| !pending.awaiting);
+            if behind_a {
+                let due =
+                    runtime.scalar_due_of(super::super::scalar_deadlines::Scalar::WillBarrier, now);
+                assert!(
+                    due.is_some_and(|due| due <= now),
+                    "behind A, the live incumbent it takes over, B's pump is not due: \
+                     {due:?}; {}",
+                    runtime.rest_report()
+                );
+                checked = true;
+            }
+            let end = runtime.after_pass(runtime.progress == before, true, now);
+            let Some(until) = end.wait_until() else {
+                continue;
+            };
+            if behind_a {
+                waits_behind_a.push(until.map(|until| until.saturating_duration_since(now)));
+                assert!(
+                    until.is_some_and(|until| until <= now),
+                    "a wait behind A, the live incumbent B takes over, does not end at once: \
+                     {end:?}; {}",
+                    runtime.rest_report()
+                );
+            }
+            runtime
+                .wake
+                .wait_until(Some(until.map_or(deadline, |until| until.min(deadline))));
+        }
+        assert!(checked, "A's open never committed with B waiting behind it");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut a_frames = Vec::new();
+        let mut b_frames = Vec::new();
+        while connack(&b_frames).is_none() && Instant::now() < deadline {
+            b_frames.extend(super::page_admission::received(&mut b_client));
+            thread::sleep(Duration::from_millis(1));
+        }
+        a_frames.extend(super::page_admission::received(&mut a_client));
+        assert!(connack(&b_frames).is_some(), "B: {b_frames:?}");
+        assert!(
+            a_frames
+                .iter()
+                .any(|(kind, body)| *kind == 0xe0 && body.first() == Some(&0x8e)),
+            "A was not taken over: {a_frames:?}"
+        );
+        assert!(!runtime.peers.contains_key(&a), "A still open");
+    });
+}
