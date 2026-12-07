@@ -4305,12 +4305,19 @@ impl Runtime<'_> {
         }
     }
 
-    /// A PUBREL step recorded a release that found no room for its answer:
-    /// the disposition of a business answer asks for its wake
-    /// (`reply_room_returned`, `retry_deferred`).
+    /// A PUBREL step recorded a release it could not submit, for want of
+    /// room for its answer, of effect slots or of receipts: whichever of
+    /// them comes back asks for its wake (`retry_deferred`): the disposition
+    /// of a business answer (`reply_room_returned`), a dispatch that hands
+    /// effects on (`effects_awaited`), a receipt collection applied (an
+    /// applied business step), which a full window asks for.
     #[cold]
     fn release_requested(&mut self) {
         self.reply_room_waits = true;
+        self.effects_awaited = true;
+        if self.owner.control_receipts_full() && self.owner.receipt_status().is_some() {
+            self.maintenance_needed = true;
+        }
     }
 
     /// Whether a test keeps every effect in the box (`hold_effects`).
@@ -7326,49 +7333,6 @@ impl Runtime<'_> {
             self.last_maintenance_flush = now;
         }
     }
-    /// What deferred packets wait for may be there: they are tried again
-    /// from the oldest. So may the effect slot or the receipt a requested
-    /// release waits for: its wake is asked for.
-    fn retry_deferred(&mut self) {
-        self.deferred_retries = self.deferred_inputs.len();
-        if self.owner.release_wake_owed() {
-            self.wake_requested_releases();
-        }
-    }
-
-    /// Asks the owner for the one wake of its requested releases, unless
-    /// one is queued: the receipt maintenance plans it first
-    /// (`Owner::plan_release_wake`). With the control lane full, the
-    /// maintenance owed asks for it in its turn.
-    #[cold]
-    fn wake_requested_releases(&mut self) {
-        if self
-            .control_inputs
-            .iter()
-            .any(|input| matches!(input, Input::MaintainReceipts))
-        {
-            return;
-        }
-        if self.control_room() > 0 {
-            self.control_inputs.push_back(Input::MaintainReceipts);
-        } else {
-            self.maintenance_needed = true;
-        }
-    }
-
-    /// A step recorded a release it could not submit, for want of effect
-    /// slots or of receipts (the runtime states no reply room): whichever
-    /// comes back asks for its wake (`retry_deferred`): a dispatch that
-    /// hands effects on (`effects_awaited`), a receipt collection, which a
-    /// full window asks for.
-    #[cold]
-    fn release_requested(&mut self) {
-        self.effects_awaited = true;
-        if self.owner.control_receipts_full() && self.owner.receipt_status().is_some() {
-            self.maintenance_needed = true;
-        }
-    }
-
     fn due_deadlines(&mut self) -> Result<(), Failure> {
         self.due_deadlines_at(crate::mono::now())
     }
