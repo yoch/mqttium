@@ -85,7 +85,9 @@ impl Tally {
             "  shrinks {} releasing {} bytes ({} per shrink)",
             self.shrinks,
             self.released,
-            self.released.checked_div(usize::try_from(self.shrinks).unwrap()).unwrap_or(0)
+            self.released
+                .checked_div(usize::try_from(self.shrinks).unwrap())
+                .unwrap_or(0)
         ));
         lines.join("\n")
     }
@@ -247,7 +249,11 @@ fn single_owner_census(test: &str) -> Option<Tally> {
             ["CENSUS", cause, wakes, nothing, shrank] => {
                 tally.by_cause.insert(
                     (*cause).to_owned(),
-                    [wakes.parse().unwrap(), nothing.parse().unwrap(), shrank.parse().unwrap()],
+                    [
+                        wakes.parse().unwrap(),
+                        nothing.parse().unwrap(),
+                        shrank.parse().unwrap(),
+                    ],
                 );
             }
             ["CAPACITIES", n, incoming, written, outgoing] => {
@@ -264,7 +270,10 @@ fn single_owner_census(test: &str) -> Option<Tally> {
             _ => {}
         }
     }
-    assert!(!tally.by_cause.is_empty(), "no census from the child: {stdout}");
+    assert!(
+        !tally.by_cause.is_empty(),
+        "no census from the child: {stdout}"
+    );
     Some(tally)
 }
 
