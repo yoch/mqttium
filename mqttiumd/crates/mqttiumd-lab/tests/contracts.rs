@@ -802,10 +802,10 @@ fn meaning<'a>(catalog: &'a Value, dimension: &str, value: &str) -> &'a str {
 /// it submits: the effect box with the places receipt maintenance keeps, a
 /// reservation of the box, the room for the answers of its commands and a
 /// receipt for each. A box less these places that cannot hold a plan is not
-/// a lack: it is permanent. And a PUBLISH meets first the guard every
-/// PUBLISH meets (a pending control result or lifecycle transition), so the
-/// rows of a PUBLISH at ReleaseRequested apply after it: within it the
-/// PUBLISH is handed back intact.
+/// a lack: it is permanent. The guard every PUBLISH meets first (a pending
+/// control result or lifecycle transition) is not a capacity: it is the
+/// guard `publish_gate`, and the rows of a PUBLISH at ReleaseRequested
+/// apply past it (`the_publish_gate_precedes_every_publish_row`).
 #[test]
 fn release_capacity_is_what_the_core_checks_before_it_submits() {
     let (catalog, registry) = p1();
@@ -815,7 +815,6 @@ fn release_capacity_is_what_the_core_checks_before_it_submits() {
         "reservation",
         "room for the answers",
         "a receipt",
-        "pending control result",
     ] {
         assert!(
             sufficient.contains(part),
@@ -831,12 +830,16 @@ fn release_capacity_is_what_the_core_checks_before_it_submits() {
             "inbound_qos2",
             "ReleaseRequested",
             "PublishQos2",
-            &[("connection", "same"), ("effect_capacity", point)],
+            &[
+                ("publish_gate", "open"),
+                ("connection", "same"),
+                ("effect_capacity", point),
+            ],
         );
         assert_eq!(rule["disposition"], disposition);
         let justification = rule["justification"].as_str().expect("a justification");
         assert!(
-            justification.contains("pending control result"),
+            justification.contains("the guard every PUBLISH meets first"),
             "{}: {justification:?}",
             rule["id"]
         );

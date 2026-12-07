@@ -2316,7 +2316,15 @@ mod tests {
             BTreeSet::from(["resumed", "same"]),
             "one row after a reconnect and one on a live connection"
         );
+        // Past the guard every PUBLISH meets first (record 0074, as
+        // amended): while it holds the PUBLISH back, it is handed back.
+        let (held, rules): (Vec<_>, Vec<_>) = rules
+            .into_iter()
+            .partition(|(guard, ..)| names(guard, "publish_gate") == ["held"]);
+        assert_eq!(held.len(), 1, "one row for a held PUBLISH");
+        assert_eq!(held[0].1, "DEFER");
         for (guard, disposition, required, forbidden) in rules {
+            assert_eq!(names(guard, "publish_gate"), ["open"], "{guard}");
             assert_eq!(disposition, "TRANSITION", "{guard}");
             assert!(required.is_empty(), "{guard}: nothing is emitted");
             assert!(forbidden.contains(&"Persist"), "{guard}: no command");
@@ -2404,6 +2412,7 @@ mod tests {
     const REJECTED: (&str, &str) = ("outcome", "rejected_certain");
     const UNKNOWN: (&str, &str) = ("outcome", "unknown");
     const RETIRED: (&str, &str) = ("outcome", "retired");
+    const OPEN: (&str, &str) = ("publish_gate", "open");
 
     /// ARC-011, ADM-005, ADM-006, ACK-001, DEM-010: what the inbound QoS 2
     /// machine owes outside the nominal path.
@@ -2560,7 +2569,7 @@ mod tests {
             Expected {
                 state: "ReleaseRequested",
                 event: "PublishQos2",
-                point: &[("connection", "same"), SUFFICIENT],
+                point: &[OPEN, ("connection", "same"), SUFFICIENT],
                 disposition: "CLOSE",
                 next: "ReleaseRequested",
                 required: &["CloseConnection"],
@@ -2690,7 +2699,7 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "PublishQos2",
-                point: &[("connection", "same"), SUFFICIENT],
+                point: &[OPEN, ("connection", "same"), SUFFICIENT],
                 disposition: "CLOSE",
                 next: "ReleasePending",
                 required: &["CloseConnection"],

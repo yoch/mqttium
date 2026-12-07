@@ -55,11 +55,24 @@
       "values": [
         {
           "value": "sufficient",
-          "meaning": "Everything the transition consumes is available: the effect box can hold what it publishes and still keep the two places receipt maintenance keeps when receipts are collected, a reservation of the box is available, the result reserve has room for the answers of the commands it submits, a receipt can be taken for each of them, and, for a PUBLISH, no pending control result or lifecycle transition holds it back (record 0074, as amended)."
+          "meaning": "Everything the transition consumes is available: the effect box can hold what it publishes and still keep the two places receipt maintenance keeps when receipts are collected, a reservation of the box is available, the result reserve has room for the answers of the commands it submits, and a receipt can be taken for each of them (record 0074, as amended)."
         },
         {
           "value": "insufficient",
-          "meaning": "At least one of these is temporarily missing. A permanent refusal is not a lack: a plan the box, less the places receipt maintenance keeps, can never hold, or a reservation refused for good, is a refusal of the step. A refused work grant precedes every rule."
+          "meaning": "At least one of these is temporarily missing. A permanent refusal is not a lack: a plan the box, less the places receipt maintenance keeps, can never hold, or a reservation refused for good, is a refusal of the step. A refused work grant precedes every rule. What holds every PUBLISH back is not a capacity: it is the guard publish_gate, which precedes this one."
+        }
+      ]
+    },
+    {
+      "name": "publish_gate",
+      "values": [
+        {
+          "value": "open",
+          "meaning": "No control result is pending and no lifecycle transition is under way: the PUBLISH reaches the slot of its identifier, where the other guards of the event decide."
+        },
+        {
+          "value": "held",
+          "meaning": "A pending control result (a SUBSCRIBE or UNSUBSCRIBE that waits for its store result) or a lifecycle transition under way holds every PUBLISH back: before the slot of its identifier is examined, the PUBLISH is handed back intact and waits for the result to be delivered. It takes precedence over every other guard of a PUBLISH, in every state (record 0074, as amended)."
         }
       ]
     },
@@ -129,6 +142,7 @@
       "name": "PublishQos2",
       "meaning": "A validated QoS 2 PUBLISH carrying the Packet Identifier of the slot.",
       "guard_dimensions": [
+        "publish_gate",
         "connection",
         "effect_capacity"
       ]

@@ -11,6 +11,9 @@
       "state_class": "Absent",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "sufficient"
         ]
@@ -42,6 +45,9 @@
       "state_class": "Absent",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "insufficient"
         ]
@@ -65,11 +71,52 @@
       ]
     },
     {
+      "id": "inbound_qos2.absent.publish.held",
+      "machine": "inbound_qos2",
+      "state_class": "Absent",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "held"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "Absent",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
+    },
+    {
       "id": "inbound_qos2.admission_pending.publish.replay_after_reconnect",
       "machine": "inbound_qos2",
       "state_class": "AdmissionPending",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "connection": [
           "resumed"
         ]
@@ -95,7 +142,7 @@
         "DEM-MU-04",
         "MU-01"
       ],
-      "justification": "ADR 0001: the replay creates no command and no acknowledgement. The pending resolution continues, and PUBREC goes to the connection that is current when it completes."
+      "justification": "ADR 0001: the replay creates no command and no acknowledgement. The pending resolution continues, and PUBREC goes to the connection that is current when it completes. Past the guard every PUBLISH meets first: while it holds the PUBLISH back, the packet is handed back intact (inbound_qos2.admission_pending.publish.held)."
     },
     {
       "id": "inbound_qos2.admission_pending.publish.repeat_on_live_connection",
@@ -103,6 +150,9 @@
       "state_class": "AdmissionPending",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "connection": [
           "same"
         ]
@@ -128,7 +178,45 @@
         "DEM-MU-04",
         "MU-01"
       ],
-      "justification": "ADR 0001: a client may not resend on a live connection (MQTT 5, section 4.4), and nothing it sends can restart a stalled admission. The packet is absorbed like a replay: the exchange already owns its admission, and the only answer owed is the PUBREC of its resolution."
+      "justification": "ADR 0001: a client may not resend on a live connection (MQTT 5, section 4.4), and nothing it sends can restart a stalled admission. The packet is absorbed like a replay: the exchange already owns its admission, and the only answer owed is the PUBREC of its resolution. Past the guard every PUBLISH meets first: while it holds the PUBLISH back, the packet is handed back intact (inbound_qos2.admission_pending.publish.held)."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.publish.held",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "held"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.admission_pending.committed.authorize",
@@ -208,6 +296,9 @@
       "state_class": "AwaitPubrel",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "sufficient"
         ]
@@ -238,6 +329,9 @@
       "state_class": "AwaitPubrel",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "insufficient"
         ]
@@ -259,6 +353,44 @@
       "mutations": [
         "MU-25"
       ]
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.publish.held",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "held"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.await_pubrel.pubrel.release",
@@ -1673,6 +1805,9 @@
       "state_class": "ReleasePending",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "sufficient"
         ]
@@ -1705,6 +1840,9 @@
       "state_class": "ReleasePending",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "insufficient"
         ]
@@ -1727,6 +1865,44 @@
       "mutations": [
         "MU-25"
       ]
+    },
+    {
+      "id": "inbound_qos2.release_pending.publish.held",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "held"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.release_pending.pubrel.replay",
@@ -2094,6 +2270,9 @@
       "state_class": "ReleaseRequested",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "sufficient"
         ]
@@ -2118,7 +2297,7 @@
       "mutations": [
         "DEM-MU-04"
       ],
-      "justification": "ADM-006, past the guard every PUBLISH meets first (no pending control result or lifecycle transition; within it the PUBLISH is handed back intact by inbound_qos2.release_requested.publish.defer): as at ReleasePending, the client has sent its PUBREL and may only resend PUBREL; a PUBLISH of the identifier is a protocol error, the connection is closed and the requested release is kept."
+      "justification": "ADM-006, past the guard every PUBLISH meets first (inbound_qos2.release_requested.publish.held: a pending control result or lifecycle transition hands it back intact): as at ReleasePending, the client has sent its PUBREL and may only resend PUBREL; a PUBLISH of the identifier is a protocol error, the connection is closed and the requested release is kept."
     },
     {
       "id": "inbound_qos2.release_requested.publish.defer",
@@ -2126,6 +2305,9 @@
       "state_class": "ReleaseRequested",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "insufficient"
         ]
@@ -2148,7 +2330,45 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "DEM-006: short of capacity, which for a PUBLISH includes the guard every PUBLISH meets first (a pending control result or lifecycle transition: it waits for the result to be delivered), the PUBLISH is handed back intact, with room to close or not: the connection stays open and the request is kept."
+      "justification": "DEM-006: past the guard every PUBLISH meets first, short of the capacity to close, the PUBLISH is handed back intact: the connection stays open and the request is kept."
+    },
+    {
+      "id": "inbound_qos2.release_requested.publish.held",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "held"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.release_requested.pubrel.repeat",

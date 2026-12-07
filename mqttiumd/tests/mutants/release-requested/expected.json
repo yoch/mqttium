@@ -1,7 +1,7 @@
 {
   "format": "mqttiumd.release-requested-mutants",
   "schema_version": 1,
-  "scope": "pure Owner transition controls of record 0074 as amended (rules inbound_qos2.await_pubrel.pubrel.request, inbound_qos2.release_requested.*, release_continuation.*); not network or independent oracle qualification",
+  "scope": "pure Owner transition controls of record 0074 as amended (rules inbound_qos2.await_pubrel.pubrel.request, inbound_qos2.release_requested.*, inbound_qos2.*.publish.held, release_continuation.*); not network or independent oracle qualification",
   "mutants": [
     {
       "name": "reply-room-only",
@@ -58,6 +58,13 @@
       "patch": "repeat-closes.mutant",
       "test": "owner::release_requested::rule_pubrel_request_repeated",
       "reason": "a_repeated_pubrel_of_a_requested_release_emits_an_effect"
+    },
+    {
+      "name": "pending-admission-repeat-ungated",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "pending-admission-repeat-ungated.mutant",
+      "test": "owner::registry_guards::a_publish_waits_behind_a_pending_control_in_every_state_then_a_repeat_is_absorbed",
+      "reason": "a_repeat_of_a_pending_admission_absorbed_behind_a_pending_control_result"
     }
   ]
 }
