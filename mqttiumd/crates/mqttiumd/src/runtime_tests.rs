@@ -11374,6 +11374,8 @@ mod fenced_retained;
 mod fenced_will;
 #[path = "runtime_tests/idle_discovery.rs"]
 mod idle_discovery;
+#[path = "runtime_tests/idle_shrink_wake.rs"]
+mod idle_shrink_wake;
 #[path = "runtime_tests/immediate_reply.rs"]
 mod immediate_reply;
 #[path = "runtime_tests/message_clock_retry.rs"]
