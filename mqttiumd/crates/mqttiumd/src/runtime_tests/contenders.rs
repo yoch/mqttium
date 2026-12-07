@@ -204,3 +204,65 @@ fn a_successor_behind_an_open_that_commits_opens_from_the_wait() {
         assert!(!runtime.peers.contains_key(&a), "A still open");
     });
 }
+
+/// The work of the Will barriers per pass is linear in the pending
+/// CONNECTs, not in their product with the outstanding requests: 64
+/// pending CONNECTs of distinct Client Identifiers, each with its request,
+/// and the writer's control lane held full. The barrier's next deadline
+/// (`will_barrier_due`) visits one request per pending CONNECT; the pump,
+/// which can send at most `LIFECYCLE_IN_FLIGHT` barriers, tests at most
+/// that many for a blocked takeover.
+#[test]
+fn the_will_barriers_cost_one_lookup_per_pending_connect() {
+    with_runtime(128, |runtime, _| {
+        const PENDING: usize = 64;
+        let lane = super::scalar_waits::HeldControlLane::full(runtime);
+        let now = Instant::now();
+        for index in 0..PENDING {
+            let connection = ConnectionGeneration::new(10_000 + index as u64);
+            let client = std::format!("storm-{index}");
+            let connect = connect_packet(client.as_bytes());
+            runtime.next_session_request += 1;
+            runtime.session_requests.insert(
+                runtime.next_session_request,
+                PendingSession {
+                    client_id: connect.client_id.clone(),
+                    connection,
+                    operation: None,
+                    close_intent: None,
+                },
+            );
+            runtime.will_connects.insert(
+                connection,
+                PendingWillConnect {
+                    connect,
+                    awaiting: false,
+                    reported_pending: false,
+                    retry_at: now + Duration::from_secs(1),
+                },
+            );
+        }
+        let before = runtime.session_requests.visits.get();
+        assert!(
+            runtime
+                .scalar_due_of(super::super::scalar_deadlines::Scalar::WillBarrier, now)
+                .is_some()
+        );
+        let due = runtime.session_requests.visits.get() - before;
+        assert_eq!(due, PENDING as u64, "the barrier's deadline");
+        for pending in runtime.will_connects.values_mut() {
+            pending.retry_at = now;
+        }
+        let before = runtime.session_requests.visits.get();
+        runtime.pump_will_connects().unwrap();
+        let pumped = runtime.session_requests.visits.get() - before;
+        assert!(
+            pumped <= LIFECYCLE_IN_FLIGHT as u64,
+            "the pump tested {pumped} takeovers for {LIFECYCLE_IN_FLIGHT} places"
+        );
+        assert!(runtime.will_barrier_blocked, "the lane was not full");
+        lane.release(runtime);
+        runtime.will_connects.clear();
+        runtime.session_requests.retain(|_| false);
+    });
+}
