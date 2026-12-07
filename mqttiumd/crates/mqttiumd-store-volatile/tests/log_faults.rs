@@ -310,6 +310,66 @@ fn a_reopen_syncs_a_replayed_frame_before_exposing_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The name of a log an open keeps may not be durable: a writer before the
+/// directory sync at open could have reopened a fresh log whose directory
+/// sync failed, then written and confirmed a frame there. An open that
+/// replays that frame syncs the log, then the directory, before it exposes
+/// the recovered outcome: a power loss afterwards could otherwise restore
+/// the stale log the fresh one replaced, and lose the confirmed outcome.
+#[test]
+fn a_reopen_syncs_the_directory_of_a_kept_log_before_exposing_its_frames() {
+    let dir = temp_dir("kept-log-name");
+    let path = dir.join("store.sqlite");
+    let mut store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+            .expect("created");
+    let held = store.snapshot().unwrap();
+    store.admin(session("confirmed")).expect("acknowledged");
+    drop(store);
+
+    let broken = Arc::new(Mutex::new(true));
+    let refused = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        true,
+        failing(StorePoint::DirectorySync, &broken),
+    );
+    assert!(
+        refused.is_err(),
+        "no open exposes a replayed frame while the log's directory sync fails"
+    );
+    drop(refused);
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let store = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        true,
+        Box::new(move |point| {
+            match point {
+                StorePoint::LogSync => seen.lock().unwrap().push("log sync"),
+                StorePoint::DirectorySync => seen.lock().unwrap().push("directory sync"),
+                _ => {}
+            }
+            Ok(())
+        }),
+    )
+    .expect("reopen");
+    events.lock().unwrap().push("recovered state visible");
+    assert_ne!(store.snapshot().unwrap(), held, "the frame is replayed");
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["log sync", "directory sync", "recovered state visible"]
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The name of the log an open finds may not be durable: a fresh log
 /// renamed over a stale one whose directory sync failed, then a restart.
 /// No frame is acknowledged in it before the directory is synced under the
