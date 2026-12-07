@@ -1470,6 +1470,11 @@ struct Runtime<'a> {
     /// that takes nothing would.
     #[cfg(test)]
     hold_effects: bool,
+    /// The answer of the next committed release of an inbound exchange
+    /// (`InboundReleased`) is held back from the lanes (`held_results`),
+    /// as a writer that has not answered it yet holds it.
+    #[cfg(test)]
+    hold_inbound_released: bool,
     /// A test holds every answer of a receipt collection back from the
     /// lanes (`held_results`) while it is set: the collection stays
     /// outstanding.
@@ -5481,6 +5486,22 @@ impl Runtime<'_> {
                     )
                 {
                     self.hold_delivery_started = false;
+                    self.held_results.push(input_slot.take().expect("selected"));
+                    continue;
+                }
+                #[cfg(test)]
+                if self.hold_inbound_released
+                    && matches!(
+                        input,
+                        Input::StoreResult {
+                            reply: StoreReply::Outcome(StoreOutcome::Committed(
+                                CommitFacts::InboundReleased { .. }
+                            )),
+                            ..
+                        }
+                    )
+                {
+                    self.hold_inbound_released = false;
                     self.held_results.push(input_slot.take().expect("selected"));
                     continue;
                 }
