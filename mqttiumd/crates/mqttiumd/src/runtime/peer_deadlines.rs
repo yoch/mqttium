@@ -232,6 +232,10 @@ pub(super) fn wire_progress_overdue(peer: &Peer, now: Instant) -> bool {
 pub(super) struct PeerDeadlines {
     heap: BinaryHeap<Reverse<(Instant, ConnectionGeneration, PeerDeadline)>>,
     scratch: Vec<(Instant, ConnectionGeneration, PeerDeadline)>,
+    /// The instant of the last `settle` that settled the earliest entry;
+    /// forgotten when an entry earlier than every other is pushed. A wait
+    /// less than `SETTLE_GRID` after it does not settle again.
+    last_settle: Option<Instant>,
     /// Entries pushed, slides included (tests: the hot path pushes none).
     #[cfg(test)]
     pub(super) pushes: u64,
@@ -284,6 +288,9 @@ impl PeerDeadlines {
         #[cfg(test)]
         {
             self.pushes += 1;
+        }
+        if self.earliest().is_none_or(|earliest| at < earliest) {
+            self.last_settle = None;
         }
         self.heap.push(Reverse((at, generation, kind)));
     }
@@ -379,8 +386,12 @@ impl PeerDeadlines {
     /// instant (`settle_head`): exact, or a lower bound within its cell of
     /// `SETTLE_GRID`. A pass followed by another at once does not need it:
     /// activity only slides entries later, and a stale entry is moved when
-    /// it is popped.
-    #[inline(never)]
+    /// it is popped. Neither does a wait less than `SETTLE_GRID` after the
+    /// last settle, unless the earliest entry is due or an entry earlier
+    /// than every other was pushed since (its instant is exact): the
+    /// earliest is then a lower bound at most that much older, and a busy
+    /// loop settles about once per cell instead of at every wait.
+    #[inline]
     pub(super) fn settle(
         &mut self,
         now: Instant,
@@ -389,13 +400,30 @@ impl PeerDeadlines {
         credit_progress: Instant,
     ) {
         self.discard_closed(peers);
+        if self
+            .last_settle
+            .is_some_and(|last| now.saturating_duration_since(last) < SETTLE_GRID)
+            && self.earliest().is_none_or(|at| at > now)
+        {
+            return;
+        }
+        self.settle_at(now, peers, started, credit_progress);
+    }
+
+    #[inline(never)]
+    fn settle_at(
+        &mut self,
+        now: Instant,
+        peers: &mut PeerTable,
+        started: Instant,
+        credit_progress: Instant,
+    ) {
         self.settle_head(peers, started, credit_progress);
+        self.last_settle = Some(now);
         #[cfg(test)]
         {
             self.settled = Some(now);
         }
-        #[cfg(not(test))]
-        let _ = now;
     }
 
     /// Moves the earliest entry to the instant its deadline has now, until
