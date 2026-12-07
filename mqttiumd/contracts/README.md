@@ -725,3 +725,14 @@ means false. `will_admitted` can report the boolean `retained` without topic
 or payload bytes. The separate loopback/mTLS SQLite profile versions are
 12/13. The independent reader decodes both new tags. Neither the new layout
 nor the system reception expands fixture-based qualification.
+
+## Digest ledger
+
+Each change of the contract digest, in order. The values live here, outside
+the files the digest covers: an accepted decision record is hashed into
+the requirement register, so it cannot hold a digest its own bytes change.
+Evidence stays bound to the digest it names.
+
+| Date | Commit | Old digest | New digest | Cause | Evidence bound to the old digest |
+| - | - | - | - | - | - |
+| 2026-12-07 | `b456397e` | `77cfd7acbd28aa2c50833855d50b4f82e41c2fedd14f4824e813170cfd727345` | `b78fab8b84250a628c867a93fd347734ad4e8400b766cacc964432482b805e95` | Record 0074: the row `inbound_qos2.await_pubrel.pubrel.defer` replaced by `.request`; state class ReleaseRequested, event class ReleaseWake and their rules (`p1.catalog.json`, `p1.transitions.json`); requirement register as committed at `65daf158` | Every reception and result that names the old digest; qualifying evidence for the amended registry must be produced under the new one |
