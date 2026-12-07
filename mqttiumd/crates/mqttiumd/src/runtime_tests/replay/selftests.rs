@@ -30,7 +30,8 @@ coord
 coord
 ";
 
-/// What `START_UP` does, step by step.
+/// What `START_UP` does, step by step, kept with the 20 ms tick (the
+/// coordinator's first served waits; `as_executed_in_this_mode`).
 const START_UP_OUTCOMES: [&str; 15] = [
     "writer # boot offered",
     "coord # booted",
@@ -59,16 +60,11 @@ fn started(name: &str, extra: &str) -> (Directory, Shared, Result<(), String>) {
 
 #[test]
 fn start_up_is_scheduled_one_step_at_a_time() {
-    if left_out_without_the_tick(
-        "start_up_is_scheduled_one_step_at_a_time",
-        "its kept transcript records the coordinator's waits bounded by the 20 ms tick; without it a wait ends when the next obligation is due",
-    ) {
-        return;
-    }
     let dir = Directory::new("start-up");
     let world = world(&dir.0, START_UP);
     run(&world, START_UP, &no_actions());
-    assert_eq!(world.borrow().outcomes(), START_UP_OUTCOMES);
+    let expected = as_executed_in_this_mode(&START_UP_OUTCOMES.join("\n"));
+    assert_eq!(world.borrow().outcomes().join("\n"), expected);
 }
 
 #[test]

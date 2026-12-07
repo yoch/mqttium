@@ -78,6 +78,18 @@
 //! On failure the schedule as executed is printed, each line with its
 //! outcome after `#`: the text is itself a schedule, to be kept as a test.
 //!
+//! Two runs execute the replays. The default run serves the coordinator
+//! without its 20 ms tick, as the product does at K = 0: every test of the
+//! module executes, and a transcript kept with the tick is compared as
+//! `as_executed_in_this_mode` gives it. The run with
+//! `MQTTIUMD_CAPPED_IDLE=1` puts the tick back; the CI step "The replays
+//! kept with the 20 ms tick" (`.github/workflows/mqttiumd.yml`) runs in it
+//! exactly the tests whose transcripts or seeds were kept with the tick,
+//! and they compare the historical texts as kept: the start-up self-test,
+//! R1, its refused control, R1b, R1b after a real delay, R1 replayed to
+//! itself, and the qos2 seeds of a recovered PUBREL (seed 14 there, seed
+//! `UNCAPPED_PUBREL_SEED` of `campaign/tests.rs` without the tick).
+//!
 //! What the replays do not establish: anything about Keep Alive (every
 //! client asks for none, and reception times are real), OS scheduling and
 //! fairness, lock contention, the check-to-park race of `Wake::wait`, or the
@@ -151,16 +163,47 @@ impl std::fmt::Display for Actor {
     }
 }
 
-/// In the uncapped mode (the default, as in the product; the coordinator's
-/// 20 ms tick removed), says that `test` is left out and why, and returns
-/// true: what it keeps was recorded with the tick, and the mode changes it
-/// by design (`kept`). Outside that mode it returns false.
-pub(super) fn left_out_without_the_tick(test: &str, kept: &str) -> bool {
-    let uncapped = super::UNCAPPED_IDLE.with(std::cell::Cell::get);
-    if uncapped {
-        eprintln!("{test}: left out in the uncapped mode: {kept}");
+/// Whether this run serves the coordinator without its 20 ms tick: the
+/// default, as in the product at K = 0. `MQTTIUMD_CAPPED_IDLE=1` puts the
+/// tick back for the whole run (see the module's note on the two runs).
+pub(super) fn uncapped() -> bool {
+    super::UNCAPPED_IDLE.with(std::cell::Cell::get)
+}
+
+/// The coordinator's first served wait as the 20 ms tick bounded it in a
+/// kept transcript, and as the same wait is bounded without the tick (its
+/// next deadline, 98 ms ahead at that point of the start-up, as executed).
+const TICKED_WAIT: &str = " wait 20ms";
+const UNTICKED_WAIT: &str = " wait 98ms";
+
+/// A transcript kept with the 20 ms tick, as this run must execute it.
+/// With the tick, the text itself. Without it, the same text with each
+/// coordinator wait the tick bounded (`coord # … wait 20ms`) bounded
+/// instead at 98 ms; every other line is the same, so a kept schedule that
+/// needed the tick to make progress (a wait ended by time-out) fails here.
+/// A kept transcript with no such wait, or a wait ended by time-out, is
+/// refused.
+pub(super) fn as_executed_in_this_mode(kept: &str) -> String {
+    assert!(
+        kept.lines()
+            .any(|line| line.starts_with("coord # ") && line.ends_with(TICKED_WAIT)),
+        "no wait bounded by the tick in the kept transcript"
+    );
+    assert!(
+        !kept.contains("by time-out"),
+        "a kept transcript whose waits end by time-out has no uncapped form"
+    );
+    if !uncapped() {
+        return kept.to_owned();
     }
-    uncapped
+    kept.lines()
+        .map(|line| match line.strip_suffix(TICKED_WAIT) {
+            Some(head) if line.starts_with("coord # ") => format!("{head}{UNTICKED_WAIT}"),
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if kept.ends_with('\n') { "\n" } else { "" }
 }
 
 /// Where an actor stands between two of its steps.

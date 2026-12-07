@@ -521,28 +521,34 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
     }
 }
 
+/// The faulted seed of the next test without the coordinator's 20 ms tick
+/// (the default run): of the seeds 0..300 of the qos2 family, K = 0, with
+/// faults, the only one whose run reaches every precondition of the test.
+/// Seed 14 was kept for the schedules the generator made with the tick;
+/// without it, its run diverges at the coordinator's first served wait
+/// (bounded at 98 ms instead of 20 ms, so the draws that follow make
+/// another schedule), S answers both m0 and m1 with PUBCOMP before the
+/// stop, and the stop finds nothing stored for `s`.
+const UNCAPPED_PUBREL_SEED: u64 = 95;
+
 /// Kept seeds of the qos2 family (`s6-uniform/6`, the run of
 /// `s6-uniform/5`, K = 0) where the store
 /// reopens on a session whose first delivery awaits its PUBCOMP: seed 266
-/// with no fault (the next delivery queued, never sent), seed 14 with
-/// faults (the next one sent before the stop and unanswered; seed 200
+/// with no fault (the next delivery queued, never sent), and with faults
+/// seed 14 with the 20 ms tick (`MQTTIUMD_CAPPED_IDLE=1`) or
+/// `UNCAPPED_PUBREL_SEED` without it (the next one sent before the stop
+/// and unanswered; seed 200
 /// until the Will inventory was read only when owed, 199 until the writer
 /// waited for a signal only). Both runs
 /// execute; the store at the stop holds m0 claimed (its PUBREL due: the
-/// reopened connection reads PUBREL 1) and m1, never read or read and
-/// unanswered before the stop; the
+/// reopened connection reads PUBREL 1) and m1, read and unanswered or
+/// never read before the stop; the
 /// resumed connection must get the PUBREL, then the next PUBLISH.
 #[test]
 fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
-    if left_out_without_the_tick(
-        "a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel",
-        "its seeds were kept for the schedules the generator makes with the tick; without it \
-         seed 14 completes m0 before the stop, and the long campaigns check every seed's oracles",
-    ) {
-        return;
-    }
     let mut failing = Vec::new();
-    for (faults, seed, m1_sent) in [(false, 266, false), (true, 14, true)] {
+    let faulted = if uncapped() { UNCAPPED_PUBREL_SEED } else { 14 };
+    for (faults, seed, m1_sent) in [(false, 266, false), (true, faulted, true)] {
         let outcome = run_seed(spec(Family::Qos2, 0, faults), seed, Mutant::None);
         let held = outcome.stored_at_stop.get("s").cloned().unwrap_or_default();
         assert_eq!(outcome.executed.len(), 2, "seed {seed}: the reopen ran");
