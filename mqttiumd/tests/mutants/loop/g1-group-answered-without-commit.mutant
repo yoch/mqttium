@@ -1,20 +1,29 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/group.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/group.rs
+index 78fa1c53..34e1e5e6 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/group.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/group.rs
-@@ -126,11 +126,11 @@ impl SqliteStore {
+@@ -141,18 +141,12 @@ impl SqliteStore {
              &self.kill_hook,
              crate::kill_points::KillPoint::CommitPrepared,
          );
--        if failing || tx.commit().is_err() {
--            caches.clear_receipt_caches();
--            return Ok(unknown());
+-        let committed = if failing {
+-            Err(UnknownCause::FailingMedium)
+-        } else {
+-            let committed = tx.commit().map_err(|_| UnknownCause::Commit);
+-            self.expiry.settle(meta.expiring_staged, committed.is_ok());
+-            committed
+-        };
+-        if let Err(cause) = committed {
+-            caches.clear_after_uncertain_commit();
+-            return Ok(unknown(cause));
 -        }
 -        group_delta.commit_into(caches);
 +        // MUTANT G1: the group is rolled back and its members are answered
 +        // as if it had committed.
 +        let _ = (failing, group_delta);
++        self.expiry.settle(meta.expiring_staged, false);
 +        drop(tx);
-+        caches.clear_receipt_caches();
++        caches.clear_after_uncertain_commit();
          Ok(replies)
      }
  }
