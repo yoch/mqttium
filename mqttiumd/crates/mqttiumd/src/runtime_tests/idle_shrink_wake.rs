@@ -8,7 +8,7 @@
 //! reads them and the later visit that takes their write completions are
 //! both active, and the second moves the instant the shrink is due.
 use super::*;
-use crate::runtime::peer_deadlines::IDLE_SHRINK;
+use crate::runtime::peer_deadlines::{IDLE_SHRINK, same_cell};
 
 pub(super) const BURST: usize = 8;
 
@@ -80,10 +80,11 @@ pub(super) fn exchange(
     (read_at, completed_at)
 }
 
-/// A burst read at one pass and completed at a later one: the earliest
-/// deadline after the second is the idle shrink at its due instant, 200 ms
-/// after the second, not a lower bound armed by the first that would wake
-/// the coordinator only to be armed again.
+/// A burst read at one pass and completed at a later one: the wait after
+/// the second ends at the idle shrink, 200 ms after the second, or less
+/// than a cell of `SETTLE_GRID` before it, never after it and never at a
+/// lower bound a whole cell early that would wake the coordinator only to
+/// be armed again.
 #[test]
 fn the_idle_shrink_is_armed_at_its_due_instant_after_activity_moved_it() {
     with_runtime(128, |runtime, _| {
@@ -100,14 +101,17 @@ fn the_idle_shrink_is_armed_at_its_due_instant_after_activity_moved_it() {
             "the burst grew no queue: {capacities:?}"
         );
         assert_eq!(peer.idle_since(runtime.started), completed_at);
-        assert_eq!(
-            runtime.peer_deadlines.head(),
-            Some((completed_at + IDLE_SHRINK, PeerDeadline::IdleShrink)),
-            "the wait ends at a lower bound {:?} after the burst was read, not when the shrink is due",
-            runtime
-                .peer_deadlines
-                .head()
-                .map(|(at, _)| at.saturating_duration_since(read_at)),
+        // The wait after the pass settles the index first.
+        runtime.settle_wait(completed_at);
+        let due = completed_at + IDLE_SHRINK;
+        let head = runtime.peer_deadlines.head();
+        assert!(
+            head.is_some_and(|(at, kind)| kind == PeerDeadline::IdleShrink
+                && at <= due
+                && (at == due || same_cell(runtime.started, at, due))),
+            "the wait ends at {:?} after the burst was read, the shrink is due at {:?}",
+            head.map(|(at, _)| at.saturating_duration_since(read_at)),
+            due.saturating_duration_since(read_at),
         );
     });
 }

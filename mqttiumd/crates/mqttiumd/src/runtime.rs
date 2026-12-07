@@ -1861,8 +1861,8 @@ impl Runtime<'_> {
     /// by the connections the pass left pending (whatever changed a
     /// connection's state after its visit lists it there: a close begun,
     /// a credit awaited, a publication deferred, a grace entered), then
-    /// revalidates the entries past, so that the wait after the pass
-    /// starts from a live one (`after_pass`).
+    /// revalidates the entries past. The wait that follows a pass settles
+    /// the earliest entry first (`settle_wait`).
     fn settle_peer_deadlines(&mut self, now: Instant) {
         #[cfg(test)]
         SETTLE_WALKED.with(|walked| walked.set(walked.get() + self.pending_peers.slots() as u64));
@@ -1874,6 +1874,14 @@ impl Runtime<'_> {
         }
         self.peer_deadlines
             .prune(now, &mut self.peers, self.started, self.credit_progress);
+    }
+
+    /// Before a wait after a pass at `now`: the earliest connection
+    /// deadline is made exact, so that the wait ends at its instant, not
+    /// at an older one that activity has moved (`PeerDeadlines::settle`).
+    pub(super) fn settle_wait(&mut self, now: Instant) {
+        self.peer_deadlines
+            .settle(now, &mut self.peers, self.started, self.credit_progress);
     }
 
     fn drain_shard_notices(&mut self) -> Result<(), Failure> {
@@ -3047,10 +3055,11 @@ impl Runtime<'_> {
             );
         }
         // The wait ends at the earliest entry: an idle shrink there, once
-        // the pass settled the index at `now` (`PeerDeadlines::prune`,
+        // the wait settled the index at `now` (`PeerDeadlines::settle`,
         // nothing visited or armed since), is armed at the instant it is
-        // due, not at an earlier one at which the coordinator would wake
-        // only to arm it again.
+        // due or less than a cell of `SETTLE_GRID` before it, not at an
+        // earlier one at which the coordinator would wake only to arm it
+        // again.
         if let Some((at, generation, PeerDeadline::IdleShrink)) = self.peer_deadlines.first()
             && self.peer_deadlines.settled == Some(now)
             && at > revalidated
@@ -3063,7 +3072,7 @@ impl Runtime<'_> {
                 .find(|(kind, _)| *kind == PeerDeadline::IdleShrink)
                 .map(|(_, due)| *due);
             assert!(
-                due.is_none_or(|due| due <= at),
+                due.is_none_or(|due| due <= at || peer_deadlines::same_cell(self.started, at, due)),
                 "connection {} owes its idle shrink at now + {:?}, yet the wait ends earlier, at now + {:?}",
                 generation.get(),
                 due.map(|due| due.saturating_duration_since(now)),
