@@ -581,10 +581,10 @@ impl LogStore {
             Err(err) => return Err(OpenError::WriterLock(err)),
         };
 
-        let (wal, footer_key, wal_len, wal_alloc_len) = if !wal_exists {
+        let (wal, footer_key, wal_len, wal_alloc_len, kept) = if !wal_exists {
             let (wal, key) =
                 write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
-            (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
+            (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN, false)
         } else {
             let mut file = OpenOptions::new()
                 .read(true)
@@ -631,7 +631,7 @@ impl LogStore {
                 sync_parent_dir(path)?;
                 let (wal, key) =
                     write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
-                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
+                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN, false)
             } else if wal_version == WAL_VERSION_V1 {
                 // ADR 0068: a cleanly compacted header-only v1 WAL (no frames
                 // past the 24-byte header) upgrades cleanly to a fresh v2 WAL;
@@ -642,7 +642,7 @@ impl LogStore {
                 drop(file);
                 let (wal, key) =
                     write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
-                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
+                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN, false)
             } else {
                 let key = key.ok_or(OpenError::Corrupt)?;
                 let (valid_len, clean_tail) = replay_wal(&mut file, file_len, &mut store, &key)?;
@@ -664,7 +664,7 @@ impl LogStore {
                 }
                 .map_err(OpenError::WriterLock)?;
                 let alloc_len = if cut { valid_len } else { file_len };
-                (file, key, valid_len, alloc_len)
+                (file, key, valid_len, alloc_len, true)
             }
         };
 
@@ -683,10 +683,11 @@ impl LogStore {
             durability: Durability::Available,
             compact_at: DEFAULT_CHECKPOINT_BYTES,
             rotation_due: None,
-            // The name of the log may be one whose directory sync failed
-            // before a restart: it is made durable before a frame relies
-            // on it.
-            dir_sync_due: true,
+            // The name of a log the open kept may be one whose directory
+            // sync failed before a restart: it is made durable before a
+            // frame relies on it. A log the open wrote was renamed and its
+            // directory synced (the checkpoint's name with it).
+            dir_sync_due: kept,
             stalled: false,
             points,
             #[cfg(feature = "log-write-points")]
