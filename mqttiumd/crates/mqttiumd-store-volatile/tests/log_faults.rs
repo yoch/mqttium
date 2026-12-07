@@ -14,7 +14,7 @@ use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::conformance::fixture_limits;
 use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
 use mqttiumd_store_volatile::LogStore;
-use mqttiumd_store_volatile::log::{StoreHook, StorePoint};
+use mqttiumd_store_volatile::log::{LogWritePoint, StoreHook, StorePoint};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -241,6 +241,71 @@ fn a_checkpoint_image_gone_before_its_rename_fails_the_compact_and_keeps_the_log
         "every acknowledged write"
     );
     drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A writer stopped with a complete frame written and not synced
+/// (`BeforeSync`): the frame is in the page cache only. A reopen replays it
+/// from a clean tail. It must not open if the log's sync fails, and the
+/// sync comes before the recovered outcome is visible, or a power loss
+/// after the open could erase an outcome the store has confirmed.
+#[test]
+fn a_reopen_syncs_a_replayed_frame_before_exposing_it() {
+    let dir = temp_dir("replayed-frame");
+    let path = dir.join("store.sqlite");
+    let mut store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+            .expect("created");
+    store.admin(session("synced")).expect("acknowledged");
+    let held = store.snapshot().unwrap();
+    store.set_write_hook(Some(Box::new(|point| {
+        if matches!(point, LogWritePoint::BeforeSync) {
+            panic!("the writer stops before the frame's sync");
+        }
+    })));
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = store.admin(session("unsynced"));
+    }));
+    assert!(stopped.is_err(), "the writer stopped at BeforeSync");
+
+    let broken = Arc::new(Mutex::new(true));
+    let refused = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        true,
+        failing(StorePoint::LogSync, &broken),
+    );
+    assert!(
+        refused.is_err(),
+        "no open exposes a replayed frame whose sync failed"
+    );
+    drop(refused);
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let store = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        true,
+        Box::new(move |point| {
+            if point == StorePoint::LogSync {
+                seen.lock().unwrap().push("log sync");
+            }
+            Ok(())
+        }),
+    )
+    .expect("reopen");
+    events.lock().unwrap().push("recovered state visible");
+    assert_ne!(store.snapshot().unwrap(), held, "the frame is replayed");
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["log sync", "recovered state visible"]
+    );
+    drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

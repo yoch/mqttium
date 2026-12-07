@@ -91,6 +91,9 @@ pub enum StorePoint {
     /// The checkpoint image was renamed over `<path>`, before the
     /// directory sync. An error: that sync fails.
     CheckpointRenamed,
+    /// An open replayed the log it keeps, before it syncs that log and
+    /// before any recovered outcome is exposed. An error: that sync fails.
+    LogSync,
     /// Before a directory sync the store owes before it writes a frame
     /// (after an open, or after a failed one), or before an open replaces
     /// a log a checkpoint made stale. An error: that sync fails.
