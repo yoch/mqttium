@@ -1634,39 +1634,39 @@ fn timed_close(keep_alive: u16) -> Result<Duration, String> {
     if quiet - sent >= SAMPLE_SLACK {
         return Err(format!("PINGRESP read {:?} after the write", quiet - sent));
     }
-    // Short looks at the socket: `quiet` is the last instant at which one
-    // of them found neither a byte nor the close.
+    // Short looks at the socket. The instant is taken BEFORE each look and
+    // kept as `quiet` only when that look found neither a byte nor the
+    // close: the close then arrived after it, whatever pause the client
+    // took around the look.
     client
         .stream
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
     let mut bytes = Vec::new();
-    let end = loop {
+    let (seen, since_quiet) = loop {
         let mut chunk = [0u8; 64];
+        let before = std::time::Instant::now();
         let outcome = std::io::Read::read(&mut client.stream, &mut chunk);
         let now = std::time::Instant::now();
         match outcome {
-            Ok(count) if count > 0 => bytes.extend_from_slice(&chunk[..count]),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                assert!(
-                    now - sent < Duration::from_secs(8),
-                    "conformance-guard: closed-in-time (still open {:?} after the last packet)",
-                    now - sent
-                );
-                quiet = now;
-            }
-            // End of stream or a reset: the broker closed the connection.
-            Ok(_) | Err(_) => {
-                if now - quiet >= SAMPLE_SLACK {
-                    return Err(format!("close seen {:?} after the last look", now - quiet));
+            Ok(0) => break (now - sent, now - quiet),
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) => match error.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                    assert!(
+                        now - sent < Duration::from_secs(8),
+                        "conformance-guard: closed-in-time (still open {:?} after the last packet)",
+                        now - sent
+                    );
+                    quiet = before;
                 }
-                break now - sent;
-            }
+                std::io::ErrorKind::Interrupted => {}
+                // A reset is a close; any other error decides nothing.
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe => break (now - sent, now - quiet),
+                _ => panic!("conformance-guard: read-decided ({error})"),
+            },
         }
     };
     // Whole DISCONNECT packets and nothing else before the close.
@@ -1682,7 +1682,12 @@ fn timed_close(keep_alive: u16) -> Result<Duration, String> {
         at == bytes.len(),
         "conformance-guard: nothing-but-disconnect ({bytes:02x?})"
     );
-    Ok(end)
+    // Checked for every sample, counted or not; then the sample is refused
+    // if the close may have waited for the client to look.
+    if since_quiet >= SAMPLE_SLACK {
+        return Err(format!("close seen {since_quiet:?} after the last look"));
+    }
+    Ok(seen)
 }
 
 /// Keep Alive 1 s, then 2 s: each silent client is closed one and a half
