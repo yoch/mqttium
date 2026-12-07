@@ -4084,6 +4084,18 @@ impl Runtime<'_> {
         None
     }
 
+    /// Whether `guard` names the session as it is held now: the same
+    /// session, opened by the same operation. Read only on a definitive
+    /// refusal of a session end.
+    #[cold]
+    fn session_is_current(&self, guard: SessionGuard) -> bool {
+        self.session_ids.contains(&guard.session)
+            && self
+                .sessions
+                .values()
+                .any(|held| held.id == guard.session && held.opened_by == guard.opened_by)
+    }
+
     /// The incumbent of the session `client_id` names, other than
     /// `successor`.
     #[inline]
@@ -5959,14 +5971,27 @@ impl Runtime<'_> {
                         ..
                     }
                 );
-                let control_refusal =
-                    lifecycle_result.filter(|_| !fenced).and_then(|op| {
-                        match self.owner.lifecycle_action_of(op) {
-                            Some(SessionAction::Detach { .. }) => Some("session_detach_rejected"),
-                            Some(SessionAction::Expire { .. }) => Some("session_expire_rejected"),
-                            _ => None,
+                let control_refusal = lifecycle_result.filter(|_| !fenced).and_then(|op| {
+                    match self.owner.lifecycle_action_of(op) {
+                        Some(SessionAction::Detach { .. }) => Some("session_detach_rejected"),
+                        Some(SessionAction::Expire { .. }) => Some("session_expire_rejected"),
+                        // The end of a session that is still the one it
+                        // names: refused, it is neither done nor owed
+                        // again, and a successor would resume the
+                        // session its client ended.
+                        Some(SessionAction::Close { guard, .. })
+                            if self.session_is_current(*guard) =>
+                        {
+                            Some("session_close_rejected")
                         }
-                    });
+                        Some(SessionAction::EndWill { guard, .. })
+                            if self.session_is_current(*guard) =>
+                        {
+                            Some("session_will_end_rejected")
+                        }
+                        _ => None,
+                    }
+                });
                 let previous_lifecycle =
                     opening.and_then(|conn| self.owner.lifecycle_op_for_connection(conn));
                 let mut applied = false;

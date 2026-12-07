@@ -773,7 +773,13 @@ still owed: the core keeps the exact end and issues it again under a fresh
 OperationId one resolution delay later, until it is decided (ADR 0071). Any
 other certain refusal of Detach/Expire stops with
 `session_detach_rejected`/`session_expire_rejected`, so unavailable
-continuation is observable instead of silently losing expiry.
+continuation is observable instead of silently losing expiry. Any other
+certain refusal of a Close or a Will end whose guard still names the session
+as it is held stops with `session_close_rejected`/`session_will_end_rejected`:
+the end the client chose is neither done nor owed again, and a successor of
+its Client Identifier would otherwise resume the session with Session
+Present 1. Each stop is journalled as `startup_or_runtime_refused` with its
+code, and the process exits with status 2.
 
 See proposed [0030](decisions/0030-finite-session-expiry.md),
 [the continuation journal](reception/finite-expiry-journal.md), and
