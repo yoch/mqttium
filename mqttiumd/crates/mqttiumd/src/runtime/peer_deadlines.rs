@@ -226,6 +226,12 @@ impl PeerDeadlines {
         self.heap.peek().map(|Reverse((at, ..))| *at)
     }
 
+    /// The earliest entry and its kind (tests).
+    #[cfg(test)]
+    pub(super) fn head(&self) -> Option<(Instant, PeerDeadline)> {
+        self.heap.peek().map(|Reverse((at, _, kind))| (*at, *kind))
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.heap.len()
