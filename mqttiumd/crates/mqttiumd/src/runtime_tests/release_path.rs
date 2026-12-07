@@ -456,11 +456,15 @@ fn threaded_a_repeated_pubrel_waiting_for_room_is_absorbed() {
 /// room. One exchange slot. A releaser's exchange holds it at PUBREC; a
 /// second client's QoS 2 PUBLISH waits for that slot at the head of the
 /// deferred packets; the writer takes no effect, and a third client's
-/// PINGREQs fill the box until one no longer fits; then the
-/// releaser's PUBREL arrives. Only the effect capacity is returned: the
-/// PUBCOMP and the waiting publication's PUBREC must arrive, and neither
-/// connection may close. An input that releases a held resource must not
-/// wait behind one that acquires it.
+/// PINGREQs fill the box until the release, which publishes one effect
+/// more than a PINGREQ, no longer fits while a PINGREQ still does: no
+/// packet waits for effect slots. Then the releaser's PUBREL arrives: its
+/// request is the only waiter for effect slots. The writer takes every
+/// held effect but one out of sight, with no frame report, and one
+/// dispatch hands the last one on: that alone must submit the release.
+/// Then the effects flow: the PUBCOMP and the waiting publication's PUBREC
+/// must arrive, and neither connection may close. An input that releases
+/// a held resource must not wait behind one that acquires it.
 fn a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot(mode: Mode) {
     with_exchanges(mode, 1, |runtime| {
         let (releaser, mut releaser_client, releaser_session) =
@@ -478,18 +482,23 @@ fn a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot(mode:
             runtime.rest_report()
         );
         runtime.hold_effects = true;
-        // Until a PINGREQ no longer fits: the release, which publishes two
-        // effects, cannot fit either.
+        // A PINGREQ publishes one effect and leaves the places receipt
+        // maintenance keeps, if any: with one place more than those left it
+        // still fits, the release, which publishes two, no longer does.
+        let kept = if runtime.owner.receipt_status().is_some() { 2 } else { 0 };
         let mut pings = 0;
-        while runtime.deferred_inputs.len() < 2 && pings < 1024 {
+        while runtime.owner.outbox().free_slots() > 1 + kept
+            && runtime.deferred_inputs.len() == 1
+            && pings < 1024
+        {
             runtime.packet(filler, 0xc0, Vec::new()).unwrap();
             round(runtime, Instant::now());
             pings += 1;
         }
         assert_eq!(
-            runtime.deferred_inputs.len(),
-            2,
-            "{mode:?}: the box never filled; {}",
+            (runtime.owner.outbox().free_slots(), runtime.deferred_inputs.len()),
+            (1 + kept, 1),
+            "{mode:?}: the box filled with no PINGREQ waiting; {}",
             runtime.rest_report()
         );
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
@@ -500,8 +509,59 @@ fn a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot(mode:
             .owner
             .exchange(releaser_session, InboundPacketId::new(7).unwrap())
             .map(|(_, phase)| phase);
-        // Only the effect capacity is returned.
+        assert_eq!(
+            runtime.deferred_inputs.len(),
+            1,
+            "{mode:?}: only the publication waits, for its slot; {}",
+            runtime.rest_report()
+        );
+        // The writer takes all held effects but one, and reports none.
+        struct TakeAllBut(usize);
+        impl EffectSink for TakeAllBut {
+            fn offer<'o>(
+                &mut self,
+                offer: mqttiumd_contract::effects::EffectOffer<'o>,
+            ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
+                if self.0 == 0 {
+                    return offer.refuse(SubmitBlock::QueueFull);
+                }
+                self.0 -= 1;
+                offer.submit_with(|effect: OwnedEffect| {
+                    assert!(
+                        matches!(
+                            effect.effect(),
+                            Effect::EmitFrame {
+                                frame: OutboundFrame::Pingresp,
+                                ..
+                            }
+                        ),
+                        "{effect:?}"
+                    );
+                    SubmitResult::Accepted
+                })
+            }
+        }
+        let held = runtime.owner.outbox().len();
+        let _ = runtime.owner.dispatch(&mut TakeAllBut(held - 1));
+        assert_eq!(runtime.owner.outbox().len(), 1, "{mode:?}");
+        // One effect is handed on, with no frame report: the release must
+        // be submitted.
         runtime.hold_effects = false;
+        runtime.dispatch().unwrap();
+        for _ in 0..4 {
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+        }
+        let submitted = runtime
+            .owner
+            .exchange(releaser_session, InboundPacketId::new(7).unwrap())
+            .map(|(_, phase)| phase);
+        assert_ne!(
+            submitted,
+            Some(ExchangePhase::ReleaseRequested),
+            "{mode:?}: one effect returned did not submit the release; {}",
+            runtime.rest_report()
+        );
         let frames = serve_frames(
             runtime,
             &mut [&mut releaser_client, &mut waiter_client],
