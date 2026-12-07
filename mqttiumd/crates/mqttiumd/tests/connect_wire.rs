@@ -1601,9 +1601,12 @@ fn silent_client_closed_after(keep_alive: u16) -> Duration {
         .stream
         .set_read_timeout(Some(Duration::from_secs(8)))
         .unwrap();
+    // The clock starts before the last packet is written: the broker counts
+    // from its reception of that packet, which is later, so the lower bound
+    // holds for a broker that closes exactly at one and a half Keep Alive.
+    let sent = std::time::Instant::now();
     client.send(&[0xc0, 0]);
     assert_eq!(client.read(), Read1::Packet(0xd0, vec![]), "a PINGRESP");
-    let sent = std::time::Instant::now();
     let mut rest = Vec::new();
     let end = loop {
         match client.read() {
