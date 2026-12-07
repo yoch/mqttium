@@ -19,7 +19,7 @@ use mqttiumd_contract::effects::{
 };
 use mqttiumd_contract::flat_map::{FlatMap, FlatSet, ScopedSeqMap};
 use mqttiumd_contract::ids::{
-    AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, DeliveryId, EffectId,
+    AccountId, ConnectionGeneration, InboundPacketId, ConnectionKey, DeadlineToken, DeliveryId, EffectId,
     LogicalDuration, LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId,
     PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
@@ -37,7 +37,7 @@ use mqttiumd_contract::session::{
     SessionAction, SessionChange, SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard,
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
-use mqttiumd_core::owner::{Owner, OwnerConfig};
+use mqttiumd_core::owner::{ExchangePhase, Owner, OwnerConfig};
 use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1309,6 +1309,15 @@ struct Runtime<'a> {
     /// How many deferred releases may be tried again, from the oldest; as
     /// `deferred_retries`, the first still refused stops them.
     release_retries: usize,
+    /// The releases a PUBREL of each connection started whose answer the
+    /// owner has not applied yet (`note_release`): the logical close of
+    /// that connection waits for their answers (`pop_closing_input`). The
+    /// release's `Persist` goes to the writer's ordinary lane and the
+    /// close's detach or end to its control lane, which the writer serves
+    /// first: only the answer proves the release committed. At most the
+    /// session's exchanges, eight, per connection; pruned at each new one
+    /// and dropped with the connection's last close input.
+    releasing: FlatMap<ConnectionGeneration, Vec<(SessionId, InboundPacketId)>>,
     /// Work pages refused for room (`Resource::PayloadBytes`) that no
     /// eviction could make fit, and the room (`Owner::work_page_room`) at
     /// the last refusal. They wait for a release, not for the next pass:
@@ -3924,6 +3933,46 @@ impl Runtime<'_> {
         self.deferred_releases.push_back(packet);
     }
 
+    /// A PUBREL of `connection` was applied: when it started the release of
+    /// its exchange (rather than being absorbed or answered at once), the
+    /// close of the connection waits for that release's answer.
+    fn note_release(&mut self, connection: ConnectionGeneration, packet_id: InboundPacketId) {
+        let owner = &self.owner;
+        let Some(session) = owner.session_for_connection(connection) else {
+            return;
+        };
+        let pending = |session: SessionId, packet_id: InboundPacketId| {
+            owner
+                .exchange(session, packet_id)
+                .is_some_and(|(_, phase)| phase == ExchangePhase::ReleasePending)
+        };
+        if !pending(session, packet_id) {
+            return;
+        }
+        let started = self.releasing.get_or_insert_default(connection);
+        started.retain(|(session, packet_id)| pending(*session, *packet_id));
+        if !started.contains(&(session, packet_id)) {
+            started.push((session, packet_id));
+        }
+    }
+
+    /// Whether a release a PUBREL of `generation` asks for is outstanding:
+    /// the PUBREL deferred, or the release it started not yet answered. The
+    /// logical close of the connection and the open of a session taking it
+    /// over wait for it.
+    fn release_outstanding(&self, generation: ConnectionGeneration) -> bool {
+        self.deferred_releases
+            .iter()
+            .any(|release| input_connection(release) == Some(generation))
+            || self.releasing.get(&generation).is_some_and(|started| {
+                started.iter().any(|(session, packet_id)| {
+                    self.owner
+                        .exchange(*session, *packet_id)
+                        .is_some_and(|(_, phase)| phase == ExchangePhase::ReleasePending)
+                })
+            })
+    }
+
     /// What deferred packets and releases wait for may be there: each kind
     /// is tried again from its oldest.
     fn retry_deferred(&mut self) {
@@ -4720,14 +4769,17 @@ impl Runtime<'_> {
             .all()
             .chain(self.ack_inputs.iter())
             .chain(self.deferred_inputs.iter())
-            .chain(self.deferred_releases.iter())
             .any(|older| input_connection(older) == Some(generation))
+            || self.release_outstanding(generation)
         {
             // Refused by the older input: a release of that input, or
             // its removal, lets the close be tried again.
             self.closing_inputs.refuse_back(input);
             None
         } else {
+            if matches!(input, Input::ConnectionClosed { .. }) {
+                self.releasing.remove(&generation);
+            }
             Some(input)
         }
     }
@@ -5185,6 +5237,7 @@ impl Runtime<'_> {
                 let mut is_receipt_collected = false;
                 let mut may_change_timers = false;
                 let mut fast_batch_step = false;
+                let mut stepped_release: Option<(ConnectionGeneration, InboundPacketId)> = None;
                 let mut zero_effect_step = false;
                 let has_outgoing_bindings = !self.outgoing_bindings.is_empty();
                 let has_timers = !self.timers.is_empty();
@@ -5197,9 +5250,10 @@ impl Runtime<'_> {
                             business = Some(*connection);
                             fast_batch_step = !matches!(qos, Qos::AtMostOnce);
                         }
-                        InboundPacket::Pubrel { .. } => {
+                        InboundPacket::Pubrel { packet_id } => {
                             fast_batch_step = true;
                             may_change_timers = has_timers;
+                            stepped_release = Some((*connection, *packet_id));
                         }
                         InboundPacket::Subscribe { .. } | InboundPacket::Unsubscribe { .. } => {
                             business = Some(*connection);
@@ -5736,6 +5790,9 @@ impl Runtime<'_> {
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
+                        if let Some((connection, packet_id)) = stepped_release {
+                            self.note_release(connection, packet_id);
+                        }
                         if let Some(effect) = page_effect {
                             self.dispose_page(effect);
                         }
@@ -7919,9 +7976,9 @@ impl Runtime<'_> {
             .filter(|(_, pending)| {
                 !pending.awaiting
                     && pending.retry_at <= now
-                    && pending
-                        .previous
-                        .is_none_or(|old| !self.peers.contains_key(&old))
+                    && pending.previous.is_none_or(|old| {
+                        !self.peers.contains_key(&old) && !self.release_outstanding(old)
+                    })
             })
             .take(LIFECYCLE_IN_FLIGHT)
             .map(|(id, _)| *id)
