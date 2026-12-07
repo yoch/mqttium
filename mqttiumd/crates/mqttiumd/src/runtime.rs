@@ -7377,11 +7377,21 @@ impl Runtime<'_> {
     fn discover_work(&mut self) {
         self.discover_work_at(crate::mono::now());
     }
+    /// Whether a read of the Will inventory is owed and the owner would
+    /// start it: not while a read or an admission of a Will is in flight
+    /// (`Owner::will_status`), whose answer moves the Wills on and asks
+    /// for the next read itself (`continue_will_discovery`). Asking
+    /// meanwhile is discarded, and its throttle would make the coordinator
+    /// pass every 100 ms for nothing until the answer.
+    fn will_discovery_startable(&self) -> bool {
+        let status = self.owner.will_status();
+        self.owner.will_discovery_owed() && !status.reading && !status.admission_pending
+    }
     fn discover_work_at(&mut self, now: Instant) {
         // A read of the Will inventory is asked for only while one is owed
         // (`will_discovery_owed`): an idle broker reads none.
         if now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
-            && self.owner.will_discovery_owed()
+            && self.will_discovery_startable()
             && self.control_room() != 0
             && !self
                 .control_inputs

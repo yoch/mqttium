@@ -172,10 +172,12 @@ impl Runtime<'_> {
     }
 
     /// When `discover_work_at` queues the Will inventory read owed: its
-    /// throttle after the last. Nothing while none is owed, while one is
-    /// queued, or while the control lane has no room.
+    /// throttle after the last. Nothing while none can start (none owed,
+    /// or a read or an admission of a Will in flight, which the owner
+    /// would answer with nothing), while one is queued, or while the
+    /// control lane has no room.
     fn will_discovery_due(&self) -> Option<Instant> {
-        if !self.owner.will_discovery_owed()
+        if !self.will_discovery_startable()
             || self.control_room() == 0
             || self
                 .control_inputs
@@ -359,7 +361,7 @@ impl Runtime<'_> {
             .iter()
             .chain(self.inputs.all())
             .any(|input| matches!(input, Input::DiscoverWills));
-        if self.owner.will_discovery_owed()
+        if self.will_discovery_startable()
             && !discovery_queued
             && crate::writer::CONTROL_QUEUE > control_taken
         {
