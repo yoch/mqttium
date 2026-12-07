@@ -229,7 +229,13 @@ impl PeerDeadlines {
     /// The earliest entry and its kind (tests).
     #[cfg(test)]
     pub(super) fn head(&self) -> Option<(Instant, PeerDeadline)> {
-        self.heap.peek().map(|Reverse((at, _, kind))| (*at, *kind))
+        self.first().map(|(at, _, kind)| (at, kind))
+    }
+
+    /// The earliest entry (tests).
+    #[cfg(test)]
+    pub(super) fn first(&self) -> Option<(Instant, ConnectionGeneration, PeerDeadline)> {
+        self.heap.peek().map(|Reverse(entry)| *entry)
     }
 
     #[cfg(test)]
@@ -314,7 +320,8 @@ impl PeerDeadlines {
     /// Revalidates the entries at or before `now` without firing any: an
     /// entry still due stays, so that the wait after the pass is zero; the
     /// others go back at their instant or are dropped. Afterwards the
-    /// earliest entry is later than `now` or due.
+    /// earliest entry is due, or later than `now` and exact
+    /// (`settle_head`).
     pub(super) fn prune(
         &mut self,
         now: Instant,
@@ -327,10 +334,42 @@ impl PeerDeadlines {
             self.revalidated = Some(now);
         }
         self.discard_closed(peers);
-        if self.earliest().is_none_or(|at| at > now) {
+        if self.earliest().is_some_and(|at| at <= now) {
+            self.revalidate(now, peers, started, credit_progress, None);
+        }
+        self.settle_head(peers, started, credit_progress);
+    }
+
+    /// Moves the earliest entry to the instant its deadline has now, until
+    /// the earliest is exact: activity since it was armed (a packet heard,
+    /// a visit that found the connection active, a credit returned) moved
+    /// its deadline later, and the wait after the pass would otherwise end
+    /// at the old instant only to find nothing due. An entry no longer owed
+    /// is dropped. One deadline computed per pass when the head is exact;
+    /// an entry moved here is not moved again when it is popped.
+    fn settle_head(&mut self, peers: &mut PeerTable, started: Instant, credit_progress: Instant) {
+        #[cfg(test)]
+        if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation {
             return;
         }
-        self.revalidate(now, peers, started, credit_progress, None);
+        while let Some(&Reverse((at, generation, kind))) = self.heap.peek() {
+            let Some(peer) = peers.get_mut(&generation) else {
+                self.heap.pop();
+                peers.dead_entries = peers.dead_entries.saturating_sub(1);
+                continue;
+            };
+            match deadline_of(peer, kind, started, credit_progress) {
+                Some(actual) if actual <= at => break,
+                Some(actual) => {
+                    self.heap.pop();
+                    self.push(actual, generation, kind);
+                }
+                None => {
+                    self.heap.pop();
+                    peer.armed &= !kind.bit();
+                }
+            }
+        }
     }
 
     /// Drops the entries of removed connections from the head of the
