@@ -20,7 +20,7 @@ use mqttiumd_store_api::DurableState;
 use crate::{
     FORMAT, Fault, Meta, OpenError, StoragePolicy, WriterLease, cause_code, exchange_blob,
     inbound_phase_code, insert_operation, obligation_phase_code, qos_code, schema, security,
-    session_state_code, sessions, u64_blob, write_meta, writer_lock_path,
+    session_state_code, sessions, u64_blob, write_meta,
 };
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -29,12 +29,6 @@ fn sibling_temp_path(path: &Path) -> PathBuf {
     let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".snapshot.{}.{seq}.tmp", std::process::id()));
-    PathBuf::from(name)
-}
-
-fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
     PathBuf::from(name)
 }
 
@@ -125,7 +119,7 @@ pub fn prepare_state_image(
     policy: Option<&StoragePolicy>,
     lease: &WriterLease,
 ) -> Result<PathBuf, OpenError> {
-    if lease.lock_path() != writer_lock_path(path) {
+    if !lease.holds(path) {
         return Err(OpenError::WriterAlive);
     }
     let expected = security::version(policy);
@@ -159,13 +153,15 @@ pub fn prepare_state_image(
 /// Removes any stale WAL/SHM sidecars of `path` before an image replaces
 /// it, so that no reader or next opener sees a mismatched WAL header.
 /// The caller presents the exclusive `WriterLease` of `path`: a lease of
-/// another path is refused before anything is removed.
+/// another store (another file name, or the same name in another
+/// directory, however `path` spells it) is refused before anything is
+/// removed. The sidecars are unlinked in the directory the lease was taken
+/// in, reached through the lease, not through `path`.
 pub fn remove_state_sidecars(path: &Path, lease: &WriterLease) -> Result<(), OpenError> {
-    if lease.lock_path() != writer_lock_path(path) {
+    if !lease.holds(path) {
         return Err(OpenError::WriterAlive);
     }
-    remove_if_exists(&sidecar_path(path, "-wal"))
-        .and_then(|()| remove_if_exists(&sidecar_path(path, "-shm")))
+    remove_if_exists(&lease.entry("-wal")?).and_then(|()| remove_if_exists(&lease.entry("-shm")?))
 }
 
 fn write_snapshot_file(
@@ -456,6 +452,12 @@ fn fault_to_open(fault: Fault) -> OpenError {
 mod tests {
     use super::*;
     use crate::{SqliteStore, acquire_writer_lock};
+
+    fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
     use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
     use mqttiumd_contract::ids::StoreIncarnation;
     use mqttiumd_store_api::Limits;
