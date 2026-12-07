@@ -195,10 +195,7 @@ where
 {
     move |release| {
         release.released();
-        let first = lane
-            .try_recv()
-            .ok()
-            .expect("the lane holds the first request");
+        let first = lane.try_recv().expect("the lane holds the first request");
         let limit = Instant::now() + WOKEN_WITHIN * 4;
         while !lane.ready_to_receive() && Instant::now() < limit && !release.over() {
             thread::sleep(Duration::from_millis(1));
@@ -429,7 +426,7 @@ fn close_cause(directory: &Path, generation: ConnectionGeneration) -> Option<Str
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .find(|event| {
             event["kind"] == "connection_closed"
-                && event["connection"] == generation.get().to_string()
+                && event["connection"].as_str() == Some(generation.get().to_string().as_str())
         })
         .map(|event| {
             event["details"]["code"]
@@ -597,5 +594,248 @@ fn a_successor_the_store_does_not_answer_ends_at_its_connect_deadline() {
             let _ = writer.try_send(request);
         }
         runtime.writer.threaded_mut().control_sender = writer;
+    });
+}
+
+/// The writer answering a route operation. A publisher's QoS 1 admission
+/// touches the routes; the test withholds it from the writer in the
+/// business lane, where the coordinator has submitted it. A session that
+/// ends with its connection (expiry on disconnect) is closed meanwhile:
+/// its close conflicts with a route operation in flight and is refused,
+/// standing in the box. The release: the withheld requests go to the
+/// writer, whose answer to the admission ends the route operation. The
+/// close must then complete (the session is gone) and the PUBACK arrive.
+#[test]
+fn the_writer_answering_a_route_operation_releases_a_session_close() {
+    with_runtime(128, |runtime, _| {
+        let (publisher, mut publisher_client) =
+            connected(runtime, b"route-publisher", SessionExpiry::Never);
+        let (leaving, _leaving_client) =
+            connected(runtime, b"route-leaving", SessionExpiry::OnDisconnect);
+        until(runtime, |r| {
+            r.frames.is_empty() && r.lifecycle_inflight.is_empty()
+        });
+        let requests = crate::wake::Wake::new();
+        let ((held, lane), _control) =
+            crate::writer::owner_request_lanes(crate::writer::QUEUE, 1, &requests, &runtime.wake);
+        let original = std::mem::replace(&mut runtime.writer.threaded_mut().sender, held);
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b'r', 0, 1, 0, b'v'])
+            .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !lane.ready_to_receive() {
+            assert!(Instant::now() < deadline, "the admission was not submitted");
+            super::business_room::round(runtime, Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.close(leaving, "test_lost").unwrap();
+        let ending = |r: &Runtime<'_>| {
+            r.owner.outbox().pending().any(|effect| {
+                matches!(effect.effect(), Effect::Persist { command }
+                    if matches!(command.recipe.get(), Recipe::SessionLifecycle(_)))
+            })
+        };
+        let writer = original.clone();
+        let mut seen = Vec::new();
+        released_from_a_wait(
+            runtime,
+            "route operation",
+            QUIET,
+            ending,
+            move |release| {
+                release.released();
+                while !release.over() {
+                    while let Ok(mut request) = lane.try_recv() {
+                        loop {
+                            match writer.try_send(request) {
+                                Ok(()) => break,
+                                Err(TrySendError::Full(back)) => {
+                                    request = back;
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(TrySendError::Disconnected(_)) => return,
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            },
+            |r| {
+                !r.sessions.contains_key(&b"route-leaving"[..])
+                    && arrived(&mut publisher_client, &mut seen, 0x40, 1)
+            },
+        );
+        runtime.writer.threaded_mut().sender = original;
+    });
+}
+
+/// The writer's control lane, replaced by one a thread forwards to the
+/// writer, except the lifecycle requests (the session opens' `Persist`)
+/// while `hold` is set: those wait unanswered until it is cleared.
+struct HeldLifecycle {
+    original: crate::wake::Signalled<ControlRequest>,
+    hold: Arc<AtomicBool>,
+    over: Arc<AtomicBool>,
+    forwarder: Option<thread::JoinHandle<()>>,
+}
+
+impl HeldLifecycle {
+    fn on(runtime: &mut Runtime<'_>) -> Self {
+        let requests = crate::wake::Wake::new();
+        let (_business, (lane_tx, lane)) = crate::writer::owner_request_lanes(
+            1,
+            crate::writer::CONTROL_QUEUE,
+            &requests,
+            &runtime.wake,
+        );
+        let original =
+            std::mem::replace(&mut runtime.writer.threaded_mut().control_sender, lane_tx);
+        let (hold, over) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let forwarder = {
+            let (writer, hold, over) = (original.clone(), hold.clone(), over.clone());
+            thread::spawn(move || {
+                let mut held = Vec::new();
+                while !over.load(Ordering::SeqCst) {
+                    while let Ok(request) = lane.try_recv() {
+                        if matches!(request, ControlRequest::Lifecycle(..)) {
+                            held.push(request);
+                        } else {
+                            let _ = writer.try_send(request);
+                        }
+                    }
+                    if !hold.load(Ordering::SeqCst) {
+                        for request in held.drain(..) {
+                            let _ = writer.try_send(request);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        Self {
+            original,
+            hold,
+            over,
+            forwarder: Some(forwarder),
+        }
+    }
+
+    fn release(&self) {
+        self.hold.store(false, Ordering::SeqCst);
+    }
+
+    fn restore(mut self, runtime: &mut Runtime<'_>) {
+        self.release();
+        thread::sleep(Duration::from_millis(20));
+        self.over.store(true, Ordering::SeqCst);
+        if let Some(forwarder) = self.forwarder.take() {
+            forwarder.join().unwrap();
+        }
+        runtime.writer.threaded_mut().control_sender = self.original.clone();
+    }
+}
+
+/// A timer firing. A session open arms its resolution deadline
+/// (`OPEN_RESOLUTION_DELAY`, 1 s) and the coordinator's timers are
+/// limited to one. The first client's open, its answer withheld, keeps
+/// that place; the second client's open finds its own deadline refused,
+/// standing at the head of the box. Without the periodic pass, a wait
+/// with that refusal standing ends at the first deadline's instant with
+/// no signal, and its firing must let the refused deadline be armed soon
+/// after. Then the withheld answers go and both clients get their
+/// CONNACK.
+#[test]
+fn a_timer_firing_releases_the_timer_limit() {
+    with_runtime(128, |runtime, _| {
+        let _untick = Untick::on();
+        runtime.limits.timers = 1;
+        let lifecycle = HeldLifecycle::on(runtime);
+        let mut clients = Vec::new();
+        let mut first = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for client_id in [&b"timer-first"[..], b"timer-second"] {
+            let (generation, client) = peer(runtime);
+            let connect = codec::Connect {
+                keep_alive: 0,
+                ..connect_packet(client_id)
+            };
+            runtime.connect(generation, connect).unwrap();
+            clients.push((client, Vec::new()));
+            if first.is_none() {
+                while runtime.timers.is_empty() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the first open armed no deadline"
+                    );
+                    super::business_room::round(runtime, Instant::now());
+                    thread::sleep(Duration::from_millis(1));
+                }
+                first = runtime
+                    .timers
+                    .iter()
+                    .next()
+                    .map(|(token, at)| (*token, *at));
+            }
+        }
+        let (token, fires) = first.unwrap();
+        let standing = |r: &Runtime<'_>| {
+            r.timers.len() == 1
+                && r.timers.contains_key(&token)
+                && r.owner
+                    .outbox()
+                    .pending()
+                    .any(|effect| matches!(effect.effect(), Effect::ArmDeadline { .. }))
+        };
+        let armed = |r: &Runtime<'_>| r.timers.keys().any(|other| *other != token);
+        let (mut waits, mut stood, mut ran_out_at_fire) = (0, false, false);
+        while !armed(runtime) {
+            let now = Instant::now();
+            assert!(
+                now < fires + Duration::from_secs(2),
+                "the refused deadline was not armed; {}",
+                runtime.rest_report()
+            );
+            let before = runtime.progress;
+            runtime.turn_at(now).unwrap();
+            if armed(runtime) {
+                break;
+            }
+            let idle = runtime.progress == before;
+            if let Some(until) = runtime.after_pass(idle, true, now).wait_until() {
+                waits += 1;
+                let standing_now = standing(runtime);
+                stood |= standing_now;
+                let signalled = runtime
+                    .wake
+                    .wait_until(Some(until.unwrap_or(fires + Duration::from_secs(2))));
+                ran_out_at_fire |= standing_now && until == Some(fires) && !signalled;
+            }
+        }
+        let late = fires.elapsed();
+        assert!(stood, "the second open's deadline was never refused");
+        assert!(
+            ran_out_at_fire,
+            "no wait with the refusal standing ran out at the timer's instant"
+        );
+        assert!(
+            late < Duration::from_millis(500),
+            "armed {late:?} after the first deadline fired"
+        );
+        assert!(waits < 30, "{waits} waits");
+        lifecycle.release();
+        let (connected, end) = super::page_admission::served(runtime, PATIENCE, |_| {
+            clients
+                .iter_mut()
+                .all(|(client, seen)| arrived(client, seen, 0x20, 1))
+        });
+        assert!(
+            connected,
+            "a CONNACK is missing ({end:?}); {}",
+            runtime.rest_report()
+        );
+        lifecycle.restore(runtime);
     });
 }
