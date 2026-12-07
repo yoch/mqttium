@@ -1292,6 +1292,21 @@ struct Runtime<'a> {
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
     deferred_by_conn: FlatMap<ConnectionGeneration, usize>,
+    /// The PUBRELs the core handed back for want of capacity (room for
+    /// their answer, effect slots, a result or receipt slot). Each releases
+    /// an exchange, whose slot a deferred publication may wait for: they
+    /// wait here, apart from `deferred_inputs`, and are retried on every
+    /// release of their own (`release_retries`), never behind a publication.
+    /// One per connection and packet identifier, the core having refused
+    /// each for an exchange awaiting its release (a repetition is absorbed,
+    /// as the core absorbs one while its release is pending): a connection
+    /// has at most its Receive Maximum (`receiving::MAXIMUM`) here, within
+    /// the ordinary places it is given (`Limits::ordinary_inputs`). A close
+    /// of their connection waits for them (`pop_closing_input`).
+    deferred_releases: VecDeque<Input>,
+    /// How many deferred releases may be tried again, from the oldest; as
+    /// `deferred_retries`, the first still refused stops them.
+    release_retries: usize,
     /// Work pages refused for room (`Resource::PayloadBytes`) that no
     /// eviction could make fit, and the room (`Owner::work_page_room`) at
     /// the last refusal. They wait for a release, not for the next pass:
@@ -2045,6 +2060,7 @@ impl Runtime<'_> {
             && self.message_expiry_input.is_none()
             && self.deferred_retries == 0
             && self.deferred_inputs.is_empty()
+            && self.deferred_releases.is_empty()
             && self.pending_work.is_empty()
             && self.will_connects.is_empty()
             && !self.stale_frames_dirty
@@ -2112,6 +2128,7 @@ impl Runtime<'_> {
             + self.expiry_inputs.untried()
             + usize::from(self.message_expiry_input.is_some() && !self.message_expiry_refused)
             + self.deferred_retries.min(self.deferred_inputs.len())
+            + self.release_retries.min(self.deferred_releases.len())
     }
 
     /// Every input of the core's lanes, tried or not.
@@ -2195,7 +2212,7 @@ impl Runtime<'_> {
         self.closing_inputs.forget_refusals();
         self.terminal_inputs.forget_refusals();
         self.expiry_inputs.forget_refusals();
-        self.deferred_retries = self.deferred_inputs.len();
+        self.retry_deferred();
         self.releases.resource("business answer disposed")
     }
 
@@ -2797,12 +2814,13 @@ impl Runtime<'_> {
     /// `settled` say: `None` when nothing is left.
     fn remainder(&self) -> Option<Blocked> {
         let queued = self.queued_inputs();
+        let deferred = self.deferred_inputs.len() + self.deferred_releases.len();
         if let Some(resource) = self.last_refusal
-            && queued + self.deferred_inputs.len() != 0
+            && queued + deferred != 0
         {
             return Some(Blocked::Core(resource));
         }
-        if queued != 0 || !self.deferred_inputs.is_empty() {
+        if queued != 0 || deferred != 0 {
             return Some(Blocked::Inputs);
         }
         if self.writer.replies_queued() {
@@ -3292,7 +3310,7 @@ impl Runtime<'_> {
             })
             .collect();
         format!(
-            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} expiry={:?} message_expiry={:?} deferred={:?} retries={} pending_work={:?} parked_pages={} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} untried={} end={:?} tick={:?} peers=[{}]",
+            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} expiry={:?} message_expiry={:?} deferred={:?} retries={} releases={:?} release_retries={} pending_work={:?} parked_pages={} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} untried={} end={:?} tick={:?} peers=[{}]",
             self.inputs,
             self.ack_inputs,
             self.control_inputs,
@@ -3302,6 +3320,8 @@ impl Runtime<'_> {
             self.message_expiry_input,
             self.deferred_inputs,
             self.deferred_retries,
+            self.deferred_releases,
+            self.release_retries,
             self.pending_work,
             self.parked_pages.len(),
             self.owner.outbox().len(),
@@ -3669,8 +3689,15 @@ impl Runtime<'_> {
         expiry_budget: &mut usize,
         expiry_turn: &mut bool,
     ) -> Option<Input> {
-        // A wake serves the oldest packet that waits, ahead of everything
-        // else and without moving the others.
+        // A wake serves the oldest release that waits, then the oldest
+        // packet, ahead of everything else and without moving the others.
+        if self.release_retries > 0 {
+            self.release_retries -= 1;
+            if let Some(release) = self.deferred_releases.pop_front() {
+                *from_retry = true;
+                return Some(release);
+            }
+        }
         if self.deferred_retries > 0 {
             self.deferred_retries -= 1;
             if !self.deferred_inputs.is_empty() {
@@ -3832,6 +3859,15 @@ impl Runtime<'_> {
     /// retried head goes back to the head, and the retries stop: what is
     /// behind it waits for the same thing or for its turn.
     fn defer(&mut self, packet: Input, retried: bool) {
+        if let Input::Packet {
+            connection,
+            packet: InboundPacket::Pubrel { packet_id },
+            ..
+        } = &packet
+        {
+            let (connection, packet_id) = (*connection, *packet_id);
+            return self.defer_release(packet, connection, packet_id, retried);
+        }
         if retried {
             self.deferred_retries = 0;
             self.push_deferred_front(packet);
@@ -3839,10 +3875,60 @@ impl Runtime<'_> {
             self.push_deferred_back(packet);
         }
     }
+    /// A PUBREL handed back waits with the releases (`deferred_releases`):
+    /// one the retry served goes back to their head and stops the retries
+    /// (all wait for the same releases); a repetition of one that waits is
+    /// absorbed.
+    #[cold]
+    fn defer_release(
+        &mut self,
+        packet: Input,
+        connection: ConnectionGeneration,
+        packet_id: mqttiumd_contract::ids::InboundPacketId,
+        retried: bool,
+    ) {
+        if retried {
+            self.release_retries = 0;
+            self.deferred_releases.push_front(packet);
+            return;
+        }
+        let mut waiting = 0;
+        for queued in &self.deferred_releases {
+            if let Input::Packet {
+                connection: queued_connection,
+                packet: InboundPacket::Pubrel { packet_id: queued_id },
+                ..
+            } = queued
+                && *queued_connection == connection
+            {
+                if *queued_id == packet_id {
+                    return;
+                }
+                waiting += 1;
+            }
+        }
+        // Each waits for an exchange of its connection's session awaiting
+        // its release, and a session has at most the Receive Maximum the
+        // broker announces of them.
+        debug_assert!(
+            waiting < crate::receiving::MAXIMUM,
+            "a connection's deferred releases beyond its Receive Maximum"
+        );
+        self.deferred_releases.push_back(packet);
+    }
+
+    /// What deferred packets and releases wait for may be there: each kind
+    /// is tried again from its oldest.
+    fn retry_deferred(&mut self) {
+        self.deferred_retries = self.deferred_inputs.len();
+        self.release_retries = self.deferred_releases.len();
+    }
+
     fn ordinary_room(&self) -> usize {
         ordinary_room(
             &self.inputs,
             self.deferred_inputs.len()
+                + self.deferred_releases.len()
                 + self.will_connects.len()
                 + self.ack_inputs.len()
                 + self.aside_ordinary(),
@@ -4149,6 +4235,8 @@ impl Runtime<'_> {
                 }
             }
             self.retain_deferred(|input| input_connection(input) != Some(generation));
+            self.deferred_releases
+                .retain(|input| input_connection(input) != Some(generation));
             self.outgoing_bindings
                 .retain(|(connection, _), _| connection.generation != generation);
             peer.io.close();
@@ -4215,6 +4303,7 @@ impl Runtime<'_> {
                 && self.inputs.total() == 0
                 && self.ack_inputs.is_empty()
                 && self.deferred_inputs.is_empty()
+                && self.deferred_releases.is_empty()
                 && self.control_inputs.is_empty()
                 && self.clock_checkpoint.is_none()
                 && self.expiry_inputs.is_empty()
@@ -4623,6 +4712,7 @@ impl Runtime<'_> {
             .all()
             .chain(self.ack_inputs.iter())
             .chain(self.deferred_inputs.iter())
+            .chain(self.deferred_releases.iter())
             .any(|older| input_connection(older) == Some(generation))
         {
             // Refused by the older input: a release of that input, or
@@ -4783,7 +4873,8 @@ impl Runtime<'_> {
             && self.terminal_inputs.is_empty()
             && self.expiry_inputs.is_empty()
             && self.message_expiry_input.is_none()
-            && self.deferred_retries.min(self.deferred_inputs.len()) == 0)
+            && self.deferred_retries.min(self.deferred_inputs.len()) == 0
+            && self.release_retries.min(self.deferred_releases.len()) == 0)
         {
             clock_read = true;
             self.refresh_message_clock()?;
@@ -4817,7 +4908,8 @@ impl Runtime<'_> {
             + terminal_budget
             + expiry_budget
             + usize::from(self.message_expiry_input.is_some())
-            + self.deferred_retries)
+            + self.deferred_retries
+            + self.release_retries)
             .min(self.limits.drain_steps);
         let mut steps_taken = 0usize;
         let mut outbox_len_at_dispatch = self.owner.outbox().len();
@@ -4841,6 +4933,7 @@ impl Runtime<'_> {
                 // steps in place: every check below borrows it there.
                 let mut from_retry = false;
                 let mut input_slot = if self.deferred_retries == 0
+                    && self.release_retries == 0
                     && self.control_inputs.is_empty()
                     && self.closing_inputs.is_empty()
                     && self.terminal_inputs.is_empty()
@@ -5542,6 +5635,7 @@ impl Runtime<'_> {
                         terminal_inputs: &mut self.terminal_inputs,
                         terminal_effects: &mut self.terminal_effects,
                         ordinary_reserved: self.deferred_inputs.len()
+                            + self.deferred_releases.len()
                             + self.will_connects.len()
                             + self.ack_inputs.len()
                             + aside,
@@ -5708,7 +5802,7 @@ impl Runtime<'_> {
                             // only a step that returned something grants one.
                             // Control packets can still pass while a durable
                             // routing mutation remains unresolved.
-                            self.deferred_retries = self.deferred_inputs.len();
+                            self.retry_deferred();
                         }
                     }
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
@@ -5833,7 +5927,7 @@ impl Runtime<'_> {
                     if inline_accepted != 0 {
                         self.progress = self.progress.wrapping_add(1);
                         if std::mem::take(&mut self.effects_awaited) {
-                            self.deferred_retries = self.deferred_inputs.len();
+                            self.retry_deferred();
                         }
                     }
                     if let Some(error) = inline_error {
@@ -5927,7 +6021,8 @@ impl Runtime<'_> {
                 + self.control_inputs.len()
                 + self.closing_inputs.len().min(self.limits.pass_facts)
                 + self.terminal_inputs.len().min(self.limits.pass_facts)
-                + self.deferred_retries;
+                + self.deferred_retries
+                + self.release_retries;
             if extra == 0 || steps_taken >= self.limits.drain_steps {
                 break;
             }
@@ -5956,6 +6051,9 @@ impl Runtime<'_> {
         }
         if self.deferred_inputs.is_empty() {
             self.deferred_inputs.clear();
+        }
+        if self.deferred_releases.is_empty() {
+            self.deferred_releases.clear();
         }
         self.schedule_maintenance();
         let deferred = self.owner.will_status().deferred;
@@ -6454,14 +6552,15 @@ impl Runtime<'_> {
             }
             // A PUBREL whose `ReleaseInbound` finds no room for its answer
             // (`Owner::set_reply_room`) waits for a business answer's
-            // disposition, which takes the deferred packets up again
+            // disposition, which takes the deferred releases up again
             // (`reply_room_returned`): it waits outside the ordinary lane,
-            // which holds those answers. A PUBREL commutes with every
-            // packet of its connection but the PUBLISH of its own
-            // identifier (`Peer::overtakes_deferred`), which its client may
-            // send only after the PUBCOMP this PUBREL waits to produce; a
-            // copy of it comes only on a later connection, once this one's
-            // deferred packets are gone.
+            // which holds those answers, and apart from the deferred
+            // packets (`defer_release`), where a publication waiting for
+            // the exchange slot this PUBREL frees would stop it. A PUBREL
+            // commutes with every packet of its connection but the PUBLISH
+            // of its own identifier (`Peer::overtakes_deferred`), which its
+            // client may send only after the PUBCOMP this PUBREL waits to
+            // produce; a copy of it comes only on a later connection.
             packet @ Input::Packet {
                 packet: InboundPacket::Pubrel { .. },
                 ..
@@ -6705,6 +6804,7 @@ impl Runtime<'_> {
             terminal_inputs: &mut self.terminal_inputs,
             terminal_effects: &mut self.terminal_effects,
             ordinary_reserved: self.deferred_inputs.len()
+                + self.deferred_releases.len()
                 + self.will_connects.len()
                 + self.ack_inputs.len()
                 + aside,
@@ -6781,7 +6881,7 @@ impl Runtime<'_> {
             if std::mem::take(&mut self.effects_awaited) {
                 // The packets that found the box full are tried again, the
                 // oldest first.
-                self.deferred_retries = self.deferred_inputs.len();
+                self.retry_deferred();
             }
         }
         if let Some(error) = error {
