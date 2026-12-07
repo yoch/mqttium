@@ -1,0 +1,199 @@
+//! The writer's answers are read under the writer-input budget
+//! (`Runtime::writer_results`): with inputs queued, a pass reads at most
+//! `WRITER_INPUTS` less the answers already queued as inputs. Without the
+//! 20 ms tick, an answer the budget left unread would have no signal of
+//! its own: the writer rang the coordinator's `Wake` when it answered, and
+//! the pass that consumed that wake did not read it. What forbids it is
+//! the accounting of admission: an ordinary business request or a Will
+//! read is emitted only when the answers queued and those it waits for fit
+//! (`Sink::writer_reply_room`), the reads of stored work own a reserved
+//! share (`page_quota`, prepaid by page permits), and lifecycle and
+//! control answers enter a lane of their own. So the answers queued plus
+//! every answer still owed by the writer never exceed the budget, and a
+//! full budget leaves no place charged to an unread ordinary answer.
+//!
+//! Each case runs on the threaded writer and on the direct store, served
+//! as the product's loop serves it, without the tick, the inequality
+//! checked after every pass.
+use super::external_release::{QUIET, released_from_a_wait};
+use super::page_admission::{Writers, publications, received, subscriber, with_writers};
+use super::will_barrier_quiet::quiet_passes;
+use super::*;
+
+/// The writer-input accounting after a pass: the answers queued as
+/// inputs plus those the writer still owes (business requests and Will
+/// read in flight, reads of stored work at the writer) fit the budget;
+/// the ordinary answers fit beside the whole page share; and the page
+/// share holds every page queued, parked or still read. Returns the
+/// answers queued (pages, others).
+fn budget_holds(runtime: &Runtime<'_>, what: &str) -> (usize, usize) {
+    let queued = runtime.writer_input_count();
+    let pages = runtime
+        .inputs
+        .all()
+        .filter(|input| matches!(input, Input::WorkPage { .. }))
+        .count();
+    let will = usize::from(runtime.will_reads.is_some());
+    let owed = runtime.inflight.len() + will + runtime.work_reads.len();
+    let share = page_quota(runtime.limits.in_flight);
+    let state = || {
+        format!(
+            "{what}: {queued} answers queued ({pages} pages), {} business requests and {will} Will read in flight, {} reads at the writer, {} pages parked, page share {share}; {}",
+            runtime.inflight.len(),
+            runtime.work_reads.len(),
+            runtime.parked_pages.len(),
+            runtime.rest_report()
+        )
+    };
+    assert!(queued + owed <= WRITER_INPUTS, "{}", state());
+    assert!(
+        queued - pages + runtime.inflight.len() + will + share <= WRITER_INPUTS,
+        "{}",
+        state()
+    );
+    assert!(
+        pages + runtime.parked_pages.len() + runtime.work_reads.len() <= share,
+        "{}",
+        state()
+    );
+    (pages, queued - pages)
+}
+
+/// The publications of each publisher of the case: within the
+/// broker's Receive Maximum, unacknowledged.
+const PUBLICATIONS: u8 = 6;
+
+/// Two subscribers of `b` (the payload cache holds eight bytes, so their
+/// deliveries are read as pages of stored work) and two publishers; a pinger
+/// whose output the test holds takes the only frame the coordinator may
+/// have in flight, and the effect box is lowered to sixteen places.
+/// Six QoS 1 publications of each publisher are then received: their PUBACKs and
+/// deliveries wait in the box for a frame, the box fills, and the
+/// business answers of the writer behind it are refused and stay queued
+/// as inputs, or the packets behind them wait for the box. The coordinator must then wait quietly (no wait for an
+/// instant already reached, a few passes in two seconds, the earlier wake
+/// of the writer consumed); the transport's completion, once the pinger's
+/// output is released, must wake it, and every PUBACK and delivery must
+/// arrive. The accounting holds after every pass; in the course of the
+/// run business answers are seen queued and pages charged.
+fn answers_behind_a_full_box(writers: Writers) {
+    with_writers(writers, 8, 4, |runtime| {
+        let mut subscribers: Vec<_> = [&b"budget-s1"[..], b"budget-s2"]
+            .into_iter()
+            .map(|id| {
+                let (generation, client) = subscriber(runtime, id, 64, SessionExpiry::Never, b'b');
+                (generation, client, Vec::new())
+            })
+            .collect();
+        let mut publishers: Vec<_> = [&b"budget-publisher-1"[..], b"budget-publisher-2"]
+            .into_iter()
+            .map(|id| {
+                let (generation, client) = subscriber(runtime, id, 8, SessionExpiry::Never, b'p');
+                (generation, client, Vec::new())
+            })
+            .collect();
+        let (pinger, mut pinger_client) =
+            subscriber(runtime, b"budget-pinger", 8, SessionExpiry::Never, b'q');
+        until(runtime, |r| r.frames.is_empty());
+        let renewed = runtime.owner.renew_box(
+            &mut runtime._authority,
+            NonZeroUsize::new(16).unwrap(),
+            NonZeroU32::new(65_536).unwrap(),
+        );
+        assert!(renewed.is_ok(), "{writers:?}: {renewed:?}");
+        runtime.limits.frames = 1;
+        let output = runtime.peers[&pinger].io.wire_pause();
+        output.hold_output(true);
+        runtime.packet(pinger, 0xc0, Vec::new()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.frames.len() != 1 {
+            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+            super::external_release::round(runtime, Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        for (publisher, _, _) in &publishers {
+            for id in 1..=PUBLICATIONS {
+                runtime
+                    .packet(*publisher, 0x32, vec![0, 1, b'b', 0, id, 0, b'9'])
+                    .unwrap();
+            }
+        }
+        let what = format!("{writers:?}");
+        let seen = std::cell::Cell::new((0, 0));
+        // Pages charged (queued, parked or at the writer), answers queued.
+        let observe = |r: &Runtime<'_>| {
+            let (pages, others) = budget_holds(r, &what);
+            let charged = pages + r.parked_pages.len() + r.work_reads.len();
+            let (most_pages, most_others) = seen.get();
+            seen.set((most_pages.max(charged), most_others.max(others)));
+            others
+        };
+        // Behind the held frame, answers of the writer or packets wait.
+        let standing = |r: &Runtime<'_>| {
+            let queued = observe(r);
+            r.frames.len() == 1 && (queued > 0 || !r.deferred_inputs.is_empty())
+        };
+        // The refusal reached, then the wait it leaves measured.
+        let (reached, end) =
+            super::page_admission::served(runtime, Duration::from_secs(5), |r| standing(r));
+        assert!(
+            reached,
+            "{what}: no business answer queued behind the full box, {end:?}; {}",
+            runtime.rest_report()
+        );
+        let quiet = quiet_passes(runtime, &what, Duration::from_secs(2), standing);
+        assert!(
+            quiet.spins == 0 && quiet.ticked == 0 && quiet.passes <= 20,
+            "{what}: the coordinator does not wait quietly with the box full: {quiet:?}"
+        );
+        released_from_a_wait(
+            runtime,
+            &what,
+            QUIET,
+            standing,
+            move |release| {
+                release.released();
+                output.hold_output(false);
+            },
+            |r| {
+                observe(r);
+                for (_, client, frames) in &mut publishers {
+                    frames.extend(received(client));
+                }
+                for (generation, client, frames) in &mut subscribers {
+                    for (kind, body) in received(client) {
+                        if kind & 0xf6 == 0x32 {
+                            r.packet(*generation, 0x40, body[3..5].to_vec()).unwrap();
+                        }
+                        frames.push((kind, body));
+                    }
+                }
+                publishers.iter().all(|(_, _, frames)| {
+                    frames.iter().filter(|(kind, _)| *kind == 0x40).count()
+                        == usize::from(PUBLICATIONS)
+                }) && subscribers.iter().all(|(_, _, frames)| {
+                    publications(frames, b'9') == 2 * usize::from(PUBLICATIONS)
+                })
+            },
+        );
+        assert!(
+            !received(&mut pinger_client).is_empty(),
+            "{what}: no PINGRESP"
+        );
+        assert!(
+            seen.get().0 > 0 && seen.get().1 > 0,
+            "{what}: no page was charged or no business answer queued: {:?}",
+            seen.get()
+        );
+    });
+}
+
+#[test]
+fn threaded_answers_behind_a_full_box_respect_the_writer_budget() {
+    answers_behind_a_full_box(Writers::Threaded);
+}
+
+#[test]
+fn direct_answers_behind_a_full_box_respect_the_writer_budget() {
+    answers_behind_a_full_box(Writers::Direct);
+}

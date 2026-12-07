@@ -11444,3 +11444,5 @@ mod unemitted_refusal;
 mod will_barrier_quiet;
 #[path = "runtime_tests/will_barrier_wake.rs"]
 mod will_barrier_wake;
+#[path = "runtime_tests/writer_budget.rs"]
+mod writer_budget;
