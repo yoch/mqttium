@@ -80,14 +80,26 @@ fn a_release_behind_a_discarded_copy_at_the_seal(mode: Mode, repeat: bool) {
         until_gone(runtime, a, "the transport closed");
         runtime.hold_effects = false;
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !detached(directory, session) && Instant::now() < deadline {
+        // The detach goes to the writer's control lane, served first: the
+        // admission of 9 may commit after it.
+        let settled = |directory: &Path| {
+            detached(directory, session)
+                && (repeat
+                    || inspect(directory)
+                        .inbound
+                        .contains_key(&(session, packet_id)))
+        };
+        while !settled(directory) && Instant::now() < deadline {
             round(runtime, Instant::now());
             thread::sleep(Duration::from_millis(1));
         }
         let report = runtime.rest_report();
         runtime.force_result_slots = None;
         assert!(detached(directory, session), "{label}: no detach; {report}");
-        let record = inspect(directory).inbound.get(&(session, packet_id)).cloned();
+        let record = inspect(directory)
+            .inbound
+            .get(&(session, packet_id))
+            .cloned();
         if repeat {
             assert_eq!(
                 record, None,

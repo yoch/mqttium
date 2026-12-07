@@ -964,8 +964,10 @@ struct ClosingGeneration {
     /// of it is ever deferred once sealed.
     undisposed_inputs: u32,
     /// The packet identifiers of fresh publications of it that were
-    /// discarded, sealed: a later PUBREL of one is discarded too.
-    suppressed_pubrels: BTreeSet<mqttiumd_contract::ids::InboundPacketId>,
+    /// discarded, sealed, each with the ingress order of the earliest one:
+    /// a PUBREL of one received after it is discarded too, one received
+    /// before it is not, whenever either is taken.
+    suppressed_pubrels: BTreeMap<mqttiumd_contract::ids::InboundPacketId, u64>,
     /// Its session open was outstanding at the seal and is not yet
     /// resolved: its commit queues its closing facts then.
     opening: bool,
@@ -985,6 +987,29 @@ impl ClosingGeneration {
             && self
                 .session
                 .is_none_or(|session| !owner.releases_unresolved(session))
+    }
+
+    /// A fresh publication of `packet_id`, received at `ingress_order`,
+    /// is discarded: a later PUBREL of its identifier goes with it.
+    fn suppress(&mut self, packet_id: mqttiumd_contract::ids::InboundPacketId, ingress_order: u64) {
+        let earliest = self
+            .suppressed_pubrels
+            .entry(packet_id)
+            .or_insert(ingress_order);
+        *earliest = (*earliest).min(ingress_order);
+    }
+
+    /// Whether a PUBREL of `packet_id` received at `ingress_order` follows
+    /// a discarded fresh publication of its identifier: in ingress order,
+    /// whatever the order in which the lanes give them.
+    fn suppresses(
+        &self,
+        packet_id: mqttiumd_contract::ids::InboundPacketId,
+        ingress_order: u64,
+    ) -> bool {
+        self.suppressed_pubrels
+            .get(&packet_id)
+            .is_some_and(|discarded| *discarded < ingress_order)
     }
 }
 
@@ -4061,18 +4086,17 @@ impl Runtime<'_> {
     }
 
     /// Whether a publication of `packet_id` on `session` is fresh: no
-    /// exchange of it awaits its PUBREL (a duplicate of one is not).
+    /// exchange of it is owed a PUBREL (`Owner::awaits_release`). A
+    /// duplicate of one awaiting its PUBREL is not, nor one whose PUBREC,
+    /// sent once, is held again behind earlier answers (a held repeat: the
+    /// client may already release it); one whose first PUBREC is not out
+    /// is.
     fn fresh_publication(
         &self,
         session: Option<SessionId>,
         packet_id: mqttiumd_contract::ids::InboundPacketId,
     ) -> bool {
-        !session.is_some_and(|session| {
-            matches!(
-                self.owner.exchange(session, packet_id),
-                Some((_, mqttiumd_core::owner::ExchangePhase::AwaitPubrel))
-            )
-        })
+        !session.is_some_and(|session| self.owner.awaits_release(session, packet_id))
     }
 
     /// Seals `generation` (I1): its deferred inputs leave `deferred_inputs`
@@ -4107,16 +4131,18 @@ impl Runtime<'_> {
                                 packet_id: Some(id),
                                 ..
                             },
+                        ingress_order,
                         ..
                     } => {
                         if self.fresh_publication(closing.session, *id) {
-                            closing.suppressed_pubrels.insert(*id);
+                            closing.suppress(*id, *ingress_order);
                         }
                     }
                     Input::Packet {
                         packet: InboundPacket::Pubrel { packet_id },
+                        ingress_order,
                         ..
-                    } if !closing.suppressed_pubrels.contains(packet_id)
+                    } if !closing.suppresses(*packet_id, *ingress_order)
                         && closing.session.is_some_and(|session| {
                             self.owner.exchange(session, *packet_id).is_some()
                         }) =>
@@ -4155,8 +4181,9 @@ impl Runtime<'_> {
             input,
             Input::Packet {
                 packet: InboundPacket::Pubrel { packet_id },
+                ingress_order,
                 ..
-            } if closing.suppressed_pubrels.contains(packet_id)
+            } if closing.suppresses(*packet_id, *ingress_order)
         );
         if closing.undisposed_inputs == 0 || discarded {
             self.closing_inputs.forget_refusals();
@@ -4566,7 +4593,7 @@ impl Runtime<'_> {
                 session: peer.session,
                 close_intent: opening.or(peer.session.map(|_| intent)),
                 undisposed_inputs: 0,
-                suppressed_pubrels: BTreeSet::new(),
+                suppressed_pubrels: BTreeMap::new(),
                 opening: opening.is_some(),
             };
             if let Some(session) = peer.session
@@ -6906,7 +6933,12 @@ impl Runtime<'_> {
             && let Some(generation) = input_connection(&input)
             && let Some(closing) = self.closing_generations.get(&generation)
         {
-            if let Input::Packet { packet, .. } = &input {
+            if let Input::Packet {
+                packet,
+                ingress_order,
+                ..
+            } = &input
+            {
                 if let InboundPacket::Publish {
                     packet_id: Some(id),
                     ..
@@ -6916,8 +6948,7 @@ impl Runtime<'_> {
                     self.closing_generations
                         .get_mut(&generation)
                         .expect("sealed")
-                        .suppressed_pubrels
-                        .insert(*id);
+                        .suppress(*id, *ingress_order);
                 }
                 if from_retry {
                     self.deferred_retries = self.deferred_inputs.len();
