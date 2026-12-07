@@ -383,6 +383,15 @@ rules on one point are an overlap: there is no implicit priority. No rule on
 a point is a hole: an error in a `complete` registry, a listed note in a
 `seed` one. A seed registry cannot support a PASS.
 
+A rule describes the effects the step emits for the exchange its event
+addresses. An answer held for the reception order of its connection
+(record 0050) is not an effect of the step that holds it; the held answer
+of another exchange that a step releases beside its own effects belongs to
+that exchange, though the step needs room for it (guard dimensions
+`answer_order` and `effect_capacity` of the catalogue). Coverage is
+structural: that one rule covers a point does not establish that the owner
+behaves as the rule says from every pre-state that maps to that point.
+
 Coverage is a product of dimensions, so it is sized before it is
 enumerated. A cell may have at most 4 096 guard points and a registry
 262 144 over all its cells; the sizes are computed with checked arithmetic
@@ -748,3 +757,4 @@ Evidence stays bound to the digest it names.
 | 2026-12-07 | this row's commit | `92c2a4652d82916a2386b01d5bdbe9e5319568be1a0fa37102529fb65c829792` | `6447136890f1ae073f88ce7642b188cff62eb1c725ce70a44d6acef28eb3a764` | Record 0074, as amended: value `collision` of the guard dimension `publish_gate`, which precedes `held`; a row `inbound_qos2.<state>.publish.collision` in each inbound state, CLOSE at Absent and unreachable elsewhere; the `.publish.held` rows take precedence over every other PUBLISH row but the collision (`p1.catalog.json`, `p1.transitions.json`) | Every reception and result that names the old digest |
 | 2026-12-07 | this row's commit | `6447136890f1ae073f88ce7642b188cff62eb1c725ce70a44d6acef28eb3a764` | `004cfdb6d74fd7d815baaebcb148396b8658993d5f7ee31bedfd10d7a0408a5b` | Record 0074, as amended: guard dimension `terminal_answer` (awaited, retained) of ReleaseResult; at ReleasePending the rows of a current, answered, consistent result scoped to `awaited`, a repeated refusal or late unknown answer on a release that retains its fenced refusal absorbed with an empty effect set (`.release_pending.release_result.retained`), a consistent commit of it unreachable (`.release_pending.committed.retained`) (`p1.catalog.json`, `p1.transitions.json`) | Every reception and result that names the old digest |
 | 2026-12-07 | this row's commit | `004cfdb6d74fd7d815baaebcb148396b8658993d5f7ee31bedfd10d7a0408a5b` | `129f983550e0d70a2a6e0b40fd5017a2bae10f11d6d46c581d69e1aeccdf2b70` | Record 0074, as amended: guard dimension `answer_order` (first, preceded) of PublishQos2, whose meaning states that a rule describes the effects a step emits for the exchange its event addresses; `effect_capacity: sufficient` includes the room for a held answer of another exchange the step releases; at AwaitPubrel the repeat's PUBREC held for reception order (`.await_pubrel.publish.replay_held`, an empty effect set) and `.replay` and `.defer` scoped to `first`; at AdmissionPending the repeat rows scoped to `sufficient` and `.admission_pending.publish.defer` added (`p1.catalog.json`, `p1.transitions.json`) | Every reception and result that names the old digest |
+| 2026-12-07 | this row's commit | `129f983550e0d70a2a6e0b40fd5017a2bae10f11d6d46c581d69e1aeccdf2b70` | `dbfc69be9f11dd00ba3a166bf6ed711d7ef89425b3f975c5ec948c7f617bb77c` | Regeneration of the requirement register (`tools/build_corpus.py`): record 0074 with its third amendment of 7 December 2026 (an identifier collision before the guard every PUBLISH meets, a retained fenced refusal, whose effects a row describes) | Every reception and result that names the old digest |

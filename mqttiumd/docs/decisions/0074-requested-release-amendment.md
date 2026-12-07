@@ -224,3 +224,52 @@ ledger of `contracts/README.md`.
 The core witnesses are in `crates/mqttiumd-core/src/owner/registry_guards.rs`,
 the contract tests in `crates/mqttiumd-lab/tests/contracts.rs`, and four
 more mutants in `tests/mutants/release-requested/`.
+
+## Amendment of 7 December 2026 (third): one guard point, two owner behaviours
+
+A third reading found three points of the amended rows where one guard
+point covered two behaviours of the owner, so the row it selected could
+predict the wrong effect. The core is unchanged; the registry is corrected
+in place, each change with one row in the digest ledger of
+`contracts/README.md`.
+
+- **An identifier collision precedes the guard every PUBLISH meets.** A
+  PUBLISH that carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE
+  waiting for its result on the same connection closes the connection
+  before that guard is examined; the registry put it under `held`, whose
+  row defers and forbids the close. `publish_gate` gains the value
+  `collision`, which precedes `held`. Each inbound state has a row
+  `.publish.collision`: CLOSE at Absent, unreachable elsewhere, since a
+  SUBSCRIBE or UNSUBSCRIBE reusing the identifier of an exchange closes the
+  connection and, while one is pending, no PUBLISH of its identifier
+  creates an exchange.
+- **A release that retains its fenced refusal is not one awaiting its
+  first answer.** The first fenced refusal arms the deadline of the
+  reissue; a second one is the same point of the previous guards, but the
+  owner judges it as a late answer of a finished operation, absorbs it and
+  keeps the original deadline. ReleaseResult gains the guard dimension
+  `terminal_answer` (awaited, retained). The ReleasePending rows of a
+  current, answered, consistent result apply to `awaited`; with `retained`
+  a repeated refusal, whatever its reason, or a late unknown answer is
+  absorbed with an empty effect set (`.release_result.retained`), and a
+  consistent commit is unreachable (`.committed.retained`).
+- **Whose effects a row describes.** A rule describes the effects the step
+  emits for the exchange its event addresses. An answer held for the
+  reception order of its connection (record 0050) is not an effect of the
+  step that holds it; the held answer of another exchange that a step
+  releases beside its own effects belongs to that exchange, but the box
+  must hold it, so `effect_capacity: sufficient` includes its room.
+  PublishQos2 gains the guard dimension `answer_order` (first, preceded).
+  At AwaitPubrel a repeat preceded by an unanswered publication holds its
+  PUBREC, whatever the capacity (`.publish.replay_held`). At
+  AdmissionPending a repeat that would release another exchange's held
+  answer without room for it is handed back (`.publish.defer`).
+
+These three corrections close the rows the amendments changed and their
+direct neighbours. Mismatches known between the registry and the code
+beyond them, in the cells Absent and AdmissionPending and in the machine
+`release_continuation` among others, are left to a separate audit of the
+registry against the code. The core witnesses are in
+`crates/mqttiumd-core/src/owner/registry_fidelity.rs`, the contract tests in
+`crates/mqttiumd-lab/tests/contracts.rs`, and five more mutants in
+`tests/mutants/release-requested/`.
