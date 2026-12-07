@@ -90,6 +90,24 @@ pub enum Incoming {
 
 pub type FrameObservation = Result<MessageTime, TimeError>;
 
+/// The capacity a connection's queues keep when idle (incoming packets,
+/// write receipts, outgoing frames): one element, what one exchange (a
+/// PINGREQ, its PINGRESP and that write's receipt) puts in each. A queue
+/// above it is shrunk once its connection is idle
+/// (`Connection::queues_grown`); one at it is not, so that a ping
+/// allocates nothing and arms no shrink.
+pub const IDLE_QUEUE_CAPACITY: usize = 1;
+
+/// Queues `item`, giving a queue that holds no backing array one of
+/// `IDLE_QUEUE_CAPACITY` elements, not the four `push_back` would.
+#[inline]
+fn push_kept<T>(queue: &mut VecDeque<T>, item: T) {
+    if queue.capacity() == 0 {
+        queue.reserve_exact(IDLE_QUEUE_CAPACITY);
+    }
+    queue.push_back(item);
+}
+
 /// Inline byte buffer for small MQTT control frames, incoming bodies, and
 /// PUBLISH headers (PUBACK = 4 B, PUBREC/PUBREL/PUBCOMP = 4 B, PINGRESP = 2 B,
 /// CONNACK = 24 B, short PUBLISH headers <= 30 B). Choosing 30 keeps
@@ -556,7 +574,7 @@ impl OutgoingState {
         if seal && frame.bytes.first() == Some(&0xe0) {
             self.accepting_frames = false;
         }
-        self.queue.push_back(frame);
+        push_kept(&mut self.queue, frame);
     }
 }
 
@@ -1015,6 +1033,9 @@ pub(super) struct ConnCore {
     /// the frames taken report their write.
     coordinator_waiter: AtomicBool,
     activity: AtomicBool,
+    /// A queue's backing array is above `IDLE_QUEUE_CAPACITY`: set by
+    /// the producer that grew it, cleared by the shrink that releases it.
+    grown: AtomicBool,
     in_pending: AtomicBool,
     // Slots held by the coordinator until it consumes or returns the batch.
     incoming_borrowed: AtomicU8,
@@ -1452,6 +1473,7 @@ impl ConnCore {
             outgoing_waiter: AtomicBool::new(false),
             coordinator_waiter: AtomicBool::new(false),
             activity: AtomicBool::new(initial_activity),
+            grown: AtomicBool::new(false),
             in_pending: AtomicBool::new(false),
             incoming_borrowed: AtomicU8::new(0),
             written_pending: AtomicBool::new(false),
@@ -1847,6 +1869,7 @@ impl ConnCore {
             .correlation
             .map(|(effect, _)| crate::model_trace::effect(effect));
         state.enqueue(frame);
+        self.note_capacity(state.queue.capacity());
         // The planted defect of the trace check of `MDisconnectQueue`
         // (`mut-no-seal`): admission stays open after a DISCONNECT.
         #[cfg(test)]
@@ -1933,6 +1956,7 @@ impl ConnCore {
             return Err(SendError(frame));
         }
         state.enqueue(frame);
+        self.note_capacity(state.queue.capacity());
         self.outgoing_pending.store(true, Ordering::Release);
         drop(state);
         self.changed.notify_all();
@@ -2069,7 +2093,8 @@ impl ConnCore {
                 return Err("input_consumer_closed");
             }
             if self.incoming_room(&state) > 0 {
-                state.incoming.push_back(value);
+                push_kept(&mut state.incoming, value);
+                self.note_capacity(state.incoming.capacity());
                 self.in_pending.store(true, Ordering::Release);
                 drop(state);
                 #[cfg(test)]
@@ -2222,9 +2247,13 @@ impl ConnCore {
                         .sync(format!("rd:{}", state.sections))
                     });
                 }
+                if state.incoming.capacity() == 0 {
+                    state.incoming.reserve_exact(take);
+                }
                 for item in batch.drain(cursor..cursor + take) {
                     state.incoming.push_back(item);
                 }
+                self.note_capacity(state.incoming.capacity());
                 reactor::note_read(take);
                 self.in_pending.store(true, Ordering::Release);
                 drop(state);
@@ -2357,7 +2386,8 @@ impl ConnCore {
                         }
                         #[cfg(feature = "model-trace")]
                         published.push(receipt_entry(&w));
-                        state.written.push_back(w);
+                        push_kept(&mut state.written, w);
+                        self.note_capacity(state.written.capacity());
                         pushed_written = true;
                     }
                     Report::Progress(p) => {
@@ -2640,26 +2670,51 @@ impl ConnCore {
         }
     }
 
-    /// Reclaims empty queue backing arrays on idle connections without
-    /// allocating or contending with active traffic. Returns the bytes of
-    /// backing array released.
+    /// Records that a producer left a queue with `capacity`: above the
+    /// idle capacity, the connection's queues are shrunk once it is idle.
+    #[inline]
+    fn note_capacity(&self, capacity: usize) {
+        if capacity > IDLE_QUEUE_CAPACITY && !self.grown.load(Ordering::Relaxed) {
+            self.grown.store(true, Ordering::Release);
+        }
+    }
+
+    /// Reclaims the empty queue backing arrays above the idle capacity on
+    /// idle connections without allocating or contending with active
+    /// traffic. Returns the bytes of backing array released. A queue left
+    /// above its idle capacity (not empty, or its lock held) keeps the
+    /// connection marked grown; a producer that grows one meanwhile marks
+    /// it again.
     pub(super) fn shrink_idle_queues(&self) -> usize {
         fn bytes<T>(queue: &VecDeque<T>) -> usize {
             queue.capacity() * std::mem::size_of::<T>()
         }
+        fn above<T>(queue: &VecDeque<T>) -> bool {
+            queue.capacity() > IDLE_QUEUE_CAPACITY
+        }
+        self.grown.store(false, Ordering::Release);
         let mut released = 0;
+        let mut left = false;
         if !self.in_pending.load(Ordering::Acquire)
             && !self.written_pending.load(Ordering::Acquire)
             && !self.progress_pending.load(Ordering::Acquire)
             && let Ok(mut state) = self.to_core.try_lock()
         {
-            if state.incoming.is_empty() && state.incoming.capacity() > 0 {
-                released += bytes(&state.incoming);
-                state.incoming = VecDeque::new();
+            if above(&state.incoming) {
+                if state.incoming.is_empty() {
+                    released += bytes(&state.incoming);
+                    state.incoming = VecDeque::new();
+                } else {
+                    left = true;
+                }
             }
-            if state.written.is_empty() && state.written.capacity() > 0 {
-                released += bytes(&state.written);
-                state.written = VecDeque::new();
+            if above(&state.written) {
+                if state.written.is_empty() {
+                    released += bytes(&state.written);
+                    state.written = VecDeque::new();
+                } else {
+                    left = true;
+                }
             }
             if let Some(progress) = state
                 .wire_progress
@@ -2669,13 +2724,23 @@ impl ConnCore {
                 released += bytes(progress);
                 state.wire_progress = None;
             }
+        } else {
+            left = true;
         }
-        if let Ok(mut out) = self.outgoing.try_lock()
-            && out.queue.is_empty()
-            && out.queue.capacity() > 0
-        {
-            released += bytes(&out.queue);
-            out.queue = VecDeque::new();
+        match self.outgoing.try_lock() {
+            Ok(mut out) if above(&out.queue) => {
+                if out.queue.is_empty() {
+                    released += bytes(&out.queue);
+                    out.queue = VecDeque::new();
+                } else {
+                    left = true;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => left = true,
+        }
+        if left {
+            self.grown.store(true, Ordering::Release);
         }
         released
     }
@@ -2916,7 +2981,8 @@ impl ConnCore {
                             }
                             #[cfg(feature = "model-trace")]
                             published.push(receipt_entry(&w));
-                            state.written.push_back(w);
+                            push_kept(&mut state.written, w);
+                            self.note_capacity(state.written.capacity());
                         }
                         Report::Progress(p) => {
                             let len = state.wire_progress.as_deref().map_or(0, VecDeque::len);
@@ -4014,11 +4080,18 @@ impl Connection {
         }
     }
 
-    /// Releases the backing arrays of the empty queues; returns their
-    /// bytes.
+    /// Releases the backing arrays of the empty queues above their idle
+    /// capacity; returns their bytes.
     #[inline]
     pub fn shrink_idle_queues(&self) -> usize {
         self.core.shrink_idle_queues()
+    }
+
+    /// Whether a queue of this connection grew above its idle capacity
+    /// since its last shrink: only then is a shrink owed.
+    #[inline]
+    pub fn queues_grown(&self) -> bool {
+        self.core.grown.load(Ordering::Acquire)
     }
 
     /// Re-arms the activity flag when the core could not drain a lane fully

@@ -72,6 +72,17 @@ fn established(
     (generation, socket)
 }
 
+/// Gives `generation` something its idle shrink releases (an empty
+/// receive window), as an active visit after it lists it, and arms its
+/// deadlines.
+fn owe_idle_shrink(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
+    let peer = runtime.peers.get_mut(&generation).unwrap();
+    peer.receiving_mut();
+    peer.shrink_listed = true;
+    runtime.pending_peers.insert(generation);
+    runtime.settle_peer_deadlines(crate::mono::now());
+}
+
 /// Makes `generation` wait with a publication whose window is held by a
 /// frame whose write is not reported, since `since`. `full`: the window
 /// refuses it.
@@ -686,6 +697,7 @@ fn the_oracle_rejects_a_missing_keep_alive_masked_or_past() {
     with_runtime(128, |runtime, _| {
         set_planted(Planted::NoKeepAlive);
         let (generation, _socket) = established(runtime, b"no-keep-alive", 1);
+        owe_idle_shrink(runtime, generation);
         set_planted(Planted::None);
         let now = crate::mono::now();
         let held = entries_of(runtime, generation);
@@ -865,6 +877,7 @@ fn a_credit_wait_cleared_by_another_visit_keeps_the_idle_shrink() {
         let (first, first_socket) = established(runtime, b"clears-first", 0);
         let (waiter, _waiter_socket) = established(runtime, b"clears-waiter", 0);
         assert!(first < waiter, "the visits run in generation order");
+        owe_idle_shrink(runtime, waiter);
         // The waiter waits for a credit; its idle shrink entry lapses.
         let peer = runtime.peers.get_mut(&waiter).unwrap();
         assert!(peer.shrink_listed, "the waiter was never active");
