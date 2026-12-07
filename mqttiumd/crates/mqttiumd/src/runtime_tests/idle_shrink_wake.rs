@@ -1,7 +1,8 @@
 //! The idle shrink of a connection's queues (`PeerDeadline::IdleShrink`)
-//! wakes the coordinator once, at the instant it is due: 200 ms after the
-//! last visit that found the connection active, and only when a queue
-//! grew beyond its idle capacity.
+//! wakes the coordinator at the instant it is due, 200 ms after the last
+//! visit that found the connection active, and only when a queue grew
+//! beyond its idle capacity; when that visit moved it within its cell of
+//! `SETTLE_GRID`, also once at the earlier instant (`idle_shrink_grid`).
 //!
 //! Driven on the real runtime with its coordinator's clock frozen
 //! (`mono::Frozen`): a client sends a burst of PINGREQs, the visit that
