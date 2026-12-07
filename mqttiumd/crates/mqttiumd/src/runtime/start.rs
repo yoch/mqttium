@@ -1722,6 +1722,10 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(test)]
         hold_will_page: false,
         #[cfg(test)]
+        hold_barrier_of: None,
+        #[cfg(test)]
+        held_barrier: None,
+        #[cfg(test)]
         force_result_slots: None,
         #[cfg(test)]
         force_work_capacity: None,

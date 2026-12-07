@@ -322,6 +322,10 @@ fn with_runtime_at(
         #[cfg(test)]
         hold_will_page: false,
         #[cfg(test)]
+        hold_barrier_of: None,
+        #[cfg(test)]
+        held_barrier: None,
+        #[cfg(test)]
         force_result_slots: None,
         #[cfg(test)]
         force_work_capacity: None,
@@ -10976,6 +10980,10 @@ fn direct_runtime<'a>(
         #[cfg(test)]
         hold_will_page: false,
         #[cfg(test)]
+        hold_barrier_of: None,
+        #[cfg(test)]
+        held_barrier: None,
+        #[cfg(test)]
         force_result_slots: None,
         #[cfg(test)]
         force_work_capacity: None,
@@ -11396,6 +11404,10 @@ mod peer_deadlines;
 mod per_pass;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
+#[path = "runtime_tests/closing_record.rs"]
+mod closing_record;
+#[path = "runtime_tests/release_close.rs"]
+mod release_close;
 #[path = "runtime_tests/release_held.rs"]
 mod release_held;
 #[path = "runtime_tests/release_path.rs"]

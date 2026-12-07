@@ -1,0 +1,271 @@
+//! The closing record of a connection generation: from the loss of its
+//! transport to its logical retirement, the generation keeps the session
+//! it was opened on and stays its Client Identifier's incumbent, whatever
+//! the owner did to its binding; nothing of it waits deferred; and a
+//! successor of the same Client Identifier opens only once its release is
+//! resolved.
+use super::business_room::{Mode, round};
+use super::release_close::{
+    connack, detached, inspect, no_reply_room, record, releases_committed, requested, until_gone,
+    with_store,
+};
+use super::release_path::{
+    at_pubrec, hold_the_last_reply_place, release_the_room, serve_for, serve_frames,
+};
+use super::*;
+
+/// Where the incumbent is when its successor connects.
+#[derive(Clone, Copy, Debug)]
+enum Incumbent {
+    /// Still in the peer table, already unbound from its session by the
+    /// owner's protocol close, whose close effect is not yet dispatched.
+    Unbound,
+    /// Its transport closed, its close not yet settled.
+    Sealed,
+}
+
+/// Whether `generation` has an input in a lane or deferred.
+fn holds_inputs(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
+    runtime
+        .inputs
+        .all()
+        .chain(runtime.ack_inputs.iter())
+        .chain(runtime.deferred_inputs.iter())
+        .any(|input| input_connection(input) == Some(generation))
+}
+
+/// Serves the runtime for 300 ms while the incumbent's release is held:
+/// the successor's Will barrier is never sent and its retry never due,
+/// the successor has no CONNACK, the incumbent's session is neither
+/// detached nor ended, and the coordinator reaches a wait.
+fn successor_held(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    session: SessionId,
+    successor: ConnectionGeneration,
+    client: &mut TcpStream,
+    label: &str,
+) {
+    let mut frames = Vec::new();
+    let mut barrier_sent = false;
+    let mut barrier_due = 0;
+    let until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < until {
+        round(runtime, Instant::now());
+        barrier_sent |= runtime
+            .will_connects
+            .get(&successor)
+            .is_none_or(|pending| pending.awaiting);
+        let now = Instant::now();
+        barrier_due += usize::from(
+            runtime
+                .scalar_due_of(super::super::scalar_deadlines::Scalar::WillBarrier, now)
+                .is_some_and(|at| at <= now),
+        );
+        frames.extend(super::page_admission::received(client));
+        thread::sleep(Duration::from_millis(1));
+    }
+    let report = runtime.rest_report();
+    assert!(
+        !barrier_sent,
+        "{label}: the successor's barrier was sent; {report}"
+    );
+    assert!(
+        connack(&frames).is_none(),
+        "{label}: the successor opened: {frames:?}; {report}"
+    );
+    assert_eq!(barrier_due, 0, "{label}: the barrier's retry was due");
+    assert!(
+        inspect(directory).sessions.contains_key(&session) && !detached(directory, session),
+        "{label}: the incumbent's session was closed before its release; {report}"
+    );
+    assert_eq!(requested(runtime), 1, "{label}: {report}");
+    super::settled_wait::passes_until_wait(runtime);
+}
+
+/// Structural witness 1, part A: a protocol close unbinds the incumbent
+/// from its session in the owner before its transport is gone. A's
+/// exchange 7 is at PUBREC; its PUBREL is recorded for want of reply
+/// room; its PUBLISH of 7 then is a protocol error, which unbinds A. B
+/// connects with A's Client Identifier while A is unbound but still in
+/// the peer table (`Unbound`), or after A's transport closed (`Sealed`).
+/// While the room is held, B's barrier is neither sent nor due, B has no
+/// CONNACK and A's session is not detached. Once the room returns, the
+/// release commits, then B opens the session with Session Present.
+fn a_successor_waits_for_an_unbound_incumbent(mode: Mode, incumbent: Incumbent) {
+    with_store(mode, 128, |runtime, directory| {
+        let label = format!("{mode:?}, {incumbent:?}");
+        let _clients = hold_the_last_reply_place(runtime, mode);
+        let (a, _a_client, session) =
+            at_pubrec(runtime, mode, b"unbound-incumbent", SessionExpiry::Never);
+        no_reply_room(runtime, mode);
+        runtime.packet(a, 0x62, vec![0, 7]).unwrap();
+        for _ in 0..4 {
+            round(runtime, Instant::now());
+        }
+        assert_eq!(requested(runtime), 1, "{label}: {}", runtime.rest_report());
+        match incumbent {
+            Incumbent::Unbound => {
+                // The protocol error is applied; its close effect stays in
+                // the core's box: A is unbound, its transport open.
+                runtime.hold_effects = true;
+                runtime.packet(a, 0x3c, publish_body(7)).unwrap();
+                runtime.drain_inputs().unwrap();
+                assert_eq!(
+                    runtime.owner.connection_of(session),
+                    None,
+                    "{label}: the protocol error unbinds A; {}",
+                    runtime.rest_report()
+                );
+                assert!(runtime.peers.contains_key(&a), "{label}: A is gone");
+            }
+            Incumbent::Sealed => {
+                runtime.packet(a, 0x3c, publish_body(7)).unwrap();
+                until_gone(runtime, a, "the protocol error closed the transport");
+                assert_eq!(runtime.owner.connection_of(session), None, "{label}");
+            }
+        }
+        let (b, mut b_client) = peer(runtime);
+        runtime
+            .connect(b, connect_packet(b"unbound-incumbent"))
+            .unwrap();
+        runtime.hold_effects = false;
+        successor_held(runtime, directory, session, b, &mut b_client, &label);
+        assert!(!runtime.peers.contains_key(&a), "{label}: A still open");
+        release_the_room(runtime);
+        let frames = serve_frames(
+            runtime,
+            &mut [&mut b_client],
+            Duration::from_secs(5),
+            |frames| connack(&frames[0]).is_some(),
+        );
+        assert_eq!(
+            connack(&frames[0]).map(|body| body[..2].to_vec()),
+            Some(vec![1, 0]),
+            "{label}: B resumes the session: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        assert_eq!(record(directory, session), None, "{label}");
+        assert_eq!(releases_committed(directory), 1, "{label}");
+    });
+}
+
+#[test]
+fn direct_a_successor_waits_for_an_incumbent_unbound_before_its_close() {
+    a_successor_waits_for_an_unbound_incumbent(Mode::Direct, Incumbent::Unbound);
+}
+
+#[test]
+fn threaded_a_successor_waits_for_an_incumbent_unbound_before_its_close() {
+    a_successor_waits_for_an_unbound_incumbent(Mode::Threaded, Incumbent::Unbound);
+}
+
+#[test]
+fn direct_a_successor_waits_for_an_unbound_incumbent_whose_transport_closed() {
+    a_successor_waits_for_an_unbound_incumbent(Mode::Direct, Incumbent::Sealed);
+}
+
+#[test]
+fn threaded_a_successor_waits_for_an_unbound_incumbent_whose_transport_closed() {
+    a_successor_waits_for_an_unbound_incumbent(Mode::Threaded, Incumbent::Sealed);
+}
+
+/// Structural witness 2: a sealed generation never has a deferred input.
+/// One exchange slot, which A's exchange 7 holds at PUBREC; no reply room.
+/// A's queued inputs, not yet stepped when its transport is lost:
+///
+/// - `fresh`: a new QoS 2 PUBLISH of 2 (it needs the slot), the PUBREL of
+///   2 behind it, then the PUBREL of 7;
+/// - mirror: the PUBLISH of 7 again (a duplicate of the exchange at
+///   PUBREC, which the core is made to refuse), then the PUBREL of 7.
+///
+/// After the close, nothing of A waits in a lane or deferred; the PUBREL
+/// of 7 is recorded (the duplicate PUBLISH does not suppress it), exchange
+/// 2 never exists, and B, connecting with A's Client Identifier, opens
+/// with Session Present once the room returns, the release committed.
+fn a_sealed_generation_never_defers(mode: Mode, fresh: bool) {
+    with_store(mode, 1, |runtime, directory| {
+        let label = format!("{mode:?}, fresh {fresh}");
+        let _clients = hold_the_last_reply_place(runtime, mode);
+        let (a, _a_client, session) =
+            at_pubrec(runtime, mode, b"sealed-cutoff", SessionExpiry::Never);
+        no_reply_room(runtime, mode);
+        if fresh {
+            runtime.packet(a, 0x34, publish_body(2)).unwrap();
+            runtime.packet(a, 0x62, vec![0, 2]).unwrap();
+        } else {
+            runtime.force_result_slots = Some(|input: &Input| {
+                matches!(
+                    input,
+                    Input::Packet {
+                        packet: InboundPacket::Publish { packet_id: Some(id), .. },
+                        ..
+                    } if id.get() == 7
+                )
+            });
+            runtime.packet(a, 0x3c, publish_body(7)).unwrap();
+        }
+        runtime.packet(a, 0x62, vec![0, 7]).unwrap();
+        runtime.close(a, "transport_error").unwrap();
+        assert!(!runtime.peers.contains_key(&a), "{label}: A sealed at once");
+        serve_for(runtime, Duration::from_millis(100));
+        let report = runtime.rest_report();
+        assert!(
+            !holds_inputs(runtime, a),
+            "{label}: an input of the sealed generation waits; {report}"
+        );
+        assert_eq!(requested(runtime), 1, "{label}: {report}");
+        runtime.force_result_slots = None;
+        let (b, mut b_client) = peer(runtime);
+        runtime.connect(b, connect_packet(b"sealed-cutoff")).unwrap();
+        successor_held(runtime, directory, session, b, &mut b_client, &label);
+        release_the_room(runtime);
+        let frames = serve_frames(
+            runtime,
+            &mut [&mut b_client],
+            Duration::from_secs(5),
+            |frames| connack(&frames[0]).is_some(),
+        );
+        assert_eq!(
+            connack(&frames[0]).map(|body| body[..2].to_vec()),
+            Some(vec![1, 0]),
+            "{label}: B resumes the session: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        assert_eq!(record(directory, session), None, "{label}");
+        assert!(
+            !inspect(directory)
+                .inbound
+                .contains_key(&(session, InboundPacketId::new(2).unwrap())),
+            "{label}: exchange 2 exists"
+        );
+        assert_eq!(
+            runtime
+                .owner
+                .exchange(session, InboundPacketId::new(2).unwrap()),
+            None,
+            "{label}"
+        );
+        assert_eq!(releases_committed(directory), 1, "{label}");
+    });
+}
+
+#[test]
+fn direct_a_sealed_generation_never_defers_a_fresh_publication() {
+    a_sealed_generation_never_defers(Mode::Direct, true);
+}
+
+#[test]
+fn threaded_a_sealed_generation_never_defers_a_fresh_publication() {
+    a_sealed_generation_never_defers(Mode::Threaded, true);
+}
+
+#[test]
+fn direct_a_sealed_generation_never_defers_a_duplicate_publication() {
+    a_sealed_generation_never_defers(Mode::Direct, false);
+}
+
+#[test]
+fn threaded_a_sealed_generation_never_defers_a_duplicate_publication() {
+    a_sealed_generation_never_defers(Mode::Threaded, false);
+}

@@ -9,83 +9,13 @@
 use super::business_room::{Mode, round, with_exchanges};
 use super::release_path::{
     at_pubrec, has, hold_the_last_reply_place, release_the_room,
-    release_the_room_holding_the_release, serve_for, serve_frames,
+    release_the_room_holding_the_release, serve_frames, serve_for,
+};
+use super::release_close::{
+    at_await_pubrel, connack, detached, no_reply_room, record, requested, until_gone, with_store,
 };
 use super::*;
-use mqttiumd_contract::effects::InboundPhase;
 use mqttiumd_contract::outcome::RejectReason;
-
-/// The requested releases of the owner: PUBRELs it recorded and has not
-/// submitted.
-fn requested(runtime: &Runtime<'_>) -> usize {
-    runtime.owner.releases_requested()
-}
-
-/// Runs `test` on `mode`'s writer over a durable store with `max_exchanges`
-/// exchange slots, with the directory of that store (`store.sqlite`).
-fn with_store(mode: Mode, max_exchanges: u32, test: impl FnOnce(&mut Runtime<'_>, &Path)) {
-    match mode {
-        Mode::Direct => super::settled_wait::with_settling_store_in(
-            Limits::BOUNDED,
-            crate::writer::StorageMode::Durable,
-            max_exchanges,
-            |runtime, _, directory| test(runtime, directory),
-        ),
-        Mode::Threaded => with_runtime(max_exchanges, test),
-    }
-}
-
-fn inspect(directory: &Path) -> mqttiumd_store_api::DurableState {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap()
-}
-
-/// The durable inbound record of `session`'s exchange 7.
-fn record(directory: &Path, session: SessionId) -> Option<mqttiumd_store_api::InboundRecord> {
-    inspect(directory)
-        .inbound
-        .get(&(session, InboundPacketId::new(7).unwrap()))
-        .cloned()
-}
-
-fn at_await_pubrel(directory: &Path, session: SessionId) -> bool {
-    record(directory, session).is_some_and(|record| record.phase == InboundPhase::AwaitPubrel)
-}
-
-/// Whether the store has committed the detach of `session`.
-fn detached(directory: &Path, session: SessionId) -> bool {
-    inspect(directory)
-        .sessions
-        .get(&session)
-        .is_some_and(|record| record.detached.is_some())
-}
-
-/// No reply room is left to business answers: the last place is held.
-fn no_reply_room(runtime: &mut Runtime<'_>, mode: Mode) {
-    runtime.limits.in_flight = WRITER_INPUTS - 1;
-    assert_eq!(
-        runtime.reply_room(),
-        0,
-        "{mode:?}: {}",
-        runtime.rest_report()
-    );
-}
-
-fn connack(frames: &[(u8, Vec<u8>)]) -> Option<Vec<u8>> {
-    frames
-        .iter()
-        .find(|(kind, _)| *kind == 0x20)
-        .map(|(_, body)| body.clone())
-}
-
-/// Serves the runtime until `generation`'s peer is gone.
-fn until_gone(runtime: &mut Runtime<'_>, generation: ConnectionGeneration, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while runtime.peers.contains_key(&generation) && Instant::now() < deadline {
-        round(runtime, Instant::now());
-        thread::sleep(Duration::from_millis(1));
-    }
-    assert!(!runtime.peers.contains_key(&generation), "{what}");
-}
 
 /// Whether the close condition of `generation` holds.
 fn settled(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
@@ -168,7 +98,8 @@ fn a_held_release_holds_the_close(mode: Mode, close: Close) {
             Close::Disconnect => SessionExpiry::After(3600),
             Close::Takeover | Close::LostThenReconnect => SessionExpiry::Never,
         };
-        let (releaser, _releaser_client, session) = at_pubrec(runtime, mode, b"held-close", expiry);
+        let (releaser, _releaser_client, session) =
+            at_pubrec(runtime, mode, b"held-close", expiry);
         no_reply_room(runtime, mode);
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         for _ in 0..4 {
@@ -283,7 +214,11 @@ fn a_held_release_holds_the_close(mode: Mode, close: Close) {
                     .iter()
                     .find(|(kind, _)| *kind == 0x70)
                     .map(|(_, body)| body.clone());
-                assert_eq!(pubcomp, Some(vec![0, 7, 0x92]), "{label}: {answer:?}");
+                assert_eq!(
+                    pubcomp,
+                    Some(vec![0, 7, 0x92]),
+                    "{label}: {answer:?}"
+                );
             }
         }
     });
@@ -550,8 +485,12 @@ fn shutdown_with_a_requested_release(mode: Mode, room_returned: bool) {
     with_store(mode, 128, |runtime, directory| {
         let label = format!("{mode:?}, room returned {room_returned}");
         let _clients = hold_the_last_reply_place(runtime, mode);
-        let (releaser, mut client, session) =
-            at_pubrec(runtime, mode, b"shutdown-held", SessionExpiry::After(3600));
+        let (releaser, mut client, session) = at_pubrec(
+            runtime,
+            mode,
+            b"shutdown-held",
+            SessionExpiry::After(3600),
+        );
         no_reply_room(runtime, mode);
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         for _ in 0..8 {
@@ -786,8 +725,12 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
     let slots = if behind_a_waiter { 1 } else { 128 };
     with_store(mode, slots, |runtime, directory| {
         let label = format!("{mode:?}, behind a waiter {behind_a_waiter}");
-        let (releaser, _client, session) =
-            at_pubrec(runtime, mode, b"same-id-close", SessionExpiry::After(3600));
+        let (releaser, _client, session) = at_pubrec(
+            runtime,
+            mode,
+            b"same-id-close",
+            SessionExpiry::After(3600),
+        );
         let mut waiter = None;
         if behind_a_waiter {
             let (generation, client) = connected(runtime, b"same-id-waiter");
@@ -853,4 +796,14 @@ fn direct_a_release_behind_its_discarded_publish_completes_at_the_close() {
 #[test]
 fn threaded_a_release_behind_its_discarded_publish_completes_at_the_close() {
     a_release_behind_its_discarded_publish_completes_at_the_close(Mode::Threaded, false);
+}
+
+#[test]
+fn direct_a_release_behind_its_discarded_publish_and_a_waiter_completes_at_the_close() {
+    a_release_behind_its_discarded_publish_completes_at_the_close(Mode::Direct, true);
+}
+
+#[test]
+fn threaded_a_release_behind_its_discarded_publish_and_a_waiter_completes_at_the_close() {
+    a_release_behind_its_discarded_publish_completes_at_the_close(Mode::Threaded, true);
 }
