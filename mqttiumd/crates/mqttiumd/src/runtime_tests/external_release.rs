@@ -64,12 +64,14 @@ pub(super) fn wake_site(
 }
 
 /// The writer's call that announces the answers it moved into an
-/// owner's business reply lane.
+/// owner's reply lanes. Its `WakeSet` names the effects of the answers that
+/// flush transferred: a case crediting it names the answer it waits for
+/// (`Release::answered_by`).
 pub(super) fn answer_flush() -> (&'static str, u32) {
     wake_site(
         "src/writer.rs",
         include_str!("../writer.rs"),
-        "            if woke {\n                lane.wake.wake();\n            }\n            if !lane.pending_control.is_empty()",
+        "            if woke {\n                #[cfg(test)]\n                crate::wake::announce_answers_for_test(answers);\n                lane.wake.wake();\n            }\n            if !lane.pending_control.is_empty()",
         "lane.wake.wake();",
     )
 }
@@ -117,6 +119,7 @@ pub(super) struct Release {
     at: Arc<std::sync::Mutex<Option<Instant>>>,
     over: Arc<AtomicBool>,
     credited: Arc<AtomicBool>,
+    answer: Arc<std::sync::Mutex<Option<EffectId>>>,
 }
 
 impl Release {
@@ -130,6 +133,17 @@ impl Release {
 
     pub(super) fn over(&self) -> bool {
         self.over.load(Ordering::SeqCst)
+    }
+
+    /// Names the answer whose flush alone is credited, before the release:
+    /// the producer's call counts only when the flush it announces
+    /// transferred the answer of `effect`.
+    pub(super) fn answered_by(&self, effect: EffectId) {
+        *self.answer.lock().unwrap() = Some(effect);
+    }
+
+    fn answer(&self) -> Option<EffectId> {
+        *self.answer.lock().unwrap()
     }
 
     /// Whether the coordinator's `Wake` was set by the producer's own call
@@ -154,8 +168,10 @@ pub(super) const QUIET: Duration = Duration::from_secs(2);
 /// the wait named, and within `PATIENCE`, the bound of a positive event on
 /// a loaded machine; requires the producer's own call (`producer`, a
 /// coalesced one included) among the sets of that `Wake` since the
-/// release, any other signal crediting nothing; then serves it, with its
-/// waits, until `done`, with the same patience.
+/// release, any other signal crediting nothing; for the writer's flush
+/// (`answer_flush`), a call whose flush transferred the answer `release`
+/// named (`Release::answered_by`), another flush's crediting nothing; then
+/// serves it, with its waits, until `done`, with the same patience.
 pub(super) fn released_from_a_wait(
     runtime: &mut Runtime<'_>,
     what: &str,
@@ -216,9 +232,15 @@ pub(super) fn released_from_a_wait(
     let mut sets = Vec::new();
     let credited = signal.credited.clone();
     let wake = runtime.wake.clone();
+    let flush = producer == answer_flush();
+    let named = signal.clone();
     let take_sets = |sets: &mut Vec<crate::wake::WakeSet>| {
         sets.extend(wake.take_sets_for_test());
-        let found = sets.iter().any(|set| made_at(set, producer));
+        let answer = named.answer();
+        let found = sets.iter().any(|set| {
+            made_at(set, producer)
+                && (!flush || answer.is_some_and(|answer| set.answers.contains(&answer)))
+        });
         if found {
             credited.store(true, Ordering::SeqCst);
         }
@@ -269,12 +291,11 @@ pub(super) fn released_from_a_wait(
                 while !take_sets(&mut sets) {
                     assert!(
                         Instant::now() < asleep,
-                        "{what}: the refusal was released without the producer's own wake ({}:{}); the sets since the release: {:?}",
+                        "{what}: the refusal was released without the producer's own wake ({}:{}, announcing {:?}); the sets since the release: {:?}",
                         producer.0,
                         producer.1,
-                        sets.iter()
-                            .map(|set| (set.site.to_string(), set.thread.clone(), set.raised))
-                            .collect::<Vec<_>>()
+                        signal.answer(),
+                        sets.iter().map(ToString::to_string).collect::<Vec<_>>()
                     );
                     thread::sleep(Duration::from_millis(1));
                 }
@@ -761,8 +782,10 @@ fn a_successor_the_store_does_not_answer_ends_at_its_connect_deadline() {
 /// ends with its connection (expiry on disconnect) is closed meanwhile:
 /// its close conflicts with a route operation in flight and is refused,
 /// standing in the box. The release: the withheld requests go to the
-/// writer, whose answer to the admission ends the route operation. The
-/// close must then complete (the session is gone) and the PUBACK arrive.
+/// writer, whose answer to the admission ends the route operation; the
+/// writer's announcement of a flush that transferred that answer must be
+/// seen (`answer_flush`, the admission's `Persist` named). The close must
+/// then complete (the session is gone) and the PUBACK arrive.
 #[test]
 fn the_writer_answering_a_route_operation_releases_a_session_close() {
     with_runtime(128, |runtime, _| {
@@ -802,7 +825,34 @@ fn the_writer_answering_a_route_operation_releases_a_session_close() {
             answer_flush(),
             ending,
             move |release| {
+                // The admission's `Persist`, the first request the lane
+                // holds that the writer answers, names the credited flush.
+                let mut queued = Vec::new();
+                while let Ok(request) = lane.try_recv() {
+                    queued.push(request);
+                }
+                let admission = queued.iter().find_map(|request| match request {
+                    crate::writer::Request::Effect(effect)
+                        if matches!(effect.effect(), Effect::Persist { .. }) =>
+                    {
+                        Some(effect.id())
+                    }
+                    _ => None,
+                });
+                release.answered_by(admission.expect("the admission's Persist is withheld"));
                 release.released();
+                for mut request in queued {
+                    loop {
+                        match writer.try_send(request) {
+                            Ok(()) => break,
+                            Err(TrySendError::Full(back)) => {
+                                request = back;
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(TrySendError::Disconnected(_)) => return,
+                        }
+                    }
+                }
                 while !release.over() {
                     while let Ok(mut request) = lane.try_recv() {
                         loop {

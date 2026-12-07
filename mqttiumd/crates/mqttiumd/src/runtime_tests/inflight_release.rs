@@ -20,10 +20,11 @@ use std::sync::atomic::AtomicBool;
 /// the release the forwarding stops and the request alone goes to the
 /// writer (taking it from a lane that never refused a send owes no space
 /// signal). Every wait after the release must end by a signal, and the
-/// writer's own announcement of answers on this lane (`answer_flush`)
-/// must be seen: nothing else is owed on the lane, and every later request
-/// is withheld until it was seen, so it is this answer's. Both PUBACKs and
-/// every PINGRESP then arrive.
+/// writer's own announcement of a flush that transferred this request's
+/// answer (`answer_flush`, the request named) must be seen: an older
+/// reply's announcement, arriving late, credits nothing; every later
+/// request is withheld until it was seen. Both PUBACKs and every PINGRESP
+/// then arrive.
 #[test]
 fn the_first_writer_answer_alone_releases_the_in_flight_limit() {
     with_runtime(128, |runtime, _| {
@@ -101,6 +102,9 @@ fn the_first_writer_answer_alone_releases_the_in_flight_limit() {
                 releasing.store(true, Ordering::SeqCst);
                 let (lane, mut kept) = forwarder.join().unwrap();
                 let first = kept.pop_front().expect("the request in flight");
+                if let crate::writer::Request::Effect(effect) = &first {
+                    release.answered_by(effect.id());
+                }
                 release.released();
                 if !forward(first) {
                     return;
