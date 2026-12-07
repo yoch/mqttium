@@ -971,6 +971,9 @@ struct ClosingGeneration {
     /// Its session open was outstanding at the seal and is not yet
     /// resolved: its commit queues its closing facts then.
     opening: bool,
+    /// The close condition was found to hold: it holds from then on
+    /// (`is_settled`).
+    settled: std::cell::Cell<bool>,
 }
 
 impl ClosingGeneration {
@@ -981,12 +984,25 @@ impl ClosingGeneration {
     /// writer's ordinary lane and the close's detach or end to its control
     /// lane, which the writer serves first: only the answer proves the
     /// release committed.
+    ///
+    /// Once found to hold, it holds until the record retires: nothing of
+    /// the generation is left to dispose of or release, and a release of
+    /// the session started later belongs to a successor that resumed it,
+    /// whose own close waits for it. Read again, it would let that
+    /// successor's release hold this generation's last closing fact, and
+    /// with it the record's retirement, for as long as the release lasts.
     #[inline]
     fn is_settled(&self, owner: &Owner) -> bool {
-        self.undisposed_inputs == 0
+        if self.settled.get() {
+            return true;
+        }
+        let settled = self.undisposed_inputs == 0
             && self
                 .session
-                .is_none_or(|session| !owner.releases_unresolved(session))
+                .is_none_or(|session| !owner.releases_unresolved(session));
+        // An open outstanding at the seal has not told the session yet.
+        self.settled.set(settled && !self.opening);
+        settled
     }
 
     /// A fresh publication of `packet_id`, received at `ingress_order`,
@@ -4595,6 +4611,7 @@ impl Runtime<'_> {
                 undisposed_inputs: 0,
                 suppressed_pubrels: BTreeMap::new(),
                 opening: opening.is_some(),
+                settled: std::cell::Cell::new(false),
             };
             if let Some(session) = peer.session
                 && let Some(input) = Self::closure_input(session, generation, opened_by, intent)
@@ -6956,10 +6973,13 @@ impl Runtime<'_> {
                 self.closing_inputs.forget_refusals();
                 return Ok(());
             }
-            self.closing_generations
+            let closing = self
+                .closing_generations
                 .get_mut(&generation)
-                .expect("sealed")
-                .undisposed_inputs += 1;
+                .expect("sealed");
+            // Taken and refused in one step: no settlement was read between.
+            debug_assert!(!closing.settled.get(), "settled with an input refused");
+            closing.undisposed_inputs += 1;
         }
         match input {
             expiry @ Input::MessagesExpired { .. } => {
