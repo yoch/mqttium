@@ -173,9 +173,8 @@ impl Runtime<'_> {
 
     /// When `discover_work_at` queues the Will inventory read owed: its
     /// throttle after the last. Nothing while none can start (none owed,
-    /// or a read or an admission of a Will in flight, which the owner
-    /// would answer with nothing), while one is queued, or while the
-    /// control lane has no room.
+    /// or the owner would discard it: `will_discovery_startable`), while
+    /// one is queued, or while the control lane has no room.
     fn will_discovery_due(&self) -> Option<Instant> {
         if !self.will_discovery_startable()
             || self.control_room() == 0
