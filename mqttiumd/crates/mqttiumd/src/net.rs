@@ -2641,24 +2641,32 @@ impl ConnCore {
     }
 
     /// Reclaims empty queue backing arrays on idle connections without
-    /// allocating or contending with active traffic.
-    pub(super) fn shrink_idle_queues(&self) {
+    /// allocating or contending with active traffic. Returns the bytes of
+    /// backing array released.
+    pub(super) fn shrink_idle_queues(&self) -> usize {
+        fn bytes<T>(queue: &VecDeque<T>) -> usize {
+            queue.capacity() * std::mem::size_of::<T>()
+        }
+        let mut released = 0;
         if !self.in_pending.load(Ordering::Acquire)
             && !self.written_pending.load(Ordering::Acquire)
             && !self.progress_pending.load(Ordering::Acquire)
             && let Ok(mut state) = self.to_core.try_lock()
         {
             if state.incoming.is_empty() && state.incoming.capacity() > 0 {
+                released += bytes(&state.incoming);
                 state.incoming = VecDeque::new();
             }
             if state.written.is_empty() && state.written.capacity() > 0 {
+                released += bytes(&state.written);
                 state.written = VecDeque::new();
             }
-            if state
+            if let Some(progress) = state
                 .wire_progress
                 .as_deref()
-                .is_some_and(VecDeque::is_empty)
+                .filter(|progress| progress.is_empty())
             {
+                released += bytes(progress);
                 state.wire_progress = None;
             }
         }
@@ -2666,8 +2674,10 @@ impl ConnCore {
             && out.queue.is_empty()
             && out.queue.capacity() > 0
         {
+            released += bytes(&out.queue);
             out.queue = VecDeque::new();
         }
+        released
     }
 
     #[cfg(test)]
@@ -3991,9 +4001,11 @@ impl Connection {
         }
     }
 
+    /// Releases the backing arrays of the empty queues; returns their
+    /// bytes.
     #[inline]
-    pub fn shrink_idle_queues(&self) {
-        self.core.shrink_idle_queues();
+    pub fn shrink_idle_queues(&self) -> usize {
+        self.core.shrink_idle_queues()
     }
 
     /// Re-arms the activity flag when the core could not drain a lane fully

@@ -105,6 +105,24 @@ impl Runtime<'_> {
             .min()
     }
 
+    /// The scalar obligation whose instant is `until` (tests: the wake
+    /// census).
+    #[cfg(test)]
+    pub(super) fn scalar_source(&self, now: Instant, until: Instant) -> &'static str {
+        match Scalar::ALL
+            .into_iter()
+            .find(|kind| self.scalar_due_of(*kind, now) == Some(until))
+        {
+            Some(Scalar::Maintenance) => "maintenance",
+            Some(Scalar::WillDiscovery) => "will-discovery",
+            Some(Scalar::WillBarrier) => "will-barrier",
+            Some(Scalar::DirectSnapshot) => "direct-snapshot",
+            Some(Scalar::MessageExpiry) => "message-expiry",
+            Some(Scalar::ParkedPage) => "parked-page",
+            None => "scalar",
+        }
+    }
+
     fn scalar_due_of(&self, kind: Scalar, now: Instant) -> Option<Instant> {
         #[cfg(test)]
         match PLANTED.with(std::cell::Cell::get) {

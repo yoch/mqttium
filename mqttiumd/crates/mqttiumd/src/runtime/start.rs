@@ -756,6 +756,114 @@ thread_local! {
     /// fails to, as a poll that cannot be taken does (review SO8).
     pub(super) static INSTALL_INLINE_FAILS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The wake-ups of the serving loop of this thread, by cause, while a
+    /// test records them (`WakeCensus`).
+    pub(super) static WAKE_CENSUS: std::cell::RefCell<Option<WakeCensus>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One wake-up of a serving loop: what ended its wait, and what the pass
+/// after it did (tests).
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(super) struct CensusWake {
+    /// When the wait ended.
+    pub(super) at: Instant,
+    /// `signal`, `event` (a poll the single-owner loop's sockets ended),
+    /// or `timeout:` and what bounded the wait: the kind of the earliest
+    /// connection deadline, or `other`.
+    pub(super) cause: String,
+    /// The pass after it made progress.
+    pub(super) progress: bool,
+    /// Idle shrinks the passes after it ran, until the next wake-up.
+    pub(super) shrinks: u64,
+    /// The census's shrinks before it.
+    before: u64,
+}
+
+/// The wake-ups a serving loop recorded (tests).
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct WakeCensus {
+    pub(super) wakes: Vec<CensusWake>,
+    /// The bound of the wait in progress, named.
+    bound: Option<String>,
+    /// Idle shrinks run, and the bytes of queue capacity they released.
+    pub(super) shrinks: u64,
+    pub(super) released: usize,
+}
+
+/// Records, while a census runs, what the wait after a pass is bounded by.
+#[cfg(test)]
+fn census_bound(runtime: &Runtime<'_>, until: Option<Instant>) {
+    WAKE_CENSUS.with(|census| {
+        if let Some(census) = census.borrow_mut().as_mut() {
+            let named = match until {
+                None => "none".to_owned(),
+                Some(at) => match runtime.peer_deadlines.head() {
+                    Some((head, kind)) if head == at => format!("{kind:?}"),
+                    _ => runtime.wait_source(Instant::now(), at).to_owned(),
+                },
+            };
+            census.bound = Some(named);
+        }
+    });
+}
+
+/// Records, while a census runs, the end of a wait: `Some(signalled)`, or
+/// `None` for a single-owner poll, ended by its sockets unless its bound
+/// passed. `pending`: a signal was pending when the wait began, which
+/// therefore did not block.
+#[cfg(test)]
+fn census_woke(signalled: Option<bool>, pending: bool, until: Option<Instant>, now: Instant) {
+    WAKE_CENSUS.with(|census| {
+        if let Some(census) = census.borrow_mut().as_mut() {
+            let bound = census.bound.take().unwrap_or_else(|| "none".to_owned());
+            let timed_out = match signalled {
+                Some(signalled) => !signalled,
+                None => until.is_some_and(|until| now >= until),
+            };
+            let cause = match (timed_out, signalled) {
+                _ if pending => "pending".to_owned(),
+                (true, _) => format!("timeout:{bound}"),
+                (false, Some(_)) => "signal".to_owned(),
+                (false, None) => "event".to_owned(),
+            };
+            census.wakes.push(CensusWake {
+                at: now,
+                cause,
+                progress: false,
+                shrinks: 0,
+                before: census.shrinks,
+            });
+        }
+    });
+}
+
+/// Records, while a census runs, the end of a pass: it belongs to the
+/// last wake-up.
+#[cfg(test)]
+fn census_pass(progress: bool) {
+    WAKE_CENSUS.with(|census| {
+        if let Some(census) = census.borrow_mut().as_mut() {
+            let total = census.shrinks;
+            if let Some(wake) = census.wakes.last_mut() {
+                wake.progress |= progress;
+                wake.shrinks = total - wake.before;
+            }
+        }
+    });
+}
+
+/// Records, while a census runs, an idle shrink that released `bytes`.
+#[cfg(test)]
+pub(super) fn census_shrink(bytes: usize) {
+    WAKE_CENSUS.with(|census| {
+        if let Some(census) = census.borrow_mut().as_mut() {
+            census.shrinks += 1;
+            census.released += bytes;
+        }
+    });
 }
 
 /// Makes this thread the owner of the single-owner loop.
@@ -858,7 +966,16 @@ pub(super) fn owner_poll(
             seam();
         }
     });
-    crate::net::inline_wait(until).map_err(|_| Failure::plain("reactor_poll"))
+    #[cfg(test)]
+    if !leftover {
+        census_bound(runtime, until);
+    }
+    let now = crate::net::inline_wait(until).map_err(|_| Failure::plain("reactor_poll"))?;
+    #[cfg(test)]
+    if !leftover {
+        census_woke(None, false, until, now);
+    }
+    Ok(now)
 }
 
 /// What one coordinator step of a single-owner pass saw.
@@ -960,6 +1077,8 @@ fn serve_single_owner(
         leftover = crate::net::inline_drive(&start).spent;
         deferred = false;
         let mut steps = 0;
+        #[cfg(test)]
+        let pass_before = runtime.progress;
         loop {
             let before = runtime.progress;
             // This step takes every input queued so far: a signal raised
@@ -997,6 +1116,8 @@ fn serve_single_owner(
                 }
             }
         }
+        #[cfg(test)]
+        census_pass(runtime.progress != pass_before);
         // An expiry scan that can go on has no producer to announce it.
         // A transport held for close credit is taken by the pass after the
         // one that returned the credit.
@@ -1015,10 +1136,9 @@ fn serve_single_owner(
 /// the instant bounds the core's deadlines and the wall-clock checks that
 /// have no producer. The time left is read when the wait blocks, not at
 /// the pass's start: a pass that crossed the instant does not block.
-pub(super) fn served_wait(wake: &crate::wake::Wake, end: PassEnd) {
-    if let Some(until) = end.wait_until() {
-        wake.wait_until(until);
-    }
+/// `Some(signalled)` after a wait, `None` when there was none.
+pub(super) fn served_wait(wake: &crate::wake::Wake, end: PassEnd) -> Option<bool> {
+    end.wait_until().map(|until| wake.wait_until(until))
 }
 
 /// `run_inner_with` for a run whose stop no signal handler raises (tests).
@@ -1454,11 +1574,21 @@ pub(super) fn run_inner_with(
                 // confirming pass (`Runtime::after_pass`).
                 // A transport held for close credit is taken by the pass
                 // after the one that returned the credit.
+                #[cfg(test)]
+                census_pass(!idle);
                 if !(held && !runtime.accept_waits_for_close_credit()) {
-                    served_wait(
-                        &runtime.wake,
-                        runtime.after_pass(idle, accepts_drained, now),
-                    );
+                    let end = runtime.after_pass(idle, accepts_drained, now);
+                    #[cfg(test)]
+                    if let Some(until) = end.wait_until() {
+                        census_bound(&runtime, until);
+                    }
+                    #[cfg(test)]
+                    let pending = runtime.wake.is_pending();
+                    let _signalled = served_wait(&runtime.wake, end);
+                    #[cfg(test)]
+                    if let Some(signalled) = _signalled {
+                        census_woke(Some(signalled), pending, None, Instant::now());
+                    }
                 }
             }
             Ok(())

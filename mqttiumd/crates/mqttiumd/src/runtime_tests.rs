@@ -11388,6 +11388,8 @@ mod parked_heads;
 mod peer_deadlines;
 #[path = "runtime_tests/per_pass.rs"]
 mod per_pass;
+#[path = "runtime_tests/ping_wakes.rs"]
+mod ping_wakes;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
 #[path = "runtime_tests/reply_permits.rs"]
