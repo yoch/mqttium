@@ -764,10 +764,10 @@ enum SlotState {
     AwaitPubrel,
     /// The client sent its PUBREL: the broker owes the durable termination,
     /// which could not be submitted when the PUBREL was applied: no room for
-    /// the answer of its `Persist` (`ReplyRoom`), its effects having room
-    /// (short of effect slots the PUBREL is handed back, rule
-    /// `inbound_qos2.await_pubrel.pubrel.defer`). Nothing was issued for it:
-    /// no operation, no receipt, no PUBCOMP. A wake submits it with the
+    /// the answer of its `Persist` (`ReplyRoom`), no effect slots or no
+    /// receipts, alone or together (rule
+    /// `inbound_qos2.await_pubrel.pubrel.request`). Nothing was issued for
+    /// it: no operation, no receipt, no deadline, no PUBCOMP. A wake submits it with the
     /// ordinary release (`Owner::plan_continue`); until then the exchange is
     /// no longer owed by the client (record 0061) and a repeated PUBREL is
     /// absorbed. Not durable: after a restart the exchange awaits PUBREL.
@@ -1105,8 +1105,9 @@ enum Change {
         continuation: ContinuationId,
     },
     ReleaseYield,
-    /// A PUBREL whose release finds no room for its answer: the exchange
-    /// records the request (`SlotState::ReleaseRequested`), with no effect.
+    /// A PUBREL whose release cannot be submitted for a temporary lack:
+    /// the exchange records the request (`SlotState::ReleaseRequested`),
+    /// with no effect.
     ReleaseRequested {
         slot: usize,
     },
@@ -3724,10 +3725,10 @@ impl Owner {
                     // The held frame repeats a PUBREC the client may hold:
                     // its PUBREL is served and the repetition never leaves.
                     // An answer this exchange preceded may leave.
-                    // Without room for the answer of its `Persist`, the
-                    // exchange records the request instead
-                    // (`ReleaseRequested`), once the plan without that room
-                    // found its effects room (`Owner::release_requested`).
+                    // Short of the room for the answer of its `Persist`, of
+                    // effect slots or of receipts, the exchange records the
+                    // request instead (`ReleaseRequested`,
+                    // `Owner::records_release`).
                     SlotState::AnswerHeld { resent: true, .. } => {
                         let change = match self.plan_pubrel(slot, draft)? {
                             Ok(change) => change,
@@ -4315,12 +4316,10 @@ impl Owner {
         }
     }
 
-    /// A PUBREL whose release finds no room for its answer, and whose plan
-    /// without that room found its effects room: whatever was planned for
-    /// it is forgotten, and the exchange records the request. Nothing is
-    /// issued: no operation, no receipt, no PUBCOMP. Short of effect slots
-    /// as well, the PUBREL is handed back (rule
-    /// `inbound_qos2.await_pubrel.pubrel.defer`).
+    /// A PUBREL whose release cannot be submitted for a temporary lack:
+    /// whatever was planned for it is forgotten, and the exchange records
+    /// the request. Nothing is issued: no operation, no receipt, no
+    /// deadline, no PUBCOMP (rule `inbound_qos2.await_pubrel.pubrel.request`).
     #[cold]
     fn release_requested(&self, slot: usize, draft: &mut Draft) -> Change {
         draft.reset(self.counters);
@@ -4330,20 +4329,20 @@ impl Owner {
     /// The pressures on the release of a PUBREL of a known exchange under
     /// which the exchange records the request (`ReleaseRequested`) instead
     /// of the PUBREL being handed back. The one place that decides it:
-    /// today the room for the answer of its `Persist` (`ReplyRoom`) alone,
-    /// short of effect slots or receipts the PUBREL is handed back (rule
-    /// `inbound_qos2.await_pubrel.pubrel.defer`). A refused work grant
-    /// always hands it back.
+    /// every temporary lack, alone or together with another: the room for
+    /// the answer of its `Persist` (`ReplyRoom`), effect slots, receipts
+    /// (rule `inbound_qos2.await_pubrel.pubrel.request`). Only a refused
+    /// work grant hands it back, before anything is planned.
     #[inline]
     fn records_release(stop: &Stop) -> bool {
-        *stop == sessions::no_reply_room()
+        matches!(stop, Stop::Need(need) if need.resource != Resource::Work)
     }
 
     /// The release of a PUBREL of a known exchange at `slot`: planned
     /// (`Ok(Ok)`), its request recorded at once (`Ok(Err)`), or handed back.
     /// Refused only for the room of its answer, it is planned again without
-    /// that room: its step records the request if its effects find room
-    /// (`Owner::pubrel_refused`).
+    /// that room: its step records the request, whether or not its effects
+    /// find room (`Owner::pubrel_refused`).
     fn plan_pubrel(&self, slot: usize, draft: &mut Draft) -> Result<Result<Change, Change>, Stop> {
         draft.effects.pubrel = Some(PubrelPlan {
             slot,
