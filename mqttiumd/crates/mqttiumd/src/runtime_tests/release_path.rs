@@ -6,6 +6,20 @@
 use super::business_room::{Mode, round, with_exchanges};
 use super::*;
 
+/// Runs `test` on `mode`'s writer over a durable store, with the directory
+/// of that store (`store.sqlite`), which the test inspects.
+fn with_inspected_store(mode: Mode, test: impl FnOnce(&mut Runtime<'_>, &Path)) {
+    match mode {
+        Mode::Direct => super::settled_wait::with_settling_store_in(
+            Limits::BOUNDED,
+            crate::writer::StorageMode::Durable,
+            128,
+            |runtime, _, directory| test(runtime, directory),
+        ),
+        Mode::Threaded => with_runtime(128, test),
+    }
+}
+
 /// Serves the runtime until `done` holds for the frames each client read,
 /// or `within` elapsed; returns those frames.
 pub(super) fn serve_frames(
@@ -237,10 +251,8 @@ pub(super) fn durable_exchange_once(
 /// AwaitPubrel), the client never having sent its PUBREL again. And the
 /// detach waits for the release's answer, not only its emission: with that
 /// answer held back after its commit, the detach is not committed.
-#[test]
-fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() {
-    with_runtime(128, |runtime, directory| {
-        let mode = Mode::Threaded;
+fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches(mode: Mode) {
+    with_inspected_store(mode, |runtime, directory| {
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (releaser, _releaser_client, session) =
             at_pubrec(runtime, mode, b"disconnecting", SessionExpiry::After(3600));
@@ -281,16 +293,24 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() 
     });
 }
 
+#[test]
+fn direct_a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() {
+    a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() {
+    a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches(Mode::Threaded);
+}
+
 /// Major: the same with a takeover. The PUBREL waits for room, then the
 /// client connects again on a new socket: the old transport closes, and
 /// only then is the room released. When the new connection has its
 /// CONNACK, the exchange must be released in the store, the client never
 /// having sent its PUBREL again. With the release's answer held back after
 /// its commit, the new connection has no CONNACK.
-#[test]
-fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover() {
-    with_runtime(128, |runtime, directory| {
-        let mode = Mode::Threaded;
+fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover(mode: Mode) {
+    with_inspected_store(mode, |runtime, directory| {
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (releaser, _releaser_client, session) =
             at_pubrec(runtime, mode, b"taken-over", SessionExpiry::Never);
@@ -350,6 +370,16 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover() {
             "the takeover committed with the exchange at AwaitPubrel"
         );
     });
+}
+
+#[test]
+fn direct_a_pubrel_waiting_for_reply_room_is_released_before_the_takeover() {
+    a_pubrel_waiting_for_reply_room_is_released_before_the_takeover(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_pubrel_waiting_for_reply_room_is_released_before_the_takeover() {
+    a_pubrel_waiting_for_reply_room_is_released_before_the_takeover(Mode::Threaded);
 }
 
 /// A PUBREL repeated while the first waits for room is absorbed, as the
