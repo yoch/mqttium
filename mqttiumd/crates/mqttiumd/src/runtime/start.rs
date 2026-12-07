@@ -791,6 +791,9 @@ pub(super) struct WakeCensus {
     /// Idle shrinks run, and the bytes of queue capacity they released.
     pub(super) shrinks: u64,
     pub(super) released: usize,
+    /// At each wait, the sum over the connections of the capacities of
+    /// their incoming, written and outgoing queues.
+    pub(super) capacities: Vec<(Instant, [usize; 3])>,
 }
 
 /// Records, while a census runs, what the wait after a pass is bounded by.
@@ -806,6 +809,13 @@ fn census_bound(runtime: &Runtime<'_>, until: Option<Instant>) {
                 },
             };
             census.bound = Some(named);
+            let mut capacities = [0; 3];
+            for peer in runtime.peers.values() {
+                for (sum, capacity) in capacities.iter_mut().zip(peer.io.queue_capacities()) {
+                    *sum += capacity;
+                }
+            }
+            census.capacities.push((Instant::now(), capacities));
         }
     });
 }
