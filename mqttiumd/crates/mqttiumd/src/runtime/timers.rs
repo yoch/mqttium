@@ -101,7 +101,7 @@ impl Timers {
         self.map.keys()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn values(&self) -> btree_map::Values<'_, DeadlineToken, Instant> {
         self.map.values()
     }
