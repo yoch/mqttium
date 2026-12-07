@@ -1018,24 +1018,30 @@ pub(super) enum OwnerStepEnd {
     Leftover,
 }
 
-/// The decision of the single-owner loop after a coordinator step at
-/// `now`: the threaded loop's (`Runtime::after_pass`), within the pass's
+/// The decision of the single-owner loop after a coordinator step: the
+/// threaded loop's (`Runtime::pass_runnable`), within the pass's
 /// fairness budget (`OWNER_STEPS`). A step that left something runnable
 /// (an input no attempt refused, a scan that can go on, progress with
 /// work left) is followed by another; a step whose transport turn ran or
 /// signalled is too, as its input may be waiting. The accepts are the
 /// poll's: the pass after one that left some takes them (`leftover`).
-pub(super) fn owner_step_end(runtime: &Runtime<'_>, step: OwnerStep, now: Instant) -> OwnerStepEnd {
-    let end = runtime.after_pass(!step.turned, true, now);
+pub(super) fn owner_step_end(
+    runtime: &Runtime<'_>,
+    step: OwnerStep,
+    _now: Instant,
+) -> OwnerStepEnd {
+    // The decision only: the wait's bound is computed once, by the poll
+    // that blocks (`owner_wait`), not after every step.
+    let runnable = runtime.pass_runnable(!step.turned, true);
     // Runnable whatever the transports did.
-    let untried = matches!(end, PassEnd::Again(Runnable::Untried | Runnable::ScanLeft));
+    let untried = matches!(runnable, Some(Runnable::Untried | Runnable::ScanLeft));
     // A transport step that only wrote published write completions
     // and no input; they wait in `ready_peers` for the next pass
     // (bounded by DEFERRED_WAIT) unless the core has other work.
     if !untried && step.wrote_only && (!step.turned || runtime.settled_but_peers()) {
         return OwnerStepEnd::Deferred;
     }
-    if !step.drove && !step.signalled && !matches!(end, PassEnd::Again(_)) {
+    if !step.drove && !step.signalled && runnable.is_none() {
         return OwnerStepEnd::Wait;
     }
     if step.steps >= OWNER_STEPS {
