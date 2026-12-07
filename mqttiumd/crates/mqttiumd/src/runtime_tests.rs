@@ -11394,6 +11394,8 @@ mod peer_deadlines;
 mod per_pass;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
+#[path = "runtime_tests/release_held.rs"]
+mod release_held;
 #[path = "runtime_tests/release_path.rs"]
 mod release_path;
 #[path = "runtime_tests/release_requested.rs"]
