@@ -11440,5 +11440,7 @@ mod takeover_trace;
 mod timer_fallback;
 #[path = "runtime_tests/unemitted_refusal.rs"]
 mod unemitted_refusal;
+#[path = "runtime_tests/will_barrier_quiet.rs"]
+mod will_barrier_quiet;
 #[path = "runtime_tests/will_barrier_wake.rs"]
 mod will_barrier_wake;
