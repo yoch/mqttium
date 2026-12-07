@@ -99,6 +99,35 @@ fn release_the_room(runtime: &mut Runtime<'_>) {
     }
 }
 
+/// Releases the room while the answer of the release it lets the waiting
+/// PUBREL start is held back (`hold_inbound_released`), as a writer whose
+/// ordinary lane has not answered it yet holds it, and serves the runtime
+/// until that answer is held: the release has committed, its answer not
+/// applied.
+fn release_the_room_holding_the_release(runtime: &mut Runtime<'_>) {
+    runtime.hold_inbound_released = true;
+    release_the_room(runtime);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runtime.hold_inbound_released && Instant::now() < deadline {
+        round(runtime, Instant::now());
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !runtime.hold_inbound_released,
+        "the release never committed; {}",
+        runtime.rest_report()
+    );
+}
+
+/// Serves the runtime for `within`.
+fn serve_for(runtime: &mut Runtime<'_>, within: Duration) {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        round(runtime, Instant::now());
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn a_pubrel_without_reply_room_passes_a_publication_waiting_for_its_slot(mode: Mode) {
     with_exchanges(mode, 1, |runtime| {
         let _clients = hold_the_last_reply_place(runtime, mode);
@@ -187,7 +216,9 @@ fn durable_exchange_once(
 /// the PUBREL finds no room for its answer. The transport closes; only
 /// then is the room released. When the store has committed the detach,
 /// the exchange must be released there (no inbound record left at
-/// AwaitPubrel), the client never having sent its PUBREL again.
+/// AwaitPubrel), the client never having sent its PUBREL again. And the
+/// detach waits for the release's answer, not only its emission: with that
+/// answer held back after its commit, the detach is not committed.
 #[test]
 fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() {
     with_runtime(128, |runtime, directory| {
@@ -204,6 +235,16 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() 
             thread::sleep(Duration::from_millis(1));
         }
         assert!(!runtime.peers.contains_key(&releaser), "the transport closed");
+        // The control lane is served while the release's answer is not:
+        // the detach must wait for that answer.
+        release_the_room_holding_the_release(runtime);
+        serve_for(runtime, Duration::from_millis(300));
+        let state =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert!(
+            state.sessions[&session].detached.is_none(),
+            "the detach committed before the release's answer was applied"
+        );
         release_the_room(runtime);
         let record = durable_exchange_once(runtime, directory, session, |state| {
             state
@@ -219,7 +260,8 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches() 
 /// client connects again on a new socket: the old transport closes, and
 /// only then is the room released. When the new connection has its
 /// CONNACK, the exchange must be released in the store, the client never
-/// having sent its PUBREL again.
+/// having sent its PUBREL again. With the release's answer held back after
+/// its commit, the new connection has no CONNACK.
 #[test]
 fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover() {
     with_runtime(128, |runtime, directory| {
@@ -242,6 +284,19 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover() {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(!runtime.peers.contains_key(&releaser), "the old transport closed");
+        // The control lane is served while the release's answer is not:
+        // the takeover must wait for that answer.
+        release_the_room_holding_the_release(runtime);
+        let early = serve_frames(
+            runtime,
+            &mut [&mut successor_client],
+            Duration::from_millis(300),
+            |frames| frames[0].iter().any(|(kind, _)| *kind == 0x20),
+        );
+        assert!(
+            !early[0].iter().any(|(kind, _)| *kind == 0x20),
+            "the takeover completed before the release's answer was applied"
+        );
         release_the_room(runtime);
         let frames = serve_frames(
             runtime,

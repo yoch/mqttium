@@ -325,6 +325,7 @@ fn with_runtime_at(
         #[cfg(test)]
         hold_delivery_started: false,
         hold_effects: false,
+        hold_inbound_released: false,
         #[cfg(test)]
         hold_receipts_collected: false,
         #[cfg(test)]
@@ -11129,6 +11130,7 @@ fn direct_runtime<'a>(
         #[cfg(test)]
         hold_delivery_started: false,
         hold_effects: false,
+        hold_inbound_released: false,
         #[cfg(test)]
         hold_receipts_collected: false,
         #[cfg(test)]
