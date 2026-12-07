@@ -10172,12 +10172,12 @@ fn tls_shard_connection_without_ack_credit_still_reads_what_needs_none() {
     });
 }
 
-/// TLS counterpart of `a_burst_that_fits_the_read_buffer_costs_one_read_and_one_eagain`:
-/// one record that fits a read is taken by one `recv`; the turn does not
-/// ask again after that short read, and the next turn's `recv` sees EAGAIN
-/// before the task rests. What the client sends after that is still read.
+/// One record that fits a read is taken by one `recv`: the read is short
+/// and the TLS state holds no plaintext once its packets are parsed, so
+/// the task rests with no confirming EAGAIN (`tls::Machine::short_rests`).
+/// What the client sends after that is still read.
 #[test]
-fn a_tls_burst_that_fits_one_read_costs_one_read_and_one_eagain() {
+fn a_tls_burst_that_fits_one_read_costs_one_read() {
     with_runtime(128, |runtime, directory| {
         let (generation, mut client) = tls_test_peer(runtime, directory);
         let mut incoming = VecDeque::new();
@@ -10211,7 +10211,7 @@ fn a_tls_burst_that_fits_one_read_costs_one_read_and_one_eagain() {
             3,
             "the TLS burst was not read: {incoming:?}"
         );
-        assert_eq!(reads, 2, "one read with data, one EAGAIN");
+        assert_eq!(reads, 1, "one read with data, no confirming EAGAIN");
 
         incoming.clear();
         client.write_all(&[0xc0, 0]).unwrap();

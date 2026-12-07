@@ -49,9 +49,10 @@ const WAKER: Token = Token(usize::MAX);
 
 /// Readiness interests registered on a transport descriptor.
 /// On Linux/Android, `Interest::PRIORITY` (`EPOLLPRI`) is requested only for
-/// plain-TCP tasks that may rest after a short read without a confirming
-/// `EAGAIN` (`Driven::wants_priority_events`); TLS tasks always drain to
-/// `EAGAIN` and stay on `READABLE | WRITABLE`.
+/// tasks that may rest after a short read without a confirming `EAGAIN`
+/// (`Driven::wants_priority_events`): freshly accepted plain-TCP and TLS
+/// transports; adopted streams always drain to `EAGAIN` and stay on
+/// `READABLE | WRITABLE`.
 #[inline]
 fn registration_interest(priority: bool) -> Interest {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -125,7 +126,7 @@ pub(crate) trait Driven: Send {
     }
     /// Whether this task needs `EPOLLPRI` (`Interest::PRIORITY`) readiness on
     /// Linux/Android because it rests on short reads without a confirming
-    /// `EAGAIN`. Tasks that always drain to `EAGAIN` (TLS, adopted streams)
+    /// `EAGAIN`. Tasks that always drain to `EAGAIN` (adopted streams)
     /// return `false`.
     fn wants_priority_events(&self) -> bool {
         false
