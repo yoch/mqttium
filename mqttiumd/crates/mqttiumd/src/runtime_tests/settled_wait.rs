@@ -58,6 +58,20 @@ pub(super) fn with_settling_store_exchanges(
     max_exchanges: u32,
     test: impl FnOnce(&mut Runtime<'_>, &FakeClock),
 ) {
+    with_settling_store_in(limits, mode, max_exchanges, |runtime, clock, _| {
+        test(runtime, clock);
+    });
+}
+
+/// `with_settling_store_exchanges` that also hands the test the directory
+/// of its store and journal: a durable store (`store.sqlite`) can then be
+/// inspected while the runtime runs, as with the threaded writer.
+pub(super) fn with_settling_store_in(
+    limits: Limits,
+    mode: crate::writer::StorageMode,
+    max_exchanges: u32,
+    test: impl FnOnce(&mut Runtime<'_>, &FakeClock, &Path),
+) {
     let directory = Directory::new();
     TEST_CLOCK_READING.with(|c| c.set(Some(START)));
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
@@ -78,7 +92,7 @@ pub(super) fn with_settling_store_exchanges(
     let mut runtime = direct_runtime(&mut direct, boot, events, 128, max_exchanges, limits);
     SETTLES_IN_TESTS.with(|s| s.set(true));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        test(&mut runtime, &clock);
+        test(&mut runtime, &clock, &directory.0);
     }));
     SETTLES_IN_TESTS.with(|s| s.set(false));
     for (_, peer) in std::mem::take(&mut runtime.peers) {
