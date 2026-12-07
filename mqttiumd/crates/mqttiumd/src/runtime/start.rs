@@ -1885,6 +1885,8 @@ pub(super) fn runtime_on_boot<'a>(
         session_requests: BTreeMap::new(),
         will_connects: BTreeMap::new(),
         will_pending_connects: BTreeSet::new(),
+        closing_generations: BTreeMap::new(),
+        incumbents: FlatMap::new(),
         will_reads: None,
         last_will_deferred: None,
         next_session_request: 0,
