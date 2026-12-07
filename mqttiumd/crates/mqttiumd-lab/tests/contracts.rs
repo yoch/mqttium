@@ -747,3 +747,65 @@ fn the_release_wake_is_one_owner_continuation_that_selects_when_stepped() {
     );
     assert_eq!(attempt["next_state_class"], "ReleasePending");
 }
+
+/// The meaning the catalogue gives `value` of the guard dimension
+/// `dimension`.
+fn meaning<'a>(catalog: &'a Value, dimension: &str, value: &str) -> &'a str {
+    catalog["guard_dimensions"]
+        .as_array()
+        .expect("dimensions")
+        .iter()
+        .find(|item| item["name"] == dimension)
+        .and_then(|item| {
+            item["values"]
+                .as_array()
+                .expect("values")
+                .iter()
+                .find(|item| item["value"] == value)
+        })
+        .and_then(|item| item["meaning"].as_str())
+        .expect("a meaning")
+}
+
+/// Record 0074, as amended: the capacity that selects the submission of a
+/// release rather than its request is everything the core checks before
+/// it submits: the effect box with the places receipt maintenance keeps, a
+/// reservation of the box, the room for the answers of its commands and a
+/// receipt for each. A box less these places that cannot hold a plan is not
+/// a lack: it is permanent. And a PUBLISH meets first the guard every
+/// PUBLISH meets (a pending control result or lifecycle transition), so the
+/// rows of a PUBLISH at ReleaseRequested apply after it: within it the
+/// PUBLISH is handed back intact.
+#[test]
+fn release_capacity_is_what_the_core_checks_before_it_submits() {
+    let (catalog, registry) = p1();
+    let sufficient = meaning(&catalog, "effect_capacity", "sufficient");
+    for part in [
+        "receipt maintenance keeps",
+        "reservation",
+        "room for the answers",
+        "a receipt",
+        "pending control result",
+    ] {
+        assert!(sufficient.contains(part), "{part:?} missing from {sufficient:?}");
+    }
+    let insufficient = meaning(&catalog, "effect_capacity", "insufficient");
+    assert!(insufficient.contains("temporarily"), "{insufficient:?}");
+    assert!(insufficient.contains("permanent"), "{insufficient:?}");
+    for (point, disposition) in [("sufficient", "CLOSE"), ("insufficient", "DEFER")] {
+        let rule = covering(
+            &registry,
+            "inbound_qos2",
+            "ReleaseRequested",
+            "PublishQos2",
+            &[("connection", "same"), ("effect_capacity", point)],
+        );
+        assert_eq!(rule["disposition"], disposition);
+        let justification = rule["justification"].as_str().expect("a justification");
+        assert!(
+            justification.contains("pending control result"),
+            "{}: {justification:?}",
+            rule["id"]
+        );
+    }
+}
