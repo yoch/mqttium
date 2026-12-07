@@ -184,6 +184,9 @@ pub enum ExchangePhase {
     AdmissionPending,
     /// The admission is known committed; PUBREL is awaited.
     AwaitPubrel,
+    /// The PUBREL was received and its durable termination waits to be
+    /// submitted.
+    ReleaseRequested,
     /// The durable termination was submitted; its commit is not known.
     ReleasePending,
     /// The result of the admission is known and its answer waits for the
@@ -203,6 +206,8 @@ pub enum RawExchangeState {
         deadline: Option<DeadlineToken>,
     },
     AwaitPubrel,
+    /// The PUBREL was received; its termination is not yet submitted.
+    ReleaseRequested,
     ReleasePending {
         operation: OperationId,
         phase: CommandPhase,
@@ -757,6 +762,16 @@ impl Finished {
 enum SlotState {
     AdmissionPending(InFlight),
     AwaitPubrel,
+    /// The client sent its PUBREL: the broker owes the durable termination,
+    /// which could not be submitted when the PUBREL was applied: no room for
+    /// the answer of its `Persist` (`ReplyRoom`), its effects having room
+    /// (short of effect slots the PUBREL is handed back, rule
+    /// `inbound_qos2.await_pubrel.pubrel.defer`). Nothing was issued for it:
+    /// no operation, no receipt, no PUBCOMP. A wake submits it with the
+    /// ordinary release (`Owner::plan_continue`); until then the exchange is
+    /// no longer owed by the client (record 0061) and a repeated PUBREL is
+    /// absorbed. Not durable: after a restart the exchange awaits PUBREL.
+    ReleaseRequested,
     ReleasePending(InFlight),
     /// A known fenced termination awaits room for a fresh preparation.
     ReleaseRetry(alloc::boxed::Box<Finished>),
@@ -886,6 +901,7 @@ impl Slot {
                 Some(in_flight)
             }
             SlotState::AwaitPubrel
+            | SlotState::ReleaseRequested
             | SlotState::ReleaseRetry(_)
             | SlotState::AckPending { .. }
             | SlotState::AnswerHeld { .. } => None,
@@ -1089,6 +1105,11 @@ enum Change {
         continuation: ContinuationId,
     },
     ReleaseYield,
+    /// A PUBREL whose release finds no room for its answer: the exchange
+    /// records the request (`SlotState::ReleaseRequested`), with no effect.
+    ReleaseRequested {
+        slot: usize,
+    },
     Release {
         resumed: bool,
         slot: usize,
@@ -1103,6 +1124,19 @@ enum Change {
 struct Effects {
     items: [Option<OwnedEffect>; MAX_TRANSITION_EFFECTS],
     count: usize,
+    /// The release a PUBREL of a known exchange planned, if any: its slot,
+    /// and whether it was planned without room for its answer (`waived`).
+    /// The step records the request instead (`Owner::records_release`)
+    /// when a pressure on it is one the request covers. Kept here, beside
+    /// the effects it qualifies; cleared when the box returns to the owner.
+    pubrel: Option<PubrelPlan>,
+}
+
+/// The release a PUBREL planned (`Effects::pubrel`).
+#[derive(Clone, Copy, Debug)]
+struct PubrelPlan {
+    slot: usize,
+    waived: bool,
 }
 
 impl Effects {
@@ -1110,6 +1144,7 @@ impl Effects {
         Self {
             items: [None, None, None],
             count: 0,
+            pubrel: None,
         }
     }
 
@@ -1164,6 +1199,23 @@ impl Draft {
         *place = Some(OwnedEffect::new(id, effect));
         self.effects.count += 1;
         Ok(id)
+    }
+
+    /// Forgets everything planned so far: the draft is again the one the
+    /// step began with, `counters` being the owner's.
+    #[cold]
+    fn reset(&mut self, counters: Counters) {
+        self.effects.clear();
+        self.counters = counters;
+        self.progress = Progress::Complete;
+        self.closed = None;
+        self.receipt_issued = None;
+        self.receipt_consumed = None;
+        self.released = None;
+        self.inline_outcome = None;
+        self.delegated_inline_resolved = None;
+        self.non_inline_resolved = None;
+        self.effects.pubrel = None;
     }
 
     fn frame(&mut self, connection: ConnectionKey, frame: OutboundFrame) -> Result<(), Stop> {
@@ -1354,6 +1406,11 @@ pub struct Owner {
     /// See `OwnerConfig::session_qos2_exchanges`.
     session_qos2_exchanges: usize,
     release_retry_slots: BTreeSet<usize>,
+    /// The exchanges in `SlotState::ReleaseRequested`, and the slot after
+    /// the last one a wake submitted: the next wake serves the first one
+    /// from there, in turn (`Owner::requested_release`).
+    release_requested_slots: BTreeSet<usize>,
+    release_cursor: usize,
     leases: LeaseTable,
     /// The latest operations that ended; see `OwnerConfig`.
     finished: BoundedQueue<Finished>,
@@ -1631,6 +1688,8 @@ impl Owner {
             session_qos2_exchanges: usize::try_from(config.session_qos2_exchanges.get())
                 .unwrap_or(usize::MAX),
             release_retry_slots: BTreeSet::new(),
+            release_requested_slots: BTreeSet::new(),
+            release_cursor: 0,
             leases,
             finished,
             finished_by_op: (config.retained_operations.get() > 256)
@@ -2342,6 +2401,10 @@ impl Owner {
                 self.slot_by_key.insert((session, packet_id), index);
                 self.release_retry_slots.insert(index);
             }
+            SlotState::ReleaseRequested => {
+                self.slot_by_key.insert((session, packet_id), index);
+                self.release_requested_slots.insert(index);
+            }
             SlotState::AnswerHeld { .. } => {
                 self.slot_by_key.insert((session, packet_id), index);
                 self.held_answers += 1;
@@ -2386,6 +2449,10 @@ impl Owner {
             SlotState::ReleaseRetry(_) => {
                 self.slot_by_key.remove(&(session, packet_id));
                 self.release_retry_slots.remove(&index);
+            }
+            SlotState::ReleaseRequested => {
+                self.slot_by_key.remove(&(session, packet_id));
+                self.release_requested_slots.remove(&index);
             }
             SlotState::AnswerHeld { .. } => {
                 self.slot_by_key.remove(&(session, packet_id));
@@ -2448,6 +2515,7 @@ impl Owner {
         let phase = match slot.state {
             SlotState::AdmissionPending(_) => ExchangePhase::AdmissionPending,
             SlotState::AwaitPubrel => ExchangePhase::AwaitPubrel,
+            SlotState::ReleaseRequested => ExchangePhase::ReleaseRequested,
             SlotState::ReleasePending(_) | SlotState::ReleaseRetry(_) => {
                 ExchangePhase::ReleasePending
             }
@@ -2478,6 +2546,7 @@ impl Owner {
                 deadline: in_flight.deadline(),
             },
             SlotState::AwaitPubrel => RawExchangeState::AwaitPubrel,
+            SlotState::ReleaseRequested => RawExchangeState::ReleaseRequested,
             SlotState::ReleasePending(in_flight) => RawExchangeState::ReleasePending {
                 operation: in_flight.operation,
                 phase: in_flight.phase,
@@ -2500,6 +2569,71 @@ impl Owner {
             state,
             admission: slot.admission.as_ref().map(|admission| admission.operation),
         })
+    }
+
+    /// Whether a release of an exchange of `session` is unresolved: its
+    /// PUBREL recorded and its termination not yet submitted, submitted
+    /// and its answer not yet applied, or fenced and owed again. The
+    /// logical close of the session's connection, its end and the open of
+    /// a session taking it over wait for none to be left.
+    #[must_use]
+    pub fn releases_unresolved(&self, session: SessionId) -> bool {
+        self.slots_by_session.get(&session).is_some_and(|indices| {
+            indices.iter().any(|index| {
+                matches!(
+                    self.slots[index].state,
+                    SlotState::ReleaseRequested
+                        | SlotState::ReleasePending(_)
+                        | SlotState::ReleaseRetry(_)
+                )
+            })
+        })
+    }
+
+    /// The exchanges whose PUBREL waits for its termination to be
+    /// submitted (`ExchangePhase::ReleaseRequested`).
+    #[must_use]
+    pub fn releases_requested(&self) -> usize {
+        self.release_requested_slots.len()
+    }
+
+    /// Whether a requested release needs a wake: one waits and no wake is
+    /// outstanding. The adapter then asks for one (`Input::MaintainReceipts`)
+    /// once the room, the receipt or the effect slot it waited for may be
+    /// back.
+    #[must_use]
+    pub fn release_wake_owed(&self) -> bool {
+        !self.release_requested_slots.is_empty() && self.release_continuation.is_none()
+    }
+
+    /// The requested release a wake serves: the first from the slot after
+    /// the last one served, in turn, so that each is served within one round.
+    fn requested_release(&self) -> Option<usize> {
+        self.release_requested_slots
+            .range(self.release_cursor..)
+            .next()
+            .or_else(|| self.release_requested_slots.first())
+            .copied()
+    }
+
+    /// The invariants of requested releases, checked in test builds after
+    /// each transition that records or submits one: the index holds exactly
+    /// the exchanges in `ReleaseRequested`, each one a known QoS 2 exchange
+    /// with no operation in flight (none was issued before its submission).
+    fn requested_releases_consistent(&self) -> bool {
+        self.release_requested_slots.iter().all(|&index| {
+            self.slots.get(index).is_some_and(|slot| {
+                slot.state == SlotState::ReleaseRequested
+                    && slot.qos == Qos::ExactlyOnce
+                    && slot.in_flight().is_none()
+                    && self.slot_by_key.get(&(slot.session, slot.packet_id)) == Some(&index)
+            })
+        }) && self
+            .slots
+            .values()
+            .filter(|slot| slot.state == SlotState::ReleaseRequested)
+            .count()
+            == self.release_requested_slots.len()
     }
 
     /// Whether any inbound exchange currently has an answer held behind an
@@ -2673,6 +2807,7 @@ impl Owner {
         if effects.count != 0 {
             effects.clear();
         }
+        effects.pubrel = None;
         self.scratch_effects = Some(effects);
     }
 
@@ -2880,21 +3015,40 @@ impl Owner {
             && draft.effects.count > 0
             && self.outbox.free_slots() < draft.effects.count.saturating_add(2)
         {
-            Self::rollback_delegated_change(change, &mut oracle);
-            return (
-                StepResult::NeedCapacity {
-                    need: CapacityNeed {
-                        resource: Resource::EffectSlots,
-                        amount: u64::try_from(
-                            draft.effects.count.saturating_add(2) - self.outbox.free_slots(),
-                        )
-                        .unwrap_or(u64::MAX),
-                        wake: WakeCondition::EffectAccepted,
+            let need = CapacityNeed {
+                resource: Resource::EffectSlots,
+                amount: u64::try_from(
+                    draft.effects.count.saturating_add(2) - self.outbox.free_slots(),
+                )
+                .unwrap_or(u64::MAX),
+                wake: WakeCondition::EffectAccepted,
+            };
+            if let Some(requested) = self.pubrel_refused(&Stop::Need(need), draft) {
+                *change = requested;
+            } else {
+                Self::rollback_delegated_change(change, &mut oracle);
+                return (
+                    StepResult::NeedCapacity {
+                        need,
+                        work_used: planned_work,
                     },
-                    work_used: planned_work,
-                },
-                0,
-            );
+                    0,
+                );
+            }
+        }
+        // A PUBREL planned without room for its answer: its request is
+        // recorded once its effects find room, or when the pressure on them
+        // is covered too (`records_release`); otherwise it is handed back.
+        if let Some(plan) = draft.effects.pubrel
+            && plan.waived
+        {
+            if let Some(slots) = NonZeroUsize::new(draft.effects.count)
+                && let Err(refusal) = self.outbox.check_reserve(slots)
+                && self.pubrel_reservation_refused(&refusal, draft).is_none()
+            {
+                return (StepResult::reservation_refused(refusal, planned_work), 0);
+            }
+            *change = self.release_requested(plan.slot, draft);
         }
         let direct_sink =
             sink.filter(|_| self.outbox.is_empty() && !self.outbox.has_live_reservations());
@@ -2905,16 +3059,23 @@ impl Owner {
             (None, _) => None,
             (Some(slots), true) => {
                 if let Err(refusal) = self.outbox.check_reserve(slots) {
-                    Self::rollback_delegated_change(change, &mut oracle);
-                    return (StepResult::reservation_refused(refusal, planned_work), 0);
+                    let Some(requested) = self.pubrel_reservation_refused(&refusal, draft) else {
+                        Self::rollback_delegated_change(change, &mut oracle);
+                        return (StepResult::reservation_refused(refusal, planned_work), 0);
+                    };
+                    *change = requested;
                 }
                 None
             }
             (Some(slots), false) => match self.outbox.reserve(slots) {
                 Ok(key) => Some(key),
                 Err(refusal) => {
-                    Self::rollback_delegated_change(change, &mut oracle);
-                    return (StepResult::reservation_refused(refusal, planned_work), 0);
+                    let Some(requested) = self.pubrel_reservation_refused(&refusal, draft) else {
+                        Self::rollback_delegated_change(change, &mut oracle);
+                        return (StepResult::reservation_refused(refusal, planned_work), 0);
+                    };
+                    *change = requested;
+                    None
                 }
             },
         };
@@ -3537,9 +3698,9 @@ impl Owner {
                         })
                     }
                     // After its PUBREL a client may only resend PUBREL.
-                    SlotState::ReleasePending(_) | SlotState::ReleaseRetry(_) => {
-                        protocol_error(draft)
-                    }
+                    SlotState::ReleaseRequested
+                    | SlotState::ReleasePending(_)
+                    | SlotState::ReleaseRetry(_) => protocol_error(draft),
                     SlotState::AckPending { .. } => Err(IMPOSSIBLE),
                 }
             }
@@ -3563,8 +3724,15 @@ impl Owner {
                     // The held frame repeats a PUBREC the client may hold:
                     // its PUBREL is served and the repetition never leaves.
                     // An answer this exchange preceded may leave.
+                    // Without room for the answer of its `Persist`, the
+                    // exchange records the request instead
+                    // (`ReleaseRequested`), once the plan without that room
+                    // found its effects room (`Owner::release_requested`).
                     SlotState::AnswerHeld { resent: true, .. } => {
-                        let change = self.plan_release(slot, None, draft)?;
+                        let change = match self.plan_pubrel(slot, draft)? {
+                            Ok(change) => change,
+                            Err(requested) => return Ok(requested),
+                        };
                         let seen = Seen {
                             slot,
                             order: None,
@@ -3573,11 +3741,13 @@ impl Owner {
                         self.plan_held_release(session.id, Some(seen), draft)?;
                         Ok(change)
                     }
-                    SlotState::AwaitPubrel => self.plan_release(slot, None, draft),
+                    SlotState::AwaitPubrel => match self.plan_pubrel(slot, draft)? {
+                        Ok(change) | Err(change) => Ok(change),
+                    },
                     // No second release, and no PUBCOMP before the commit.
-                    SlotState::ReleasePending(_) | SlotState::ReleaseRetry(_) => {
-                        Ok(Change::Nothing)
-                    }
+                    SlotState::ReleaseRequested
+                    | SlotState::ReleasePending(_)
+                    | SlotState::ReleaseRetry(_) => Ok(Change::Nothing),
                     SlotState::AckPending { .. } => Err(IMPOSSIBLE),
                 }
             }
@@ -3653,7 +3823,10 @@ impl Owner {
         // A business answer is admitted before its `Persist` exists
         // (`ReplyRoom`); a lifecycle or Will one was by its caller
         // (`PersistRoom`).
-        if business && !self.reply_admitted(draft) {
+        if business
+            && !self.reply_admitted(draft)
+            && !draft.effects.pubrel.is_some_and(|plan| plan.waived)
+        {
             return Err(sessions::no_reply_room());
         }
         let answered = self.persist_answered_on_accept && business;
@@ -4142,15 +4315,90 @@ impl Owner {
         }
     }
 
-    /// One counted wake represents all deferred known-fenced releases. It
-    /// is scheduled only after an absolute confirmed prefix leaves room.
+    /// A PUBREL whose release finds no room for its answer, and whose plan
+    /// without that room found its effects room: whatever was planned for
+    /// it is forgotten, and the exchange records the request. Nothing is
+    /// issued: no operation, no receipt, no PUBCOMP. Short of effect slots
+    /// as well, the PUBREL is handed back (rule
+    /// `inbound_qos2.await_pubrel.pubrel.defer`).
+    #[cold]
+    fn release_requested(&self, slot: usize, draft: &mut Draft) -> Change {
+        draft.reset(self.counters);
+        Change::ReleaseRequested { slot }
+    }
+
+    /// The pressures on the release of a PUBREL of a known exchange under
+    /// which the exchange records the request (`ReleaseRequested`) instead
+    /// of the PUBREL being handed back. The one place that decides it:
+    /// today the room for the answer of its `Persist` (`ReplyRoom`) alone,
+    /// short of effect slots or receipts the PUBREL is handed back (rule
+    /// `inbound_qos2.await_pubrel.pubrel.defer`). A refused work grant
+    /// always hands it back.
+    #[inline]
+    fn records_release(stop: &Stop) -> bool {
+        *stop == sessions::no_reply_room()
+    }
+
+    /// The release of a PUBREL of a known exchange at `slot`: planned
+    /// (`Ok(Ok)`), its request recorded at once (`Ok(Err)`), or handed back.
+    /// Refused only for the room of its answer, it is planned again without
+    /// that room: its step records the request if its effects find room
+    /// (`Owner::pubrel_refused`).
+    fn plan_pubrel(&self, slot: usize, draft: &mut Draft) -> Result<Result<Change, Change>, Stop> {
+        draft.effects.pubrel = Some(PubrelPlan {
+            slot,
+            waived: false,
+        });
+        match self.plan_release(slot, None, draft) {
+            Ok(change) => Ok(Ok(change)),
+            Err(stop) if stop == sessions::no_reply_room() => {
+                draft.reset(self.counters);
+                draft.effects.pubrel = Some(PubrelPlan { slot, waived: true });
+                self.plan_release(slot, None, draft).map(Ok)
+            }
+            Err(stop) if Self::records_release(&stop) => {
+                Ok(Err(self.release_requested(slot, draft)))
+            }
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// `pubrel_refused` for a refused reservation.
+    #[cold]
+    fn pubrel_reservation_refused(
+        &self,
+        refusal: &crate::contract::effects::ReserveRefused,
+        draft: &mut Draft,
+    ) -> Option<Change> {
+        match refusal {
+            crate::contract::effects::ReserveRefused::Need(need) => {
+                self.pubrel_refused(&Stop::Need(*need), draft)
+            }
+            _ => None,
+        }
+    }
+
+    /// The step of a PUBREL whose release meets `stop` for its effects:
+    /// the request recorded instead, when `records_release` covers it.
+    #[cold]
+    fn pubrel_refused(&self, stop: &Stop, draft: &mut Draft) -> Option<Change> {
+        let plan = draft.effects.pubrel?;
+        Self::records_release(stop).then(|| self.release_requested(plan.slot, draft))
+    }
+
+    /// One counted wake represents all deferred known-fenced releases and
+    /// all requested releases. A fenced one is scheduled only after an
+    /// absolute confirmed prefix leaves room; a requested one whenever the
+    /// adapter asks, once what it waited for may be back.
     fn plan_release_wake(&self, draft: &mut Draft) -> Result<Option<Change>, Stop> {
-        if !self.receipts.enabled
-            || self.release_continuation.is_some()
-            || !self.receipts.control_available()
-            || (self.release_retry_slots.is_empty()
-                && !self.pubsub.has_control_work(self.message_now))
-        {
+        if self.release_continuation.is_some() {
+            return Ok(None);
+        }
+        let fenced = self.receipts.enabled
+            && self.receipts.control_available()
+            && (!self.release_retry_slots.is_empty()
+                || self.pubsub.has_control_work(self.message_now));
+        if !fenced && self.release_requested_slots.is_empty() {
             return Ok(None);
         }
         let continuation = draw(
@@ -4167,25 +4415,34 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<Change, Stop> {
         if self.release_continuation == Some(continuation) {
+            let control = self.receipts.control_available();
+            if control
+                && let Some((slot, refused)) =
+                    self.release_retry_slots.first().copied().and_then(|slot| {
+                        match &self.slots[slot].state {
+                            SlotState::ReleaseRetry(refused) => Some((slot, (**refused).clone())),
+                            _ => None,
+                        }
+                    })
+            {
+                return self.plan_release(slot, Some(refused), draft);
+            }
+            // A requested release is submitted as a PUBREL with room would
+            // have been. Refused, this wake waits for what it lacks.
+            if let Some(slot) = self.requested_release() {
+                let change = self.plan_release(slot, None, draft)?;
+                self.plan_held_release(self.slots[slot].session, None, draft)?;
+                return Ok(change);
+            }
             // Another control may have used the available room since the
             // wake. Consume this wake without spinning or losing the work;
             // a subsequent confirmed prefix makes it eligible again.
-            if !self.receipts.control_available() {
+            if !control {
                 return Ok(Change::ReleaseYield);
             }
-            let Some((slot, refused)) =
-                self.release_retry_slots.first().copied().and_then(|slot| {
-                    match &self.slots[slot].state {
-                        SlotState::ReleaseRetry(refused) => Some((slot, (**refused).clone())),
-                        _ => None,
-                    }
-                })
-            else {
-                return Ok(self
-                    .plan_pubsub_control_work(None, draft)?
-                    .unwrap_or(Change::ReleaseYield));
-            };
-            return self.plan_release(slot, Some(refused), draft);
+            return Ok(self
+                .plan_pubsub_control_work(None, draft)?
+                .unwrap_or(Change::ReleaseYield));
         }
         if self.release_continuations_started
             && self.pubsub.continuation != Some(continuation)
@@ -4214,7 +4471,10 @@ impl Owner {
         });
         let in_flight = self.plan_submission(operation, recipe, None, draft)?;
         Ok(Change::Release {
-            resumed: matches!(held.state, SlotState::ReleaseRetry(_)),
+            resumed: matches!(
+                held.state,
+                SlotState::ReleaseRetry(_) | SlotState::ReleaseRequested
+            ),
             slot,
             in_flight,
             refused,
@@ -5577,6 +5837,18 @@ impl Owner {
                 self.release_continuations_started = true;
             }
             Change::ReleaseYield => self.release_continuation = None,
+            Change::ReleaseRequested { slot } => {
+                if !matches!(
+                    self.slots.get(slot).map(|h| &h.state),
+                    Some(SlotState::AwaitPubrel | SlotState::AnswerHeld { resent: true, .. })
+                ) {
+                    return Err(STALE);
+                }
+                self.unindex_slot_state(slot);
+                self.slots[slot].state = SlotState::ReleaseRequested;
+                self.index_slot_state(slot);
+                debug_assert!(self.requested_releases_consistent());
+            }
             Change::Release {
                 resumed,
                 slot,
@@ -5586,6 +5858,9 @@ impl Owner {
                 if self.slots.get(slot).is_none() {
                     return Err(STALE);
                 }
+                if self.slots[slot].state == SlotState::ReleaseRequested {
+                    self.release_cursor = slot.saturating_add(1);
+                }
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
                 held.state = SlotState::ReleasePending(in_flight);
@@ -5594,6 +5869,7 @@ impl Owner {
                 }
                 held.release_preparations = held.release_preparations.saturating_add(1);
                 self.index_slot_state(slot);
+                debug_assert!(!resumed || self.requested_releases_consistent());
                 if let Some(refused) = refused {
                     self.remember_finished(refused)?;
                 }
@@ -5872,6 +6148,8 @@ mod collector_room;
 mod grant_pins;
 #[cfg(test)]
 mod ready_work;
+#[cfg(test)]
+mod release_requested;
 #[cfg(test)]
 mod route_work;
 #[cfg(test)]
