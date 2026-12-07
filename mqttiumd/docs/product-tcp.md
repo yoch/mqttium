@@ -334,9 +334,8 @@ with it, at sixteen connections.
 | Physical receipts | 8,192 | 65,536 |
 | Closed generations remembered | 8 | 8 |
 
-Timers, ordinary inputs, the effect box and the outgoing identifier bindings
-are multiplied for every further sixteen connections of the limit; the effect
-box stops at 4,096 and the commands in flight at 512. A full input queue slows its peer through
+Timers, ordinary inputs and the effect box are multiplied for every further
+sixteen connections of the limit; the effect box stops at 4,096 and the commands in flight at 512. A full input queue slows its peer through
 TCP and closes nothing; the store worker commits the commands waiting in
 its queue as one transaction (record 0045). Maintenance and the single lifecycle flight share reserved four-slot
 writer request/reply lanes. Maintenance has four owner control inputs; closure
@@ -346,8 +345,14 @@ timers are removed only after their corresponding owner transition applies.
 There are 32,768 incoming exchange entries, eight for each session the
 broker can hold whatever `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
-outgoing delivery table of the same size with 64 MiB of loaded payload; the
-outgoing identifier bindings are 128 per sixteen connections. QoS 0 fanout has
+outgoing delivery table of the same size with 64 MiB of loaded payload. The
+outgoing identifier bindings (a PUBREL's packet identifier bound to its
+delivery until PUBCOMP) are bounded by that table: 32,768 per owner, the
+coordinator and each delivery shard alike, whatever `--max-connections`, since
+each binding names a distinct live delivery row. They are not the PUBLISH
+window: PUBRELs a resumed session is sent again take no place of the new
+connection's window, so one connection may hold more bindings than its window.
+QoS 0 fanout has
 a volatile queue of 32,768 entries whose payload is charged per recipient
 reference, although immutable payload bytes are shared, against a limit of
 64 MiB. A new fanout that does not fit is dropped as a batch with
