@@ -971,8 +971,9 @@ struct ClosingGeneration {
     /// Its session open was outstanding at the seal and is not yet
     /// resolved: its commit queues its closing facts then.
     opening: bool,
-    /// Its close intent (the end or the detach of its session) is queued
-    /// and has not yet been taken into the lifecycle order: until then a
+    /// Its close intent, an end of its session or a detach that changes
+    /// its stored expiry (`intent_gates_successor`), is queued and has not
+    /// yet been taken into the lifecycle order: until then a
     /// successor of its Client Identifier waits, settled or not
     /// (`takeover_blocked_by`). Its transport's close, applied meanwhile,
     /// unbinds the session in the owner, which then still holds the
@@ -1835,6 +1836,20 @@ impl Runtime<'_> {
                 observed_at: intent.observed_at,
             }),
             SessionExpiry::Never => None,
+        }
+    }
+
+    /// Whether a successor of the closing generation's Client Identifier
+    /// waits until its close input `input` is taken into the lifecycle
+    /// order (`ClosingGeneration::intent_queued`): an end, with or without
+    /// a Will, or a detach that changes the expiry the session is stored
+    /// with (`stored`). A detach that keeps it changes nothing a successor
+    /// would resume: the successor may join an open's batch meanwhile.
+    fn intent_gates_successor(input: &Input, stored: SessionExpiry) -> bool {
+        match input {
+            Input::EndSession { .. } | Input::EndSessionWill { .. } => true,
+            Input::DetachSession { expiry, .. } => *expiry != stored,
+            _ => true,
         }
     }
 
@@ -4638,7 +4653,7 @@ impl Runtime<'_> {
             if let Some(session) = peer.session
                 && let Some(input) = Self::closure_input(session, generation, opened_by, intent)
             {
-                closing.intent_queued = true;
+                closing.intent_queued = Self::intent_gates_successor(&input, peer.connect_expiry);
                 self.queue(input)?;
             }
             self.session_requests
@@ -4998,7 +5013,8 @@ impl Runtime<'_> {
                             Self::closure_input(session, generation, Some(changed_by), intent)
                         {
                             if let Some(closing) = self.closing_generations.get_mut(&generation) {
-                                closing.intent_queued = true;
+                                closing.intent_queued =
+                                    Self::intent_gates_successor(&input, expiry);
                             }
                             self.queue(input)?;
                         }
