@@ -152,6 +152,11 @@ impl Owner {
             deferred: self.wills.deferred,
         }
     }
+    /// The read of the Will inventory whose page the owner awaits.
+    #[must_use]
+    pub fn will_read(&self) -> Option<EffectId> {
+        self.wills.read.map(|read| read.effect)
+    }
     /// Whether a read of the Will inventory is owed: the runtime asks for
     /// one only then.
     #[must_use]
