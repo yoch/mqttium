@@ -2,7 +2,7 @@
 //! place: while the writer holds the lane, its retry instant, already
 //! past, is not due (`will_barrier_due`), so no pass runs again and again
 //! for it; the place the writer frees, and that signal alone, sends it.
-use super::external_release::{Untick, arrived, released_from_a_wait};
+use super::external_release::{Untick, arrived, lane_space};
 use super::*;
 use std::sync::atomic::AtomicBool;
 
@@ -62,10 +62,10 @@ pub(super) fn quiet_passes(
     }
 }
 
-/// The time the connections' CONNECT deadline (three seconds) must still
-/// leave when the release starts: the refused open's wait is bounded by
-/// that deadline, and the signal must end the wait before it.
-const CONNECT_LEFT: Duration = Duration::from_secs(1);
+/// How far the frozen clock moves past the barriers' retry instant: well
+/// short of the connections' CONNECT deadline (three seconds), which it
+/// never reaches.
+const PAST_RETRY: Duration = Duration::from_millis(1500);
 
 /// Whether a barrier refused by the full control lane is pending: one
 /// connection's open is not with the writer, and the lane refused it.
@@ -80,18 +80,23 @@ fn barrier_refused(runtime: &Runtime<'_>) -> bool {
 /// The coordinator's control lane, built as the writer builds it
 /// (`writer::owner_request_lanes`) but of one place, is held: nothing
 /// reads it. A first client's Will barrier fills it; a second client's,
-/// due at once, is refused (`will_barrier_blocked`). For half a second,
-/// long after its retry instant passed, no pass of the coordinator may end
-/// in a wait for an instant already reached, and it makes no more than a
-/// few passes (the tick would make a hundred): its wait is quiet. Then the releasing thread takes
-/// the first barrier and withholds it from the writer, so that no answer
-/// of the writer exists: the place freed alone must wake the coordinator,
-/// before the CONNECT deadline that bounds its wait, and the second barrier must be submitted while the
-/// first is still withheld. Both CONNACKs arrive once the lane is
-/// forwarded to the writer.
+/// due at once, is refused (`will_barrier_blocked`). The coordinator's
+/// clock is frozen before either connection is accepted and only moved by
+/// the case, so that no host delay reaches the CONNECT deadline: moved
+/// past the barriers' retry instant, short of that deadline, the passes
+/// must leave the refusal standing, owe no tick and end in a wait for a
+/// future instant, not for the retry already reached. Then a releasing
+/// thread takes the first barrier and withholds it from the writer, so
+/// that no answer of the writer exists: the coordinator, in a real wait
+/// with a wall-clock watchdog, must be woken, the lane's space signal
+/// (`lane_space`) among the signals, and the second barrier must reach
+/// the lane while the first is still withheld. Both CONNACKs arrive once
+/// the lane is forwarded to the writer, the clock still where it was.
 #[test]
 fn a_refused_will_barrier_waits_quietly_and_goes_on_the_space_signal() {
     with_runtime(128, |runtime, _| {
+        let _untick = Untick::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
         let requests = crate::wake::Wake::new();
         let (_business, (held, lane)) =
             crate::writer::owner_request_lanes(1, 1, &requests, &runtime.wake);
@@ -106,34 +111,57 @@ fn a_refused_will_barrier_waits_quietly_and_goes_on_the_space_signal() {
             runtime.connect(generation, connect).unwrap();
             clients.push((client, Vec::new()));
         }
-        // Reach the refusal, then measure the wait it leaves.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let watchdog = Instant::now() + PATIENCE;
         while !barrier_refused(runtime) {
-            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
-            super::external_release::round(runtime, Instant::now());
+            assert!(Instant::now() < watchdog, "{}", runtime.rest_report());
+            super::external_release::round(runtime, clock.now());
         }
-        let quiet = quiet_passes(
-            runtime,
-            "refused barrier",
-            Duration::from_millis(500),
-            barrier_refused,
-        );
+        // Past the retry instant, short of the CONNECT deadline: the
+        // passes end in a wait for a future instant, the refusal standing.
+        clock.advance(PAST_RETRY);
+        let now = clock.now();
         assert!(
-            quiet.spins == 0 && quiet.ticked == 0 && quiet.passes <= 20,
-            "the refused barrier's past retry is due again and again: {quiet:?}"
+            runtime
+                .will_connects
+                .values()
+                .all(|pending| pending.retry_at < now),
+            "a barrier's retry instant is not past"
         );
-        let seen = Arc::new(AtomicBool::new(false));
-        let release = {
-            let seen = seen.clone();
-            let writer = original.clone();
-            move |release: super::external_release::Release| {
-                release.released();
+        let mut passes = 0;
+        loop {
+            let before = runtime.progress;
+            runtime.turn_at(now).unwrap();
+            let idle = runtime.progress == before;
+            let end = runtime.after_pass(idle, true, now);
+            passes += 1;
+            assert!(
+                barrier_refused(runtime),
+                "released while held; {}",
+                runtime.rest_report()
+            );
+            assert_eq!(runtime.tick_obligation(), None, "a tick bounds the wait");
+            if let Some(until) = end.wait_until() {
+                assert!(
+                    until.is_none_or(|until| until > now),
+                    "the refused barrier's past retry is due again: a wait for {:?} before now",
+                    until.map(|until| now.saturating_duration_since(until))
+                );
+                break;
+            }
+            assert!(passes < 20, "{passes} passes without a wait");
+        }
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let over = Arc::new(AtomicBool::new(false));
+        let _ = runtime.wake.take_sets_for_test();
+        let releaser = {
+            let (seen, over, writer) = (seen.clone(), over.clone(), original.clone());
+            thread::spawn(move || {
                 let first = lane.try_recv().expect("the lane holds the first barrier");
                 let limit = Instant::now() + PATIENCE;
-                while !lane.ready_to_receive() && Instant::now() < limit && !release.over() {
+                while !lane.ready_to_receive() && Instant::now() < limit {
                     thread::sleep(Duration::from_millis(1));
                 }
-                seen.store(lane.ready_to_receive(), Ordering::SeqCst);
+                *seen.lock().unwrap() = Some(lane.ready_to_receive());
                 let forward = |mut request| loop {
                     match writer.try_send(request) {
                         Ok(()) => return true,
@@ -147,7 +175,7 @@ fn a_refused_will_barrier_waits_quietly_and_goes_on_the_space_signal() {
                 if !forward(first) {
                     return;
                 }
-                while !release.over() {
+                while !over.load(Ordering::SeqCst) {
                     while let Ok(request) = lane.try_recv() {
                         if !forward(request) {
                             return;
@@ -155,25 +183,90 @@ fn a_refused_will_barrier_waits_quietly_and_goes_on_the_space_signal() {
                     }
                     thread::sleep(Duration::from_millis(1));
                 }
-            }
+            })
         };
-        released_from_a_wait(
-            runtime,
-            "refused barrier",
-            CONNECT_LEFT,
-            super::external_release::lane_space(),
-            barrier_refused,
-            release,
-            |_| {
-                clients
-                    .iter_mut()
-                    .all(|(client, seen)| arrived(client, seen, 0x20, 1))
-            },
-        );
+        // Real waits, which only a signal ends before the watchdog; the
+        // passes between them at the frozen instant.
+        let mut sets = Vec::new();
+        let watchdog = Instant::now() + PATIENCE;
+        'waits: loop {
+            let signalled = runtime.wake.wait_until(Some(watchdog));
+            assert!(
+                signalled,
+                "no signal ended the wait after the release; {}",
+                runtime.rest_report()
+            );
+            sets.extend(runtime.wake.take_sets_for_test());
+            loop {
+                let before = runtime.progress;
+                runtime.turn_at(now).unwrap();
+                let idle = runtime.progress == before;
+                let end = runtime.after_pass(idle, true, now);
+                if !barrier_refused(runtime) {
+                    break 'waits;
+                }
+                if let Some(until) = end.wait_until() {
+                    assert!(until.is_none_or(|until| until > now), "a past instant");
+                    break;
+                }
+            }
+        }
+        let space = lane_space();
+        while !sets
+            .iter()
+            .any(|set| set.site.file().ends_with(space.0) && set.site.line() == space.1)
+        {
+            assert!(
+                Instant::now() < watchdog,
+                "the barrier went on without the lane's space signal ({}:{}); the sets: {:?}",
+                space.0,
+                space.1,
+                sets.iter().map(ToString::to_string).collect::<Vec<_>>()
+            );
+            thread::sleep(Duration::from_millis(1));
+            sets.extend(runtime.wake.take_sets_for_test());
+        }
+        let submitted = loop {
+            if let Some(submitted) = *seen.lock().unwrap() {
+                break submitted;
+            }
+            assert!(
+                Instant::now() < watchdog,
+                "the releasing thread did not decide"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
         assert!(
-            seen.load(Ordering::SeqCst),
+            submitted,
             "the refused barrier was not submitted on the place freed alone"
         );
+        // Both CONNACKs, the clock still at the same instant.
+        let watchdog = Instant::now() + PATIENCE;
+        loop {
+            let before = runtime.progress;
+            runtime.turn_at(now).unwrap();
+            let idle = runtime.progress == before;
+            let end = runtime.after_pass(idle, true, now);
+            if clients
+                .iter_mut()
+                .all(|(client, seen)| arrived(client, seen, 0x20, 1))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < watchdog,
+                "a CONNACK is missing; {}",
+                runtime.rest_report()
+            );
+            if end.wait_until().is_some() {
+                runtime
+                    .wake
+                    .wait_until(Some(Instant::now() + Duration::from_millis(10)));
+            }
+        }
+        assert_eq!(clock.now(), now, "the clock moved");
+        over.store(true, Ordering::SeqCst);
+        releaser.join().unwrap();
         runtime.writer.threaded_mut().control_sender = original;
     });
 }
