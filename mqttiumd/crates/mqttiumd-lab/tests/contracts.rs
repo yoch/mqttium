@@ -548,7 +548,12 @@ fn a_pubrel_short_of_capacity_is_consumed_into_a_requested_release() {
     assert_eq!(request["disposition"], "TRANSITION");
     assert_eq!(request["next_state_class"], "ReleaseRequested");
     assert_eq!(request["required_effects"], serde_json::json!([]));
-    for effect in ["Persist", "ArmDeadline", "EmitPubcomp", "EmitPubcompNotFound"] {
+    for effect in [
+        "Persist",
+        "ArmDeadline",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+    ] {
         assert!(
             request["forbidden_effects"]
                 .as_array()
@@ -573,7 +578,11 @@ fn a_pubrel_short_of_capacity_is_consumed_into_a_requested_release() {
         rule["state_class"] == "ReleaseRequested"
             && rule["id"] != "inbound_qos2.release_requested.wake.submit"
     }) {
-        assert_eq!(rule["next_state_class"], "ReleaseRequested", "{}", rule["id"]);
+        assert_eq!(
+            rule["next_state_class"], "ReleaseRequested",
+            "{}",
+            rule["id"]
+        );
         for effect in ["Persist", "ArmDeadline", "EmitPubcomp"] {
             assert!(
                 !rule["required_effects"]
