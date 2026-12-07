@@ -442,6 +442,8 @@ pub struct LogStore {
     /// Whether the checkpoint's rename took effect could not be told:
     /// nothing more is written until a reopen reads which checkpoint holds.
     stalled: bool,
+    /// Whether the stall was reported ([`LogStore::take_stall_notice`]).
+    stall_reported: bool,
     points: Points,
     #[cfg(feature = "log-write-points")]
     write_hook: Option<Box<dyn FnMut(LogWritePoint) + Send>>,
@@ -554,6 +556,7 @@ impl LogStore {
                     rotation_due: None,
                     dir_sync_due: false,
                     stalled: false,
+                    stall_reported: false,
                     points,
                     #[cfg(feature = "log-write-points")]
                     write_hook: None,
@@ -708,6 +711,7 @@ impl LogStore {
             // it).
             dir_sync_due,
             stalled: false,
+            stall_reported: false,
             points,
             #[cfg(feature = "log-write-points")]
             write_hook: None,
@@ -719,6 +723,35 @@ impl LogStore {
     #[cfg(feature = "log-write-points")]
     pub fn set_write_hook(&mut self, hook: Option<Box<dyn FnMut(LogWritePoint) + Send>>) {
         self.write_hook = hook;
+    }
+
+    /// Whether the store has stalled: a checkpoint's rename could not be
+    /// told to have taken effect or not, and nothing more is written (every
+    /// write answers `PendingOrUnknown` with [`UnknownCause::Stalled`])
+    /// until the store is reopened, which reads which checkpoint holds.
+    #[must_use]
+    pub fn is_stalled(&self) -> bool {
+        self.stalled
+    }
+
+    /// True once, the first time it is asked after the store stalled: the
+    /// transition to report to the operator, with a reopen as the recovery.
+    /// A stall happens in a checkpoint the store starts by itself as well
+    /// as in [`compact`](Self::compact), whose error a threshold checkpoint
+    /// does not return.
+    pub fn take_stall_notice(&mut self) -> bool {
+        let notice = self.stalled && !self.stall_reported;
+        self.stall_reported |= notice;
+        notice
+    }
+
+    /// The cause of a write answered unknown before its frame was written.
+    fn unwritten_cause(&self) -> UnknownCause {
+        if self.stalled {
+            UnknownCause::Stalled
+        } else {
+            UnknownCause::Commit
+        }
     }
 
     /// Configures the automatic checkpoint compaction threshold in bytes.
@@ -1051,7 +1084,7 @@ impl LogStore {
             let probe = self.on_failing_medium(commands);
             let failing = Applied::unknown(UnknownCause::FailingMedium);
             return Ok(if probe.contains(&failing) {
-                vec![Applied::unknown(UnknownCause::Commit); commands.len()]
+                vec![Applied::unknown(self.unwritten_cause()); commands.len()]
             } else {
                 probe
             });
@@ -1260,7 +1293,7 @@ impl DurableStore for LogStore {
         let Ok(prev_len) = self.flush_prepared_frame() else {
             let probe = self.on_failing_medium(std::slice::from_ref(&command))[0];
             return if probe == Applied::unknown(UnknownCause::FailingMedium) {
-                Applied::unknown(UnknownCause::Commit)
+                Applied::unknown(self.unwritten_cause())
             } else {
                 probe
             };
