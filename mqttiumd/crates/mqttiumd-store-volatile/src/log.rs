@@ -84,6 +84,10 @@ pub enum StorePoint {
     /// before it takes the lease. An error is ignored: the point exists for
     /// another process acting meanwhile.
     Creating,
+    /// The checkpoint image is prepared under its temporary name, before it
+    /// is renamed over `<path>`. An error is ignored: the point exists for a
+    /// change of the directory meanwhile.
+    CheckpointRenaming,
     /// The checkpoint image was renamed over `<path>`, before the
     /// directory sync. An error: that sync fails.
     CheckpointRenamed,
@@ -741,6 +745,7 @@ impl LogStore {
             let _ = remove_file(&tmp);
             return Err(error);
         }
+        let _ = self.points.pass(StorePoint::CheckpointRenaming);
         if let Err(error) = std::fs::rename(&tmp, &self.path) {
             // An error of the rename is no proof it did not happen: the
             // image still under its temporary name says it did not.
