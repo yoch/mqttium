@@ -11619,6 +11619,8 @@ mod session_debt;
 mod set_up_connect;
 #[path = "runtime_tests/settle_gate.rs"]
 mod settle_gate;
+#[path = "runtime_tests/settled_latch.rs"]
+mod settled_latch;
 #[path = "runtime_tests/settled_wait.rs"]
 mod settled_wait;
 #[cfg(feature = "model-trace")]
