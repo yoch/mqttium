@@ -11428,6 +11428,8 @@ mod scalar_will_discovery;
 mod session_deadlines;
 #[path = "runtime_tests/session_debt.rs"]
 mod session_debt;
+#[path = "runtime_tests/settled_latch.rs"]
+mod settled_latch;
 #[path = "runtime_tests/settled_wait.rs"]
 mod settled_wait;
 #[cfg(feature = "model-trace")]
