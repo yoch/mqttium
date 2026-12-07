@@ -345,3 +345,58 @@ fn a_definitive_refusal_of_an_end_stops_before_a_successor_resumes() {
         );
     });
 }
+
+/// As above, but A's DISCONNECT keeps its Session Expiry Interval (Never,
+/// as at its CONNECT): its detach changes nothing stored and waits for C's
+/// open like the end did. It does not keep B from the batch C's open is
+/// in: B's open is submitted while C's answer is still held, and B
+/// resumes the session, which persists, with Session Present 1, and with
+/// it A's subscription.
+#[test]
+fn an_unchanged_detach_does_not_keep_a_successor_from_the_batch() {
+    with_runtime(128, |runtime, _| {
+        let (b, mut b_client, c, mut c_client) =
+            successor_behind_an_unrelated_open(runtime, vec![0, 5, 0x11, 0xff, 0xff, 0xff, 0xff]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !submitted(runtime, b) && Instant::now() < deadline {
+            round(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            submitted(runtime, c),
+            "C's open was answered while effects were held"
+        );
+        assert!(
+            submitted(runtime, b),
+            "B waits behind a detach that changes nothing stored; {}",
+            runtime.rest_report()
+        );
+        runtime.hold_effects = false;
+        let frames = serve(
+            runtime,
+            &mut [&mut b_client, &mut c_client],
+            PATIENCE,
+            |frames| connack(&frames[0]).is_some() && connack(&frames[1]).is_some(),
+        );
+        assert_eq!(
+            connack(&frames[1]).map(|body| body[..2].to_vec()),
+            Some(vec![0, 0]),
+            "C's CONNACK: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        assert_eq!(
+            connack(&frames[0]).map(|body| body[..2].to_vec()),
+            Some(vec![1, 0]),
+            "B did not resume the persisting session: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        runtime.packet(c, 0x30, vec![0, 1, b't', 0, b'x']).unwrap();
+        let frames = serve(runtime, &mut [&mut b_client], PATIENCE, |frames| {
+            frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30)
+        });
+        assert!(
+            frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
+            "B did not inherit A's subscription: {frames:?}"
+        );
+    });
+}
