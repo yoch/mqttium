@@ -10,6 +10,24 @@ per JSON file of `v1/` and `schema/v1/`, in path order. `mqttiumd-lab
 validate` prints it, a manifest records it, and a qualifying result names
 it. The examples illustrate the contract and are not part of the digest.
 
+## Digest ledger
+
+The digest moves whenever a JSON file of `v1/` or `schema/v1/` changes. That
+includes `v1/requirements.json`, which records the SHA-256 of every accepted
+decision record: amending an accepted record, or accepting a new one, moves
+the digest once the register is regenerated (`tools/build_corpus.py`). A
+decision record therefore cannot state the digest that results from it; this
+ledger does, and it is outside the digest. Each row is one change. A result
+or a reception stays bound to the digest it names.
+
+| Date | Change | Previous digest | New digest |
+| - | - | - | - |
+| 5 December 2026 | P1: a fenced inbound release is issued again after its delay (records 0013 and 0071); the catalogue and the transition registry changed, the requirement register was not regenerated | `ff1f1ab100766dd5b0352b53834e7de5c899a8912afd1cd904b333281717f747` | `77cfd7acbd28aa2c50833855d50b4f82e41c2fedd14f4824e813170cfd727345` |
+| 7 December 2026 | The requirement register regenerated: records 0013, 0055 and 0071 as amended since, record 0072 added | `77cfd7acbd28aa2c50833855d50b4f82e41c2fedd14f4824e813170cfd727345` | `39dd25b8ab33794491c16ac5277f5dec754bbb46f12d52bf04b5ec503c2afb25` |
+
+Earlier digests are named by the reports and journals of the receptions that
+used them (`docs/reports/`, `docs/reception/`).
+
 ## Layout
 
 | Path | Content |
