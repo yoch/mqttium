@@ -843,6 +843,73 @@ fn release_capacity_is_what_the_core_checks_before_it_submits() {
     }
 }
 
+/// Record 0074, as amended: the guard every PUBLISH meets first. While a
+/// control result is pending or a lifecycle transition is under way, the
+/// owner hands every PUBLISH back intact before it examines the slot of its
+/// identifier (`Owner::plan_packet`): the guard takes precedence over every
+/// other PUBLISH row of the inbound machine, in every state, whatever the
+/// connection and the effect capacity. A PUBLISH handed back emits nothing.
+#[test]
+fn the_publish_gate_precedes_every_publish_row() {
+    let (catalog, registry) = p1();
+    let every = names_of(&catalog["effects"]);
+    // AdmissionPending first: its rows absorbed a held repeat.
+    for state in [
+        "AdmissionPending",
+        "Absent",
+        "AwaitPubrel",
+        "ReleaseRequested",
+        "ReleasePending",
+    ] {
+        for connection in ["same", "resumed"] {
+            for capacity in ["sufficient", "insufficient"] {
+                let rule = covering(
+                    &registry,
+                    "inbound_qos2",
+                    state,
+                    "PublishQos2",
+                    &[
+                        ("publish_gate", "held"),
+                        ("connection", connection),
+                        ("effect_capacity", capacity),
+                    ],
+                );
+                let context = format!("{state} {connection} {capacity}: {}", rule["id"]);
+                assert_eq!(rule["disposition"], "DEFER", "{context}");
+                assert_eq!(rule["next_state_class"], state, "{context}");
+                assert_eq!(
+                    names_of(&rule["required_effects"]),
+                    Vec::<&str>::new(),
+                    "{context}"
+                );
+                let forbidden = names_of(&rule["forbidden_effects"]);
+                for effect in &every {
+                    assert!(forbidden.contains(effect), "{context}: {effect}");
+                }
+            }
+        }
+    }
+    let event = catalog["event_classes"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .find(|event| event["name"] == "PublishQos2")
+        .expect("PublishQos2");
+    assert_eq!(
+        names_of(&event["guard_dimensions"]).first(),
+        Some(&"publish_gate"),
+        "the gate is the first guard of a PUBLISH"
+    );
+    let held = meaning(&catalog, "publish_gate", "held");
+    assert!(held.contains("pending control result"), "{held:?}");
+    assert!(held.contains("lifecycle transition"), "{held:?}");
+    let sufficient = meaning(&catalog, "effect_capacity", "sufficient");
+    assert!(
+        !sufficient.contains("control result"),
+        "the gate is not a capacity: {sufficient:?}"
+    );
+}
+
 /// Record 0074, as amended (DEM-010): a late admission result is judged
 /// against the terminal history the owner retains for the operation it
 /// names before anything else. A stale identity does not make a
