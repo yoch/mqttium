@@ -755,7 +755,7 @@ impl LogStore {
         self.rotate()?;
         let state = self.store.snapshot().map_err(OpenError::Read)?;
         let tmp = prepare_state_image(&self.path, &state, self.policy.as_ref(), &self.lease)?;
-        if let Err(error) = remove_state_sidecars(&self.path) {
+        if let Err(error) = remove_state_sidecars(&self.path, &self.lease) {
             let _ = remove_file(&tmp);
             return Err(error);
         }
