@@ -1564,9 +1564,35 @@ fn a_legacy_taken_over_connection_is_closed_without_a_packet() {
     );
 }
 
+/// The most a timing sample of `timed_close` may owe to the client itself:
+/// on each side of the measured time, the last exchange and the look that
+/// saw the close must each have taken less than this. Twice this is under
+/// the 500 ms that separate the two acceptance windows of the witness.
+const SAMPLE_SLACK: Duration = Duration::from_millis(200);
+
 /// Keep Alive `keep_alive` s and no Server Keep Alive in the CONNACK: how
-/// long after its last packet the silent client is closed.
+/// long after its last packet the silent client is closed. A sample the
+/// client's own pauses could have stretched is refused and taken again.
 fn silent_client_closed_after(keep_alive: u16) -> Duration {
+    let mut refused = Vec::new();
+    for _ in 0..5 {
+        match timed_close(keep_alive) {
+            Ok(elapsed) => return elapsed,
+            Err(why) => refused.push(why),
+        }
+    }
+    panic!("conformance-guard: timing-sample (five samples refused: {refused:?})");
+}
+
+/// One sample of `silent_client_closed_after`: the time from before the
+/// last packet is written to the look that saw the close, or why the sample
+/// does not count. The broker counts from its reception of that packet,
+/// which is later than the start of the clock, so the measured time is
+/// never less than the broker's own; and it exceeds it by less than twice
+/// `SAMPLE_SLACK`, because the broker had received the packet when the
+/// PINGRESP was read, and the close arrived after the last look that found
+/// the socket empty.
+fn timed_close(keep_alive: u16) -> Result<Duration, String> {
     let broker = Broker::start();
     let mut body = Vec::new();
     bytes_field(b"MQTT", &mut body);
@@ -1601,36 +1627,62 @@ fn silent_client_closed_after(keep_alive: u16) -> Duration {
         .stream
         .set_read_timeout(Some(Duration::from_secs(8)))
         .unwrap();
-    // The clock starts before the last packet is written: the broker counts
-    // from its reception of that packet, which is later, so the lower bound
-    // holds for a broker that closes exactly at one and a half Keep Alive.
     let sent = std::time::Instant::now();
     client.send(&[0xc0, 0]);
     assert_eq!(client.read(), Read1::Packet(0xd0, vec![]), "a PINGRESP");
-    // The broker received the packet between `sent` and now. A sample in
-    // which that took 400 ms or more is refused: the two acceptance windows
-    // are 500 ms apart, so with a shorter exchange no fixed timeout can fall
-    // in both, whatever the client's own pauses.
-    let answered = sent.elapsed();
-    assert!(
-        answered < Duration::from_millis(400),
-        "conformance-guard: prompt-exchange (PINGRESP read {answered:?} after the PINGREQ was written)"
-    );
-    let mut rest = Vec::new();
+    let mut quiet = std::time::Instant::now();
+    if quiet - sent >= SAMPLE_SLACK {
+        return Err(format!("PINGRESP read {:?} after the write", quiet - sent));
+    }
+    // Short looks at the socket: `quiet` is the last instant at which one
+    // of them found neither a byte nor the close.
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let mut bytes = Vec::new();
     let end = loop {
-        match client.read() {
-            Read1::Closed => break sent.elapsed(),
-            Read1::Packet(first, body) => rest.push((first, body)),
-            Read1::Silent | Read1::Truncated | Read1::Late => {
-                unreachable!("a read without a deadline is never silent, truncated or late")
+        let mut chunk = [0u8; 64];
+        let outcome = std::io::Read::read(&mut client.stream, &mut chunk);
+        let now = std::time::Instant::now();
+        match outcome {
+            Ok(count) if count > 0 => bytes.extend_from_slice(&chunk[..count]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                assert!(
+                    now - sent < Duration::from_secs(8),
+                    "conformance-guard: closed-in-time (still open {:?} after the last packet)",
+                    now - sent
+                );
+                quiet = now;
+            }
+            // End of stream or a reset: the broker closed the connection.
+            Ok(_) | Err(_) => {
+                if now - quiet >= SAMPLE_SLACK {
+                    return Err(format!("close seen {:?} after the last look", now - quiet));
+                }
+                break now - sent;
             }
         }
     };
+    // Whole DISCONNECT packets and nothing else before the close.
+    let mut at = 0;
+    while at < bytes.len() {
+        assert!(
+            bytes[at] == 0xe0 && at + 1 < bytes.len() && bytes[at + 1] < 0x80,
+            "conformance-guard: nothing-but-disconnect ({bytes:02x?})"
+        );
+        at += 2 + usize::from(bytes[at + 1]);
+    }
     assert!(
-        rest.iter().all(|(first, _)| *first == 0xe0),
-        "conformance-guard: nothing-but-disconnect ({rest:02x?})"
+        at == bytes.len(),
+        "conformance-guard: nothing-but-disconnect ({bytes:02x?})"
     );
-    end
+    Ok(end)
 }
 
 /// Keep Alive 1 s, then 2 s: each silent client is closed one and a half
