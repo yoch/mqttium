@@ -11582,6 +11582,8 @@ mod startup_stop;
 mod stop_wake;
 #[path = "runtime_tests/takeover_framed.rs"]
 mod takeover_framed;
+#[path = "runtime_tests/takeover_lane.rs"]
+mod takeover_lane;
 #[cfg(feature = "model-trace")]
 #[path = "runtime_tests/takeover_trace.rs"]
 mod takeover_trace;
