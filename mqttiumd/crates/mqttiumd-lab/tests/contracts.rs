@@ -809,3 +809,55 @@ fn release_capacity_is_what_the_core_checks_before_it_submits() {
         );
     }
 }
+
+/// Record 0074, as amended (DEM-010): a late admission result is judged
+/// against the terminal history the owner retains for the operation it
+/// names before anything else. A stale identity does not make a
+/// contradiction harmless: a late commit of an admission refused for good,
+/// whose identifier was reused since, faults at ReleaseRequested, and so
+/// does a repeated commit whose facts differ; an answer that agrees with
+/// the history is absorbed.
+#[test]
+fn a_late_admission_result_meets_its_history_first() {
+    let (catalog, registry) = p1();
+    let event = catalog["event_classes"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .find(|event| event["name"] == "AdmissionResult")
+        .expect("AdmissionResult");
+    assert!(
+        names_of(&event["guard_dimensions"]).contains(&"history"),
+        "the history the owner retains is a guard of an admission result"
+    );
+    for identity in ["current", "stale"] {
+        for outcome in ["committed", "rejected_certain", "unknown", "retired"] {
+            let rule = covering(
+                &registry,
+                "inbound_qos2",
+                "ReleaseRequested",
+                "AdmissionResult",
+                &[
+                    ("identity", identity),
+                    ("outcome", outcome),
+                    ("history", "contradictory"),
+                ],
+            );
+            assert_eq!(rule["disposition"], "FAULT", "{identity} {outcome}");
+        }
+    }
+    for identity in ["current", "stale"] {
+        let rule = covering(
+            &registry,
+            "inbound_qos2",
+            "ReleaseRequested",
+            "AdmissionResult",
+            &[
+                ("identity", identity),
+                ("outcome", "committed"),
+                ("history", "consistent"),
+            ],
+        );
+        assert_eq!(rule["disposition"], "IGNORE_STALE", "{identity}");
+    }
+}
