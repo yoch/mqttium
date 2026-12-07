@@ -1318,3 +1318,83 @@ fn a_fenced_refusal_retained_until_reissue_arms_no_second_deadline() {
         ["awaited", "retained"]
     );
 }
+
+/// Record 0074, as amended (record 0050): an open gate does not make an
+/// answer leave. A PUBLISH repeating an exchange at AwaitPubrel while an
+/// earlier publication of the connection is unanswered has its PUBREC held
+/// for reception order, with ample room or none (`Owner::plan_packet`).
+/// Conversely, a step may emit, beside its own effects, the held answer of
+/// another exchange that becomes eligible: the repeat of a pending
+/// admission does, and a box too full for that answer hands the repeat
+/// back. A row describes the effects of the exchange its event addresses;
+/// an answer held for reception order is not emitted by the step.
+#[test]
+fn an_answer_held_for_reception_order_is_not_an_effect_of_the_step() {
+    let (catalog, registry) = p1();
+    let every = names_of(&catalog["effects"]);
+    let repeat = |order: &'static str, capacity: &'static str| {
+        covering(
+            &registry,
+            "inbound_qos2",
+            "AwaitPubrel",
+            "PublishQos2",
+            &[
+                ("publish_gate", "open"),
+                ("connection", "same"),
+                ("effect_capacity", capacity),
+                ("answer_order", order),
+            ],
+        )
+    };
+    for capacity in ["sufficient", "insufficient"] {
+        let held = repeat("preceded", capacity);
+        let context = format!("{capacity}: {}", held["id"]);
+        assert_eq!(
+            names_of(&held["required_effects"]),
+            Vec::<&str>::new(),
+            "{context}: the PUBREC is held, not emitted"
+        );
+        assert_eq!(held["disposition"], "TRANSITION", "{context}");
+        assert_eq!(held["next_state_class"], "AwaitPubrel", "{context}");
+        let forbidden = names_of(&held["forbidden_effects"]);
+        for effect in &every {
+            assert!(forbidden.contains(effect), "{context}: {effect}");
+        }
+    }
+    assert_eq!(
+        names_of(&repeat("first", "sufficient")["required_effects"]),
+        ["EmitPubrec"]
+    );
+    assert_eq!(repeat("first", "insufficient")["disposition"], "DEFER");
+    for connection in ["same", "resumed"] {
+        for (capacity, disposition) in [("sufficient", "TRANSITION"), ("insufficient", "DEFER")] {
+            let rule = covering(
+                &registry,
+                "inbound_qos2",
+                "AdmissionPending",
+                "PublishQos2",
+                &[
+                    ("publish_gate", "open"),
+                    ("connection", connection),
+                    ("effect_capacity", capacity),
+                ],
+            );
+            let context = format!("{connection} {capacity}: {}", rule["id"]);
+            assert_eq!(rule["disposition"], disposition, "{context}");
+            assert_eq!(
+                names_of(&rule["required_effects"]),
+                Vec::<&str>::new(),
+                "{context}"
+            );
+            assert!(
+                names_of(&rule["forbidden_effects"]).contains(&"EmitPubrec"),
+                "{context}: no PUBREC of its own exchange"
+            );
+        }
+    }
+    assert!(dimensions_of(&catalog, "PublishQos2").contains(&"answer_order"));
+    let preceded = meaning(&catalog, "answer_order", "preceded");
+    assert!(preceded.contains("not an effect of"), "{preceded:?}");
+    let sufficient = meaning(&catalog, "effect_capacity", "sufficient");
+    assert!(sufficient.contains("held answer"), "{sufficient:?}");
+}
