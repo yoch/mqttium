@@ -198,6 +198,52 @@ fn a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The prepared checkpoint image disappears before its rename: the rename
+/// fails and the temporary name is gone, which does not establish that the
+/// image was installed (here it was not). The compact must fail and keep
+/// the old log: every earlier acknowledgement is recovered.
+#[test]
+fn a_checkpoint_image_gone_before_its_rename_fails_the_compact_and_keeps_the_log() {
+    let dir = temp_dir("image-gone");
+    let path = dir.join("store.sqlite");
+    let mut store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+            .expect("created");
+    for n in 0..3 {
+        store
+            .admin(session(&format!("before-{n}")))
+            .expect("acknowledged");
+    }
+    let expected = store.snapshot().unwrap();
+    let scanned = dir.clone();
+    store.set_store_hook(Some(Box::new(move |point| {
+        if point == StorePoint::CheckpointRenaming {
+            for entry in std::fs::read_dir(&scanned)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.contains(".snapshot.") && name.ends_with(".tmp") {
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        Ok(())
+    })));
+    assert!(
+        store.compact().is_err(),
+        "a rename whose effect cannot be told fails the compact"
+    );
+    drop(store);
+    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopen");
+    assert_eq!(
+        again.snapshot().unwrap(),
+        expected,
+        "every acknowledged write"
+    );
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The name of the log an open finds may not be durable: a fresh log
 /// renamed over a stale one whose directory sync failed, then a restart.
 /// No frame is acknowledged in it before the directory is synced under the
