@@ -1,19 +1,21 @@
 # Lot 15 — an idle broker without a periodic pass
 
-**Report of 7 December 2026 (draft).** Lot 15 ran from 5 to 7 December
-2026 on the integration branch `dev/lot15`, from the lot's base `d990dd00`
-(the head of `dev/lot14`, 5 December) to `195529b8`: 367 commits. Nothing
-of it is on `main`. Its objective: an idle broker makes no periodic wake-up
-(the 20 ms tick of the coordinator is removed), CPU work on the
-per-message path, a batched re-certification of the conformance register,
-and an end-of-lot verification with a performance comparison against the
-lot's base. The first and the third are on the integration branch; the
-verification passed after three repairs (section 4); the comparison found
-a CPU regression that is only partly removed (section 3.4). This is a
-draft: the places marked `TODO-12E` wait for the measurements of the
-follow-up that is still running. Raw outputs and helper scripts stay
-outside the repository; every number below is copied from the output that
-holds it.
+**Report of 8 December 2026.** Lot 15 ran from 5 to 7 December 2026 on
+the integration branch `dev/lot15`, from the lot's base `d990dd00` (the
+head of `dev/lot14`, 5 December) to `195529b8` (367 commits), and closes on
+the candidate `dev/lot15-cand` (`0b9bd364`: six more commits, three of CPU
+work and three on the Keep Alive witness) with the register record
+`audit:L15-DRIFT5` committed on top of it. Nothing of it is on `main`. Its
+objective: an idle broker makes no periodic wake-up (the 20 ms tick of the
+coordinator is removed), CPU work on the per-message path, a batched
+re-certification of the conformance register, and an end-of-lot
+verification with a performance comparison against the lot's base. The
+first and the third are delivered; the verification passed after three
+repairs (section 4); the comparison found a CPU regression that the lot
+reduced but did not remove: what remains over the base is stated per cell
+in section 3.4, and the next lot's first performance work in section 6.
+Raw outputs and helper scripts stay outside the repository; every number
+below is copied from the output that holds it.
 
 Mission L15 of [`../missions/`](../missions/README.md) (one policy plane)
 was not the subject of this lot and is not started.
@@ -23,7 +25,7 @@ was not the subject of this lot and is not started.
 | Branch (on `origin`) | Head | What it holds | State |
 | - | - | - | - |
 | `dev/lot15` | `195529b8` | The lot: idle broker, deadline machinery, refusals released by their producers, CPU work, log-store durability, re-certification, end-of-lot repairs | Integration branch; gates of section 4 green |
-| `dev/lot15-12c` | `9ae1d2a2` | On `127afeec`: two commits removing part of the CPU regression (section 3.4) | Not integrated; `TODO-12E` (outcome of the follow-up) |
+| `dev/lot15-cand` | `0b9bd364` | `dev/lot15` + the Keep Alive witness's further repairs (`12064248`, `5e7e3407`, `0b9bd364`) + the three CPU commits of section 3.4 as cherry-picks (`4e5f2215`, `c8770fa2`, `025262be`; originals `eeaff647`, `9ae1d2a2`, `1d1181c7`) | What the lot closes on, with the register record `audit:L15-DRIFT5` on top; gates of section 4 |
 | `dev/lot15-6w` | `faed30b4` | Capacity line, core and contract half (section 6) | Left out of the lot |
 | `dev/lot15-6x` | `55e2bc4c` | Capacity line, runtime half (section 6) | Left out of the lot |
 | `dev/lot15-9c` | `8687ebc3` | The log checkpoint rotation (section 6) | Parked, left out of the lot |
@@ -222,7 +224,8 @@ others stale. They were batched into one re-certification:
   `audit:L15-CLAIMS3` at `23a3c93b` (1 sound; `d99f001b`), and
   `audit:L15-DRIFT4` at `bd3609bb` (46 claims bound to the helpers of
   `connect_wire.rs`, after the Keep Alive witness fix of section 4;
-  `195529b8`).
+  `195529b8`), then `audit:L15-DRIFT5` for the witness's further repair
+  (section 4).
 
 | | Base `d990dd00` | `195529b8` |
 | - | -: | -: |
@@ -304,8 +307,12 @@ gives the same: io0 3.33/s and 0.325 ms/s, io2 coordinator 6.63/s and
 0.217 ms/s, whole process 13.30/s. Each cell is one window; no range is
 available.
 
-`TODO-12E`: idle wake-ups and CPU with the maintained wait bound (they
-must not rise above 3.33/s and 6.68/s).
+With the three CPU commits of section 3.4 (binary `1d1181c7`, product
+code of the candidate; one 60 s window per cell, same conditions): with no
+connection every thread records 0.00 wake-ups/s in both modes; with 100
+idle connections io0 3.33/s and 0.3209 ms/s, io2 coordinator 6.67/s and
+0.2204 ms/s, whole process 13.33/s and 0.4349 ms/s. The idle counts did
+not rise.
 
 ### 3.2 Memory per idle connection
 
@@ -386,7 +393,8 @@ the deadline heap, whose stale head was popped and pushed again about once
 per delivery. The periodic pass had hidden nothing here: the cost is the
 price of exact deadlines computed eagerly.
 
-**Removed** (branch `dev/lot15-12c`, not integrated): `eeaff647` (a
+**Removed** (first on `dev/lot15-12c`, on the candidate as `4e5f2215` and
+`c8770fa2`): `eeaff647` (a
 single-owner step decides on the next step without computing the wait's
 bound, `Runtime::pass_runnable`) and `9ae1d2a2` (the deadline index is
 settled only before a wait, re-keyed in place, and a head that moved later
@@ -409,20 +417,79 @@ by it (100 idle connections: io0 3.33/s, io2 coordinator 6.65/s). The full
 runtime library suite passed on it in the default state (699 passed,
 8 ignored); the capped state was not run in full.
 
-**What remains** after the fix: about +4.4 % (QoS 0) and +3.8 % (QoS 1)
-in io0, attributed to the evaluation of the wait bound from all its
-sources at every wait; and TLS +4.9 % in the threaded mode, **not
-explained**: TLS does not run on the single-owner loop.
+**What remained** after these two, in that window: about +4.4 % (QoS 0)
+and +3.8 % (QoS 1) in io0, and TLS +4.9 % in the threaded mode, which the
+two commits did not touch.
 
-`TODO-12E`: outcome of the maintained wait bound (a minimum kept up to
-date at its write sites, with a test-build oracle that recomputes the
-bound at every wait): io0 QoS 0 and QoS 1, io2, TLS, against `d990dd00`
-and `127afeec`, with ranges and valid passes.
+**The stored scalar bound** (`1d1181c7`, on the candidate `025262be`).
+Every wait computed the instant of each scalar obligation again, about once
+per delivery in the single-owner mode. The obligations whose inputs only
+the coordinator's own fields hold (the message-expiry sweep, and receipt
+maintenance and the Will barriers while none is owed) now keep their
+earliest instant (`Runtime::scalar_bound`), discarded at every write of an
+input of the sweep; the others are read at each wait as before. Test builds
+compute the bound again from every obligation at every wait and require the
+same instant (`Runtime::check_scalar_bound`); a test shows that this oracle
+refuses a stored instant an input moved without discarding it.
 
-`TODO-12E`: the TLS profile comparison and the symbol or change it names.
+**Final comparison.** Four binaries alternated, 6 passes per cell, every
+pass valid (6/6 for every binary and cell), one exclusive window per cell
+on 7 December between 22:50 and 23:07, load average 0.44 to 1.46 at the
+window boundaries. `1d1181c7` carries the product code of the candidate.
 
-`TODO-12E`: whether `dev/lot15-12c` and the follow-up are integrated, and
-at which head.
+| Cell | Base `d990dd00` | Head `127afeec` | `9ae1d2a2` | `1d1181c7` (candidate) | Candidate vs base |
+| - | -: | -: | -: | -: | -: |
+| io0 QoS 0 50 000/s | 14.55 [14.41..16.56] | 15.32 [15.22..16] | 15.095 [15..15.36] | 14.885 [14.76..15.33] | +2.3 % (ranges overlap) |
+| io0 QoS 1 25 000/s | 33.66 [33.59..34.14] | 35.475 [35.35..36.39] | 35.405 [35.15..36.2] | 35.29 [35.17..35.53] | **+4.8 %** (disjoint) |
+| io2 QoS 0 50 000/s | 23.235 [22.96..24.37] | 22.405 [22.28..23.66] | 22.55 [22.34..23.74] | 23.02 [22.32..24.08] | −0.9 % (overlap) |
+| io2 QoS 1 25 000/s | 43.525 [43.02..43.87] | 44.125 [43.79..44.7] | 44.55 [44.15..44.8] | 44.115 [44.04..44.3] | **+1.4 %** (disjoint) |
+| TLS io2 QoS 1 10 000/s | 50.985 [50.59..51.63] | 53.15 [52.88..54.34] | 54.305 [53.82..54.61] | 53.675 [52.7..54.68] | **+5.3 %** (disjoint) |
+
+Values in µs per delivery. **What remains over the base at the close of
+the lot:** io0 QoS 0 +2.3 %, within the base's range; io0 QoS 1 +4.8 %;
+io2 QoS 1 +1.4 %; TLS +5.3 %; io2 QoS 0 none. The io0 QoS 0 cell followed
+the fixes (15.32 → 15.095 → 14.885). **The io0 QoS 1 cell did not move with
+them** (35.475 → 35.405 → 35.29, ranges overlapping): its excess has
+another mechanism, not located. Its counters (two runs per binary,
+`9ae1d2a2` against the base) show instructions 11 560 M → 11 356 M
+(−1.8 %), cycles 12 866 M → 13 175 M (+2.4 %), branch misses 104 M → 113 M
+(+8.7 %; 124 M at `127afeec`, +19 %): less work executed, more time and
+more mispredicted branches. The TLS cell is not changed by the fixes
+(53.15 → 53.675, ranges overlapping); see below.
+
+**Caution on every delta of a few per cent in this report.** The first
+commit of the next lot's work (`6bafee1a`: the connection-deadline head
+settled once per grid cell, the earliest core timer kept) removed work: in
+its io0 QoS 0 profile `PeerDeadlines::settle` (98 samples) is gone, and
+instructions stayed in the same range (10 871 and 11 399 M in its two runs,
+10 932 and 10 952 M for the candidate). It nevertheless measured 15.395
+[14.93..16.64] µs against 14.84 [14.69..15.67] µs for the candidate (6/6
+valid passes each), with cycles 11 365 and 11 423 M → 11 872 and 12 316 M
+(+4.5 to +7.8 %) and branch misses 79 and 78 M → 93 and 90 M (+15 to
++19 %), the growth in code it did not touch (`connections_at`,
+`drain_inputs`, `push_incoming_batch`). Code layout under link-time
+optimisation moves these cells by several per cent. The io0 QoS 1 residual
+has the same signature (instructions flat or lower, cycles and branch
+misses up) and may be partly layout: **not established**.
+
+**TLS profile** (threaded, QoS 1 at 10 000/s, three runs per binary,
+`d990dd00` against `9ae1d2a2`): instructions 7 985 M → 8 191 M on average
+(+2.6 %), cycles 9 023 M → 9 246 M (+2.5 %); sampled profile 73 539 → 74 173
+samples. The TLS task's turn (`net::tls::Task::turn`) grows by 700 samples
+(1 864 → 2 564), `Loop::run_ready` by 207, `read_ciphertext` by 149; the
+deadline machinery absent at the base adds 1 080 (`wait_until` 245,
+`scalar_due` 194, `PeerDeadlines::settle` 177, `maintenance_due` 133,
+`revalidate` 114, `settled_core` 111, `pass_runnable` 106); clock reads
+(`arch_counter_get_cntpct`) fall by 402. Mechanisms named from it, in the
+TLS turn: a short read costs a second full turn; each healthy write builds
+a boxed record and reads the clock twice. Part of this is judged
+removable; how much it would recover is an estimate, not a measurement.
+
+**Review of the three commits.** An independent reading found no
+interleaving in which the loop sleeps past a due deadline and no spin. One
+note is not repaired in this lot: with the 100 ms grid a final burst can
+cost two wake-ups for one idle shrink, and two comments still state the
+old behaviour; both are carried to the next lot as its first commit.
 
 ### 3.5 Disk-bound cells
 
@@ -507,6 +574,24 @@ long-running ones alone on the machine.
    change sound and nothing lost, recorded as `audit:L15-DRIFT4`
    (`195529b8`).
 
+   Three further readings each found a way a pause of the client could let
+   a broker with one fixed timeout pass both acceptance windows (Keep Alive
+   1 s and 2 s, 500 ms apart): a pause between the start of the clock and
+   the broker's reception of the last packet, and one between the arrival
+   of the close and the look that sees it. The witness now bounds what the
+   client's own pauses can add on both sides of the measured time: a sample
+   counts only if the PINGRESP was read less than 200 ms after the clock
+   started and the close was seen less than 200 ms after the last look that
+   found the socket empty (looks of 50 ms, the instant taken before each
+   look), so the measured time exceeds the broker's by less than 400 ms and
+   is never less; only the end of stream or a reset counts as the close; a
+   sample it cannot trust is refused and taken again, five times at most
+   (`12064248`, `5e7e3407`, `0b9bd364`). The claim's `excludes` sentence is
+   scoped to wire-visible silence: a wire witness cannot show the deadline
+   a broker armed. The record is `audit:L15-DRIFT5`. The witness certified
+   before the lot had the same weakness: the standard applied to it was
+   raised in this lot, not a defect of the lot's broker found.
+
 **Not run:** the pilot proof (`proofs/credits/run.sh`, Kani under
 emulation: the self-test alone took 52 minutes), the lease-lightening and
 credits mutants of that proof; the frozen-receptions workflow (on demand);
@@ -514,6 +599,19 @@ the rebuild of the compatibility reference (no network: the pinned
 prebuilt Mosquitto was used). The checks were run on `611fc3ff`; the
 repairs were checked by their own gates on `127afeec`, `0f6d53a7` and
 `195529b8`, not by a second full run.
+
+**Gates on the candidate.** At `025262be` (the candidate before its last
+two witness commits): `cargo fmt --check` clean; the four clippy
+invocations of the workflow clean; runtime library 700 passed, 0 failed,
+8 ignored with `test-hooks` in both states (default and
+`MQTTIUMD_CAPPED_IDLE=1`), 651/0/8 without features; `connect_wire` 43/0;
+`boundary` 19/19; `models/check_models.py` consistent;
+`tools/build_corpus.py --check` 637 derived files, 0 not up to date. At
+`0b9bd364`, all 82 mutant patches (`tests/mutants/` and
+`conformance/mutants/`) apply. The Keep Alive witness passed three series
+of eight runs alone, 8/8 each; which series ran which version of the
+witness is not recorded with them. The full end-of-lot gate set was not
+run again on the candidate.
 
 ## 5. What is not established
 
@@ -533,8 +631,11 @@ numbers are not affected.
 
 ### 5.2 Unexplained items
 
-- The TLS regression in the threaded mode (+5.8 % head, +4.9 % with the
-  fix of 3.4); `TODO-12E`.
+- The single-owner QoS 1 residual (+4.8 % at the close, section 3.4):
+  instructions flat or lower, cycles and branch misses up; mechanism not
+  located, possibly in part code layout. The TLS residual (+5.3 %) is no
+  longer unexplained: it has a profile and named mechanisms (section 3.4),
+  but the share they account for is an estimate, not a measurement.
 - `boot_timer_stop::a_boot_timer_whose_last_drop_is_paused_before_the_close_is_not_released`
   hung once in the capped state under shared load; it passes alone in both
   states; cause not found.
@@ -608,6 +709,23 @@ the single-owner mode and under TLS as well as in the threaded mode.
   `docs/reception/open-conditions.md`).
 
 ## 6. Started in the lot and left out of it
+
+**The next lot's performance work**, in this order:
+
+1. One maintained wait bound, read in a few instructions per wait, with
+   invalidation at the write sites that can move a deadline earlier and a
+   test oracle that recomputes the whole bound. A kernel timer armed on
+   every change was considered and set aside: it adds system calls and does
+   nothing for the threaded mode. A bounded busy-poll was rejected: it
+   costs more CPU than the wait it avoids.
+2. A fast path for a TLS turn: a short read currently costs a second full
+   turn, and a healthy write builds a boxed record and reads the clock
+   twice.
+3. Locating the branch misses of the single-owner QoS 1 cell; the input
+   drain and the closing index maintained on healthy exchanges are the
+   first suspects. Layout effects (section 3.4) are to be separated from
+   executed work before any change is credited.
+
 
 **The capacity line** (reservation before emission, release continuation,
 closing record). Core and contract half on `dev/lot15-6w` (`faed30b4`):

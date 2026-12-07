@@ -335,6 +335,6 @@ Lot 15 was run with a different subject from mission L15, which is not
 started: an idle broker without a periodic pass, CPU work on the
 per-message path, a batched re-certification of the conformance register,
 and an end-of-lot verification with a comparison against the lot's base.
-Report [0053](../reports/0053-lot15-idle-broker-and-end-of-lot-verification.md)
-(draft). The capacity line and the log checkpoint rotation it started are
+Report [0053](../reports/0053-lot15-idle-broker-and-end-of-lot-verification.md).
+The capacity line and the log checkpoint rotation it started are
 left to the next lot (report 0053, section 6).
