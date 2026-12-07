@@ -448,9 +448,9 @@ pub struct LogStore {
     /// while its `.mlog` is still the log of the checkpoint before. Nothing
     /// is appended to that log: the next write replaces it first.
     rotation_due: Option<(StoreIncarnation, u64)>,
-    /// A rename in the directory of the store whose directory sync failed,
-    /// or a log found by an open whose name may not be durable: the
-    /// directory is synced before any frame is written.
+    /// A rename in the directory of the store whose directory sync failed:
+    /// the directory is synced before any frame is written. An open leaves
+    /// none owed: it syncs the directory before it returns.
     dir_sync_due: bool,
     /// Whether the checkpoint's rename took effect could not be told:
     /// nothing more is written until a reopen reads which checkpoint holds.
@@ -598,12 +598,10 @@ impl LogStore {
             Err(err) => return Err(OpenError::WriterLock(err)),
         };
 
-        // `dir_sync_due`: whether the log's name is still to be made
-        // durable before a frame relies on it.
-        let (wal, footer_key, wal_len, wal_alloc_len, dir_sync_due) = if !wal_exists {
+        let (wal, footer_key, wal_len, wal_alloc_len) = if !wal_exists {
             let (wal, key) =
                 write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
-            (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN, false)
+            (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
         } else {
             let mut file = OpenOptions::new()
                 .read(true)
@@ -647,7 +645,7 @@ impl LogStore {
                 points.sync(StorePoint::DirectorySync, || sync_parent_dir(path))?;
                 let (wal, key) =
                     write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
-                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN, false)
+                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
             } else if wal_version == WAL_VERSION_V1 {
                 // ADR 0068: a cleanly compacted header-only v1 WAL (no frames
                 // past the 24-byte header) upgrades cleanly to a fresh v2 WAL;
@@ -658,7 +656,7 @@ impl LogStore {
                 drop(file);
                 let (wal, key) =
                     write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
-                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN, false)
+                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
             } else {
                 let key = key.ok_or(OpenError::Corrupt)?;
                 let (valid_len, clean_tail) = replay_wal(&mut file, file_len, &mut store, &key)?;
@@ -678,19 +676,20 @@ impl LogStore {
                     }
                     .map_err(OpenError::WriterLock)
                 })?;
-                // The log's name may be one whose directory sync failed
-                // before a restart (a writer that did not sync it at open
-                // could have written and confirmed frames there): a power
-                // loss could restore the stale log it replaced. A replayed
-                // frame is exposed only once that name is durable. A log
-                // with no frame exposes nothing of its own: its sync waits
-                // for the first frame (`dir_sync_due`).
-                let replayed = valid_len > WAL_HEADER_LEN;
-                if replayed {
-                    points.sync(StorePoint::DirectorySync, || sync_parent_dir(&wal_path))?;
-                }
+                // The names of the log and of the checkpoint may be ones
+                // whose directory sync failed before a restart: a writer
+                // that did not sync the log's name at open could have
+                // written and confirmed frames there, and a log with no
+                // frame based at the checkpoint does not prove the
+                // checkpoint's name durable (a writer can stop between the
+                // checkpoint's rename and its directory sync, an opener
+                // between replacing the stale log and its own). A power loss
+                // could restore the stale log, or the older checkpoint beside
+                // this log. Every kept log is opened only once the directory
+                // is synced, frames or none.
+                points.sync(StorePoint::DirectorySync, || sync_parent_dir(&wal_path))?;
                 let alloc_len = if cut { valid_len } else { file_len };
-                (file, key, valid_len, alloc_len, !replayed)
+                (file, key, valid_len, alloc_len)
             }
         };
 
@@ -709,13 +708,10 @@ impl LogStore {
             durability: Durability::Available,
             compact_at: DEFAULT_CHECKPOINT_BYTES,
             rotation_due: None,
-            // The name of a log the open kept with no frame may be one
-            // whose directory sync failed before a restart: it is made
-            // durable before a frame relies on it. A kept log with frames
-            // had its directory synced above; a log the open wrote was
-            // renamed and its directory synced (the checkpoint's name with
-            // it).
-            dir_sync_due,
+            // Every path above synced the directory: a kept log after its
+            // own sync, a log the open wrote after its rename (the
+            // checkpoint's name with it).
+            dir_sync_due: false,
             stalled: false,
             stall_reported: false,
             points,
