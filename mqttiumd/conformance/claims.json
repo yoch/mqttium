@@ -1552,13 +1552,13 @@
       "mutant_does": "The refusal of an unsupported protocol level is written but the connection stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes leaving the connection open after refusing a level-6 CONNECT in either the MQTT 5 or the 3.1.1 layout.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "83a6b7b0acb141ce755878be07540c0f14e12c14c8ae1eaecfc1ff7f498dcac1",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "9a4bf8b4c340958e7cf3d305d6d0f3115e1fdc849ed2a08ecd8acade1b364df7",
         "mutant": "c09d031ed51e8dfc9980631d009f24baeb215e736bc4448e67fcf70dc656d5cc"
       },
       "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
@@ -1587,13 +1587,13 @@
       "mutant_does": "A received string holding the encoding of a surrogate is accepted",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "severity": "L",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "02ede06afbed5e80c7c4e96427ac1e9b8dab8fb999691e1ef89fbf93d0782524",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "61553499fd4428ba9efb73c7d4d0b20ac7192310316d66e35e2bdcf7ca136b12",
         "mutant": "dc753e9fdba6e63a05a2a5eb19e2b4e39f4e2e1f98ec3ac44122fe849b57e759"
       },
       "excludes": "Excludes accepting a SUBSCRIBE User Property containing the UTF-8 encoding of U+D800, U+DBFF, U+DC00, or U+DFFF, with U+D7FF and U+E000 accepted as controls."
@@ -1616,13 +1616,13 @@
       "mutant_does": "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes accepting a CONNECT whose Will QoS 2 exceeds the server\u2019s capability or keeping the connection open after refusal.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "1794f2d3374a0bdbe9cdce3882d000d3bead18fe124265ff98a3ce8be41060e9",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "50a04fc740c34e0d8ea38ab2a8eba8a2355052096147659c5f199e62a36b8dde",
         "mutant": "a8b8146d77dd4e63906ebcc248545f36ff8f6a032cd894e4b5a1c00d35e2e758"
       },
       "reference": {
@@ -1650,13 +1650,13 @@
       "mutant_does": "An MQTT 5 CONNECT with bytes after its last field is accepted",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes accepting a CONNECT with a trailing byte after its last field or leaving that connection open.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "b05147ecd972561439d570094f396d7701b0b3d3299e5e1cafe4b37527caa500",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "7d083907a09509400faf174c5491b21e5a4db86c232475c45a76f5e89e804100",
         "mutant": "447b43deaa405bcde712e284bf00d84c608cb1f7bba64ffa96d71527f58b296c"
       }
     },
@@ -1678,13 +1678,13 @@
       "mutant_does": "A CONNECT with the Will Flag whose packet ends before the Will Payload is read as an empty Will Payload",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "severity": "L",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "5c5d008e4d350ff77bce55a5aac1dedbd7e104c18734bedcd2f8b82c4b9e608f",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "a8d996286b942eaf1ca0353ea0e6d73087e8eccc7e1882bb7dcddf7bb15bee1b",
         "mutant": "eda19968f537e9e3df1568faccd348f8fdcfd4c651c01037349c1309020f4043"
       },
       "excludes": "Excludes accepting a Will-Flag CONNECT that ends before any required Will field or omits only the Will Properties length byte, while accepting a present zero-length Will Payload."
@@ -1707,13 +1707,13 @@
       "mutant_does": "An unsupported protocol level is refused with return code 3 instead of 1",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes refusing unsupported protocol levels 3 or 6 without sending CONNACK 0x01 followed by connection closure.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "c550f4730940a0cf8c27f659154f9c5cb96724c7036bf6f13d8ea9d0eb63fb42",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "4cc83cf643d351d3d5001f17280e830fac89b172e31c3ac9a58e7a7e6b2a8ed3",
         "mutant": "fe2a88221a777c46710c39fadfd1b6476a6ed9b29a22b850bbaf93a926699d3e"
       }
     },
@@ -1735,13 +1735,13 @@
       "mutant_does": "A 3.1.1 CONNECT with an empty ClientId is refused with return code 5 instead of 2",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes handling an empty ClientId with CleanSession=0 without sending CONNACK 0x02 followed by connection closure.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "8e56a51b46ce4cafb1fe7c128cf897a77d2f35fad9f6d3d5ce96c02a99cd25f4",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "ace12ad00dfc7fd0420dfd2225c6fa88ee3a938a2a2dc2646919f55c5dd6a334",
         "mutant": "0702229f387cca65fedb68aaa1ed0c68bf8b5396d50a540887466f88a8255646"
       }
     },
@@ -1763,13 +1763,13 @@
       "mutant_does": "A 3.1.1 ClientId longer than the profile is refused with return code 5 instead of 2",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes rejecting a 1,025-byte ClientId without sending CONNACK 0x02 followed by connection closure.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "81823491252cb31797a90d10d5e3f3abf0c7f42fb93caa31b25b4599361e6f7b",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "b2f3ed7909828bf56a68db02f2625b696ea3f5ce691ed71b8da7c9bc2a06b18e",
         "mutant": "8327f178be0f6e1ca0aba5cbf80ca047cebb1c2e8f75824745647caedb6238e6"
       },
       "reference": {
@@ -1797,13 +1797,13 @@
       "mutant_does": "A 3.1.1 CONNACK refusal is written but the connection stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes leaving the connection open after a CONNACK with return code 0x01 or 0x02.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "dda31c581496341d2daa8904e587e8d2efa334c2ea44fc40822a2483d2425b29",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "a917632a2909a322cadc078535ea1a06ad416741742e2f95183a14993c9f43ca",
         "mutant": "5f2bf82a5c39a9a038a0eda9ce146766377ad6da9f026a51a487f676a84e27a2"
       },
       "reference": {
@@ -1831,13 +1831,13 @@
       "mutant_does": "The success CONNACK of a 3.1.1 connection carries return code 5 instead of 0",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes returning a nonzero code for the accepted CONNECT by checking the exact success CONNACK and then receiving PINGRESP on the same connection.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "fd37869dd39fdd998f4b8e972a6000aae01afe42bd204aa34cb4ac664adf1fb8",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "8ad156db6947518fc0d89ffc6e059285ffe0a46ab4b98a6a5fe9b6ac7122bf22",
         "mutant": "0903299916dac7db9affc91e3e92d16a9f1f751ac6e302d618066d487fc70b60"
       }
     },
@@ -1859,13 +1859,13 @@
       "mutant_does": "A 3.1.1 ClientId of more than 22 bytes is refused as too long",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes refusing valid alphanumeric MQTT 3.1.1 ClientIds at the permitted length boundaries of 1 and 23 bytes.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "f739358c3966559515a5db00a7ffa04278183403fe9d44eb688e6d94ebbf8c1d",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "55d23e8dd8162730688306178d801829d3c22c2a79506ebfd182f9ca0b30a97d",
         "mutant": "16aa5d2970a3ca2d6b297f4bf89d2c4556cc9744d49b56481f7ac0a760966a8b"
       }
     },
@@ -1887,13 +1887,13 @@
       "mutant_does": "A 3.1.1 CONNECT with the Will Flag 0 and a Will QoS bit set is accepted",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "severity": "L",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "78baf0741159cc958c4e20de39795c265a31092870364e1f0bb08015ec3ba6f2",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "8f76309d05ade3b59fbfca7984ab497590cb5d47f77a82a12188d24353bbf3e8",
         "mutant": "b9a1f9f588312110618d01b97ccdf4310fdc9df7d8ff541ac42a522d26c4949a"
       },
       "excludes": "Excludes accepting or answering CONNECT when the Will Flag is clear and the Will QoS bits encode 1, 2, or 3."
@@ -1916,13 +1916,13 @@
       "mutant_does": "A 3.1.1 CONNECT with the Will Flag 0 and Will Retain 1 is accepted",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes ignoring Will Retain when Will Flag is clear by setting only the offending Will bit and requiring closure without CONNACK.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "4eef51d812aeb562ca9394e06d28684d9a2ba4996ce8a8c7cfb37a357fe6ef73",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "595401f129a54b226f187b6a801de133a835daec2af202c1e86d39f0fa53ec09",
         "mutant": "62d23dfbf0aba2238562fea8eb6225c39a7f193575b88790b1bf18a62cbccf41"
       }
     },
@@ -1944,13 +1944,13 @@
       "mutant_does": "A 3.1.1 CONNECT with the Will Flag 0 and a Will Topic and Message after its ClientId is accepted",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "severity": "L",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "516d6d9ce7d3deeef3dc2ec1bc468c2ab2bf48bc1b38843921fe7d913dfb4f56",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "3f58a10a0b405be1fb2cb79ef233b7db020fa0dadb777a5ccbb0b876f1516394",
         "mutant": "cfe642e1cdc461061d8f2a07317b29f2410a2e742de6aef96ed5b96bd1b009f0"
       },
       "excludes": "Excludes accepting or answering CONNECT with the Will Flag clear when Will QoS is 1, 2, or 3, Will Retain is set, or the payload contains a Will Topic alone or followed by a Will Message."
@@ -1973,13 +1973,13 @@
       "mutant_does": "A malformed 3.1.1 CONNECT is answered by a CONNACK refusal before the close",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes sending CONNACK or keeping the connection open after a CONNECT with the reserved flag set, a truncated User Name field, or trailing payload bytes.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "8cee28ef7401dfdd085b84d6fee9caa71cfcc07cd7d306438b9a48a94e0da4e6",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "a933a620c7b604ff23a36482e59962f7aff576b7776186b80f0f2108a33b61c8",
         "mutant": "71cfb8a02d9bad9501dc568f9ccdb3fe2059bbac55d937ce1aef7103dd7fb708"
       }
     },
@@ -2001,13 +2001,13 @@
       "mutant_does": "A received string holding an overlong two-byte encoding is accepted",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes continuing to process an MQTT 3.1.1 CONNECT whose User Name contains an overlong UTF-8 encoding or an encoded surrogate.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "f6ae7b6fb6e76e8fbef0890369f2c347f9a93cdb535017ca5540f128e95d5507",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "cd3362f9b4cdaa0a27a551d0ba62679953774275143116fad0c210ed469ee5aa",
         "mutant": "cb14eba6bf888c2b6c1aaf7bbf03c65afd9d3ee76a232ce253e015dd0e416298"
       },
       "reference": {
@@ -2035,13 +2035,13 @@
       "mutant_does": "A received string holding U+0000 is accepted",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes continuing to process an MQTT 3.1.1 CONNECT whose User Name contains U+0000.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "156e114cfee7ca991e4cbb598c0df067ad87af5596d8188f411d28cc432ba3d1",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "d6c1d0c5d5b4d76a31cb32923b65cd916fe2592ca352716c7c2463bd14de982d",
         "mutant": "243129b1bd5af3264a162a8a328e7f4e6fa36216522ee8797155c267f1e397be"
       }
     },
@@ -2580,13 +2580,13 @@
       "mutant_does": "A CONNECT with Will QoS 2 is refused with 0x83 instead of 0x9B",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes refusing unsupported Will QoS 2 with a reason other than 0x9B or leaving the connection open afterward.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "c07d44d5478d2a405d00cf81f7c49b37cb911e2208284f59d2d80f0290679597",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "cc5e028a1fa01766c0bf7578ac62941303d42c55bf516845b54b26fcb56c09a4",
         "mutant": "6fdda13563c973c61dacc821760e140cebc4a3817aae2b012ba8c46a3c2575a6"
       },
       "reference": {
@@ -3183,13 +3183,13 @@
       "mutant_does": "A level-5 CONNECT is read whatever its Protocol Name",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes accepting the protocol name MQIsdp as MQTT 5 or leaving the connection open after refusing it.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "812a066a5efb26d2d73a400bbdef41bc4c82ea1f398be1575d798634d911d0fc",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "5faecd88b82be3a346709fe88c1f615355d7206a763b3ec25b5d229183105e89",
         "mutant": "b4cba366753aac7ebdefc9818107088d014374645ff09171e5ed07da6fd4b32f"
       }
     },
@@ -3211,13 +3211,13 @@
       "mutant_does": "The reserved flag of a level-5 CONNECT is ignored",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes accepting an otherwise valid CONNECT with its reserved Connect Flags bit set to one.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "5dd02ceed771222147bcf6a4d751110caa297b8ac3a4859ba9e44beb5d8b0f1f",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "5c9af8e8ed40720564d48774d11316a11f8bd4c2b2af12a4f5425c38106b645d",
         "mutant": "04a5679a94658ee71dae20566802ff9586aad47463da14da09349a5a15579f27"
       }
     },
@@ -3239,13 +3239,13 @@
       "mutant_does": "A string after the last field of a CONNECT without the User Name Flag is read as a User Name",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes accepting the trailing User Name with its flag clear or returning the credential refusal observed when the same field is correctly flagged.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "fbe2d9afa85c14af37dbceddf306b4da83fef574fc26dca1a339511bc6f720e5",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "d9c9895d5de3eb1d25a7eaad9bc3faf6bb268dc708a9dd8fc335b3120c7da710",
         "mutant": "e3b2dd911e1f5e7b487523eb1dea7903401b36b450c4fb68be659cf898bcbd85"
       }
     },
@@ -3267,13 +3267,13 @@
       "mutant_does": "Binary data after the last field of a CONNECT without the Password Flag is read as a Password",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes accepting an unflagged text or binary Password or returning a credential refusal for it instead of closing immediately or after a malformed-packet refusal.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "87b3abe19013f73843b67ba866ffc23f388d0be61111b97bbfb4cf0a7bf25e98",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "6c6f33775808e8be0a5699c09b70b58a0c68d68af8d367555857ac8ed9a15766",
         "mutant": "59885aefbd8185110b7e566e9086119585f69b6a57fad940e05004436b1cd91a"
       }
     },
@@ -3295,13 +3295,13 @@
       "mutant_does": "A second MQTT 5 CONNECT is dropped and the connection stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes continuing an established connection after a second CONNECT or reporting a different DISCONNECT reason before closure.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "1d20828d409e92eca923099e0290315ec9466d92cb20e54a9d443ae97e2961a8",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "ca4afccfa09ae713abd891949e48595c59449dc1ad3a3696512c4770be9e6c57",
         "mutant": "2070b43c09221b00ddf6798f97b27ab59991a4c64367d6a412fa5f40567a969e"
       }
     },
@@ -3323,13 +3323,13 @@
       "mutant_does": "A second MQTT 5 CONNECT is answered by a success CONNACK before the close",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes sending another CONNACK in response to a second CONNECT on the established socket, including before an error DISCONNECT or close.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "d2aad64e54627db6999db7de235790c517d1d6137851b3a44b3805c135f9c84e",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "34b2e1ddf065993ba8c4997c35699839839929884b4e258657a218c7b1bd2928",
         "mutant": "d912565c44d79584966eb54cda4f7bac46f64eb0ee9bf53ed259739390409ff5"
       }
     },
@@ -3351,13 +3351,13 @@
       "mutant_does": "The input of a refused MQTT 5 connection is still read",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "f83533079486280c4a04e66c299fc352de3289cecc616e9d5e81e628eadb9fae",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "4ad11c8d6c7858ee3b3c4241c1d203540963373048045193de5c93711d5e9960",
         "mutant": "05151af1ddb94c7c2cf2125eef44a1b465f26b38ed1a4684ff9c104892d64527"
       },
       "reference": {
@@ -3385,13 +3385,13 @@
       "mutant_does": "A connection whose empty ClientID was refused by CONNACK 0x85 stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes sending CONNACK 0x85 for the rejected empty ClientID and leaving the connection open.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "1c72fab9939af9be31664c967845cf730a9b750d4633d5ef56c6e770a6afa60a",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "e78c5e7d3a1f00484b515be8a265284a2049745db41729614ec7cd9b8af25317",
         "mutant": "a5866e563cd611b9fcc079025f5579904398847d3573dafe5d43417a033e759b"
       },
       "reference": {
@@ -3419,13 +3419,13 @@
       "mutant_does": "A level-4 CONNECT is read whatever its Protocol Name",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes processing MQIsdp, mqtt, or MQTTx as a valid MQTT 3.1.1 protocol name on the broker\u2019s disconnect path.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "0253f83344ebe5c96734c3962895b0dc1a6bf1161ae0bfe3cb80ff40a46851ad",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "68a1c50923eb697b8bdd0873378ae8617f5904cd17ebc047753ac3a4b8431dd2",
         "mutant": "dde480b8be4c1ae5bba2c7ee56db45b3595e3bfc5b635e82ad603c771ef0c75f"
       }
     },
@@ -3447,13 +3447,13 @@
       "mutant_does": "The reserved flag of a level-4 CONNECT is ignored",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes continuing the connection after receiving a CONNECT with its reserved flag set.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "c711c4eaf8f6a58f512bcd5db43a0b355e1bae54299b2460d16fdc0c306085e8",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "e284970fb196638e09319d3d1db28db8e722aea99c55004a48f7b1be9b91bf89",
         "mutant": "60650db1a2977ef11ea20a25dbd21ed6c085f2f49bc23161286b08cbc7088d96"
       }
     },
@@ -3475,13 +3475,13 @@
       "mutant_does": "A level-4 CONNECT with the Will Flag that ends after its Will Topic is read with an empty Will Message",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "severity": "L",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "ee3c7fd7d64689580475f6d4094dee224beda498120e0f8db121cac4fba427a5",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "dbde0c976caed68e17ce627f8e276d9dfecf91fc782f785cc49eabdefc9463a0",
         "mutant": "53492472a4c52873e5f773d9379f62b23d10f6f2484f33e2aa83bfaba4eca893"
       },
       "excludes": "Excludes accepting a Will-Flag CONNECT that ends before the Will Topic or before the Will Message, while accepting a present zero-length Will Message."
@@ -3504,13 +3504,13 @@
       "mutant_does": "A string after the last field of a level-4 CONNECT without the User Name Flag is read as a User Name",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "A broker that consumes the trailing User Name with its flag clear and accepts the otherwise valid level-4 CONNECT would fail this.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "12b8309024d22399702136454527c109e381b12fbd94b0cd21259cf4dfa2ccf8",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "f36777d745c1cdb34c0dd9dfc1d7613d2df8bd64ba30c82f4aa74e8385468083",
         "mutant": "1c041eda7b3ec679e8215ed157d0553d27aa83eaf7bb917a07d36670b05e293f"
       }
     },
@@ -3532,13 +3532,13 @@
       "mutant_does": "Binary data after the last field of a level-4 CONNECT without the Password Flag is read as a Password",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes accepting trailing length-prefixed binary data as a password in an MQTT 3.1.1 CONNECT with the Password Flag clear.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "11eca18734df1d7c36ff9a0eb63f1f5ba652cf71d8c32ecc6d440ba9dca8ffef",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "b21a3e643575623dbb113eb599cb9c52158a8fceb11d67f97f52f3489b023fdb",
         "mutant": "2cfd930cacba8ca7bc3caf8982fb8fc474145d5c275939bfc4c5f1ab0a0a3b8f"
       }
     },
@@ -3560,13 +3560,13 @@
       "mutant_does": "A level-4 CONNECT with the Password Flag and no User Name Flag is read",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes accepting a 3.1.1 CONNECT with Password Flag set and User Name Flag clear, or sending a CONNACK before closing it.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "8d9cdb6d66434321bd990f1edd2dcc1c1fe8b6377832678d0dc5d0d834d577ee",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "c9a55bb83b71d3f0e4c34790aa325336bf9080cc0305c01d9a8f7949cd6447c0",
         "mutant": "406d249802a319a06da61639d8de3362c48956c8cb605cd858992483d632c280"
       }
     },
@@ -3588,13 +3588,13 @@
       "mutant_does": "A second MQTT 3.1.1 CONNECT is dropped and the connection stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes leaving an established MQTT 3.1.1 connection open after a second CONNECT arrives on it.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "029cd4891ed4c5bdae222e89362026fd6dd0f63872e5174167047ded73f77f9f",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "10697c50d3a4e853266dec8180dc9af0056d06ba0f23f4486264f5b0729efe26",
         "mutant": "1c2afec2b898b93e3c897f170a3b5904d49d0d15dc8aa6bcd4c4c441f010f55f"
       }
     },
@@ -3616,13 +3616,13 @@
       "mutant_does": "The input of a refused MQTT 3.1.1 connection is still read",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "4ed0f39b699c02b490769e91b5534b0819f477ff262ea5e903d45d723c891361",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "a085e9151a2ab4c319baa82a694d11ad806363af6e07ffa0cfdf6a6467699ac0",
         "mutant": "614504a613ca95f96a7c1843631e4a00793157dfadef9368fa5b8bb059bf59f2"
       }
     },
@@ -4845,13 +4845,13 @@
       "mutant_does": "A connection refused with CONNACK 0x8C stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes leaving the connection open after refusing the unsupported SCRAM-SHA-1 authentication method.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "81b9103a0c1f33b7d8ecfb3673902c81874832813199b9d0f6daafd5aefaf95b",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "a85631c4bb4ef1ca5b3d350ac5190d861413b8b828b979f20a370e0677484b6b",
         "mutant": "7ab4d6d62029043c52bdc7f3f3a0fa15137742fdd02f31245669c4ce0acd4405"
       }
     },
@@ -4873,13 +4873,13 @@
       "mutant_does": "A taken-over MQTT 3.1.1 connection is left open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes leaving the old MQTT 3.1.1 connection open when a new connection takes over its ClientId.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "fc3733a48d5bfd1e845a59dc9e39605459e99f0889cd842100c591f38c70a7be",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "19a165b2004719853d8cdd13ee3a2b4cd23fea5f1c0f53234e3e425e50393814",
         "mutant": "bc7cd4e0af811ce2b30b3996702e031548910237e1817c61300577a9a52710e9"
       }
     },
@@ -4958,13 +4958,13 @@
       "mutant_does": "The silence limit is three Keep Alive instead of one and a half",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes applying the same silence timeout to client Keep Alive values of one and two seconds, or waiting three Keep Alive intervals, when the broker supplies no Server Keep Alive.",
+      "excludes": "Excludes a broker that, when it supplies no Server Keep Alive, closes silent connections after equal wire-visible silence intervals at client Keep Alive values of one and two seconds, or waits three Keep Alive intervals before closing.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "1d3d9908efa6df8a56f0fac967124c16b792bcb7098aaf38b3432f06d896bda2",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "429ce24c963301252e450dc233087f28ae6536057b5bfc402d189fa5a481efbe",
         "mutant": "3243daa9d183ec251bc9d4f43dd5bee22fcbfa0bdef73afaad569d7bb42f5d58"
       },
       "reference": {
@@ -5146,13 +5146,13 @@
       "mutant_does": "Neither the codec nor the contract checks the Will Topic UTF-8",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "severity": "L",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "807e7ebf900c13342de553bfb3b5f99efce55961f898ee576a417a47f6bf5702",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "6e87a1c7dd863ec05b1dc77765d49535da7616d76048cc41cc7ee57e41dd6170",
         "mutant": "058ef065a5e46f82417d4c8fb5b4b6e8e055c597827366530f2b4232f8f633f6"
       },
       "excludes": "Excludes accepting a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000, with passive closure required for each and a valid topic accepted."
@@ -5175,13 +5175,13 @@
       "mutant_does": "Neither the codec nor the contract checks the Will Topic UTF-8",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "severity": "L",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "2d0475b40cb8990282c52f4e1f341663ee995bbc099be55334743c79466e291c",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "f3ac613ca7c9e5111e4e80adbfea28718c2d201c71c85c2ed336fde268129f59",
         "mutant": "b47ddb92fd1e2ed43f6faa48e980f8f9dd2dbac235e32690f01643f49bacef2b"
       },
       "excludes": "Excludes accepting or sending CONNACK for a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000."
@@ -5732,13 +5732,13 @@
       },
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session or on the 0x97 session-quota refusal.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "f3f35f478ff74d38d2976450be16cb44d9d2d21731250b089286d1fdde508976",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "89d192f4d2d71813274975f469c7850ea50174068b3f3683c10250cc251fbabe",
         "mutant": "e37b4cce10510bc5a1b2325d70be9efdc0b516877cbf8d261f374e4a317a0505"
       }
     },
@@ -5760,13 +5760,13 @@
       "mutant_does": "A session-open refusal CONNACK of Reason Code 0x80 has Session Present 1",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes setting Session Present on the 0x80 CONNACK returned when session open encounters a full Will table.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "042d65959cdfbabf153174e152cc212f330a6b97e59f423b677d5d0bfe9c52ab",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "334348b708307c19df99f7c6f32898dd9f363f247083d2598c0e9857a3025e42",
         "mutant": "cdfaf7e30d94fb0cebcdda4b44dbf5c05c48053199e182844c56517b88693d85"
       }
     },
@@ -5788,13 +5788,13 @@
       "mutant_does": "A 3.1.1 refusal CONNACK has Session Present 1",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes setting Session Present in a refusal CONNACK for a ClientId independently shown to have a resumable session.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "e1fb41752bc082435aa26c43282cedbd9e8794aebff4b1d316ef52d09c8c9760",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "2936010d5f067b97e917031e8ee0f118a69fb3dcc0874513e7ab8723da235ebc",
         "mutant": "31fe5a14e14d22d197765793c92853a3b95aa7ab0c407521a270dec39adfac23"
       },
       "reference": {
@@ -8293,13 +8293,13 @@
       "mutant_does": "A U+0000 in a received User Property is accepted",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "A broker that accepts and acknowledges a SUBSCRIBE whose UTF-8 User Property value contains U+0000 would fail this.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "cb333fe9704b567bf1013deb23a47e875e42875f8b6d0e0f2c53e047abb7c553",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "158af38a87f741ea0eaf62553c88c8e0c187efbbab3672b628b4021560863699",
         "mutant": "4a7985f1db784dc1af4f18a51ce82cc92ab28a7b4912cec6f71150566079ba3d"
       }
     },
@@ -8772,13 +8772,13 @@
       "mutant_does": "An MQTT 5 ClientID of more than 22 bytes is refused as too long",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes refusing the tested MQTT 5 ClientIDs at the 1-byte and 23-byte boundaries or on account of any character in the required alphanumeric alphabet.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "38f4a0cb11edc422a74ec47a62cb86c6aaea1aa978da4150df1164705cd35889",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "767a0a2fec4d36f209ae5574dc0e07f24e297ca9d7cc163477d716e9f0072895",
         "mutant": "3c6e6fad8fc8705f800c9f1a0a0f04b728f0f4dd4622b1abc49b2eb6a43b4ecd"
       }
     },
@@ -8800,13 +8800,13 @@
       "mutant_does": "An MQTT 5 CONNECT refused as outside the profile (CONNACK 0x83) leaves the connection open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83, 0x85, 0x8C or 0x9B.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "cc6127cee6bffe15e3675492685c2b44b417faf715b310aaf863b45eefc5ca2e",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "80863a2b325ff3b759e338fc38b0caad43405e6772a1be8cfd57ae29e78e2abd",
         "mutant": "364312082d6e04cb2cc5889be40495b2ec74b6d74fba4fa9e74ca9bdad6390e0"
       }
     },
@@ -8828,13 +8828,13 @@
       "mutant_does": "A session-open refusal of Reason Code 0x80, its CONNACK written or suppressed, leaves the connection open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT4"
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK carrying the boundary reason 0x80.",
       "reviewed": {
-        "by": "independent review, L15-DRIFT4",
-        "at": "bd3609bb",
-        "witness": "3b17f08a0f77f4c1e15a7e9d1144b21d4531afa6d89321fb249a3ecd8c30d6d2",
+        "by": "independent review, L15-DRIFT5",
+        "at": "0b9bd364",
+        "witness": "8b0e66c0e52abde0dbb06cffbff0ab56883d037873217059e32299ec84ec35ec",
         "mutant": "8701a87294868aa3e3cd305ad98ed530d208151ccec3abfa6dac25c6dc889fcf"
       }
     },
