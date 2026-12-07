@@ -83,6 +83,24 @@ thread_local! {
     /// (`Owner::set_reply_room`) whatever it holds: an undercharge on
     /// purpose, which the reservation check must catch.
     static FORCE_REPLY_ROOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The places a test takes off the business share of the writer's
+    /// reply storage: the runtime then reserves as for a storage of
+    /// `WRITER_INPUTS` less these places, an overcharge everywhere the
+    /// share is counted (`reply_room`, `writer_reply_room`, the
+    /// `Reserved::Reply` quota).
+    static REPLY_STORAGE_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The places of the writer's reply storage a test took
+/// (`REPLY_STORAGE_TAKEN`); none in a build that is not a test.
+#[cfg(test)]
+fn reply_storage_taken() -> usize {
+    REPLY_STORAGE_TAKEN.with(std::cell::Cell::get)
+}
+#[cfg(not(test))]
+#[inline]
+const fn reply_storage_taken() -> usize {
+    0
 }
 const ORDINARY_INPUTS: usize = 92;
 /// The rows of an owner's delivery table: every session's window of
@@ -2307,6 +2325,7 @@ impl Runtime<'_> {
                 .count();
         WRITER_INPUTS.saturating_sub(
             pages
+                + reply_storage_taken()
                 + usize::from(self.will_reads.is_some())
                 + self.inflight.len()
                 + self.inputs.replies(),
@@ -2653,7 +2672,8 @@ impl Runtime<'_> {
                     held: self.inflight.len()
                         + usize::from(self.will_reads.is_some())
                         + queued_answers,
-                    total: WRITER_INPUTS.saturating_sub(page_quota(self.limits.in_flight)),
+                    total: WRITER_INPUTS
+                        .saturating_sub(page_quota(self.limits.in_flight) + reply_storage_taken()),
                 }]
             }
         }
