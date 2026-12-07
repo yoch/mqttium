@@ -451,3 +451,90 @@ fn direct_a_repeated_pubrel_waiting_for_room_is_absorbed() {
 fn threaded_a_repeated_pubrel_waiting_for_room_is_absorbed() {
     a_repeated_pubrel_waiting_for_room_is_absorbed(Mode::Threaded);
 }
+
+/// The two-client sequence with effect capacity withheld instead of reply
+/// room. One exchange slot. A releaser's exchange holds it at PUBREC; a
+/// second client's QoS 2 PUBLISH waits for that slot at the head of the
+/// deferred packets; the writer takes no effect, and a third client's
+/// PINGREQs fill the box until one no longer fits; then the
+/// releaser's PUBREL arrives. Only the effect capacity is returned: the
+/// PUBCOMP and the waiting publication's PUBREC must arrive, and neither
+/// connection may close. An input that releases a held resource must not
+/// wait behind one that acquires it.
+fn a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot(mode: Mode) {
+    with_exchanges(mode, 1, |runtime| {
+        let (releaser, mut releaser_client, releaser_session) =
+            at_pubrec(runtime, mode, b"effect-releaser", SessionExpiry::Never);
+        let (filler, _filler_client) = connected(runtime, b"effect-filler");
+        let (waiter, mut waiter_client) = connected(runtime, b"effect-waiter");
+        runtime.packet(waiter, 0x34, publish_body(8)).unwrap();
+        for _ in 0..8 {
+            round(runtime, Instant::now());
+        }
+        assert_eq!(
+            runtime.deferred_inputs.len(),
+            1,
+            "{mode:?}: the publication waits for the slot; {}",
+            runtime.rest_report()
+        );
+        runtime.hold_effects = true;
+        // Until a PINGREQ no longer fits: the release, which publishes two
+        // effects, cannot fit either.
+        let mut pings = 0;
+        while runtime.deferred_inputs.len() < 2 && pings < 1024 {
+            runtime.packet(filler, 0xc0, Vec::new()).unwrap();
+            round(runtime, Instant::now());
+            pings += 1;
+        }
+        assert_eq!(
+            runtime.deferred_inputs.len(),
+            2,
+            "{mode:?}: the box never filled; {}",
+            runtime.rest_report()
+        );
+        runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
+        for _ in 0..8 {
+            round(runtime, Instant::now());
+        }
+        let phase = runtime
+            .owner
+            .exchange(releaser_session, InboundPacketId::new(7).unwrap())
+            .map(|(_, phase)| phase);
+        // Only the effect capacity is returned.
+        runtime.hold_effects = false;
+        let frames = serve_frames(
+            runtime,
+            &mut [&mut releaser_client, &mut waiter_client],
+            Duration::from_secs(3),
+            |frames| has(&frames[0], 0x70, 7) && has(&frames[1], 0x50, 8),
+        );
+        let report = format!(
+            "{mode:?}: phase at the PUBREL {phase:?}; releaser {:?}, waiter {:?}; peers: releaser {}, waiter {}; {} deferred; {}",
+            frames[0],
+            frames[1],
+            runtime.peers.contains_key(&releaser),
+            runtime.peers.contains_key(&waiter),
+            runtime.deferred_inputs.len(),
+            runtime.rest_report()
+        );
+        assert!(has(&frames[0], 0x70, 7), "PUBCOMP: {report}");
+        assert!(has(&frames[1], 0x50, 8), "PUBREC: {report}");
+        assert!(runtime.peers.contains_key(&releaser), "{report}");
+        assert!(runtime.peers.contains_key(&waiter), "{report}");
+        assert_eq!(
+            phase,
+            Some(ExchangePhase::ReleaseRequested),
+            "the PUBREL was not consumed: {report}"
+        );
+    });
+}
+
+#[test]
+fn direct_a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot() {
+    a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot() {
+    a_pubrel_without_effect_slots_passes_a_publication_waiting_for_its_slot(Mode::Threaded);
+}

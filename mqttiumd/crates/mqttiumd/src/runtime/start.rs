@@ -1716,6 +1716,8 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(test)]
         hold_inbound_released: false,
         #[cfg(test)]
+        hold_effects: false,
+        #[cfg(test)]
         hold_receipts_collected: false,
         #[cfg(test)]
         hold_will_page: false,
