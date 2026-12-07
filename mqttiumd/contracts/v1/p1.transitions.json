@@ -2175,15 +2175,54 @@
       "justification": "Record 0074: a repeated PUBREL adds nothing to a requested release, whether what it lacked is still missing or back: no second request, no submission and no PUBCOMP. The wake submits the release once."
     },
     {
+      "id": "inbound_qos2.release_requested.admission_result.contradiction",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "history": [
+          "contradictory"
+        ]
+      },
+      "disposition": "FAULT",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: the terminal history the owner retains for the operation a result names is judged first, whatever the identity: a late result that contradicts it (a commit of an admission refused for good, whose identifier was reused since; a repeated commit whose facts differ) is an internal fault, with a stop and a diagnostic. A stale identity does not make it harmless."
+    },
+    {
       "id": "inbound_qos2.release_requested.admission_result.repeat",
       "machine": "inbound_qos2",
       "state_class": "ReleaseRequested",
       "event_class": "AdmissionResult",
       "guard_partition": {
+        "identity": [
+          "current"
+        ],
         "outcome": [
           "committed",
           "unknown",
           "retired"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -2208,10 +2247,46 @@
         "MU-17",
         "DEM-MU-05"
       ],
-      "justification": "DEM-010: the admission of the exchange is known committed; no later answer about an admission changes the requested release."
+      "justification": "DEM-010: the admission of the exchange is known committed; an answer that agrees with that history (a repeated commit with the same facts, a late unknown answer, an answer after collection) changes nothing in the requested release."
     },
     {
-      "id": "inbound_qos2.release_requested.admission_result.rejected_stale",
+      "id": "inbound_qos2.release_requested.admission_result.rejected_current",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "rejected_certain"
+        ],
+        "history": [
+          "consistent"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-10"
+      ],
+      "mutations": [],
+      "justification": "The admission of the exchange is known committed and its history is retained with the exchange: a refusal of it always contradicts that history (inbound_qos2.release_requested.admission_result.contradiction)."
+    },
+    {
+      "id": "inbound_qos2.release_requested.admission_result.stale",
       "machine": "inbound_qos2",
       "state_class": "ReleaseRequested",
       "event_class": "AdmissionResult",
@@ -2219,8 +2294,8 @@
         "identity": [
           "stale"
         ],
-        "outcome": [
-          "rejected_certain"
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -2243,38 +2318,8 @@
       ],
       "mutations": [
         "MU-04"
-      ]
-    },
-    {
-      "id": "inbound_qos2.release_requested.admission_result.contradiction",
-      "machine": "inbound_qos2",
-      "state_class": "ReleaseRequested",
-      "event_class": "AdmissionResult",
-      "guard_partition": {
-        "identity": [
-          "current"
-        ],
-        "outcome": [
-          "rejected_certain"
-        ]
-      },
-      "disposition": "FAULT",
-      "next_state_class": "ReleaseRequested",
-      "required_effects": [],
-      "forbidden_effects": [
-        "Persist",
-        "EmitPubrec",
-        "EmitPubrecRefusal",
-        "EmitPubcomp",
-        "EmitPubcompNotFound"
       ],
-      "resource_delta_class": "none",
-      "requirements": [
-        "DEM-010"
-      ],
-      "witnesses": [],
-      "mutations": [],
-      "justification": "DEM-010: two contradictory terminal results for one recipe are an internal fault, with a stop and a diagnostic."
+      "justification": "ARC-011: a late result of an older operation of the identifier that agrees with what the owner retains of it, or whose history is no longer retained, does not touch the requested release."
     },
     {
       "id": "inbound_qos2.release_requested.release_result.stale",

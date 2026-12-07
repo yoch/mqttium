@@ -38,6 +38,19 @@
       ]
     },
     {
+      "name": "history",
+      "values": [
+        {
+          "value": "consistent",
+          "meaning": "The result agrees with the terminal history the owner retains for the operation it names, answers no effect of that operation, or names an operation whose history is no longer retained."
+        },
+        {
+          "value": "contradictory",
+          "meaning": "The owner retains the terminal history of the operation the result names, the result answers an effect of that operation, and it contradicts that history: another terminal class, or a commit whose facts differ (DEM-010)."
+        }
+      ]
+    },
+    {
       "name": "effect_capacity",
       "values": [
         {
@@ -133,6 +146,7 @@
       "guard_dimensions": [
         "identity",
         "outcome",
+        "history",
         "effect_capacity"
       ]
     },

@@ -2587,6 +2587,36 @@ mod tests {
                 required: &[],
                 forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
             },
+            // A late admission result meets the terminal history it names
+            // first, whatever its identity (DEM-010, record 0074 as
+            // amended).
+            Expected {
+                state: "ReleaseRequested",
+                event: "AdmissionResult",
+                point: &[STALE, COMMITTED, ("history", "contradictory"), SUFFICIENT],
+                disposition: "FAULT",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "AdmissionResult",
+                point: &[STALE, COMMITTED, ("history", "consistent"), SUFFICIENT],
+                disposition: "IGNORE_STALE",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "AdmissionResult",
+                point: &[CURRENT, COMMITTED, ("history", "contradictory"), SUFFICIENT],
+                disposition: "FAULT",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
             // Only a requested exchange is ever selected (record 0074, as
             // amended).
             Expected {
