@@ -2735,8 +2735,14 @@ impl Runtime<'_> {
     /// comes when one of the deadline inputs queued leaves its lane, by a
     /// step that makes the pass productive, so that the next pass queues
     /// the token (`due_deadlines_at`).
+    #[inline]
     fn timers_due(&self, now: Instant) -> Option<Instant> {
-        let earliest = self.timers.earliest()?;
+        self.timers_due_from(self.timers.earliest()?, now)
+    }
+
+    /// `timers_due` from the earliest instant armed, `earliest`.
+    #[inline]
+    fn timers_due_from(&self, earliest: Instant, now: Instant) -> Option<Instant> {
         if earliest > now {
             return Some(earliest);
         }
