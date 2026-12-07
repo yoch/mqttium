@@ -5994,6 +5994,8 @@ impl Owner {
 #[cfg(test)]
 mod close_work;
 #[cfg(test)]
+mod collector_room;
+#[cfg(test)]
 mod grant_pins;
 #[cfg(test)]
 mod ready_work;
