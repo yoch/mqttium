@@ -2463,9 +2463,137 @@ fn writer_lock(path: &Path) -> Result<WriterLease, OpenError> {
         .open(&lock_path)
         .map_err(OpenError::WriterLock)?;
     match file.try_lock() {
-        Ok(()) => Ok(WriterLease { file, lock_path }),
+        Ok(()) => match LeaseDirectory::bind(path, &file) {
+            Ok(directory) => Ok(WriterLease {
+                file,
+                lock_path,
+                directory,
+            }),
+            Err(error) => {
+                let _ = file.unlock();
+                Err(OpenError::WriterLock(error))
+            }
+        },
         Err(TryLockError::WouldBlock) => Err(OpenError::WriterAlive),
         Err(TryLockError::Error(error)) => Err(OpenError::WriterLock(error)),
+    }
+}
+
+/// The directory of a path: its parent, the current one for a bare name.
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// What tells one directory from another: its device and inode.
+#[cfg(unix)]
+type DirId = (u64, u64);
+/// What tells one directory from another: its canonical path.
+#[cfg(not(unix))]
+type DirId = PathBuf;
+
+/// The identity of the directory (or file) `path` reaches now.
+fn entry_id(path: &Path) -> std::io::Result<DirId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path)?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::canonicalize(path)
+    }
+}
+
+/// The directory a writer lease was taken in, bound when it is taken: a
+/// path given later names the lease's store only if it reaches this
+/// directory, and the lease's own operations reach it through what it
+/// holds, never through a path resolved against the working directory of
+/// the moment.
+#[derive(Debug)]
+struct LeaseDirectory {
+    /// The directory, held open.
+    handle: File,
+    /// Its absolute, canonical path when the lease was taken.
+    path: PathBuf,
+    /// Its identity.
+    id: DirId,
+    /// The file name of the database in it.
+    name: std::ffi::OsString,
+}
+
+impl LeaseDirectory {
+    /// Binds the directory of `path`, and checks that `lock`, the lock file
+    /// just taken, is its entry: a working directory changed meanwhile
+    /// would otherwise bind the lease to a directory whose lock it does not
+    /// hold.
+    fn bind(path: &Path, lock: &File) -> std::io::Result<Self> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("store_path_without_file_name"))?
+            .to_os_string();
+        let parent = parent_dir(path);
+        let handle = File::open(parent)?;
+        let canonical = std::fs::canonicalize(parent)?;
+        let id = entry_id(&canonical)?;
+        let directory = Self {
+            handle,
+            path: canonical,
+            id,
+            name,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = lock.metadata()?;
+            let opened = directory.handle.metadata()?;
+            if !opened.is_dir()
+                || (opened.dev(), opened.ino()) != directory.id
+                || entry_id(&directory.entry(".writer-lock")?)? != (held.dev(), held.ino())
+            {
+                return Err(std::io::Error::other("store_directory_changed"));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = lock;
+        Ok(directory)
+    }
+
+    /// A path reaching this directory now. On Linux it goes through the
+    /// descriptor held, which reaches the directory itself whatever its
+    /// name is now; elsewhere, or without `/proc`, through its canonical
+    /// path, while that path still reaches it.
+    fn reach(&self) -> std::io::Result<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let held = PathBuf::from(format!("/proc/self/fd/{}", self.handle.as_raw_fd()));
+            if entry_id(&held).is_ok_and(|id| id == self.id) {
+                return Ok(held);
+            }
+        }
+        if entry_id(&self.path)? == self.id {
+            Ok(self.path.clone())
+        } else {
+            Err(std::io::Error::other("store_directory_moved"))
+        }
+    }
+
+    /// The path of `<name><suffix>` in this directory, reached through
+    /// [`reach`](Self::reach).
+    fn entry(&self, suffix: &str) -> std::io::Result<PathBuf> {
+        let mut name = self.name.clone();
+        name.push(suffix);
+        Ok(self.reach()?.join(name))
+    }
+
+    /// Whether `path` names the database of this directory: the same file
+    /// name, in a directory that is this one now.
+    fn names(&self, path: &Path) -> bool {
+        path.file_name() == Some(self.name.as_os_str())
+            && entry_id(parent_dir(path)).is_ok_and(|id| id == self.id)
     }
 }
 
@@ -2477,6 +2605,7 @@ fn writer_lock(path: &Path) -> Result<WriterLease, OpenError> {
 pub struct WriterLease {
     pub(crate) file: File,
     lock_path: PathBuf,
+    directory: LeaseDirectory,
 }
 
 impl WriterLease {
@@ -2484,6 +2613,18 @@ impl WriterLease {
     #[must_use]
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
+    }
+
+    /// Whether `path` names the store of this lease: its file name, in the
+    /// directory the lease was taken in, however `path` reaches it.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        self.directory.names(path)
+    }
+
+    /// The path of the store's entry `<name><suffix>`, reached through the
+    /// directory the lease was taken in.
+    pub(crate) fn entry(&self, suffix: &str) -> Result<PathBuf, OpenError> {
+        self.directory.entry(suffix).map_err(OpenError::WriterLock)
     }
 }
 
