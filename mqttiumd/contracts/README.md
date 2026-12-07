@@ -24,6 +24,7 @@ or a reception stays bound to the digest it names.
 | - | - | - | - |
 | 5 December 2026 | P1: a fenced inbound release is issued again after its delay (records 0013 and 0071); the catalogue and the transition registry changed, the requirement register was not regenerated | `ff1f1ab100766dd5b0352b53834e7de5c899a8912afd1cd904b333281717f747` | `77cfd7acbd28aa2c50833855d50b4f82e41c2fedd14f4824e813170cfd727345` |
 | 7 December 2026 | The requirement register regenerated: records 0013, 0055 and 0071 as amended since, record 0072 added | `77cfd7acbd28aa2c50833855d50b4f82e41c2fedd14f4824e813170cfd727345` | `39dd25b8ab33794491c16ac5277f5dec754bbb46f12d52bf04b5ec503c2afb25` |
+| 7 December 2026 | The requirement register regenerated: record 0044 as amended (the coordinator without delivery shards makes no periodic pass) | `39dd25b8ab33794491c16ac5277f5dec754bbb46f12d52bf04b5ec503c2afb25` | `42f1725367d157bfc157c42ea95a16245fececdfe7dd6cf28f9ed9787163ea96` |
 
 Earlier digests are named by the reports and journals of the receptions that
 used them (`docs/reports/`, `docs/reception/`).
