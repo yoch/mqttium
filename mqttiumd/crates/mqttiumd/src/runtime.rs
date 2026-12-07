@@ -971,6 +971,14 @@ struct ClosingGeneration {
     /// Its session open was outstanding at the seal and is not yet
     /// resolved: its commit queues its closing facts then.
     opening: bool,
+    /// Its close intent (the end or the detach of its session) is queued
+    /// and has not yet been taken into the lifecycle order: until then a
+    /// successor of its Client Identifier waits, settled or not
+    /// (`takeover_blocked_by`). Its transport's close, applied meanwhile,
+    /// unbinds the session in the owner, which then still holds the
+    /// expiry the intent changes: a successor's open would resume a
+    /// session this generation ended.
+    intent_queued: bool,
     /// The close condition was found to hold: it holds from then on
     /// (`is_settled`).
     settled: std::cell::Cell<bool>,
@@ -4050,7 +4058,8 @@ impl Runtime<'_> {
     /// order of the sockets) whose open is outstanding; the incumbent of the session the identifier
     /// names while its peer is in the table, unbound by the owner or not
     /// (the barrier pump closes it, `live_incumbent`); or that incumbent
-    /// sealed while its close condition does not hold. The Will barrier is
+    /// sealed while its close condition does not hold or its close intent
+    /// is not yet in the lifecycle order (`intent_queued`). The Will barrier is
     /// sent, its answer consumed, its open stepped and its next deadline
     /// computed (`will_barrier_due`) only while it is none.
     fn takeover_blocked_by(
@@ -4068,7 +4077,7 @@ impl Runtime<'_> {
             || self
                 .closing_generations
                 .get(&old)
-                .is_some_and(|closing| !closing.is_settled(&self.owner))
+                .is_some_and(|closing| closing.intent_queued || !closing.is_settled(&self.owner))
         {
             return Some(old);
         }
@@ -4611,11 +4620,13 @@ impl Runtime<'_> {
                 undisposed_inputs: 0,
                 suppressed_pubrels: BTreeMap::new(),
                 opening: opening.is_some(),
+                intent_queued: false,
                 settled: std::cell::Cell::new(false),
             };
             if let Some(session) = peer.session
                 && let Some(input) = Self::closure_input(session, generation, opened_by, intent)
             {
+                closing.intent_queued = true;
                 self.queue(input)?;
             }
             self.session_requests
@@ -4974,6 +4985,9 @@ impl Runtime<'_> {
                         }) && let Some(input) =
                             Self::closure_input(session, generation, Some(changed_by), intent)
                         {
+                            if let Some(closing) = self.closing_generations.get_mut(&generation) {
+                                closing.intent_queued = true;
+                            }
                             self.queue(input)?;
                         }
                         self.queue(Input::ConnectionClosed {
@@ -5415,6 +5429,7 @@ impl Runtime<'_> {
                 // admitted this way.
                 let mut sealed = false;
                 let mut retires = None;
+                let mut intent_of = None;
                 if !self.closing_generations.is_empty() {
                     match self.sealed_input_taken(input) {
                         Some(true) => continue,
@@ -5423,6 +5438,9 @@ impl Runtime<'_> {
                     }
                     if Self::closing_input(input) {
                         retires = self.terminal_closing_fact(input);
+                        if !matches!(input, Input::ConnectionClosed { .. }) {
+                            intent_of = closing_generation(input);
+                        }
                     }
                 }
                 if !from_retry
@@ -6330,6 +6348,14 @@ impl Runtime<'_> {
                     mqttiumd_core::owner::StepResult::Fatal(fault) => {
                         return Err(self.core_fault(fault));
                     }
+                }
+                // The close intent applied has entered the lifecycle order
+                // (or found nothing left to end): a successor may follow.
+                if let Some(generation) = intent_of
+                    && applied
+                    && let Some(closing) = self.closing_generations.get_mut(&generation)
+                {
+                    closing.intent_queued = false;
                 }
                 if let Some(generation) = retires
                     && applied
