@@ -940,11 +940,16 @@ const DEFERRED_WAIT: Duration = Duration::from_millis(1);
 /// the previous poll: a deadline the pass crossed is due now (SO5). An
 /// instant, not a duration: a delay before the poll takes from the wait,
 /// it does not add to it. A pass that left work polls without blocking.
-pub(super) fn owner_wait(runtime: &Runtime<'_>, leftover: bool, deferred: bool) -> Option<Instant> {
+pub(super) fn owner_wait(
+    runtime: &mut Runtime<'_>,
+    leftover: bool,
+    deferred: bool,
+) -> Option<Instant> {
     let now = Instant::now();
     if leftover {
         return Some(now);
     }
+    runtime.settle_wait(now);
     let idle = runtime.idle_until(now);
     if deferred {
         let bound = now + DEFERRED_WAIT;
@@ -965,7 +970,7 @@ thread_local! {
 /// The single-owner loop's wait (`owner_wait`) and its `epoll_wait`;
 /// returns the clock read after the poll.
 pub(super) fn owner_poll(
-    runtime: &Runtime<'_>,
+    runtime: &mut Runtime<'_>,
     leftover: bool,
     deferred: bool,
 ) -> Result<Instant, Failure> {
@@ -1593,6 +1598,9 @@ pub(super) fn run_inner_with(
                 #[cfg(test)]
                 census_pass(!idle);
                 if !(held && !runtime.accept_waits_for_close_credit()) {
+                    if runtime.pass_runnable(idle, accepts_drained).is_none() {
+                        runtime.settle_wait(now);
+                    }
                     let end = runtime.after_pass(idle, accepts_drained, now);
                     #[cfg(test)]
                     if let Some(until) = end.wait_until() {

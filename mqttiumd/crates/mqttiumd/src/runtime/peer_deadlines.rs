@@ -42,6 +42,26 @@ pub(super) const WIRE_PROGRESS: Duration = Duration::from_millis(500);
 /// How long a connection stays idle before its queues are shrunk.
 pub(super) const IDLE_SHRINK: Duration = Duration::from_millis(200);
 
+/// How early the earliest entry may stay before a wait: an entry whose
+/// deadline moved later within the same cell of this grid (counted from
+/// the run's start) is not moved (`PeerDeadlines::settle`). A busy
+/// connection's entry is then moved about once per cell instead of after
+/// every packet, and a wait never ends later than a deadline nor earlier
+/// than it by a cell or more, except to move the entry to its instant.
+/// Shorter than every period a connection's deadline slides by when it
+/// is quiet (Keep Alive, from one second; the idle shrink): such a slide
+/// always crosses a cell, so a quiet connection's entry stays exact and
+/// adds no wake-up.
+pub(super) const SETTLE_GRID: Duration = Duration::from_millis(100);
+
+/// Whether `a` and `b` lie in the same cell of `SETTLE_GRID`.
+#[inline]
+pub(super) fn same_cell(started: Instant, a: Instant, b: Instant) -> bool {
+    let cell =
+        |at: Instant| at.saturating_duration_since(started).as_nanos() / SETTLE_GRID.as_nanos();
+    cell(a) == cell(b)
+}
+
 /// The first instant at which a check of `now - base` against `span`
 /// holds: `now - base > span` when `strict`, `>=` otherwise. `None` when
 /// the instant is not representable: the check never holds.
@@ -332,8 +352,8 @@ impl PeerDeadlines {
     /// Revalidates the entries at or before `now` without firing any: an
     /// entry still due stays, so that the wait after the pass is zero; the
     /// others go back at their instant or are dropped. Afterwards the
-    /// earliest entry is due, or later than `now` and exact
-    /// (`settle_head`).
+    /// earliest entry is due or later than `now`; only a wait needs it
+    /// exact (`settle`).
     pub(super) fn prune(
         &mut self,
         now: Instant,
@@ -349,20 +369,38 @@ impl PeerDeadlines {
         if self.earliest().is_some_and(|at| at <= now) {
             self.revalidate(now, peers, started, credit_progress, None);
         }
+    }
+
+    /// Settles the earliest entry before a wait at `now` takes its
+    /// instant (`settle_head`): exact, or a lower bound within its cell of
+    /// `SETTLE_GRID`. A pass followed by another at once does not need it:
+    /// activity only slides entries later, and a stale entry is moved when
+    /// it is popped.
+    #[inline(never)]
+    pub(super) fn settle(
+        &mut self,
+        now: Instant,
+        peers: &mut PeerTable,
+        started: Instant,
+        credit_progress: Instant,
+    ) {
+        self.discard_closed(peers);
         self.settle_head(peers, started, credit_progress);
         #[cfg(test)]
         {
             self.settled = Some(now);
         }
+        #[cfg(not(test))]
+        let _ = now;
     }
 
     /// Moves the earliest entry to the instant its deadline has now, until
-    /// the earliest is exact: activity since it was armed (a packet heard,
-    /// a visit that found the connection active, a credit returned) moved
-    /// its deadline later, and the wait after the pass would otherwise end
-    /// at the old instant only to find nothing due. An entry no longer owed
-    /// is dropped. One deadline computed per pass when the head is exact;
-    /// an entry moved here is not moved again when it is popped.
+    /// the earliest is exact or within its cell (`SETTLE_GRID`): activity
+    /// since it was armed (a packet heard, a visit that found the
+    /// connection active, a credit returned) moved its deadline later, and
+    /// the wait after the pass would otherwise end at the old instant only
+    /// to find nothing due. An entry no longer owed is dropped. One
+    /// deadline computed per wait when the head is settled.
     fn settle_head(&mut self, peers: &mut PeerTable, started: Instant, credit_progress: Instant) {
         #[cfg(test)]
         if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation {
@@ -376,9 +414,20 @@ impl PeerDeadlines {
             };
             match deadline_of(peer, kind, started, credit_progress) {
                 Some(actual) if actual <= at => break,
+                // Still in the entry's cell: a lower bound less than
+                // `SETTLE_GRID` early, kept as it is (activity slides a
+                // busy connection's deadline at every packet). A wait that
+                // ends at it moves it to its instant (`revalidate`).
+                Some(actual) if same_cell(started, at, actual) => break,
+                // Moved in place: one sift down, not a pop and a push.
                 Some(actual) => {
-                    self.heap.pop();
-                    self.push(actual, generation, kind);
+                    if let Some(mut head) = self.heap.peek_mut() {
+                        head.0 = (actual, generation, kind);
+                    }
+                    #[cfg(test)]
+                    {
+                        self.pushes += 1;
+                    }
                 }
                 None => {
                     self.heap.pop();
