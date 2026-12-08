@@ -11,6 +11,7 @@ pub mod bench;
 pub mod diagnostic;
 pub mod files;
 pub mod manifest;
+pub mod registry_check;
 pub mod schemas;
 pub mod semantic;
 pub mod store;
