@@ -692,37 +692,40 @@ def filter_result_order(binary: Path, case: Path) -> dict:
 
 
 def destination_packet_limit(binary: Path, case: Path) -> dict:
+    """MQTT-3.1.2-25 as decision 0025 amended it (a643682a): a delivery larger
+    than the destination's Maximum Packet Size is not sent, is discarded as a
+    completed delivery, and the connection stays open for later deliveries."""
     broker = Broker(binary, case)
-    topic, payload = "reception/packet-limit", b"p" * 128
+    topic, payload, small = "reception/packet-limit", b"p" * 128, b"s"
     try:
         broker.ready()
         with PubsubWire(broker.address, broker.observations, "small-destination") as subscriber:
             subscriber.connect("small-destination", session_present=False, maximum_packet_size=64)
             subscriber.subscribe(1, [(topic, 1)])
             published = publisher(broker, case, "packet-limit-publisher", "mqttium", topic, payload)
-            try:
-                frame = subscriber.poll(.3)
-            except ReceiptFailure as error:
-                require(error.code == "peer_closed", "packet_limit_failed_unexpectedly")
-                frame = None
-            if frame is not None:
-                require(frame.kind != 0x30, "destination_maximum_packet_ignored")
-                require(frame.kind == 0xE0 and len(frame.body) <= 62 and frame.body[0] >= 128,
-                        "packet_limit_refusal_invalid")
-            pending = durable(broker.db)
-            require(len(obligations(pending)) == 1, "oversized_delivery_obligation_discarded")
-            write_json(case / "retained-for-larger-connection.json", pending)
+            discarded = broker.wait_event("delivery_discarded")
+            require(discarded["details"].get("reason") == "packet_too_large",
+                    "oversized_delivery_wrong_discard_reason")
+            frame = subscriber.poll(.3)
+            require(frame is None or frame.kind != 0x30, "destination_maximum_packet_ignored")
+            require(frame is None, "oversized_delivery_closed_or_answered", hex(frame.header) if frame else "")
+            pending = until(lambda: state if not obligations(state := durable(broker.db)) else None,
+                            "oversized_delivery_obligation_retained")
+            write_json(case / "discarded-for-small-connection.json", pending)
+            # The connection stays open and a later delivery that fits is sent.
+            later = publisher(broker, case, "packet-limit-later-publisher", "mqttium", topic, small)
+            delivered = subscriber.next_publication()
+            message_matches(delivered, topic, small)
+            subscriber.acknowledge(delivered)
         with PubsubWire(broker.address, broker.observations, "larger-destination") as subscriber:
             subscriber.connect("small-destination", session_present=True, maximum_packet_size=65536)
-            delivered = subscriber.next_publication()
-            message_matches(delivered, topic, payload)
-            require(delivery_keys(durable(broker.db)) == delivery_keys(pending), "packet_limit_recreated_obligation")
-            subscriber.acknowledge(delivered)
-        drained(broker, case, admissions=1)
+            subscriber.no_publication(.3, code="discarded_delivery_resent")
+        drained(broker, case, admissions=2)
         broker.stop()
-        return {"criterion": "F-packet-limit", "status": "PASS", "clients": [published],
+        return {"criterion": "F-packet-limit", "status": "PASS", "clients": [published, later],
                 "destination_maximum_packet_size": 64, "payload_bytes": 128,
-                "obligation_retained_and_later_delivered": True}
+                "discarded_as_completed": discarded, "connection_kept_open": True,
+                "later_delivery_sent": True, "discarded_not_resent": True}
     finally:
         broker.cleanup()
 
