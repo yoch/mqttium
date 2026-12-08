@@ -25,7 +25,7 @@ class NotExercisedTests(unittest.TestCase):
             (root / "a").mkdir()
             (root / "b" / "c").mkdir(parents=True)
             (root / "a" / "receipt.json").write_text(json.dumps(
-                {"status": "PASS", "cases": [{"status": "PASS"},
+                {"status": "NOT_EXERCISED", "cases": [{"status": "PASS"},
                  not_exercised("C", "sessions", 128, 4096, "0051")]}))
             (root / "b" / "c" / "receipt.json").write_text(json.dumps(
                 {"cases": [{"criterion": "takeover", "status": "PASS",

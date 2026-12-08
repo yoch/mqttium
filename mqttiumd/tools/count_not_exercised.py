@@ -17,7 +17,9 @@ import sys
 
 def records(value):
     if isinstance(value, dict):
-        if value.get("status") == "NOT_EXERCISED":
+        # A frozen case's own record names its reason; a receipt whose verdict
+        # is NOT_EXERCISED only repeats the record of its single case.
+        if value.get("status") == "NOT_EXERCISED" and "not_exercised" in value:
             yield value
         for item in value.values():
             yield from records(item)
