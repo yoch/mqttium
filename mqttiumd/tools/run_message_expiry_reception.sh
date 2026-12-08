@@ -133,6 +133,8 @@ msgexp_record product-event-schema-check "$msgexp_python" tools/check_product_ev
 msgexp_record compiled-negative-controls "$msgexp_python" tests/system/message_expiry_mutants.py "$msgexp_out/mutants"
 MQTTIUMD_MESSAGE_EXPIRY_MUTANT_TARGET_ROOT="${MQTTIUMD_MESSAGE_EXPIRY_MUTANT_TARGET_ROOT:-$msgexp_targets/mutants}" \
     "$msgexp_python" tests/system/message_expiry_mutants.py "$msgexp_out/mutants" >"$msgexp_out/mutants.log" 2>&1
+# Frozen cases a raised quota leaves unplayed (decision 0044) are named and counted.
+"$msgexp_python" tools/count_not_exercised.py "$msgexp_out"
 "$msgexp_python" - "$msgexp_out" "$msgexp_sha" "${#msgexp_trace[@]}" <<'PY'
 from pathlib import Path
 import hashlib,json,sys
@@ -157,9 +159,9 @@ if len(cases['matrix']['cells'])!=120 or len(cases['offline']['cells'])!=24 or c
     raise SystemExit('Message Expiry matrix, offline cells or valid replay incomplete')
 if len(cases['late-puback']['cases'])!=2 or len(cases['malformed']['cases'])!=24:
     raise SystemExit('real late PUBACK or malformed-property coverage incomplete')
-if (cases['capacity']['full_retained_topics']!=32 or cases['capacity']['overflow']['exception']!='PublishRejectedError'
-        or cases['capacity']['overflow']['reason_code']!=0x97 or not cases['capacity']['refusal_business_unchanged']):
-    raise SystemExit('full retained inventory, typed quota refusal and physical capacity recovery required')
+# Decision 0044: the capacity case is sized by 32 retained topics, frozen and not played.
+if cases['capacity']['status']!='NOT_EXERCISED':
+    raise SystemExit('frozen capacity case must be recorded as not exercised')
 required={'transfer-claim','transfer-prepared','transfer-committed','sweep-prepared','sweep-committed',
           'normal-restart','held-admission','certain-unsent',*(f'recipe-{kind}-{phase}' for kind in ('qos1','qos0','replay')
                              for phase in ('prepared','committed'))}
@@ -199,7 +201,7 @@ index={'format':'mqttiumd.message-expiry-system-reception-index','schema_version
                 'retained-and-nonretained','physical-offline-and-retained-reclamation',
                 'original-deadline-and-decremented-wire-property','RH-RAP-NoLocal',
                 '32-valid-retained-values-replayed','real-started-Q1-PUBACK-after-TTL',
-                '32-finite-retained-values-expire-and-return-capacity',
+                '32-finite-retained-values-expire-and-return-capacity-NOT-EXERCISED-decision-0051',
                 'duplicate-and-malformed-property-rejection','own-SIGKILL-boundaries',
                 'certain-zero-byte-refusal-and-tag16-physical-reclamation',
                 'normal-preview-archive-and-packaged-public-demo','six-compiled-negative-controls'],
@@ -220,6 +222,7 @@ index={'format':'mqttiumd.message-expiry-system-reception-index','schema_version
                      'QoS0 publisher completion proves only a local write; recipient, committed-store or explicit-drop facts establish processing.',
                      'A missing message alone never establishes physical reference reclamation.',
                      'Actual process kill evidence does not establish power-loss or fsync durability.']}
+index['not_exercised'] = json.loads((out / 'not-exercised.json').read_text())
 (out/'index.json').write_text(json.dumps(index,indent=2,sort_keys=True)+'\n')
 files=sorted(path for path in out.rglob('*') if path.is_file())
 (out/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out)}\n' for path in files))
