@@ -15,7 +15,7 @@ from external_mqttium import client_identity
 from external_sessions import INFINITE
 from external_wildcard import Subscription
 from pubsub_probe import durable, session_key
-from tcp_probe import Observations, ReceiptFailure, require, write_json
+from tcp_probe import Observations, ReceiptFailure, not_exercised, require, write_json
 from tcp_reception import Broker, writer_available
 
 BUSINESS = ('retained', 'obligations', 'outbound', 'inbound', 'publications', 'payloads')
@@ -680,6 +680,11 @@ async def minimal(binary, case):
         broker.cleanup()
 
 
+async def frozen_capacity(_binary, _case):
+    """Frozen by decision 0044: sized by 32 retained topics; not played."""
+    return not_exercised('capacity', 'retained_topics', 32, 4096, '0051')
+
+
 async def capacity(binary, case):
     """Thirty-two finite retained values expire and return a real quota slot."""
     from retained_reception import business_state
@@ -750,7 +755,7 @@ def main():
     parser.add_argument('--binary-source-head', required=True)
     functions = {'minimal': minimal, 'matrix': matrix, 'offline': offline,
                  'original-ttl': original_ttl, 'replay32': replay32, 'options': options,
-                 'late-puback': late_puback, 'malformed': malformed, 'capacity': capacity}
+                 'late-puback': late_puback, 'malformed': malformed, 'capacity': frozen_capacity}
     parser.add_argument('--case', choices=('normal', *functions), default='normal')
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
