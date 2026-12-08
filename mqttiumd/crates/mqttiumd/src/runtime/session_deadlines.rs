@@ -246,6 +246,18 @@ impl SessionDeadlines {
 
     /// What the boot-time timer is owed now.
     #[inline]
+    /// Whether `settle` and `fallback_changed` have nothing to do: no
+    /// deadline or page expiry owed, no timer ever opened and no fallback
+    /// reported (what `settle` returns at first in that state, and what
+    /// `fallback_changed` finds unchanged).
+    #[inline]
+    pub(super) fn at_rest(&self) -> bool {
+        self.heap.is_empty()
+            && self.page.is_none()
+            && matches!(self.boot, Boot::Unopened)
+            && self.reported.is_none()
+    }
+
     fn owed(&self) -> Owed {
         (self.earliest(), self.page)
     }
