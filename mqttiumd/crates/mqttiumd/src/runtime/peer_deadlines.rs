@@ -381,7 +381,19 @@ impl PeerDeadlines {
         {
             self.settled = None;
         }
-        self.revalidate(now, peers, started, credit_progress, Some(keys));
+        // Nothing to take while the earliest entry is later than `now`
+        // (a pass then neither walks nor compacts the index), unless
+        // entries of closed connections are to be dropped.
+        if self.earliest().is_some_and(|at| at <= now)
+            || self.heap.len() > PeerDeadline::ALL.len() * peers.len() + 64
+        {
+            self.revalidate(now, peers, started, credit_progress, Some(keys));
+        } else {
+            #[cfg(test)]
+            {
+                self.revalidated = Some(now);
+            }
+        }
     }
 
     /// Revalidates the entries at or before `now` without firing any: an

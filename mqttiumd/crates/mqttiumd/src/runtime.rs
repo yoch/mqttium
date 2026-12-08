@@ -1851,10 +1851,12 @@ impl Runtime<'_> {
         self.dispatch()?;
         self.writer.maybe_periodic_snapshot(now);
         self.settle_peer_deadlines(now);
-        self.session_deadlines
-            .settle(&*self.clock, self.clock_anchor, &self.wake);
-        if let Some(fallback) = self.session_deadlines.fallback_changed(&*self.clock) {
-            self.report_timer_fallback(fallback)?;
+        if !self.session_deadlines.at_rest() {
+            self.session_deadlines
+                .settle(&*self.clock, self.clock_anchor, &self.wake);
+            if let Some(fallback) = self.session_deadlines.fallback_changed(&*self.clock) {
+                self.report_timer_fallback(fallback)?;
+            }
         }
         Ok(())
     }
@@ -7679,6 +7681,10 @@ impl Runtime<'_> {
         })
     }
     fn pump_will_connects(&mut self) -> Result<(), Failure> {
+        if self.will_connects.is_empty() {
+            self.will_barrier_blocked = false;
+            return Ok(());
+        }
         let now = self.clock_now();
         let ready: Vec<_> = self
             .will_connects
