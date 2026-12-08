@@ -11,6 +11,9 @@
       "state_class": "Absent",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "sufficient"
         ]
@@ -42,6 +45,9 @@
       "state_class": "Absent",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "insufficient"
         ]
@@ -65,13 +71,97 @@
       ]
     },
     {
+      "id": "inbound_qos2.absent.publish.held",
+      "machine": "inbound_qos2",
+      "state_class": "Absent",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "held"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "Absent",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.absent.publish.collision). The packet emits nothing."
+    },
+    {
+      "id": "inbound_qos2.absent.publish.collision",
+      "machine": "inbound_qos2",
+      "state_class": "Absent",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ]
+      },
+      "disposition": "CLOSE",
+      "next_state_class": "Absent",
+      "required_effects": [
+        "CloseConnection"
+      ],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: a PUBLISH that carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE waiting for its result on the same connection uses an identifier in use. The owner closes the connection for the protocol error before the guard every PUBLISH meets is examined, whatever the capacity: the collision takes precedence over inbound_qos2.absent.publish.held and every other PUBLISH row of the state. Nothing else is emitted and no exchange is created."
+    },
+    {
       "id": "inbound_qos2.admission_pending.publish.replay_after_reconnect",
       "machine": "inbound_qos2",
       "state_class": "AdmissionPending",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "connection": [
           "resumed"
+        ],
+        "effect_capacity": [
+          "sufficient"
         ]
       },
       "disposition": "TRANSITION",
@@ -95,7 +185,7 @@
         "DEM-MU-04",
         "MU-01"
       ],
-      "justification": "ADR 0001: the replay creates no command and no acknowledgement. The pending resolution continues, and PUBREC goes to the connection that is current when it completes."
+      "justification": "ADR 0001: the replay creates no command and no acknowledgement. The pending resolution continues, and PUBREC goes to the connection that is current when it completes. Past the guard every PUBLISH meets first: while it holds the PUBLISH back, the packet is handed back intact (inbound_qos2.admission_pending.publish.held). Beside it, the step releases the oldest held answer of another exchange of the session that nothing precedes any more (record 0050): that answer is the other exchange's, not an effect of this row, but the box must hold it (inbound_qos2.admission_pending.publish.defer)."
     },
     {
       "id": "inbound_qos2.admission_pending.publish.repeat_on_live_connection",
@@ -103,8 +193,14 @@
       "state_class": "AdmissionPending",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "connection": [
           "same"
+        ],
+        "effect_capacity": [
+          "sufficient"
         ]
       },
       "disposition": "TRANSITION",
@@ -128,7 +224,123 @@
         "DEM-MU-04",
         "MU-01"
       ],
-      "justification": "ADR 0001: a client may not resend on a live connection (MQTT 5, section 4.4), and nothing it sends can restart a stalled admission. The packet is absorbed like a replay: the exchange already owns its admission, and the only answer owed is the PUBREC of its resolution."
+      "justification": "ADR 0001: a client may not resend on a live connection (MQTT 5, section 4.4), and nothing it sends can restart a stalled admission. The packet is absorbed like a replay: the exchange already owns its admission, and the only answer owed is the PUBREC of its resolution. Past the guard every PUBLISH meets first: while it holds the PUBLISH back, the packet is handed back intact (inbound_qos2.admission_pending.publish.held). Beside it, the step releases the oldest held answer of another exchange of the session that nothing precedes any more (record 0050): that answer is the other exchange's, not an effect of this row, but the box must hold it (inbound_qos2.admission_pending.publish.defer)."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.publish.defer",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
+        "effect_capacity": [
+          "insufficient"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0050; record 0074, as amended: the repeat releases the held answer of another exchange that nothing precedes any more, and the box lacks the room for it for now. The PUBLISH is handed back intact and nothing changes: the held answer stays held. With no held answer to release the repeat consumes nothing and its capacity is sufficient. An empty effect set."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.publish.held",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "held"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.admission_pending.publish.collision). The packet emits nothing."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.publish.collision",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [],
+      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
     },
     {
       "id": "inbound_qos2.admission_pending.committed.authorize",
@@ -208,8 +420,14 @@
       "state_class": "AwaitPubrel",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "sufficient"
+        ],
+        "answer_order": [
+          "first"
         ]
       },
       "disposition": "TRANSITION",
@@ -230,7 +448,8 @@
       ],
       "mutations": [
         "DEM-MU-04"
-      ]
+      ],
+      "justification": "ADR 0001, record 0050: the repeat of a committed admission sends PUBREC again and creates no command. Nothing received earlier on the connection is unanswered, so the PUBREC leaves with this step (answer_order: first); otherwise it is held (inbound_qos2.await_pubrel.publish.replay_held)."
     },
     {
       "id": "inbound_qos2.await_pubrel.publish.defer",
@@ -238,8 +457,14 @@
       "state_class": "AwaitPubrel",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "insufficient"
+        ],
+        "answer_order": [
+          "first"
         ]
       },
       "disposition": "DEFER",
@@ -259,6 +484,123 @@
       "mutations": [
         "MU-25"
       ]
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.publish.replay_held",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
+        "answer_order": [
+          "preceded"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-006",
+        "ARC-011",
+        "ACK-001"
+      ],
+      "witnesses": [
+        "P1-02"
+      ],
+      "mutations": [
+        "DEM-MU-04"
+      ],
+      "justification": "Record 0050: an earlier publication of the connection is unanswered, so the PUBREC sent again is held for reception order, whatever the capacity: the step emits nothing and creates no command. The held PUBREC leaves with a later step of the session, beside that step's own effects, once the answers before it have left; until then the exchange still awaits its PUBREL. An empty effect set."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.publish.held",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "held"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.await_pubrel.publish.collision). The packet emits nothing."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.publish.collision",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [],
+      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
     },
     {
       "id": "inbound_qos2.await_pubrel.pubrel.release",
@@ -305,10 +647,16 @@
       "required_effects": [],
       "forbidden_effects": [
         "Persist",
-        "ArmDeadline",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
         "EmitPubcomp",
         "EmitPubcompNotFound",
-        "CloseConnection"
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
@@ -332,6 +680,12 @@
       "guard_partition": {
         "outcome": [
           "unknown"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -364,8 +718,17 @@
         "outcome": [
           "committed"
         ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
         "effect_capacity": [
           "sufficient"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "TRANSITION",
@@ -400,8 +763,17 @@
         "outcome": [
           "committed"
         ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
         "effect_capacity": [
           "insufficient"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "DEFER",
@@ -420,6 +792,49 @@
       "mutations": [
         "MU-25"
       ]
+    },
+    {
+      "id": "inbound_qos2.release_pending.committed.retained",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "committed"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "terminal_answer": [
+          "retained"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-11"
+      ],
+      "mutations": [],
+      "justification": "By the guard history: a commit of an operation whose retained terminal history is a certain refusal is another terminal class, a contradiction, never consistent. The owner faults on it (inbound_qos2.release_pending.release_result.contradiction)."
     },
     {
       "id": "command.prepared.submit",
@@ -1505,6 +1920,12 @@
       "guard_partition": {
         "identity": [
           "stale"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -1530,7 +1951,82 @@
         "MU-04",
         "MU-17"
       ],
-      "justification": "ARC-011: the late result of the release of an earlier exchange does not touch the exchange that reuses its Packet Identifier."
+      "justification": "ARC-011: the late result of the release of an earlier exchange of the identifier that answers one of its retained effects and agrees with the history the owner retains of it, or whose history is no longer retained, does not touch the exchange that reuses the identifier."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.release_result.contradiction",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "stale"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "contradictory"
+        ]
+      },
+      "disposition": "FAULT",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a late result of the release of an earlier exchange of the identifier, whose committed history the owner still retains, that answers one of its retained effects and contradicts that history (a refusal, a commit whose facts differ) is an internal fault, with a stop and a diagnostic: a stale identity does not make it harmless."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.release_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "stale"
+        ],
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a release result that answers no effect the owner retains for the operation it names is absorbed, whatever it reports."
     },
     {
       "id": "inbound_qos2.await_pubrel.release_result.current",
@@ -1572,6 +2068,12 @@
         "outcome": [
           "committed",
           "retired"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -1608,6 +2110,12 @@
         ],
         "outcome": [
           "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -1628,7 +2136,8 @@
       ],
       "mutations": [
         "MU-04"
-      ]
+      ],
+      "justification": "ARC-011: a late refusal of an older admission of the identifier that answers one of its retained effects and agrees with what the owner retains of it, or whose history is no longer retained, does not touch the exchange that reuses the identifier."
     },
     {
       "id": "inbound_qos2.await_pubrel.admission_result.contradiction",
@@ -1636,11 +2145,11 @@
       "state_class": "AwaitPubrel",
       "event_class": "AdmissionResult",
       "guard_partition": {
-        "identity": [
-          "current"
+        "correlation": [
+          "answered"
         ],
-        "outcome": [
-          "rejected_certain"
+        "history": [
+          "contradictory"
         ]
       },
       "disposition": "FAULT",
@@ -1657,9 +2166,86 @@
       "requirements": [
         "DEM-010"
       ],
-      "witnesses": [],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a result that answers a retained effect of the operation it names and contradicts the terminal history the owner retains of it (a refusal of the committed admission of the exchange, a commit of an admission refused for good whose identifier was reused since, a repeated commit whose facts differ) is an internal fault, with a stop and a diagnostic, whatever its identity."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.admission_result.rejected_current",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-10"
+      ],
       "mutations": [],
-      "justification": "DEM-010: two contradictory terminal results for one recipe are an internal fault, with a stop and a diagnostic."
+      "justification": "The admission of the exchange is known committed and its history is retained with the exchange: a refusal of it that answers one of its retained effects always contradicts that history (inbound_qos2.await_pubrel.admission_result.contradiction); on any other effect it is absorbed (inbound_qos2.await_pubrel.admission_result.unanswered)."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.admission_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a result that answers no effect the owner retains for the operation it names (a resolution no longer retained, an effect of something else) is absorbed before anything else, whatever its identity, outcome and history: a late refusal of the admission of the exchange, known committed, on a resolution the owner no longer retains is absorbed, not a contradiction."
     },
     {
       "id": "inbound_qos2.release_pending.publish.close",
@@ -1667,6 +2253,9 @@
       "state_class": "ReleasePending",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "sufficient"
         ]
@@ -1699,6 +2288,9 @@
       "state_class": "ReleasePending",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "insufficient"
         ]
@@ -1721,6 +2313,80 @@
       "mutations": [
         "MU-25"
       ]
+    },
+    {
+      "id": "inbound_qos2.release_pending.publish.held",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "held"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.release_pending.publish.collision). The packet emits nothing."
+    },
+    {
+      "id": "inbound_qos2.release_pending.publish.collision",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [],
+      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
     },
     {
       "id": "inbound_qos2.release_pending.pubrel.replay",
@@ -1762,6 +2428,12 @@
           "committed",
           "unknown",
           "retired"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -1799,6 +2471,12 @@
         ],
         "outcome": [
           "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -1821,7 +2499,8 @@
       ],
       "mutations": [
         "MU-04"
-      ]
+      ],
+      "justification": "ARC-011: a late refusal of an older admission of the identifier that answers one of its retained effects and agrees with what the owner retains of it, or whose history is no longer retained, does not touch the exchange that reuses the identifier."
     },
     {
       "id": "inbound_qos2.release_pending.admission_result.contradiction",
@@ -1829,11 +2508,11 @@
       "state_class": "ReleasePending",
       "event_class": "AdmissionResult",
       "guard_partition": {
-        "identity": [
-          "current"
+        "correlation": [
+          "answered"
         ],
-        "outcome": [
-          "rejected_certain"
+        "history": [
+          "contradictory"
         ]
       },
       "disposition": "FAULT",
@@ -1850,9 +2529,86 @@
       "requirements": [
         "DEM-010"
       ],
-      "witnesses": [],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a result that answers a retained effect of the operation it names and contradicts the terminal history the owner retains of it (a refusal of the committed admission of the exchange, a commit of an admission refused for good whose identifier was reused since, a repeated commit whose facts differ) is an internal fault, with a stop and a diagnostic, whatever its identity."
+    },
+    {
+      "id": "inbound_qos2.release_pending.admission_result.rejected_current",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-10"
+      ],
       "mutations": [],
-      "justification": "DEM-010: two contradictory terminal results for one recipe are an internal fault, with a stop and a diagnostic."
+      "justification": "The admission of the exchange is known committed and its history is retained with the exchange: a refusal of it that answers one of its retained effects always contradicts that history (inbound_qos2.release_pending.admission_result.contradiction); on any other effect it is absorbed (inbound_qos2.release_pending.admission_result.unanswered)."
+    },
+    {
+      "id": "inbound_qos2.release_pending.admission_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a result that answers no effect the owner retains for the operation it names (a resolution no longer retained, an effect of something else) is absorbed before anything else, whatever its identity, outcome and history: a late refusal of the admission of the exchange, known committed, on a resolution the owner no longer retains is absorbed, not a contradiction."
     },
     {
       "id": "inbound_qos2.release_pending.rejected.prepare_again",
@@ -1866,11 +2622,20 @@
         "outcome": [
           "rejected_certain"
         ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
         "refusal": [
           "fenced"
         ],
         "effect_capacity": [
           "sufficient"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "TRANSITION",
@@ -1898,7 +2663,7 @@
         "MU-08",
         "MU-01"
       ],
-      "justification": "DEM-009: after a certain refusal a new preparation gets another OperationId and keeps the logical request. Only a fence placed by a resolution of the owner before the command arrived can be overcome so (record 0013, line 4, as amended on 5 December 2026; record 0071, section 4): the fence ended the operation, not the release. The result arms a deadline one resolution delay ahead and persists nothing; that deadline prepares the release again, as often as it is fenced, without spinning. The exchange is still durably open, the client is owed a PUBCOMP only after a commit, and on a live connection it will not send PUBREL again."
+      "justification": "DEM-009: after a certain refusal a new preparation gets another OperationId and keeps the logical request. Only a fence placed by a resolution of the owner before the command arrived can be overcome so (record 0013, line 4, as amended on 5 December 2026; record 0071, section 4): the fence ended the operation, not the release. The result arms a deadline one resolution delay ahead and persists nothing; that deadline prepares the release again, as often as it is fenced, without spinning. The exchange is still durably open, the client is owed a PUBCOMP only after a commit, and on a live connection it will not send PUBREL again. This is the first terminal answer of the release (terminal_answer: awaited); a further refusal of the same operation is absorbed (inbound_qos2.release_pending.release_result.retained)."
     },
     {
       "id": "inbound_qos2.release_pending.rejected.defer",
@@ -1912,11 +2677,20 @@
         "outcome": [
           "rejected_certain"
         ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
         "refusal": [
           "fenced"
         ],
         "effect_capacity": [
           "insufficient"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "DEFER",
@@ -1950,8 +2724,17 @@
         "outcome": [
           "rejected_certain"
         ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
         "refusal": [
           "definitive"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "FAULT",
@@ -1986,6 +2769,15 @@
         ],
         "outcome": [
           "unknown"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "TRANSITION",
@@ -2014,6 +2806,59 @@
       "justification": "An unknown result keeps the release and reconciles; nothing is published by the answer itself."
     },
     {
+      "id": "inbound_qos2.release_pending.release_result.retained",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "rejected_certain",
+          "unknown"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "terminal_answer": [
+          "retained"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-009",
+        "DEM-010",
+        "ACK-001"
+      ],
+      "witnesses": [
+        "P1-11"
+      ],
+      "mutations": [
+        "MU-08"
+      ],
+      "justification": "Record 0013, line 4, as amended; record 0074, as amended: the release already received its fenced refusal, which armed the deadline of its reissue (inbound_qos2.release_pending.rejected.prepare_again). Until that deadline prepares it again, the operation is finished: a repeated refusal, whatever its reason, or a late unknown answer agrees with the refusal retained and is absorbed. It arms no second deadline and emits nothing; the original deadline stands. An empty effect set."
+    },
+    {
       "id": "inbound_qos2.release_pending.retired.unreachable",
       "machine": "inbound_qos2",
       "state_class": "ReleasePending",
@@ -2024,6 +2869,12 @@
         ],
         "outcome": [
           "retired"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "UNREACHABLE",
@@ -2055,6 +2906,12 @@
       "guard_partition": {
         "identity": [
           "stale"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -2080,7 +2937,76 @@
         "MU-04",
         "MU-17"
       ],
-      "justification": "ARC-011: the late result of an older release does not end the exchange that waits for its own."
+      "justification": "ARC-011: the late result of the release of an earlier exchange of the identifier that answers one of its retained effects and agrees with the history the owner retains of it, or whose history is no longer retained, does not touch the exchange that reuses the identifier."
+    },
+    {
+      "id": "inbound_qos2.release_pending.release_result.contradiction",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "contradictory"
+        ]
+      },
+      "disposition": "FAULT",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a late result of the release of an earlier exchange of the identifier, whose committed history the owner still retains, that answers one of its retained effects and contradicts that history (a refusal, a commit whose facts differ) is an internal fault, with a stop and a diagnostic: a stale identity does not make it harmless. The release the exchange waits for is judged the same way: a commit whose facts differ from those its recipe names, or a commit of a fenced release the owner kept refused for its reissue, is a fault."
+    },
+    {
+      "id": "inbound_qos2.release_pending.release_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a release result that answers no effect the owner retains for the operation it names is absorbed, whatever it reports. An answer to a resolution of the release the exchange waits for that the owner no longer retains changes nothing: the next resolution answers again."
     },
     {
       "id": "inbound_qos2.release_requested.publish.close",
@@ -2088,6 +3014,9 @@
       "state_class": "ReleaseRequested",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "sufficient"
         ]
@@ -2112,7 +3041,7 @@
       "mutations": [
         "DEM-MU-04"
       ],
-      "justification": "ADM-006: as at ReleasePending, the client has sent its PUBREL and may only resend PUBREL; a PUBLISH of the identifier is a protocol error, the connection is closed and the requested release is kept."
+      "justification": "ADM-006, past the guard every PUBLISH meets first (inbound_qos2.release_requested.publish.held: a pending control result or lifecycle transition hands it back intact): as at ReleasePending, the client has sent its PUBREL and may only resend PUBREL; a PUBLISH of the identifier is a protocol error, the connection is closed and the requested release is kept."
     },
     {
       "id": "inbound_qos2.release_requested.publish.defer",
@@ -2120,6 +3049,9 @@
       "state_class": "ReleaseRequested",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
         "effect_capacity": [
           "insufficient"
         ]
@@ -2141,7 +3073,82 @@
       ],
       "mutations": [
         "MU-25"
-      ]
+      ],
+      "justification": "DEM-006: past the guard every PUBLISH meets first, short of the capacity to close, the PUBLISH is handed back intact: the connection stays open and the request is kept."
+    },
+    {
+      "id": "inbound_qos2.release_requested.publish.held",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "held"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.release_requested.publish.collision). The packet emits nothing."
+    },
+    {
+      "id": "inbound_qos2.release_requested.publish.collision",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [],
+      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
     },
     {
       "id": "inbound_qos2.release_requested.pubrel.repeat",
@@ -2154,9 +3161,16 @@
       "required_effects": [],
       "forbidden_effects": [
         "Persist",
-        "ArmDeadline",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
         "EmitPubcomp",
-        "EmitPubcompNotFound"
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
@@ -2174,15 +3188,60 @@
       "justification": "Record 0074: a repeated PUBREL adds nothing to a requested release, whether what it lacked is still missing or back: no second request, no submission and no PUBCOMP. The wake submits the release once."
     },
     {
+      "id": "inbound_qos2.release_requested.admission_result.contradiction",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "contradictory"
+        ]
+      },
+      "disposition": "FAULT",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a result that answers a retained effect of the operation it names and contradicts the terminal history the owner retains of it (a refusal of the committed admission of the exchange, a commit of an admission refused for good whose identifier was reused since, a repeated commit whose facts differ) is an internal fault, with a stop and a diagnostic, whatever its identity."
+    },
+    {
       "id": "inbound_qos2.release_requested.admission_result.repeat",
       "machine": "inbound_qos2",
       "state_class": "ReleaseRequested",
       "event_class": "AdmissionResult",
       "guard_partition": {
+        "identity": [
+          "current"
+        ],
         "outcome": [
           "committed",
           "unknown",
           "retired"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -2207,10 +3266,49 @@
         "MU-17",
         "DEM-MU-05"
       ],
-      "justification": "DEM-010: the admission of the exchange is known committed; no later answer about an admission changes the requested release."
+      "justification": "DEM-010: the admission of the exchange is known committed; an answer that agrees with that history (a repeated commit with the same facts, a late unknown answer, an answer after collection) changes nothing in the requested release."
     },
     {
-      "id": "inbound_qos2.release_requested.admission_result.rejected_stale",
+      "id": "inbound_qos2.release_requested.admission_result.rejected_current",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-10"
+      ],
+      "mutations": [],
+      "justification": "The admission of the exchange is known committed and its history is retained with the exchange: a refusal of it that answers one of its retained effects always contradicts that history (inbound_qos2.release_requested.admission_result.contradiction); on any other effect it is absorbed (inbound_qos2.release_requested.admission_result.unanswered)."
+    },
+    {
+      "id": "inbound_qos2.release_requested.admission_result.stale",
       "machine": "inbound_qos2",
       "state_class": "ReleaseRequested",
       "event_class": "AdmissionResult",
@@ -2218,8 +3316,11 @@
         "identity": [
           "stale"
         ],
-        "outcome": [
-          "rejected_certain"
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -2242,22 +3343,20 @@
       ],
       "mutations": [
         "MU-04"
-      ]
+      ],
+      "justification": "ARC-011: a late result of an older operation of the identifier that answers one of its retained effects and agrees with what the owner retains of it, or whose history is no longer retained, does not touch the requested release."
     },
     {
-      "id": "inbound_qos2.release_requested.admission_result.contradiction",
+      "id": "inbound_qos2.release_requested.admission_result.unanswered",
       "machine": "inbound_qos2",
       "state_class": "ReleaseRequested",
       "event_class": "AdmissionResult",
       "guard_partition": {
-        "identity": [
-          "current"
-        ],
-        "outcome": [
-          "rejected_certain"
+        "correlation": [
+          "unanswered"
         ]
       },
-      "disposition": "FAULT",
+      "disposition": "IGNORE_STALE",
       "next_state_class": "ReleaseRequested",
       "required_effects": [],
       "forbidden_effects": [
@@ -2269,11 +3368,16 @@
       ],
       "resource_delta_class": "none",
       "requirements": [
+        "ARC-011",
         "DEM-010"
       ],
-      "witnesses": [],
-      "mutations": [],
-      "justification": "DEM-010: two contradictory terminal results for one recipe are an internal fault, with a stop and a diagnostic."
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a result that answers no effect the owner retains for the operation it names (a resolution no longer retained, an effect of something else) is absorbed before anything else, whatever its identity, outcome and history: a late refusal of the admission of the exchange, known committed, on a resolution the owner no longer retains is absorbed, not a contradiction."
     },
     {
       "id": "inbound_qos2.release_requested.release_result.stale",
@@ -2283,6 +3387,12 @@
       "guard_partition": {
         "identity": [
           "stale"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
         ]
       },
       "disposition": "IGNORE_STALE",
@@ -2308,7 +3418,82 @@
         "MU-04",
         "MU-17"
       ],
-      "justification": "ARC-011: the late result of the release of an earlier exchange does not touch the exchange whose release is requested."
+      "justification": "ARC-011: the late result of the release of an earlier exchange of the identifier that answers one of its retained effects and agrees with the history the owner retains of it, or whose history is no longer retained, does not touch the exchange that reuses the identifier."
+    },
+    {
+      "id": "inbound_qos2.release_requested.release_result.contradiction",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "stale"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "contradictory"
+        ]
+      },
+      "disposition": "FAULT",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06",
+        "P1-10"
+      ],
+      "mutations": [
+        "DEM-MU-05"
+      ],
+      "justification": "DEM-010: a late result of the release of an earlier exchange of the identifier, whose committed history the owner still retains, that answers one of its retained effects and contradicts that history (a refusal, a commit whose facts differ) is an internal fault, with a stop and a diagnostic: a stale identity does not make it harmless."
+    },
+    {
+      "id": "inbound_qos2.release_requested.release_result.unanswered",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "stale"
+        ],
+        "correlation": [
+          "unanswered"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-06"
+      ],
+      "mutations": [
+        "MU-04"
+      ],
+      "justification": "Record 0074, as amended (ADR 0001): a release result that answers no effect the owner retains for the operation it names is absorbed, whatever it reports."
     },
     {
       "id": "inbound_qos2.release_requested.release_result.current",
@@ -2375,7 +3560,7 @@
         "MU-01",
         "MU-17"
       ],
-      "justification": "Record 0074: the wake submits the requested release once, by the ordinary path of inbound_qos2.await_pubrel.pubrel.release: one ReleaseInbound under a new OperationId, its deadline, and no PUBCOMP before the commit (ACK-001). The exchange leaves ReleaseRequested, so no later wake or repeated PUBREL submits it again (MU-17)."
+      "justification": "Record 0074: the attempt for the selected exchange submits the requested release once, by the ordinary path of inbound_qos2.await_pubrel.pubrel.release: one ReleaseInbound under a new OperationId, its deadline, and no PUBCOMP before the commit (ACK-001). The exchange leaves ReleaseRequested, so no later attempt or repeated PUBREL submits it again (MU-17); the continuation is consumed (release_continuation.outstanding.continuation.requested)."
     },
     {
       "id": "inbound_qos2.release_requested.wake.defer",
@@ -2409,15 +3594,15 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074: a wake that still finds what the release lacks missing (effect slots, the room for the answer, receipts) is handed back whole with nothing drawn or emitted, as any command submission short of capacity (command.prepared.submit.defer); the request stands and the same wake is stepped again when what it waits for is released."
+      "justification": "Record 0074: an attempt that still finds what the release lacks missing (effect slots, the room for the answer, receipts) hands the whole continuation back with nothing drawn or emitted, as any command submission short of capacity (command.prepared.submit.defer); the request stands and the same continuation, stepped again, selects again (release_continuation.outstanding.continuation.defer)."
     },
     {
-      "id": "inbound_qos2.absent.wake.stale",
+      "id": "inbound_qos2.absent.wake.unreachable",
       "machine": "inbound_qos2",
       "state_class": "Absent",
       "event_class": "ReleaseWake",
       "guard_partition": {},
-      "disposition": "IGNORE_STALE",
+      "disposition": "UNREACHABLE",
       "next_state_class": "Absent",
       "required_effects": [],
       "forbidden_effects": [
@@ -2431,11 +3616,13 @@
       "resource_delta_class": "none",
       "requirements": [
         "ARC-011",
-        "DEM-010"
+        "DEM-015"
       ],
-      "witnesses": [],
+      "witnesses": [
+        "P1-19"
+      ],
       "mutations": [],
-      "justification": "A wake serves only an exchange in ReleaseRequested. When the requested exchange is gone (its session ended), the wake finds none and is consumed without effect; it never creates or touches another exchange."
+      "justification": "The attempt is made only for the exchange the shared continuation selected when it was stepped, an exchange in ReleaseRequested (release_continuation.outstanding.continuation.requested). A requested exchange that ended with its session is no longer selectable: the continuation then serves another deferred release or none (P1-19)."
     },
     {
       "id": "inbound_qos2.admission_pending.wake.unreachable",
@@ -2464,7 +3651,7 @@
         "P1-02"
       ],
       "mutations": [],
-      "justification": "A wake is addressed only to an exchange in ReleaseRequested; an exchange whose admission is pending has received no PUBREL and holds no request."
+      "justification": "The attempt is made only for the exchange the shared continuation selected, an exchange in ReleaseRequested; an exchange whose admission is pending has received no PUBREL and is never selected."
     },
     {
       "id": "inbound_qos2.await_pubrel.wake.unreachable",
@@ -2493,7 +3680,7 @@
         "P1-03"
       ],
       "mutations": [],
-      "justification": "A wake is addressed only to an exchange in ReleaseRequested; at AwaitPubrel no PUBREL was consumed and no request exists. After a crash a requested release is recovered here, with no wake owed: the client sends PUBREL again."
+      "justification": "The attempt is made only for the exchange the shared continuation selected, an exchange in ReleaseRequested; at AwaitPubrel no PUBREL was consumed and the exchange is never selected. After a crash a requested release is recovered here, with no wake owed: the client sends PUBREL again."
     },
     {
       "id": "inbound_qos2.release_pending.wake.unreachable",
@@ -2523,7 +3710,293 @@
         "P1-10"
       ],
       "mutations": [],
-      "justification": "A wake is addressed only to an exchange in ReleaseRequested; a wake that submitted the release consumed itself, and a release pending is reissued only by its own result or deadline, never by a wake."
+      "justification": "The attempt is made only for the exchange the shared continuation selected, an exchange in ReleaseRequested; a release pending, or a known fenced one awaiting its fresh preparation, is never selected as a requested release. Its fresh preparation is selected as a fenced retry (release_continuation.outstanding.continuation.fenced_retry), never as this attempt."
+    },
+    {
+      "id": "release_continuation.idle.asked.draw",
+      "machine": "release_continuation",
+      "state_class": "WakeIdle",
+      "event_class": "ReleaseWakeAsked",
+      "guard_partition": {
+        "selection": [
+          "fenced_retry",
+          "requested",
+          "other_control"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeOutstanding",
+      "required_effects": [
+        "Continue"
+      ],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: the owner draws one continuation for all its deferred releases, the known fenced ones awaiting their fresh preparation and the requested ones. It is addressed to no exchange and selects what it serves only when it is stepped."
+    },
+    {
+      "id": "release_continuation.idle.asked.nothing",
+      "machine": "release_continuation",
+      "state_class": "WakeIdle",
+      "event_class": "ReleaseWakeAsked",
+      "guard_partition": {
+        "selection": [
+          "none"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeIdle",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Continue",
+        "Persist",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-015"
+      ],
+      "witnesses": [],
+      "mutations": [],
+      "justification": "Nothing is deferred: no continuation is drawn. Receipt maintenance asked by the same input is outside this registry."
+    },
+    {
+      "id": "release_continuation.outstanding.asked.coalesced",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseWakeAsked",
+      "guard_partition": {},
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeOutstanding",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Continue",
+        "Persist",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-015",
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074: one continuation is outstanding at most; asking again draws no second one, whatever has been deferred since."
+    },
+    {
+      "id": "release_continuation.outstanding.continuation.fenced_retry",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {
+        "selection": [
+          "fenced_retry"
+        ],
+        "effect_capacity": [
+          "sufficient"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeIdle",
+      "required_effects": [
+        "Persist"
+      ],
+      "forbidden_effects": [
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-005",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-17"
+      ],
+      "justification": "A known fenced release awaiting its fresh preparation takes precedence over every requested release: the continuation prepares it again under a new OperationId and is consumed. Every requested release stays in ReleaseRequested and owes a new wake."
+    },
+    {
+      "id": "release_continuation.outstanding.continuation.requested",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {
+        "selection": [
+          "requested"
+        ],
+        "effect_capacity": [
+          "sufficient"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeIdle",
+      "required_effects": [
+        "Persist"
+      ],
+      "forbidden_effects": [
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ARC-011",
+        "ACK-001",
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended: with no fenced retry eligible, the continuation selects the requested release after the last one it served, whichever exchange was requested when it was drawn, and makes its attempt (inbound_qos2.release_requested.wake.submit); it is consumed. A requested exchange that ended meanwhile is not selected."
+    },
+    {
+      "id": "release_continuation.outstanding.continuation.defer",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {
+        "selection": [
+          "fenced_retry",
+          "requested",
+          "other_control"
+        ],
+        "effect_capacity": [
+          "insufficient"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "WakeOutstanding",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "Continue",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "What the selected work needs is still missing: the continuation is handed back whole with nothing drawn or emitted and stays outstanding; stepped again, it selects again."
+    },
+    {
+      "id": "release_continuation.outstanding.continuation.other_control",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {
+        "selection": [
+          "other_control"
+        ],
+        "effect_capacity": [
+          "sufficient"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeIdle",
+      "required_effects": [],
+      "forbidden_effects": [
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-015"
+      ],
+      "witnesses": [],
+      "mutations": [],
+      "justification": "No deferred release is eligible: the continuation serves the control work of outbound deliveries, outside this registry, and is consumed."
+    },
+    {
+      "id": "release_continuation.outstanding.continuation.none",
+      "machine": "release_continuation",
+      "state_class": "WakeOutstanding",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {
+        "selection": [
+          "none"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "WakeIdle",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "Continue",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-015",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [],
+      "justification": "Nothing is eligible, for instance the only requested exchange ended with its session: the continuation is consumed without effect and touches no exchange."
+    },
+    {
+      "id": "release_continuation.idle.continuation.stale",
+      "machine": "release_continuation",
+      "state_class": "WakeIdle",
+      "event_class": "ReleaseContinuation",
+      "guard_partition": {},
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "WakeIdle",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "Continue",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [],
+      "mutations": [],
+      "justification": "A continuation already consumed, stepped again, serves nothing."
     },
     {
       "id": "command.prepared.result.unreachable",

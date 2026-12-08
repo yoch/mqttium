@@ -129,3 +129,147 @@ a separate decision.
   (`crates/mqttiumd/src/runtime_tests/release_path.rs`).
 - The runtime's close structure around a requested release, resource-typed
   wake bits and fairness among wakes are not part of this decision.
+
+## Amendment of 7 December 2026: corrections of the amended registry
+
+A reading of the amendment as implemented found four rows or definitions
+that did not state what the core does, and one plan the core could not
+complete. They are corrected in place, in the same revision; each moved the
+contract digest, recorded in the ledger of `contracts/README.md`.
+
+- **A plan the box can never hold.** With receipts collected, a box of four
+  places holds a release, its deadline and the two places receipt
+  maintenance keeps. A PUBREL that served a held repeated PUBREC while
+  another held answer became eligible planned that answer beside the
+  release: five places, recorded as a request whose wake was refused even
+  with the box empty. A held answer now leaves with a change only when the
+  box, less the maintenance places, can ever hold the plan with it
+  (`Owner::plan_held_release`); a later result of the session releases it.
+- **The wake is the owner's, not an exchange's.** The wake is one
+  continuation the owner draws for every deferred release, the known fenced
+  ones awaiting their fresh preparation included; it selects what it serves
+  when it is stepped, a fenced retry first, then the requested release after
+  the last one served. The catalogue gains the machine
+  `release_continuation` (WakeIdle, WakeOutstanding), its events
+  ReleaseWakeAsked and ReleaseContinuation and the guard dimension
+  `selection`. ReleaseWake is now the attempt for the exchange the
+  continuation selected; an exchange that is not requested is never
+  selected, so `absent.wake.stale` is replaced by `absent.wake.unreachable`.
+  A requested exchange that ends before the step is not served, and the
+  step serves another one.
+- **Capacity as the core checks it.** `effect_capacity: sufficient` now
+  names everything the core checks before it submits: the places receipt
+  maintenance keeps, a reservation of the box, the room for the answers of
+  the commands, a receipt for each, and for a PUBLISH no pending control
+  result or lifecycle transition. A permanent refusal is not a lack. The
+  rows of a PUBLISH at ReleaseRequested apply after the guard every PUBLISH
+  meets: within it the PUBLISH is handed back intact.
+- **History before identity.** AdmissionResult gains the guard dimension
+  `history`. At ReleaseRequested a result that contradicts the terminal
+  history the owner retains for the operation it names is a fault whatever
+  its identity: a late commit of an admission refused for good whose
+  identifier was reused, or a repeated commit with other facts
+  (`.admission_result.contradiction`); consistent answers are absorbed
+  (`.repeat`, `.stale`), and a consistent refusal of the committed admission
+  is unreachable (`.rejected_current`). The neighbouring cells AwaitPubrel
+  and ReleasePending have the same gap in the registry, while the core
+  judges the same way in all three states; they are not changed by this
+  amendment.
+- **An empty effect set.** The request and the repeated PUBREL forbid every
+  effect of the catalogue.
+
+The core witnesses are in `crates/mqttiumd-core/src/owner/release_wake.rs`,
+the contract tests in `crates/mqttiumd-lab/tests/contracts.rs`, and six more
+mutants in `tests/mutants/release-requested/`. The runtime witness of the
+effect-capacity case isolates the request as the only waiter for effect
+slots and returns one effect without a frame report.
+
+## Amendment of 7 December 2026 (second): guards the registry left implicit
+
+A second reading of the amended registry found two guards it did not
+state, although the core applies them. The core is unchanged. Both are
+corrected in place, in the same revision, each with one row in the digest
+ledger of `contracts/README.md`.
+
+- **The guard every PUBLISH meets is a guard of its own.** While a control
+  result is pending or a lifecycle transition is under way, the owner hands
+  every PUBLISH back intact before it examines the slot of its identifier.
+  The previous amendment folded that guard into `effect_capacity`, but the
+  AdmissionPending rows matched both capacity values and absorbed the
+  repeat it hands back. PublishQos2 gains the guard dimension
+  `publish_gate` (open, held), and `effect_capacity` no longer names it.
+  Each inbound state has a row `.publish.held` (DEFER, an empty effect
+  set) that precedes its other PUBLISH rows, which are scoped to an open
+  gate. Only AdmissionPending changed meaning; the other four states
+  already agreed.
+- **Effect correlation before terminal contradiction.** The value
+  `history: consistent` covered both a result that agrees with the
+  retained history and one that answers no retained effect, so two verdicts
+  could not be stated. A refusal of the committed admission of the exchange
+  that answers a resolution the owner no longer retains is absorbed, but
+  was called unreachable. A refusal of the committed release of an earlier
+  exchange of the identifier, whose history is still retained, faults on
+  its own effect, but every stale release result was ignored.
+  AdmissionResult and ReleaseResult gain the guard dimension `correlation`
+  (answered, unanswered), and `history`, which ReleaseResult gains too,
+  only says whether the result contradicts what the owner retains of the
+  operation. At ReleaseRequested and in its neighbours AwaitPubrel and
+  ReleasePending, an unanswered result is absorbed (`.unanswered`); an
+  answered contradiction is a fault whatever its identity
+  (`.contradiction`, now also for release results); and a refusal of the
+  committed admission on a retained effect is unreachable
+  (`.rejected_current`). The neighbours had the same gap and are corrected
+  in the same ledger entry. Absent and AdmissionPending keep their rows.
+
+The core witnesses are in `crates/mqttiumd-core/src/owner/registry_guards.rs`,
+the contract tests in `crates/mqttiumd-lab/tests/contracts.rs`, and four
+more mutants in `tests/mutants/release-requested/`.
+
+## Amendment of 7 December 2026 (third): one guard point, two owner behaviours
+
+A third reading found three points of the amended rows where one guard
+point covered two behaviours of the owner, so the row it selected could
+predict the wrong effect. The core is unchanged; the registry is corrected
+in place, each change with one row in the digest ledger of
+`contracts/README.md`.
+
+- **An identifier collision precedes the guard every PUBLISH meets.** A
+  PUBLISH that carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE
+  waiting for its result on the same connection closes the connection
+  before that guard is examined; the registry put it under `held`, whose
+  row defers and forbids the close. `publish_gate` gains the value
+  `collision`, which precedes `held`. Each inbound state has a row
+  `.publish.collision`: CLOSE at Absent, unreachable elsewhere, since a
+  SUBSCRIBE or UNSUBSCRIBE reusing the identifier of an exchange closes the
+  connection and, while one is pending, no PUBLISH of its identifier
+  creates an exchange.
+- **A release that retains its fenced refusal is not one awaiting its
+  first answer.** The first fenced refusal arms the deadline of the
+  reissue; a second one is the same point of the previous guards, but the
+  owner judges it as a late answer of a finished operation, absorbs it and
+  keeps the original deadline. ReleaseResult gains the guard dimension
+  `terminal_answer` (awaited, retained). The ReleasePending rows of a
+  current, answered, consistent result apply to `awaited`; with `retained`
+  a repeated refusal, whatever its reason, or a late unknown answer is
+  absorbed with an empty effect set (`.release_result.retained`), and a
+  consistent commit is unreachable (`.committed.retained`).
+- **Whose effects a row describes.** A rule describes the effects the step
+  emits for the exchange its event addresses. An answer held for the
+  reception order of its connection (record 0050) is not an effect of the
+  step that holds it; the held answer of another exchange that a step
+  releases beside its own effects belongs to that exchange, but the box
+  must hold it, so `effect_capacity: sufficient` includes its room.
+  PublishQos2 gains the guard dimension `answer_order` (first, preceded).
+  At AwaitPubrel a repeat preceded by an unanswered publication holds its
+  PUBREC, whatever the capacity (`.publish.replay_held`). At
+  AdmissionPending a repeat that would release another exchange's held
+  answer without room for it is handed back (`.publish.defer`).
+
+These three corrections close the rows the amendments changed and their
+direct neighbours. Mismatches known between the registry and the code
+beyond them, in the cells Absent and AdmissionPending and in the machine
+`release_continuation` among others, are left to a separate audit of the
+registry against the code. The core witnesses are in
+`crates/mqttiumd-core/src/owner/registry_fidelity.rs`, the contract tests in
+`crates/mqttiumd-lab/tests/contracts.rs`, and five more mutants in
+`tests/mutants/release-requested/`.

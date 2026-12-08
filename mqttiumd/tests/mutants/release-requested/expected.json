@@ -1,7 +1,7 @@
 {
   "format": "mqttiumd.release-requested-mutants",
   "schema_version": 1,
-  "scope": "pure Owner transition controls of record 0074 (rules inbound_qos2.await_pubrel.pubrel.request and inbound_qos2.release_requested.wake.submit); not network or independent oracle qualification",
+  "scope": "pure Owner transition controls of record 0074 as amended (rules inbound_qos2.await_pubrel.pubrel.request, inbound_qos2.release_requested.*, inbound_qos2.*.publish.held, inbound_qos2.*.publish.collision, the PUBLISH rows of AdmissionPending and AwaitPubrel, the late-result rows of AwaitPubrel and ReleasePending, release_continuation.*); not network or independent oracle qualification",
   "mutants": [
     {
       "name": "reply-room-only",
@@ -16,6 +16,111 @@
       "patch": "wake-submits-nothing.mutant",
       "test": "owner::release_requested::rule_pubrel_request_wake_waits_then_submits",
       "reason": "requested_release_never_submitted_by_its_wake"
+    },
+    {
+      "name": "held-answer-beyond-box",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "held-answer-beyond-box.mutant",
+      "test": "owner::release_wake::a_four_slot_box_submits_the_release_of_a_held_repeat_and_the_answers_follow",
+      "reason": "a_held_answer_planned_beside_a_release_the_box_can_never_hold"
+    },
+    {
+      "name": "requested-before-fenced",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "requested-before-fenced.mutant",
+      "test": "owner::release_wake::a_fenced_retry_takes_precedence_over_a_requested_release",
+      "reason": "a_requested_release_served_before_an_eligible_fenced_retry"
+    },
+    {
+      "name": "wake-ends-with-an-exchange",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "wake-ends-with-an-exchange.mutant",
+      "test": "owner::release_wake::a_shared_wake_submits_a_surviving_request_after_another_one_ended",
+      "reason": "the_shared_wake_consumed_when_one_requested_exchange_ends"
+    },
+    {
+      "name": "publish-guard-skipped",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "publish-guard-skipped.mutant",
+      "test": "owner::release_wake::a_publish_of_a_requested_identifier_waits_behind_a_pending_control_then_closes",
+      "reason": "a_publish_behind_a_pending_control_result_closes_instead_of_being_handed_back"
+    },
+    {
+      "name": "history-not-judged",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "history-not-judged.mutant",
+      "test": "owner::release_wake::a_late_admission_result_is_judged_against_the_history_it_names",
+      "reason": "a_late_result_contradicting_its_retained_history_absorbed"
+    },
+    {
+      "name": "repeat-closes",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "repeat-closes.mutant",
+      "test": "owner::release_requested::rule_pubrel_request_repeated",
+      "reason": "a_repeated_pubrel_of_a_requested_release_emits_an_effect"
+    },
+    {
+      "name": "pending-admission-repeat-ungated",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "pending-admission-repeat-ungated.mutant",
+      "test": "owner::registry_guards::a_publish_waits_behind_a_pending_control_in_every_state_then_a_repeat_is_absorbed",
+      "reason": "a_repeat_of_a_pending_admission_absorbed_behind_a_pending_control_result"
+    },
+    {
+      "name": "late-answer-uncorrelated-judged",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "late-answer-uncorrelated-judged.mutant",
+      "test": "owner::registry_guards::a_late_refusal_of_the_admission_on_a_resolution_no_longer_retained_is_absorbed",
+      "reason": "a_late_result_answering_no_retained_effect_judged_against_its_history"
+    },
+    {
+      "name": "in-flight-answer-uncorrelated-applied",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "in-flight-answer-uncorrelated-applied.mutant",
+      "test": "owner::registry_guards::the_release_waited_for_is_judged_by_the_effect_it_answers_then_by_its_facts",
+      "reason": "an_answer_to_a_resolution_no_longer_retained_applied_to_the_release_waited_for"
+    },
+    {
+      "name": "released-history-not-judged",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "released-history-not-judged.mutant",
+      "test": "owner::registry_guards::a_late_refusal_of_a_committed_release_still_retained_is_a_fault",
+      "reason": "a_late_refusal_of_a_retained_committed_release_absorbed"
+    },
+    {
+      "name": "collision-behind-gate",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "collision-behind-gate.mutant",
+      "test": "owner::registry_fidelity::a_publish_of_the_identifier_of_a_pending_subscribe_closes_before_the_gate",
+      "reason": "a_publish_of_the_identifier_of_a_pending_subscribe_handed_back_instead_of_closing"
+    },
+    {
+      "name": "fenced-refusal-rearmed",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "fenced-refusal-rearmed.mutant",
+      "test": "owner::registry_fidelity::a_second_fenced_refusal_of_a_release_arms_no_second_deadline",
+      "reason": "a_repeated_fenced_refusal_of_a_retained_release_arms_a_second_deadline"
+    },
+    {
+      "name": "repeat-answer-overtakes",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "repeat-answer-overtakes.mutant",
+      "test": "owner::registry_fidelity::a_repeated_pubrec_behind_an_unanswered_publication_is_held_not_emitted",
+      "reason": "a_pubrec_sent_again_past_an_unanswered_earlier_publication"
+    },
+    {
+      "name": "repeat-releases-no-held-answer",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "repeat-releases-no-held-answer.mutant",
+      "test": "owner::registry_fidelity::a_repeat_of_a_pending_admission_releases_another_exchanges_held_answer",
+      "reason": "a_repeat_of_a_pending_admission_releases_no_eligible_held_answer"
+    },
+    {
+      "name": "held-answer-dropped-without-room",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner.rs",
+      "patch": "held-answer-dropped-without-room.mutant",
+      "test": "owner::registry_fidelity::a_repeat_of_a_pending_admission_releases_another_exchanges_held_answer",
+      "reason": "a_repeat_short_of_room_for_a_held_answer_absorbed_instead_of_handed_back"
     }
   ]
 }

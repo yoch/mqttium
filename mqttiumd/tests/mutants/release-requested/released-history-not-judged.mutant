@@ -1,0 +1,14 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -4743,6 +4743,11 @@ impl Owner {
+         let Some(known) = known else {
+             return Ok(Change::Nothing);
+         };
++        // MUTANT released-history-not-judged: a late result of a committed
++        // release is absorbed, as if every stale release result were.
++        if matches!(known.facts, Some(CompactFacts::InboundReleased { .. })) {
++            return Ok(Change::Nothing);
++        }
+         self.judge_late_result(known, effect, operation, reply)
+     }
+ 

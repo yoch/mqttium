@@ -17,9 +17,9 @@ use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, Openin
 use crate::contract::receipts::{ReceiptCollection, ReceiptCollectionReply};
 use alloc::vec::Vec;
 
-const CONN: u64 = 1;
-const SESSION: SessionId = SessionId::new(1);
-const WHOLE: TurnGrant = TurnGrant {
+pub(super) const CONN: u64 = 1;
+pub(super) const SESSION: SessionId = SessionId::new(1);
+pub(super) const WHOLE: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(u64::MAX),
 };
 
@@ -41,16 +41,16 @@ fn bound(count: u32) -> NonZeroU32 {
     NonZeroU32::new(count).expect("at least one")
 }
 
-fn bytes(content: &[u8]) -> SharedBytes {
+pub(super) fn bytes(content: &[u8]) -> SharedBytes {
     SharedBytes::copy_from(content, 64).expect("short")
 }
 
-fn id(raw: u16) -> InboundPacketId {
+pub(super) fn id(raw: u16) -> InboundPacketId {
     InboundPacketId::new(raw).expect("non-zero")
 }
 
 /// Steps `input`, which must be applied, and takes what it emitted.
-fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
+pub(super) fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
     let outcome = owner.step_checked(input, WHOLE);
     assert!(
         matches!(outcome, StepOutcome::Applied { .. }),
@@ -59,7 +59,7 @@ fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
     taken(owner)
 }
 
-fn taken(owner: &mut Owner) -> Vec<(EffectId, Effect)> {
+pub(super) fn taken(owner: &mut Owner) -> Vec<(EffectId, Effect)> {
     let mut sink = Taking(Vec::new());
     let _ = owner.dispatch(&mut sink);
     sink.0.into_iter().map(OwnedEffect::into_parts).collect()
@@ -68,8 +68,14 @@ fn taken(owner: &mut Owner) -> Vec<(EffectId, Effect)> {
 /// An owner whose box has `slots` places, its session 1 recovered with
 /// eight QoS 2 exchanges awaiting their PUBREL (identifiers 1 to 8, its
 /// bound), and connected again on `CONN`.
-fn resumed(slots: usize) -> Owner {
-    let (mut owner, (effect, collection)) = unregistered(slots);
+pub(super) fn resumed(slots: usize) -> Owner {
+    resumed_with(slots, 8)
+}
+
+/// `resumed` with `recovered` exchanges awaiting their PUBREL (identifiers
+/// 1 to `recovered`).
+pub(super) fn resumed_with(slots: usize, recovered: u16) -> Owner {
+    let (mut owner, (effect, collection)) = unregistered_with(slots, recovered);
     applied(
         &mut owner,
         Input::ReceiptsCollected {
@@ -90,7 +96,11 @@ fn resumed(slots: usize) -> Owner {
 /// `resumed`, its first receipt collection asked for and not answered:
 /// no receipt can be taken until it is (`ReceiptSlots`). The effect and
 /// the collection to answer.
-fn unregistered(slots: usize) -> (Owner, (EffectId, ReceiptCollection)) {
+pub(super) fn unregistered(slots: usize) -> (Owner, (EffectId, ReceiptCollection)) {
+    unregistered_with(slots, 8)
+}
+
+fn unregistered_with(slots: usize, recovered: u16) -> (Owner, (EffectId, ReceiptCollection)) {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([9; 16]));
@@ -140,7 +150,7 @@ fn unregistered(slots: usize) -> (Owner, (EffectId, ReceiptCollection)) {
             detached: None,
         },
     ];
-    facts.extend((1..=8).map(|raw| RecoveredFact::InboundExchange {
+    facts.extend((1..=recovered).map(|raw| RecoveredFact::InboundExchange {
         exchange: exchange(raw),
         packet_id: id(raw),
         publication: PublicationId::new(
@@ -180,14 +190,14 @@ fn unregistered(slots: usize) -> (Owner, (EffectId, ReceiptCollection)) {
     (owner, pending)
 }
 
-fn exchange(raw: u16) -> ExchangeId {
+pub(super) fn exchange(raw: u16) -> ExchangeId {
     ExchangeId {
         session: SESSION,
         generation: ExchangeGeneration::new(u64::from(raw)),
     }
 }
 
-fn pubrel(raw: u16, order: u64) -> Input {
+pub(super) fn pubrel(raw: u16, order: u64) -> Input {
     Input::Packet {
         connection: ConnectionGeneration::new(CONN),
         ingress_order: order,
@@ -195,7 +205,7 @@ fn pubrel(raw: u16, order: u64) -> Input {
     }
 }
 
-fn publish(raw: u16, order: u64) -> Input {
+pub(super) fn publish(raw: u16, order: u64) -> Input {
     Input::Packet {
         connection: ConnectionGeneration::new(CONN),
         ingress_order: order,
@@ -212,7 +222,7 @@ fn publish(raw: u16, order: u64) -> Input {
     }
 }
 
-fn pingreq(order: u64) -> Input {
+pub(super) fn pingreq(order: u64) -> Input {
     Input::Packet {
         connection: ConnectionGeneration::new(CONN),
         ingress_order: order,
@@ -220,12 +230,12 @@ fn pingreq(order: u64) -> Input {
     }
 }
 
-fn phase(owner: &Owner, raw: u16) -> Option<ExchangePhase> {
+pub(super) fn phase(owner: &Owner, raw: u16) -> Option<ExchangePhase> {
     owner.exchange(SESSION, id(raw)).map(|(_, phase)| phase)
 }
 
 /// The kinds of what `effects` holds, a frame by its packet.
-fn kinds(effects: &[(EffectId, Effect)]) -> Vec<&'static str> {
+pub(super) fn kinds(effects: &[(EffectId, Effect)]) -> Vec<&'static str> {
     effects
         .iter()
         .map(|(_, effect)| match effect {
@@ -250,7 +260,7 @@ fn kinds(effects: &[(EffectId, Effect)]) -> Vec<&'static str> {
 
 /// The release a wake submits: `MaintainReceipts` asks for the wake, whose
 /// continuation, stepped, submits the release. Its `Persist`.
-fn wake(owner: &mut Owner) -> Vec<(EffectId, Effect)> {
+pub(super) fn wake(owner: &mut Owner) -> Vec<(EffectId, Effect)> {
     assert!(owner.release_wake_owed());
     let effects = applied(owner, Input::MaintainReceipts);
     let continuation = effects
@@ -271,7 +281,11 @@ fn wake(owner: &mut Owner) -> Vec<(EffectId, Effect)> {
 }
 
 /// Commits the release among `effects`, the `Persist` of `raw`'s exchange.
-fn commit(owner: &mut Owner, effects: &[(EffectId, Effect)], raw: u16) -> Vec<(EffectId, Effect)> {
+pub(super) fn commit(
+    owner: &mut Owner,
+    effects: &[(EffectId, Effect)],
+    raw: u16,
+) -> Vec<(EffectId, Effect)> {
     let (effect, operation) = effects
         .iter()
         .find_map(|(effect, taken)| match taken {
@@ -526,7 +540,10 @@ const RELEASE_NEEDS: usize = 4;
 
 /// Holds all but `free` places of the box, as effects an adapter has not
 /// taken would: the reservation to give back.
-fn squeeze(owner: &mut Owner, free: usize) -> crate::contract::effects::EffectReservation {
+pub(super) fn squeeze(
+    owner: &mut Owner,
+    free: usize,
+) -> crate::contract::effects::EffectReservation {
     let hold = NonZeroUsize::new(owner.outbox.free_slots() - free).expect("room to hold");
     let key = owner.outbox.reserve(hold).expect("free");
     assert_eq!(owner.outbox.free_slots(), free);
@@ -537,7 +554,7 @@ fn squeeze(owner: &mut Owner, free: usize) -> crate::contract::effects::EffectRe
 /// and nothing else can be observed: no operation, effect, deadline or
 /// continuation drawn, no receipt charged, nothing put in the box or taken
 /// from it.
-fn recorded(owner: &mut Owner, input: Input, raw: u16) {
+pub(super) fn recorded(owner: &mut Owner, input: Input, raw: u16) {
     let counters = owner.counters;
     let receipts = owner.receipt_status();
     let queued = owner.outbox().len();
@@ -558,7 +575,7 @@ fn recorded(owner: &mut Owner, input: Input, raw: u16) {
 
 /// The wake submits the recorded release of `raw` once, by the ordinary
 /// path, and its commit alone answers PUBCOMP.
-fn submitted_once(owner: &mut Owner, raw: u16) {
+pub(super) fn submitted_once(owner: &mut Owner, raw: u16) {
     let submitted = wake(owner);
     assert_eq!(kinds(&submitted), ["ReleaseInbound", "ArmDeadline"]);
     assert_eq!(phase(owner, raw), Some(ExchangePhase::ReleasePending));

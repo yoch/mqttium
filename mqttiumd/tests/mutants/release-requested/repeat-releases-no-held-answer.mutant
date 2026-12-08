@@ -1,0 +1,13 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -3424,7 +3424,9 @@
+                             order: Some(place),
+                             serial: Some(ingress_order),
+                         };
+-                        self.plan_held_release(session.id, Some(seen), draft)?;
++                        // MUTANT repeat-releases-no-held-answer: the repeat
++                        // of a pending admission releases no held answer.
++                        let _ = seen;
+                         Ok(Change::Replay {
+                             slot,
+                             publish_origin,

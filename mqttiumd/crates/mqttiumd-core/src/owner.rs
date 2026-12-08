@@ -4316,8 +4316,10 @@ impl Owner {
 
     /// Makes the oldest held answer of `session` eligible when nothing
     /// precedes it any more: one for each transition, beside its change,
-    /// and only while the plan has room for its frame. The receipt of the
-    /// frame is an input of its own, which releases the next (record 0050).
+    /// and only while the plan has room for its frame and the box could
+    /// ever hold the plan with it. The receipt of the frame, or a later
+    /// result of the session, is an input of its own, which releases the
+    /// next (record 0050).
     fn plan_held_release(
         &self,
         session: SessionId,
@@ -4327,6 +4329,7 @@ impl Owner {
         if self.held_answers == 0
             || draft.released.is_some()
             || draft.effects.count >= MAX_TRANSITION_EFFECTS
+            || draft.effects.count.saturating_add(1) > self.usable_effect_slots()
         {
             return Ok(());
         }
@@ -4386,6 +4389,15 @@ impl Owner {
         };
         draft.released = Some(Released { slot: index, next });
         Ok(())
+    }
+
+    /// The places of the box a transition that is not receipt maintenance
+    /// may ever fill: its capacity, less the two places receipt maintenance
+    /// keeps when receipts are collected (the check of `step`). A plan
+    /// larger than this waits for ever, even with the box empty.
+    fn usable_effect_slots(&self) -> usize {
+        let kept = if self.receipts.enabled { 2 } else { 0 };
+        self.outbox.capacity().saturating_sub(kept)
     }
 
     /// The frame that answers an exchange goes to the connection that is
@@ -5893,7 +5905,13 @@ mod held_repeat;
 #[cfg(test)]
 mod ready_work;
 #[cfg(test)]
+mod registry_fidelity;
+#[cfg(test)]
+mod registry_guards;
+#[cfg(test)]
 mod release_requested;
+#[cfg(test)]
+mod release_wake;
 #[cfg(test)]
 mod route_work;
 #[cfg(test)]

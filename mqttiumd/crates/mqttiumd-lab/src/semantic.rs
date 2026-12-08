@@ -2316,8 +2316,32 @@ mod tests {
             BTreeSet::from(["resumed", "same"]),
             "one row after a reconnect and one on a live connection"
         );
+        // Past the identifier collision, which no exchange in this state
+        // meets, and the guard every PUBLISH meets first (record 0074, as
+        // amended): while it holds the PUBLISH back, it is handed back.
+        let (gated, rules): (Vec<_>, Vec<_>) = rules
+            .into_iter()
+            .partition(|(guard, ..)| names(guard, "publish_gate") != ["open"]);
+        let gates: Vec<(Vec<&str>, &str)> = gated
+            .iter()
+            .map(|(guard, disposition, ..)| (names(guard, "publish_gate"), *disposition))
+            .collect();
+        assert_eq!(
+            gates,
+            [(vec!["held"], "DEFER"), (vec!["collision"], "UNREACHABLE")],
+            "one row for a held PUBLISH, one for a collision"
+        );
+        // Past the gate the repeat is absorbed; it is handed back only
+        // when the box lacks room for the held answer of another exchange
+        // it releases beside it (record 0050).
         for (guard, disposition, required, forbidden) in rules {
-            assert_eq!(disposition, "TRANSITION", "{guard}");
+            assert_eq!(names(guard, "publish_gate"), ["open"], "{guard}");
+            let absorbed = if names(guard, "effect_capacity") == ["insufficient"] {
+                "DEFER"
+            } else {
+                "TRANSITION"
+            };
+            assert_eq!(disposition, absorbed, "{guard}");
             assert!(required.is_empty(), "{guard}: nothing is emitted");
             assert!(forbidden.contains(&"Persist"), "{guard}: no command");
             assert!(forbidden.contains(&"EmitPubrec"), "{guard}: no ack");
@@ -2404,6 +2428,11 @@ mod tests {
     const REJECTED: (&str, &str) = ("outcome", "rejected_certain");
     const UNKNOWN: (&str, &str) = ("outcome", "unknown");
     const RETIRED: (&str, &str) = ("outcome", "retired");
+    const OPEN: (&str, &str) = ("publish_gate", "open");
+    const ANSWERED: (&str, &str) = ("correlation", "answered");
+    const CONSISTENT: (&str, &str) = ("history", "consistent");
+    const CONTRADICTORY: (&str, &str) = ("history", "contradictory");
+    const AWAITED: (&str, &str) = ("terminal_answer", "awaited");
 
     /// ARC-011, ADM-005, ADM-006, ACK-001, DEM-010: what the inbound QoS 2
     /// machine owes outside the nominal path.
@@ -2502,7 +2531,7 @@ mod tests {
             Expected {
                 state: "AwaitPubrel",
                 event: "AdmissionResult",
-                point: &[CURRENT, COMMITTED, SUFFICIENT],
+                point: &[CURRENT, COMMITTED, ANSWERED, CONSISTENT, SUFFICIENT],
                 disposition: "IGNORE_STALE",
                 next: "AwaitPubrel",
                 required: &[],
@@ -2511,7 +2540,7 @@ mod tests {
             Expected {
                 state: "AwaitPubrel",
                 event: "AdmissionResult",
-                point: &[CURRENT, REJECTED, SUFFICIENT],
+                point: &[CURRENT, REJECTED, ANSWERED, CONTRADICTORY, SUFFICIENT],
                 disposition: "FAULT",
                 next: "AwaitPubrel",
                 required: &[],
@@ -2520,7 +2549,7 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "AdmissionResult",
-                point: &[CURRENT, REJECTED, INSUFFICIENT],
+                point: &[CURRENT, REJECTED, ANSWERED, CONTRADICTORY, INSUFFICIENT],
                 disposition: "FAULT",
                 next: "ReleasePending",
                 required: &[],
@@ -2560,14 +2589,15 @@ mod tests {
             Expected {
                 state: "ReleaseRequested",
                 event: "PublishQos2",
-                point: &[("connection", "same"), SUFFICIENT],
+                point: &[OPEN, ("connection", "same"), SUFFICIENT],
                 disposition: "CLOSE",
                 next: "ReleaseRequested",
                 required: &["CloseConnection"],
                 forbidden: &["Persist", "EmitPubrec"],
             },
-            // Its wake submits the release once capacity is back, and is
-            // handed back while it is not.
+            // The attempt the shared continuation makes for the exchange it
+            // selected submits the release once capacity is back, and hands
+            // the continuation back while it is not.
             Expected {
                 state: "ReleaseRequested",
                 event: "ReleaseWake",
@@ -2586,6 +2616,113 @@ mod tests {
                 required: &[],
                 forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
             },
+            // A late admission result meets the terminal history it names
+            // first, whatever its identity (DEM-010, record 0074 as
+            // amended).
+            Expected {
+                state: "ReleaseRequested",
+                event: "AdmissionResult",
+                point: &[
+                    STALE,
+                    COMMITTED,
+                    ANSWERED,
+                    ("history", "contradictory"),
+                    SUFFICIENT,
+                ],
+                disposition: "FAULT",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "AdmissionResult",
+                point: &[
+                    STALE,
+                    COMMITTED,
+                    ANSWERED,
+                    ("history", "consistent"),
+                    SUFFICIENT,
+                ],
+                disposition: "IGNORE_STALE",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "AdmissionResult",
+                point: &[
+                    CURRENT,
+                    COMMITTED,
+                    ANSWERED,
+                    ("history", "contradictory"),
+                    SUFFICIENT,
+                ],
+                disposition: "FAULT",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            // Only a requested exchange is ever selected (record 0074, as
+            // amended).
+            Expected {
+                state: "Absent",
+                event: "ReleaseWake",
+                point: &[SUFFICIENT],
+                disposition: "UNREACHABLE",
+                next: "Absent",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            // The continuation is the owner's, shared by every deferred
+            // release: one outstanding at most, a fenced retry served
+            // before a requested release, handed back whole when short.
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseWakeAsked",
+                point: &[("selection", "requested")],
+                disposition: "TRANSITION",
+                next: "WakeOutstanding",
+                required: &[],
+                forbidden: &["Continue"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "fenced_retry"), SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "WakeIdle",
+                required: &["Persist"],
+                forbidden: &["EmitPubcomp"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "requested"), SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "WakeIdle",
+                required: &["Persist"],
+                forbidden: &["EmitPubcomp"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "requested"), INSUFFICIENT],
+                disposition: "DEFER",
+                next: "WakeOutstanding",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "Continue"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "none"), SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "WakeIdle",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline"],
+            },
             // A replayed PUBREL asks for no second release (ADM-005).
             Expected {
                 state: "ReleasePending",
@@ -2600,7 +2737,7 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "PublishQos2",
-                point: &[("connection", "same"), SUFFICIENT],
+                point: &[OPEN, ("connection", "same"), SUFFICIENT],
                 disposition: "CLOSE",
                 next: "ReleasePending",
                 required: &["CloseConnection"],
@@ -2608,13 +2745,21 @@ mod tests {
             },
             // A fenced release is kept and prepared again under a new
             // identity one resolution delay later, without a bound
-            // (DEM-009; record 0013, line 4, as amended): the result arms
-            // that deadline and persists nothing. PUBCOMP still waits for
-            // a commit (ACK-001).
+            // (DEM-009; record 0013, line 4, as amended): its first
+            // terminal answer arms that deadline and persists nothing.
+            // PUBCOMP still waits for a commit (ACK-001).
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, REJECTED, ("refusal", "fenced"), SUFFICIENT],
+                point: &[
+                    CURRENT,
+                    REJECTED,
+                    ANSWERED,
+                    CONSISTENT,
+                    ("refusal", "fenced"),
+                    SUFFICIENT,
+                    AWAITED,
+                ],
                 disposition: "TRANSITION",
                 next: "ReleasePending",
                 required: &["ArmDeadline"],
@@ -2625,7 +2770,15 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, REJECTED, ("refusal", "definitive"), INSUFFICIENT],
+                point: &[
+                    CURRENT,
+                    REJECTED,
+                    ANSWERED,
+                    CONSISTENT,
+                    ("refusal", "definitive"),
+                    INSUFFICIENT,
+                    AWAITED,
+                ],
                 disposition: "FAULT",
                 next: "ReleasePending",
                 required: &[],
@@ -2634,7 +2787,14 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, UNKNOWN, INSUFFICIENT],
+                point: &[
+                    CURRENT,
+                    UNKNOWN,
+                    ANSWERED,
+                    CONSISTENT,
+                    INSUFFICIENT,
+                    AWAITED,
+                ],
                 disposition: "TRANSITION",
                 next: "ReleasePending",
                 required: &[],
@@ -2643,7 +2803,7 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[STALE, COMMITTED, SUFFICIENT],
+                point: &[STALE, COMMITTED, ANSWERED, CONSISTENT, SUFFICIENT],
                 disposition: "IGNORE_STALE",
                 next: "ReleasePending",
                 required: &[],
@@ -2778,13 +2938,23 @@ mod tests {
         ] {
             for outcome in [COMMITTED, REJECTED, UNKNOWN, RETIRED] {
                 for capacity in [SUFFICIENT, INSUFFICIENT] {
-                    let rule = rule_at(&registry, state, event, &[CURRENT, outcome, capacity]);
+                    let rule = rule_at(
+                        &registry,
+                        state,
+                        event,
+                        &[CURRENT, outcome, capacity, ANSWERED, CONSISTENT],
+                    );
                     assert_eq!(
                         text(rule, "disposition"),
                         "UNREACHABLE",
                         "{state} x {event}"
                     );
-                    let rule = rule_at(&registry, state, event, &[STALE, outcome, capacity]);
+                    let rule = rule_at(
+                        &registry,
+                        state,
+                        event,
+                        &[STALE, outcome, capacity, ANSWERED, CONSISTENT],
+                    );
                     assert_eq!(
                         text(rule, "disposition"),
                         "IGNORE_STALE",

@@ -38,15 +38,71 @@
       ]
     },
     {
+      "name": "correlation",
+      "values": [
+        {
+          "value": "answered",
+          "meaning": "The result answers an effect the owner retains for the operation it names, pending or terminated: its Persist or one of the resolutions it still retains (record 0074, as amended)."
+        },
+        {
+          "value": "unanswered",
+          "meaning": "The result answers no effect the owner retains for the operation it names: a resolution it no longer retains, an effect emitted for something else, or an operation of which nothing is retained. It is absorbed whatever it reports: it neither applies nor contradicts anything, whatever its identity (ADR 0001)."
+        }
+      ]
+    },
+    {
+      "name": "history",
+      "values": [
+        {
+          "value": "consistent",
+          "meaning": "Nothing the owner retains of the operation the result names contradicts it: the operation is pending and a commit reports the facts its recipe names, the terminal history of the operation is no longer retained, or the result agrees with that history (a repeated commit with the same facts, a repeated refusal, a late unknown answer, an answer after collection)."
+        },
+        {
+          "value": "contradictory",
+          "meaning": "The result contradicts what the owner retains of the operation it names: for an operation whose terminal history is retained, another terminal class or a commit whose facts differ; for a pending one, a commit whose facts differ from those its recipe names (DEM-010). Whether it is judged depends on the effect it answers (guard correlation)."
+        }
+      ]
+    },
+    {
       "name": "effect_capacity",
       "values": [
         {
           "value": "sufficient",
-          "meaning": "The effect box and the result reserve can hold what the transition publishes."
+          "meaning": "Everything the transition consumes is available: the effect box can hold what it publishes and still keep the two places receipt maintenance keeps when receipts are collected, a reservation of the box is available, the result reserve has room for the answers of the commands it submits, and a receipt can be taken for each of them, and the box can also hold the held answer of another exchange that the step releases beside its own effects (record 0050; record 0074, as amended)."
         },
         {
           "value": "insufficient",
-          "meaning": "At least one needed slot is missing."
+          "meaning": "At least one of these is temporarily missing. A permanent refusal is not a lack: a plan the box, less the places receipt maintenance keeps, can never hold, or a reservation refused for good, is a refusal of the step. A refused work grant precedes every rule. What holds every PUBLISH back is not a capacity: it is the guard publish_gate, which precedes this one."
+        }
+      ]
+    },
+    {
+      "name": "publish_gate",
+      "values": [
+        {
+          "value": "collision",
+          "meaning": "The PUBLISH carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE that waits for its store result on the same connection: the identifier is in use, and the connection is closed for the protocol error before the guard held and the slot of the identifier are examined. It takes precedence over every other guard of a PUBLISH (record 0074, as amended). Only an Absent slot meets it: a SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending no PUBLISH of its identifier on its connection creates an exchange."
+        },
+        {
+          "value": "held",
+          "meaning": "No identifier collision, and a pending control result (a SUBSCRIBE or UNSUBSCRIBE that waits for its store result) or a lifecycle transition under way holds every PUBLISH back: before the slot of its identifier is examined, the PUBLISH is handed back intact and waits for the result to be delivered. It takes precedence over every other guard of a PUBLISH but the identifier collision, in every state (record 0074, as amended)."
+        },
+        {
+          "value": "open",
+          "meaning": "No identifier collision, no control result pending and no lifecycle transition under way: the PUBLISH reaches the slot of its identifier, where the other guards of the event decide."
+        }
+      ]
+    },
+    {
+      "name": "answer_order",
+      "values": [
+        {
+          "value": "first",
+          "meaning": "No publication received earlier on the connection is still unanswered: an answer the step makes eligible for the exchange of its slot leaves with the step (record 0050)."
+        },
+        {
+          "value": "preceded",
+          "meaning": "A publication received earlier on the connection is still unanswered, its admission pending or its own answer held: an answer the step makes eligible for the exchange of its slot is held for reception order and is not an effect of this step. It leaves with a later step of the session, once the answers before it have left, whatever capacity this step has (record 0050). A rule describes the effects the step emits for the exchange its event addresses; a held answer of another exchange that the step releases beside them belongs to that exchange."
         }
       ]
     },
@@ -88,6 +144,40 @@
           "meaning": "Any other reason of a certain refusal: a new preparation could not change it."
         }
       ]
+    },
+    {
+      "name": "terminal_answer",
+      "values": [
+        {
+          "value": "awaited",
+          "meaning": "The release the slot holds waits for its first terminal answer: no certain refusal of its operation is known. A current result applies as its outcome and its refusal say."
+        },
+        {
+          "value": "retained",
+          "meaning": "The release the slot holds already received a fenced refusal, which armed the deadline of its reissue: until that deadline prepares it again under a new operation, the slot retains the refusal, and a further result of the operation is judged as a late answer of a finished one. A repeated refusal, whatever its reason, or a late unknown answer is absorbed and arms nothing; the original deadline stands. A commit contradicts the refusal (record 0013, line 4, as amended; record 0074, as amended)."
+        }
+      ]
+    },
+    {
+      "name": "selection",
+      "values": [
+        {
+          "value": "fenced_retry",
+          "meaning": "A known fenced release awaits its fresh preparation and a control receipt is available. It takes precedence over every requested release."
+        },
+        {
+          "value": "requested",
+          "meaning": "No fenced retry is eligible and at least one exchange is in ReleaseRequested: the continuation selects the first one after the last one it served, in turn."
+        },
+        {
+          "value": "other_control",
+          "meaning": "No deferred release is eligible, a control receipt is available and control work of outbound deliveries is pending: the same continuation serves it, outside this registry."
+        },
+        {
+          "value": "none",
+          "meaning": "Nothing the continuation serves is eligible: every requested release ended with its session or was served, and no fenced retry or control work is eligible."
+        }
+      ]
     }
   ],
   "event_classes": [
@@ -95,8 +185,10 @@
       "name": "PublishQos2",
       "meaning": "A validated QoS 2 PUBLISH carrying the Packet Identifier of the slot.",
       "guard_dimensions": [
+        "publish_gate",
         "connection",
-        "effect_capacity"
+        "effect_capacity",
+        "answer_order"
       ]
     },
     {
@@ -112,6 +204,8 @@
       "guard_dimensions": [
         "identity",
         "outcome",
+        "correlation",
+        "history",
         "effect_capacity"
       ]
     },
@@ -121,14 +215,32 @@
       "guard_dimensions": [
         "identity",
         "outcome",
+        "correlation",
+        "history",
         "effect_capacity",
-        "refusal"
+        "refusal",
+        "terminal_answer"
       ]
     },
     {
       "name": "ReleaseWake",
-      "meaning": "The capacity-return wake of a requested release: the one coalesced continuation the owner draws for its requested releases, stepped once the room, the effect slots or the receipts the release lacked may be back. It serves one exchange in ReleaseRequested, in turn (record 0074).",
+      "meaning": "The attempt the shared release continuation (machine release_continuation) makes for the one exchange it selected when it was stepped, an exchange in ReleaseRequested: its release is submitted, or the whole continuation is handed back. The attempt touches no other exchange (record 0074, as amended).",
       "guard_dimensions": [
+        "effect_capacity"
+      ]
+    },
+    {
+      "name": "ReleaseWakeAsked",
+      "meaning": "The adapter asks the owner for the wake of its deferred releases (MaintainReceipts), once the room, the effect slots or the receipts they lacked may be back.",
+      "guard_dimensions": [
+        "selection"
+      ]
+    },
+    {
+      "name": "ReleaseContinuation",
+      "meaning": "The one continuation the owner drew for its deferred releases is stepped. It is addressed to no exchange: it selects what it serves when it is stepped (record 0074, as amended).",
+      "guard_dimensions": [
+        "selection",
         "effect_capacity"
       ]
     },
@@ -190,6 +302,17 @@
         "AdmissionResult",
         "ReleaseResult",
         "ReleaseWake"
+      ]
+    },
+    {
+      "name": "release_continuation",
+      "state_classes": [
+        "WakeIdle",
+        "WakeOutstanding"
+      ],
+      "event_classes": [
+        "ReleaseWakeAsked",
+        "ReleaseContinuation"
       ]
     },
     {

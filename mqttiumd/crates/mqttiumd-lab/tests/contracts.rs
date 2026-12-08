@@ -596,3 +596,805 @@ fn a_pubrel_short_of_capacity_is_consumed_into_a_requested_release() {
         }
     }
 }
+
+/// The P1 catalogue and registry.
+fn p1() -> (Value, Value) {
+    let read = |path: &str| -> Value {
+        let bytes = fs::read(root().join(path)).expect("readable");
+        serde_json::from_slice(&bytes).expect("JSON")
+    };
+    (
+        read("contracts/v1/p1.catalog.json"),
+        read("contracts/v1/p1.transitions.json"),
+    )
+}
+
+/// The one rule of `machine` that covers `point` of the cell `state` x
+/// `event`; a dimension absent from `point` is not constrained.
+fn covering<'a>(
+    registry: &'a Value,
+    machine: &str,
+    state: &str,
+    event: &str,
+    point: &[(&str, &str)],
+) -> &'a Value {
+    let rules: Vec<&Value> = registry["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .filter(|rule| {
+            rule["machine"] == machine
+                && rule["state_class"] == state
+                && rule["event_class"] == event
+        })
+        .filter(|rule| {
+            point.iter().all(|(dimension, value)| {
+                rule["guard_partition"]
+                    .get(*dimension)
+                    .is_none_or(|values| {
+                        values
+                            .as_array()
+                            .expect("values")
+                            .iter()
+                            .any(|v| v == value)
+                    })
+            })
+        })
+        .collect();
+    assert_eq!(rules.len(), 1, "{machine} {state} x {event} {point:?}");
+    rules[0]
+}
+
+fn names_of(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|item| item.as_str().expect("a name"))
+        .collect()
+}
+
+/// Record 0074, as amended: the wake of the requested releases is one
+/// continuation the owner shares with the known fenced releases awaiting
+/// their fresh preparation (and the control work of deliveries). It selects
+/// what it serves when it is stepped, a fenced retry first: it is modelled
+/// at owner level. The per-exchange `ReleaseWake` is the attempt made for
+/// the exchange it selected, which is in `ReleaseRequested`; no other state
+/// of an exchange receives it.
+#[test]
+fn the_release_wake_is_one_owner_continuation_that_selects_when_stepped() {
+    let (catalog, registry) = p1();
+    let machine = catalog["machines"]
+        .as_array()
+        .expect("machines")
+        .iter()
+        .find(|machine| machine["name"] == "release_continuation")
+        .expect("the shared continuation is a machine of the owner");
+    assert_eq!(
+        names_of(&machine["state_classes"]),
+        ["WakeIdle", "WakeOutstanding"]
+    );
+    assert_eq!(
+        names_of(&machine["event_classes"]),
+        ["ReleaseWakeAsked", "ReleaseContinuation"]
+    );
+    let selection = catalog["guard_dimensions"]
+        .as_array()
+        .expect("dimensions")
+        .iter()
+        .find(|dimension| dimension["name"] == "selection")
+        .expect("what a step selects");
+    let values: Vec<&str> = selection["values"]
+        .as_array()
+        .expect("values")
+        .iter()
+        .map(|value| value["value"].as_str().expect("a value"))
+        .collect();
+    assert_eq!(
+        values,
+        ["fenced_retry", "requested", "other_control", "none"]
+    );
+    const MACHINE: &str = "release_continuation";
+    let sufficient = ("effect_capacity", "sufficient");
+    let insufficient = ("effect_capacity", "insufficient");
+    // One continuation outstanding: asking again draws no second one.
+    let again = covering(
+        &registry,
+        MACHINE,
+        "WakeOutstanding",
+        "ReleaseWakeAsked",
+        &[],
+    );
+    assert!(names_of(&again["forbidden_effects"]).contains(&"Continue"));
+    for selected in ["fenced_retry", "requested", "other_control"] {
+        let draw = covering(
+            &registry,
+            MACHINE,
+            "WakeIdle",
+            "ReleaseWakeAsked",
+            &[("selection", selected)],
+        );
+        assert_eq!(draw["next_state_class"], "WakeOutstanding", "{selected}");
+        assert_eq!(
+            names_of(&draw["required_effects"]),
+            ["Continue"],
+            "{selected}"
+        );
+    }
+    // Stepped, it serves a fenced retry first, else a requested release:
+    // either is one submission, after which the continuation is consumed.
+    for selected in ["fenced_retry", "requested"] {
+        let step = covering(
+            &registry,
+            MACHINE,
+            "WakeOutstanding",
+            "ReleaseContinuation",
+            &[("selection", selected), sufficient],
+        );
+        assert_eq!(step["disposition"], "TRANSITION", "{selected}");
+        assert_eq!(step["next_state_class"], "WakeIdle", "{selected}");
+        assert_eq!(
+            names_of(&step["required_effects"]),
+            ["Persist"],
+            "{selected}"
+        );
+        let short = covering(
+            &registry,
+            MACHINE,
+            "WakeOutstanding",
+            "ReleaseContinuation",
+            &[("selection", selected), insufficient],
+        );
+        assert_eq!(short["disposition"], "DEFER", "{selected}");
+        assert_eq!(short["next_state_class"], "WakeOutstanding", "{selected}");
+    }
+    let none = covering(
+        &registry,
+        MACHINE,
+        "WakeOutstanding",
+        "ReleaseContinuation",
+        &[("selection", "none"), sufficient],
+    );
+    assert_eq!(none["next_state_class"], "WakeIdle");
+    assert!(names_of(&none["forbidden_effects"]).contains(&"Persist"));
+    // The attempt after selection: only an exchange in ReleaseRequested is
+    // ever selected.
+    for state in [
+        "Absent",
+        "AdmissionPending",
+        "AwaitPubrel",
+        "ReleasePending",
+    ] {
+        let rule = covering(&registry, "inbound_qos2", state, "ReleaseWake", &[]);
+        assert_eq!(rule["disposition"], "UNREACHABLE", "{state}");
+    }
+    let attempt = covering(
+        &registry,
+        "inbound_qos2",
+        "ReleaseRequested",
+        "ReleaseWake",
+        &[sufficient],
+    );
+    assert_eq!(attempt["next_state_class"], "ReleasePending");
+}
+
+/// The meaning the catalogue gives `value` of the guard dimension
+/// `dimension`.
+fn meaning<'a>(catalog: &'a Value, dimension: &str, value: &str) -> &'a str {
+    catalog["guard_dimensions"]
+        .as_array()
+        .expect("dimensions")
+        .iter()
+        .find(|item| item["name"] == dimension)
+        .and_then(|item| {
+            item["values"]
+                .as_array()
+                .expect("values")
+                .iter()
+                .find(|item| item["value"] == value)
+        })
+        .and_then(|item| item["meaning"].as_str())
+        .expect("a meaning")
+}
+
+/// Record 0074, as amended: the capacity that selects the submission of a
+/// release rather than its request is everything the core checks before
+/// it submits: the effect box with the places receipt maintenance keeps, a
+/// reservation of the box, the room for the answers of its commands and a
+/// receipt for each. A box less these places that cannot hold a plan is not
+/// a lack: it is permanent. The guard every PUBLISH meets first (a pending
+/// control result or lifecycle transition) is not a capacity: it is the
+/// guard `publish_gate`, and the rows of a PUBLISH at ReleaseRequested
+/// apply past it (`the_publish_gate_precedes_every_publish_row`).
+#[test]
+fn release_capacity_is_what_the_core_checks_before_it_submits() {
+    let (catalog, registry) = p1();
+    let sufficient = meaning(&catalog, "effect_capacity", "sufficient");
+    for part in [
+        "receipt maintenance keeps",
+        "reservation",
+        "room for the answers",
+        "a receipt",
+    ] {
+        assert!(
+            sufficient.contains(part),
+            "{part:?} missing from {sufficient:?}"
+        );
+    }
+    let insufficient = meaning(&catalog, "effect_capacity", "insufficient");
+    assert!(insufficient.contains("temporarily"), "{insufficient:?}");
+    assert!(insufficient.contains("permanent"), "{insufficient:?}");
+    for (point, disposition) in [("sufficient", "CLOSE"), ("insufficient", "DEFER")] {
+        let rule = covering(
+            &registry,
+            "inbound_qos2",
+            "ReleaseRequested",
+            "PublishQos2",
+            &[
+                ("publish_gate", "open"),
+                ("connection", "same"),
+                ("effect_capacity", point),
+            ],
+        );
+        assert_eq!(rule["disposition"], disposition);
+        let justification = rule["justification"].as_str().expect("a justification");
+        assert!(
+            justification.contains("the guard every PUBLISH meets first"),
+            "{}: {justification:?}",
+            rule["id"]
+        );
+    }
+}
+
+/// Record 0074, as amended: the guard every PUBLISH meets first. While a
+/// control result is pending or a lifecycle transition is under way, the
+/// owner hands every PUBLISH back intact before it examines the slot of its
+/// identifier (`Owner::plan_packet`): the guard takes precedence over every
+/// other PUBLISH row of the inbound machine, in every state, whatever the
+/// connection and the effect capacity. A PUBLISH handed back emits nothing.
+#[test]
+fn the_publish_gate_precedes_every_publish_row() {
+    let (catalog, registry) = p1();
+    let every = names_of(&catalog["effects"]);
+    // AdmissionPending first: its rows absorbed a held repeat.
+    for state in [
+        "AdmissionPending",
+        "Absent",
+        "AwaitPubrel",
+        "ReleaseRequested",
+        "ReleasePending",
+    ] {
+        for connection in ["same", "resumed"] {
+            for capacity in ["sufficient", "insufficient"] {
+                let rule = covering(
+                    &registry,
+                    "inbound_qos2",
+                    state,
+                    "PublishQos2",
+                    &[
+                        ("publish_gate", "held"),
+                        ("connection", connection),
+                        ("effect_capacity", capacity),
+                    ],
+                );
+                let context = format!("{state} {connection} {capacity}: {}", rule["id"]);
+                assert_eq!(rule["disposition"], "DEFER", "{context}");
+                assert_eq!(rule["next_state_class"], state, "{context}");
+                assert_eq!(
+                    names_of(&rule["required_effects"]),
+                    Vec::<&str>::new(),
+                    "{context}"
+                );
+                let forbidden = names_of(&rule["forbidden_effects"]);
+                for effect in &every {
+                    assert!(forbidden.contains(effect), "{context}: {effect}");
+                }
+            }
+        }
+    }
+    let event = catalog["event_classes"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .find(|event| event["name"] == "PublishQos2")
+        .expect("PublishQos2");
+    assert_eq!(
+        names_of(&event["guard_dimensions"]).first(),
+        Some(&"publish_gate"),
+        "the gate is the first guard of a PUBLISH"
+    );
+    let held = meaning(&catalog, "publish_gate", "held");
+    assert!(held.contains("pending control result"), "{held:?}");
+    assert!(held.contains("lifecycle transition"), "{held:?}");
+    let sufficient = meaning(&catalog, "effect_capacity", "sufficient");
+    assert!(
+        !sufficient.contains("control result"),
+        "the gate is not a capacity: {sufficient:?}"
+    );
+}
+
+/// The states that follow a committed admission: ReleaseRequested and its
+/// two neighbours.
+const FOLLOWING: [&str; 3] = ["ReleaseRequested", "AwaitPubrel", "ReleasePending"];
+
+/// Record 0074, as amended (ADR 0001): a late result is first judged by
+/// the effect it answers. One that answers no effect the owner retains for
+/// the operation it names (a resolution no longer retained) is absorbed,
+/// whatever it reports: a refusal naming the admission of the exchange,
+/// known committed, on such an effect is reachable and absorbed at
+/// ReleaseRequested and in its neighbouring states, and so is a late result
+/// of an older release. At ReleasePending, the release the exchange waits
+/// for is judged the same way.
+#[test]
+fn a_late_result_answering_no_retained_effect_is_absorbed() {
+    let (_, registry) = p1();
+    for state in FOLLOWING {
+        // The consistent history first: the registry called this point
+        // unreachable at ReleaseRequested.
+        for history in ["consistent", "contradictory"] {
+            for identity in ["current", "stale"] {
+                for outcome in ["rejected_certain", "committed", "unknown", "retired"] {
+                    let rule = covering(
+                        &registry,
+                        "inbound_qos2",
+                        state,
+                        "AdmissionResult",
+                        &[
+                            ("identity", identity),
+                            ("outcome", outcome),
+                            ("correlation", "unanswered"),
+                            ("history", history),
+                        ],
+                    );
+                    let context = format!("{state} {identity} {outcome} {history}: {}", rule["id"]);
+                    assert_eq!(rule["disposition"], "IGNORE_STALE", "{context}");
+                    assert_eq!(rule["next_state_class"], state, "{context}");
+                    assert_eq!(
+                        names_of(&rule["required_effects"]),
+                        Vec::<&str>::new(),
+                        "{context}"
+                    );
+                }
+            }
+            let identities: &[&str] = if state == "ReleasePending" {
+                &["stale", "current"]
+            } else {
+                &["stale"]
+            };
+            for identity in identities {
+                let rule = covering(
+                    &registry,
+                    "inbound_qos2",
+                    state,
+                    "ReleaseResult",
+                    &[
+                        ("identity", identity),
+                        ("outcome", "committed"),
+                        ("correlation", "unanswered"),
+                        ("history", history),
+                    ],
+                );
+                let context = format!("{state} {identity} {history}: {}", rule["id"]);
+                assert_eq!(rule["disposition"], "IGNORE_STALE", "{context}");
+                assert_eq!(
+                    names_of(&rule["required_effects"]),
+                    Vec::<&str>::new(),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// Record 0074, as amended (DEM-010): a late result that answers a retained
+/// effect of the operation it names and contradicts what the owner retains
+/// of it is a fault, whatever its identity: a refusal of the release of an
+/// earlier exchange of the identifier, whose committed history is retained,
+/// faults at ReleaseRequested and in its neighbouring states; so does a
+/// commit of an admission refused for good, or one whose facts differ.
+#[test]
+fn a_late_result_contradicting_a_retained_history_faults_whatever_its_identity() {
+    let (catalog, registry) = p1();
+    for state in FOLLOWING {
+        for (event, identities) in [
+            ("ReleaseResult", &["stale"][..]),
+            ("AdmissionResult", &["stale", "current"][..]),
+        ] {
+            for identity in identities {
+                for outcome in ["rejected_certain", "committed"] {
+                    let rule = covering(
+                        &registry,
+                        "inbound_qos2",
+                        state,
+                        event,
+                        &[
+                            ("identity", identity),
+                            ("outcome", outcome),
+                            ("correlation", "answered"),
+                            ("history", "contradictory"),
+                        ],
+                    );
+                    let context = format!("{state} {event} {identity} {outcome}: {}", rule["id"]);
+                    assert_eq!(rule["disposition"], "FAULT", "{context}");
+                    let forbidden = names_of(&rule["forbidden_effects"]);
+                    for effect in ["Persist", "EmitPubrec", "EmitPubrecRefusal", "EmitPubcomp"] {
+                        assert!(forbidden.contains(&effect), "{context}: {effect}");
+                    }
+                }
+            }
+        }
+    }
+    // A consistent answer on a retained effect is absorbed; a refusal of
+    // the committed admission of the exchange on a retained effect is never
+    // consistent.
+    for state in FOLLOWING {
+        let rule = covering(
+            &registry,
+            "inbound_qos2",
+            state,
+            "ReleaseResult",
+            &[
+                ("identity", "stale"),
+                ("outcome", "committed"),
+                ("correlation", "answered"),
+                ("history", "consistent"),
+            ],
+        );
+        assert_eq!(rule["disposition"], "IGNORE_STALE", "{state}");
+        let rule = covering(
+            &registry,
+            "inbound_qos2",
+            state,
+            "AdmissionResult",
+            &[
+                ("identity", "current"),
+                ("outcome", "rejected_certain"),
+                ("correlation", "answered"),
+                ("history", "consistent"),
+            ],
+        );
+        assert_eq!(rule["disposition"], "UNREACHABLE", "{state}");
+    }
+    for event in ["AdmissionResult", "ReleaseResult"] {
+        let dimensions = catalog["event_classes"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .find(|item| item["name"] == event)
+            .map(|item| names_of(&item["guard_dimensions"]))
+            .expect("the event");
+        assert!(
+            dimensions.contains(&"correlation") && dimensions.contains(&"history"),
+            "{event}: {dimensions:?}"
+        );
+    }
+}
+
+/// Record 0074, as amended (DEM-010): a late admission result is judged
+/// against the terminal history the owner retains for the operation it
+/// names before anything else. A stale identity does not make a
+/// contradiction harmless: a late commit of an admission refused for good,
+/// whose identifier was reused since, faults at ReleaseRequested, and so
+/// does a repeated commit whose facts differ; an answer that agrees with
+/// the history is absorbed.
+#[test]
+fn a_late_admission_result_meets_its_history_first() {
+    let (catalog, registry) = p1();
+    let event = catalog["event_classes"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .find(|event| event["name"] == "AdmissionResult")
+        .expect("AdmissionResult");
+    assert!(
+        names_of(&event["guard_dimensions"]).contains(&"history"),
+        "the history the owner retains is a guard of an admission result"
+    );
+    for identity in ["current", "stale"] {
+        for outcome in ["committed", "rejected_certain", "unknown", "retired"] {
+            let rule = covering(
+                &registry,
+                "inbound_qos2",
+                "ReleaseRequested",
+                "AdmissionResult",
+                &[
+                    ("identity", identity),
+                    ("outcome", outcome),
+                    ("correlation", "answered"),
+                    ("history", "contradictory"),
+                ],
+            );
+            assert_eq!(rule["disposition"], "FAULT", "{identity} {outcome}");
+        }
+    }
+    for identity in ["current", "stale"] {
+        let rule = covering(
+            &registry,
+            "inbound_qos2",
+            "ReleaseRequested",
+            "AdmissionResult",
+            &[
+                ("identity", identity),
+                ("outcome", "committed"),
+                ("correlation", "answered"),
+                ("history", "consistent"),
+            ],
+        );
+        assert_eq!(rule["disposition"], "IGNORE_STALE", "{identity}");
+    }
+}
+
+/// Record 0074: a PUBREL consumed into a requested release, and a repeated
+/// one, emit nothing at all. A row states an empty effect set by forbidding
+/// every effect of the catalogue; otherwise a repeat that closed the
+/// connection would satisfy it. The owner witness that checks it observes
+/// no effect, identity or reservation (`recorded` in the core's
+/// `release_requested.rs`).
+#[test]
+fn a_consumed_pubrel_forbids_every_effect_of_the_catalogue() {
+    let (catalog, registry) = p1();
+    let every = names_of(&catalog["effects"]);
+    for id in [
+        "inbound_qos2.await_pubrel.pubrel.request",
+        "inbound_qos2.release_requested.pubrel.repeat",
+    ] {
+        let rule = registry["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .find(|rule| rule["id"] == id)
+            .expect("the rule");
+        assert_eq!(
+            names_of(&rule["required_effects"]),
+            Vec::<&str>::new(),
+            "{id}"
+        );
+        let forbidden = names_of(&rule["forbidden_effects"]);
+        for effect in &every {
+            assert!(forbidden.contains(effect), "{id} does not forbid {effect}");
+        }
+    }
+}
+
+/// The values of the guard dimension `dimension`, in catalogue order.
+fn values_of<'a>(catalog: &'a Value, dimension: &str) -> Vec<&'a str> {
+    catalog["guard_dimensions"]
+        .as_array()
+        .expect("dimensions")
+        .iter()
+        .find(|item| item["name"] == dimension)
+        .map(|item| {
+            item["values"]
+                .as_array()
+                .expect("values")
+                .iter()
+                .map(|value| value["value"].as_str().expect("a value"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The guard dimensions of the event class `event`.
+fn dimensions_of<'a>(catalog: &'a Value, event: &str) -> Vec<&'a str> {
+    catalog["event_classes"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .find(|item| item["name"] == event)
+        .map(|item| names_of(&item["guard_dimensions"]))
+        .expect("the event")
+}
+
+/// Record 0074, as amended: a PUBLISH that carries the identifier of a
+/// SUBSCRIBE or UNSUBSCRIBE waiting for its result on the same connection
+/// closes the connection before the guard every PUBLISH meets is examined
+/// (`Owner::plan_packet`, `Owner::control_collision`). With SUBSCRIBE(40)
+/// pending, a valid QoS 2 PUBLISH(40) finds its slot Absent and the owner
+/// closes; the row the registry gives that point must say so. No other
+/// inbound state of the identifier can meet the collision.
+#[test]
+fn an_identifier_collision_precedes_the_publish_gate() {
+    let (catalog, registry) = p1();
+    let every = names_of(&catalog["effects"]);
+    // Where the registry puts the collision: its own value of the gate, or
+    // else `held`, the pending control result that holds every PUBLISH back.
+    let gate = values_of(&catalog, "publish_gate");
+    let collision = if gate.contains(&"collision") {
+        "collision"
+    } else {
+        "held"
+    };
+    for connection in ["same", "resumed"] {
+        for capacity in ["sufficient", "insufficient"] {
+            let rule = covering(
+                &registry,
+                "inbound_qos2",
+                "Absent",
+                "PublishQos2",
+                &[
+                    ("publish_gate", collision),
+                    ("connection", connection),
+                    ("effect_capacity", capacity),
+                ],
+            );
+            let context = format!("{connection} {capacity}: {}", rule["id"]);
+            assert_eq!(rule["disposition"], "CLOSE", "{context}: the owner closes");
+            assert_eq!(rule["next_state_class"], "Absent", "{context}");
+            assert_eq!(
+                names_of(&rule["required_effects"]),
+                ["CloseConnection"],
+                "{context}"
+            );
+            let forbidden = names_of(&rule["forbidden_effects"]);
+            for effect in every.iter().filter(|effect| **effect != "CloseConnection") {
+                assert!(forbidden.contains(effect), "{context}: {effect}");
+            }
+        }
+    }
+    for state in [
+        "AdmissionPending",
+        "AwaitPubrel",
+        "ReleaseRequested",
+        "ReleasePending",
+    ] {
+        let rule = covering(
+            &registry,
+            "inbound_qos2",
+            state,
+            "PublishQos2",
+            &[("publish_gate", "collision")],
+        );
+        assert_eq!(rule["disposition"], "UNREACHABLE", "{state}");
+    }
+    assert_eq!(
+        gate,
+        ["collision", "held", "open"],
+        "in order of precedence"
+    );
+    let held = meaning(&catalog, "publish_gate", "held");
+    assert!(held.contains("collision"), "{held:?}");
+}
+
+/// Record 0074, as amended (record 0013, line 4): the first fenced refusal
+/// of a release arms the deadline of its reissue and leaves the release
+/// pending with its refusal retained. A second one, current, answered,
+/// consistent and fenced, is the same point of the old guards, but the
+/// owner absorbs it with no effect and the original deadline survives
+/// (`Owner::plan_result`). A release awaiting its first terminal answer is
+/// not one that retains it until its reissue.
+#[test]
+fn a_fenced_refusal_retained_until_reissue_arms_no_second_deadline() {
+    let (catalog, registry) = p1();
+    let every = names_of(&catalog["effects"]);
+    let point = |answer: &'static str, outcome: &'static str, refusal: &'static str| {
+        [
+            ("identity", "current"),
+            ("outcome", outcome),
+            ("correlation", "answered"),
+            ("history", "consistent"),
+            ("refusal", refusal),
+            ("effect_capacity", "sufficient"),
+            ("terminal_answer", answer),
+        ]
+    };
+    let cell = |point: &[(&str, &str)]| {
+        covering(
+            &registry,
+            "inbound_qos2",
+            "ReleasePending",
+            "ReleaseResult",
+            point,
+        )
+    };
+    let again = cell(&point("retained", "rejected_certain", "fenced"));
+    let context = format!("{}", again["id"]);
+    assert_eq!(
+        names_of(&again["required_effects"]),
+        Vec::<&str>::new(),
+        "{context}: the repeat arms no second deadline"
+    );
+    assert_eq!(again["disposition"], "IGNORE_STALE", "{context}");
+    assert_eq!(again["next_state_class"], "ReleasePending", "{context}");
+    let forbidden = names_of(&again["forbidden_effects"]);
+    for effect in &every {
+        assert!(forbidden.contains(effect), "{context}: {effect}");
+    }
+    let first = cell(&point("awaited", "rejected_certain", "fenced"));
+    assert_eq!(names_of(&first["required_effects"]), ["ArmDeadline"]);
+    for (outcome, refusal) in [("rejected_certain", "definitive"), ("unknown", "fenced")] {
+        let rule = cell(&point("retained", outcome, refusal));
+        assert_eq!(rule["disposition"], "IGNORE_STALE", "{outcome} {refusal}");
+        let rule = cell(&point("awaited", outcome, refusal));
+        assert_ne!(rule["disposition"], "IGNORE_STALE", "{outcome} {refusal}");
+    }
+    let rule = cell(&point("retained", "committed", "fenced"));
+    assert_eq!(
+        rule["disposition"], "UNREACHABLE",
+        "a commit contradicts it"
+    );
+    assert!(dimensions_of(&catalog, "ReleaseResult").contains(&"terminal_answer"));
+    assert_eq!(
+        values_of(&catalog, "terminal_answer"),
+        ["awaited", "retained"]
+    );
+}
+
+/// Record 0074, as amended (record 0050): an open gate does not make an
+/// answer leave. A PUBLISH repeating an exchange at AwaitPubrel while an
+/// earlier publication of the connection is unanswered has its PUBREC held
+/// for reception order, with ample room or none (`Owner::plan_packet`).
+/// Conversely, a step may emit, beside its own effects, the held answer of
+/// another exchange that becomes eligible: the repeat of a pending
+/// admission does, and a box too full for that answer hands the repeat
+/// back. A row describes the effects of the exchange its event addresses;
+/// an answer held for reception order is not emitted by the step.
+#[test]
+fn an_answer_held_for_reception_order_is_not_an_effect_of_the_step() {
+    let (catalog, registry) = p1();
+    let every = names_of(&catalog["effects"]);
+    let repeat = |order: &'static str, capacity: &'static str| {
+        covering(
+            &registry,
+            "inbound_qos2",
+            "AwaitPubrel",
+            "PublishQos2",
+            &[
+                ("publish_gate", "open"),
+                ("connection", "same"),
+                ("effect_capacity", capacity),
+                ("answer_order", order),
+            ],
+        )
+    };
+    for capacity in ["sufficient", "insufficient"] {
+        let held = repeat("preceded", capacity);
+        let context = format!("{capacity}: {}", held["id"]);
+        assert_eq!(
+            names_of(&held["required_effects"]),
+            Vec::<&str>::new(),
+            "{context}: the PUBREC is held, not emitted"
+        );
+        assert_eq!(held["disposition"], "TRANSITION", "{context}");
+        assert_eq!(held["next_state_class"], "AwaitPubrel", "{context}");
+        let forbidden = names_of(&held["forbidden_effects"]);
+        for effect in &every {
+            assert!(forbidden.contains(effect), "{context}: {effect}");
+        }
+    }
+    assert_eq!(
+        names_of(&repeat("first", "sufficient")["required_effects"]),
+        ["EmitPubrec"]
+    );
+    assert_eq!(repeat("first", "insufficient")["disposition"], "DEFER");
+    for connection in ["same", "resumed"] {
+        for (capacity, disposition) in [("sufficient", "TRANSITION"), ("insufficient", "DEFER")] {
+            let rule = covering(
+                &registry,
+                "inbound_qos2",
+                "AdmissionPending",
+                "PublishQos2",
+                &[
+                    ("publish_gate", "open"),
+                    ("connection", connection),
+                    ("effect_capacity", capacity),
+                ],
+            );
+            let context = format!("{connection} {capacity}: {}", rule["id"]);
+            assert_eq!(rule["disposition"], disposition, "{context}");
+            assert_eq!(
+                names_of(&rule["required_effects"]),
+                Vec::<&str>::new(),
+                "{context}"
+            );
+            assert!(
+                names_of(&rule["forbidden_effects"]).contains(&"EmitPubrec"),
+                "{context}: no PUBREC of its own exchange"
+            );
+        }
+    }
+    assert!(dimensions_of(&catalog, "PublishQos2").contains(&"answer_order"));
+    let preceded = meaning(&catalog, "answer_order", "preceded");
+    assert!(preceded.contains("not an effect of"), "{preceded:?}");
+    let sufficient = meaning(&catalog, "effect_capacity", "sufficient");
+    assert!(sufficient.contains("held answer"), "{sufficient:?}");
+}
