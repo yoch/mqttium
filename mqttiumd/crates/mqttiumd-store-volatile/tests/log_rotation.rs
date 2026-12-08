@@ -1,0 +1,1702 @@
+//! The rotation of the `log` store (`<path>.mlog` sealed, `<path>.mlog.next`
+//! appended to, the checkpoint installed, then the promotion): a crash at
+//! every boundary, a second crash during the recovery, the states a power
+//! loss leaves when a directory entry was not yet durable, injected
+//! failures of every rename and directory sync, damage in each segment,
+//! and the file sets recovery must refuse without touching them.
+//!
+//! A crash is a panic raised by the rotation hook at its point and caught
+//! around the call: the store is then dropped, which closes its files and
+//! releases its lease and does nothing else, as a killed process.
+
+#![cfg(feature = "log-write-points")]
+
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::ids::StoreIncarnation;
+use mqttiumd_lab::store::conformance::{World, fixture_limits};
+use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
+use mqttiumd_store_sqlite::OpenError;
+use mqttiumd_store_volatile::LogStore;
+use mqttiumd_store_volatile::log::{ImageGate, StoreHook, StorePoint};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+const HEADER: u64 = 44;
+const FLAGS_KEYED: u16 = 0x0001;
+const FLAGS_SEALED: u16 = 0x0003;
+/// The log grows by this much before a rotation and between attempts.
+const THRESHOLD: u64 = 2048;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-rotation-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("isolated directory");
+    dir
+}
+
+fn limits() -> Limits {
+    Limits {
+        payload_bytes: PayloadBytes::new(1024 * 1024),
+        references: References::new(256),
+        exchange_slots: ExchangeSlots::new(128),
+        receipt_slots: ReceiptSlots::new(256),
+        ..fixture_limits()
+    }
+}
+
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// The flags and base revision of the header of a segment.
+fn header_of(path: &Path) -> (u16, u64) {
+    let raw = std::fs::read(path).expect("segment");
+    (
+        u16::from_be_bytes([raw[6], raw[7]]),
+        u64::from_be_bytes(raw[16..24].try_into().unwrap()),
+    )
+}
+
+/// Rewrites fields of the header of a segment, with a valid check.
+fn rewrite_header(path: &Path, edit: impl FnOnce(&mut [u8])) {
+    let mut raw = std::fs::read(path).expect("segment");
+    edit(&mut raw[..40]);
+    let check = crc32c(&raw[..40]);
+    raw[40..44].copy_from_slice(&check.to_be_bytes());
+    std::fs::write(path, &raw).expect("rewrite");
+}
+
+fn flip_byte(path: &Path, at: u64) {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut byte = [0u8; 1];
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.read_exact(&mut byte).unwrap();
+    byte[0] ^= 0xff;
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.write_all(&byte).unwrap();
+    file.sync_all().unwrap();
+}
+
+/// The logical end of a segment: its length less the zeros of its tail.
+fn logical_len(path: &Path) -> u64 {
+    let raw = std::fs::read(path).unwrap();
+    raw.iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |p| p as u64 + 1)
+}
+
+/// What the hook of a scenario does: fails points, crashes at one, and
+/// copies files at some.
+#[derive(Default)]
+struct Script {
+    /// Points that fail, each once per entry.
+    fail: Vec<StorePoint>,
+    /// Points that fail as long as `broken` holds.
+    fail_while_broken: Vec<StorePoint>,
+    broken: bool,
+    /// The point to crash at, and how many passes to let through first.
+    crash_at: Option<(StorePoint, u32)>,
+    /// `(point, from, to)`: copies `from` to `to` when `point` passes.
+    copy_at: Vec<(StorePoint, PathBuf, PathBuf)>,
+    /// `(point, path)`: replaces the file named `path` by a copy of it, a
+    /// file of its own, when `point` passes.
+    replace_at: Vec<(StorePoint, PathBuf)>,
+    /// `(point, path)`: a second process opens the store at `path` when
+    /// `point` passes; what it gets is pushed to `probes`.
+    probe_at: Vec<(StorePoint, PathBuf)>,
+    probes: Vec<(StorePoint, String)>,
+    /// Every point passed, in order.
+    seen: Vec<StorePoint>,
+}
+
+const CRASH: &str = "crash at a rotation point";
+
+fn hook(script: &Arc<Mutex<Script>>) -> StoreHook {
+    let script = Arc::clone(script);
+    Box::new(move |point| {
+        let mut s = script.lock().unwrap();
+        s.seen.push(point);
+        let copies: Vec<(PathBuf, PathBuf)> = s
+            .copy_at
+            .iter()
+            .filter(|(p, _, _)| *p == point)
+            .map(|(_, from, to)| (from.clone(), to.clone()))
+            .collect();
+        for (from, to) in copies {
+            std::fs::copy(&from, &to).expect("copy at a point");
+        }
+        let probes: Vec<PathBuf> = s
+            .probe_at
+            .iter()
+            .filter(|(p, _)| *p == point)
+            .map(|(_, path)| path.clone())
+            .collect();
+        for path in probes {
+            let answer = second_process_opens(&path);
+            s.probes.push((point, answer));
+        }
+        for (_, path) in s.replace_at.iter().filter(|(p, _)| *p == point) {
+            let copy = suffixed(path, ".replacement");
+            std::fs::copy(path, &copy).expect("copy at a point");
+            std::fs::rename(&copy, path).expect("replace at a point");
+        }
+        if let Some((at, skip)) = s.crash_at.as_mut()
+            && *at == point
+        {
+            if *skip == 0 {
+                drop(s);
+                std::panic::panic_any(CRASH);
+            }
+            *skip -= 1;
+        }
+        if s.broken && s.fail_while_broken.contains(&point) {
+            return Err(std::io::Error::other("injected"));
+        }
+        if let Some(at) = s.fail.iter().position(|p| *p == point) {
+            s.fail.remove(at);
+            return Err(std::io::Error::other("injected"));
+        }
+        Ok(())
+    })
+}
+
+fn is_crash(payload: &(dyn std::any::Any + Send)) -> bool {
+    payload.downcast_ref::<&str>() == Some(&CRASH)
+}
+
+/// A store under a hook, and the sequence of its operations.
+struct Run {
+    dir: PathBuf,
+    path: PathBuf,
+    world: World<LogStore>,
+    sequence: u64,
+}
+
+impl Run {
+    fn new(name: &str, script: &Arc<Mutex<Script>>) -> Self {
+        let dir = temp_dir(name);
+        let path = dir.join("store.sqlite");
+        let mut world = World::with_limits(
+            &|incarnation, lim| {
+                LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
+            },
+            limits(),
+        );
+        let start = world.store.wal_len();
+        world.store.set_checkpoint_bytes(start + THRESHOLD);
+        world.store.set_store_hook(Some(hook(script)));
+        Self {
+            dir,
+            path,
+            world,
+            sequence: 0,
+        }
+    }
+
+    fn wal(&self) -> PathBuf {
+        suffixed(&self.path, ".mlog")
+    }
+
+    fn next(&self) -> PathBuf {
+        suffixed(&self.path, ".mlog.next")
+    }
+
+    /// One more operation: an admission, or every seventh a session created
+    /// by the administration, which is not idempotent. `Err(())` when it
+    /// crashed; its frame is then synced and applied.
+    fn step(&mut self) -> Result<bool, ()> {
+        self.sequence += 1;
+        let sequence = self.sequence;
+        let world = &mut self.world;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            if sequence % 7 == 3 {
+                world
+                    .store
+                    .admin(AdminCommand::CreateSession {
+                        client_id: format!("admin-{sequence}").into_bytes(),
+                    })
+                    .is_ok()
+            } else {
+                let packet_id = u16::try_from(sequence).expect("small");
+                let command = world.admission(sequence, packet_id, &[0x5a; 200], &[world.b]);
+                world.store.apply(&command).committed_now()
+            }
+        }));
+        match outcome {
+            Ok(committed) => Ok(committed),
+            Err(payload) if is_crash(payload.as_ref()) => Err(()),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// Steps until `until` holds after a committed step; panics if more
+    /// than 64 steps do not get there.
+    fn step_until(&mut self, until: impl Fn(&Self) -> bool) {
+        for _ in 0..64 {
+            assert_eq!(self.step(), Ok(true), "step {}", self.sequence);
+            if until(self) {
+                return;
+            }
+        }
+        panic!("not reached");
+    }
+
+    /// Steps until one crashes; returns the state it leaves.
+    fn step_until_crash(&mut self) -> DurableState {
+        for _ in 0..64 {
+            match self.step() {
+                Ok(committed) => assert!(
+                    committed,
+                    "step {}: log {} next {} {:?}",
+                    self.sequence,
+                    self.world.store.wal_len(),
+                    logical_len(&self.next()),
+                    self.world.store.checkpoint_stats()
+                ),
+                Err(()) => return self.world.store.snapshot().expect("state at the crash"),
+            }
+        }
+        panic!("no crash");
+    }
+}
+
+/// The points before `.mlog.next` exists, or while it is created.
+const EARLY: [StorePoint; 4] = [
+    StorePoint::Sealing,
+    StorePoint::NextWritten,
+    StorePoint::NextRenamed,
+    StorePoint::NextDirSync,
+];
+/// The points of the checkpoint and the promotion.
+const LATE: [StorePoint; 6] = [
+    StorePoint::ImageWritten,
+    StorePoint::CheckpointRenamed,
+    StorePoint::CheckpointDirSync,
+    StorePoint::Promoting,
+    StorePoint::PromotedRenamed,
+    StorePoint::PromotedDirSync,
+];
+
+/// The points of recovery, in the order they pass.
+const RECOVERY: [StorePoint; 6] = [
+    StorePoint::RecoveryCheckpointing,
+    StorePoint::RecoveryImageWritten,
+    StorePoint::RecoveryCheckpointRenamed,
+    StorePoint::RecoveryDirSync,
+    StorePoint::RecoveryPromoting,
+    StorePoint::RecoveryPromoted,
+];
+
+/// Opens the store at `path` with `script`'s hook: a crash at a point is
+/// `Err(None)`.
+fn open_scripted(path: &Path, script: &Arc<Mutex<Script>>) -> Result<LogStore, Option<OpenError>> {
+    let opened = catch_unwind(AssertUnwindSafe(|| {
+        LogStore::open_or_create_with_store_hook(
+            path,
+            StoreIncarnation::new(9),
+            limits(),
+            None,
+            true,
+            hook(script),
+        )
+    }));
+    match opened {
+        Ok(result) => result.map_err(Some),
+        Err(payload) if is_crash(payload.as_ref()) => Err(None),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// A directory a crash left, and the state it must recover.
+struct Crashed {
+    dir: PathBuf,
+    path: PathBuf,
+    expected: DurableState,
+}
+
+impl Crashed {
+    fn wal(&self) -> PathBuf {
+        suffixed(&self.path, ".mlog")
+    }
+
+    fn next(&self) -> PathBuf {
+        suffixed(&self.path, ".mlog.next")
+    }
+
+    /// A copy of the directory, to recover in more than one way.
+    fn copy(&self, name: &str) -> Self {
+        let dir = temp_dir(name);
+        for entry in std::fs::read_dir(&self.dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+            }
+        }
+        Self {
+            path: dir.join(self.path.file_name().unwrap()),
+            dir,
+            expected: self.expected.clone(),
+        }
+    }
+
+    fn open(&self) -> Result<LogStore, OpenError> {
+        LogStore::open_or_create(&self.path, StoreIncarnation::new(9), limits(), None, true)
+    }
+
+    /// Opens, checks the state, writes once more and checks the reopen.
+    fn recovers(&self, what: &str) {
+        let mut store = self.open().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(store.snapshot().unwrap(), self.expected, "{what}");
+        assert!(!self.next().exists(), "{what}: the rotation is completed");
+        let more = AdminCommand::CreateSession {
+            client_id: b"after-recovery".to_vec(),
+        };
+        store.admin(more).expect("a write after recovery");
+        let after = store.snapshot().unwrap();
+        drop(store);
+        let again = self
+            .open()
+            .unwrap_or_else(|e| panic!("{what}, again: {e:?}"));
+        assert_eq!(again.snapshot().unwrap(), after, "{what}, again");
+    }
+
+    /// The open is refused as corrupt and changes no file.
+    fn refused(&self, what: &str) {
+        let before = self.files();
+        let error = self.open().expect_err(what);
+        assert!(matches!(error, OpenError::Corrupt), "{what}: {error:?}");
+        assert_eq!(self.files(), before, "{what}: every file is kept");
+    }
+
+    /// The two segments, byte for byte. The checkpoint is opened by the
+    /// SQLite store, which writes to it on any open; it is not replaced.
+    fn files(&self) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        [self.wal(), self.next()]
+            .into_iter()
+            .map(|p| {
+                let bytes = std::fs::read(&p).ok();
+                (p, bytes)
+            })
+            .collect()
+    }
+}
+
+impl Drop for Crashed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Runs to a crash at `point`. An early point crashes in the first
+/// rotation, with frames in `.mlog` only. A late one crashes in the second
+/// attempt of a checkpoint whose first attempt failed, so that frames,
+/// an administrative one among them, were acknowledged in `.mlog.next`.
+/// `copies` are made by the hook when their point passes.
+fn crash_at(
+    point: StorePoint,
+    copies: impl FnOnce(&Path) -> Vec<(StorePoint, PathBuf, PathBuf)>,
+) -> Crashed {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("crash", &script);
+    script.lock().unwrap().copy_at = copies(&run.path);
+    let late = LATE.contains(&point);
+    if late {
+        let mut s = script.lock().unwrap();
+        s.fail.push(StorePoint::ImageWritten);
+        // The failed attempt passes `ImageWritten` once.
+        s.crash_at = Some((point, u32::from(point == StorePoint::ImageWritten)));
+    } else {
+        script.lock().unwrap().crash_at = Some((point, 0));
+    }
+    if late {
+        run.step_until(|r| r.next().exists());
+        let in_next = |r: &Run| logical_len(&r.next()) > HEADER + 3 * 200;
+        run.step_until(in_next);
+        assert_eq!(
+            header_of(&run.wal()).0,
+            FLAGS_SEALED,
+            "the fence while two segments exist"
+        );
+    }
+    let expected = run.step_until_crash();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+}
+
+/// A crash at every boundary of a rotation, then a recovery; and a second
+/// crash at every point of that recovery, then a recovery again. Each
+/// recovers every acknowledged operation and the one the crash stopped
+/// after its frame was synced, and nothing else.
+#[test]
+fn a_crash_at_every_rotation_boundary_and_again_during_recovery_recovers_the_acknowledged_state() {
+    let recovery_points = [None]
+        .into_iter()
+        .chain(RECOVERY.into_iter().map(Some))
+        .collect::<Vec<_>>();
+    for point in EARLY.into_iter().chain(LATE) {
+        let crashed = crash_at(point, |_| Vec::new());
+        for second in recovery_points.iter().copied() {
+            let copy = crashed.copy("second");
+            let what = format!("{point:?} then {second:?}");
+            if let Some(second) = second {
+                let script = Arc::new(Mutex::new(Script {
+                    crash_at: Some((second, 0)),
+                    ..Script::default()
+                }));
+                let opened = catch_unwind(AssertUnwindSafe(|| {
+                    LogStore::open_or_create_with_store_hook(
+                        &copy.path,
+                        StoreIncarnation::new(9),
+                        limits(),
+                        None,
+                        true,
+                        hook(&script),
+                    )
+                }));
+                match opened {
+                    Ok(store) => drop(store.unwrap_or_else(|e| panic!("{what}: {e:?}"))),
+                    Err(payload) => assert!(is_crash(payload.as_ref()), "{what}"),
+                }
+            }
+            copy.recovers(&what);
+        }
+    }
+}
+
+/// A power loss can undo a rename whose directory sync had not returned.
+/// Each such state recovers the same: `.mlog.next` lost before any frame
+/// was acknowledged in it; the checkpoint at `R1` lost (the one at `R0`
+/// back); the promotion lost (both segments back under their names).
+#[test]
+fn a_rename_undone_by_a_power_loss_recovers_the_acknowledged_state() {
+    let crashed = crash_at(StorePoint::NextRenamed, |_| Vec::new());
+    std::fs::remove_file(crashed.next()).expect("the name was not durable");
+    crashed.recovers("the new segment lost");
+
+    let crashed = crash_at(StorePoint::CheckpointRenamed, |path| {
+        vec![(
+            StorePoint::ImageWritten,
+            path.to_path_buf(),
+            suffixed(path, ".before"),
+        )]
+    });
+    std::fs::rename(suffixed(&crashed.path, ".before"), &crashed.path).unwrap();
+    assert!(crashed.next().exists());
+    crashed.recovers("the checkpoint at R1 lost");
+
+    let crashed = crash_at(StorePoint::PromotedRenamed, |path| {
+        vec![(
+            StorePoint::Promoting,
+            suffixed(path, ".mlog"),
+            suffixed(path, ".sealed"),
+        )]
+    });
+    std::fs::rename(crashed.wal(), crashed.next()).unwrap();
+    std::fs::rename(suffixed(&crashed.path, ".sealed"), crashed.wal()).unwrap();
+    assert_eq!(header_of(&crashed.wal()).0, FLAGS_SEALED);
+    crashed.recovers("the promotion lost");
+}
+
+/// Damage in each segment. With the checkpoint at `R0`: a torn tail of
+/// either segment is cut when the sealed one still reaches `R1`; a sealed
+/// segment that falls short of `R1`, or interior damage in either, is
+/// refused with every file kept. With the checkpoint at `R1` the body of
+/// the sealed segment is superseded.
+#[test]
+fn damage_in_each_segment_is_cut_at_a_torn_tail_and_refused_inside() {
+    let at_r0 = crash_at(StorePoint::ImageWritten, |_| Vec::new());
+    assert_eq!(header_of(&at_r0.wal()).0, FLAGS_SEALED);
+
+    let torn = at_r0.copy("torn-next");
+    let end = logical_len(&torn.next());
+    let mut file = OpenOptions::new().write(true).open(torn.next()).unwrap();
+    file.set_len(end).unwrap();
+    file.seek(SeekFrom::Start(end)).unwrap();
+    file.write_all(&[0, 0, 0, 80, 0, 1, 1, 0, 0, 0, 5]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    torn.recovers("a torn tail in the new segment");
+
+    let torn = at_r0.copy("torn-sealed");
+    let end = logical_len(&torn.wal());
+    let mut file = OpenOptions::new().write(true).open(torn.wal()).unwrap();
+    file.set_len(end).unwrap();
+    file.seek(SeekFrom::Start(end)).unwrap();
+    file.write_all(&[0, 0, 0, 80, 0, 1, 1, 0, 0, 0, 5]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    torn.recovers("a torn tail in the sealed segment");
+
+    let short = at_r0.copy("short-sealed");
+    let end = logical_len(&short.wal());
+    OpenOptions::new()
+        .write(true)
+        .open(short.wal())
+        .unwrap()
+        .set_len(end - 30)
+        .unwrap();
+    short.refused("a sealed segment that falls short of R1");
+
+    let damaged = at_r0.copy("damaged-sealed");
+    flip_byte(&damaged.wal(), HEADER + 8);
+    damaged.refused("interior damage in the sealed segment");
+
+    let damaged = at_r0.copy("damaged-next");
+    flip_byte(&damaged.next(), HEADER + 8);
+    damaged.refused("interior damage in the new segment");
+
+    let at_r1 = crash_at(StorePoint::Promoting, |_| Vec::new());
+    let superseded = at_r1.copy("superseded");
+    flip_byte(&superseded.wal(), HEADER + 8);
+    superseded.recovers("the sealed body superseded by the checkpoint at R1");
+    let damaged = at_r1.copy("damaged-next-r1");
+    flip_byte(&damaged.next(), HEADER + 8);
+    damaged.refused("interior damage in the new segment at R1");
+}
+
+/// The header of `.mlog` before its seal and the seal written whole (flags
+/// and check together), each with a valid check.
+fn headers_around_the_seal(path: &Path) -> ([u8; 44], [u8; 44]) {
+    let raw = std::fs::read(path).expect("segment");
+    let with_flags = |flags: u16| {
+        let mut header: [u8; 44] = raw[..44].try_into().unwrap();
+        header[6..8].copy_from_slice(&flags.to_be_bytes());
+        let check = crc32c(&header[..40]);
+        header[40..44].copy_from_slice(&check.to_be_bytes());
+        header
+    };
+    (with_flags(FLAGS_KEYED), with_flags(FLAGS_SEALED))
+}
+
+/// Every header a torn write of the seal can leave over `before`: each byte
+/// that differs in `after` (the low byte of the flags, the bytes of the
+/// check) taken from either.
+fn torn_mixes(before: &[u8; 44], after: &[u8; 44]) -> Vec<[u8; 44]> {
+    let differing: Vec<usize> = (0..44).filter(|&i| before[i] != after[i]).collect();
+    (0..1u32 << differing.len())
+        .map(|mask| {
+            let mut mix = *before;
+            for (bit, &at) in differing.iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    mix[at] = after[at];
+                }
+            }
+            mix
+        })
+        .collect()
+}
+
+fn write_header(path: &Path, header: &[u8; 44]) {
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.write_all(header).unwrap();
+    file.sync_all().unwrap();
+}
+
+/// A power loss during the seal of `.mlog` leaves any mix of its header
+/// before and after. Alone (the crash before `.mlog.next` exists) and beside
+/// `.mlog.next` (a medium that lost the order of the two writes): a mix is
+/// read as a header when its check is that of either legal header, and the
+/// store then recovers every acknowledged frame; any other mix, and an
+/// unsealed `.mlog` beside `.mlog.next`, is refused with every file kept.
+/// No mix hides the acknowledged frames of the segment behind a check
+/// that fails.
+#[test]
+fn a_torn_seal_never_hides_the_acknowledged_frames_of_its_segment() {
+    let paired = crash_at(StorePoint::ImageWritten, |_| Vec::new());
+    let alone = crash_at(StorePoint::Sealing, |_| Vec::new());
+    assert!(!alone.next().exists());
+    for (crashed, with_next) in [(&paired, true), (&alone, false)] {
+        let (before, after) = headers_around_the_seal(&crashed.wal());
+        let mixes = torn_mixes(&before, &after);
+        assert!(mixes.len() >= 16, "{}", mixes.len());
+        let (mut recovered, mut refused) = (0, 0);
+        for mix in mixes {
+            let copy = crashed.copy("torn-seal");
+            write_header(&copy.wal(), &mix);
+            let what = format!(
+                "with .mlog.next {with_next}: flags {:02x}, check {:02x?}",
+                mix[7],
+                &mix[40..44]
+            );
+            let check_of_either = mix[40..44] == before[40..44] || mix[40..44] == after[40..44];
+            let sealed = u16::from_be_bytes([mix[6], mix[7]]) == FLAGS_SEALED;
+            if check_of_either && (sealed || !with_next) {
+                copy.recovers(&what);
+                recovered += 1;
+            } else {
+                copy.refused(&what);
+                refused += 1;
+            }
+        }
+        assert_eq!(recovered, if with_next { 2 } else { 4 });
+        assert!(refused > 0);
+    }
+}
+
+/// A frame whose sync is reported failed although its bytes reached the
+/// file, and whose cut fails too, lies past the end of the log. The next
+/// writing step is the explicit checkpoint: the rotation must not seal the
+/// segment with that frame in it, since recovery replays the sealed segment
+/// to `R1` exactly. While the cut cannot be made the rotation is refused,
+/// nothing sealed; once made, a crash before the checkpoint is installed
+/// recovers the acknowledged state, without the frame.
+#[test]
+fn a_frame_whose_sync_and_cut_failed_is_cut_before_the_seal() {
+    for refuse_first in [false, true] {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut run = Run::new("double-fault", &script);
+        for _ in 0..3 {
+            assert_eq!(run.step(), Ok(true));
+        }
+        script.lock().unwrap().fail = vec![StorePoint::FrameSynced, StorePoint::FrameCut];
+        assert_eq!(run.step(), Ok(false), "the sync and the cut fail");
+        assert!(script.lock().unwrap().fail.is_empty());
+        assert!(
+            logical_len(&run.wal()) > run.world.store.wal_len(),
+            "the frame lies past the end of the log"
+        );
+
+        if refuse_first {
+            script.lock().unwrap().fail = vec![StorePoint::FrameCut];
+            assert!(
+                run.world.store.compact().is_err(),
+                "no rotation while the cut cannot be made"
+            );
+            assert!(!run.next().exists());
+            assert_eq!(header_of(&run.wal()).0, FLAGS_KEYED, "nothing sealed");
+            script.lock().unwrap().fail.clear();
+        }
+
+        script.lock().unwrap().crash_at = Some((StorePoint::ImageWritten, 0));
+        let crashed = catch_unwind(AssertUnwindSafe(|| run.world.store.compact()));
+        assert!(matches!(crashed, Err(ref p) if is_crash(p.as_ref())));
+        assert!(run.next().exists());
+        assert_eq!(header_of(&run.wal()).0, FLAGS_SEALED);
+        let expected = run.world.store.snapshot().unwrap();
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        Crashed {
+            dir,
+            path,
+            expected,
+        }
+        .recovers(&format!(
+            "a frame whose sync and cut failed, then a rotation (refused first: {refuse_first})"
+        ));
+    }
+}
+
+/// The file names in `dir` that hold `infix`.
+fn names_with(dir: &Path, infix: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(infix))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Temporary files a crash left (an image written and not installed, a
+/// new segment not renamed, a journal of an image), its own or another
+/// process's, are removed when the store is opened, under its lease: not
+/// while another process holds it. A name that is not exactly one of the
+/// store's temporary names, or that is not a regular file, is kept.
+#[test]
+fn temporary_files_left_by_a_crash_are_removed_at_open_under_the_lease() {
+    let crashed = crash_at(StorePoint::ImageWritten, |_| Vec::new());
+    let base = crashed
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let left = names_with(&crashed.dir, ".tmp");
+    assert!(
+        left.iter().any(|n| n.contains(".snapshot.")),
+        "the crash left its image: {left:?}"
+    );
+    let removed = [
+        format!("{base}.snapshot.1.2.tmp"),
+        format!("{base}.snapshot.1.3.tmp-journal"),
+        format!("{base}.mlog.rotate.77.0.tmp"),
+    ];
+    let kept = [
+        format!("{base}.snapshot.x.2.tmp"),
+        format!("{base}.snapshot.1.2.tmp.keep"),
+        format!("{base}.snapshot.1.2.3.tmp"),
+        format!("{base}.mlog.rotate.1.tmp"),
+        format!("{base}.mlog.next.rotate.1.2.tmp"),
+        format!("other-{base}.snapshot.1.2.tmp"),
+        "other.sqlite.snapshot.1.2.tmp".to_owned(),
+    ];
+    for name in removed.iter().chain(&kept) {
+        std::fs::write(crashed.dir.join(name), b"left").unwrap();
+    }
+    let a_directory = crashed.dir.join(format!("{base}.snapshot.5.5.tmp"));
+    std::fs::create_dir(&a_directory).unwrap();
+
+    crashed.recovers("with temporary files left");
+    let mut expected: Vec<String> = kept.to_vec();
+    expected.push(format!("{base}.snapshot.5.5.tmp"));
+    expected.sort();
+    assert_eq!(names_with(&crashed.dir, ".tmp"), expected);
+
+    let store = crashed.open().unwrap();
+    let late = crashed.dir.join(format!("{base}.snapshot.9.9.tmp"));
+    std::fs::write(&late, b"left").unwrap();
+    assert_eq!(second_process_opens(&crashed.path), "WriterAlive");
+    assert!(late.exists(), "nothing is removed without the lease");
+    drop(store);
+    drop(crashed.open().unwrap());
+    assert!(!late.exists());
+}
+
+/// A promotion reported done is verified: when `.mlog` does not name the
+/// file the store appends to after the rename (replaced from outside at
+/// that moment), the frames acknowledged since the checkpoint, and every
+/// later one, must not go to a file no name leads to. The store
+/// checkpoints its whole state and roots a fresh log there; a reopen
+/// gives back every acknowledged write.
+#[test]
+fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("promoted-elsewhere", &script);
+    script.lock().unwrap().replace_at = vec![(StorePoint::PromotedRenamed, run.wal())];
+    run.step_until(|_| {
+        script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&StorePoint::PromotedRenamed)
+    });
+    script.lock().unwrap().replace_at.clear();
+    // One write, before any later rotation would check the name again.
+    let rotations = run.world.store.checkpoint_stats().rotations;
+    assert_eq!(run.step(), Ok(true));
+    assert_eq!(run.world.store.checkpoint_stats().rotations, rotations);
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("a promotion whose name was replaced");
+}
+
+/// The log no longer named by `.mlog` when a rotation starts: the file
+/// removed, replaced by another, or its identity unreadable. The store
+/// repairs it instead of rotating: the whole state checkpointed at the
+/// current revision, a fresh log rooted there, nothing sealed; writes go
+/// on and a reopen gives back every acknowledged one.
+#[test]
+fn a_log_no_longer_named_is_repaired_when_a_rotation_starts() {
+    for case in ["removed", "replaced", "identity unreadable"] {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut run = Run::new("repair", &script);
+        for _ in 0..2 {
+            assert_eq!(run.step(), Ok(true));
+        }
+        match case {
+            "removed" => std::fs::remove_file(run.wal()).unwrap(),
+            "replaced" => {
+                let other = suffixed(&run.wal(), ".other");
+                std::fs::copy(run.wal(), &other).unwrap();
+                std::fs::rename(&other, run.wal()).unwrap();
+            }
+            _ => script.lock().unwrap().fail = vec![StorePoint::Identifying],
+        }
+        run.step_until(|r| r.wal().exists() && header_of(&r.wal()).1 > 0);
+        let seen = script.lock().unwrap().seen.clone();
+        assert!(seen.contains(&StorePoint::Identifying), "{case}");
+        assert!(!seen.contains(&StorePoint::Sealing), "{case}: no seal");
+        assert!(!run.next().exists(), "{case}");
+        for _ in 0..3 {
+            assert_eq!(run.step(), Ok(true), "{case}: writes go on");
+        }
+        let expected = run.world.store.snapshot().unwrap();
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        Crashed {
+            dir,
+            path,
+            expected,
+        }
+        .recovers(case);
+    }
+}
+
+/// A repair that fails writes the whole state each attempt: it is not
+/// attempted again on every write, but once the last failure is a second
+/// old. Writes are refused meanwhile, nothing acknowledged; then the
+/// repair completes and the store writes again.
+#[test]
+fn a_failing_repair_is_attempted_again_after_a_time_not_on_every_write() {
+    let script = Arc::new(Mutex::new(Script {
+        fail: vec![StorePoint::Identifying],
+        fail_while_broken: vec![StorePoint::ImageWritten],
+        broken: true,
+        ..Script::default()
+    }));
+    let mut run = Run::new("repair-backoff", &script);
+    run.step_until(|_| script.lock().unwrap().fail.is_empty());
+    let attempts = |s: &Arc<Mutex<Script>>| {
+        s.lock()
+            .unwrap()
+            .seen
+            .iter()
+            .filter(|p| **p == StorePoint::ImageWritten)
+            .count()
+    };
+    assert_eq!(attempts(&script), 1, "the repair failed once");
+    let held = run.world.store.snapshot().unwrap();
+    for _ in 0..5 {
+        assert_eq!(run.step(), Ok(false), "refused while the repair is due");
+    }
+    assert_eq!(attempts(&script), 1, "not attempted again on every write");
+    assert_eq!(run.world.store.snapshot().unwrap(), held);
+    script.lock().unwrap().broken = false;
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(
+        run.step(),
+        Ok(true),
+        "attempted again in time, then written"
+    );
+    assert_eq!(attempts(&script), 2);
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a failing repair");
+}
+
+/// What the binaries before the seal (`05f28734`) do with the header of a
+/// v2 `.mlog`, copied as the reference of an older binary: any v2 flags
+/// other than exactly `0x0001` are `UnsupportedLogFormat`, before the check
+/// of the whole header (`Corrupt`) and before any revision is compared.
+/// `Ok` is a header it reads and goes on with, ignoring `.mlog.next`.
+fn older_binary_reads(path: &Path) -> Result<(), OpenError> {
+    let header = std::fs::read(path).expect("segment");
+    if header.len() < 44 || &header[0..4] != b"MQLG" {
+        return Err(OpenError::Corrupt);
+    }
+    let version = u16::from_be_bytes([header[4], header[5]]);
+    let flags = u16::from_be_bytes([header[6], header[7]]);
+    if version == 2 {
+        if flags != 0x0001 {
+            return Err(OpenError::UnsupportedLogFormat);
+        }
+    } else if version != 1 || flags != 0 {
+        return Err(OpenError::Corrupt);
+    }
+    let stored = u32::from_be_bytes(header[40..44].try_into().unwrap());
+    if crc32c(&header[..40]) != stored {
+        return Err(OpenError::Corrupt);
+    }
+    Ok(())
+}
+
+/// An older binary refuses every directory in rotation: for the set a
+/// crash leaves at each rotation point, and again at each recovery point,
+/// the `.mlog` beside `.mlog.next` is refused by the older rule before it
+/// could omit the frames of `.mlog.next`. Once recovered, `.mlog` is read,
+/// or still refused while it is sealed alone.
+#[test]
+fn an_older_binary_refuses_every_directory_in_rotation() {
+    let (mut in_rotation, mut sealed_alone) = (0, 0);
+    for point in EARLY.into_iter().chain(LATE) {
+        let crashed = crash_at(point, |_| Vec::new());
+        let mut states = vec![crashed.copy("older")];
+        for second in RECOVERY {
+            let copy = crashed.copy("older-recovery");
+            let script = Arc::new(Mutex::new(Script {
+                crash_at: Some((second, 0)),
+                ..Script::default()
+            }));
+            if let Ok(store) = open_scripted(&copy.path, &script) {
+                drop(store);
+            }
+            states.push(copy);
+        }
+        for state in &states {
+            let read = older_binary_reads(&state.wal());
+            if state.next().exists() {
+                in_rotation += 1;
+                assert!(
+                    matches!(read, Err(OpenError::UnsupportedLogFormat)),
+                    "{point:?}: {read:?}"
+                );
+            }
+            state.recovers(&format!("{point:?}"));
+            // Recovered: no second segment. `.mlog` is read, or refused
+            // when it is still sealed alone (a crash before `.mlog.next`
+            // was named), until the next rotation.
+            match older_binary_reads(&state.wal()) {
+                Ok(()) => {}
+                Err(OpenError::UnsupportedLogFormat) => {
+                    sealed_alone += 1;
+                    assert_eq!(header_of(&state.wal()).0, FLAGS_SEALED);
+                }
+                Err(error) => panic!("{point:?}: {error:?}"),
+            }
+        }
+    }
+    assert!(in_rotation > 20, "{in_rotation}");
+    assert!(sealed_alone > 0);
+}
+
+/// A step of recovery that fails (its checkpoint's rename, a directory
+/// sync, the promotion) fails the open with every acknowledged frame kept:
+/// the next open recovers. With the checkpoint at `R0` and at `R1`.
+#[test]
+fn a_failed_step_of_recovery_fails_the_open_and_the_next_one_recovers() {
+    for (crash, at) in [
+        (StorePoint::ImageWritten, "R0"),
+        (StorePoint::Promoting, "R1"),
+    ] {
+        let crashed = crash_at(crash, |_| Vec::new());
+        for point in RECOVERY {
+            let copy = crashed.copy("recovery-fails");
+            let script = Arc::new(Mutex::new(Script {
+                fail: vec![point],
+                ..Script::default()
+            }));
+            let opened = open_scripted(&copy.path, &script);
+            let passed = script.lock().unwrap().fail.is_empty();
+            match opened {
+                Ok(store) => {
+                    assert!(!passed, "{at} {point:?}: a failed step opened");
+                    drop(store);
+                }
+                Err(error) => assert!(passed && error.is_some(), "{at} {point:?}: {error:?}"),
+            }
+            copy.recovers(&format!("{at}, {point:?} failed"));
+        }
+    }
+}
+
+/// A second process that opens the store while recovery runs finds the
+/// writer alive at every recovery point, the checkpoint save included.
+#[test]
+fn a_second_process_cannot_open_the_store_during_recovery() {
+    let crashed = crash_at(StorePoint::ImageWritten, |_| Vec::new());
+    let script = Arc::new(Mutex::new(Script {
+        probe_at: RECOVERY
+            .into_iter()
+            .map(|p| (p, crashed.path.clone()))
+            .collect(),
+        ..Script::default()
+    }));
+    let store = open_scripted(&crashed.path, &script).expect("recovered");
+    drop(store);
+    let probes = std::mem::take(&mut script.lock().unwrap().probes);
+    let probed: Vec<StorePoint> = probes.iter().map(|(p, _)| *p).collect();
+    assert_eq!(
+        probed,
+        vec![
+            StorePoint::RecoveryCheckpointing,
+            StorePoint::RecoveryImageWritten,
+            StorePoint::RecoveryCheckpointRenamed,
+            StorePoint::RecoveryPromoting,
+            StorePoint::RecoveryPromoted,
+        ]
+    );
+    for (point, answer) in probes {
+        assert_eq!(answer, "WriterAlive", "{point:?}");
+    }
+    crashed.recovers("after recovery probed by a second process");
+}
+
+/// A creator that found no store and is delayed before it takes the lease:
+/// meanwhile another process creates the store, acknowledges writes and
+/// closes it. The delayed creator must open that store, not create one
+/// over it.
+#[test]
+fn a_delayed_creator_opens_the_store_created_meanwhile() {
+    let dir = temp_dir("delayed-creator");
+    let path = dir.join("store.sqlite");
+    let created: Arc<Mutex<Option<DurableState>>> = Arc::new(Mutex::new(None));
+    let first = Arc::clone(&created);
+    let other = path.clone();
+    let hook: StoreHook = Box::new(move |point| {
+        if point == StorePoint::Creating && first.lock().unwrap().is_none() {
+            let mut store =
+                LogStore::open_or_create(&other, StoreIncarnation::new(9), limits(), None, false)
+                    .expect("the other process creates the store");
+            for n in 0..3 {
+                store
+                    .admin(AdminCommand::CreateSession {
+                        client_id: format!("first-{n}").into_bytes(),
+                    })
+                    .expect("acknowledged");
+            }
+            *first.lock().unwrap() = Some(store.snapshot().unwrap());
+        }
+        Ok(())
+    });
+    let store = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(10),
+        limits(),
+        None,
+        false,
+        hook,
+    )
+    .expect("the delayed creator opens");
+    let acknowledged = created.lock().unwrap().clone().expect("created meanwhile");
+    assert_eq!(store.snapshot().unwrap(), acknowledged);
+    drop(store);
+    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopen");
+    assert_eq!(again.snapshot().unwrap(), acknowledged);
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A directory sync after the promotion that keeps failing: the explicit
+/// checkpoint (the clean stop) must not report success, and a frame whose
+/// append completed the rotation at the cap must not be written while that
+/// sync is due. Once it succeeds, both complete and nothing is lost.
+#[test]
+fn a_failing_sync_after_the_promotion_is_reported_by_the_checkpoint_and_holds_the_frame_at_the_cap()
+{
+    let broken = || {
+        Arc::new(Mutex::new(Script {
+            fail_while_broken: vec![StorePoint::PromotedDirSync, StorePoint::DirectorySync],
+            ..Script::default()
+        }))
+    };
+
+    let script = broken();
+    let mut run = Run::new("promoted-sync-compact", &script);
+    run.step_until(|r| r.next().exists());
+    script.lock().unwrap().broken = true;
+    assert!(
+        run.world.store.compact().is_err(),
+        "a checkpoint whose promotion is not durable is not reported saved"
+    );
+    assert!(!run.next().exists(), "promoted, its sync due");
+    assert_eq!(run.step(), Ok(false), "no frame while the sync is due");
+    script.lock().unwrap().broken = false;
+    run.world.store.compact().expect("the sync succeeds");
+    assert_eq!(run.step(), Ok(true));
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a failing sync of the promotion at a checkpoint");
+
+    let script = broken();
+    let mut run = Run::new("promoted-sync-cap", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    script.lock().unwrap().broken = true;
+    let opener = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        open.send(()).unwrap();
+    });
+    let mut at_cap = None;
+    for _ in 0..64 {
+        let committed = run.step();
+        if run.world.store.checkpoint_stats().cap_waits > 0 {
+            at_cap = Some(committed);
+            break;
+        }
+        assert_eq!(committed, Ok(true), "below the cap");
+    }
+    opener.join().unwrap();
+    assert_eq!(
+        at_cap,
+        Some(Ok(false)),
+        "the frame that completed the rotation waits for its sync"
+    );
+    assert!(!run.next().exists());
+    script.lock().unwrap().broken = false;
+    assert_eq!(run.step(), Ok(true));
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a failing sync of the promotion at the cap");
+}
+
+/// A set of files no step of the store leaves is refused, and kept.
+#[test]
+fn an_unexplained_file_set_is_refused_and_kept() {
+    let at_r0 = crash_at(StorePoint::ImageWritten, |_| Vec::new());
+
+    let missing = at_r0.copy("sealed-missing");
+    std::fs::remove_file(missing.wal()).unwrap();
+    missing.refused("the new segment without the sealed one");
+
+    let unsealed = at_r0.copy("unsealed");
+    rewrite_header(&unsealed.wal(), |h| {
+        h[6..8].copy_from_slice(&FLAGS_KEYED.to_be_bytes());
+    });
+    unsealed.refused("two segments, the first not sealed");
+
+    let sealed_next = at_r0.copy("sealed-next");
+    rewrite_header(&sealed_next.next(), |h| {
+        h[6..8].copy_from_slice(&FLAGS_SEALED.to_be_bytes());
+    });
+    sealed_next.refused("a sealed new segment");
+
+    let same_base = at_r0.copy("same-base");
+    let (_, sealed_base) = header_of(&same_base.wal());
+    rewrite_header(&same_base.next(), |h| {
+        h[16..24].copy_from_slice(&sealed_base.to_be_bytes());
+    });
+    same_base.refused("a new segment that does not follow the sealed one");
+
+    let other = at_r0.copy("other-incarnation");
+    rewrite_header(&other.next(), |h| {
+        h[8..16].copy_from_slice(&77u64.to_be_bytes());
+    });
+    other.refused("a new segment of another incarnation");
+
+    let beyond = at_r0.copy("beyond");
+    let (_, next_base) = header_of(&beyond.next());
+    rewrite_header(&beyond.next(), |h| {
+        h[16..24].copy_from_slice(&(next_base + 1).to_be_bytes());
+    });
+    beyond.refused("a sealed segment that cannot reach the new base");
+
+    #[cfg(unix)]
+    {
+        let linked = at_r0.copy("linked");
+        let target = linked.dir.join("elsewhere");
+        std::fs::rename(linked.next(), &target).unwrap();
+        std::os::unix::fs::symlink(&target, linked.next()).unwrap();
+        let error = linked.open().expect_err("a link");
+        assert!(matches!(error, OpenError::Corrupt), "{error:?}");
+    }
+
+    let no_checkpoint = at_r0.copy("no-checkpoint");
+    std::fs::remove_file(&no_checkpoint.path).unwrap();
+    let error = LogStore::open_or_create(
+        &no_checkpoint.path,
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        false,
+    )
+    .expect_err("segments without a checkpoint");
+    assert!(matches!(error, OpenError::Corrupt), "{error:?}");
+    assert!(no_checkpoint.next().exists() && no_checkpoint.wal().exists());
+    assert!(!no_checkpoint.path.exists(), "nothing is created over them");
+}
+
+/// A directory sync that fails after each of the three renames: no frame
+/// is acknowledged until it succeeds; then the store writes again, the
+/// rotation completes, and a reopen gives back what was acknowledged.
+#[test]
+fn a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_succeeds() {
+    for point in [
+        StorePoint::NextDirSync,
+        StorePoint::CheckpointDirSync,
+        StorePoint::PromotedDirSync,
+    ] {
+        let script = Arc::new(Mutex::new(Script {
+            fail_while_broken: vec![point, StorePoint::DirectorySync],
+            ..Script::default()
+        }));
+        let mut run = Run::new("dir-sync", &script);
+        run.step_until(|r| !r.next().exists() && r.world.store.wal_len() > THRESHOLD / 2);
+        script.lock().unwrap().broken = true;
+        // The step after which the sync fails is committed before it.
+        run.step_until(|_| script.lock().unwrap().seen.contains(&point));
+        let held = run.world.store.snapshot().unwrap();
+        for _ in 0..3 {
+            assert_eq!(run.step(), Ok(false), "{point:?}: held");
+        }
+        assert_eq!(run.world.store.snapshot().unwrap(), held, "{point:?}");
+        script.lock().unwrap().broken = false;
+        assert_eq!(run.step(), Ok(true), "{point:?}: released");
+        run.world.store.compact().expect("the rotation completes");
+        assert!(!run.next().exists(), "{point:?}");
+        let expected = run.world.store.snapshot().unwrap();
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        Crashed {
+            dir,
+            path,
+            expected,
+        }
+        .recovers(&format!("{point:?}"));
+    }
+}
+
+/// A rename reported failed is no proof it did not happen. Reported
+/// failed although it took effect, it is reconciled by the identity of the
+/// file and the rotation goes on; failed for real, the step is tried again
+/// later and nothing acknowledged is lost.
+#[test]
+fn a_rename_reported_failed_is_reconciled_by_the_identity_of_the_file() {
+    for point in [
+        StorePoint::NextRenamed,
+        StorePoint::CheckpointRenamed,
+        StorePoint::PromotedRenamed,
+        StorePoint::NextWritten,
+        StorePoint::ImageWritten,
+        StorePoint::Promoting,
+        StorePoint::Sealing,
+    ] {
+        let script = Arc::new(Mutex::new(Script {
+            fail: vec![point],
+            ..Script::default()
+        }));
+        let mut run = Run::new("rename", &script);
+        run.step_until(|_| script.lock().unwrap().fail.is_empty());
+        let after = run.world.store.snapshot().unwrap();
+        // The steps that follow are committed and the rotation completes.
+        run.step_until(|r| r.world.store.wal_len() > THRESHOLD / 4);
+        run.world.store.compact().expect("the rotation completes");
+        assert!(!run.next().exists(), "{point:?}");
+        assert_eq!(header_of(&run.wal()).0, FLAGS_KEYED, "{point:?}");
+        let expected = run.world.store.snapshot().unwrap();
+        assert_ne!(expected, after);
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        Crashed {
+            dir,
+            path,
+            expected,
+        }
+        .recovers(&format!("{point:?}"));
+    }
+}
+
+/// The explicit checkpoint leaves an empty log and no second segment; it
+/// does nothing to a log that holds nothing past its checkpoint.
+#[test]
+fn an_explicit_checkpoint_completes_the_rotation() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("explicit", &script);
+    for _ in 0..3 {
+        assert_eq!(run.step(), Ok(true));
+    }
+    run.world.store.compact().expect("checkpoint");
+    assert_eq!(run.world.store.wal_len(), HEADER);
+    assert!(!run.next().exists());
+    let seen = script.lock().unwrap().seen.len();
+    run.world.store.compact().expect("nothing to do");
+    assert_eq!(
+        script.lock().unwrap().seen.len(),
+        seen,
+        "no second rotation"
+    );
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after an explicit checkpoint");
+}
+
+/// Set in the environment of a child of this test binary: the store it
+/// tries to open, as a second process.
+const OPENER: &str = "MQTTIUMD_ROTATION_SECOND_OPENER";
+
+/// The second process: opens the store named by `OPENER` and prints how
+/// that went. Without `OPENER` (an ordinary run) it does nothing.
+#[test]
+fn second_process_opener() {
+    let Ok(path) = std::env::var(OPENER) else {
+        return;
+    };
+    let opened = LogStore::open_or_create(
+        Path::new(&path),
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        true,
+    );
+    match opened {
+        Ok(_) => println!("opener: opened"),
+        Err(error) => println!("opener: {error:?}"),
+    }
+}
+
+/// What a second process gets when it opens the store at `path` now.
+fn second_process_opens(path: &Path) -> String {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "second_process_opener",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OPENER, path)
+        .output()
+        .expect("the second process runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.split("opener: ").nth(1))
+        .unwrap_or("no answer")
+        .to_owned()
+}
+
+/// A gate that holds the checkpoint worker until it is opened.
+fn closed_gate() -> (ImageGate, std::sync::mpsc::Sender<()>) {
+    let (open, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    (
+        Arc::new(move || {
+            let _ = wait.lock().unwrap().recv();
+        }),
+        open,
+    )
+}
+
+/// The pause is gone: with the checkpoint I/O held by a barrier, writes go
+/// on committing into `.mlog.next`, a second process cannot open the store
+/// at any moment, and once the barrier opens the rotation completes and a
+/// reopen gives back every write.
+#[test]
+fn writes_commit_while_the_checkpoint_image_is_held() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("held", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    let in_next = logical_len(&run.next());
+    // Below the cap of `.mlog.next` (twice the threshold): past it the
+    // writer would wait for the worker, which is held.
+    for _ in 0..8 {
+        assert_eq!(run.step(), Ok(true), "a write while the image is held");
+    }
+    assert!(run.next().exists(), "the checkpoint is still held");
+    assert!(logical_len(&run.next()) > in_next + 8 * 200);
+    assert_eq!(run.world.store.checkpoint_stats().cap_waits, 0);
+    assert!(
+        !script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&StorePoint::ImageWritten),
+        "nothing installed while held"
+    );
+    assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    open.send(()).unwrap();
+    run.step_until(|r| !r.next().exists());
+    assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    assert_eq!(second_process_opens(&path), "opened");
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a held checkpoint");
+}
+
+/// A worker that panics is an attempt that failed: the writer keeps its
+/// state at `R1`, the lease stays held, the next attempt completes.
+#[test]
+fn a_panicking_worker_is_a_failed_attempt_and_the_next_one_completes() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("panic", &script);
+    let panics = Arc::new(AtomicU64::new(1));
+    let left = Arc::clone(&panics);
+    run.world.store.set_image_gate(Some(Arc::new(move || {
+        if left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            panic!("worker panic");
+        }
+    })));
+    run.step_until(|r| r.next().exists());
+    // The panic is harvested by a later write; writes go on meanwhile.
+    for _ in 0..5 {
+        assert_eq!(run.step(), Ok(true));
+    }
+    assert!(run.next().exists(), "the failed attempt is retried later");
+    assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    run.world
+        .store
+        .compact()
+        .expect("the next attempt completes");
+    assert!(!run.next().exists());
+    // One panic, then the attempts that completed this rotation and the
+    // one `compact` starts for the writes made since `R1`.
+    assert!(panics.load(Ordering::SeqCst) > u64::MAX / 2);
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a worker panic");
+}
+
+/// Dropping the store joins the worker, removes its image, installs
+/// nothing and leaves the pair recovery completes. The explicit checkpoint
+/// instead joins the worker and completes the rotation.
+#[test]
+fn drop_joins_the_worker_and_leaves_a_recoverable_pair() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("drop", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    for _ in 0..3 {
+        assert_eq!(run.step(), Ok(true));
+    }
+    let expected = run.world.store.snapshot().unwrap();
+    let opener = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        open.send(()).unwrap();
+    });
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    opener.join().unwrap();
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".snapshot."))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let crashed = Crashed {
+        dir,
+        path,
+        expected,
+    };
+    assert!(crashed.next().exists(), "nothing promoted on drop");
+    assert_eq!(header_of(&crashed.wal()).0, FLAGS_SEALED);
+    crashed.recovers("after a drop during the image");
+
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("compact-joins", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    open.send(()).unwrap();
+    run.world.store.compact().expect("joins and completes");
+    assert!(!run.next().exists());
+    assert_eq!(run.world.store.wal_len(), HEADER);
+}
+
+/// A panic of the writer inside a rotation step while the worker writes
+/// the image: the store dropped by the unwinding still joins the worker,
+/// removes its image and releases the lease, as a crash would leave it.
+#[test]
+fn a_writer_panic_with_a_worker_running_still_joins_it() {
+    let script = Arc::new(Mutex::new(Script {
+        crash_at: Some((StorePoint::WorkerStarted, 0)),
+        ..Script::default()
+    }));
+    let mut run = Run::new("writer-panic", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    let expected = run.step_until_crash();
+    let opener = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        open.send(()).unwrap();
+    });
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    let after_drop = second_process_opens(&path);
+    opener.join().unwrap();
+    assert_eq!(after_drop, "opened", "the lease is released on drop");
+    assert!(names_with(&dir, ".snapshot.").is_empty());
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a writer panic with a worker running");
+}
+
+/// `.mlog.next` grows to `2 × checkpoint_bytes` at most while the image is
+/// written: the frame past the cap waits for the worker (the backpressure
+/// of a checkpoint slower than the log), then the rotation completes and
+/// the frame is committed.
+#[test]
+fn a_frame_past_the_cap_waits_for_the_checkpoint() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("cap-wait", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    let opener = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        open.send(()).unwrap();
+    });
+    let started = std::time::Instant::now();
+    run.step_until(|r| r.world.store.checkpoint_stats().cap_waits > 0);
+    opener.join().unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+    let stats = run.world.store.checkpoint_stats();
+    assert_eq!((stats.cap_waits, stats.cap_refusals), (1, 0), "{stats:?}");
+    assert!(stats.cap_wait_us_max >= 100_000, "{stats:?}");
+    // The rotation completed at the cap; the promoted segment is past the
+    // threshold, so the write that followed started the next one.
+    assert_eq!(stats.rotations, 2, "{stats:?}");
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a wait at the cap");
+}
+
+/// A checkpoint that keeps failing does not let `.mlog.next` grow without
+/// bound: past the cap frames are refused, and the checkpoint is attempted
+/// again after a time, with no need for the log to grow. Once it succeeds
+/// the store writes again.
+#[test]
+fn a_failing_checkpoint_refuses_frames_past_the_cap_and_is_retried_in_time() {
+    let script = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![StorePoint::ImageWritten],
+        broken: true,
+        ..Script::default()
+    }));
+    let mut run = Run::new("cap-refuse", &script);
+    run.step_until(|r| r.next().exists());
+    let mut refused = false;
+    for _ in 0..64 {
+        if run.step() == Ok(false) {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "a frame past the cap is refused");
+    let held = run.world.store.snapshot().unwrap();
+    assert_eq!(run.step(), Ok(false));
+    assert_eq!(run.world.store.snapshot().unwrap(), held);
+    let stats = run.world.store.checkpoint_stats();
+    assert!(stats.cap_refusals >= 2 && stats.failures >= 1, "{stats:?}");
+
+    script.lock().unwrap().broken = false;
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(run.step(), Ok(true), "retried in time, then committed");
+    let stats = run.world.store.checkpoint_stats();
+    assert_eq!(stats.rotations, 2, "completed, then the next: {stats:?}");
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after refusals at the cap");
+}
+
+/// A failed checkpoint below the cap is attempted again after a time even
+/// when the log has not grown by the threshold.
+#[test]
+fn a_failed_checkpoint_is_retried_after_a_time_without_the_log_growing() {
+    let script = Arc::new(Mutex::new(Script {
+        fail: vec![StorePoint::ImageWritten],
+        ..Script::default()
+    }));
+    let mut run = Run::new("retry-time", &script);
+    run.step_until(|_| script.lock().unwrap().fail.is_empty());
+    assert!(run.next().exists());
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    for _ in 0..4 {
+        assert_eq!(run.step(), Ok(true));
+        if !run.next().exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        !run.next().exists(),
+        "retried without {THRESHOLD} more bytes"
+    );
+}

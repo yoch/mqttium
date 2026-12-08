@@ -7613,8 +7613,12 @@ mod tests {
     }
 
     /// A log store that stalls in a checkpoint it started by itself (its
-    /// image gone before the rename) is reported once, at Ops level, with
-    /// a reopen as the recovery, whatever the number of writer passes.
+    /// image, written by the checkpoint worker, gone before the rename) is
+    /// reported once, at Ops level, with a reopen as the recovery, whatever
+    /// the number of writer passes. The write that reaches the threshold
+    /// starts the rotation; a later write installs the image (at the latest
+    /// the one at the cap of the second segment, which waits for it) and
+    /// the store stalls there, no caller seeing the checkpoint's error.
     #[cfg(feature = "test-hooks")]
     #[test]
     fn a_stalled_log_store_is_reported_once_with_reopen_as_the_recovery() {
@@ -7660,6 +7664,20 @@ mod tests {
                     client_id: b"stalls".to_vec(),
                 })
                 .is_ok()
+        );
+        let stalled =
+            |store: &StoreBackend| matches!(store, StoreBackend::Log(log) if log.is_stalled());
+        for n in 0..4u8 {
+            if stalled(&store) {
+                break;
+            }
+            let _ = store.admin(mqttiumd_store_api::AdminCommand::CreateSession {
+                client_id: vec![b'w', n],
+            });
+        }
+        assert!(
+            stalled(&store),
+            "a later write installed the image and stalled"
         );
         for _ in 0..3 {
             assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());

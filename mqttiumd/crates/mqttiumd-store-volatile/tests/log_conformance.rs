@@ -532,7 +532,15 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
     );
     let a1 = world.admission(1, 7, &[b'x'; 512], &[world.b]);
     assert!(world.store.apply(&a1).committed_now());
-    // Automatic compaction should have reset the WAL to header-only.
+    // The writes started the automatic checkpoint: its image is written off
+    // the writer, and a later write may already have completed it. The
+    // explicit checkpoint joins a running worker and completes the
+    // rotation, leaving the log header-only.
+    assert!(world.store.checkpoint_stats().rotations >= 1);
+    world
+        .store
+        .compact()
+        .expect("the automatic checkpoint completes");
     assert_eq!(world.store.wal_len(), V2_HEADER);
     let expected = world.store.snapshot().expect("snapshot");
     let target_b = world.b;
@@ -1929,6 +1937,20 @@ fn log_does_not_retry_a_failed_checkpoint_at_every_commit() {
     while world.store.wal_len() < THRESHOLD {
         admit(&mut world);
     }
+    // The image is written by the checkpoint worker and its failure is
+    // collected by a later commit (at the latest the one at the cap of the
+    // second segment): the way stays blocked until the failure is counted,
+    // or the worker could find it free and succeed.
+    for _ in 0..32 {
+        if world.store.checkpoint_stats().failures > 0 {
+            break;
+        }
+        admit(&mut world);
+    }
+    assert!(
+        world.store.checkpoint_stats().failures > 0,
+        "the checkpoint failed"
+    );
     let at_failure = world.store.wal_len();
 
     std::fs::remove_dir(&path).expect("the way is free again");

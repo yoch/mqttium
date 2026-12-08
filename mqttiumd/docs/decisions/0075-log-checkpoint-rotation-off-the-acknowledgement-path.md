@@ -1,0 +1,411 @@
+# 0075 — The `log` store checkpoints off the acknowledgement path: a sealed segment, `.mlog.next`, promotion by rename
+
+Status: **Proposed** (6 December 2026). Applies to `mqttiumd-store-volatile`
+(`log.rs`), `mqttiumd-store-sqlite` (`snapshot.rs`: the image is prepared
+apart from its installation) and `mqttiumd` (the events path may not take
+`<path>.mlog.next`).
+
+## Context
+
+In `--storage-mode log` the store appends each committed group to
+`<path>.mlog` and, once that file reaches the checkpoint threshold
+(128 MiB), saved the whole state to the SQLite checkpoint `<path>` inline
+on the writer thread (`LogStore::maybe_compact` → `compact` →
+`save_state_atomic` → `write_fresh_wal_atomic`). Nothing was acknowledged
+during that save, 13 to 19 ms on the reference machine: it is the PUBACK p99
+of the mode.
+
+Frames cannot simply keep going to the same `.mlog` while the checkpoint is
+written: once `<path>` holds revision `R1` and `.mlog` is based at `R0 < R1`,
+recovery treats `.mlog` as stale and replaces it.
+
+The store holds acknowledged data. The design below was reviewed before it
+was coded; the review kept its two segments and amended its failure
+protocol: an error of a helper that renames is no proof that the rename did
+not happen (`save_state_atomic` can fail in the directory sync that follows
+its rename; `write_fresh_wal_atomic` can fail after publishing its name).
+A second review of the implementation found that the first form of the
+seal (flags and check rewritten together) made the whole sealed segment
+depend on one sector write; this record describes the corrected form.
+
+## Decision
+
+### Files
+
+- `<path>`: the SQLite checkpoint, revision `C`. Unchanged format.
+- `<path>.mlog`: the log, v2 format unchanged, plus one header flag,
+  `SEALED = 0x0002` (beside `KEYED_FOOTERS = 0x0001`). The seal writes one
+  byte, the low byte of the flags (`0x01` → `0x03`); the header check is
+  left as computed with the flags before the seal. A reader accepts a v2
+  header whose check matches the header as written or the header with the
+  other of the two legal flags values, and takes the seal from the flags
+  byte.
+- `<path>.mlog.next`: present only during a rotation. An ordinary unsealed
+  v2 segment based at `R1`.
+- Temporary names, never needed across a restart: `<path>.snapshot.<pid>.<seq>.tmp`
+  (a checkpoint image; SQLite may leave its `-journal` beside it) and
+  `<path>.mlog.rotate.<pid>.<seq>.tmp` (a segment before its rename).
+
+### Rotation, on the writer
+
+At the threshold, when the revision has moved past the base of the log
+(`R1 > R0`, kept as an explicit guard; a cut is never inferred from a file
+length):
+
+1. Under the lease, check that `.mlog` still names the file appended to
+   (device and inode) and that `.mlog.next` does not exist. Otherwise: the
+   repair below (the identity differs or cannot be read), or a stall
+   (`.mlog.next` exists).
+2. If the cut of an uncommitted frame failed earlier (its sync was reported
+   failed, its bytes may be in the file, and the cut back failed too), cut
+   `.mlog` to the end of the log and `sync_all` it now; if that fails, the
+   rotation is refused and attempted again after as much log again. The
+   sealed segment must end at `R1` exactly for recovery. (A frame written
+   since then zero-fills those bytes first and clears the condition.)
+3. Take the state at `R1` (in memory; payloads are shared).
+4. Seal `.mlog`: write the low byte of its flags and `fdatasync`. A
+   one-byte write cannot be torn: after a power loss the header is the one
+   before or the sealed one, and both are read. A failed seal leaves either,
+   and the store keeps appending to `.mlog` (a sealed `.mlog` alone is an
+   ordinary log).
+5. Create `.mlog.next` based at `R1`: header written and `fsync`ed under a
+   temporary name, renamed, directory synced. The file is kept open, never
+   reopened by name. A rename error is reconciled by identity: the new name
+   holds the written file (it happened), or nothing while the temporary
+   name still holds it (it did not: back to `.mlog`), or anything else (an
+   unexplained state: the store writes nothing more until reopened).
+6. Every later frame goes to `.mlog.next`. A failed directory sync of its
+   name leaves a sync due: no frame is written, so none acknowledged, until
+   a sync succeeds. No frame is appended to `.mlog` again: recovery needs it
+   to end exactly at `R1`.
+
+### Checkpoint and promotion
+
+7. The image of the state at `R1` is written and `fsync`ed under a
+   temporary name (`prepare_state_image`), off the writer thread.
+8. On the writer: the image is renamed over `<path>` after the `-wal`/`-shm`
+   sidecars are removed, then the directory is synced. A rename error is
+   reconciled by identity as in 5; a failed directory sync leaves a sync
+   due.
+9. Promotion: once every due directory sync succeeded (so the checkpoint at
+   `R1` is durable before `.mlog` disappears), `.mlog.next` is renamed over
+   `.mlog` and the result is reconciled by identity whatever the rename
+   reported: `.mlog` names the file appended to and `.mlog.next` nothing
+   (done); `.mlog.next` still names it (not done, attempted again later);
+   the rename reported success and `.mlog` names another file, or no
+   identity can be read (the repair below, before any other frame is
+   written: the frames since `R1` may lie in a file no name leads to); the
+   rename reported failure and neither name holds the file (a stall). Then
+   the directory is synced; a failed sync leaves it due, and no frame is
+   written, so none acknowledged, until a sync succeeds: every frame from
+   then on relies on the durable name `.mlog`.
+
+A failed checkpoint keeps the state at `R1` and is attempted again after as
+much log again (bytes) or a time — see Backpressure. A previously synced
+frame is never undone by a failed checkpoint.
+
+### The worker and its lifetime
+
+- One worker thread per attempt writes the image of the state at `R1`
+  (`prepare_state_image`). It holds an `Arc` of the writer lease until it
+  exits and renames nothing: installation, promotion and every directory
+  sync stay on the writer.
+- The writer never blocks on the worker after a write: it looks at
+  `JoinHandle::is_finished` and joins only a finished worker. The worker
+  never waits on the writer, so a join always ends when the image write
+  does. A worker that panics is a failed attempt; the state at `R1`
+  (shared, `Arc<DurableState>`) is kept for the next one, and the
+  temporary files of the store are removed after the join (the image the
+  worker may have left among them).
+- `compact` (the explicit checkpoint, at shutdown) joins the worker,
+  installs, promotes and reports any error.
+- `Drop` joins a running worker, removes the image it returns and installs
+  nothing: it leaves the pair a crash would leave, which recovery completes.
+  The worker's share of the lease ends before the store's. A panic of the
+  writer thread inside a rotation step puts the rotation back before it
+  unwinds, so `Drop` still joins the worker. An image left by a crash, by a
+  panicked worker, or by a writer panic between the join and the
+  installation is removed at the next open, under the lease.
+- A worker whose image write hangs (a medium that does not answer) holds
+  `compact`, `Drop` and a frame waiting at the cap for as long as it hangs:
+  there is no time limit on the join. The writer's own frames would hang on
+  the same medium.
+
+### Backpressure and failure policy
+
+- `.mlog.next` may hold at most `2 × checkpoint_bytes`, checked before a
+  frame is appended (a frame that starts below the cap may cross it). At
+  the cap the writer completes the rotation first: it waits for a running
+  worker (the backpressure of a checkpoint slower than the log; that wait
+  can be as long as the former pause and is counted apart), or attempts a
+  failed checkpoint at once. While the cap holds and the last attempt
+  failed less than `CHECKPOINT_RETRY_AFTER` (1 s) ago, the frame is refused
+  as a failed write (`Commit` unknown for a command): nothing is
+  acknowledged that the store could not hold. The frame was provably not
+  written, but the store contract has no answer for that: the only cause
+  that says "nothing was written", `FailingMedium`, means a medium declared
+  failing, and every unknown cause is handled alike by the runtime (the
+  operation stays undecided until resolved). The refusal keeps `Commit`.
+- A failed checkpoint is attempted again once the log grew by the
+  threshold or one second passed, whichever comes first, at the next write.
+- A repair whose checkpoint failed is attempted again at the next write
+  once one second passed since it failed, not at every write: each attempt
+  writes the whole state. Frames are refused meanwhile. Once its checkpoint
+  is made, a failed replacement of the log alone (one small file) is
+  attempted again at the next write. The explicit checkpoint attempts
+  either at once.
+- Disk use during a rotation stays below the sealed segment, the cap and
+  one frame, one preallocation chunk (4 MiB) and one checkpoint image,
+  plus temporary files a crash or a panic left until the next open removes
+  them. The sealed segment is the threshold and one frame when the rotation
+  starts at its first attempt; a rotation that fails to start (no seal, or
+  `.mlog.next` not created) waits for as much log again, and `.mlog` grows
+  meanwhile as it did before this record, by the threshold per failed
+  start.
+- `LogStore::checkpoint_stats` counts and times, on the writer, rotations,
+  harvests (install and promotion), failures (of checkpoints and repairs),
+  waits and refusals at the cap; the runtime's `bench-stats` build reports
+  them in `BENCH_WRITER_STATS` under `log_checkpoint`.
+
+### Recovery (`open_or_create`, under the lease)
+
+Whether the store is created or opened is decided under the lease: the
+open looks for the checkpoint before it takes the lease, and looks again
+once it holds it. A store another process created, wrote to and released
+in between is opened as any existing store (its rotation, if it left one,
+recovered), never replaced by a fresh one.
+
+First, under the lease and before anything creates one, the temporary
+files of the store are removed: regular files whose name is exactly one of
+the temporary names above with decimal `pid` and `seq`. No name the store
+keeps across a restart (`<path>`, its `-wal`, `-shm` and `-journal`,
+`.mlog`, `.mlog.next`, `.writer-lock`) has that form, and a temporary file
+is needed only by the process that wrote it. A directory that cannot be
+listed does not stop the open.
+
+The whole file set is validated before a missing log is created or a stale
+one replaced. With `.mlog.next` present, `.mlog` must be a regular, sealed,
+v2 segment and `.mlog.next` a regular, unsealed v2 segment of the same
+incarnation as the checkpoint, with `R1 > R0`:
+
+| `C` | Action |
+| - | - |
+| `R0` | Replay `.mlog`; it must reach `R1` exactly (a torn tail is cut only if the complete prefix gets there). Replay `.mlog.next`. Save the checkpoint at `R1` (image synced, renamed, directory synced). Promote; sync. |
+| `R1` | The body of `.mlog` is superseded: only its header is checked, its frames are not read. Replay `.mlog.next`. Sync the directory (reading `R1` does not prove its rename durable). Promote; sync. |
+| other | `Corrupt`; neither segment is touched. |
+
+`.mlog.next` is replayed before any name changes, so interior damage in
+either segment is refused with both files kept. `.mlog.next` without a
+checkpoint, without `.mlog`, beside an unsealed `.mlog`, sealed itself, of
+another incarnation, not following `.mlog`, or not a regular file is refused
+as `Corrupt` and neither segment is touched (the SQLite open of the
+checkpoint writes to it, as on any open, and temporary files are removed).
+A crash or a failed directory sync at any step of recovery leaves a set
+recovery accepts again. A sealed `.mlog` alone (a rotation that stopped
+before its successor was named) is an ordinary log.
+
+The check does not detect a flipped seal bit, since both values are legal.
+It need not: a sealed `.mlog` alone is read as any log, and an unsealed
+`.mlog` beside `.mlog.next` or a sealed `.mlog.next` is refused, so the
+worst outcome is a refusal, never a frame omitted.
+
+The crash matrix of the review and the tests covering each row:
+`crates/mqttiumd-store-volatile/tests/log_rotation.rs`.
+
+### With the open's syncs and the stall of record 0055
+
+The rotation keeps every guarantee record 0055 gives the in-place
+checkpoint it replaces:
+
+- An open syncs a log it keeps (`sync_data`, or `sync_all` after a cut)
+  before any recovered outcome is exposed, then the directory; recovery
+  does the same for `.mlog.next`: it is cut to its valid end and synced
+  before any name changes.
+- An open that replaces a log a checkpoint made stale syncs the directory
+  first; in recovery, the directory sync before `.mlog.next` replaces the
+  sealed `.mlog` (checkpoint at `R1`) is that sync.
+- A failed directory sync leaves it owed: no frame is written and no step
+  that relies on a rename is taken until it succeeds.
+- A rename whose effect cannot be told (the image, `.mlog.next`, or a
+  promotion reported failed with neither name where the store left it)
+  stalls the store: every command is answered unknown with the cause
+  `Stalled`, an administrative write refused, until a reopen. The stall is
+  reported once (`LogStore::take_stall_notice`), whether it happened in an
+  explicit checkpoint or in one the store started by itself.
+- The SQLite sidecars are removed through the lease, as for any image.
+
+The instrumented points of the store are one set (`StorePoint`). A test
+that failed the directory sync after the in-place rename now fails the
+checkpoint's directory sync (`CheckpointDirSync`) and the sync owed before
+the promotion (`DirectorySync`); `CheckpointRenamed` now stands for a
+rename reported failed although it took effect.
+
+### Repair
+
+When `.mlog` no longer names the file appended to (removed or replaced
+from outside, or its identity cannot be read when a rotation starts or
+after a promotion reported done), the store stops writing, checkpoints the
+whole state at the current revision durably (directory synced), then
+replaces `.mlog` with a fresh log rooted there (`write_fresh_wal_atomic`,
+retried whole: the revision does not move meanwhile). This is the former
+inline compaction, kept only for that case, and paced as above when it
+fails. Frames acknowledged into the unnamed file between the change of the
+name and the repair are not reachable by name until the repair completes:
+a crash in that window loses them, as it did before this record.
+
+### Systems without file identities
+
+`file_id` (device and inode) exists only on Unix. Elsewhere the identity of
+the log is never known, so every rotation finds it unproven and takes the
+repair: the whole state is checkpointed inline on the writer, the pause this
+record removes on Unix. Promotion is then never reached. The broker is
+built and tested on Linux only.
+
+### Format fence and downgrade
+
+An older binary ignores `.mlog.next`: on a directory in rotation it would
+either replay `.mlog` to `R1` and append there (`C = R0`), or replace
+`.mlog` as stale (`C = R1`), and in both cases silently omit the
+acknowledged frames of `.mlog.next`.
+
+The fence is the `SEALED` flag, set and synced on `.mlog` before
+`.mlog.next` gets its name. In the binaries before this record,
+`LogStore::open_or_create` reads the 24-byte prefix of `.mlog` and calls
+`decode_wal_header` before it compares the base revision with the
+checkpoint; for version 2, any flags other than exactly `0x0001` return
+`OpenError::UnsupportedLogFormat` (read at `log.rs:487`, before the
+comparison at `log.rs:506`, in `824f53a9`), whatever the check; the
+runtime's `database_open_error` reports it as a read failure of the open
+phase and the broker does not start. A binary older than the v2 log refuses
+any non-zero flags as `Corrupt`. So an older binary refuses to open a
+directory in rotation, and writes nothing to it.
+
+What an older binary does with each header the seal can leave: the header
+before the seal, it reads (that header is never beside `.mlog.next`: the
+seal is synced before `.mlog.next` is created); the sealed header, it
+refuses (`UnsupportedLogFormat`). A header sealed whole by the first form of
+this change and torn by a power loss: flags `0x0003` with any check, refused
+(`UnsupportedLogFormat`); flags `0x0001` with any check but the one before
+the seal, refused (`Corrupt`). The unit test
+`every_torn_mix_of_the_seal_reads_as_a_header_or_is_refused` runs the older
+rule, copied as a reference, on every mix, and
+`an_older_binary_refuses_every_directory_in_rotation` runs it on the `.mlog`
+of every directory a crash at a rotation or recovery point leaves.
+
+Downgrade statement: after a clean stop (`compact` at shutdown completes the
+rotation and reports an error unless every rename it made is durable) or
+once a rotation is promoted, `.mlog` is unsealed and an older binary opens
+the directory in `log` mode. While a rotation is in progress, or after a
+crash during one, start the new binary once (recovery completes the rotation),
+stop it cleanly, then downgrade. A sealed `.mlog` alone also refuses an older
+binary until the next rotation. The fence covers only readers of `.mlog`:
+the `sqlite` storage mode and the offline policy maintenance
+(`policy_transition.rs`) open the SQLite checkpoint without reading `.mlog`
+or `.mlog.next`, of any binary, so they require a durably completed log
+checkpoint (a clean stop whose checkpoint reported success) before they are
+pointed at a `log` directory. A reader of v1 logs only cannot open a v2 log
+at all.
+
+The fence no longer relies on the medium writing a sector whole: the seal
+is one byte. The log's torn-tail rules still assume `SECTOR_BYTES` for
+frames.
+
+## Consequences
+
+- The writer pauses for the rotation only (a one-byte header write and
+  sync, a new file with one sync and one directory sync), then for a rename
+  and a directory sync at installation and at promotion. The image is
+  written off the writer.
+- Not measured yet: the PUBACK p99 and the writer's checkpoint statistics
+  of the mode, before and after, are to be measured with the campaign
+  script of the change (`log` mode, a small checkpoint threshold) once the
+  change is integrated. This record makes no latency claim until then.
+- The bytes of log not superseded by a checkpoint are those of both
+  segments; `LogStore::wal_len` reports their sum.
+- `compact` (shutdown, tests) completes a rotation in progress (and a
+  repair due), then rotates again if anything was committed since the base:
+  same result as before, an empty `.mlog` rooted at the checkpoint.
+- Directory sync failures and ambiguous renames hold acknowledgements, never
+  lose one; an unexplained set stops writes until a reopen validates it. A
+  frame whose append completes the rotation at the cap settles the
+  directory sync of the promotion before it is written; the explicit
+  checkpoint fails while that sync is due.
+- The names of the store must stay in one stable directory, changed by no
+  one else while the store is open: identities (device, inode) detect a
+  name replaced, but the image of a checkpoint is handed over by its
+  pathname, so a replacement of that temporary name between its write and
+  its installation is not detected (see "Not yet done").
+
+## Alternatives weighed
+
+- Keep the inline checkpoint: no new file state, but the pause is the p99
+  of the mode.
+- Keep appending to `.mlog` while the checkpoint is written: recovery
+  discards a log based behind the checkpoint; telling the frames past `R1`
+  apart would need a cut inferred from a file length, which this record
+  refuses.
+- Two segments without a fence (the first design: no format change): an
+  older binary would silently omit the frames of `.mlog.next`.
+- A fence elsewhere: a separate marker file is ignored by an older binary;
+  a marker in the checkpoint would change the SQLite schema, shared with
+  the `sqlite` mode. The header flag is what an older binary checks before
+  it compares revisions.
+- The seal written whole (flags and check): one torn sector write hides
+  the whole segment. Accepting the check of either flags value alone still
+  leaves mixes with a partial check unreadable; the one-byte seal leaves
+  none, and the reader keeps accepting a header sealed whole.
+
+## Deliberately not done
+
+- Preallocation (`ensure_preallocated`, zero-fill and `sync_all` up to
+  4 MiB at a time) is unchanged; whether a residual tail remains after the
+  checkpoint pause is gone is for the measurement to say.
+- No change to the frame or header format beyond the flag, nor to the
+  SQLite schema.
+- No offline tool to unseal a directory for an older binary.
+- With no traffic at all, a failed checkpoint or repair waits for the next
+  write: the store has no timer of its own and the runtime writer does not
+  poll it. Nothing acknowledged is at risk meanwhile; `.mlog.next` is
+  durable.
+- No time limit on joining a worker whose image write hangs.
+
+## Not yet done (from the second review of the implementation)
+
+- Both names are not yet verified against pinned descriptors before each
+  transition (a hard link from `.mlog` to `.mlog.next` makes the promotion's
+  rename succeed without removing the source name: the store then finds
+  `.mlog.next` still naming its file and attempts the promotion again, it
+  does not lose a frame), and the checkpoint image is not pinned by
+  identity between its write and its installation.
+- At the cap the writer joins a running worker without a time bound: a
+  stalled image write holds the sole writer (resolution and shutdown
+  included). A bounded refusal path and a separate shutdown policy are not
+  implemented, nor a "next attempt due" instant for the runtime writer to
+  wait on, so an idle store neither retries a failed checkpoint nor
+  harvests a finished image until the next write or explicit checkpoint.
+
+## Tests and their limits
+
+`tests/log_rotation.rs` and the unit tests of `log.rs` cover: a crash at
+every rotation boundary and again at every recovery point (including
+inside recovery's checkpoint save, between its image and its rename and
+between its rename and its directory sync); a rename undone by a power loss;
+damage in each segment; unexplained file sets; a failed directory sync after
+each rename, and in recovery; renames reported failed; every torn mix of the
+seal, alone and beside `.mlog.next`, and the older binary's rule on each; a
+frame whose sync and cut failed before a rotation; temporary files left by a
+crash; a promotion whose name was replaced; the repair (log removed,
+replaced, identity unreadable) and its pacing; a second process during the
+held checkpoint and during recovery; a creator delayed before the lease
+while another process creates the store; a persistently failing directory
+sync after the promotion, at the explicit checkpoint and at the cap; a worker panic; a writer panic with a
+running worker; the cap.
+
+A crash in these tests is a panic at an instrumented point followed by the
+drop of the store, in the same process; a failed step is an error the hook
+returns in place of the call (the call itself is not made, or its result is
+reported failed). The states a power loss leaves are built by editing the
+files (a lost rename, a torn header, a torn tail). No test kills a process
+or cuts the power of a real medium, so what a medium does with an
+interrupted write is assumed (any subset of the bytes written, a byte
+written whole), not observed.
