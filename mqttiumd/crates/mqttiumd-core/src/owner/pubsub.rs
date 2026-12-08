@@ -4584,6 +4584,11 @@ impl Owner {
                         })?;
                     }
                     self.route_revision = Some(revision);
+                    // A route removed or replaced may bring a Will
+                    // deferred for its fan-out within the limit.
+                    if replaces {
+                        self.will_routes_removed();
+                    }
                     if let Some(generation) = self.connection_of(control.session) {
                         self.pubsub.connections.clear_known_through(generation);
                     }
