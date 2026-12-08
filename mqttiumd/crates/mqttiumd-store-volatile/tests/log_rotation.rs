@@ -206,6 +206,9 @@ struct Run {
     path: PathBuf,
     world: World<LogStore>,
     sequence: u64,
+    /// The checkpoint threshold of the store; `.mlog.next` holds at most
+    /// twice that before a frame waits for the checkpoint.
+    checkpoint_bytes: u64,
 }
 
 impl Run {
@@ -226,6 +229,7 @@ impl Run {
             path,
             world,
             sequence: 0,
+            checkpoint_bytes: start + THRESHOLD,
         }
     }
 
@@ -263,6 +267,33 @@ impl Run {
             Err(payload) if is_crash(payload.as_ref()) => Err(()),
             Err(payload) => std::panic::resume_unwind(payload),
         }
+    }
+
+    /// One step while this thread holds the image worker at a closed gate
+    /// (`open` opens it). Below the cap of `.mlog.next` nothing waits for
+    /// that worker; at the cap the writer, this thread, would join it while
+    /// it waits for this thread: a step that could reach the cap opens the
+    /// gate first and fails, naming how close it came. `frame` is the
+    /// largest frame seen so far, updated.
+    fn step_held(
+        &mut self,
+        open: &std::sync::mpsc::Sender<()>,
+        frame: &mut u64,
+    ) -> Result<bool, ()> {
+        let before = logical_len(&self.next());
+        let cap = 2 * self.checkpoint_bytes;
+        if before + 2 * *frame > cap {
+            let _ = open.send(());
+            panic!(
+                "step {}: `.mlog.next` at {before} with frames up to {frame} comes within a frame of its cap {cap}; `.mlog` {} {:?}",
+                self.sequence + 1,
+                logical_len(&self.wal()),
+                self.world.store.checkpoint_stats()
+            );
+        }
+        let committed = self.step();
+        *frame = (*frame).max(logical_len(&self.next()).saturating_sub(before));
+        committed
     }
 
     /// Steps until `until` holds after a committed step; panics if more
@@ -1443,8 +1474,13 @@ fn writes_commit_while_the_checkpoint_image_is_held() {
     let in_next = logical_len(&run.next());
     // Below the cap of `.mlog.next` (twice the threshold): past it the
     // writer would wait for the worker, which is held.
+    let mut frame = 0;
     for _ in 0..8 {
-        assert_eq!(run.step(), Ok(true), "a write while the image is held");
+        assert_eq!(
+            run.step_held(&open, &mut frame),
+            Ok(true),
+            "a write while the image is held"
+        );
     }
     assert!(run.next().exists(), "the checkpoint is still held");
     assert!(logical_len(&run.next()) > in_next + 8 * 200);
@@ -1526,8 +1562,9 @@ fn drop_joins_the_worker_and_leaves_a_recoverable_pair() {
     let (gate, open) = closed_gate();
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
+    let mut frame = 0;
     for _ in 0..3 {
-        assert_eq!(run.step(), Ok(true));
+        assert_eq!(run.step_held(&open, &mut frame), Ok(true));
     }
     let expected = run.world.store.snapshot().unwrap();
     let opener = std::thread::spawn(move || {
@@ -1719,8 +1756,9 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
     let segment_like = suffixed(&path, ".mlog.rotate.7.8.tmp");
     std::fs::write(&segment_like, b"someone else's").unwrap();
     let other_path = suffixed(&path, ".snapshot.3.4.tmp");
-    let mut other = LogStore::open_or_create(&other_path, StoreIncarnation::new(5), limits(), None, false)
-        .expect("another store at that name");
+    let mut other =
+        LogStore::open_or_create(&other_path, StoreIncarnation::new(5), limits(), None, false)
+            .expect("another store at that name");
     other
         .admin(AdminCommand::CreateSession {
             client_id: b"other".to_vec(),
@@ -1728,17 +1766,29 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
         .expect("acknowledged by the other store");
     let other_state = other.snapshot().unwrap();
     for require_existing in [false, true] {
-        let store =
-            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, require_existing)
-                .expect("the store opens");
+        let store = LogStore::open_or_create(
+            &path,
+            StoreIncarnation::new(9),
+            limits(),
+            None,
+            require_existing,
+        )
+        .expect("the store opens");
         drop(store);
-        assert_eq!(std::fs::read(&journal).ok().as_deref(), Some(&b"events of the broker"[..]));
-        assert_eq!(std::fs::read(&segment_like).ok().as_deref(), Some(&b"someone else's"[..]));
+        assert_eq!(
+            std::fs::read(&journal).ok().as_deref(),
+            Some(&b"events of the broker"[..])
+        );
+        assert_eq!(
+            std::fs::read(&segment_like).ok().as_deref(),
+            Some(&b"someone else's"[..])
+        );
         assert!(other_path.exists(), "the checkpoint of the other store");
     }
     drop(other);
-    let reopened = LogStore::open_or_create(&other_path, StoreIncarnation::new(5), limits(), None, true)
-        .expect("the other store reopens");
+    let reopened =
+        LogStore::open_or_create(&other_path, StoreIncarnation::new(5), limits(), None, true)
+            .expect("the other store reopens");
     assert_eq!(reopened.snapshot().unwrap(), other_state);
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1747,7 +1797,9 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
 /// The name of a single log found at open may not be durable: a fresh log
 /// renamed over a stale one whose directory sync failed, then a restart.
 /// No frame is acknowledged in it before the directory is synced under
-/// the lease, or a power loss restoring the stale name would lose it.
+/// the lease, or a power loss restoring the stale name would lose it. The
+/// open syncs the directory itself: while that sync fails it opens
+/// nothing, so no frame can be taken; once it succeeds, frames are.
 #[test]
 fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
     let script = Arc::new(Mutex::new(Script::default()));
@@ -1755,6 +1807,7 @@ fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
     for _ in 0..3 {
         assert_eq!(run.step(), Ok(true));
     }
+    let held = run.world.store.snapshot().unwrap();
     let Run {
         dir, path, world, ..
     } = run;
@@ -1764,18 +1817,25 @@ fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
         broken: true,
         ..Script::default()
     }));
-    let mut store = open_scripted(&path, &broken).expect("reopens");
-    let held = store.snapshot().unwrap();
     let more = AdminCommand::CreateSession {
         client_id: b"after-reopen".to_vec(),
     };
-    assert!(
-        store.admin(more.clone()).is_err(),
-        "no frame before the directory is synced"
-    );
-    assert_eq!(store.snapshot().unwrap(), held);
+    match open_scripted(&path, &broken) {
+        Ok(mut store) => {
+            assert!(
+                store.admin(more.clone()).is_err(),
+                "no frame before the directory is synced"
+            );
+            assert_eq!(store.snapshot().unwrap(), held);
+        }
+        Err(error) => assert!(error.is_some(), "no open while the directory sync fails"),
+    }
     broken.lock().unwrap().broken = false;
-    store.admin(more).expect("written once the directory is synced");
+    let mut store = open_scripted(&path, &broken).expect("reopens");
+    assert_eq!(store.snapshot().unwrap(), held);
+    store
+        .admin(more)
+        .expect("written once the directory is synced");
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1872,7 +1932,10 @@ fn a_checkpoint_whose_last_promotion_left_a_failing_repair_is_not_reported_done(
 #[test]
 fn a_single_bit_change_of_the_seal_never_lets_the_older_binary_omit_the_suffix() {
     let crashed = crash_at(StorePoint::Promoting, |_| Vec::new());
-    assert!(logical_len(&crashed.next()) > HEADER, "frames in the suffix");
+    assert!(
+        logical_len(&crashed.next()) > HEADER,
+        "frames in the suffix"
+    );
     for bit in 0..8 {
         let copy = crashed.copy("seal-bit");
         flip_bit(&copy.wal(), 7, bit);
@@ -1918,8 +1981,13 @@ fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
     let next = suffixed(&path, ".mlog.next");
     let hook: StoreHook = Box::new(move |point| {
         if point == StorePoint::Creating && first.lock().unwrap().is_none() {
+            // Room for the sessions that fill the log up to a rotation.
+            let room = Limits {
+                max_sessions: 1024,
+                ..limits()
+            };
             let mut store =
-                LogStore::open_or_create(&other, StoreIncarnation::new(9), limits(), None, false)
+                LogStore::open_or_create(&other, StoreIncarnation::new(9), room, None, false)
                     .expect("the other process creates the store");
             store.set_checkpoint_bytes(store.wal_len() + THRESHOLD);
             for n in 0..512 {
