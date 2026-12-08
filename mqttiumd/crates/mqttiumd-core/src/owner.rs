@@ -189,6 +189,41 @@ pub enum ExchangePhase {
     AnswerHeld,
 }
 
+/// The stored state of an inbound exchange, field for field
+/// ([`Owner::raw_exchange`]). Data only, for an external checker.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RawExchangeState {
+    AdmissionPending {
+        operation: OperationId,
+        phase: CommandPhase,
+        deadline: Option<DeadlineToken>,
+    },
+    AwaitPubrel,
+    ReleasePending {
+        operation: OperationId,
+        phase: CommandPhase,
+        deadline: Option<DeadlineToken>,
+    },
+    ReleaseRetry {
+        refused: OperationId,
+    },
+    AckPending,
+    AnswerHeld {
+        resent: bool,
+    },
+}
+
+/// An inbound exchange as the owner stores it ([`Owner::raw_exchange`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RawExchange {
+    pub exchange: ExchangeId,
+    pub state: RawExchangeState,
+    /// The consumed admission the exchange keeps, if any.
+    pub admission: Option<OperationId>,
+}
+
 /// The next value of each identity the owner issues, or `None` once the
 /// last one was drawn. They belong to the owner, not to its box.
 ///
@@ -2388,6 +2423,63 @@ impl Owner {
             SlotState::AckPending { .. } => return None,
         };
         Some((slot.exchange, phase))
+    }
+
+    /// The stored fields of the exchange the session holds under this Packet
+    /// Identifier, as they are: data for an external checker, with no
+    /// judgement. Unlike [`Self::exchange`] it keeps apart the states that
+    /// phase merges (a held answer sent again or not, a fenced release kept
+    /// for its reissue) and names the operation a pending state waits for.
+    /// The product does not read it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn raw_exchange(
+        &self,
+        session: SessionId,
+        packet_id: InboundPacketId,
+    ) -> Option<RawExchange> {
+        let slot = self.slots.get(self.slot_of(session, packet_id)?)?;
+        let state = match &slot.state {
+            SlotState::AdmissionPending(in_flight) => RawExchangeState::AdmissionPending {
+                operation: in_flight.operation,
+                phase: in_flight.phase,
+                deadline: in_flight.deadline(),
+            },
+            SlotState::AwaitPubrel => RawExchangeState::AwaitPubrel,
+            SlotState::ReleasePending(in_flight) => RawExchangeState::ReleasePending {
+                operation: in_flight.operation,
+                phase: in_flight.phase,
+                deadline: in_flight.deadline(),
+            },
+            SlotState::ReleaseRetry(refused) => RawExchangeState::ReleaseRetry {
+                refused: refused.operation,
+            },
+            SlotState::AckPending { .. } => RawExchangeState::AckPending,
+            SlotState::AnswerHeld { resent, .. } => RawExchangeState::AnswerHeld { resent: *resent },
+        };
+        Some(RawExchange {
+            exchange: slot.exchange,
+            state,
+            admission: slot.admission.as_ref().map(|admission| admission.operation),
+        })
+    }
+
+    /// The terminal phase the owner retains for an ended operation of an
+    /// inbound exchange, if it still retains it among its latest ended
+    /// operations. Data for an external checker; the product does not read
+    /// it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn raw_retained_terminal(&self, operation: OperationId) -> Option<CommandPhase> {
+        match self.finished_by_op.as_ref() {
+            Some(index) => index.get(&operation).map(|(item, _)| item.phase),
+            None => self
+                .finished
+                .iter()
+                .filter(|item| item.operation == operation)
+                .last()
+                .map(|item| item.phase),
+        }
     }
 
     /// Whether any inbound exchange currently has an answer held behind an
