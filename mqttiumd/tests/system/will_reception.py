@@ -534,6 +534,12 @@ async def takeover(binary, case):
     return first
 
 
+async def frozen_fanout_pressure(_binary, _case):
+    """Frozen by decision 0044: sized by 16 targets per publication; not played."""
+    return {'group': 'E-fanout-pressure',
+            **not_exercised('fanout-pressure', 'max_targets', 16, 1024, '0051')}
+
+
 async def fanout_pressure(binary, case):
     """Seventeen eligible sessions defer the complete Will; sixteen later progress."""
     broker = Broker(binary, case)
@@ -800,7 +806,7 @@ async def main_async(arguments):
                 write_json(case / 'result.json', value)
                 result['cases'].append(value)
         for group, action in (('triggers', triggers), ('responsibilities', shared_responsibilities),
-                              ('takeover', takeover), ('capacity', fanout_pressure), ('options', no_local)):
+                              ('takeover', takeover), ('capacity', frozen_fanout_pressure), ('options', no_local)):
             if group in groups:
                 case = arguments.output / group
                 value = await action(binary, case)
