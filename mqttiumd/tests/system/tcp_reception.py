@@ -215,7 +215,7 @@ def committed_admission_ids(events: list[dict]) -> frozenset[str]:
 def framing(binary: Path, case: Path) -> dict:
     broker = Broker(binary, case)
     try:
-        broker.ready()
+        ready = broker.ready()
         with Wire(broker.address, broker.observations, "fragmented") as wire:
             wire.connect("fragmented", session_present=False, stride=1)
             wire.exchange(7, stride=1, concat=True)
@@ -252,10 +252,14 @@ def framing(binary: Path, case: Path) -> dict:
         require(unsupported["details"]["code"] != malformed["details"]["code"],
                 "unsupported_not_distinguished_from_malformed")
         # A declared excessive size is refused without waiting for the body.
+        # The bound is the one the broker announces: 65536 bytes historically,
+        # 1 MiB + 64 KiB since 09632cd0 (decision 0051).
+        maximum = ready["details"]["max_packet_bytes"]
+        require(type(maximum) is int and 0 < maximum < 2**28 - 1, "packet_limit_not_announced")
         with Wire(broker.address, broker.observations, "oversized") as wire:
             wire.connect("invalid-client", session_present=False)
             before = committed_admission_ids(broker.events())
-            wire.send(b"\x34" + variable_integer(65537))
+            wire.send(b"\x34" + variable_integer(maximum + 1))
             expect_rejection(wire, timeout=1)
             require(committed_admission_ids(broker.events()) == before, "oversized_admitted")
         # Clean EOF after a partial body is a truncated packet, not clean EOF.
