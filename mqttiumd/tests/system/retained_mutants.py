@@ -35,6 +35,8 @@ class Control:
     expected_reason: str
     before: str
     after: str
+    # Further exact sites of the same planted defect, each replaced once.
+    more: tuple[tuple[str, str], ...] = ()
 
 
 # Since 6ff8893e a retained mutation is prepared against the cached inventory.
@@ -58,22 +60,39 @@ CLEAR_CANCEL = '''    // Mutation: clearing a retained topic wrongly cancels pri
     }
 ''' + CLEAR_SITE
 RELEASE_SITE = '''    conn.prepare_cached("DELETE FROM inbound WHERE session = ?1 AND packet_id = ?2")?'''
+# Since 6ff8893e a retained mutation is prepared against the cached inventory
+# and the installed row is staged in the member delta, so the mutated release
+# borrows the caches and its member delta mutably, as an admission does.
+RELEASE_SIGNATURE = '''    caches: &StoreCaches,
+    group_delta: &TxDelta,
+    member_delta: &TxDelta,
+    release: &ReleaseInbound,'''
+RELEASE_SIGNATURE_MUT = '''    caches: &mut StoreCaches,
+    group_delta: &TxDelta,
+    member_delta: &mut TxDelta,
+    release: &ReleaseInbound,'''
 RELEASE_REMUTATE = '''    // Mutation: an old PUBREL wrongly restores its original retained value.
-    let (topic, source, payload, length, references) = conn.prepare_cached(
-        "SELECT p.topic,p.source,p.payload,y.length,y.refs FROM publications p JOIN payloads y ON y.id=p.payload WHERE p.id=?1",
+    let (topic, source, qos, payload, length, references) = conn.prepare_cached(
+        "SELECT p.topic,p.source,p.qos,p.payload,y.length,y.refs FROM publications p JOIN payloads y ON y.id=p.payload WHERE p.id=?1",
     )?.query_row([publication.as_slice()], |row| Ok((
         reader::copy_blob(row, 0, meta.limits.max_topic_bytes)?,
-        reader::copy_blob(row, 1, 8)?, reader::copy_blob(row, 2, 32)?,
-        reader::copy_blob(row, 3, 8)?, reader::copy_blob(row, 4, 8)?,
+        reader::copy_blob(row, 1, 8)?, row.get::<_, i64>(2)?,
+        reader::copy_blob(row, 3, 32)?,
+        reader::copy_blob(row, 4, 8)?, reader::copy_blob(row, 5, 8)?,
     )))?;
-    retained::prepare_mutation(conn, meta, &topic, blob_u64(&length)?)?;
+    let length = blob_u64(&length)?;
+    retained::prepare_mutation(conn, meta, caches, group_delta, member_delta, &topic, length)?;
     let references = blob_u64(&references)?.checked_add(1).ok_or(Abort::Fault)?;
     conn.prepare_cached("UPDATE payloads SET refs=?2 WHERE id=?1")?
         .execute(params![payload, u64_blob(references).as_slice()])?;
     charge(meta, Accounts { references: References::new(1), ..Accounts::default() })?;
-    retained::install(conn, &topic,
+    let source = SessionId::new(blob_u64(&source)?);
+    let producer_client_id = session_client_cached(conn, caches, group_delta, source)?;
+    retained::install(conn, member_delta, &topic,
         PublicationId::from_be_slice(&publication).map_err(|_| Abort::Fault)?,
-        SessionId::new(blob_u64(&source)?), None)?;
+        source, code_qos(qos).map_err(|_| Abort::Fault)?,
+        PayloadId::from_be_slice(&payload).map_err(|_| Abort::Fault)?,
+        length, None, producer_client_id)?;
     conn.prepare_cached("DELETE FROM inbound WHERE session = ?1 AND packet_id = ?2")?'''
 # Since 09632cd0 the work read is two queries (first page, later pages) and
 # since 63ac1c51 their literals span source lines joined by Rust's `\`
@@ -101,7 +120,7 @@ CONTROLS = (
             CLEAR_SITE, CLEAR_CANCEL),
     Control('late-pubrel-remutates', SQLITE + 'lib.rs', 'mqttiumd-store-sqlite', ('--test', 'retained'),
             'retained_replacement_clear_and_replay_freeze', 'old_retained_operation_remutated',
-            RELEASE_SITE, RELEASE_REMUTATE),
+            RELEASE_SITE, RELEASE_REMUTATE, ((RELEASE_SIGNATURE, RELEASE_SIGNATURE_MUT),)),
     Control('retained-no-local-name-lost', SQLITE + 'retained.rs', 'mqttiumd-store-sqlite', ('--test', 'retained'),
             'quota_full_replacement_and_no_local_client_identity', 'no_local_forgot_producer_client_id',
             # The replay reads the cached inventory since 6ff8893e.
@@ -213,9 +232,11 @@ def main() -> int:
                     raise RuntimeError(f'{name}: the exact positive did not pass')
                 row['positive_binary'] = test_binary(positive.stdout, root)
                 original = path.read_text()
-                if original.count(control.before) != 1:
-                    raise RuntimeError(f'{name}: one exact mutation site required')
-                modified = original.replace(control.before, control.after)
+                modified = original
+                for before, after in ((control.before, control.after), *control.more):
+                    if original.count(before) != 1:
+                        raise RuntimeError(f'{name}: one exact mutation site required')
+                    modified = modified.replace(before, after)
                 patch = output / f'{name}.mutant'
                 patch.write_text(''.join(difflib.unified_diff(
                     original.splitlines(keepends=True), modified.splitlines(keepends=True),
