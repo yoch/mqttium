@@ -134,6 +134,8 @@ will_record core-negative-controls "$will_python" tools/check_will_core_mutants.
 "$will_python" tools/check_will_core_mutants.py "$will_out/core-mutants" --target-dir "$will_targets/core-mutants" >"$will_out/core-mutants.log" 2>&1
 will_record store-negative-controls "$will_python" tools/run_will_store_mutants.py "$will_out/store-mutants" --target-dir "$will_targets/store-mutants"
 "$will_python" tools/run_will_store_mutants.py "$will_out/store-mutants" --target-dir "$will_targets/store-mutants" >"$will_out/store-mutants.log" 2>&1
+# Frozen cases a raised quota leaves unplayed (decision 0044) are named and counted.
+"$will_python" tools/count_not_exercised.py "$will_out"
 "$will_python" - "$will_out" "$will_sha" "${#will_trace[@]}" <<'PY'
 from pathlib import Path
 import hashlib, json, sys
@@ -216,6 +218,7 @@ index={'format':'mqttiumd.will-system-reception-index','schema_version':1,'statu
                   'Process SIGKILL does not establish power-loss or storage fsync durability.',
                   'A local write receipt never establishes remote MQTT receipt; actual recipient and wire observations are separate.',
                   'The supported Will is non-retained QoS1, delay0, no other Will properties.']}
+index['not_exercised'] = json.loads((out / 'not-exercised.json').read_text())
 (out/'index.json').write_text(json.dumps(index,indent=2,sort_keys=True)+'\n')
 files=sorted(path for path in out.rglob('*') if path.is_file())
 (out/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out)}\n' for path in files))
