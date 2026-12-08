@@ -175,7 +175,7 @@ impl Runtime<'_> {
             tick,
         );
         #[cfg(any(test, feature = "test-hooks"))]
-        self.check_wait_bound(now, bound);
+        self.check_wait_bound(now, bound, scalar);
         bound
     }
 
@@ -186,9 +186,12 @@ impl Runtime<'_> {
     /// as the wait read them, is the same instant (an instant at or before
     /// `now` counts as `now`, `None` as never). Later, a deadline would be
     /// slept past (a missed write of a source); earlier, a pass would find
-    /// nothing due.
+    /// nothing due. The scalar obligations' part the wait read,
+    /// `kept_scalar`, is also compared on its own with the same part
+    /// computed again: an earlier source (the tick, a core timer) would
+    /// hide it from the whole bound.
     #[cfg(any(test, feature = "test-hooks"))]
-    fn check_wait_bound(&self, now: Instant, bound: Option<Instant>) {
+    fn check_wait_bound(&self, now: Instant, bound: Option<Instant>, kept_scalar: Option<Instant>) {
         let store = super::scalar_deadlines::store_read();
         let (sessions, tick) = LIVE_READS
             .with(std::cell::Cell::take)
@@ -244,6 +247,13 @@ impl Runtime<'_> {
             "the stored wait bound is early: it ends in {:?}, the sources give {:?}; kept {:?}",
             from_now(bound),
             from_now(exact),
+            self.wait_bound.get(),
+        );
+        assert!(
+            at(kept_scalar) == at(scalar),
+            "the stored scalar bound ends in {:?}, the obligations give {:?}; kept {:?}",
+            from_now(kept_scalar),
+            from_now(scalar),
             self.wait_bound.get(),
         );
     }

@@ -7423,6 +7423,7 @@ impl Runtime<'_> {
             p.max_packet = connect.max_packet_size;
             p.receive_maximum = connect.receive_maximum;
             p.last_packet_ns = now_ns;
+            self.peer_deadlines.touch(generation);
             self.peer_deadlines
                 .arm(generation, p, self.started, self.credit_progress);
         }
@@ -8113,6 +8114,7 @@ impl Runtime<'_> {
         if p.keep_alive != 0 && p.io.last_heard().is_none() {
             p.last_packet_ns =
                 u64::try_from(crate::mono::since(started).as_nanos()).unwrap_or(u64::MAX);
+            self.peer_deadlines.touch(generation);
         }
         match decoded {
             Packet::TimedPublish { .. } => Err(Failure::plain("timed_publish_not_anchored")),
@@ -8521,6 +8523,7 @@ impl Runtime<'_> {
         let mut starved_offset: Option<usize> = None;
         let result = (|| -> Result<(), Failure> {
             for (peer_offset, &generation) in keys.iter().enumerate() {
+                self.peer_deadlines.touch(generation);
                 let (
                     active,
                     needs_deadline_check,
