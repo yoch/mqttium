@@ -1160,6 +1160,22 @@ impl Loop {
         self.next_epoch = next;
     }
 
+    /// A task of `run_ready` ended (`code`): it publishes terminal facts
+    /// (an input), its armed deadline (`reported`) is no longer counted,
+    /// and its slot is retired and freed.
+    #[cold]
+    #[inline(never)]
+    fn end_task(&mut self, slot: usize, reported: bool, code: &'static str) {
+        note_read(1);
+        if reported {
+            self.armed -= 1;
+        }
+        if let Some(entry) = self.slots[slot].take() {
+            retire(&self.poll, entry, code);
+        }
+        self.free.push(slot);
+    }
+
     fn has_runnable(&mut self) -> bool {
         Self::prune_due_front(&mut self.due, &self.slots);
         Self::prune_front(&mut self.ready, &mut self.slots);
@@ -1405,20 +1421,12 @@ impl Loop {
                 }
             }
             if let Some(code) = ended {
-                // A task that ended publishes terminal facts: an input.
-                note_read(1);
-                if reported.is_some() {
-                    self.armed -= 1;
-                }
                 if let Some(hold) = core_hold.take() {
                     drop(hold);
                     #[cfg(test)]
                     commit_deferred_runs(&mut deferred_runs);
                 }
-                if let Some(entry) = self.slots[slot].take() {
-                    retire(&self.poll, entry, code);
-                }
-                self.free.push(slot);
+                self.end_task(slot, reported.is_some(), code);
                 continue;
             }
             if yielded {
