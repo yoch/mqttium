@@ -20,7 +20,8 @@ import time
 from pubsub_probe import PubsubWire, Publication, durable, session_key
 from pubsub_reception import (Client as PreviousClient, accounts_consistent,
                               delivery_keys, drained, obligations, until)
-from tcp_probe import ReceiptFailure, operation_hex, publish_packet, pubrel_packet, require, write_json
+from tcp_probe import (ReceiptFailure, not_exercised, operation_hex, publish_packet, pubrel_packet, require,
+                       write_json)
 from tcp_reception import Broker, writer_available
 
 
@@ -792,7 +793,9 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     require(not any(args.out.iterdir()), "output_not_empty")
     cases = [("A", matrix), ("B", pure_no_commit), ("C", bounds_and_abandon),
-             ("E-after", lambda b, p: crash(b, p, "after")), ("F-capacity", atomic_capacity),
+             ("E-after", lambda b, p: crash(b, p, "after")),
+             # Frozen by decision 0044: sized by 128 references; not played.
+             ("F-capacity", lambda b, p: not_exercised("F-capacity", "references", 128, 65536, "0051")),
              ("G-recovery", subscription_recovery), ("H", credits)]
     if args.mode == "complete" or args.case:
         # The corruption control pauses the real writer before its read and

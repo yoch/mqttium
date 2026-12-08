@@ -132,6 +132,8 @@ PY
     git -C "$q0_repo" worktree remove --force -- "$q0_worktree"
     q0_worktree=
 done
+# Frozen cases a raised quota leaves unplayed (decision 0044) are named and counted.
+"$q0_python" tools/count_not_exercised.py "$q0_out"
 "$q0_python" - "$q0_out" "$q0_sha" "${#q0_trace[@]}" <<'PY'
 from pathlib import Path
 import hashlib, json, sys
@@ -166,6 +168,7 @@ index = {'format': 'mqttiumd.qos0-system-reception-index', 'schema_version': 1,
                          'No outgoing QoS 2, wildcard/retained/shared subscriptions, Will/authentication or finite expiry.',
                          'Initially QoS 0 is volatile and not retained offline; durable-origin QoS 0 is consumed before emission and may be lost.',
                          'A public QoS 0 write receipt alone proves neither broker reception nor subscriber reception.']}
+index['not_exercised'] = json.loads((out / 'not-exercised.json').read_text())
 (out / 'index.json').write_text(json.dumps(index, indent=2, sort_keys=True) + '\n')
 files = sorted(path for path in out.rglob('*') if path.is_file())
 (out / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out)}\n'
