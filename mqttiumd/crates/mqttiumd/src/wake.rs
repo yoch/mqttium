@@ -342,6 +342,15 @@ impl Wake {
         self.0.pending.swap(false, Ordering::SeqCst)
     }
 
+    /// `take`, which reads the flag before it writes it: a waiter that
+    /// finds no signal pending leaves the flag's line shared with its
+    /// producers. A signal raised after the read is consumed by the wait
+    /// that follows, under its lock.
+    #[inline]
+    pub fn take_pending(&self) -> bool {
+        self.0.pending.load(Ordering::Relaxed) && self.take()
+    }
+
     /// Waits until signalled or until the instant `until` (`None`: until
     /// signalled). The time left is read from the clock immediately before
     /// each block (`wait_left`): a caller that reached `until` before it
