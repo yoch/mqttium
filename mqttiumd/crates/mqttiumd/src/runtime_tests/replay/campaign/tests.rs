@@ -633,21 +633,106 @@ fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
     assert!(failing.is_empty(), "{failing:#?}");
 }
 
-/// Whether the run of `seed` (pubsub family, K = 0, no fault) reaches the
-/// preconditions of the next test: S2 reads m0 again with DUP, and no
-/// oracle failed.
-fn reaches_a_resumed_offline_delivery(seed: u64) -> bool {
-    let outcome = run_seed(spec(Family::PubSub, 0, false), seed, Mutant::None);
-    outcome.executed.first().is_some_and(|run| {
-        run.lines()
-            .any(|l| l.starts_with("read S2 ") && l.contains(" dup m0"))
-    }) && outcome.failures.is_empty()
+/// The executed line's action and its outcome.
+fn action_and_outcome(line: &str) -> (Vec<&str>, &str) {
+    let (action, outcome) = line.split_once(" # ").unwrap_or((line, ""));
+    (action.split_whitespace().collect(), outcome)
 }
 
-/// Searches the seeds of the next test in this run's mode
-/// (`MQTTIUMD_CAPPED_IDLE=1` for the tick), seeds 0..600.
+/// The messages of the PUBLISH packets a read outcome holds.
+fn published(outcome: &str) -> impl Iterator<Item = &str> {
+    outcome
+        .split("; ")
+        .filter(|packet| packet.starts_with("PUBLISH "))
+        .filter_map(|packet| packet.split_whitespace().last())
+}
+
+/// Whether S's filter of a pubsub run matches `topic` (`t/a`, `t/b`, `u/a`).
+fn matches(filter: &str, topic: &str) -> bool {
+    match filter {
+        "t/#" | "t/+" => topic.starts_with("t/"),
+        _ => filter == topic,
+    }
+}
+
+/// The messages of the scenario of the next test that `run`, the executed
+/// text of a pubsub run, carries: S leaves (DISCONNECT or a shut socket)
+/// with m0 written to it and not acknowledged; at least two QoS 1 publications
+/// matching S's filter are published after S left and committed (their
+/// PUBACK read by the publisher) before S2 resumes the session; S2 reads
+/// m0 again with DUP, acknowledges it, and only then reads each of the
+/// offline messages. `None` when one of these is missing.
+fn resumed_offline_delivery(run: &str) -> Option<Vec<String>> {
+    let lines: Vec<_> = run.lines().map(action_and_outcome).collect();
+    let at = |wanted: &dyn Fn(&[&str], &str) -> bool| {
+        lines
+            .iter()
+            .position(|(action, outcome)| wanted(action, outcome))
+    };
+    let filter = lines.iter().find_map(|(action, _)| match action[..] {
+        ["subscribe", "S", _, filter, _] => Some(filter),
+        _ => None,
+    })?;
+    let left = at(&|action, _| matches!(action[..], ["leave" | "shut", "S", ..]))?;
+    let resumed = at(&|action, _| matches!(action[..], ["open", "S2", ..]))?;
+    let offline: Vec<String> = lines[left..resumed]
+        .iter()
+        .filter_map(|(action, _)| match action[..] {
+            ["publish", "P", pid, topic, "1", message] if matches(filter, topic) => {
+                Some((pid, message))
+            }
+            _ => None,
+        })
+        .filter(|(pid, _)| {
+            let acknowledged = format!("PUBACK {pid} 0x00");
+            lines[left..resumed].iter().any(|(action, outcome)| {
+                action[..] == ["read", "P"] && outcome.contains(&acknowledged)
+            })
+        })
+        .map(|(_, message)| message.to_owned())
+        .collect();
+    let dup = at(&|action, outcome| {
+        action[..] == ["read", "S2"]
+            && outcome
+                .split("; ")
+                .any(|packet| packet.starts_with("PUBLISH ") && packet.ends_with(" dup m0"))
+    })?;
+    let acknowledged = dup + lines[dup..]
+        .iter()
+        .position(|(action, _)| matches!(action[..], ["puback", "S2", _]))?;
+    let after: Vec<&str> = lines[acknowledged..]
+        .iter()
+        .filter(|(action, _)| action[..] == ["read", "S2"])
+        .flat_map(|(_, outcome)| published(outcome))
+        .collect();
+    (left < resumed
+        && offline.len() >= 2
+        && offline.iter().all(|m| after.contains(&m.as_str())))
+    .then_some(offline)
+}
+
+/// Whether the run of `seed` (pubsub family, K = 0, no fault) carries the
+/// scenario of the next test (`resumed_offline_delivery`) and no oracle
+/// failed.
+fn reaches_a_resumed_offline_delivery(seed: u64) -> bool {
+    let outcome = run_seed(spec(Family::PubSub, 0, false), seed, Mutant::None);
+    outcome
+        .executed
+        .first()
+        .is_some_and(|run| resumed_offline_delivery(run).is_some())
+        && outcome.failures.is_empty()
+}
+
+/// Searches the seeds of the pubsub family that carry the scenario of the
+/// next test in this run's mode (`MQTTIUMD_CAPPED_IDLE=1` for the tick),
+/// seeds 0..600. None does, with or without the tick: the generator's
+/// subscriber leaves before two more matching QoS 1 messages are
+/// committed only rarely, and never with its first delivery written and
+/// unacknowledged (the seeds kept before, 2 then 165, published a single
+/// matching message, and the DUP of m0 alone passed). The scenario is a
+/// directed run instead.
 #[test]
-#[ignore = "a search for the seed the resumed offline delivery test names"]
+#[ignore = "a search for seeds that carry the resumed offline delivery"]
 fn search_resumed_offline_delivery_seeds() {
     let found: Vec<u64> = (0..600)
         .filter(|seed| reaches_a_resumed_offline_delivery(*seed))
@@ -658,30 +743,120 @@ fn search_resumed_offline_delivery_seeds() {
     );
 }
 
-/// Kept seed of the pubsub family (`s6-uniform/6`, the run of
-/// `s6-uniform/5`, K = 0, no fault, seed 165; seed 100 until the replay's
-/// coordinator consumed a signal left on a runnable pass, seed 2 until a
-/// transport whose peer ended its input stayed open until the coordinator
-/// closes it; seeds 165, 277, 348, 418, 538 and 599 of 0..600, the same
-/// with and without the tick, `search_resumed_offline_delivery_seeds`), no reopen
-/// involved: m0 reaches S's transport, S closes without
-/// reading it, m1 and m2 are committed for s while it is offline, S2
-/// resumes, reads m0 again with DUP and acknowledges it; m1 and m2 must
-/// follow before the end of the drain.
-const RESUMED_SEED: u64 = 165;
+/// A step of a directed run: a line of the schedule, the acknowledgement
+/// a client owes first, or `Drive`.
+enum Directed {
+    Line(&'static str),
+    /// `puback <client> <pid>`, with the identifier of the client's first
+    /// delivery not acknowledged.
+    Ack(&'static str),
+    /// The actors enabled are stepped, the first of the coordinator, the
+    /// writer and the shards each time, each step followed by `settle`,
+    /// until none is; before the coordinator serves, time advances to the
+    /// next instant an actor waits for.
+    Drive,
+}
 
+/// The generator of a directed run: `steps` in order, no seed.
+fn directed(steps: Vec<Directed>, wire: &SharedWire) -> Feed {
+    let wire = Rc::clone(wire);
+    let mut steps: VecDeque<Directed> = steps.into();
+    let mut settle = false;
+    let mut budget = STEP_BUDGET;
+    Rc::new(RefCell::new(move |world: &World, _: bool| {
+        if std::mem::take(&mut settle) {
+            return Some("settle".to_owned());
+        }
+        loop {
+            match steps.front()? {
+                Directed::Line(line) => {
+                    let line = (*line).to_owned();
+                    steps.pop_front();
+                    return Some(line);
+                }
+                Directed::Ack(client) => {
+                    let line = wire
+                        .borrow()
+                        .handles
+                        .get(*client)
+                        .and_then(|handle| handle.owed.front().copied())
+                        .map_or_else(
+                            || format!("puback {client} owes nothing"),
+                            |(pid, _)| format!("puback {client} {pid}"),
+                        );
+                    steps.pop_front();
+                    return Some(line);
+                }
+                Directed::Drive => {
+                    let Some(left) = budget.checked_sub(1) else {
+                        steps.clear();
+                        return Some("stuck the step budget is spent".to_owned());
+                    };
+                    budget = left;
+                    if let Some(actor) = enabled_actors(world).first() {
+                        settle = true;
+                        return Some(actor.to_string());
+                    }
+                    if world.coord_phase != CoordPhase::Serving {
+                        return Generator::advance(world);
+                    }
+                    steps.pop_front();
+                }
+            }
+        }
+    }))
+}
+
+/// A persistent subscriber S on t/a is written m0 and leaves without
+/// acknowledging it; the publisher P then publishes m1 and m2 on t/a at
+/// QoS 1, each committed (its PUBACK read) while s is offline; S2 resumes
+/// s with a Receive Maximum of 1, reads m0 again with DUP and acknowledges
+/// it: m1, then m2, must follow, each after the acknowledgement of the
+/// one before. A directed run (no seed carries it: see the search above).
 #[test]
 fn a_resumed_session_gets_what_was_committed_while_it_was_offline() {
-    let outcome = run_seed(spec(Family::PubSub, 0, false), RESUMED_SEED, Mutant::None);
-    let run = &outcome.executed[0];
-    assert!(
-        run.lines()
-            .any(|l| l.starts_with("read S2 ") && l.contains(" dup m0"))
-    );
-    assert!(
-        outcome.failures.is_empty(),
-        "pubsub k=0 seed {RESUMED_SEED}: {:?}",
-        outcome.failures
+    use Directed::{Ack, Drive, Line};
+    let mut steps = vec![Drive];
+    let lines = |text: &'static str| text.lines().map(str::trim).filter(|l| !l.is_empty());
+    for part in [
+        "connect S\nacceptor",
+        "open S s keep never\nexpect queued S connect\nsettle",
+        "read S\nsubscribe S 1 t/a 1\nexpect queued S subscribe\nsettle",
+        "read S\nconnect P\nacceptor",
+        "open P p keep end\nexpect queued P connect\nsettle",
+        "read P\npublish P 1 t/a 1 m0\nexpect queued P publish\nsettle",
+        "read P\nread S\nleave S\nexpect queued S disconnect\nsettle",
+        "publish P 2 t/a 1 m1\nexpect queued P publish\nsettle",
+        "read P\npublish P 3 t/a 1 m2\nexpect queued P publish\nsettle",
+        "read P\nconnect S2\nacceptor",
+        "open S2 s keep never rm:1\nexpect queued S2 connect\nsettle",
+    ] {
+        steps.extend(lines(part).map(Line));
+        steps.push(Drive);
+    }
+    for _ in 0..3 {
+        steps.extend([
+            Line("read S2"),
+            Ack("S2"),
+            Line("expect queued S2 puback"),
+            Line("settle"),
+            Drive,
+        ]);
+    }
+    let dir = Directory::new("resumed-offline");
+    let header = "mqttiumd-replay/v1 scenario=resumed-offline k=0 store=sqlite";
+    let world = world(&dir.0, header);
+    let wire: SharedWire = Rc::new(RefCell::new(Wire::default()));
+    watch_commits(&wire);
+    world.borrow_mut().feed = Some(directed(steps, &wire));
+    let result = try_run(&world, header, &actions(&wire));
+    world.borrow_mut().feed = None;
+    let run = world.borrow().executed_text();
+    result.unwrap_or_else(|reason| panic!("{reason}\n{run}"));
+    assert_eq!(
+        resumed_offline_delivery(&run),
+        Some(vec!["m1".to_owned(), "m2".to_owned()]),
+        "{run}"
     );
 }
 
@@ -1214,3 +1389,5 @@ fn uncapped_wait_counts() {
     }
     crate::runtime::UNCAPPED_IDLE.with(|uncapped| uncapped.set(previous));
 }
+
+
