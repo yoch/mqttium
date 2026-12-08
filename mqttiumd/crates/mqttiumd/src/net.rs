@@ -2331,6 +2331,26 @@ impl ConnCore {
         Ok(progressed)
     }
 
+    /// The task has just met the end of its peer's input. The edge that
+    /// reported the end may have reported a socket error with it, which
+    /// raises no further edge: the socket is asked for it now, and one
+    /// pending ends the transport as `failure`. The end lifts the core's
+    /// wait on a blocked output (`Connection::input_ended`): when the lane
+    /// had no room for it, the core is woken all the same.
+    pub(super) fn entered_input_end(
+        &self,
+        stalled: &Option<Box<StalledState>>,
+        failure: &'static str,
+    ) -> Result<(), &'static str> {
+        if !matches!(self.stream.take_error(), Ok(None)) {
+            return Err(failure);
+        }
+        if stalled.as_ref().is_some_and(|st| !st.held.is_empty()) {
+            self.mark_active();
+        }
+        Ok(())
+    }
+
     /// Whether the outgoing lane holds no frame. A poisoned lane holds
     /// frames nobody can account for: not empty.
     pub(super) fn outgoing_is_empty(&self) -> bool {
@@ -5951,6 +5971,7 @@ impl Task {
         );
         // The peer ended its input: reported behind the packets read
         // before, and the transport goes on writing (`Parser::end`).
+        let mut ended = false;
         if let Some(code) = parse_err.filter(|code| input_end(code)) {
             parse_err = None;
             self.leftover = None;
@@ -5958,6 +5979,7 @@ impl Task {
             scratch.incoming_batch.extend(self.parser.end(code));
             self.core.input_ended.store(true, Ordering::Release);
             progressed = true;
+            ended = true;
         }
         if !scratch.incoming_batch.is_empty() {
             self.core.push_incoming_batch(
@@ -5965,6 +5987,9 @@ impl Task {
                 &mut self.stalled,
                 credit,
             )?;
+        }
+        if ended {
+            self.core.entered_input_end(&self.stalled, "read_io")?;
         }
         if let Some(code) = parse_err {
             return Err(code);

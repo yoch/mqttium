@@ -1078,12 +1078,14 @@ impl Task {
         // the packets read before, and the transport goes on writing until
         // the core closes it (`Parser::end`). The next output turn sends
         // the answer to a key update read with the end.
+        let mut ended = false;
         if let Some(code) = parse_err.filter(|code| input_end(code) && !self.machine.tls_failed) {
             parse_err = None;
             self.machine.read_owed = false;
             scratch.incoming_batch.extend(self.machine.parser.end(code));
             self.core.input_ended.store(true, Ordering::Release);
             progressed = true;
+            ended = true;
         }
         // The end the turn read, a TLS error among them, prevails over the
         // input lane's refusal of what it read before.
@@ -1098,6 +1100,9 @@ impl Task {
         }
         if let Some(code) = parse_err {
             return Err(code);
+        }
+        if ended {
+            self.core.entered_input_end(&self.stalled, "tls_read_io")?;
         }
         Ok(progressed)
     }
