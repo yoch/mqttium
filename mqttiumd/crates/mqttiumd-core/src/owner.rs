@@ -812,6 +812,14 @@ impl Slot {
         }
     }
 
+    /// The generation of the PUBACK this exchange awaits a write on.
+    fn ack_pending_on(&self) -> Option<ConnectionGeneration> {
+        match self.state {
+            SlotState::AckPending { connection, .. } => Some(connection.generation),
+            _ => None,
+        }
+    }
+
     fn in_flight(&self) -> Option<&InFlight> {
         match &self.state {
             SlotState::AdmissionPending(in_flight) | SlotState::ReleasePending(in_flight) => {
@@ -1250,9 +1258,14 @@ pub struct Owner {
     slot_by_deadline: SeqMap<DeadlineToken, usize>,
     slot_by_effect: ScopedSeqMap<EffectId, usize>,
     slots_by_session: FlatMap<SessionId, UnorderedIndexSet>,
-    /// The exchanges the close of a connection generation ends: those whose
-    /// PUBACK awaits its write on it, and those whose answer is held after
-    /// a PUBLISH it received. In slot order, the order a close ends them.
+    /// The exchanges the close of a connection generation ends that its
+    /// session's own exchanges do not list: those whose answer is held
+    /// after a PUBLISH it received, and those whose PUBACK awaits its write
+    /// on a generation no longer bound to their session. A PUBACK awaited
+    /// on the generation bound to its session is found among that
+    /// session's exchanges (`closing_slots`): a healthy QoS 1 exchange
+    /// enters and leaves no index here. In slot order, the order a close
+    /// ends them.
     slots_by_closing: FlatMap<ConnectionGeneration, SmallIndexSet>,
     /// Told the work of some transitions; nothing reads it back.
     work: alloc::boxed::Box<dyn crate::work::WorkObserver>,
@@ -1932,7 +1945,9 @@ impl Owner {
         self.session_by_client
             .insert(session.client_id.clone(), index);
         if let Some(conn) = session.connection {
+            let id = session.id;
             self.session_by_conn.insert(conn, index);
+            self.rebind_closing(id, conn, true);
         }
     }
 
@@ -1941,7 +1956,9 @@ impl Owner {
         self.session_by_id.remove(&session.id);
         self.session_by_client.remove(&session.client_id);
         if let Some(conn) = session.connection {
+            let id = session.id;
             self.session_by_conn.remove(&conn);
+            self.rebind_closing(id, conn, false);
         }
     }
 
@@ -1976,15 +1993,20 @@ impl Owner {
             .ok_or(CoreFault::StalePlan)?;
         let session = held.id;
         let replaced = held.connection.filter(|old| Some(*old) != connection);
-        if let Some(old) = held.connection {
+        let unbound = held.connection;
+        if let Some(old) = unbound {
             self.session_by_conn.remove(&old);
         }
         held.connection = connection;
+        if let Some(old) = unbound {
+            self.rebind_closing(session, old, false);
+        }
         if let Some(old) = replaced {
             self.keep_discovery_of(session, old);
         }
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
+            self.rebind_closing(session, new, true);
             self.hand_discovery_owed(session);
         }
         Ok(())
@@ -2076,9 +2098,28 @@ impl Owner {
             })
     }
 
+    /// The generation under which `slots_by_closing` lists the slot at
+    /// `index`: the connection whose close ends it, unless it is a PUBACK
+    /// awaited on the generation bound to its own session, which the
+    /// session's exchanges list.
+    fn closing_key(&self, index: usize) -> Option<ConnectionGeneration> {
+        let slot = self.slots.get(index)?;
+        let generation = slot.closed_by()?;
+        if slot.ack_pending_on().is_some() && self.bound_to(generation, slot.session) {
+            return None;
+        }
+        Some(generation)
+    }
+
+    /// Whether `generation` is the connection bound to `session`.
+    fn bound_to(&self, generation: ConnectionGeneration, session: SessionId) -> bool {
+        self.session_of(generation)
+            .is_some_and(|index| self.sessions.as_slice()[index].id == session)
+    }
+
     /// Enters the slot at `index` under the connection whose close ends it.
     fn index_closing(&mut self, index: usize) {
-        if let Some(generation) = self.slots.get(index).and_then(Slot::closed_by) {
+        if let Some(generation) = self.closing_key(index) {
             self.slots_by_closing
                 .get_or_insert_default(generation)
                 .insert(index);
@@ -2086,14 +2127,62 @@ impl Owner {
     }
 
     fn unindex_closing(&mut self, index: usize) {
-        if let Some(generation) = self.slots.get(index).and_then(Slot::closed_by)
-            && let Some(set) = self.slots_by_closing.get_mut(&generation)
-        {
+        if let Some(generation) = self.closing_key(index) {
+            self.unlist_closing(generation, index);
+        }
+    }
+
+    fn unlist_closing(&mut self, generation: ConnectionGeneration, index: usize) {
+        if let Some(set) = self.slots_by_closing.get_mut(&generation) {
             set.remove(&index);
             if set.is_empty() {
                 self.slots_by_closing.remove(&generation);
             }
         }
+    }
+
+    /// `generation` was bound to `session` (`bound`) or unbound from it:
+    /// the session's PUBACKs awaited on it leave `slots_by_closing` or
+    /// enter it, so that each stays listed where its close finds it.
+    fn rebind_closing(&mut self, session: SessionId, generation: ConnectionGeneration, bound: bool) {
+        let Some(indices) = self.slots_by_session.get(&session) else {
+            return;
+        };
+        let mut moved = SmallIndexSet::default();
+        for index in indices {
+            if self.slots.get(index).and_then(Slot::ack_pending_on) == Some(generation) {
+                moved.insert(index);
+            }
+        }
+        for index in moved.iter() {
+            if bound {
+                self.unlist_closing(generation, index);
+            } else {
+                self.slots_by_closing
+                    .get_or_insert_default(generation)
+                    .insert(index);
+            }
+        }
+    }
+
+    /// The exchanges the close of `connection` ends, in slot order, taken
+    /// from `slots_by_closing`: those it lists under the generation, and
+    /// the PUBACKs awaited on it among the exchanges of the session it is
+    /// bound to. `None` when there is none.
+    fn closing_slots(&mut self, connection: ConnectionGeneration) -> Option<SmallIndexSet> {
+        let mut candidates = self.slots_by_closing.remove(&connection);
+        if let Some(session) = self.session_of(connection)
+            && let Some(indices) = self
+                .slots_by_session
+                .get(&self.sessions.as_slice()[session].id)
+        {
+            for index in indices {
+                if self.slots.get(index).and_then(Slot::ack_pending_on) == Some(connection) {
+                    candidates.get_or_insert_default().insert(index);
+                }
+            }
+        }
+        candidates
     }
 
     fn index_slot_state(&mut self, index: usize) {
@@ -5385,7 +5474,7 @@ impl Owner {
     /// generation are examined; none is examined, and nothing allocated,
     /// for a connection that has none.
     fn finish_closed_acks(&mut self, connection: ConnectionGeneration) -> Result<(), CoreFault> {
-        let Some(candidates) = self.slots_by_closing.remove(&connection) else {
+        let Some(candidates) = self.closing_slots(connection) else {
             return Ok(());
         };
         self.work

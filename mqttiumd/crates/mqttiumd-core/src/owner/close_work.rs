@@ -267,3 +267,83 @@ fn closing_a_connection_examines_only_its_own_exchanges() {
         "a close examines the exchanges of its own connection only"
     );
 }
+
+/// The slots whose close is their connection's (`Slot::closed_by`, the
+/// set the closing index once held for every exchange) on `connection`,
+/// in slot order.
+fn closed_by(owner: &Owner, connection: u64) -> Vec<usize> {
+    owner
+        .slots
+        .iter()
+        .filter(|(_, slot)| slot.closed_by() == Some(ConnectionGeneration::new(connection)))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The slots a close of `connection` would end (`Owner::closing_slots`),
+/// in slot order, put back as they were found.
+fn closing(owner: &mut Owner, connection: u64) -> Vec<usize> {
+    let generation = ConnectionGeneration::new(connection);
+    let found: Vec<usize> = owner
+        .closing_slots(generation)
+        .map(|set| set.iter().collect())
+        .unwrap_or_default();
+    for &index in &found {
+        owner.index_closing(index);
+    }
+    found
+}
+
+/// A healthy PUBACK pending enters no closing index; the close of its
+/// connection still finds each one. Three PUBACKs pending on the producer's
+/// bound connection are found among its session's exchanges: the set a
+/// close would end is the set of slots whose close is that connection's
+/// (the set the closing index held for each), and the close ends exactly
+/// those. A newer connection that takes the session over leaves both sets
+/// equal on both generations.
+#[test]
+fn a_close_ends_the_slots_its_connection_closes() {
+    let resume = |connection: u64| Input::Packet {
+        connection: ConnectionGeneration::new(connection),
+        ingress_order: 0,
+        packet: InboundPacket::ConnectResume {
+            client_id: bytes(b"producer"),
+        },
+    };
+    let generation = ConnectionGeneration::new(CONN);
+    let pending = || {
+        let mut owner = crowded();
+        let _ = applied(&mut owner, resume(CONN));
+        for raw in [7, 8, 9] {
+            ack_pending(&mut owner, raw);
+        }
+        owner
+    };
+
+    let mut owner = pending();
+    let counts = Counts::watch(&mut owner);
+    assert!(
+        owner.slots_by_closing.get(&generation).is_none(),
+        "a PUBACK pending on the bound connection is listed under it"
+    );
+    let expected = closed_by(&owner, CONN);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(closing(&mut owner, CONN), expected);
+    let before = owner.slots.len();
+    assert_eq!(close(&mut owner, &counts, CONN), 3);
+    assert_eq!(owner.slots.len(), before - 3, "the PUBACKs ended");
+    assert!(closed_by(&owner, CONN).is_empty());
+    assert!(owner.slots_by_closing.get(&generation).is_none());
+
+    let mut owner = pending();
+    let _ = applied(&mut owner, resume(CONN + 1));
+    assert_eq!(
+        owner.session_for_connection(ConnectionGeneration::new(CONN + 1)),
+        Some(SessionId::new(1)),
+        "the newer connection took the session over"
+    );
+    for connection in [CONN, CONN + 1] {
+        let expected = closed_by(&owner, connection);
+        assert_eq!(closing(&mut owner, connection), expected, "{connection}");
+    }
+}
