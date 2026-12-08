@@ -171,7 +171,7 @@ fn serve(
             let (until, read) = match mode {
                 Mode::Threaded => (until, now),
                 Mode::Owner(_) => (
-                    super::super::start::owner_wait(runtime, false, false),
+                    super::super::start::owner_wait(runtime, false),
                     Instant::now(),
                 ),
             };

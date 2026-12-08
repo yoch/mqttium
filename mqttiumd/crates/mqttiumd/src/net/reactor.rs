@@ -1840,23 +1840,41 @@ pub(crate) fn inline_has_work() -> bool {
 /// (SO7): its tasks are finished, the owner gives the loop up, a later
 /// registration is refused (`Shared::leave`), and the error is returned.
 pub(crate) fn inline_wait(until: Option<Instant>) -> io::Result<Instant> {
+    inline_poll_with(Some(until))
+}
+
+/// The owner's poll after a pass that left work (`leftover`): it does not
+/// block, so it neither reads the clock for a bound nor advertises sleep
+/// (`Shared::poll_now`). The signal is consumed, as by `inline_wait`.
+/// Returns the clock read after the poll.
+pub(crate) fn inline_poll() -> io::Result<Instant> {
+    inline_poll_with(None)
+}
+
+/// `inline_wait` with `Some(until)`, `inline_poll` with `None`.
+fn inline_poll_with(until: Option<Option<Instant>>) -> io::Result<Instant> {
     OWNED.with(|owned| {
         let mut guard = owned.borrow_mut();
         let Some(state) = guard.as_mut() else {
             return Err(io::Error::other("the single-owner loop is not installed"));
         };
-        // An instant: what precedes the poll (the queue's lock in
-        // `Shared::sleep`, a descheduling of the owner before the call)
-        // takes from the bound, it does not add to it.
-        let deadline = match (until, state.lp.deadline()) {
-            (Some(bound), Some(own)) => Some(bound.min(own)),
-            (bound, own) => bound.or(own),
+        let now = match until {
+            Some(until) => {
+                // An instant: what precedes the poll (the queue's lock in
+                // `Shared::sleep`, a descheduling of the owner before the
+                // call) takes from the bound, it does not add to it.
+                let deadline = match (until, state.lp.deadline()) {
+                    (Some(bound), Some(own)) => Some(bound.min(own)),
+                    (bound, own) => bound.or(own),
+                };
+                let wake = state.wake.clone();
+                state
+                    .lp
+                    .wait_with(&state.shared, Some(deadline), &|| wake.is_pending())
+            }
+            None => state.lp.wait_with(&state.shared, None, &|| false),
         };
-        let wake = state.wake.clone();
-        let now = state
-            .lp
-            .wait_with(&state.shared, Some(deadline), &|| wake.is_pending());
-        let _ = wake.take();
+        let _ = state.wake.take();
         match now {
             Some(now) => Ok(now),
             None => {

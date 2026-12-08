@@ -4998,7 +4998,7 @@ fn a_deadline_crossed_during_a_single_owner_pass_is_not_slept_past() {
         );
         // The pass.
         thread::sleep(Duration::from_millis(6));
-        let wait = super::start::owner_wait(runtime, false, false);
+        let wait = super::start::owner_wait(runtime, false);
         assert!(
             wait.is_some_and(|until| until <= Instant::now()),
             "the next poll would sleep until {wait:?}"
@@ -5082,7 +5082,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
         }
         let _ = runtime.wake.take();
         assert_eq!(
-            super::start::owner_wait(runtime, false, false),
+            super::start::owner_wait(runtime, false),
             None,
             "an idle runtime owes a summary"
         );
@@ -5100,7 +5100,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
         );
         let counted = Instant::now();
         runtime.turn_at(counted).unwrap();
-        let wait = super::start::owner_wait(runtime, false, false);
+        let wait = super::start::owner_wait(runtime, false);
         assert_eq!(
             wait,
             Some(counted + COUNTERS_INTERVAL),
@@ -5114,7 +5114,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
             "the summary at its instant"
         );
         assert_eq!(
-            super::start::owner_wait(runtime, false, false),
+            super::start::owner_wait(runtime, false),
             None,
             "a written summary is still owed"
         );

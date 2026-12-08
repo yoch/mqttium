@@ -992,20 +992,14 @@ const OWNER_STEPS: usize = 8;
 /// The longest a write completion deferred to the next pass waits for it.
 const DEFERRED_WAIT: Duration = Duration::from_millis(1);
 
-/// The instant the single-owner loop's next `epoll_wait` ends at, `None`
-/// for no bound. It reads the clock after the pass, not the one read after
-/// the previous poll: a deadline the pass crossed is due now (SO5). An
-/// instant, not a duration: a delay before the poll takes from the wait,
-/// it does not add to it. A pass that left work polls without blocking.
-pub(super) fn owner_wait(
-    runtime: &mut Runtime<'_>,
-    leftover: bool,
-    deferred: bool,
-) -> Option<Instant> {
+/// The instant the single-owner loop's next blocking `epoll_wait` ends
+/// at, `None` for no bound. It reads the clock after the pass, not the one
+/// read after the previous poll: a deadline the pass crossed is due now
+/// (SO5). An instant, not a duration: a delay before the poll takes from
+/// the wait, it does not add to it. A pass that left work polls without
+/// blocking and asks for no bound (`owner_poll`).
+pub(super) fn owner_wait(runtime: &mut Runtime<'_>, deferred: bool) -> Option<Instant> {
     let now = Instant::now();
-    if leftover {
-        return Some(now);
-    }
     runtime.settle_wait(now);
     let idle = runtime.idle_until(now);
     if deferred {
@@ -1024,29 +1018,29 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The single-owner loop's wait (`owner_wait`) and its `epoll_wait`;
-/// returns the clock read after the poll.
+/// The single-owner loop's wait (`owner_wait`) and its `epoll_wait`, or
+/// after a pass that left work (`leftover`) a poll that does not block
+/// (`inline_poll`); returns the clock read after the poll.
 pub(super) fn owner_poll(
     runtime: &mut Runtime<'_>,
     leftover: bool,
     deferred: bool,
 ) -> Result<Instant, Failure> {
-    let until = owner_wait(runtime, leftover, deferred);
+    let until = (!leftover).then(|| owner_wait(runtime, deferred));
     #[cfg(test)]
     BEFORE_OWNER_POLL.with(|seam| {
         if let Some(seam) = seam.borrow_mut().as_mut() {
             seam();
         }
     });
+    let Some(until) = until else {
+        return crate::net::inline_poll().map_err(|_| Failure::plain("reactor_poll"));
+    };
     #[cfg(test)]
-    if !leftover {
-        census_bound(runtime, until);
-    }
+    census_bound(runtime, until);
     let now = crate::net::inline_wait(until).map_err(|_| Failure::plain("reactor_poll"))?;
     #[cfg(test)]
-    if !leftover {
-        census_woke(None, false, until, now);
-    }
+    census_woke(None, false, until, now);
     Ok(now)
 }
 

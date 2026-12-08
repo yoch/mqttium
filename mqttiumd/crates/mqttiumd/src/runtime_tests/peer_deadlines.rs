@@ -499,12 +499,12 @@ fn without_the_tick_an_idle_coordinator_waits_for_a_signal_only() {
             runtime.tick_obligations(clock.now())
         );
         assert_eq!(
-            super::super::start::owner_wait(runtime, false, false),
+            super::super::start::owner_wait(runtime, false),
             None,
             "the single-owner poll of an idle coordinator is bounded"
         );
         let before = Instant::now();
-        let deferred = super::super::start::owner_wait(runtime, false, true);
+        let deferred = super::super::start::owner_wait(runtime, true);
         assert!(
             deferred.is_some_and(|until| until >= before + Duration::from_millis(1)
                 && until <= Instant::now() + Duration::from_millis(1)),
