@@ -4213,8 +4213,8 @@ impl Connection {
     /// (`ConnCore::park_unpaid_ack`). Tests.
     #[cfg(test)]
     pub fn heard_at(&self, at: Instant) {
-        let since = u64::try_from(at.saturating_duration_since(epoch()).as_nanos())
-            .unwrap_or(u64::MAX - 1);
+        let since =
+            u64::try_from(at.saturating_duration_since(epoch()).as_nanos()).unwrap_or(u64::MAX - 1);
         self.core.heard.store(since + 1, Ordering::Relaxed);
     }
 
