@@ -1190,8 +1190,10 @@ fn dimensions_of<'a>(catalog: &'a Value, event: &str) -> Vec<&'a str> {
 /// closes the connection before the guard every PUBLISH meets is examined
 /// (`Owner::plan_packet`, `Owner::control_collision`). With SUBSCRIBE(40)
 /// pending, a valid QoS 2 PUBLISH(40) finds its slot Absent and the owner
-/// closes; the row the registry gives that point must say so. No other
-/// inbound state of the identifier can meet the collision.
+/// closes; the row the registry gives that point must say so. The close
+/// takes a place of the box: without a usable one the owner hands the
+/// PUBLISH back intact, and its retry closes once (amended 8 December
+/// 2026). No other inbound state of the identifier can meet the collision.
 #[test]
 fn an_identifier_collision_precedes_the_publish_gate() {
     let (catalog, registry) = p1();
@@ -1218,16 +1220,30 @@ fn an_identifier_collision_precedes_the_publish_gate() {
                 ],
             );
             let context = format!("{connection} {capacity}: {}", rule["id"]);
-            assert_eq!(rule["disposition"], "CLOSE", "{context}: the owner closes");
             assert_eq!(rule["next_state_class"], "Absent", "{context}");
-            assert_eq!(
-                names_of(&rule["required_effects"]),
-                ["CloseConnection"],
-                "{context}"
-            );
             let forbidden = names_of(&rule["forbidden_effects"]);
-            for effect in every.iter().filter(|effect| **effect != "CloseConnection") {
-                assert!(forbidden.contains(effect), "{context}: {effect}");
+            if capacity == "sufficient" {
+                assert_eq!(rule["disposition"], "CLOSE", "{context}: the owner closes");
+                assert_eq!(
+                    names_of(&rule["required_effects"]),
+                    ["CloseConnection"],
+                    "{context}"
+                );
+                for effect in every.iter().filter(|effect| **effect != "CloseConnection") {
+                    assert!(forbidden.contains(effect), "{context}: {effect}");
+                }
+            } else {
+                // No usable place of the box for the close: the PUBLISH is
+                // handed back intact, and its retry closes.
+                assert_eq!(rule["disposition"], "DEFER", "{context}: handed back");
+                assert_eq!(
+                    names_of(&rule["required_effects"]),
+                    Vec::<&str>::new(),
+                    "{context}"
+                );
+                for effect in &every {
+                    assert!(forbidden.contains(effect), "{context}: {effect}");
+                }
             }
         }
     }
