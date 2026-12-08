@@ -22,7 +22,7 @@ from external_mqttium import client_identity
 from external_sessions import INFINITE, MqttiumSession, PahoSession
 from pubsub_probe import durable
 from session_reception import EventCursor, SessionWire, identity, session_row, session_snapshot, fact
-from tcp_probe import ReceiptFailure, operation_hex, require, write_json
+from tcp_probe import ReceiptFailure, not_exercised, operation_hex, require, write_json
 from tcp_reception import Broker, writer_available
 
 
@@ -351,6 +351,11 @@ async def shared_responsibilities(binary, case):
                 'clients': [client.result for client in clients], 'stop_status': broker.process.returncode}
     finally:
         await close_clients(clients); broker.cleanup()
+
+
+async def frozen_capacity(_binary, _case):
+    """Frozen by decision 0044: a case sized by a raised quota is not played."""
+    return not_exercised('F', 'sessions', QUOTA, 4096, '0051')
 
 
 async def capacity_and_rearming(binary, case):
@@ -764,7 +769,8 @@ def main():
     require(head == args.binary_source_head, 'expiry_reception_source_mismatch')
     try:
         selected = {'normal': ('B', 'E', 'F', 'corruption'), 'faults': ('unknown', 'crashes')}.get(args.case, (args.case,))
-        functions = {'B': public_paths, 'E': shared_responsibilities, 'F': capacity_and_rearming,
+        # Frozen by decision 0044: F is sized by the 128-session quota; not played.
+        functions = {'B': public_paths, 'E': shared_responsibilities, 'F': frozen_capacity,
                      'unknown': unknown_results, 'crashes': product_crashes,
                      'corruption': invalid_temporal_image, 'origin': startup_clock_origin}
         for name in selected:
