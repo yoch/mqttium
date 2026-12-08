@@ -697,18 +697,17 @@ fn resumed_offline_delivery(run: &str) -> Option<Vec<String>> {
                 .split("; ")
                 .any(|packet| packet.starts_with("PUBLISH ") && packet.ends_with(" dup m0"))
     })?;
-    let acknowledged = dup + lines[dup..]
-        .iter()
-        .position(|(action, _)| matches!(action[..], ["puback", "S2", _]))?;
+    let acknowledged = dup
+        + lines[dup..]
+            .iter()
+            .position(|(action, _)| matches!(action[..], ["puback", "S2", _]))?;
     let after: Vec<&str> = lines[acknowledged..]
         .iter()
         .filter(|(action, _)| action[..] == ["read", "S2"])
         .flat_map(|(_, outcome)| published(outcome))
         .collect();
-    (left < resumed
-        && offline.len() >= 2
-        && offline.iter().all(|m| after.contains(&m.as_str())))
-    .then_some(offline)
+    (left < resumed && offline.len() >= 2 && offline.iter().all(|m| after.contains(&m.as_str())))
+        .then_some(offline)
 }
 
 /// Whether the run of `seed` (pubsub family, K = 0, no fault) carries the
@@ -1389,5 +1388,3 @@ fn uncapped_wait_counts() {
     }
     crate::runtime::UNCAPPED_IDLE.with(|uncapped| uncapped.set(previous));
 }
-
-
