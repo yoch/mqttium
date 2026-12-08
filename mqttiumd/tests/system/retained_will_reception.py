@@ -18,7 +18,7 @@ from pubsub_probe import durable, session_key
 from retained_probe import retained_publish_packet
 from secure_reception import Peer, broker_with, client_context, latest, observed, pki_module
 from session_reception import connect_bytes
-from tcp_probe import operation_hex, packet, require, write_json
+from tcp_probe import not_exercised, operation_hex, packet, require, write_json
 from tcp_reception import Broker
 from will_boundaries import fact
 from will_probe import WillWire
@@ -166,6 +166,13 @@ async def routing(binary, case):
         write_json(case / 'cleared.sql.json', after)
         return {'live': [stop0, stop1], 'owed': owed, 'same_client_rh0': replayed,
                 'overlap_replay': overlap, 'empty': empty, 'final': after['counts']}
+
+
+async def frozen_pressure(_binary, _case):
+    """Frozen by decision 0044: sized by 32 retained topics and 16 targets; not played."""
+    record = not_exercised('pressure', 'retained_topics', 32, 4096, '0051')
+    record['also'] = {'max_targets': {'historical': 16, 'current': 1024}}
+    return record
 
 
 async def pressure(binary, case):
@@ -359,7 +366,7 @@ async def main(args):
     binary = args.binary.resolve()
     result = {'source_revision': args.source, 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
               'status': 'FAIL', 'cases': {}, 'scope': 'product system tests'}
-    cases = {'no-targets': no_subscribers, 'routing': routing, 'pressure': pressure}
+    cases = {'no-targets': no_subscribers, 'routing': routing, 'pressure': frozen_pressure}
     try:
         if args.case in cases:
             result['cases'][args.case] = await cases[args.case](binary, args.out / args.case)

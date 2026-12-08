@@ -48,6 +48,8 @@ fi
     --binary-source-head "$sha" --retained --out "$out/crashes"
 python tools/run_retained_will_mutants.py "$out/mutants" --target "$targets/mutants"
 python tools/check_product_event_stream.py "$out/demo" "$out/normal" "$out/crashes" --out "$out/events-check.json"
+# Frozen cases a raised quota leaves unplayed (decision 0044) are named and counted.
+python tools/count_not_exercised.py "$out"
 python - "$out" "$sha" "${#trace[@]}" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
@@ -74,6 +76,7 @@ index = {'status': 'PASS', 'source_sha': source, 'normal_binary_sha256': extract
          'source_sha256': hashlib.sha256((out / 'source.tar').read_bytes()).hexdigest(),
          'process_witness': 'same-run-strace' if traced else 'child-wait-status',
          'crash_cut_pids': [case['killed_pid'] for case in cuts]}
+index['not_exercised'] = json.loads((out / 'not-exercised.json').read_text())
 (out / 'index.json').write_text(json.dumps(index, indent=2) + '\n')
 files.append(out / 'index.json')
 (out / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out)}\n' for p in files))
