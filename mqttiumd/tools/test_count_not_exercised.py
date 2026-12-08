@@ -30,11 +30,18 @@ class NotExercisedTests(unittest.TestCase):
             (root / "b" / "c" / "receipt.json").write_text(json.dumps(
                 {"cases": [{"criterion": "takeover", "status": "PASS",
                             "full": not_exercised("full", "sessions", 128, 4096, "0051")}]}))
+            (root / "b" / "c" / "full").mkdir()
+            (root / "b" / "c" / "full" / "result.json").write_text(json.dumps(
+                not_exercised("full", "sessions", 128, 4096, "0051")))
+            (root / "d").mkdir()
+            (root / "d" / "result.json").write_text(json.dumps(
+                {"cases": [not_exercised("pressure", "max_targets", 16, 1024, "0051")]}))
             (root / "index.json").write_text(json.dumps(
                 {"copy": not_exercised("C", "sessions", 128, 4096, "0051")}))
             found = collect(root)
         self.assertEqual([(row["receipt"], row["criterion"]) for row in found],
-                         [("a/receipt.json", "C"), ("b/c/receipt.json", "full")])
+                         [("a/receipt.json", "C"), ("b/c/receipt.json", "full"),
+                          ("d/result.json", "pressure")])
 
 
 if __name__ == "__main__":
