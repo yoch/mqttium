@@ -682,6 +682,10 @@ thread_local! {
     /// Run once by the next settle of this thread after it computed the
     /// earliest entry's deadline and before it recorded the settle
     /// (tests): a packet heard there by a transport.
-    pub(super) static BETWEEN_SETTLE_READS: std::cell::RefCell<Option<Box<dyn FnOnce(&PeerTable)>>> =
+    pub(super) static BETWEEN_SETTLE_READS: std::cell::RefCell<Option<BetweenSettleReads>> =
         const { std::cell::RefCell::new(None) };
 }
+
+/// What a test runs between the two reads of a settle.
+#[cfg(test)]
+type BetweenSettleReads = Box<dyn FnOnce(&PeerTable)>;

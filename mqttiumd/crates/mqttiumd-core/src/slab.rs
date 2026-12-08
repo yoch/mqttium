@@ -581,11 +581,15 @@ mod tests {
             let taken = set.take_where(|item| item % 3 == 0);
             assert_eq!(
                 taken.iter().collect::<alloc::vec::Vec<_>>(),
-                (0..count).filter(|i| i % 3 == 0).collect::<alloc::vec::Vec<_>>()
+                (0..count)
+                    .filter(|i| i % 3 == 0)
+                    .collect::<alloc::vec::Vec<_>>()
             );
             assert_eq!(
                 set.iter().collect::<alloc::vec::Vec<_>>(),
-                (0..count).filter(|i| i % 3 != 0).collect::<alloc::vec::Vec<_>>()
+                (0..count)
+                    .filter(|i| i % 3 != 0)
+                    .collect::<alloc::vec::Vec<_>>()
             );
         }
     }

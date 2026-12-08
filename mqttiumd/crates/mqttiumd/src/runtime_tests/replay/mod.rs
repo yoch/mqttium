@@ -1609,9 +1609,10 @@ impl World {
         let accepts_drained = match super::start::accept_from(
             runtime,
             || {
-                Ok(lane
-                    .pop_front()
-                    .map_or(super::start::AcceptLane::Empty, super::start::AcceptLane::Accepted))
+                Ok(lane.pop_front().map_or(
+                    super::start::AcceptLane::Empty,
+                    super::start::AcceptLane::Accepted,
+                ))
             },
             |runtime, (client, stream)| {
                 let generation = if runtime.accept(stream)? {
