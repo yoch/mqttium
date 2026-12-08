@@ -888,18 +888,54 @@ fn install_owner(wake: &crate::wake::Wake) -> Result<(), Failure> {
     crate::net::install_inline(wake).map_err(|_| Failure::plain("single_owner_unavailable"))
 }
 
+/// What an accept loop finds at the head of its lane.
+pub(super) enum AcceptLane<T> {
+    /// A transport the acceptor accepted.
+    Accepted(T),
+    /// None waits.
+    Empty,
+    /// The stop closed the lane.
+    Stopped,
+}
+
 /// Takes up to 32 accepted transports. `Some(true)`: the lane was found
 /// empty, or what it holds waits for close credit
 /// (`Runtime::accept_waits_for_close_credit`) and the loop may wait: the
-/// pass that returns the credit asks for the next one; `None`: the stop
-/// closed it. A transport that waits has no CONNECT deadline yet: it starts
-/// when the runtime takes it (`Runtime::accept`). While the lane's four
-/// places are full the acceptor blocks, and further connections wait in
-/// the listener's backlog.
+/// pass that returns the credit asks for the next one (`CloseCreditHold`);
+/// `None`: the stop closed it. A transport that waits has no CONNECT
+/// deadline yet: it starts when the runtime takes it (`Runtime::accept`).
+/// While the lane's four places are full the acceptor blocks, and further
+/// connections wait in the listener's backlog.
 pub(super) fn accept_some(
     runtime: &mut Runtime<'_>,
     acceptor: &Acceptor,
     cancel: &AtomicBool,
+) -> Result<Option<bool>, Failure> {
+    accept_from(
+        runtime,
+        || match acceptor.accepted.try_recv() {
+            Ok(Ok(stream)) => Ok(AcceptLane::Accepted(stream)),
+            Ok(Err(())) => Err(Failure::plain("accept_failed")),
+            Err(TryRecvError::Empty) => Ok(AcceptLane::Empty),
+            // The acceptor closes its lane when it reads the stop, possibly
+            // after this loop read it clear: a closed lane under a stop is
+            // the stop itself.
+            Err(TryRecvError::Disconnected) if cancel.load(Ordering::Relaxed) => {
+                Ok(AcceptLane::Stopped)
+            }
+            Err(TryRecvError::Disconnected) => Err(Failure::plain("accept_failed")),
+        },
+        |runtime, stream| runtime.accept(stream).map(drop),
+    )
+}
+
+/// `accept_some` over any lane: `next` reads its head, `take` hands an
+/// accepted transport to the runtime (`Runtime::accept`). The
+/// deterministic replay takes its own lane through it.
+pub(super) fn accept_from<'r, T>(
+    runtime: &mut Runtime<'r>,
+    mut next: impl FnMut() -> Result<AcceptLane<T>, Failure>,
+    mut take: impl FnMut(&mut Runtime<'r>, T) -> Result<(), Failure>,
 ) -> Result<Option<bool>, Failure> {
     for _ in 0..32 {
         if !runtime.admits_handshake() {
@@ -908,25 +944,36 @@ pub(super) fn accept_some(
         if runtime.accept_waits_for_close_credit() {
             return Ok(Some(true));
         }
-        match acceptor.accepted.try_recv() {
-            Ok(Ok(stream)) => {
+        match next()? {
+            AcceptLane::Accepted(stream) => {
                 runtime.progress = runtime.progress.wrapping_add(1);
-                let _ = runtime.accept(stream)?;
+                take(runtime, stream)?;
             }
-            Ok(Err(())) => return Err(Failure::plain("accept_failed")),
-            Err(TryRecvError::Empty) => return Ok(Some(true)),
-            // The acceptor closes its lane when it reads the stop, possibly
-            // after this loop read it clear: a closed lane under a stop is
-            // the stop itself.
-            Err(TryRecvError::Disconnected) if cancel.load(Ordering::Relaxed) => {
-                return Ok(None);
-            }
-            Err(TryRecvError::Disconnected) => {
-                return Err(Failure::plain("accept_failed"));
-            }
+            AcceptLane::Empty => return Ok(Some(true)),
+            AcceptLane::Stopped => return Ok(None),
         }
     }
     Ok(Some(false))
+}
+
+/// Whether the accepts of a pass left a transport waiting for close
+/// credit, read after them (`accept_some`). The pass that returns the
+/// credit (`returned`) is followed by another at once, which takes it.
+#[derive(Clone, Copy)]
+pub(super) struct CloseCreditHold(bool);
+
+impl CloseCreditHold {
+    /// Read after the accepts of a pass, `accepts_drained` their result.
+    pub(super) fn after_accepts(runtime: &Runtime<'_>, accepts_drained: bool) -> Self {
+        Self(accepts_drained && runtime.accept_waits_for_close_credit())
+    }
+
+    /// Read after the pass: whether it returned the credit a transport
+    /// held by its accepts waits for. The next pass then follows without
+    /// a wait.
+    pub(super) fn returned(self, runtime: &Runtime<'_>) -> bool {
+        self.0 && !runtime.accept_waits_for_close_credit()
+    }
 }
 
 /// Coordinator steps one single-owner pass may take after its first
@@ -1089,7 +1136,7 @@ fn serve_single_owner(
             Some(drained) => drained,
             None => return Ok(()),
         };
-        let held = accepts_drained && runtime.accept_waits_for_close_credit();
+        let held = CloseCreditHold::after_accepts(runtime, accepts_drained);
         let start = crate::net::inline_pass_start(now);
         // The sockets the poll reported are read first, so that the
         // coordinator step below takes what they carried.
@@ -1143,7 +1190,7 @@ fn serve_single_owner(
         // A transport held for close credit is taken by the pass after the
         // one that returned the credit.
         leftover |= !accepts_drained
-            || (held && !runtime.accept_waits_for_close_credit())
+            || held.returned(runtime)
             || runtime.message_scan_left
             || runtime.session_scan_left
             || crate::net::inline_has_work();
@@ -1584,7 +1631,7 @@ pub(super) fn run_inner_with(
                     Some(drained) => drained,
                     None => return Ok(()),
                 };
-                let held = accepts_drained && runtime.accept_waits_for_close_credit();
+                let held = CloseCreditHold::after_accepts(&runtime, accepts_drained);
                 // One clock reading serves the pass and its interval checks
                 // (the counters summary included): each is at most one pass
                 // late.
@@ -1597,7 +1644,7 @@ pub(super) fn run_inner_with(
                 // after the one that returned the credit.
                 #[cfg(test)]
                 census_pass(!idle);
-                if !(held && !runtime.accept_waits_for_close_credit()) {
+                if !held.returned(&runtime) {
                     // A signal raised during the pass would end the wait at
                     // once (`Wake::wait_until` consumes it first): the next
                     // pass follows without the wait's decision and bound.

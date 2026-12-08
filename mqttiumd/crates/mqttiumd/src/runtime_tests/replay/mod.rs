@@ -1605,28 +1605,40 @@ impl World {
         let runtime = self.runtime.as_mut().ok_or("no runtime")?;
         let before = runtime.progress;
         // `accept_some`, with the replay's acceptor lane.
-        let mut accepts_drained = false;
-        for _ in 0..32 {
-            if !runtime.admits_handshake() {
-                break;
-            }
-            let Some((client, stream)) = self.accepted.pop_front() else {
-                accepts_drained = true;
-                break;
-            };
-            runtime.progress = runtime.progress.wrapping_add(1);
-            match runtime.accept(stream) {
-                Ok(true) => accepted.push((client, runtime.generation)),
-                Ok(false) => accepted.push((client, ConnectionGeneration::new(0))),
-                Err(failure) => return self.coord_fails(failure),
-            }
-        }
+        let lane = &mut self.accepted;
+        let accepts_drained = match super::start::accept_from(
+            runtime,
+            || {
+                Ok(lane
+                    .pop_front()
+                    .map_or(super::start::AcceptLane::Empty, super::start::AcceptLane::Accepted))
+            },
+            |runtime, (client, stream)| {
+                let generation = if runtime.accept(stream)? {
+                    runtime.generation
+                } else {
+                    ConnectionGeneration::new(0)
+                };
+                accepted.push((client, generation));
+                Ok(())
+            },
+        ) {
+            Ok(drained) => drained == Some(true),
+            Err(failure) => return self.coord_fails(failure),
+        };
+        let held = super::start::CloseCreditHold::after_accepts(runtime, accepts_drained);
         let now = crate::mono::now();
         if let Err(failure) = runtime.turn_at(now) {
             return self.coord_fails(failure);
         }
         let idle = runtime.progress == before;
-        let end = runtime.served_end(idle, accepts_drained, now);
+        // A transport held for close credit is taken by the pass after the
+        // one that returned the credit, as in the served loop.
+        let end = if held.returned(runtime) {
+            None
+        } else {
+            runtime.served_end(idle, accepts_drained, now)
+        };
         let mut outcome = String::new();
         for (client, generation) in accepted {
             outcome.push_str(&format!("accepted {client} as {}; ", generation.get()));
