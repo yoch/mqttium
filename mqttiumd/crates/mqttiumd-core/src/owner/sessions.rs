@@ -1634,6 +1634,8 @@ impl Owner {
 }
 
 #[cfg(test)]
+mod lifecycle_batch;
+#[cfg(test)]
 mod tests {
     use super::super::*;
     use crate::contract::effects::{OwnerAuthority, SubmitResult};
