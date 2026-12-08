@@ -55,6 +55,8 @@ PY
 )
 secure_run sensor-demo env MQTTIUMD_DEMO_PORT="$secure_port" "${secure_demo_package[0]}/secure-demo.sh" "$secure_out/sensor-demo"
 python tools/check_product_event_stream.py "$secure_out/normal" "$secure_out/hooks" "$secure_out/sensor-demo" "$secure_out/extracted" --out "$secure_out/events-check.json" > "$secure_out/events-check.log"
+# Frozen cases a raised quota leaves unplayed (decision 0044) are named and counted.
+python tools/count_not_exercised.py "$secure_out"
 python - "$secure_out" "$secure_source" "${#secure_wire[@]}" <<'PY'
 from pathlib import Path
 import hashlib,json,sys
@@ -93,6 +95,7 @@ index={'status':'PASS','source_sha':source,'normal_binary_sha256':sha,
        'sensor_kill_pids':script_kills,'broker_kill_pid':broker_kill,
        'receipts':{name:name+'/receipt.json' for name in results},
        'sensor_demo':'sensor-demo/will-demo.json','events':'events-check.json'}
+index['not_exercised'] = json.loads((out / 'not-exercised.json').read_text())
 (out/'index.json').write_text(json.dumps(index,indent=2,sort_keys=True)+'\n')
 files.append(out/'index.json')
 (out/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out)}\n' for p in files))

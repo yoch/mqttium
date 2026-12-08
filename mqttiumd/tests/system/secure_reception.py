@@ -24,7 +24,8 @@ import time
 from external_mqttium import client_identity
 from message_expiry_probe import MessageExpiryWire, publish_packet
 from pubsub_probe import subscribe_packet, unsubscribe_packet
-from tcp_probe import Observations, ReceiptFailure, packet, require, utf8, variable_integer, write_json
+from tcp_probe import (NOT_EXERCISED, Observations, ReceiptFailure, not_exercised, packet, require, utf8,
+                       variable_integer, write_json)
 from tcp_reception import Broker
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -402,6 +403,13 @@ def tls_close_notify(binary, out, pki):
         broker.cleanup()
 
 
+def frozen_resources(_binary, _out, _pki):
+    """Frozen by decision 0044: sized by 8 TLS handshakes and 16 connections; not played."""
+    record = not_exercised("resources", "unauthenticated_tls_connections", 8, 64, "0051")
+    record["also"] = {"connections": {"historical": 16, "current": 4096}}
+    return record
+
+
 def capacity_and_flow(binary, out, pki):
     broker = broker_with(binary, out, pki)
     try:
@@ -765,10 +773,12 @@ def main():
                              ("clients", public_clients, ()),
                              ("authority", authority, (policy,)),
                              ("tls-close-notify", tls_close_notify, ()),
-                             ("resources", capacity_and_flow, ())]
+                             ("resources", frozen_resources, ())]
                     for label, operation, rest in cases:
-                        receipt["groups"][label] = operation(binary, out / label, pki, *rest)
-                        print(label, "PASS", flush=True)
+                        value = operation(binary, out / label, pki, *rest)
+                        receipt["groups"][label] = value
+                        frozen = isinstance(value, dict) and value.get("status") == NOT_EXERCISED
+                        print(label, NOT_EXERCISED if frozen else "PASS", flush=True)
                 elif mode in ("hooks", "seal"):
                     receipt["groups"]["expiry"] = deadlines(binary, out / "expiry", pki,
                                                              only="unstarted" if mode == "seal" else None)
