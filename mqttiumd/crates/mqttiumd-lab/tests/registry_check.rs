@@ -1,0 +1,300 @@
+//! The mechanical check of the P1 registry, machine `inbound_qos2`, against
+//! the real owner (stage 1).
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use mqttiumd_lab::registry_check::check::Kind;
+use mqttiumd_lab::registry_check::explore::Report;
+use mqttiumd_lab::registry_check::gaps::KNOWN_GAPS;
+use mqttiumd_lab::registry_check::registry::Registry;
+use mqttiumd_lab::registry_check::world::{Action, EffectChoice, OutcomeChoice};
+use mqttiumd_lab::registry_check::{DEPTH, MACHINE, load, run};
+
+fn contracts() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts/v1")
+}
+
+fn registry() -> Registry {
+    load(&contracts(), MACHINE).expect("the registry loads")
+}
+
+/// A readable summary of a report.
+fn summary(registry: &Registry, report: &Report) -> String {
+    let points = registry.points().expect("structurally complete");
+    let unreachable = points
+        .iter()
+        .filter(|(_, _, _, rule)| registry.rules[*rule].disposition == "UNREACHABLE")
+        .count();
+    let mut out = format!(
+        "{} rules, {} guard points ({} UNREACHABLE); states {:?}; {} transitions checked; \
+         {} probes excluded by profile; {} state checks\n",
+        registry.rules.len(),
+        points.len(),
+        unreachable,
+        report.states,
+        report.transitions,
+        report.excluded,
+        report.state_checks
+    );
+    let mut never = Vec::new();
+    for (state, event, point, rule) in &points {
+        let key = mqttiumd_lab::registry_check::registry::point_key(state, event, point);
+        let rule = &registry.rules[*rule];
+        match report.coverage.get(&key) {
+            Some(coverage) => out.push_str(&format!(
+                "  {key} -> {} : {} steps from {} pre-states\n",
+                rule.id,
+                coverage.steps,
+                coverage.states.len()
+            )),
+            None => {
+                let value = |name: &str| {
+                    point
+                        .iter()
+                        .find(|(dimension, _)| dimension == name)
+                        .map(|(_, value)| value.as_str())
+                };
+                let twin: Vec<(String, String)> = point
+                    .iter()
+                    .map(|(d, v)| {
+                        if d == "effect_capacity" {
+                            (d.clone(), "sufficient".to_owned())
+                        } else {
+                            (d.clone(), v.clone())
+                        }
+                    })
+                    .collect();
+                let twin = mqttiumd_lab::registry_check::registry::point_key(state, event, &twin);
+                let why = if rule.disposition == "UNREACHABLE" {
+                    "UNREACHABLE row"
+                } else if value("refusal") == Some("fenced")
+                    && value("outcome") != Some("rejected_certain")
+                {
+                    "refusal qualifies only a refusal"
+                } else if state == "Absent" && value("connection") == Some("resumed") {
+                    "no exchange, so no earlier PUBLISH: connection is same"
+                } else if value("outcome") == Some("retired") {
+                    "S0 store reports no RetiredOutcomeUnavailable"
+                } else if value("effect_capacity") == Some("insufficient")
+                    && report
+                        .coverage
+                        .get(&twin)
+                        .is_some_and(|twin| twin.max_demand == 0)
+                {
+                    "the transition publishes nothing: no filling makes room short"
+                } else {
+                    "UNEXERCISED"
+                };
+                never.push((why, format!("{key} -> {} ({})", rule.id, rule.disposition)));
+            }
+        }
+    }
+    never.sort();
+    out.push_str(&format!("never reached ({}):\n", never.len()));
+    for (why, line) in never {
+        out.push_str(&format!("  [{why}] {line}\n"));
+    }
+    out.push_str(&format!("findings ({}):\n", report.groups.len()));
+    for ((rule, kind), group) in &report.groups {
+        out.push_str(&format!("- {rule} / {kind} x{}\n", group.count));
+        for (variant, (count, example)) in &group.variants {
+            out.push_str(&format!(
+                "  * x{count} {variant}\n    at {}\n    {}\n",
+                example.point,
+                example.reproducer().replace('\n', "\n    ")
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_registry_agrees_with_the_owner_but_for_the_known_gaps() {
+    let registry = registry();
+    let started = Instant::now();
+    // A deeper on-demand run: MQTTIUMD_REGISTRY_DEPTH=<actions>.
+    let depth = std::env::var("MQTTIUMD_REGISTRY_DEPTH")
+        .ok()
+        .and_then(|depth| depth.parse().ok())
+        .unwrap_or(DEPTH);
+    let report = run(&registry, depth);
+    let elapsed = started.elapsed();
+    println!("{}", summary(&registry, &report));
+    println!("explored in {elapsed:?}");
+    let found = report.keys();
+    let known: BTreeSet<(String, Kind)> = KNOWN_GAPS
+        .iter()
+        .map(|gap| (gap.rule.to_owned(), gap.kind))
+        .collect();
+    let new: Vec<_> = found.difference(&known).collect();
+    let gone: Vec<_> = known.difference(&found).collect();
+    assert!(new.is_empty(), "unlisted disagreements: {new:?}");
+    assert!(gone.is_empty(), "listed gaps that no longer disagree: {gone:?}");
+}
+
+#[test]
+fn every_unreachable_row_has_an_executable_backing_and_no_other_row_has_one() {
+    use mqttiumd_lab::registry_check::unreachable::BACKINGS;
+    let registry = registry();
+    let unreachable: BTreeSet<&str> = registry
+        .rules
+        .iter()
+        .filter(|rule| rule.disposition == "UNREACHABLE")
+        .map(|rule| rule.id.as_str())
+        .collect();
+    let backed: BTreeSet<&str> = BACKINGS.iter().map(|(id, _)| *id).collect();
+    assert_eq!(unreachable, backed);
+    assert_eq!(backed.len(), BACKINGS.len(), "one backing per row");
+}
+
+#[test]
+fn every_stage_one_profile_is_an_s0_profile() {
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    // The profile exclusions of the retired rows hold only where the store
+    // retires nothing.
+    assert!(PROFILES.iter().all(|profile| !profile.receipts));
+}
+
+#[test]
+fn a_slot_without_an_exchange_makes_every_result_stale() {
+    use mqttiumd_lab::registry_check::check::{derive, identity};
+    use mqttiumd_lab::registry_check::explore::replay;
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    let registry = registry();
+    // The admission of PID 1 is refused, then its release would be: the
+    // slot is empty again, and the results of the ended operation are
+    // stale whatever they report.
+    let trace = [
+        Action::Publish { pid: 1, big: false },
+        Action::Result {
+            op: 0,
+            effect: EffectChoice::Persist,
+            outcome: OutcomeChoice::RejectedCapacity,
+        },
+    ];
+    let world = replay(PROFILES[0], &trace).expect("applied");
+    assert!(world.shadow.slots.is_empty());
+    assert_eq!(identity(&world.shadow, 0), "stale");
+    for outcome in [
+        OutcomeChoice::Committed,
+        OutcomeChoice::RejectedCapacity,
+        OutcomeChoice::Unknown,
+    ] {
+        let probe = Action::Result {
+            op: 0,
+            effect: EffectChoice::Persist,
+            outcome,
+        };
+        let derived = derive(&registry, &world, &probe, 6).expect("an event of the machine");
+        assert!(
+            derived
+                .point
+                .contains(&("identity".to_owned(), "stale".to_owned()))
+        );
+    }
+}
+
+#[test]
+fn the_release_invariant_fires_when_violated() {
+    use mqttiumd_lab::registry_check::explore::replay;
+    use mqttiumd_lab::registry_check::unreachable::no_release_before_pubrel;
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    // PID 1 awaits its PUBREL; a shadow that wrongly records a release
+    // command for its exchange must be refused.
+    let trace = [
+        Action::Publish { pid: 1, big: false },
+        Action::Result {
+            op: 0,
+            effect: EffectChoice::Persist,
+            outcome: OutcomeChoice::Committed,
+        },
+    ];
+    let mut world = replay(PROFILES[0], &trace).expect("applied");
+    assert_eq!(no_release_before_pubrel(&world), Ok(()));
+    world.shadow.slots.get_mut(&1).expect("PID 1").releases.push(0);
+    assert!(no_release_before_pubrel(&world).is_err());
+}
+
+#[test]
+fn the_checker_reports_the_reverted_repair_of_the_fenced_release() {
+    // The repair that made a fenced release arm a deadline instead of
+    // persisting a new preparation at once (the row required Persist),
+    // reverted in a copy of the registry held in memory: the checker must
+    // report what the repaired row does not, with a reproducer.
+    use mqttiumd_lab::registry_check::explore::{Report, explore};
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    const ROW: &str = "inbound_qos2.release_pending.rejected.prepare_again";
+    let details = |registry: &Registry| {
+        let mut report = Report::default();
+        explore(registry, PROFILES[0], 3, &mut report);
+        report
+    };
+    let repaired = details(&registry());
+    let mut reverted = registry();
+    let rule = reverted
+        .rules
+        .iter_mut()
+        .find(|rule| rule.id == ROW)
+        .expect("the row");
+    rule.required = vec!["Persist".into()];
+    rule.forbidden = vec!["EmitPubcomp".into(), "EmitPubcompNotFound".into()];
+    let report = details(&reverted);
+    let key = (ROW.to_owned(), Kind::RequiredEffectMissing);
+    let before: BTreeSet<&String> = repaired
+        .groups
+        .get(&key)
+        .map(|group| group.variants.keys().collect())
+        .unwrap_or_default();
+    let (_, example) = report
+        .groups
+        .get(&key)
+        .expect("the reverted row is reported")
+        .variants
+        .iter()
+        .find(|(variant, _)| variant.starts_with("Persist missing") && !before.contains(variant))
+        .map(|(_, example)| example)
+        .expect("a disagreement the repaired row does not have");
+    println!("{}\n{}", example.detail, example.reproducer());
+    assert_eq!(
+        example.trace,
+        [
+            Action::Publish { pid: 1, big: false },
+            Action::Result {
+                op: 0,
+                effect: EffectChoice::Persist,
+                outcome: OutcomeChoice::Committed,
+            },
+            Action::Pubrel { pid: 1 },
+        ]
+    );
+}
+
+#[test]
+fn the_gate_refuses_a_planted_required_effect() {
+    // A wrong required effect planted in a row that agrees with the owner:
+    // the checker reports it under a key no known gap lists.
+    use mqttiumd_lab::registry_check::explore::{Report, explore};
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    const ROW: &str = "inbound_qos2.await_pubrel.pubrel.release";
+    let mut planted = registry();
+    planted
+        .rules
+        .iter_mut()
+        .find(|rule| rule.id == ROW)
+        .expect("the row")
+        .required
+        .push("EmitPubcomp".into());
+    let mut report = Report::default();
+    explore(&planted, PROFILES[0], 2, &mut report);
+    let key = (ROW.to_owned(), Kind::RequiredEffectMissing);
+    let group = report.groups.get(&key).expect("the planted effect is reported");
+    println!("{}\n{}", group.example.detail, group.example.reproducer());
+    assert!(group.example.detail.starts_with("EmitPubcomp missing"));
+    assert!(
+        !KNOWN_GAPS
+            .iter()
+            .any(|gap| gap.rule == ROW && gap.kind == Kind::RequiredEffectMissing)
+    );
+}
