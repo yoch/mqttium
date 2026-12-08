@@ -386,7 +386,8 @@ async def protocol_matrix(broker, cursor, case):
         original = session_row(session_snapshot(broker), 'protocol-owner')
         duplicate = b'\x11\xff\xff\xff\xff' * 2
         for name, command, reason in (
-            ('response_information', connect_packet('protocol-owner', flags=2, properties=b'\x19\x01'), 0x83),
+            # Since 99ed5add Request Response Information alone is taken; a user name is outside.
+            ('user_name', connect_packet('protocol-owner', flags=2, user_name='u'), 0x83),
             ('duplicate_connect_expiry', connect_packet('protocol-owner', flags=2, properties=duplicate), 0x82),
             ('truncated_connect_expiry', connect_packet('protocol-owner', flags=2, properties=b'\x11\0\0\0'), 0x81),
         ):
@@ -394,13 +395,13 @@ async def protocol_matrix(broker, cursor, case):
             try:
                 cursor.read();before = cursor.last
                 wire.send(command)
-                response = rejected(wire, 0x20, reason, allow_clean_close=name != 'response_information')
+                response = rejected(wire, 0x20, reason, allow_clean_close=name != 'user_name')
                 cursor.read()
                 refusals = [event for event in cursor.recent if int(event['seq']) > before
                             and event['kind'] == 'packet_refused']
                 require(len(refusals) == 1, 'session_protocol_cause_missing')
                 event = refusals[0]
-                expected = {'response_information': 'ConnectOutsideProfile',
+                expected = {'user_name': 'ConnectOutsideProfile',
                             'duplicate_connect_expiry': 'DuplicateProperty',
                             'truncated_connect_expiry': 'TruncatedField'}[name]
                 require(event['details']['reason'] == reason and event['details']['code'] == expected,
