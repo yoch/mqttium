@@ -11444,6 +11444,8 @@ mod sharded_lease;
 mod sharded_retained;
 #[path = "runtime_tests/space_wake.rs"]
 mod space_wake;
+#[path = "runtime_tests/startup_stop.rs"]
+mod startup_stop;
 #[path = "runtime_tests/stop_wake.rs"]
 mod stop_wake;
 #[path = "runtime_tests/takeover_framed.rs"]
