@@ -387,3 +387,37 @@ fn removing_a_session_examines_no_exchange_of_the_session_moved_into_its_place()
     assert_eq!(owner.session_by_client.get(&bytes(b"c")), Some(&0));
     assert_eq!(owner.slots.len(), usize::from(OTHERS));
 }
+
+/// A connection bound to a session whose exchanges await their PUBREL, with
+/// no PUBACK pending, neither binds nor closes by examining them: the third
+/// session of `crowded()`, its 30 000 exchanges recovered, is resumed on a
+/// connection that then closes. The close ends none of them.
+#[test]
+fn binding_and_closing_a_session_with_no_puback_pending_examine_none_of_its_exchanges() {
+    let mut owner = crowded();
+    let counts = Counts::watch(&mut owner);
+    let reader = ConnectionGeneration::new(CONN + 3);
+    let _ = applied(
+        &mut owner,
+        Input::Packet {
+            connection: reader,
+            ingress_order: 0,
+            packet: InboundPacket::ConnectResume {
+                client_id: bytes(b"c"),
+            },
+        },
+    );
+    assert_eq!(
+        owner.session_for_connection(reader),
+        Some(SessionId::new(3))
+    );
+    let bind = counts.take(Work::BindingSlotExamined);
+    let closed = close(&mut owner, &counts, CONN + 3);
+    let unbind = counts.take(Work::BindingSlotExamined);
+    assert_eq!(owner.slots.len(), usize::from(OTHERS), "the close ended none");
+    assert_eq!(
+        (bind, closed, unbind),
+        (0, 0, 0),
+        "slots examined by the bind, the close and the unbind"
+    );
+}

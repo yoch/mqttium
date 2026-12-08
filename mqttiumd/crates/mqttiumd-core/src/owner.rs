@@ -2191,11 +2191,17 @@ impl Owner {
     /// bound to. `None` when there is none.
     fn closing_slots(&mut self, connection: ConnectionGeneration) -> Option<SmallIndexSet> {
         let mut candidates = self.slots_by_closing.remove(&connection);
+        self.work.note(
+            crate::work::Work::ClosedSlot,
+            candidates.as_ref().map_or(0, SmallIndexSet::len),
+        );
         if let Some(session) = self.session_of(connection)
             && let Some(indices) = self
                 .slots_by_session
                 .get(&self.sessions.as_slice()[session].id)
         {
+            self.work
+                .note(crate::work::Work::ClosedSlot, indices.len());
             for index in indices {
                 if self.slots.get(index).and_then(Slot::ack_pending_on) == Some(connection) {
                     candidates.get_or_insert_default().insert(index);
@@ -5497,8 +5503,6 @@ impl Owner {
         let Some(candidates) = self.closing_slots(connection) else {
             return Ok(());
         };
-        self.work
-            .note(crate::work::Work::ClosedSlot, candidates.len());
         // A bound connection ends the exchanges of its own session only.
         let session = self
             .session_of(connection)
