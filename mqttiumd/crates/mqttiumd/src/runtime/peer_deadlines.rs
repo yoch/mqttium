@@ -476,6 +476,10 @@ impl PeerDeadlines {
         credit_progress: Instant,
     ) {
         self.settle_head(peers, started, credit_progress);
+        #[cfg(test)]
+        if let Some(between) = BETWEEN_SETTLE_READS.with(|seam| seam.borrow_mut().take()) {
+            between(peers);
+        }
         self.last_settle = self.heap.peek().and_then(|&Reverse(head)| {
             let row = peers.row(&head.1)?;
             Some(Settled {
@@ -661,4 +665,9 @@ fn planted_unarmed(peer: &mut Peer, kind: PeerDeadline) -> bool {
 #[cfg(test)]
 thread_local! {
     pub(super) static PLANTED: std::cell::Cell<Planted> = const { std::cell::Cell::new(Planted::None) };
+    /// Run once by the next settle of this thread after it computed the
+    /// earliest entry's deadline and before it recorded the settle
+    /// (tests): a packet heard there by a transport.
+    pub(super) static BETWEEN_SETTLE_READS: std::cell::RefCell<Option<Box<dyn FnOnce(&PeerTable)>>> =
+        const { std::cell::RefCell::new(None) };
 }

@@ -12,7 +12,9 @@
 //! Alive runs from the last packet the core took, on the frozen clock,
 //! until a test records one (`Connection::heard_at`).
 use super::*;
-use crate::runtime::peer_deadlines::{PeerDeadline, SETTLE_GRID, deadline_of, same_cell};
+use crate::runtime::peer_deadlines::{
+    BETWEEN_SETTLE_READS, PeerDeadline, SETTLE_GRID, deadline_of, same_cell,
+};
 
 /// The earliest deadline `generation` owes, from its fields.
 fn owed(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> Option<Instant> {
@@ -120,6 +122,77 @@ fn a_keep_alive_moved_by_a_packet_parked_in_its_transport_is_settled_before_the_
         clock.advance(Duration::from_millis(40));
         assert!(clock.now() < due);
         runtime.peers[&generation].io.heard_at(clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        runtime.settle_wait(clock.now());
+        let owed = owed(runtime, generation).expect("a Keep Alive owed");
+        assert!(
+            owed > due + SETTLE_GRID,
+            "the packet heard did not move the Keep Alive"
+        );
+        let head = runtime.peer_deadlines.head();
+        assert!(
+            head.is_some_and(
+                |(at, _)| at <= owed && (at == owed || same_cell(runtime.started, at, owed))
+            ),
+            "the wait ends {:?} from now, the connection owes nothing for {:?}",
+            head.map(|(at, _)| at.saturating_duration_since(clock.now())),
+            owed.saturating_duration_since(clock.now()),
+        );
+        drop(socket);
+    });
+}
+
+/// The settle records the transport's mark it computed the Keep Alive
+/// from, not one read after: an acknowledgement parked in the transport
+/// between the computation of the earliest deadline and the record of the
+/// settle pairs the old deadline with a mark that no longer differs from
+/// the transport's, and the next settle inside the grid would keep the
+/// old deadline, a whole Keep Alive early.
+#[test]
+fn a_packet_heard_between_the_two_reads_of_a_settle_is_settled_by_the_next() {
+    with_runtime(128, |runtime, _| {
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, client) = peer(runtime);
+        let socket = Some(client);
+        runtime
+            .connect(
+                generation,
+                codec::Connect {
+                    keep_alive: 60,
+                    ..connect_packet(b"settle-between")
+                },
+            )
+            .unwrap();
+        until(runtime, |r| {
+            r.session_requests.is_empty() && r.frames.is_empty()
+        });
+        assert!(runtime.peers[&generation].io.last_heard().is_none());
+        let due = runtime.peers[&generation].last_heard_or_packet(runtime.started)
+            + Duration::from_millis(keep_alive_ms(60))
+            + Duration::from_nanos(1);
+        clock.advance(due - Duration::from_millis(60) - clock.now());
+        // The pass 60 ms before the Keep Alive settles the head at it; the
+        // transport hears an acknowledgement it parks between the two reads.
+        let heard = clock.now();
+        BETWEEN_SETTLE_READS.with(|seam| {
+            *seam.borrow_mut() = Some(Box::new(move |peers: &PeerTable| {
+                peers[&generation].io.heard_at(heard);
+            }));
+        });
+        runtime.turn_at(clock.now()).unwrap();
+        runtime.settle_wait(clock.now());
+        assert!(
+            BETWEEN_SETTLE_READS.with(|seam| seam.borrow().is_none()),
+            "no settle ran"
+        );
+        assert_eq!(
+            runtime.peer_deadlines.head(),
+            Some((due, PeerDeadline::KeepAlive)),
+            "the head was computed before the packet was heard"
+        );
+        // 40 ms later, within the gate, an unrelated pass.
+        clock.advance(Duration::from_millis(40));
+        assert!(clock.now() < due);
         runtime.turn_at(clock.now()).unwrap();
         runtime.settle_wait(clock.now());
         let owed = owed(runtime, generation).expect("a Keep Alive owed");
