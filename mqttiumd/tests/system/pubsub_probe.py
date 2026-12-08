@@ -17,7 +17,8 @@ from urllib.parse import quote
 
 from tcp_probe import (
     Frame, FrameDecoder, Observations, ReceiptFailure, Wire, connect_packet,
-    packet, publish_packet, pubrel_packet, require, utf8, variable_integer,
+    packet, positive_acknowledgements, publish_packet, pubrel_packet, require, utf8,
+    variable_integer,
 )
 
 MAX_FILTERS = 8
@@ -214,7 +215,9 @@ class PubsubWire(Wire):
             raise ValueError('QoS 1/2 requires a Packet Identifier')
         self.send(publish_packet(topic, payload, identifier, qos=qos, dup=dup))
         frame = self.wait(0x40 if qos == 1 else 0x50, identifier)
-        require(frame.ack() == (identifier, 0), "publisher_ack_refused")
+        actual, reason = frame.ack()
+        require(actual == identifier and reason in positive_acknowledgements(frame.kind),
+                "publisher_ack_refused", repr(frame.ack()))
         if qos == 2:
             self.send(pubrel_packet(identifier))
             require(self.wait(0x70, identifier).ack() == (identifier, 0), "publisher_completion_refused")

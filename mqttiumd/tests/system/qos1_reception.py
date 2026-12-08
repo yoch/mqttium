@@ -22,7 +22,8 @@ import time
 
 from tcp_probe import (
     Frame, FrameDecoder, Observations, ReceiptFailure, Wire, assert_no_positive_ack,
-    database, operation_hex, packet, publish_packet, pubrel_packet, require, write_json,
+    database, operation_hex, packet, positive_acknowledgements, publish_packet, pubrel_packet,
+    require, write_json,
 )
 from tcp_reception import Broker, writer_available
 
@@ -701,7 +702,9 @@ def takeover_late_commit(binary: Path, case: Path) -> dict:
             frame = second.poll(max(0, deadline - time.monotonic()))
             if frame is None:
                 break
-            require(frame.kind == 0x40 and frame.ack() == (7, 0), "unexpected_takeover_frame")
+            require(frame.kind == 0x40 and frame.ack()[0] == 7
+                    and frame.ack()[1] in positive_acknowledgements(0x40), "unexpected_takeover_frame",
+                    repr(frame.ack()))
         frames = [event for event in broker.events() if int(event["seq"]) > before and
                   event["kind"] == "frame_queued" and event.get("connection") == first_generation and
                   event.get("details", {}).get("packet_kind") == "PUBACK"]
