@@ -10300,7 +10300,12 @@ fn tls_terminal_writer_cannot_discard_an_already_decoded_normal_disconnect() {
             facts.last(),
             Some(net::Incoming::Packet { first: 0xe0, .. })
         ));
-        client.sock.shutdown(std::net::Shutdown::Both).unwrap();
+        // A reset ends the transport: the peer's end of input alone leaves it
+        // open for output until the runtime closes it.
+        socket2::SockRef::from(&client.sock)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
         let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&generation].io.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
