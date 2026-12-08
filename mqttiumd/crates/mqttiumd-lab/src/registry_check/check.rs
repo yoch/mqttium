@@ -186,9 +186,7 @@ pub struct Derived {
 pub fn derive(registry: &Registry, world: &World, action: &Action, free: usize) -> Option<Derived> {
     let shadow = &world.shadow;
     let (pid, event) = target(shadow, action)?;
-    let raw = world
-        .owner
-        .raw_exchange(PRODUCER, super::shadow::pid(pid));
+    let raw = world.owner.raw_exchange(PRODUCER, super::shadow::pid(pid));
     let class = class_of(raw.as_ref());
     let demand = match &class {
         Class::Modelled(name) => demand(
@@ -273,13 +271,13 @@ fn owner_of(shadow: &Shadow, effect: &Effect) -> Owner {
             None => Owner::Other,
         },
         Effect::EmitFrame {
-            connection, frame, ..
-        } if connection.session == PRODUCER => match frame {
-            OutboundFrame::Pubrec { packet_id, .. }
-            | OutboundFrame::Pubcomp { packet_id, .. }
-            | OutboundFrame::Puback { packet_id, .. } => Owner::Exchange(packet_id.get()),
-            _ => Owner::Other,
-        },
+            connection,
+            frame:
+                OutboundFrame::Pubrec { packet_id, .. }
+                | OutboundFrame::Pubcomp { packet_id, .. }
+                | OutboundFrame::Puback { packet_id, .. },
+            ..
+        } if connection.session == PRODUCER => Owner::Exchange(packet_id.get()),
         Effect::CloseConnection { connection, .. } => Owner::Connection(*connection),
         Effect::ArmDeadline { .. } => Owner::Deadline,
         _ => Owner::Other,
@@ -362,7 +360,11 @@ pub fn observed(stepped: &Stepped, absorbed: bool, closed: bool) -> String {
         StepOutcome::Exhausted { exhaustion, .. } => format!("Exhausted({exhaustion:?})"),
         StepOutcome::Fatal(fault) => {
             let name = format!("{fault:?}");
-            let name = name.split([' ', '{', '(']).next().unwrap_or_default().to_owned();
+            let name = name
+                .split([' ', '{', '('])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
             format!("Fatal({name})")
         }
     }
@@ -425,7 +427,10 @@ pub fn compare(rule: &Rule, seen: &Observation<'_>) -> Vec<(Kind, String)> {
         if after != Class::Modelled(leak(&rule.next_state_class)) {
             out.push((
                 Kind::NextState,
-                format!("row says {}, the exchange is {after}", rule.next_state_class),
+                format!(
+                    "row says {}, the exchange is {after}",
+                    rule.next_state_class
+                ),
             ));
         } else if rule.disposition == "IGNORE_STALE" && seen.pre_raw != seen.post_raw {
             out.push((
@@ -491,13 +496,19 @@ pub fn divergence(shadow: &Shadow, pid: u16, raw: Option<&RawExchange>) -> Optio
                         RawExchangeState::ReleasePending {
                             operation, phase, ..
                         },
-                    ) => shadow.ops[op].operation == operation && phase != CommandPhase::RejectedCertain,
+                    ) => {
+                        shadow.ops[op].operation == operation
+                            && phase != CommandPhase::RejectedCertain
+                    }
                     (
                         Belief::ReleaseFenced { op },
                         RawExchangeState::ReleasePending {
                             operation, phase, ..
                         },
-                    ) => shadow.ops[op].operation == operation && phase == CommandPhase::RejectedCertain,
+                    ) => {
+                        shadow.ops[op].operation == operation
+                            && phase == CommandPhase::RejectedCertain
+                    }
                     (Belief::ReleaseFenced { op }, RawExchangeState::ReleaseRetry { refused }) => {
                         shadow.ops[op].operation == refused
                     }

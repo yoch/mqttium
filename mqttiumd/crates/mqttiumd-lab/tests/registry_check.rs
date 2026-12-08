@@ -131,7 +131,10 @@ fn the_registry_agrees_with_the_owner_but_for_the_known_gaps() {
     let new: Vec<_> = found.difference(&known).collect();
     let gone: Vec<_> = known.difference(&found).collect();
     assert!(new.is_empty(), "unlisted disagreements: {new:?}");
-    assert!(gone.is_empty(), "listed gaps that no longer disagree: {gone:?}");
+    assert!(
+        gone.is_empty(),
+        "listed gaps that no longer disagree: {gone:?}"
+    );
 }
 
 #[test]
@@ -213,7 +216,13 @@ fn the_release_invariant_fires_when_violated() {
     ];
     let mut world = replay(PROFILES[0], &trace).expect("applied");
     assert_eq!(no_release_before_pubrel(&world), Ok(()));
-    world.shadow.slots.get_mut(&1).expect("PID 1").releases.push(0);
+    world
+        .shadow
+        .slots
+        .get_mut(&1)
+        .expect("PID 1")
+        .releases
+        .push(0);
     assert!(no_release_before_pubrel(&world).is_err());
 }
 
@@ -289,7 +298,10 @@ fn the_gate_refuses_a_planted_required_effect() {
     let mut report = Report::default();
     explore(&planted, PROFILES[0], 2, &mut report);
     let key = (ROW.to_owned(), Kind::RequiredEffectMissing);
-    let group = report.groups.get(&key).expect("the planted effect is reported");
+    let group = report
+        .groups
+        .get(&key)
+        .expect("the planted effect is reported");
     println!("{}\n{}", group.example.detail, group.example.reproducer());
     assert!(group.example.detail.starts_with("EmitPubcomp missing"));
     assert!(

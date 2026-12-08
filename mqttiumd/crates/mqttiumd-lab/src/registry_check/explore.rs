@@ -546,7 +546,10 @@ pub fn run_probe(
         .copied()
         .filter(|other| {
             matches!(
-                world.owner.raw_exchange(PRODUCER, pid(*other)).map(|r| r.state),
+                world
+                    .owner
+                    .raw_exchange(PRODUCER, pid(*other))
+                    .map(|r| r.state),
                 Some(RawExchangeState::AnswerHeld { .. })
             )
         })
@@ -615,7 +618,10 @@ fn variant_context(world: &World, probe: &Action, fill: usize) -> String {
     };
     let held = PIDS.iter().any(|other| {
         matches!(
-            world.owner.raw_exchange(PRODUCER, pid(*other)).map(|r| r.state),
+            world
+                .owner
+                .raw_exchange(PRODUCER, pid(*other))
+                .map(|r| r.state),
             Some(RawExchangeState::AnswerHeld { .. })
         )
     });

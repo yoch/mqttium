@@ -2455,31 +2455,15 @@ impl Owner {
                 refused: refused.operation,
             },
             SlotState::AckPending { .. } => RawExchangeState::AckPending,
-            SlotState::AnswerHeld { resent, .. } => RawExchangeState::AnswerHeld { resent: *resent },
+            SlotState::AnswerHeld { resent, .. } => {
+                RawExchangeState::AnswerHeld { resent: *resent }
+            }
         };
         Some(RawExchange {
             exchange: slot.exchange,
             state,
             admission: slot.admission.as_ref().map(|admission| admission.operation),
         })
-    }
-
-    /// The terminal phase the owner retains for an ended operation of an
-    /// inbound exchange, if it still retains it among its latest ended
-    /// operations. Data for an external checker; the product does not read
-    /// it.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn raw_retained_terminal(&self, operation: OperationId) -> Option<CommandPhase> {
-        match self.finished_by_op.as_ref() {
-            Some(index) => index.get(&operation).map(|(item, _)| item.phase),
-            None => self
-                .finished
-                .iter()
-                .filter(|item| item.operation == operation)
-                .last()
-                .map(|item| item.phase),
-        }
     }
 
     /// Whether any inbound exchange currently has an answer held behind an

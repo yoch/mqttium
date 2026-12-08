@@ -121,7 +121,11 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         Disposition,
         &[AdmissionLimits],
     ),
-    gap("inbound_qos2.absent.publish.admit", NextState, &[AdmissionLimits]),
+    gap(
+        "inbound_qos2.absent.publish.admit",
+        NextState,
+        &[AdmissionLimits],
+    ),
     gap(
         "inbound_qos2.absent.publish.admit",
         RequiredEffectMissing,
@@ -217,8 +221,16 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         Disposition,
         &[HeldResend],
     ),
-    gap("inbound_qos2.await_pubrel.publish.defer", NextState, &[HeldResend]),
-    gap("inbound_qos2.await_pubrel.publish.replay", NextState, &[HeldResend]),
+    gap(
+        "inbound_qos2.await_pubrel.publish.defer",
+        NextState,
+        &[HeldResend],
+    ),
+    gap(
+        "inbound_qos2.await_pubrel.publish.replay",
+        NextState,
+        &[HeldResend],
+    ),
     gap(
         "inbound_qos2.await_pubrel.publish.replay",
         RequiredEffectMissing,
