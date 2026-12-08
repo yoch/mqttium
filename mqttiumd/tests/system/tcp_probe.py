@@ -314,19 +314,26 @@ def assert_stale_filtered(events: list[dict], generation: str) -> None:
 
 
 @functools.cache
-def ready_details_limit() -> int:
-    """Read the field bound of `ready` from the v1 product-event schema.
+def schema_detail_limits() -> tuple[int, int]:
+    """Read the bounds of `ready` and `counters` from the v1 product-event schema.
 
-    `ready` has its own closed record (decision 0067); a second numeric copy
-    here would fall behind the schema when the readiness record grows.
+    Each has its own record (decision 0067): `ready` a closed set of fields,
+    `counters` one `counts` map of decimal tallies. A second numeric copy
+    here would fall behind the schema when either record grows.
     """
     path = Path(__file__).resolve().parents[2] / "contracts/schema/v1/product-event.schema.json"
     with path.open("rb") as stream:
         encoded = stream.read(262145)
     require(len(encoded) <= 262144, "product_event_schema_budget")
-    limit = json.loads(encoded)["$defs"]["ready_details"]["maxProperties"]
-    require(isinstance(limit, int) and 40 <= limit <= 256, "product_event_schema_bound")
-    return limit
+    schema = json.loads(encoded)
+    ready = schema["$defs"]["ready_details"]["maxProperties"]
+    counters = [branch["then"]["properties"]["details"]["properties"]["counts"]["maxProperties"]
+                for branch in schema["allOf"]
+                if branch.get("if", {}).get("properties", {}).get("kind", {}).get("const") == "counters"]
+    require(len(counters) == 1, "product_event_schema_bound")
+    for limit in (ready, counters[0]):
+        require(isinstance(limit, int) and 40 <= limit <= 256, "product_event_schema_bound")
+    return ready, counters[0]
 
 
 def read_events(path: Path) -> list[dict]:
@@ -350,7 +357,17 @@ def read_events(path: Path) -> list[dict]:
         require(isinstance(event.get("kind"), str) and len(event["kind"]) <= 48, "product_event_kind")
         require(isinstance(event.get("pid"), int) and event["pid"] > 0, "product_event_pid")
         details = event.get("details", {})
-        limit = ready_details_limit() if event["kind"] == "ready" else 40
+        ready_limit, counts_limit = schema_detail_limits()
+        if event["kind"] == "counters":
+            counts = details.get("counts") if isinstance(details, dict) else None
+            require(isinstance(counts, dict) and list(details) == ["counts"]
+                    and 1 <= len(counts) <= counts_limit
+                    and all(isinstance(name, str) and len(name) <= 48
+                            and isinstance(value, str) and value.isdecimal() and int(value) <= 2**64 - 1
+                            for name, value in counts.items()), "product_event_details")
+            result.append(event)
+            continue
+        limit = ready_limit if event["kind"] == "ready" else 40
         require(isinstance(details, dict) and len(details) <= limit, "product_event_details")
         # Only these typed optional identities admit null. A missing old or
         # expected incarnation is a fact, not an empty diagnostic string.
