@@ -21,8 +21,14 @@ CASES = (
      'let will_install_retained = retained_mask.is_some() && length > 0 && !expired;',
      'let will_install_retained = retained_mask.is_some() && length > 0 && !expired && (admit.will_source.is_none() || !targets.is_empty());',
      'no-targets', 'will_without_targets_missing_retained_value'),
+    # A retained replacement releases its previous payload through the cached
+    # inventory since commit 6ff8893e; the mutation frees it while another
+    # reference still owes it, as `refs <= 1` after the decrement did before.
     ('release-owed-previous-payload', 'mqttiumd-store-sqlite/src/retained.rs',
-     'if refs == 0 {', 'if refs <= 1 {',
+     '.prepare_cached("DELETE FROM payloads WHERE id=?1 AND refs=?2")?\n'
+     '        .execute(params![payload_bytes.as_slice(), u64_blob(1).as_slice()])?;',
+     '.prepare_cached("DELETE FROM payloads WHERE id=?1 AND refs<=?2")?\n'
+     '        .execute(params![payload_bytes.as_slice(), u64_blob(2).as_slice()])?;',
      'routing', 'retained_will_replacement_freed_owed_payload'),
     ('leave-committed-will-pending', 'mqttiumd-store-sqlite/src/will.rs',
      'DELETE FROM wills WHERE id=?1 AND state=2', 'UPDATE wills SET state=2 WHERE id=?1 AND state=2',
@@ -32,6 +38,9 @@ CASES = (
      'Ok(found)', 'Ok(found && false)',
      'pressure', 'retained_will_reconnect_overtook_pending_write'),
 )
+
+# The retained_will_reception cases frozen by decision 0044 (see frozen_pressure).
+FROZEN = {'pressure': 'case frozen: quota changed by decision 0051 (retained_topics 32 \u2192 4096)'}
 
 
 def main(args):
@@ -56,6 +65,15 @@ def main(args):
             for name, filename, original, mutated, case, reason in CASES:
                 directory = out / name
                 directory.mkdir()
+                if case in FROZEN:
+                    # Decision 0044: this control is read only through a frozen
+                    # case; it is recorded as not exercised and not built.
+                    manifest['mutants'].append({'name': name, 'criterion': name, 'case': case, 'expected': reason,
+                                                'status': 'NOT_EXERCISED', 'not_exercised': FROZEN[case],
+                                                'detected': None})
+                    save()
+                    print(f'{name} NOT_EXERCISED: {FROZEN[case]}', flush=True)
+                    continue
                 path = worktree / 'mqttiumd/crates' / filename
                 source = path.read_text()
                 if source.count(original) != 1:
