@@ -67,10 +67,41 @@ pub struct KnownGap {
     pub kind: Kind,
     /// The causes its occurrences come from.
     pub causes: &'static [Cause],
+    /// The fewest actions before the probe that show it: an exploration
+    /// shallower than this cannot see it.
+    pub depth: usize,
+}
+
+impl KnownGap {
+    /// Whether an exploration to `depth` actions must find it.
+    #[must_use]
+    pub const fn expected_at(&self, depth: usize) -> bool {
+        self.depth <= depth
+    }
 }
 
 const fn gap(rule: &'static str, kind: Kind, causes: &'static [Cause]) -> KnownGap {
-    KnownGap { rule, kind, causes }
+    KnownGap {
+        rule,
+        kind,
+        causes,
+        depth: 0,
+    }
+}
+
+/// A gap only an exploration to `depth` actions or more shows.
+const fn deep_gap(
+    rule: &'static str,
+    kind: Kind,
+    causes: &'static [Cause],
+    depth: usize,
+) -> KnownGap {
+    KnownGap {
+        rule,
+        kind,
+        causes,
+        depth,
+    }
 }
 
 use Cause::{
@@ -215,6 +246,20 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         "inbound_qos2.await_pubrel.admission_result.repeat",
         Disposition,
         &[StaleContradiction, Correlation],
+    ),
+    // A committed release, a new exchange on the same Packet Identifier,
+    // its commit, then a contradicting result of an ended operation.
+    deep_gap(
+        "inbound_qos2.await_pubrel.admission_result.rejected_stale",
+        Disposition,
+        &[StaleContradiction],
+        6,
+    ),
+    deep_gap(
+        "inbound_qos2.await_pubrel.release_result.stale",
+        Disposition,
+        &[StaleContradiction],
+        6,
     ),
     gap(
         "inbound_qos2.await_pubrel.publish.defer",

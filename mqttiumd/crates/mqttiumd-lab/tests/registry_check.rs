@@ -126,6 +126,7 @@ fn the_registry_agrees_with_the_owner_but_for_the_known_gaps() {
     let found = report.keys();
     let known: BTreeSet<(String, Kind)> = KNOWN_GAPS
         .iter()
+        .filter(|gap| gap.expected_at(depth))
         .map(|gap| (gap.rule.to_owned(), gap.kind))
         .collect();
     let new: Vec<_> = found.difference(&known).collect();
