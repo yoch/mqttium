@@ -539,6 +539,9 @@
         "publish_gate": [
           "open"
         ],
+        "effect_capacity": [
+          "sufficient"
+        ],
         "answer_order": [
           "preceded"
         ]
@@ -571,7 +574,52 @@
       "mutations": [
         "DEM-MU-04"
       ],
-      "justification": "Record 0050: an earlier publication of the connection is unanswered, so the PUBREC sent again is held for reception order, whatever the capacity: the step emits nothing and creates no command. The held PUBREC leaves with a later step of the session, beside that step's own effects, once the answers before it have left; until then the exchange still awaits its PUBREL. An empty effect set."
+      "justification": "Record 0050: an earlier publication of the connection is unanswered, so the PUBREC sent again is held for reception order: the step emits nothing of its own exchange and creates no command. Its capacity is sufficient when it releases no held answer of another exchange, or the box has room for the one it releases beside it (record 0074, as amended 8 December 2026); otherwise inbound_qos2.await_pubrel.publish.replay_held_defer. The held PUBREC leaves with a later step of the session, beside that step's own effects, once the answers before it have left; until then the exchange still awaits its PUBREL. An empty effect set."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.publish.replay_held_defer",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "open"
+        ],
+        "effect_capacity": [
+          "insufficient"
+        ],
+        "answer_order": [
+          "preceded"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0050; record 0074, as amended 8 December 2026: the PUBREC sent again would be held behind an earlier answer, but the step releases the held answer of another exchange that nothing precedes any more, and the box lacks the room for it for now. The PUBLISH is handed back intact and nothing changes: both answers stay held, and the exchange still awaits its PUBREL. With no held answer to release the repeat consumes nothing and its capacity is sufficient (inbound_qos2.await_pubrel.publish.replay_held). An empty effect set."
     },
     {
       "id": "inbound_qos2.await_pubrel.publish.held",
