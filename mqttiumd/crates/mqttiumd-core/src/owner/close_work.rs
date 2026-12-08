@@ -297,7 +297,7 @@ fn closing(owner: &mut Owner, connection: u64) -> Vec<usize> {
 
 /// A healthy PUBACK pending enters no closing index; the close of its
 /// connection still finds each one. Three PUBACKs pending on the producer's
-/// bound connection are found among its session's exchanges: the set a
+/// bound connection are found in its session's own set: the set a
 /// close would end is the set of slots whose close is that connection's
 /// (the set the closing index held for each), and the close ends exactly
 /// those. A newer connection that takes the session over leaves both sets

@@ -680,6 +680,7 @@ mod tests {
             opened_by: None,
             detached: None,
             will_managed: false,
+            acks: Default::default(),
         }
     }
     #[test]

@@ -394,6 +394,7 @@ impl Owner {
                         opened_by: None,
                         detached: None,
                         will_managed: false,
+                        acks: Default::default(),
                     },
                 )?;
             } else {
@@ -421,6 +422,7 @@ impl Owner {
                 opened_by: None,
                 detached: None,
                 will_managed: false,
+                acks: Default::default(),
             })?;
         }
         let settings = Connection {
