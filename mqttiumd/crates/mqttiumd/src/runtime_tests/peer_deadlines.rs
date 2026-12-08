@@ -739,8 +739,9 @@ fn the_oracle_rejects_a_one_shot_deadline_recorded_as_fired_unheld() {
         let (grace, _grace_socket) = established(runtime, b"grace-unheld", 0);
         let (wire, _wire_socket) = established(runtime, b"wire-unheld", 0);
         let now = crate::mono::now();
-        let cold = runtime.peers.get_mut(&grace).unwrap().cold_mut();
-        cold.closing = Some(("normal_disconnect", now));
+        let peer = runtime.peers.get_mut(&grace).unwrap();
+        peer.decide_close_for_test("normal_disconnect", now);
+        let cold = peer.cold_mut();
         cold.tls_grace = true;
         cold.grace_entered = true;
         runtime.pending_peers.insert(grace);
@@ -987,17 +988,20 @@ fn a_tls_close_whose_terminal_write_is_held_flushes_without_grace() {
             );
             assert_eq!(oracle_at(runtime, now), None);
         }
-        let cold = runtime.peers[&generation].cold.as_deref().unwrap();
+        let peer = &runtime.peers[&generation];
+        let cold = peer.cold.as_deref().unwrap();
         assert!(
-            !cold.closing_flushed && !cold.tls_grace,
+            !cold
+                .flush_target
+                .is_some_and(|target| peer.io.flush_complete(target))
+                && !cold.tls_grace,
             "the held terminal write flushed"
         );
 
         // The close timestamp replaced one second later.
         let replaced = since + Duration::from_secs(1);
         let peer = runtime.peers.get_mut(&generation).unwrap();
-        let (code, _) = peer.closing().unwrap();
-        peer.set_closing((code, replaced));
+        peer.cold_mut().closing.as_mut().unwrap().decided = replaced;
         runtime
             .connections_at(since + CLOSE_FLUSH_FALLBACK + ns)
             .unwrap();

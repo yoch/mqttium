@@ -470,7 +470,10 @@ fn the_peers_end_held_behind_a_full_lane_wakes_the_core() {
     std::thread::sleep(Duration::from_millis(50));
     task.readable(true);
     run(&mut task, 8).unwrap();
-    assert!(connection.input_ended(), "set-up: the task never met the end");
+    assert!(
+        connection.input_ended(),
+        "set-up: the task never met the end"
+    );
     assert!(
         task.stalled.as_ref().is_some_and(|st| !st.held.is_empty()),
         "set-up: the end did not wait behind the full lane"
@@ -505,7 +508,10 @@ fn the_peers_end_after_a_queued_refusal_wakes_the_core() {
     std::thread::sleep(Duration::from_millis(50));
     task.readable(true);
     run(&mut task, 8).unwrap();
-    assert!(connection.input_ended(), "set-up: the task never met the end");
+    assert!(
+        connection.input_ended(),
+        "set-up: the task never met the end"
+    );
     assert!(
         connection.core.activity.load(Ordering::SeqCst),
         "the end after a queued refusal woke no one"
@@ -529,18 +535,28 @@ fn the_watermark_covers_a_written_frame_that_asks_for_no_receipt() {
         })
         .unwrap();
     connection.core.activity.store(false, Ordering::SeqCst);
-    assert_eq!(connection.arm_flush(), (1, 0), "the target and the watermark");
+    assert_eq!(
+        connection.arm_flush(),
+        (1, 0),
+        "the target and the watermark"
+    );
     assert!(!connection.flush_complete(1));
     run(&mut task, 8).unwrap();
     let mut frame = [0u8; 2];
     peer.read_exact(&mut frame).unwrap();
     assert_eq!(frame, [0xd0, 0]);
-    assert!(connection.flush_complete(1), "the written frame is not covered");
+    assert!(
+        connection.flush_complete(1),
+        "the written frame is not covered"
+    );
     assert!(
         connection.core.activity.load(Ordering::SeqCst),
         "the watermark reached the target and woke no one"
     );
     let mut written = Vec::new();
     connection.drain_written(&mut written, 8);
-    assert!(written.is_empty(), "a receipt for a frame that asked for none: {written:?}");
+    assert!(
+        written.is_empty(),
+        "a receipt for a frame that asked for none: {written:?}"
+    );
 }

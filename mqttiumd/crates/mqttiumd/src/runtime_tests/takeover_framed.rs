@@ -241,7 +241,9 @@ fn a_framed_disconnect_is_applied_before_a_takeover_with_one_ordinary_place() {
             .peers
             .get(&old)
             .and_then(|peer| peer.cold.as_deref())
-            .is_some_and(|cold| cold.disconnect_expiry == Some(SessionExpiry::After(100)))
+            .is_some_and(|cold| {
+                cold.closing.and_then(|facts| facts.expiry) == Some(SessionExpiry::After(100))
+            })
             || runtime.closing_inputs.iter().any(|input| {
                 matches!(input,
                     Input::EndSessionWill {

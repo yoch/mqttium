@@ -30,7 +30,12 @@ fn close_code(directory: &Path, generation: ConnectionGeneration) -> Option<Stri
         let event: serde_json::Value = serde_json::from_str(line).ok()?;
         (event["kind"] == "connection_closed"
             && event["connection"].as_str() == Some(&generation.get().to_string()))
-        .then(|| event["details"]["code"].as_str().unwrap_or_default().to_owned())
+        .then(|| {
+            event["details"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
     })
 }
 
