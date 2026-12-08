@@ -160,6 +160,12 @@ if normal_hash!=normal['binary_sha256'] or hooks_hash!=boundaries['binary']['sha
 expected={'A-public-sensor','B-triggers','D-shared-responsibilities','E-takeover','E-fanout-pressure','E-no-local'}
 if {row['group'] for row in normal['cases']}!=expected or len(normal['cases'])!=7:
     raise SystemExit('seven normal public/trigger/responsibility/pressure/NoLocal cases required')
+# Decision 0044: the fanout pressure case and the full-capacity replacement are
+# sized by the historical 16 targets and 128 sessions, frozen and not played.
+takeover=next(row for row in normal['cases'] if row['group']=='E-takeover')
+if (next(row for row in normal['cases'] if row['group']=='E-fanout-pressure')['status']!='NOT_EXERCISED'
+        or takeover['clean_start_at_full_capacity']['status']!='NOT_EXERCISED'):
+    raise SystemExit('frozen capacity cases must be recorded as not exercised')
 public=[row for row in normal['cases'] if row['group']=='A-public-sensor']
 if {(row['sensor_client'],row['dashboard_client']) for row in public}!={('mqttium','paho'),('paho','mqttium')}:
     raise SystemExit('public client roles were not inverted')
