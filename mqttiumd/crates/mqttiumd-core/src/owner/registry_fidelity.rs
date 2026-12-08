@@ -90,7 +90,6 @@ fn a_publish_of_the_identifier_of_a_pending_subscribe_closes_before_the_gate() {
     );
 }
 
-
 /// The places of the box that receipt maintenance keeps in `owner`.
 fn kept(owner: &Owner) -> usize {
     if owner.receipts.enabled { 2 } else { 0 }
@@ -234,7 +233,6 @@ fn a_second_fenced_refusal_of_a_release_arms_no_second_deadline() {
         })
     );
 }
-
 
 /// In this owner receipts are collected, outside the profile S0. A late
 /// RetiredOutcomeUnavailable for a release that retains its fenced refusal
