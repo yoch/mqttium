@@ -47,15 +47,16 @@ REPLAY_RESET = '''        // Mutation: replay incorrectly starts a new publicati
         }
         let refs: Vec<u8> = conn
             .prepare_cached("SELECT refs FROM payloads WHERE id=?1")?'''
-CLAIM_EXCLUSION = ('AND NOT EXISTS(SELECT 1 FROM outbound c '
-                   'WHERE c.publication=o.publication AND c.idx=o.idx) ORDER BY o.idx LIMIT ?2')
-STARTED_ELIGIBLE = ('AND NOT EXISTS(SELECT 1 FROM outbound c '
-                    'WHERE c.publication=o.publication AND c.idx=o.idx AND c.started=0) '
-                    'ORDER BY o.idx LIMIT ?2')
-OFFLINE_SKIPPED = ('AND NOT EXISTS(SELECT 1 FROM outbound c '
-                   'WHERE c.publication=o.publication AND c.idx=o.idx) '
-                   'AND NOT EXISTS(SELECT 1 FROM sessions s '
-                   'WHERE s.id=o.target AND s.detached_by IS NOT NULL) ORDER BY o.idx LIMIT ?2')
+# The sweep's SQL literal spans source lines joined by Rust's `\` continuation.
+SQL_BREAK = ' \\\n' + ' ' * 25
+CLAIM_EXCLUSION = ('FROM outbound c WHERE c.publication=o.publication AND c.idx=o.idx)'
+                   + SQL_BREAK + 'ORDER BY o.idx LIMIT ?2')
+STARTED_ELIGIBLE = ('FROM outbound c WHERE c.publication=o.publication AND c.idx=o.idx '
+                    'AND c.started=0)' + SQL_BREAK + 'ORDER BY o.idx LIMIT ?2')
+OFFLINE_SKIPPED = ('FROM outbound c WHERE c.publication=o.publication AND c.idx=o.idx)'
+                   + SQL_BREAK + 'AND NOT EXISTS(SELECT 1 FROM sessions s '
+                   'WHERE s.id=o.target AND s.detached_by IS NOT NULL)'
+                   + SQL_BREAK + 'ORDER BY o.idx LIMIT ?2')
 ELIGIBILITY = '''                        (Some(expiry), Some(now)) => matches!(
                             expiry
                                 .state(now)
