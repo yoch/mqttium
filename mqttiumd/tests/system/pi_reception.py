@@ -466,12 +466,16 @@ def verify_small_domain(output: str):
             "small_domain_not_executed")
 
 
-def verify_normal_bounds(evidence: dict, final_storage: dict):
-    """Explicit long-run receipt/quota evidence, independent of traffic count."""
+def verify_normal_bounds(evidence: dict, final_storage: dict, limit: int):
+    """Explicit long-run receipt/quota evidence, independent of traffic count.
+
+    `limit` is the receipt quota the broker announced when ready (8192 until
+    09632cd0, decision 0051); every sample must persist that same quota.
+    """
     samples = [window["storage"] for window in evidence["windows"]] + [final_storage]
     for sample in samples:
-        require(int(sample["metadata"]["limit_receipt_slots"], 16) == 8192, "receipt_limit_changed")
-        require(sample["counts"].get("operations", 0) + sample["counts"].get("fences", 0) <= 8192,
+        require(int(sample["metadata"]["limit_receipt_slots"], 16) == limit, "receipt_limit_changed")
+        require(sample["counts"].get("operations", 0) + sample["counts"].get("fences", 0) <= limit,
                 "physical_receipt_limit_exceeded")
     floors = [max((int(row["consumed_through"], 16)
                    for row in sample["retirement"].get("receipt_origins", [])), default=0)
@@ -480,14 +484,15 @@ def verify_normal_bounds(evidence: dict, final_storage: dict):
     applied = evidence["event_counts"].get("receipt_collection_applied", 0)
     require(advances >= 4 and applied >= 5, "receipt_collection_not_observed")
     return {"sampled_nonzero_advances": advances, "applied_collection_facts": applied,
-            "sampled_floors": floors, "unchanged_receipt_limit": 8192}
+            "sampled_floors": floors, "unchanged_receipt_limit": limit}
 
 
 def normal_long(binary: Path, case: Path, count=TARGET_DELIVERIES):
     broker = Broker(binary, case)
     try:
         ready = broker.ready()
-        require(ready["details"]["receipt_slots"] == 8192, "receipt_quota_changed")
+        receipt_slots = ready["details"]["receipt_slots"]
+        require(type(receipt_slots) is int and receipt_slots > 0, "receipt_quota_changed")
         result = {"criterion": "B" if count >= TARGET_DELIVERIES else "driver-smoke",
                   "status": "PASS", "ready": ready, "build": "normal",
                   "required_long_deliveries": TARGET_DELIVERIES,
@@ -502,7 +507,8 @@ def normal_long(binary: Path, case: Path, count=TARGET_DELIVERIES):
         accounts_consistent(final)
         result["final_sql"] = storage_sample(broker)
         if count >= TARGET_DELIVERIES:
-            result["receipt_collection"] = verify_normal_bounds(result["deliveries"], result["final_sql"])
+            result["receipt_collection"] = verify_normal_bounds(result["deliveries"], result["final_sql"],
+                                                               receipt_slots)
         require(all(sample["storage"]["pid"] == broker.process.pid
                     and sample["storage"]["file_inode"] == broker.db.stat().st_ino
                     for sample in result["deliveries"]["windows"]), "normal_process_or_file_changed")
