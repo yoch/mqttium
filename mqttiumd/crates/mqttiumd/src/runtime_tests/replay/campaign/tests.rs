@@ -540,8 +540,12 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
 /// stored for `s`). Since the replay's coordinator consumes a signal left
 /// on a runnable pass, as the served loop does, 446 no longer does either
 /// (the stop finds nothing stored for `s`), and seeds 185, 319, 524 and
-/// 551 do (with the tick: 200, 304, 305 and 398).
-const CAPPED_PUBREL_SEED: u64 = 200;
+/// 551 do (with the tick: 200, 304, 305 and 398). Since a transport whose
+/// peer ended its input stays open until the coordinator closes it, 200
+/// no longer does with the tick (the stop finds nothing stored for `s`):
+/// seeds 199, 304, 305, 398, 446 and 547 of 0..600 do; 185 still does
+/// without it.
+const CAPPED_PUBREL_SEED: u64 = 199;
 const UNCAPPED_PUBREL_SEED: u64 = 185;
 
 /// Whether the faulted run of `seed` reaches the preconditions of the next
@@ -629,16 +633,46 @@ fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
     assert!(failing.is_empty(), "{failing:#?}");
 }
 
+/// Whether the run of `seed` (pubsub family, K = 0, no fault) reaches the
+/// preconditions of the next test: S2 reads m0 again with DUP, and no
+/// oracle failed.
+fn reaches_a_resumed_offline_delivery(seed: u64) -> bool {
+    let outcome = run_seed(spec(Family::PubSub, 0, false), seed, Mutant::None);
+    outcome.executed.first().is_some_and(|run| {
+        run.lines()
+            .any(|l| l.starts_with("read S2 ") && l.contains(" dup m0"))
+    }) && outcome.failures.is_empty()
+}
+
+/// Searches the seeds of the next test in this run's mode
+/// (`MQTTIUMD_CAPPED_IDLE=1` for the tick), seeds 0..600.
+#[test]
+#[ignore = "a search for the seed the resumed offline delivery test names"]
+fn search_resumed_offline_delivery_seeds() {
+    let found: Vec<u64> = (0..600)
+        .filter(|seed| reaches_a_resumed_offline_delivery(*seed))
+        .collect();
+    eprintln!(
+        "uncapped {}: a resumed offline delivery at seeds {found:?}",
+        uncapped()
+    );
+}
+
 /// Kept seed of the pubsub family (`s6-uniform/6`, the run of
-/// `s6-uniform/5`, K = 0, no fault, seed 2; seed 100 until the replay's
-/// coordinator consumed a signal left on a runnable pass), no reopen
+/// `s6-uniform/5`, K = 0, no fault, seed 165; seed 100 until the replay's
+/// coordinator consumed a signal left on a runnable pass, seed 2 until a
+/// transport whose peer ended its input stayed open until the coordinator
+/// closes it; seeds 165, 277, 348, 418, 538 and 599 of 0..600, the same
+/// with and without the tick, `search_resumed_offline_delivery_seeds`), no reopen
 /// involved: m0 reaches S's transport, S closes without
 /// reading it, m1 and m2 are committed for s while it is offline, S2
 /// resumes, reads m0 again with DUP and acknowledges it; m1 and m2 must
 /// follow before the end of the drain.
+const RESUMED_SEED: u64 = 165;
+
 #[test]
 fn a_resumed_session_gets_what_was_committed_while_it_was_offline() {
-    let outcome = run_seed(spec(Family::PubSub, 0, false), 2, Mutant::None);
+    let outcome = run_seed(spec(Family::PubSub, 0, false), RESUMED_SEED, Mutant::None);
     let run = &outcome.executed[0];
     assert!(
         run.lines()
@@ -646,7 +680,7 @@ fn a_resumed_session_gets_what_was_committed_while_it_was_offline() {
     );
     assert!(
         outcome.failures.is_empty(),
-        "pubsub k=0 seed 2: {:?}",
+        "pubsub k=0 seed {RESUMED_SEED}: {:?}",
         outcome.failures
     );
 }
