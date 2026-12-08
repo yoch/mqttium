@@ -92,6 +92,44 @@ fn start_up_is_scheduled_one_step_at_a_time() {
     }
 }
 
+/// The served loop consumes a signal raised during a pass before it
+/// decides whether the pass waits, and the replay makes the same decision:
+/// the first served pass after the registration, runnable while the
+/// answer of the registration left the wake signalled, consumes the
+/// signal; the next pass, idle, waits, and only its time-out ends that
+/// wait. The old signal is not credited with a pass of its own.
+#[test]
+fn a_signal_left_on_a_runnable_pass_is_consumed_and_the_next_idle_pass_waits() {
+    // `START_UP` up to "registered; listening", then two served passes.
+    let mut lines = START_UP.trim_start().lines();
+    let header = lines.next().expect("a header");
+    let listening: Vec<&str> = lines.take(12).collect();
+    assert_eq!(listening.last(), Some(&"coord"));
+    let schedule = format!("{header}\n{}\ncoord\ncoord\n", listening.join("\n"));
+    let dir = Directory::new("signal-taken");
+    let world = world(&dir.0, &schedule);
+    run(&world, &schedule, &no_actions());
+    let world = world.borrow();
+    let outcomes = world.outcomes();
+    assert_eq!(
+        outcomes[outcomes.len() - 3..outcomes.len() - 1],
+        ["coord # registered; listening", "coord # again"]
+    );
+    assert!(
+        outcomes[outcomes.len() - 1].starts_with("coord # wait "),
+        "{outcomes:?}"
+    );
+    let runtime = world.runtime.as_ref().unwrap();
+    assert!(
+        !runtime.wake.is_pending(),
+        "the signal left on the runnable pass is still pending"
+    );
+    assert!(
+        !world.enabled(Actor::Coord),
+        "the idle pass's wait ends before its time-out"
+    );
+}
+
 #[test]
 fn a_step_of_an_actor_that_is_not_enabled_fails_the_replay() {
     let dir = Directory::new("not-enabled");
