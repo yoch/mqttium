@@ -232,10 +232,11 @@ pub(super) fn wire_progress_overdue(peer: &Peer, now: Instant) -> bool {
 pub(super) struct PeerDeadlines {
     heap: BinaryHeap<Reverse<(Instant, ConnectionGeneration, PeerDeadline)>>,
     scratch: Vec<(Instant, ConnectionGeneration, PeerDeadline)>,
-    /// The instant of the last `settle` that settled the earliest entry;
-    /// forgotten when an entry earlier than every other is pushed. A wait
-    /// less than `SETTLE_GRID` after it does not settle again.
-    last_settle: Option<Instant>,
+    /// The instant of the last `settle` that settled the earliest entry,
+    /// and that entry; forgotten when the connection of that entry is
+    /// touched (`touch`). A wait less than `SETTLE_GRID` after it does not
+    /// settle again while the same entry is the earliest.
+    last_settle: Option<(Instant, (Instant, ConnectionGeneration, PeerDeadline))>,
     /// Entries pushed, slides included (tests: the hot path pushes none).
     #[cfg(test)]
     pub(super) pushes: u64,
@@ -289,10 +290,22 @@ impl PeerDeadlines {
         {
             self.pushes += 1;
         }
-        if self.earliest().is_none_or(|earliest| at < earliest) {
+        self.heap.push(Reverse((at, generation, kind)));
+    }
+
+    /// Something that may move a deadline of `generation` later (a packet
+    /// heard or taken, a visit) happened: when its entry is the one the
+    /// last settle left at the head, the next wait settles it again. A
+    /// quiet connection's Keep Alive moves a whole period at a packet,
+    /// across many cells: a head kept would end the wait that much early.
+    #[inline]
+    pub(super) fn touch(&mut self, generation: ConnectionGeneration) {
+        if self
+            .last_settle
+            .is_some_and(|(_, (_, settled, _))| settled == generation)
+        {
             self.last_settle = None;
         }
-        self.heap.push(Reverse((at, generation, kind)));
     }
 
     /// Arms every deadline `peer` owes that has no entry yet. Cheap when
@@ -387,10 +400,11 @@ impl PeerDeadlines {
     /// `SETTLE_GRID`. A pass followed by another at once does not need it:
     /// activity only slides entries later, and a stale entry is moved when
     /// it is popped. Neither does a wait less than `SETTLE_GRID` after the
-    /// last settle, unless the earliest entry is due or an entry earlier
-    /// than every other was pushed since (its instant is exact): the
-    /// earliest is then a lower bound at most that much older, and a busy
-    /// loop settles about once per cell instead of at every wait.
+    /// last settle while the earliest entry is the one it settled, is not
+    /// due, and its connection was not touched since (`touch`): the
+    /// earliest is then exact or within its cell, and a busy loop settles
+    /// about once per cell instead of at every wait. An entry pushed or
+    /// popped since that changed the earliest is settled.
     #[inline]
     pub(super) fn settle(
         &mut self,
@@ -400,10 +414,12 @@ impl PeerDeadlines {
         credit_progress: Instant,
     ) {
         self.discard_closed(peers);
-        if self
-            .last_settle
-            .is_some_and(|last| now.saturating_duration_since(last) < SETTLE_GRID)
-            && self.earliest().is_none_or(|at| at > now)
+        if let Some((last, settled)) = self.last_settle
+            && now.saturating_duration_since(last) < SETTLE_GRID
+            && self
+                .heap
+                .peek()
+                .is_some_and(|Reverse(head)| *head == settled && head.0 > now)
         {
             return;
         }
@@ -419,7 +435,7 @@ impl PeerDeadlines {
         credit_progress: Instant,
     ) {
         self.settle_head(peers, started, credit_progress);
-        self.last_settle = Some(now);
+        self.last_settle = self.heap.peek().map(|Reverse(head)| (now, *head));
         #[cfg(test)]
         {
             self.settled = Some(now);
