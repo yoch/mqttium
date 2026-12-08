@@ -22,9 +22,11 @@ DISTRIBUTIONS of layouts rather than two binaries:
     launches) and is pinned per serving mode: one core with `--io-threads 0`,
     three otherwise. For each run it records, over the driver's measured
     window, the CPU of every broker thread (coordinator and I/O threads
-    apart) and, unless `--no-perf`, per-thread hardware counters with user
-    and kernel counts separated (`perf stat --per-thread`, enabled and
-    disabled at the window's marks).
+    apart) and, in one more round per layout, per-thread hardware counters
+    with user and kernel counts separated (`perf stat --per-thread`, enabled
+    and disabled at the window's marks). Counting a thread adds kernel work
+    at each of its context switches (about 9 % of the coordinator's CPU at
+    50 000 deliveries/s): CPU figures come from the rounds without counters.
 
 ``summary``
     Per case and side: the median over layouts, interquartile range and
@@ -134,8 +136,14 @@ def layouts(args: argparse.Namespace) -> int:
                           if line.strip().startswith("Compiling mqttiumd v")), None)
         if compiling is None:
             raise SystemExit("cargo did not compile mqttiumd: the captured link would be stale")
+        (capture / "source.json").write_text(json.dumps({"commit": commit, "dirty": dirty, "compiling": compiling}))
     else:
-        compiling = "relink only"
+        # The link was captured from the tree checked out then, not necessarily the current one.
+        source = capture / "source.json"
+        if not source.exists():
+            raise SystemExit(f"{capture} does not record the commit it was built from")
+        recorded = json.loads(source.read_text())
+        commit, dirty, compiling = recorded["commit"], recorded["dirty"], recorded["compiling"]
     if not args_file.exists():
         raise SystemExit(f"no link captured in {capture}")
     captured = [str(capture / a) if a.startswith("inputs/") else a for a in args_file.read_text().splitlines()]
@@ -352,44 +360,55 @@ def run(args: argparse.Namespace) -> int:
     driver = ensure_driver(Path(args.build_dir) if args.build_dir else None)
     out = Path(args.out)
     work_dir = Path(args.work_dir)
-    events = None if args.no_perf else args.events
+    # Per-thread counting adds work at every context switch of the counted threads: CPU figures come
+    # from runs without counters, and with `--counters extra` one more round per layout counts.
+    rounds = [(index, args.counters == "all") for index in range(k * args.repeats)]
+    if args.counters == "extra":
+        rounds += [(k * args.repeats + layout, True) for layout in range(k)]
     with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="layout-ab-pki-") as td:
         pki = make_pki(Path(td), max(64, max(c[0] for c in cases))) if args.tls else None
         for case in cases:
             pairs, qos, rate = case
-            for index in range(k * args.repeats):
+            for index, counting in rounds:
                 layout = index % k
                 order = sides if index % 2 == 0 else list(reversed(sides))
                 for label, paths in order:
-                    probe = BrokerProbe(events, args.gen_cpus, work_dir)
-                    row = run_one(
-                        driver, "mqttiumd", paths[layout], mode, pki, args.tls, pairs, qos, rate,
-                        args.duration_ms, args.payload, broker_cpus, args.gen_cpus,
-                        work_dir=str(work_dir), send_window=args.window, warmup_ms=args.warmup_ms,
-                        allow_cpu_overlap=args.allow_cpu_overlap, max_host_busy=args.max_host_busy,
-                        max_foreign_busy=args.max_foreign_busy, settle_s=args.settle_s,
-                        broker_prefix=prefix, probe=probe,
-                    )
-                    row.update({
-                        "layout_ab_schema": SCHEMA,
-                        "side": label,
-                        "layout": layout,
-                        "layout_name": paths[layout].name,
-                        "round": index,
-                        "case_name": f"{pairs}:{qos}:{rate}",
-                        "io_threads": args.io_threads,
-                        "tls": args.tls,
-                        "aslr": args.aslr,
-                        "executable": str(paths[layout]),
-                        "executable_md5": md5(paths[layout]),
-                    })
-                    with out.open("a") as stream:
-                        stream.write(json.dumps(row) + "\n")
-                    m = run_metrics(row)
-                    tag = "ok" if row.get("valid") is True else f"INVALID({','.join(row.get('invalid_reasons', []))})"
-                    print(f"{row['case_name']} round {index} {label} {paths[layout].name} {tag} "
-                          + " ".join(f"{n}={m[n]:.4g}" for n in HEADLINE if m.get(n) is not None),
-                          flush=True)
+                    for attempt in range(1 + args.retries):
+                        probe = BrokerProbe(args.events if counting else None, args.gen_cpus, work_dir)
+                        duration = (args.counter_duration_ms if counting and args.counters == "extra"
+                                    else args.duration_ms)
+                        row = run_one(
+                            driver, "mqttiumd", paths[layout], mode, pki, args.tls, pairs, qos, rate,
+                            duration, args.payload, broker_cpus, args.gen_cpus,
+                            work_dir=str(work_dir), send_window=args.window, warmup_ms=args.warmup_ms,
+                            allow_cpu_overlap=args.allow_cpu_overlap, max_host_busy=args.max_host_busy,
+                            max_foreign_busy=args.max_foreign_busy, settle_s=args.settle_s,
+                            broker_prefix=prefix, probe=probe,
+                        )
+                        row.update({
+                            "layout_ab_schema": SCHEMA,
+                            "side": label,
+                            "layout": layout,
+                            "layout_name": paths[layout].name,
+                            "round": index,
+                            "attempt": attempt,
+                            "counters": counting,
+                            "case_name": f"{pairs}:{qos}:{rate}",
+                            "io_threads": args.io_threads,
+                            "tls": args.tls,
+                            "aslr": args.aslr,
+                            "executable": str(paths[layout]),
+                            "executable_md5": md5(paths[layout]),
+                        })
+                        with out.open("a") as stream:
+                            stream.write(json.dumps(row) + "\n")
+                        m = run_metrics(row)
+                        tag = "ok" if usable(row) else f"INVALID({','.join(row.get('invalid_reasons', []))})"
+                        print(f"{row['case_name']} round {index} {label} {paths[layout].name} {tag} "
+                              + " ".join(f"{n}={m[n]:.4g}" for n in HEADLINE if m.get(n) is not None),
+                              flush=True)
+                        if usable(row):
+                            break
     return 0
 
 
@@ -514,13 +533,40 @@ def compare(a: list[float], b: list[float], a_by_layout: dict[int, float] | None
     }
 
 
+CPU_METRICS = ("total_us", "coord_us", "io_us")
+# A counting round reports events per delivery, not a latency: a generator that fell behind its schedule
+# (perf shares its CPU) does not make its counts wrong.
+COUNTING_TOLERATED = {"schedule_lag_exceeded"}
+
+
+def usable(row: dict) -> bool:
+    if row.get("valid") is True:
+        return True
+    reasons = set(row.get("invalid_reasons") or ["invalid"])
+    return bool(row.get("counters")) and reasons <= COUNTING_TOLERATED
+
+
+def usable_metrics(row: dict, plain: set[tuple[str, str]]) -> dict[str, float | None]:
+    """A run's metrics, without the CPU figures of a counting run when its side has runs without counters."""
+    metrics = run_metrics(row)
+    if row.get("counters") and (row["case_name"], row["side"]) in plain:
+        for name in CPU_METRICS:
+            metrics.pop(name, None)
+    return metrics
+
+
+def plain_sides(rows: list[dict]) -> set[tuple[str, str]]:
+    return {(r["case_name"], r["side"]) for r in rows if usable(r) and not r.get("counters")}
+
+
 def collect(rows: list[dict]) -> dict:
     """case -> side -> metric -> {layout: median over that layout's valid runs}."""
     data: dict = {}
+    plain = plain_sides(rows)
     for row in rows:
-        if row.get("valid") is not True:
+        if not usable(row):
             continue
-        metrics = run_metrics(row)
+        metrics = usable_metrics(row, plain)
         per_side = data.setdefault(row["case_name"], {}).setdefault(row["side"], {})
         for name, value in metrics.items():
             if value is not None:
@@ -536,7 +582,7 @@ def summary(path: str, metrics: list[str] | None, per_run: bool) -> int:
     rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
     if not rows:
         raise SystemExit("no rows")
-    invalid = [r for r in rows if r.get("valid") is not True]
+    invalid = [r for r in rows if not usable(r)]
     order: list[str] = []
     for r in rows:
         if r["side"] not in order:
@@ -546,8 +592,9 @@ def summary(path: str, metrics: list[str] | None, per_run: bool) -> int:
         # Run-to-run spread of every run, regardless of its layout (an A/A of one binary).
         for case in sorted({r["case_name"] for r in rows}):
             for side in order:
-                runs = [run_metrics(r) for r in rows
-                        if r["case_name"] == case and r["side"] == side and r.get("valid") is True]
+                plain = plain_sides(rows)
+                runs = [usable_metrics(r, plain) for r in rows
+                        if r["case_name"] == case and r["side"] == side and usable(r)]
                 bases = sorted({(r.get("window_probe") or {}).get("text_base") for r in rows
                                 if r["case_name"] == case and r["side"] == side})
                 print(f"{case} {side}: {len(runs)} valid runs, text bases {len(bases)} distinct")
@@ -620,7 +667,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--broker-cpus", default=None, help="default: 0 with --io-threads 0, else 0,1,2")
     r.add_argument("--gen-cpus", default="3")
     r.add_argument("--aslr", action="store_true", help="keep address-space randomisation (no setarch -R)")
-    r.add_argument("--no-perf", action="store_true")
+    r.add_argument("--counters", choices=("extra", "all", "none"), default="extra",
+                   help="extra: one more round per layout with per-thread counters (CPU figures come from the "
+                        "runs without); all: counters on every run; none")
+    r.add_argument("--retries", type=int, default=1, help="runs again a layout whose run was invalid")
+    r.add_argument("--counter-duration-ms", type=int, default=3000, help="window of the extra counting round")
     r.add_argument("--events", default=DEFAULT_EVENTS)
     r.add_argument("--duration-ms", type=int, default=6000)
     r.add_argument("--warmup-ms", type=int, default=None)
