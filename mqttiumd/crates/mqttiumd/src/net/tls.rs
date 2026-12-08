@@ -38,6 +38,9 @@ pub(super) struct Machine {
     unsealed: Vec<Option<(EffectId, ConnectionKey)>>,
     /// The transport reported its end; the TLS state names the reason.
     eof: bool,
+    /// The TLS state met a fatal error, the peer's alert or its own: no
+    /// close_notify may follow (RFC 8446 §6.2).
+    tls_failed: bool,
     eof_reported: bool,
     /// Readiness to read is owed (`net::Task::read_owed`): an active turn
     /// calls `recv` only while it is set; EAGAIN clears it, a readiness
@@ -67,6 +70,7 @@ impl Machine {
             short_rests: super::SHORT_RESTS_SUPPORTED,
             eof: false,
             eof_reported: false,
+            tls_failed: false,
         }
     }
 }
@@ -258,6 +262,8 @@ enum Flush {
     /// edge the socket may never raise.
     Interrupted,
 }
+
+type Correlation = Option<(EffectId, ConnectionKey)>;
 
 struct Encoded {
     frame: Write,
@@ -504,6 +510,7 @@ impl Task {
             Ok(count) => {
                 self.machine.eof |= count == 0;
                 if let Err(error) = self.state.process_new_packets() {
+                    self.machine.tls_failed = true;
                     // A best-effort fatal alert carries no application data.
                     if handshake {
                         let mut writer = &self.core.stream;
@@ -558,26 +565,90 @@ impl Task {
     }
 
     /// RFC 8446 §6.1: close_notify precedes the end of the write side unless
-    /// an error alert was sent. Every orderly end says it (`orderly_end`).
-    /// A sealed frame that did not leave whole would make the alert
-    /// undecryptable, and the stream is then truncated in fact. The attempt
-    /// never waits: a peer that does not read gets the end of the transport
-    /// alone.
-    fn close_notify(&mut self, code: &'static str) {
+    /// an error alert was sent. Every orderly end of a healthy session says
+    /// it (`orderly_end`), after every reply owed: the frames the core queued
+    /// that no output pass took (a CONNACK refusal, a DISCONNECT queued as the
+    /// peer ended its stream) are sealed and written first, and completed.
+    /// No alert when the TLS state met a fatal error, a control record
+    /// outlived its write budget, a sealed frame did not leave whole, a frame
+    /// was left unsealed, or a reply owed could not leave whole: the peer
+    /// then sees a truncated stream, not a clean end. Nothing waits: a peer
+    /// that does not read gets the end of the transport alone. Returns the
+    /// receipts of the replies written and the correlations of those not.
+    fn close_notify(&mut self, code: &'static str) -> (Vec<Report>, Vec<Correlation>) {
+        let mut written = Vec::new();
+        let mut failed = Vec::new();
         if !matches!(self.machine.phase, Phase::Active)
             || !orderly_end(code)
+            || self.machine.tls_failed
             || self.machine.output.is_some()
             || !self.machine.unsealed.is_empty()
+            || (self.state.wants_write()
+                && self
+                    .machine
+                    .control_pending
+                    .is_some_and(|first| first.elapsed() >= WRITE_TIMEOUT))
         {
-            return;
+            return (written, failed);
         }
-        self.state.send_close_notify();
+        let mut whole = self.flush_now();
+        let mut owed = self.core.take_outgoing().into_iter();
+        for frame in owed.by_ref() {
+            if !whole || frame.expiry.is_some() {
+                whole = false;
+                failed.push(frame.correlation);
+                break;
+            }
+            let mut ciphertext = Vec::new();
+            let sealed = frame_ciphertext(
+                &mut self.state,
+                &frame.bytes,
+                frame.payload.as_ref().map(SharedBytes::as_slice),
+                &mut ciphertext,
+            );
+            if sealed.is_err() || !self.write_now(&ciphertext) {
+                whole = false;
+                failed.push(frame.correlation);
+                break;
+            }
+            super::Task::push_completion(
+                &mut written,
+                frame.correlation,
+                frame.report,
+                frame.total_len(),
+            );
+        }
+        failed.extend(owed.map(|frame| frame.correlation));
+        if whole {
+            self.state.send_close_notify();
+            self.flush_now();
+        }
+        (written, failed)
+    }
+
+    /// Writes the queued TLS records without waiting: whether none is left.
+    fn flush_now(&mut self) -> bool {
         while self.state.wants_write() {
             let mut writer = &self.core.stream;
             if !matches!(self.state.write_tls(&mut writer), Ok(count) if count != 0) {
-                break;
+                return false;
             }
         }
+        true
+    }
+
+    /// Writes `ciphertext` whole without waiting: whether it left whole.
+    fn write_now(&self, ciphertext: &[u8]) -> bool {
+        let mut offset = 0;
+        while offset < ciphertext.len() {
+            match (&self.core.stream).write(&ciphertext[offset..]) {
+                Ok(0) => return false,
+                Ok(count) => offset += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     fn handshake_turn(
@@ -784,9 +855,20 @@ impl Task {
             }
             // A held barrier keeps this reactor thread: test builds only.
             if self.armed("hold-next-tls-frame") {
-                self.observe_boundary("tls.frame.sealed", &frame, 0)?;
-                if self.core.is_cancelled() {
-                    return Err("cancelled");
+                // Its records are sealed: an end here leaves it unsent,
+                // reported failed, and forbids the alert (`close_notify`).
+                let held = self
+                    .observe_boundary("tls.frame.sealed", &frame, 0)
+                    .and_then(|()| {
+                        if self.core.is_cancelled() {
+                            Err("cancelled")
+                        } else {
+                            Ok(())
+                        }
+                    });
+                if let Err(code) = held {
+                    self.machine.unsealed.push(frame.correlation);
+                    return Err(code);
                 }
                 deadline = Instant::now() + WRITE_TIMEOUT;
             }
@@ -1074,12 +1156,16 @@ impl Task {
             &mut scratch.incoming_batch,
             without_credit,
         );
-        if !scratch.incoming_batch.is_empty() {
-            self.core.push_incoming_batch(
+        // The end the turn read, a TLS error among them, prevails over the
+        // input lane's refusal of what it read before.
+        if !scratch.incoming_batch.is_empty()
+            && let Err(code) = self.core.push_incoming_batch(
                 &mut scratch.incoming_batch,
                 &mut self.stalled,
                 credit,
-            )?;
+            )
+        {
+            return Err(parse_err.unwrap_or(code));
         }
         if let Some(code) = parse_err {
             return Err(code);
@@ -1231,7 +1317,13 @@ impl Driven for Task {
         let mut task = *self;
         #[cfg(feature = "test-hooks")]
         task.hold_finish();
-        task.close_notify(code);
+        let (written, failed) = task.close_notify(code);
+        if !written.is_empty() {
+            task.stalled
+                .get_or_insert_with(Default::default)
+                .reports
+                .extend(written);
+        }
         task.core.stop(code);
         let active = task
             .machine
@@ -1239,7 +1331,8 @@ impl Driven for Task {
             .map(|e| e.correlations())
             .unwrap_or_default()
             .into_iter()
-            .chain(task.machine.unsealed);
+            .chain(task.machine.unsealed)
+            .chain(failed);
         task.core.finish_task(task.stalled, code, active);
     }
 }

@@ -2944,6 +2944,18 @@ impl ConnCore {
         }
     }
 
+    /// Closes the outgoing lane to producers and takes the frames it holds,
+    /// in order: the replies a TLS task writes before its close_notify.
+    pub(super) fn take_outgoing(&self) -> Vec<Write> {
+        match self.outgoing.lock() {
+            Ok(mut out) => {
+                out.accepting_frames = false;
+                out.queue.drain(..).collect()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Offers the terminal facts once, without waiting, and closes all task-side lanes.
     pub(super) fn finish_task(
         &self,
