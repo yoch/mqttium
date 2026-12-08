@@ -247,17 +247,17 @@ enum Next {
     Boxed(Box<Encoded>),
     /// One record in `ReactorScratch::ciphertext` sealing the frames left
     /// in `ReactorScratch::write_batch`: one frame without message expiry,
-    /// or a coalesced batch. Boxed only if its first write does not take it
+    /// or a coalesced batch, and its write deadline, read before sealing as
+    /// for a boxed frame. Boxed only if its first write does not take it
     /// whole (`Task::write_sealed`).
-    Sealed,
+    Sealed(Instant),
 }
 
 /// The frames of a record sealed into the scratch that its first write did
-/// not take whole, boxed with what remains and the write budget, which
-/// starts at that attempt.
+/// not take whole, boxed with what remains and their write deadline.
 #[cold]
 #[inline(never)]
-fn spill(scratch: &mut ReactorScratch, offset: usize) -> Box<Encoded> {
+fn spill(scratch: &mut ReactorScratch, offset: usize, deadline: Instant) -> Box<Encoded> {
     let (frame, batch) = if scratch.write_batch.len() == 1 {
         (scratch.write_batch.pop().expect("len == 1"), Vec::new())
     } else {
@@ -280,7 +280,7 @@ fn spill(scratch: &mut ReactorScratch, offset: usize) -> Box<Encoded> {
         batch,
         ciphertext: std::mem::take(&mut scratch.ciphertext),
         offset,
-        deadline: Instant::now() + WRITE_TIMEOUT,
+        deadline,
         #[cfg(feature = "test-hooks")]
         fragment: false,
     })
@@ -655,12 +655,14 @@ impl Task {
             return Ok(Next::Idle(false));
         }
         // A coalesced batch, or one frame without expiry within one record:
-        // sealed into the scratch, with no box and no clock reading unless
-        // its first write leaves some of it (`write_sealed`).
+        // sealed into the scratch, with no box unless its first write leaves
+        // some of it (`write_sealed`). Its write budget starts here, before
+        // sealing, as a boxed frame's does.
         if scratch.write_batch.len() > 1
             || (scratch.write_batch[0].expiry.is_none()
                 && scratch.write_batch[0].total_len() <= RECORD_BODY)
         {
+            let deadline = Instant::now() + WRITE_TIMEOUT;
             let sealed = if let [frame] = scratch.write_batch.as_slice() {
                 frame_ciphertext(
                     &mut self.state,
@@ -686,7 +688,7 @@ impl Task {
                     .extend(scratch.write_batch.drain(..).map(|f| f.correlation));
                 return Err(code);
             }
-            return Ok(Next::Sealed);
+            return Ok(Next::Sealed(deadline));
         }
         #[cfg(feature = "test-hooks")]
         let mut deadline = Instant::now() + WRITE_TIMEOUT;
@@ -757,17 +759,22 @@ impl Task {
         })))
     }
 
-    /// The first write of a record sealed into the scratch (`Next::Sealed`).
-    /// Taken whole, it completes its frames: nothing was boxed and the clock
-    /// was not read. Otherwise its frames are boxed with what remains
-    /// (`spill`) and their write budget starts now, as for a frame that
-    /// was boxed when sealed; the outcome is the same as that frame's
-    /// first attempt (`output_turn`).
+    /// The first write of a record sealed into the scratch (`Next::Sealed`),
+    /// checked against its deadline first, as a boxed frame's first attempt
+    /// is (`output_turn`). Taken whole, it completes its frames and nothing
+    /// was boxed. Otherwise its frames are boxed with what remains and the
+    /// same deadline (`spill`); the outcome is that of a boxed frame's first
+    /// attempt.
     fn write_sealed(
         &mut self,
         output: &mut Option<Box<Encoded>>,
         scratch: &mut ReactorScratch,
+        deadline: Instant,
     ) -> Result<bool, &'static str> {
+        if Instant::now() >= deadline {
+            *output = Some(spill(scratch, 0, deadline));
+            return Err("tls_write_timeout");
+        }
         let count = match self.core.send_bytes(&scratch.ciphertext, &[]) {
             Ok(count) if count == scratch.ciphertext.len() => {
                 for f in scratch.write_batch.drain(..) {
@@ -781,21 +788,21 @@ impl Task {
                 return Ok(true);
             }
             Ok(0) => {
-                *output = Some(spill(scratch, 0));
+                *output = Some(spill(scratch, 0, deadline));
                 return Err("tls_write_zero");
             }
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
             Err(error) if retryable(&error) => {
-                *output = Some(spill(scratch, 0));
+                *output = Some(spill(scratch, 0, deadline));
                 return Ok(false);
             }
             Err(_) => {
-                *output = Some(spill(scratch, 0));
+                *output = Some(spill(scratch, 0, deadline));
                 return Err("tls_write_io");
             }
         };
-        *output = Some(spill(scratch, count));
+        *output = Some(spill(scratch, count, deadline));
         Ok(true)
     }
 
@@ -815,7 +822,7 @@ impl Task {
             match self.next_write(scratch)? {
                 Next::Idle(advanced) => return Ok(advanced),
                 Next::Boxed(next) => *output = Some(next),
-                Next::Sealed => return self.write_sealed(output, scratch),
+                Next::Sealed(deadline) => return self.write_sealed(output, scratch, deadline),
             }
         }
         let Some(encoded) = output.as_mut() else {
