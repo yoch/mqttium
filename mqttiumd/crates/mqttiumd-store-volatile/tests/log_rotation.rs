@@ -15,7 +15,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
@@ -1447,13 +1447,24 @@ fn second_process_opens(path: &Path) -> String {
         .to_owned()
 }
 
-/// A gate that holds the checkpoint worker until it is opened.
+/// A gate that holds the checkpoint worker until it is opened, and lets
+/// every later worker through: once the first rotation completes, the
+/// promoted segment can already be past the threshold and the next write
+/// starts another rotation at once (a promotion made while a frame waited
+/// at the cap is followed by a new rotation in the same write). A gate that
+/// opened once only would hold that worker for ever, and the writer would
+/// join it at the cap. Dropping the sender opens it as well.
 fn closed_gate() -> (ImageGate, std::sync::mpsc::Sender<()>) {
     let (open, wait) = std::sync::mpsc::channel::<()>();
     let wait = Mutex::new(wait);
+    let opened = AtomicBool::new(false);
     (
         Arc::new(move || {
-            let _ = wait.lock().unwrap().recv();
+            let wait = wait.lock().unwrap();
+            if !opened.load(Ordering::Acquire) {
+                let _ = wait.recv();
+                opened.store(true, Ordering::Release);
+            }
         }),
         open,
     )
