@@ -1,28 +1,30 @@
 -------------------------- MODULE MTransportCredit --------------------------
 (***************************************************************************)
-(* MTransportCredit: the correlated frames the core hands to the transport *)
-(* task of one connection and the receipts that come back, as written in   *)
-(* crates/mqttiumd/src/net.rs (`ConnCore`, `OutgoingState`, `ToCoreState`, *)
-(* `StalledState`, `Task`), net/tls.rs (`Task`, `Machine`),                *)
-(* net/reactor.rs (`retire`), runtime/sink.rs (`Sink::try_submit`) and     *)
-(* runtime.rs (`collect_written`, `close`, `finish_close`).                *)
+(* MTransportCredit: the frames the core and a delivery shard hand to the  *)
+(* transport task of one connection, the receipts that come back, the      *)
+(* flush of what was admitted before a close and the facts of that close,  *)
+(* as written in crates/mqttiumd/src/net.rs (`ConnCore`, `OutgoingState`,  *)
+(* `ToCoreState`, `StalledState`, `Task`, `ShardIoRoute`), net/tls.rs      *)
+(* (`Task`, `Machine`), net/reactor.rs (`retire`), runtime/sink.rs         *)
+(* (`Sink::try_submit`) and runtime.rs (`collect_written`, `close`,        *)
+(* `finish_close`, the closing flush and the close facts).                 *)
 (*                                                                         *)
-(* Scope: one connection of the product run with the single owner          *)
-(* (`--delivery-shards 0`). The coordinator is the only producer of        *)
-(* frames and the only consumer of receipts. With `--delivery-shards K`,   *)
-(* K >= 1, a second bound applies to the writes a shard owns               *)
-(* (`ShardIoRoute::reserve_write`), their receipts go to a `ShardInbox`    *)
-(* and `finish_close` waits for the shard: none of that is here.           *)
+(* Scope: one connection. The coordinator produces frames and consumes the *)
+(* receipts of its own; with WithShard a delivery shard is a second        *)
+(* producer (`OutgoingHandle::try_send_outgoing`) whose tracked frames     *)
+(* hold a reservation (`ShardIoRoute::writes`) until their terminal        *)
+(* receipt reaches its inbox (`ShardIoRoute::written_event`).              *)
 (*                                                                         *)
 (* There is no credit counter. What bounds the frames in flight is the     *)
 (* output queue (`OutgoingState::queue`, OUTPUT_SLOTS):                    *)
 (* `ConnCore::try_send_outgoing` refuses with Full and the effect stays in *)
-(* the core's outbox. What bounds the receipts is the task:                *)
+(* the producer's outbox. What bounds the receipts is the task:            *)
 (*                                                                         *)
 (*   - a turn writes frames and collects their receipts, then offers the   *)
 (*     receipts to the lane in order, under one lock, without blocking     *)
 (*     (`ConnCore::flush_reports`); a turn offers them at the latest when  *)
-(*     BURST of them wait;                                                 *)
+(*     BURST of them wait; the receipts of a shard's frames go to its      *)
+(*     inbox, whose room the reservation already holds;                    *)
 (*   - the receipts the lane refused stay in `StalledState::reports`, and  *)
 (*     no frame is taken while one is there; the frames already in         *)
 (*     progress go on;                                                     *)
@@ -34,145 +36,287 @@
 (*     ("write_result_queue_full"), as a write that exceeds WRITE_TIMEOUT  *)
 (*     does.                                                               *)
 (*                                                                         *)
-(* A frame gets Started at its first byte when it carries an expiry, and   *)
-(* one terminal receipt: NotStarted (expired with no byte sent), Complete  *)
-(* or Failed. A task that ends runs `ConnCore::finish_task`, in two        *)
-(* critical sections. Under the output lock the queue is sealed            *)
-(* (`accepting_frames`) and emptied: no frame is accepted afterwards.      *)
-(* Under the lock of the lanes towards the core, the refused receipts are  *)
-(* offered once, in order, then Failed for the frames in progress and for  *)
-(* the frames that were in the queue; what the lane has no room for is     *)
-(* dropped. A frame the task took and could not start (a bad expiry        *)
-(* offset, a TLS frame that cannot be sealed) is a frame in progress.      *)
-(* `retire` sets `Link::finished` after that.                              *)
+(* A frame is tracked when it asks for its receipt (a correlation and a    *)
+(* report other than `WriteReport::None`): it gets Started at its first    *)
+(* byte when it carries an expiry, and one terminal receipt: NotStarted    *)
+(* (expired with no byte sent), Complete or Failed. An untracked frame     *)
+(* (`WriteReport::None`, no correlation: a QoS 1 or 2 PUBLISH of the       *)
+(* product without expiry, a PINGRESP) gets no receipt at all; its         *)
+(* failure is an uncorrelated one that only says the transport ended,      *)
+(* which the end of the task says too: the model emits none.               *)
+(*                                                                         *)
+(* A task that ends runs `ConnCore::finish_task`, in two critical          *)
+(* sections. Under the output lock the queue is sealed (`accepting_frames`)*)
+(* and emptied: no frame is accepted afterwards. Then the pending receipts *)
+(* (those the turn held and those `Task::finish` retired from a partly     *)
+(* written batch), in order, and Failed for the frames in progress and for *)
+(* the frames that were in the queue, each through the one router of its  *)
+(* owner: a shard's to its inbox, the coordinator's to its lane past the   *)
+(* slots of a lane the core has not emptied (nothing follows them). A      *)
+(* frame the task took and could not start (a bad expiry offset, a TLS     *)
+(* frame that cannot be sealed) is a frame in progress. `retire` sets      *)
+(* `Link::finished` after that.                                            *)
+(*                                                                         *)
+(* Every admitted frame has a sequence number, its order of admission (the *)
+(* frame's number here). The task publishes a watermark: the highest       *)
+(* number such that every frame up to it finished on the wire (Complete    *)
+(* or NotStarted, tracked or not) and the task holds no receipt any more.  *)
+(* With WithFlush the core may begin a closing flush (the peer ended its   *)
+(* input, or the core queued a closing reply): it latches the close facts, *)
+(* stops the shard's admission (`closing`) and waits until the watermark   *)
+(* reaches what was admitted then, the clock's fallback, or the end of the *)
+(* task.                                                                   *)
 (*                                                                         *)
 (* The core removes a frame from `Runtime::frames` when it reads its       *)
-(* terminal receipt. `finish_close` fails every frame the connection       *)
-(* still has there and removes the peer, whose lanes are never read        *)
-(* again: it covers a receipt the full lane refused at the end.            *)
+(* terminal receipt. `finish_close` waits for the end of the task and an   *)
+(* empty lane while a tracked frame of the coordinator remains, and with a *)
+(* shard for its detach, then fails every frame the connection still has   *)
+(* in the table, which by then is none, and removes the peer.              *)
 (*                                                                         *)
-(* WireProgress, the input lane, uncorrelated frames and the scheduling of *)
-(* the task are not here: a task step may happen at any time. A full input *)
-(* lane is backpressure and ends no task (record 0046, model MLaneOwed).   *)
-(* The history of the verifier (prefix h) is read by no guard.             *)
+(* WireProgress, the input lane, the scheduling of the task and the time   *)
+(* of the flush beyond one tick of the clock are not here: a task step may *)
+(* happen at any time. The history of the verifier (prefix h) is read by   *)
+(* no guard.                                                               *)
 (***************************************************************************)
-EXTENDS Naturals, Sequences, FiniteSets
+EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
-    NumFrames,  \* correlated frames the core has for this connection
+    NumFrames,  \* frames admitted on this connection, all producers
     OutSlots,   \* capacity of the output queue (OUTPUT_SLOTS)
     WrittenCap, \* capacity of the receipt lane (WRITTEN_SLOTS)
     Burst,      \* receipts of a turn that force an offer (BURST)
     Coalesce,   \* frames one write may carry (MAX_COALESCE_FRAMES)
     Writable,   \* the socket: "always", "never", or "any" (it changes)
-    Preserve,   \* the core waits for the task's facts before it closes
+    Preserve,   \* the released close: a correlated PUBLISH above QoS 0 waits
+    WithShard,  \* a delivery shard is a second producer
+    WithFlush,  \* untracked frames, the closing flush and the close facts
     Mutation    \* "none" or the name of a model mutation
 
 Mutations == {"none", "DoubleReceipt", "LostReceiptOnClose", "NoCloseSweep",
               "FinishedFirst", "TakeWhilePending", "FlushNewestFirst",
-              "DropUnsealedFrame", "NoSealAtFinish"}
+              "DropUnsealedFrame", "NoSealAtFinish", "DropAtFinish",
+              "UnroutedStalledShard", "SingleChunkBeforeSweep", "CoordOnlyCutoff",
+              "UnlatchedRefusalObservedAt", "TimeoutOverwritesCause"}
 
 ASSUME /\ NumFrames \in Nat \ {0} /\ OutSlots \in Nat \ {0}
        /\ WrittenCap \in Nat \ {0}
        /\ Burst \in Nat \ {0} /\ Coalesce \in Nat \ {0}
        /\ Writable \in {"always", "never", "any"}
-       /\ Preserve \in BOOLEAN
+       /\ Preserve \in BOOLEAN /\ WithShard \in BOOLEAN /\ WithFlush \in BOOLEAN
        /\ Mutation \in Mutations
 
 Frames == 1..NumFrames
 Terminals == {"NotStarted", "Complete", "Failed"}
 Receipts == [frame : Frames, kind : Terminals \cup {"Started"}]
+Causes == {"none", "input_end", "refusal", "write_fail", "core_close", "task_end", "fallback"}
 
 VARIABLES
-    next,       \* first frame the core has not submitted
-    pendingF,   \* Runtime::frames: accepted frames without a terminal result
+    next,       \* first frame number not admitted yet
+    owner,      \* per frame: "none", "coord" or "shard"
+    rmode,      \* per frame: "Complete" (tracked) or "None" (WriteReport::None)
+    pendingF,   \* Runtime::frames: tracked frames of the coordinator without a result
     result,     \* per frame: the terminal result the core queued, or "none"
     peer,       \* the connection is in Runtime::peers
-    retire,     \* Peer::retire_code is set
+    retire,     \* the core began the retirement (`retire_code` is set)
     fault,      \* the core read a terminal receipt it cannot correlate
     cancelled,  \* ConnCore::cancelled, set by the core
+    closing,    \* ConnCore::closing: a shard's frame is refused
     accepting,  \* OutgoingState::accepting_frames
     out,        \* OutgoingState::queue
     written,    \* ToCoreState::written
+    shardWrites, \* ShardIoRoute::writes: reserved, no terminal receipt routed
+    shardInbox, \* ShardIoRoute::inbox: receipts the shard has not read
+    shardResult, \* per frame: the terminal outcome the shard read, or "none"
     tpc,        \* the task: "run", "finRetire", "finSeal", "finPublish", "finFlag", "done"
     active,     \* the frames in progress: one write, in queue order
     phase,      \* of the frames in progress: "new", "started", "written"
-    reports,    \* receipts not in the lane yet, oldest first
+    reports,    \* receipts not in a lane yet, oldest first
     stalledN,   \* how many of them the lane refused: StalledState::reports
     finished,   \* Link::finished
     writable,   \* the socket accepts bytes
-    hProduced,  \* per frame: terminal receipts the task produced
+    wireSeq,    \* the task: every frame up to it finished on the wire
+    publishedSeq, \* ConnCore::published_seq, the watermark
+    flushTarget, \* the frames the closing flush waits for: 1..flushTarget
+    closeCause, \* the close facts: the code latched
+    closeObservedAt, \* the close facts: the session clock latched, -1 none
+    tick,       \* the session clock: 0, then 1 while a flush waits
+    hProduced,  \* per frame: terminal outcomes the task produced
     hFact,      \* per frame: the terminal receipt published into the lane
+    hShardFact, \* per frame: the terminal receipt routed to the shard
+    hWireDone,  \* per frame: every byte left, or it expired before the first
     hLateStart, \* a Started was published after the terminal of its frame
     hAfterEnd,  \* a receipt was published after `finished` was set
-    hRefused    \* the full lane refused a receipt of the ending task
+    hRefused,   \* the full lane refused a receipt of the ending task
+    hFirstCause, \* the first close decision
+    hDecisionTick, \* the clock at the first close decision, -1 none
+    hFlushEnd   \* a flush ended as done: "none", "done", or "short" (a frame unwritten)
 
-coreVars == <<next, pendingF, result, peer, retire, fault>>
+coreVars == <<next, owner, rmode, pendingF, result, peer, retire, fault>>
+shardVars == <<shardWrites, shardInbox, shardResult>>
 taskVars == <<tpc, active, phase, reports, stalledN, finished>>
-histVars == <<hProduced, hFact, hLateStart, hAfterEnd, hRefused>>
-vars == <<coreVars, cancelled, accepting, out, written, taskVars, writable, histVars>>
+flushVars == <<closing, wireSeq, publishedSeq, flushTarget, closeCause, closeObservedAt, tick>>
+histVars == <<hProduced, hFact, hShardFact, hWireDone, hLateStart, hAfterEnd, hRefused,
+              hFirstCause, hDecisionTick, hFlushEnd>>
+vars == <<coreVars, cancelled, accepting, out, written, shardVars, taskVars, writable,
+          flushVars, histVars>>
 
 Accepted == 1..(next - 1)
 Min(a, b) == IF a <= b THEN a ELSE b
 Max(a, b) == IF a >= b THEN a ELSE b
+Tracked(f) == rmode[f] = "Complete"
 \* The receipts of the lane before its first Failed have been read.
 FactsRead == IF written = <<>> THEN TRUE ELSE Head(written).kind = "Failed"
 Free == WrittenCap - Len(written)
 Receipt(f, k) == [frame |-> f, kind |-> k]
 ReceiptsFor(s, k) == [i \in 1..Len(s) |-> Receipt(s[i], k)]
+TrackedOf(s) == SelectSeq(s, LAMBDA f : rmode[f] = "Complete")
+ToCore(s) == SelectSeq(s, LAMBDA r : owner[r.frame] = "coord")
+ToShard(s) == SelectSeq(s, LAMBDA r : owner[r.frame] = "shard")
+\* The released close: Runtime::close before the drain to empty.
+ReleasedClose == Mutation \in {"SingleChunkBeforeSweep", "NoCloseSweep"}
+\* The modes a producer may choose.
+RModes == IF WithFlush THEN {"Complete", "None"} ELSE {"Complete"}
+\* The frames of a set in increasing order.
+InOrder(S) == CHOOSE s \in [1..Cardinality(S) -> S] :
+                 \A i, j \in 1..Cardinality(S) : i < j => s[i] < s[j]
 
 Init ==
-    /\ next = 1 /\ pendingF = {} /\ result = [f \in Frames |-> "none"]
+    /\ next = 1 /\ owner = [f \in Frames |-> "none"]
+    /\ rmode = [f \in Frames |-> "Complete"]
+    /\ pendingF = {} /\ result = [f \in Frames |-> "none"]
     /\ peer = TRUE /\ retire = FALSE /\ fault = FALSE
-    /\ cancelled = FALSE /\ accepting = TRUE
+    /\ cancelled = FALSE /\ closing = FALSE /\ accepting = TRUE
     /\ out = <<>> /\ written = <<>>
+    /\ shardWrites = {} /\ shardInbox = <<>> /\ shardResult = [f \in Frames |-> "none"]
     /\ tpc = "run" /\ active = <<>> /\ phase = "new"
     /\ reports = <<>> /\ stalledN = 0
     /\ finished = FALSE
     /\ writable = (Writable # "never")
+    /\ wireSeq = 0 /\ publishedSeq = 0 /\ flushTarget = 0
+    /\ closeCause = "none" /\ closeObservedAt = -1 /\ tick = 0
     /\ hProduced = [f \in Frames |-> 0] /\ hFact = [f \in Frames |-> "none"]
+    /\ hShardFact = [f \in Frames |-> "none"] /\ hWireDone = [f \in Frames |-> FALSE]
     /\ hLateStart = FALSE /\ hAfterEnd = FALSE /\ hRefused = FALSE
+    /\ hFirstCause = "none" /\ hDecisionTick = -1 /\ hFlushEnd = "none"
 
-\* The task puts the receipts `pub` into the lane, in order, under one
-\* lock: nothing of the core happens between two of them.
-Publish(pub) ==
+\* The first terminal kind of frame f among the receipts `pub`.
+FirstTerminal(pub, f, old) ==
+    LET at == {i \in 1..Len(pub) : pub[i].frame = f /\ pub[i].kind \in Terminals}
+    IN IF at = {} \/ old # "none" THEN old
+       ELSE pub[CHOOSE i \in at : \A j \in at : i <= j].kind
+
+\* The task puts the receipts `pub` into the lane of the coordinator and
+\* `rs` into the inbox of the shard, in order, under one lock each: nothing
+\* of the core or the shard happens between two of them. The shard's
+\* router (`written_event`) passes a receipt only for a frame it reserved,
+\* and a terminal one ends the reservation.
+Emit(pub, rs) ==
+    LET sh == SelectSeq(rs, LAMBDA r : r.frame \in shardWrites)
+    IN
     /\ written' = written \o pub
-    /\ hFact' = [f \in Frames |->
-                    LET at == {i \in 1..Len(pub) :
-                                  pub[i].frame = f /\ pub[i].kind \in Terminals}
-                    IN IF at = {} THEN hFact[f]
-                       ELSE pub[CHOOSE i \in at : \A j \in at : j <= i].kind]
+    /\ shardInbox' = shardInbox \o sh
+    /\ shardWrites' = shardWrites \ {sh[i].frame : i \in {j \in 1..Len(sh) : sh[j].kind \in Terminals}}
+    /\ hFact' = [f \in Frames |-> FirstTerminal(pub, f, hFact[f])]
+    /\ hShardFact' = [f \in Frames |-> FirstTerminal(sh, f, hShardFact[f])]
     /\ hLateStart' =
           (hLateStart \/ \E i \in 1..Len(pub) :
               /\ pub[i].kind = "Started"
               /\ \/ hFact[pub[i].frame] # "none"
                  \/ \E j \in 1..(i - 1) :
                        pub[j].frame = pub[i].frame /\ pub[j].kind \in Terminals)
-    /\ hAfterEnd' = (hAfterEnd \/ (finished /\ Len(pub) > 0))
+    /\ hAfterEnd' = (hAfterEnd \/ (finished /\ (Len(pub) > 0 \/ Len(sh) > 0)))
 
-\* The task produced a terminal receipt for each frame of `s`.
+\* The task decided the terminal outcome of each frame of `s`.
 Produced(s) ==
     hProduced' = [f \in Frames |->
                      IF \E i \in 1..Len(s) : s[i] = f THEN hProduced[f] + 1
                      ELSE hProduced[f]]
 
+\* The close facts are latched once, at the first close decision: the
+\* code and the session clock. TimeoutOverwritesCause lets the failure of
+\* a write replace the code; UnlatchedRefusalObservedAt leaves the clock
+\* of a closing reply unlatched until the retirement.
+Latch(cause) ==
+    IF ~WithFlush
+    THEN UNCHANGED <<closeCause, closeObservedAt, hFirstCause, hDecisionTick>>
+    ELSE /\ closeCause' =
+               IF closeCause = "none"
+                  \/ (Mutation = "TimeoutOverwritesCause" /\ cause = "write_fail")
+               THEN cause ELSE closeCause
+         /\ closeObservedAt' = IF closeObservedAt = -1 THEN tick ELSE closeObservedAt
+         /\ hFirstCause' = IF hFirstCause = "none" THEN cause ELSE hFirstCause
+         /\ hDecisionTick' = IF hDecisionTick = -1 THEN tick ELSE hDecisionTick
+
+\* The core starts the retirement: `Connection::close` cancels the task;
+\* `closing` refuses a shard's frame from now on.
+Retire(cause) ==
+    /\ retire' = TRUE /\ cancelled' = TRUE /\ closing' = TRUE
+    /\ Latch(cause)
+
+\* Whether the flush of the frames 1..target is done: the watermark, or,
+\* in CoordOnlyCutoff, the coordinator's table alone.
+FlushDone(target) ==
+    IF Mutation = "CoordOnlyCutoff"
+    THEN \A f \in pendingF : f > target
+    ELSE publishedSeq >= target
+
+\* A flush ends as done: "short" if it left a frame of 1..target unwritten.
+CutShort(target) ==
+    hFlushEnd' = IF hFlushEnd = "short" \/ \E f \in 1..target : ~hWireDone[f]
+                 THEN "short" ELSE "done"
+
 (***************************************************************************)
-(* The core.                                                               *)
+(* The producers.                                                          *)
 (***************************************************************************)
 
-\* Sink::try_submit: `try_send_outgoing`, then `frames.insert`. A full
-\* queue refuses with Full and the effect stays in the outbox: the absence
-\* of this step. A peer that is closing gets no frame. A sealed queue
-\* answers Disconnected: the core then closes the connection, which is
-\* CoreClose.
+\* Sink::try_submit: `try_send_outgoing`, then `frames.insert` for a
+\* tracked frame. A full queue refuses with Full and the effect stays in
+\* the outbox: the absence of this step. A sealed queue answers
+\* Disconnected: the core then closes the connection, which is CoreClose.
+\* The coordinator may queue after a closing flush began: such a frame is
+\* above the flush's target and is not waited for.
 CoreSubmit ==
     /\ peer /\ ~retire /\ next <= NumFrames
     /\ accepting /\ Len(out) < OutSlots
+    /\ \E m \in RModes :
+          /\ rmode' = [rmode EXCEPT ![next] = m]
+          /\ pendingF' = IF m = "Complete" THEN pendingF \cup {next} ELSE pendingF
+    /\ owner' = [owner EXCEPT ![next] = "coord"]
     /\ out' = Append(out, next)
-    /\ pendingF' = pendingF \cup {next}
     /\ next' = next + 1
-    /\ UNCHANGED <<result, peer, retire, fault, cancelled, accepting, written,
-                   taskVars, writable, histVars>>
+    /\ UNCHANGED <<result, peer, retire, fault, cancelled, accepting, written, shardVars,
+                   taskVars, writable, flushVars, histVars>>
+
+\* OutgoingHandle::try_send_outgoing: the shard's frame, refused once the
+\* connection is closing, under the lock that admits it
+\* (`ConnCore::try_send`); a tracked one reserves its receipt
+\* (`ShardIoRoute::reserve_write`).
+ShardSubmit ==
+    /\ WithShard /\ ~closing /\ next <= NumFrames
+    /\ accepting /\ Len(out) < OutSlots
+    /\ \E m \in RModes :
+          /\ rmode' = [rmode EXCEPT ![next] = m]
+          /\ shardWrites' = IF m = "Complete" THEN shardWrites \cup {next} ELSE shardWrites
+    /\ owner' = [owner EXCEPT ![next] = "shard"]
+    /\ out' = Append(out, next)
+    /\ next' = next + 1
+    /\ UNCHANGED <<pendingF, result, peer, retire, fault, cancelled, accepting, written,
+                   shardInbox, shardResult, taskVars, writable, flushVars, histVars>>
+
+\* The shard reads one event of its inbox.
+ShardCollect ==
+    /\ WithShard /\ shardInbox # <<>>
+    /\ LET r == Head(shardInbox)
+       IN shardResult' = IF r.kind = "Started" THEN shardResult
+                         ELSE [shardResult EXCEPT ![r.frame] =
+                                  IF @ = "none" THEN r.kind ELSE "twice"]
+    /\ shardInbox' = Tail(shardInbox)
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, shardWrites, taskVars,
+                   writable, flushVars, histVars>>
+
+(***************************************************************************)
+(* The core.                                                               *)
+(***************************************************************************)
 
 \* collect_written, one receipt. A terminal receipt removes its frame
 \* from the table and queues its result; Failed is queued whether or not
@@ -186,43 +330,111 @@ CoreCollect ==
            known == f \in pendingF
        IN /\ written' = Tail(written)
           /\ IF r.kind = "Started"
-             THEN UNCHANGED <<pendingF, result, retire, fault, cancelled>>
+             THEN UNCHANGED <<pendingF, result, retire, fault, cancelled, closing,
+                              closeCause, closeObservedAt, hFirstCause, hDecisionTick>>
              ELSE /\ pendingF' = pendingF \ {f}
                   /\ result' = IF known \/ r.kind = "Failed"
                                THEN [result EXCEPT ![f] = IF @ = "none" THEN r.kind ELSE "twice"]
                                ELSE result
                   /\ fault' = (fault \/ (r.kind = "Complete" /\ ~known))
-                  /\ retire' = (retire \/ r.kind = "Failed")
-                  /\ cancelled' = (cancelled \/ r.kind = "Failed")
-    /\ UNCHANGED <<next, peer, accepting, out, taskVars, writable, histVars>>
+                  /\ IF r.kind = "Failed"
+                     THEN Retire("write_fail")
+                     ELSE UNCHANGED <<retire, cancelled, closing, closeCause,
+                                      closeObservedAt, hFirstCause, hDecisionTick>>
+    /\ UNCHANGED <<next, owner, rmode, peer, accepting, out, shardVars, taskVars, writable,
+                   wireSeq, publishedSeq, flushTarget, tick, hProduced, hFact, hShardFact,
+                   hWireDone, hLateStart, hAfterEnd, hRefused, hFlushEnd>>
 
 \* Runtime::close for a reason of the core's own: a deadline, a protocol
 \* error, a takeover, a submission the sealed queue refused.
-\* `Connection::close` cancels the task.
 CoreClose ==
     /\ peer /\ ~retire
-    /\ retire' = TRUE /\ cancelled' = TRUE
-    /\ UNCHANGED <<next, pendingF, result, peer, fault, accepting, out, written,
-                   taskVars, writable, histVars>>
+    /\ Retire("core_close")
+    /\ UNCHANGED <<next, owner, rmode, pendingF, result, peer, fault, accepting, out,
+                   written, shardVars, taskVars, writable, wireSeq, publishedSeq,
+                   flushTarget, tick, hProduced, hFact, hShardFact, hWireDone, hLateStart,
+                   hAfterEnd, hRefused, hFlushEnd>>
 
 \* The core learns that the task ended from its input lane: `finish_task`
 \* left `Incoming::Closed` there, or the lane answers Disconnected.
 CoreObserveEnd ==
     /\ peer /\ ~retire /\ tpc \in {"finFlag", "done"}
-    /\ retire' = TRUE /\ cancelled' = TRUE
-    /\ UNCHANGED <<next, pendingF, result, peer, fault, accepting, out, written,
-                   taskVars, writable, histVars>>
+    /\ Retire("task_end")
+    /\ UNCHANGED <<next, owner, rmode, pendingF, result, peer, fault, accepting, out,
+                   written, shardVars, taskVars, writable, wireSeq, publishedSeq,
+                   flushTarget, tick, hProduced, hFact, hShardFact, hWireDone, hLateStart,
+                   hAfterEnd, hRefused, hFlushEnd>>
 
-\* finish_close: every frame the connection still has in the table gets
-\* Failed and the peer is removed; its lanes are not read again. With
-\* Preserve (a correlated PUBLISH above QoS 0 is pending:
-\* `must_preserve_write_facts`) the core closes at once only if reading
-\* the lane left it no frame; otherwise it waits for `is_finished` and
-\* reads the lane up to its first Failed. NoCloseSweep removes the peer
-\* and leaves the frames.
+\* Runtime::begin_closing_flush: the peer ended its input
+\* (Runtime::on_input_ended), or the core queued a closing reply (a
+\* refusal, its own DISCONNECT, a takeover). The facts are latched now;
+\* `ConnCore::arm_flush` sets `closing` and reads the target under the
+\* lock that admits a frame, then the watermark: done already, the
+\* retirement begins at once. A peer whose facts are latched takes no
+\* second flush: its end keeps the first decision.
+CoreBeginFlush ==
+    /\ WithFlush /\ peer /\ ~retire /\ closeCause = "none"
+    /\ \E cause \in {"input_end", "refusal"} :
+          /\ closeCause' = cause
+          \* UnlatchedRefusalObservedAt: the clock is latched by the
+          \* retirement, which follows at once when the flush is done.
+          /\ closeObservedAt' =
+                IF Mutation = "UnlatchedRefusalObservedAt" /\ cause = "refusal"
+                   /\ ~FlushDone(next - 1)
+                THEN -1 ELSE tick
+          /\ hFirstCause' = cause /\ hDecisionTick' = tick
+    /\ closing' = TRUE
+    /\ flushTarget' = next - 1
+    /\ IF FlushDone(next - 1)
+       THEN retire' = TRUE /\ cancelled' = TRUE /\ CutShort(next - 1)
+       ELSE UNCHANGED <<retire, cancelled, hFlushEnd>>
+    /\ UNCHANGED <<next, owner, rmode, pendingF, result, peer, fault, accepting, out,
+                   written, shardVars, taskVars, writable, wireSeq, publishedSeq, tick,
+                   hProduced, hFact, hShardFact, hWireDone, hLateStart, hAfterEnd, hRefused>>
+
+\* The watermark reached the target (`Connection::flush_complete`, read in
+\* `connections_at`): the retirement begins under the latched facts.
+CoreFlushComplete ==
+    /\ WithFlush /\ peer /\ closing /\ ~retire /\ flushTarget > 0
+    /\ FlushDone(flushTarget)
+    /\ Retire("none") /\ CutShort(flushTarget)
+    /\ UNCHANGED <<next, owner, rmode, pendingF, result, peer, fault, accepting, out,
+                   written, shardVars, taskVars, writable, wireSeq, publishedSeq,
+                   flushTarget, tick, hProduced, hFact, hShardFact, hWireDone, hLateStart,
+                   hAfterEnd, hRefused>>
+
+\* The session clock moves while a flush waits.
+ClockAdvances ==
+    /\ WithFlush /\ peer /\ closing /\ ~retire /\ tick = 0
+    /\ tick' = 1
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, shardVars, taskVars,
+                   writable, closing, wireSeq, publishedSeq, flushTarget, closeCause,
+                   closeObservedAt, histVars>>
+
+\* CLOSE_FLUSH_FALLBACK, from the latched decision: the retirement begins.
+CoreFlushFallback ==
+    /\ WithFlush /\ peer /\ closing /\ ~retire /\ tick = 1
+    /\ Retire("fallback")
+    /\ UNCHANGED <<next, owner, rmode, pendingF, result, peer, fault, accepting, out,
+                   written, shardVars, taskVars, writable, wireSeq, publishedSeq,
+                   flushTarget, tick, hProduced, hFact, hShardFact, hWireDone, hLateStart,
+                   hAfterEnd, hRefused, hFlushEnd>>
+
+\* finish_close: once the task has finished and the lane is read to empty
+\* (`collect_written_to_empty`) while a tracked frame of the coordinator
+\* remains, and with a shard once it read every receipt (its detach),
+\* every frame the connection still has in the table gets Failed and the
+\* peer is removed; its lanes are not read again. The released close
+\* (SingleChunkBeforeSweep, and NoCloseSweep with it) waited only with
+\* Preserve, up to the lane's first Failed, and otherwise swept after one
+\* chunk of the lane: here at any instant, which includes that one.
+\* NoCloseSweep removes the peer and leaves the frames.
 CoreFinishClose ==
     /\ peer /\ retire
-    /\ Preserve => pendingF = {} \/ (finished /\ FactsRead)
+    /\ IF ReleasedClose
+       THEN Preserve => pendingF = {} \/ (finished /\ FactsRead)
+       ELSE /\ pendingF = {} \/ (finished /\ written = <<>>)
+            /\ WithShard => finished /\ shardInbox = <<>>
     /\ peer' = FALSE
     /\ IF Mutation = "NoCloseSweep"
        THEN UNCHANGED <<pendingF, result>>
@@ -231,8 +443,8 @@ CoreFinishClose ==
                              IF f \in pendingF
                              THEN (IF result[f] = "none" THEN "Failed" ELSE "twice")
                              ELSE result[f]]
-    /\ UNCHANGED <<next, retire, fault, cancelled, accepting, out, written, taskVars,
-                   writable, histVars>>
+    /\ UNCHANGED <<next, owner, rmode, retire, fault, cancelled, accepting, out, written,
+                   shardVars, taskVars, writable, flushVars, histVars>>
 
 (***************************************************************************)
 (* The task, while it runs.                                                *)
@@ -250,76 +462,108 @@ TaskTake ==
           /\ active' = SubSeq(out, 1, n)
           /\ out' = SubSeq(out, n + 1, Len(out))
     /\ phase' = "new"
-    /\ UNCHANGED <<coreVars, cancelled, accepting, written, tpc, reports, stalledN,
-                   finished, writable, histVars>>
+    /\ UNCHANGED <<coreVars, cancelled, accepting, written, shardVars, tpc, reports,
+                   stalledN, finished, writable, flushVars, histVars>>
+
+\* The watermark after a step of the task that leaves `rep` held: the
+\* frames finished on the wire, once the task holds no receipt
+\* (`ConnCore::advance_published_seq`, at the end of an output turn).
+Advance(rep, wire) == publishedSeq' = IF rep = <<>> THEN wire ELSE publishedSeq
 
 \* prepare_expiry before the first byte: the frame is disposed of with
 \* NotStarted and the connection goes on. A frame with an expiry is
-\* written alone.
+\* tracked and written alone.
 TaskNotStarted ==
-    /\ tpc = "run" /\ Len(active) = 1 /\ phase = "new"
+    /\ tpc = "run" /\ Len(active) = 1 /\ phase = "new" /\ Tracked(active[1])
     /\ reports' = Append(reports, Receipt(active[1], "NotStarted"))
     /\ Produced(active)
+    /\ hWireDone' = [hWireDone EXCEPT ![active[1]] = TRUE]
+    /\ wireSeq' = active[1]
+    /\ Advance(reports', active[1])
     /\ active' = <<>>
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, tpc, phase, stalledN,
-                   finished, writable, hFact, hLateStart, hAfterEnd, hRefused>>
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, shardVars, tpc, phase,
+                   stalledN, finished, writable, closing, flushTarget, closeCause,
+                   closeObservedAt, tick, hFact, hShardFact, hLateStart, hAfterEnd,
+                   hRefused, hFirstCause, hDecisionTick, hFlushEnd>>
 
-\* The first bytes leave. A correlated frame with an expiry reports
-\* Started.
+\* The first bytes leave. A tracked frame with an expiry reports Started.
 TaskStart ==
     /\ tpc = "run" /\ active # <<>> /\ phase = "new" /\ writable
     /\ phase' = "started"
     /\ \E timed \in BOOLEAN :
-          /\ timed => Len(active) = 1
+          /\ timed => Len(active) = 1 /\ Tracked(active[1])
           /\ reports' = IF timed THEN Append(reports, Receipt(active[1], "Started"))
                         ELSE reports
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, tpc, active, stalledN,
-                   finished, writable, histVars>>
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, shardVars, tpc, active,
+                   stalledN, finished, writable, flushVars, histVars>>
 
-\* The last byte left: Complete is queued for each frame of the write and
-\* none is in progress any more. DoubleReceipt queues Complete and keeps
-\* the frames in place until TaskRelease.
+\* The last byte left: Complete is queued for each tracked frame of the
+\* write and none is in progress any more. DoubleReceipt queues Complete
+\* and keeps the frames in place until TaskRelease.
 TaskComplete ==
     /\ tpc = "run" /\ active # <<>> /\ phase = "started" /\ writable
-    /\ reports' = reports \o ReceiptsFor(active, "Complete")
+    /\ reports' = reports \o ReceiptsFor(TrackedOf(active), "Complete")
     /\ Produced(active)
+    /\ hWireDone' = [f \in Frames |-> hWireDone[f] \/ \E i \in 1..Len(active) : active[i] = f]
+    /\ wireSeq' = active[Len(active)]
+    /\ Advance(reports', active[Len(active)])
     /\ IF Mutation = "DoubleReceipt"
        THEN phase' = "written" /\ UNCHANGED active
        ELSE active' = <<>> /\ UNCHANGED phase
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, tpc, stalledN, finished,
-                   writable, hFact, hLateStart, hAfterEnd, hRefused>>
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, shardVars, tpc, stalledN,
+                   finished, writable, closing, flushTarget, closeCause, closeObservedAt,
+                   tick, hFact, hShardFact, hLateStart, hAfterEnd, hRefused, hFirstCause,
+                   hDecisionTick, hFlushEnd>>
 
 \* Only DoubleReceipt reaches "written".
 TaskRelease ==
     /\ tpc = "run" /\ active # <<>> /\ phase = "written"
     /\ active' = <<>>
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, tpc, phase, reports,
-                   stalledN, finished, writable, histVars>>
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, shardVars, tpc, phase,
+                   reports, stalledN, finished, writable, flushVars, histVars>>
 
-\* flush_reports: the pending receipts are offered oldest first, under one
-\* lock. Those the lane has room for are published; the others are now
-\* receipts the lane refused. FlushNewestFirst offers the newest first.
+\* flush_reports: the receipts of the shard's frames go to its inbox; the
+\* coordinator's are offered oldest first, under one lock. Those the lane
+\* has room for are published; the others are now receipts the lane
+\* refused. The watermark follows once no receipt is held.
+\* FlushNewestFirst offers the newest first.
 TaskFlush ==
     /\ tpc = "run" /\ reports # <<>>
-    /\ LET n == Len(reports)
+    /\ LET co == ToCore(reports)
+           sh == ToShard(reports)
+           n == Len(co)
            k == Min(Free, n)
-       IN /\ k > 0 \/ stalledN < n
+           rest == IF Mutation = "FlushNewestFirst" THEN SubSeq(co, 1, n - k)
+                   ELSE SubSeq(co, k + 1, n)
+       IN /\ k > 0 \/ stalledN < n \/ sh # <<>>
           /\ IF Mutation = "FlushNewestFirst"
-             THEN /\ Publish([i \in 1..k |-> reports[n + 1 - i]])
-                  /\ reports' = SubSeq(reports, 1, n - k)
-             ELSE /\ Publish(SubSeq(reports, 1, k))
-                  /\ reports' = SubSeq(reports, k + 1, n)
+             THEN Emit([i \in 1..k |-> co[n + 1 - i]], sh)
+             ELSE Emit(SubSeq(co, 1, k), sh)
+          /\ reports' = rest
           /\ stalledN' = n - k
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, tpc, active, phase, finished,
-                   writable, hProduced, hRefused>>
+          /\ Advance(rest, wireSeq)
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, shardResult, tpc, active, phase,
+                   finished, writable, closing, wireSeq, flushTarget, closeCause,
+                   closeObservedAt, tick, hProduced, hWireDone, hRefused, hFirstCause,
+                   hDecisionTick, hFlushEnd>>
 
 \* The task ends: `turn` returned an error and the reactor retires it.
-\* FinishedFirst sets `Link::finished` before the terminal facts.
+\* The receipts of the turn are flushed first, and a shard's go to its
+\* inbox whatever room the coordinator's lane has (`ConnCore::flush_reports`
+\* routes them before it offers the others): what the task holds at its end
+\* is the coordinator's. FinishedFirst sets `Link::finished` before the
+\* terminal facts.
+EndRouting ==
+    /\ Emit(<<>>, ToShard(reports))
+    /\ reports' = ToCore(reports)
+    /\ UNCHANGED <<shardResult, stalledN, hProduced, hWireDone, hRefused, hFirstCause,
+                   hDecisionTick, hFlushEnd>>
+
 End ==
     /\ tpc' = "finRetire"
     /\ finished' = (Mutation = "FinishedFirst")
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, active, phase, reports,
-                   stalledN, writable, histVars>>
+    /\ EndRouting
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, active, phase, writable, flushVars>>
 
 \* `is_cancelled()` at the start of a turn or before a write.
 TaskCancelled == tpc = "run" /\ cancelled /\ End
@@ -345,8 +589,8 @@ TaskSealFails ==
     /\ active' = IF Mutation = "DropUnsealedFrame" THEN <<>> ELSE active
     /\ tpc' = "finRetire"
     /\ finished' = (Mutation = "FinishedFirst")
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, phase, reports,
-                   stalledN, writable, histVars>>
+    /\ EndRouting
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, phase, writable, flushVars>>
 
 (***************************************************************************)
 (* Task::finish, ConnCore::finish_task and retire.                         *)
@@ -354,20 +598,24 @@ TaskSealFails ==
 
 \* Task::finish, `Active::retire_written`: of a write of several frames
 \* that started, the frames whose every byte left are reported Complete,
-\* in order, before the failures of the rest; they join the pending
-\* receipts. Every frame of it may have left: `write_attempt` checks the
-\* write's budget after the socket took its last byte and ends the task
-\* with `write_timeout` then. A single frame is never retired here.
+\* in order, before the failures of the rest; they are handed to
+\* `finish_task` with the receipts the task held. Every frame of it may
+\* have left: `write_attempt` checks the write's budget after the socket
+\* took its last byte and ends the task with `write_timeout` then. A
+\* single frame is never retired here.
 FinishRetire ==
     /\ tpc = "finRetire"
     /\ \E k \in 0..(IF phase = "started" /\ Len(active) >= 2
                      THEN Len(active) ELSE 0) :
-          /\ reports' = reports \o ReceiptsFor(SubSeq(active, 1, k), "Complete")
-          /\ Produced(SubSeq(active, 1, k))
-          /\ active' = SubSeq(active, k + 1, Len(active))
+          LET done == SubSeq(active, 1, k)
+          IN /\ reports' = reports \o ReceiptsFor(TrackedOf(done), "Complete")
+             /\ Produced(done)
+             /\ hWireDone' = [f \in Frames |-> hWireDone[f] \/ \E i \in 1..k : done[i] = f]
+             /\ active' = SubSeq(active, k + 1, Len(active))
     /\ tpc' = "finSeal"
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, phase, stalledN,
-                   finished, writable, hFact, hLateStart, hAfterEnd, hRefused>>
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, shardVars, phase, stalledN,
+                   finished, writable, flushVars, hFact, hShardFact, hLateStart, hAfterEnd,
+                   hRefused, hFirstCause, hDecisionTick, hFlushEnd>>
 
 \* Under the output lock: the queue accepts nothing more and its frames
 \* join the frames in progress, after them. NoSealAtFinish leaves the
@@ -380,49 +628,71 @@ FinishSeal ==
     /\ active' = IF Mutation = "LostReceiptOnClose" THEN active ELSE active \o out
     /\ out' = <<>>
     /\ tpc' = "finPublish"
-    /\ UNCHANGED <<coreVars, cancelled, written, phase, reports, stalledN, finished,
-                   writable, histVars>>
+    /\ UNCHANGED <<coreVars, cancelled, written, shardVars, phase, reports, stalledN,
+                   finished, writable, flushVars, histVars>>
 
-\* Under the lock of the lanes: the pending receipts, in order, then
-\* Failed for each frame in progress or taken from the queue, each offered
-\* once. What the lane has no room for is dropped.
+\* The held receipts, in order, then Failed for each tracked frame in
+\* progress or taken from the queue, each through the router of its
+\* owner: the shard's to its inbox, the coordinator's to its lane past
+\* its slots. A reservation still held after that fails into the inbox
+\* (a poisoned output lock leaves frames nobody can name).
+\* DropAtFinish offers the coordinator's once and drops what the lane has
+\* no room for. UnroutedStalledShard puts the held receipts into the
+\* coordinator's lane whatever their owner, as the loop over
+\* `StalledState::reports` did, before routing the failures.
 FinishPublish ==
     /\ tpc = "finPublish"
-    /\ LET kept == Min(Free, Len(reports))
-           failed == SubSeq(active, 1, Min(Free - kept, Len(active)))
-       IN /\ Publish(SubSeq(reports, 1, kept) \o ReceiptsFor(failed, "Failed"))
-          /\ Produced(failed)
-          /\ hRefused' = (hRefused \/ kept < Len(reports) \/ Len(failed) < Len(active))
+    /\ LET failed == ReceiptsFor(TrackedOf(active), "Failed")
+           held == IF Mutation = "UnroutedStalledShard" THEN reports ELSE ToCore(reports)
+           heldShard == IF Mutation = "UnroutedStalledShard" THEN <<>> ELSE ToShard(reports)
+           failCo == ToCore(failed)
+           room == IF Mutation = "DropAtFinish" THEN Free ELSE Len(held) + Len(failCo)
+           kept == Min(room, Len(held))
+           failedKept == SubSeq(failCo, 1, Min(room - kept, Len(failCo)))
+           routed == heldShard \o ToShard(failed)
+           routedFrames == {routed[i].frame : i \in 1..Len(routed)}
+       IN /\ Emit(SubSeq(held, 1, kept) \o failedKept,
+                  routed \o ReceiptsFor(InOrder(shardWrites \ routedFrames), "Failed"))
+          /\ hRefused' = (hRefused \/ kept < Len(held) \/ Len(failedKept) < Len(failCo))
+    /\ Produced(active)
     /\ reports' = <<>> /\ stalledN' = 0 /\ active' = <<>>
     /\ tpc' = "finFlag"
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, phase, finished, writable>>
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, shardResult, phase, finished,
+                   writable, flushVars, hWireDone, hFirstCause, hDecisionTick, hFlushEnd>>
 
 \* retire: `finished.store(true)` once `finish` returned.
 FinishFlag ==
     /\ tpc = "finFlag"
     /\ finished' = TRUE
     /\ tpc' = "done"
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, active, phase, reports,
-                   stalledN, writable, histVars>>
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, shardVars, active, phase,
+                   reports, stalledN, writable, flushVars, histVars>>
 
 \* The peer starts or stops reading.
 SocketChanges ==
     /\ Writable = "any"
     /\ writable' = ~writable
-    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, taskVars, histVars>>
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, shardVars, taskVars,
+                   flushVars, histVars>>
 
-\* The end of a run: the task is gone and the core removed the peer. A
-\* connection that stays open always has a step left: its transport may
-\* fail at any time.
-Terminal == tpc = "done" /\ ~peer
+\* The end of a run: the task is gone, the core removed the peer and the
+\* shard read its inbox. A connection that stays open always has a step
+\* left: its transport may fail at any time.
+Terminal == tpc = "done" /\ ~peer /\ shardInbox = <<>>
 
 Quiescent == Terminal /\ UNCHANGED vars
 
 Next ==
     \/ CoreSubmit
+    \/ ShardSubmit
+    \/ ShardCollect
     \/ CoreCollect
     \/ CoreClose
     \/ CoreObserveEnd
+    \/ CoreBeginFlush
+    \/ CoreFlushComplete
+    \/ ClockAdvances
+    \/ CoreFlushFallback
     \/ CoreFinishClose
     \/ TaskTake
     \/ TaskNotStarted
@@ -443,11 +713,13 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-\* The reactor runs the task, the deadlines of the task fire, and the
-\* core reads its lanes and finishes a close it began. Nothing is assumed
-\* about CoreSubmit, CoreClose, TaskNotStarted, TaskTransportError and
-\* SocketChanges: the core may have nothing to send or no reason to
-\* close, and the peer owns what its socket does.
+\* The reactor runs the task, the deadlines of the task fire, the core
+\* reads its lanes, completes a flush, lets its clock run out and
+\* finishes a close it began, and the shard reads its inbox. Nothing is
+\* assumed about the submissions, CoreClose, CoreBeginFlush,
+\* TaskNotStarted, TaskTransportError and SocketChanges: the producers may
+\* have nothing to send or no reason to close, and the peer owns what its
+\* socket does.
 FairSpec ==
     /\ Spec
     /\ WF_vars(TaskTake) /\ WF_vars(TaskStart) /\ WF_vars(TaskComplete)
@@ -455,6 +727,8 @@ FairSpec ==
     /\ WF_vars(TaskCancelled) /\ WF_vars(TaskDeadline)
     /\ WF_vars(FinishRetire) /\ WF_vars(FinishSeal) /\ WF_vars(FinishPublish) /\ WF_vars(FinishFlag)
     /\ WF_vars(CoreCollect) /\ WF_vars(CoreObserveEnd) /\ WF_vars(CoreFinishClose)
+    /\ WF_vars(CoreFlushComplete) /\ WF_vars(ClockAdvances) /\ WF_vars(CoreFlushFallback)
+    /\ WF_vars(ShardCollect)
 
 (***************************************************************************)
 (* Safety.                                                                 *)
@@ -462,28 +736,47 @@ FairSpec ==
 
 TypeOK ==
     /\ next \in 1..(NumFrames + 1)
+    /\ owner \in [Frames -> {"none", "coord", "shard"}]
+    /\ rmode \in [Frames -> {"Complete", "None"}]
     /\ pendingF \subseteq Frames
     /\ result \in [Frames -> Terminals \cup {"none", "twice"}]
     /\ peer \in BOOLEAN /\ retire \in BOOLEAN /\ fault \in BOOLEAN
-    /\ cancelled \in BOOLEAN /\ accepting \in BOOLEAN
+    /\ cancelled \in BOOLEAN /\ closing \in BOOLEAN /\ accepting \in BOOLEAN
     /\ finished \in BOOLEAN /\ writable \in BOOLEAN
     /\ out \in Seq(Frames) /\ active \in Seq(Frames)
     /\ written \in Seq(Receipts) /\ reports \in Seq(Receipts)
+    /\ shardWrites \subseteq Frames /\ shardInbox \in Seq(Receipts)
+    /\ shardResult \in [Frames -> Terminals \cup {"none", "twice"}]
     /\ stalledN \in 0..Len(reports)
     /\ tpc \in {"run", "finRetire", "finSeal", "finPublish", "finFlag", "done"}
     /\ phase \in {"new", "started", "written"}
+    /\ wireSeq \in 0..NumFrames /\ publishedSeq \in 0..NumFrames
+    /\ flushTarget \in 0..NumFrames
+    /\ closeCause \in Causes /\ closeObservedAt \in {-1, 0, 1} /\ tick \in {0, 1}
     /\ hProduced \in [Frames -> 0..2]
     /\ hFact \in [Frames -> Terminals \cup {"none"}]
+    /\ hShardFact \in [Frames -> Terminals \cup {"none"}]
+    /\ hWireDone \in [Frames -> BOOLEAN]
     /\ hLateStart \in BOOLEAN /\ hAfterEnd \in BOOLEAN /\ hRefused \in BOOLEAN
+    /\ hFirstCause \in Causes /\ hDecisionTick \in {-1, 0, 1}
+    /\ hFlushEnd \in {"none", "done", "short"}
 
-\* The queue and the lane never hold more than their capacity.
-LanesFit == Len(out) <= OutSlots /\ Len(written) <= WrittenCap
+\* The queue and the lane never hold more than their capacity. The
+\* receipt lane goes past its slots only with what an ending task
+\* published: the receipts it held and a failure for each frame in
+\* progress or left in the queue.
+LanesFit ==
+    /\ Len(out) <= OutSlots
+    /\ Len(written) <= WrittenCap
+                       + IF tpc \in {"finFlag", "done"}
+                         THEN (Burst - 1) + Max(Coalesce, 2) + Coalesce + OutSlots
+                         ELSE 0
 
 \* What the task holds outside the lane is bounded: the receipts of a
 \* turn below Burst, and those of one more write.
 ReportsBounded == Len(reports) <= (Burst - 1) + Max(Coalesce, 2)
 
-\* The task produces at most one terminal receipt for a frame.
+\* The task decides at most one terminal outcome for a frame.
 AtMostOneTerminal == \A f \in Frames : hProduced[f] <= 1
 
 \* Started is published only before the terminal receipt of its frame.
@@ -493,36 +786,82 @@ StartedBeforeTerminal == ~hLateStart
 \* sees it has every terminal fact of the task in its lanes.
 NothingAfterFinished == ~hAfterEnd
 
-\* A task that ended with room in the receipt lane left a terminal
-\* receipt for every accepted frame.
+\* A task that ended with room in the receipt lane decided a terminal
+\* outcome for every admitted frame.
 TerminalWhenRoom ==
     (finished /\ ~hRefused) => \A f \in Accepted : hProduced[f] = 1
 
-\* The core's table and its results agree: an accepted frame is in the
-\* table until its one terminal result is queued, and no result is queued
-\* twice or for a receipt that correlates with nothing.
+\* The core's table and its results agree: a tracked frame of the
+\* coordinator is in the table until its one terminal result is queued,
+\* and no result is queued twice or for a receipt that correlates with
+\* nothing.
 OneResultPerFrame ==
     /\ ~fault
     /\ \A f \in Frames : result[f] # "twice"
-    /\ peer => \A f \in Accepted : (f \in pendingF) <=> (result[f] = "none")
+    /\ peer => \A f \in Accepted :
+                  (owner[f] = "coord" /\ Tracked(f)) => ((f \in pendingF) <=> (result[f] = "none"))
 
-\* Once the peer is removed every accepted frame has its terminal result,
-\* whatever the task managed to publish.
+\* Once the peer is removed every tracked frame of the coordinator has its
+\* terminal result, whatever the task managed to publish.
 RetiredFramesResolved ==
-    ~peer => pendingF = {} /\ \A f \in Accepted : result[f] \in Terminals
+    ~peer => /\ pendingF = {}
+             /\ \A f \in Accepted : (owner[f] = "coord" /\ Tracked(f)) => result[f] \in Terminals
 
-\* With Preserve, a terminal fact the task published is the result of its
-\* frame: the close does not replace it with Failed.
+\* A terminal fact the task published is the result of its frame: the
+\* close does not replace it with Failed.
 FactsPreserved ==
     \A f \in Frames :
         (hFact[f] # "none" /\ result[f] # "none") => result[f] = hFact[f]
 
+\* I1a. Each receipt reaches the router of its frame's owner, and the
+\* shard reads at most one terminal outcome per frame.
+NoMisroutedShardReceipt ==
+    /\ \A i \in 1..Len(written) : owner[written[i].frame] = "coord"
+    /\ \A i \in 1..Len(shardInbox) : owner[shardInbox[i].frame] = "shard"
+    /\ \A f \in Frames : shardResult[f] # "twice"
+
+\* I1a. A frame whose every byte left (or that expired before its first)
+\* is never told Failed, by the task or by a close, to either owner.
+WireOutcomeExact ==
+    \A f \in Frames :
+        hWireDone[f] => /\ result[f] \in {"none", "Complete", "NotStarted"}
+                        /\ shardResult[f] \in {"none", "Complete", "NotStarted"}
+
+\* I1b. The watermark covers only frames that finished on the wire and
+\* whose receipt, if they asked for one, is in its owner's lane.
+WatermarkSound ==
+    \A f \in 1..publishedSeq :
+        /\ hWireDone[f]
+        /\ Tracked(f) => (IF owner[f] = "coord" THEN hFact[f] # "none"
+                          ELSE hShardFact[f] # "none")
+
+\* I1b. A closing flush that ended as done left no admitted frame of its
+\* target unwritten.
+FlushCoversAdmitted == hFlushEnd # "short"
+
+\* I2. The close facts are those of the first decision: neither the
+\* failure of a write nor the length of the flush changes them.
+CloseFactsImmutable ==
+    ~peer => /\ closeCause = hFirstCause
+             /\ closeObservedAt = hDecisionTick
+
+\* A finished task left no reservation of the shard without its receipt.
+ShardWritesCleanOnFinish == finished => shardWrites = {}
+
 (***************************************************************************)
-(* Progress, under FairSpec: every accepted frame gets its terminal        *)
-(* result.                                                                 *)
+(* Progress, under FairSpec.                                               *)
 (***************************************************************************)
+
+\* Every tracked frame of the coordinator gets its terminal result.
 EveryFrameResolved ==
     \A f \in Frames : (f \in pendingF) ~> (result[f] \in Terminals)
+
+\* Every tracked frame of the shard gets its terminal outcome.
+EveryShardFrameResolved ==
+    \A f \in Frames : (f \in shardWrites) ~> (shardResult[f] \in Terminals)
+
+\* A closing connection is removed.
+ClosingEventuallyRetires == closing ~> ~peer
 
 (***************************************************************************)
 (* Non-vacuity, each the negation of an invariant TLC must report.         *)
@@ -543,11 +882,20 @@ NoCoalescedWriteWitness == Len(active) <= 1
 OneFrameOutsideLaneWitness ==
     \A i, j \in 1..Len(reports) : reports[i].frame = reports[j].frame
 
-\* The receipt lane refused a receipt of the ending task.
+\* The receipt lane refused a receipt of the ending task: the released
+\* behaviour (DropAtFinish) reaches it, the repaired one does not.
 NoRefusedAtEndWitness == ~hRefused
 
 \* One frame was written and another failed.
 NoMixedOutcomeWitness ==
     ~\E f, g \in Frames : result[f] = "Complete" /\ result[g] = "Failed"
+
+\* A flush waited for a shard's tracked frame and an untracked frame of the
+\* coordinator, and the watermark released it.
+NoFlushWitness ==
+    ~(~peer /\ hFlushEnd = "done"
+      /\ \E f, g \in 1..flushTarget :
+            /\ owner[f] = "shard" /\ Tracked(f) /\ shardResult[f] = "Complete"
+            /\ owner[g] = "coord" /\ ~Tracked(g) /\ hWireDone[g])
 
 =============================================================================
