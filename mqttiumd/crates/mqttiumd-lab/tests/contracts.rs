@@ -1342,8 +1342,10 @@ fn a_fenced_refusal_retained_until_reissue_arms_no_second_deadline() {
 /// Conversely, a step may emit, beside its own effects, the held answer of
 /// another exchange that becomes eligible: the repeat of a pending
 /// admission does, and a box too full for that answer hands the repeat
-/// back. A row describes the effects of the exchange its event addresses;
-/// an answer held for reception order is not emitted by the step.
+/// back. So does a held repeat at AwaitPubrel whose step would release the
+/// eligible held answer of another exchange. A row describes the effects
+/// of the exchange its event addresses; an answer held for reception order
+/// is not emitted by the step.
 #[test]
 fn an_answer_held_for_reception_order_is_not_an_effect_of_the_step() {
     let (catalog, registry) = p1();
@@ -1362,7 +1364,10 @@ fn an_answer_held_for_reception_order_is_not_an_effect_of_the_step() {
             ],
         )
     };
-    for capacity in ["sufficient", "insufficient"] {
+    // A held repeat may release another exchange's eligible held answer:
+    // without room for it, the repeat is handed back (amended 8 December
+    // 2026); either way its own PUBREC stays held.
+    for (capacity, disposition) in [("sufficient", "TRANSITION"), ("insufficient", "DEFER")] {
         let held = repeat("preceded", capacity);
         let context = format!("{capacity}: {}", held["id"]);
         assert_eq!(
@@ -1370,7 +1375,7 @@ fn an_answer_held_for_reception_order_is_not_an_effect_of_the_step() {
             Vec::<&str>::new(),
             "{context}: the PUBREC is held, not emitted"
         );
-        assert_eq!(held["disposition"], "TRANSITION", "{context}");
+        assert_eq!(held["disposition"], disposition, "{context}");
         assert_eq!(held["next_state_class"], "AwaitPubrel", "{context}");
         let forbidden = names_of(&held["forbidden_effects"]);
         for effect in &every {
