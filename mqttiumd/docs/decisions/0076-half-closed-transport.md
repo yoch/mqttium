@@ -4,10 +4,16 @@ Status: **Proposed** (8 December 2026). Amends the first rule of
 [ADR 0058](0058-client-disconnect-reasons-and-tls-close-notify.md), section
 "close_notify on an orderly TLS close". Applies to `mqttiumd` (`net.rs`:
 `Incoming::InputEnded`, `Parser::end`, `ConnCore::ended_input_turn`,
-`Connection::input_ended`, the plain `Task::input_turn`; `net/tls.rs`: `Task::input_turn`,
-`Task::close_notify`, `Machine::tls_failed`; `runtime.rs`: the handling of
-`Incoming::InputEnded` in `connections_at`, `reply_owed_past_input_end`,
-`cold_peer_prelude`).
+`ConnCore::enter_input_end`, `ConnCore::arm_flush`,
+`ConnCore::advance_published_seq`, `ConnCore::finish_task_retired`,
+`Connection::input_ended`, `Connection::flush_complete`, the plain
+`Task::input_turn`; `net/tls.rs`: `Task::input_turn`, `Task::close_notify`,
+`Machine::tls_failed`; `runtime.rs`: `Runtime::on_input_ended`,
+`Runtime::begin_closing_flush`, `Runtime::latch_close_facts`,
+`Runtime::settle_closing`, `Runtime::close`, `Runtime::collect_written_to_empty`,
+`Peer::set_closing`, `cold_peer_prelude`).
+Model: `models/transport-credit` (MTransportCredit, with `WithShard` and
+`WithFlush`).
 
 ## Context
 
@@ -46,19 +52,23 @@ The end of the peer's input is no end of the transport.
    routing (a delivery shard's frames included). It ends at the core's close
    (`cancelled`), on a failure of its socket, or at a write budget. A
    readiness report past the end asks the socket for a pending error, which
-   ends the transport (`read_io`, `tls_read_io`); without a report the task
-   rests: it reads nothing and runs for nothing.
-3. The core takes `InputEnded` where it took the transport's own end. With
-   nothing owed it closes the connection at once. When the inputs it applies
-   first leave a reply owed (the connection is closing), the connection
-   stays open until that reply is written or the closing fallback expires,
-   as any closing connection does. A closing connection is not read, so an
-   end behind its reply waits in the lane. A connection whose output waits
-   for room is otherwise not read either; the end of its peer's input
-   (`Connection::input_ended`) lifts that wait, as the retired transport
-   did, so the end is taken. The close records the end's code
-   in every case, as before: `connection_closed`, the Will and the session's
-   fate are unchanged.
+   ends the transport (`read_io`, `tls_read_io`); the transport also asks
+   once as it enters the end (`ConnCore::enter_input_end`), since the edge
+   that reported the end may have reported a reset with it and raises no
+   other. Without a report the task rests: it reads nothing and runs for
+   nothing. The first setting of the end (`Connection::input_ended`) wakes
+   the core whatever the lane took: the end may add no item (after a
+   refused header) or wait behind a full lane.
+3. The core takes `InputEnded` where it took the transport's own end. The
+   end is the decision to close, unless one came before: its facts are
+   latched then (point 5). The core applies the inputs already queued,
+   which may queue a reply, then flushes (point 6): the connection closes
+   once every frame admitted before is written, at once when nothing is
+   owed. A closing connection is not read, so an end behind a closing reply
+   waits in the lane and the reply's decision stands. A connection whose
+   output waits for room is otherwise not read either; the end of its
+   peer's input (`Connection::input_ended`) lifts that wait, so the end is
+   taken.
 4. close_notify (RFC 8446 §6.1) is sent at the core's close only
    (`cancelled`), on an active and healthy session: no fatal TLS error met,
    the peer's alert or its own, which also prevails over the input lane's
@@ -69,10 +79,84 @@ The end of the peer's input is no end of the transport.
    peer's own close_notify is answered by that close. Otherwise the transport
    ends without the alert and the peer reads a truncated stream.
 
-The bounds are the existing ones: a frame's write budget (`WRITE_TIMEOUT`,
-250 ms), the closing fallback (`CLOSE_FLUSH_FALLBACK`, 2 s), the CONNECT
-deadline (3 s), the capacity wait (5 s) and Keep Alive. A peer that ends its
-stream and reads nothing holds a transport no longer than these.
+5. **Close facts, latched once.** A connection's close facts are its code,
+   the monotonic instant and the session clock of the decision, and, for
+   the client's DISCONNECT, its session expiry and its Will decision. They
+   are latched at the first decision to close (the client's DISCONNECT, a
+   closing reply the core queues, the end of the peer's input, a failure of
+   the transport, a deadline, the shutdown) by one writer
+   (`Runtime::latch_close_facts`; a closing reply records its code and
+   instant with `Peer::set_closing` and the same step latches its clock)
+   and never written again. The end of the peer's input is decided before
+   the inputs the core then applies: a closing reply one of them queues
+   keeps the end's code, as before. Neither the length of the flush, nor a write that fails during it (`write_timeout`,
+   `tls_write_io`), nor the fallback that ends it changes them.
+   `connection_closed` records the latched code; a finite session expiry
+   runs from the latched clock.
+6. **The flush, by a per-transport watermark.** Every frame admitted to a
+   transport's output lane, of the coordinator or of a delivery shard,
+   whether it asks for a receipt or not (`WriteReport::None`), has a
+   sequence number, its order of admission (`OutgoingState::admitted`). At
+   the end of an output turn that holds no receipt, the task publishes the
+   watermark (`ConnCore::advance_published_seq`, its only writer): every
+   frame up to it was written, or expired before its first byte, and its
+   receipt, if it asked for one, is in its owner's lane. A failure never
+   advances it. The core's closing flush (`Runtime::begin_closing_flush`,
+   for a closing reply and for the end alike) arms a target under the lock
+   that admits frames (`ConnCore::arm_flush`): the connection becomes
+   closing, which refuses a shard's frames from then on, and the target is
+   every frame admitted so far; frames the coordinator queues later are not
+   waited for. The flush is done when the watermark reaches the target
+   (`Connection::flush_complete`); the task wakes the core then. Its cost
+   on the hot path is one ordered store and one ordered load per output
+   turn that finished a frame, no lock, no allocation, no receipt for a
+   frame that asks for none.
+7. **Exactly one outcome per frame.** At a task's end
+   (`ConnCore::finish_task_retired`) the receipts it held, then those of the
+   frames of a partly written batch that left whole (`Active::retire_written`),
+   then a failure for each frame in progress or left in the lane, each go
+   through the one router of its owner: a delivery shard's to its inbox,
+   ending its reservation, the coordinator's to its lanes, past their slots
+   since nothing follows them. Before a close fails anything, the core
+   reads the receipt lane to its end (`Runtime::collect_written_to_empty`),
+   and while a publication of the connection (any QoS) waits for its
+   receipt, or on TLS, it first waits for the transport to finish: a
+   publication written is never failed by the close. Another frame (an
+   acknowledgement, a CONNACK, a PINGRESP) the close still fails without
+   waiting; its Failed says the write is not known to have completed.
+
+The bounds are the existing ones, and no timer of the transport retires an
+ended transport the core leaves idle: what bounds it is the core's state of
+the connection when the end is queued.
+
+- The end taken, nothing owed: the close is immediate.
+- The end taken, frames owed (a reply the same pass queued, a closing
+  reply, an acknowledgement, a publication, a delivery shard's frame): the
+  closing fallback (`CLOSE_FLUSH_FALLBACK`, 2 s) from the decision; a frame
+  the peer does not read fails sooner at its write budget (`WRITE_TIMEOUT`,
+  250 ms), which closes the connection under the latched facts.
+- The end queued behind a closing reply (the core no longer reads a closing
+  connection): the closing fallback from the reply.
+- The end queued behind a CONNECT the core is still opening, or on a
+  connection not yet established: the CONNECT deadline (3 s).
+- The end queued behind a packet that waits for capacity: the capacity
+  wait (5 s).
+- The end queued behind a blocked output: none is needed, the end lifts
+  that wait and is taken at once.
+- The end queued behind other input of an established connection that
+  waits: the bounds of that wait, which this record does not change (Keep
+  Alive, the wire progress deadline of a waiting publication, the receive
+  look-ahead check, record 0046).
+
+`CLOSE_FLUSH_FALLBACK` bounds when the retirement of the transport starts,
+not when the Will and the session's end are published: those are queued at
+the close (`finish_close`), after the transport has finished and, with
+delivery shards, after the detach, and the store's pipeline follows. This
+broker accepts only a Will Delay of zero, and MQTT 5.0 (3.1.2.5) allows the
+Will after the network connection closed. The flushing generation stays in
+the core's table until that close, so a CONNECT of the same Client
+Identifier takes the take-over path and cannot commit before the retiring
+generation's Will and session end are queued.
 
 ## Consequences
 
@@ -81,13 +165,26 @@ stream and reads nothing holds a transport no longer than these.
   then the end (and, under TLS, close_notify).
 - The wire order of a TLS close is the last MQTT bytes, close_notify, FIN,
   whatever ended the peer's input.
-- No change to the core, the contracts or the requirement register.
+- No change to the core, the contracts or the requirement register. The
+  close codes, the Will decision and the session's fate are those of the
+  first decision; a finite session expiry no longer moves with the length
+  of a flush.
 - The handshake's ends are unchanged: an end before the session is active
   sends no alert.
 - An end at a CONNECT the core is still opening closes as before, without
   waiting for its CONNACK.
 
-Witnesses: `net/half_close_tests.rs`, the transport tests of `net/tls.rs`
+Witnesses: the mutations of `models/transport-credit` and their tests
+(`a_retired_shard_frame_reaches_its_shard_complete_and_the_rest_fails_once`,
+`a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane`,
+`a_completion_held_behind_a_full_progress_lane_survives_the_close` in
+`net.rs`; in `runtime_tests/input_end_flush.rs`
+`an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`,
+`a_shard_pubrel_queued_before_the_peers_end_is_written_before_the_close`,
+`a_qos0_completion_past_the_lanes_slots_is_collected_before_the_close`,
+`a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush`,
+`a_write_timeout_during_the_flush_keeps_the_latched_close_code`),
+`net/half_close_tests.rs`, the transport tests of `net/tls.rs`
 (among them
 `the_peers_end_after_its_disconnect_leaves_the_transport_open_until_the_close`,
 `a_reply_queued_after_a_refused_header_and_the_end_precedes_close_notify`,
@@ -95,5 +192,9 @@ Witnesses: `net/half_close_tests.rs`, the transport tests of `net/tls.rs`
 `a_key_update_and_the_peers_end_are_answered_before_the_reply_and_close_notify`,
 `a_peer_that_ends_and_reads_nothing_holds_the_transport_no_longer_than_a_write_budget`,
 `a_transport_past_the_peers_end_rests_without_reading`,
-`a_reset_after_the_peers_end_ends_the_transport`), `tests/half_close_wire.rs`
+`a_reset_after_the_peers_end_ends_the_transport`,
+`a_reset_reported_with_the_peers_end_ends_the_transport`,
+`the_peers_end_held_behind_a_full_lane_wakes_the_core`,
+`the_peers_end_after_a_queued_refusal_wakes_the_core`),
+`tests/half_close_wire.rs`
 (both serving modes) and `tests/tls_close_wire.rs`.
