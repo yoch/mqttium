@@ -6241,6 +6241,17 @@ impl Runtime<'_> {
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
+                        // A definitive refusal that settled the current end,
+                        // detach or expiry stops the broker here, before
+                        // anything below can dispatch or close a connection
+                        // and so drain the inputs again: a successor's open
+                        // would meet the session the refusal left in place.
+                        if let Some(code) = control_refusal
+                            && let Some(operation) = lifecycle_result
+                            && !self.owner.lifecycle_operation_is_live(operation)
+                        {
+                            return Err(Failure::plain(code));
+                        }
                         if stepped_release && self.owner.release_wake_owed() {
                             self.release_requested();
                         }
@@ -6510,7 +6521,7 @@ impl Runtime<'_> {
                     }
                 }
                 if applied && let Some(operation) = lifecycle_result {
-                    self.lifecycle_result_applied(operation, lifecycle_settled, control_refusal)?;
+                    self.lifecycle_result_applied(operation, lifecycle_settled);
                 }
                 // Only a transition the owner applied moves the Wills on.
                 if will_progress && applied && !absorbed {
@@ -6859,26 +6870,14 @@ impl Runtime<'_> {
     /// right after that step.
     #[cold]
     #[inline(never)]
-    fn lifecycle_result_applied(
-        &mut self,
-        operation: OperationId,
-        settled: bool,
-        control_refusal: Option<&'static str>,
-    ) -> Result<(), Failure> {
+    fn lifecycle_result_applied(&mut self, operation: OperationId, settled: bool) {
         if settled {
             self.session_requests
                 .retain(|pending| pending.operation != Some(operation));
             if !self.closing_generations.is_empty() {
                 self.resolve_sealed_opens();
             }
-            // A known no-effect result is not a completed detach/expiry.
-            // Stop observably rather than silently losing the continuation
-            // or manufacturing a second command while its outcome is unknown.
-            if let Some(code) = control_refusal {
-                return Err(Failure::plain(code));
-            }
         }
-        Ok(())
     }
 
     /// A step that moved the wills on asks for the next page (cold).
