@@ -112,5 +112,39 @@ class PreviewCommandTests(unittest.TestCase):
         self.assertIn("fetch refused", caught.exception.stderr or "", "packaging_failure_cause_lost")
 
 
+class PreviewStartBannerTests(unittest.TestCase):
+    def test_banner_prints_the_quotas_the_broker_announces(self):
+        # A stand-in broker announces distinctive quotas; the banner must print
+        # exactly those, and none of a copy kept in the script.
+        ready = {"address": "127.0.0.1:41883", "max_sessions": 4111, "max_connections": 17,
+                 "max_subscriptions": 16411, "max_targets": 1031, "receipt_slots": 65541,
+                 "max_payload_bytes": 1048579, "retained_topics": 4099, "retained_bytes": 67108871}
+        will = {"max_will_intents": 1027, "max_will_bytes": 33554437, "will": True}
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "package"
+            package.mkdir()
+            start = package / "start.sh"
+            start.write_bytes((Path(__file__).resolve().parents[2] / "preview" / "start.sh").read_bytes())
+            start.chmod(0o755)
+            lines = [json.dumps({"details": details, "format": "mqttiumd.product-event", "kind": kind,
+                                 "schema_version": 1}, separators=(",", ":"), sort_keys=True)
+                     for kind, details in (("will_capabilities", will), ("ready", ready))]
+            broker = package / "mqttiumd"
+            broker.write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --events ] && events=$2; shift; done\n"
+                              + "".join(f"printf '%s\\n' '{line}' >> \"$events\"\n" for line in lines)
+                              + "sleep 2\n")
+            broker.chmod(0o755)
+            result = subprocess.run([str(start), str(Path(temporary) / "data")], cwd=package,
+                                    capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        printed = result.stdout.splitlines()
+        self.assertIn("ready address=127.0.0.1:41883", printed)
+        self.assertIn("quotas announced by the broker: sessions=4111 connections=17 subscriptions=16411 "
+                      "destinations/publication=1031 receipts=65541 payload_bytes=1048579 "
+                      "retained_topics=4099 retained_bytes=67108871 will_intents=1027 "
+                      "will_payload_bytes=33554437", printed, "banner_quotas_not_announced")
+        self.assertNotIn("sessions=128", result.stdout, "banner_quotas_stale_copy")
+
+
 if __name__ == "__main__":
     unittest.main()
