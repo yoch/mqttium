@@ -9,7 +9,8 @@
 //! Driven on the real runtime with the coordinator's clock frozen
 //! (`mono::Frozen`). The connection reports no packet heard by its
 //! transport (the test writes nothing on its socket), so that its Keep
-//! Alive runs from the last packet the core took, on the frozen clock.
+//! Alive runs from the last packet the core took, on the frozen clock,
+//! until a test records one (`Connection::heard_at`).
 use super::*;
 use crate::runtime::peer_deadlines::{PeerDeadline, SETTLE_GRID, deadline_of, same_cell};
 
@@ -66,6 +67,65 @@ fn a_keep_alive_moved_across_cells_since_the_last_settle_is_settled_before_the_w
         assert!(
             owed > due + SETTLE_GRID,
             "the PINGREQ did not move the Keep Alive"
+        );
+        let head = runtime.peer_deadlines.head();
+        assert!(
+            head.is_some_and(
+                |(at, _)| at <= owed && (at == owed || same_cell(runtime.started, at, owed))
+            ),
+            "the wait ends {:?} from now, the connection owes nothing for {:?}",
+            head.map(|(at, _)| at.saturating_duration_since(clock.now())),
+            owed.saturating_duration_since(clock.now()),
+        );
+        drop(socket);
+    });
+}
+
+/// A packet the transport heard and kept moves the Keep Alive without any
+/// visit: an acknowledgement read without credit is parked in the I/O
+/// task (`ConnCore::park_unpaid_ack`) and publishes nothing to the
+/// coordinator, whose next pass, within the gate, visits no connection.
+/// The wait after it does not end at the Keep Alive settled before.
+#[test]
+fn a_keep_alive_moved_by_a_packet_parked_in_its_transport_is_settled_before_the_wait() {
+    with_runtime(128, |runtime, _| {
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, client) = peer(runtime);
+        let socket = Some(client);
+        runtime
+            .connect(
+                generation,
+                codec::Connect {
+                    keep_alive: 60,
+                    ..connect_packet(b"settle-parked")
+                },
+            )
+            .unwrap();
+        until(runtime, |r| {
+            r.session_requests.is_empty() && r.frames.is_empty()
+        });
+        assert!(runtime.peers[&generation].io.last_heard().is_none());
+        let due = runtime.peers[&generation].last_heard_or_packet(runtime.started)
+            + Duration::from_millis(keep_alive_ms(60))
+            + Duration::from_nanos(1);
+        clock.advance(due - Duration::from_millis(60) - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        runtime.settle_wait(clock.now());
+        assert_eq!(
+            runtime.peer_deadlines.head(),
+            Some((due, PeerDeadline::KeepAlive)),
+        );
+        // 40 ms later, within the gate, the transport hears an
+        // acknowledgement it parks; an unrelated pass follows.
+        clock.advance(Duration::from_millis(40));
+        assert!(clock.now() < due);
+        runtime.peers[&generation].io.heard_at(clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        runtime.settle_wait(clock.now());
+        let owed = owed(runtime, generation).expect("a Keep Alive owed");
+        assert!(
+            owed > due + SETTLE_GRID,
+            "the packet heard did not move the Keep Alive"
         );
         let head = runtime.peer_deadlines.head();
         assert!(
