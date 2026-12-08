@@ -37,8 +37,10 @@ class Control:
     after: str
 
 
-CLEAR_SITE = '''    let inventory = snapshot(conn, meta, ReadBudget::SNAPSHOT)?;
-    if new_length > 0'''
+# Since 6ff8893e a retained mutation is prepared against the cached inventory.
+CLEAR_SITE = '''    let base = ensure_loaded(conn, meta, caches)?;
+    let totals = effective_totals(base, group_delta, member_delta)?;
+    let old = current_entry(base, group_delta, member_delta, topic).cloned();'''
 CLEAR_CANCEL = '''    // Mutation: clearing a retained topic wrongly cancels prior recipients.
     if new_length == 0 {
         let deliveries = {
@@ -54,8 +56,7 @@ CLEAR_CANCEL = '''    // Mutation: clearing a retained topic wrongly cancels pri
             end_obligation(conn, meta, &publication, index).map_err(|_| Abort::Fault)?;
         }
     }
-    let inventory = snapshot(conn, meta, ReadBudget::SNAPSHOT)?;
-    if new_length > 0'''
+''' + CLEAR_SITE
 RELEASE_SITE = '''    conn.prepare_cached("DELETE FROM inbound WHERE session = ?1 AND packet_id = ?2")?'''
 RELEASE_REMUTATE = '''    // Mutation: an old PUBREL wrongly restores its original retained value.
     let (topic, source, payload, length, references) = conn.prepare_cached(
@@ -74,11 +75,18 @@ RELEASE_REMUTATE = '''    // Mutation: an old PUBREL wrongly restores its origin
         PublicationId::from_be_slice(&publication).map_err(|_| Abort::Fault)?,
         SessionId::new(blob_u64(&source)?), None)?;
     conn.prepare_cached("DELETE FROM inbound WHERE session = ?1 AND packet_id = ?2")?'''
-WORK_JOIN = 'LEFT JOIN payloads y ON y.id=p.payload LEFT JOIN outbound c'
+# Since 09632cd0 the work read is two queries (first page, later pages) and
+# since 63ac1c51 their literals span source lines joined by Rust's `\`
+# continuation. The control rereads the current retained payload on the
+# first page, which the replay reads first.
+_WORK_BREAK = ' \\\n' + ' ' * 29
+_WORK_TAIL = ('LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx' + _WORK_BREAK
+              + 'LEFT JOIN sessions s ON s.id=o.target' + _WORK_BREAK + 'WHERE o.target=?1 ORDER BY')
+WORK_JOIN = 'LEFT JOIN payloads y ON y.id=p.payload' + _WORK_BREAK + _WORK_TAIL
 WORK_CURRENT = ('LEFT JOIN payloads y ON y.id=CASE WHEN p.retained_version IS NOT NULL '
                 'THEN COALESCE((SELECT current.payload FROM retained r JOIN publications current '
-                'ON current.id=r.publication WHERE r.topic=p.topic),p.payload) ELSE p.payload END '
-                'LEFT JOIN outbound c')
+                'ON current.id=r.publication WHERE r.topic=p.topic),p.payload) ELSE p.payload END'
+                + _WORK_BREAK + _WORK_TAIL)
 CONTROLS = (
     Control('retained-needs-live-target', CORE, 'mqttiumd-core', ('--lib',),
             'owner::tests::a_product_retained_publish_is_a_durable_admission_even_without_live_subscribers',
@@ -96,8 +104,9 @@ CONTROLS = (
             RELEASE_SITE, RELEASE_REMUTATE),
     Control('retained-no-local-name-lost', SQLITE + 'retained.rs', 'mqttiumd-store-sqlite', ('--test', 'retained'),
             'quota_full_replacement_and_no_local_client_identity', 'no_local_forgot_producer_client_id',
-            'change.options.no_local() && value.producer_client_id == client',
-            'change.options.no_local() && value.producer_client_id != client'),
+            # The replay reads the cached inventory since 6ff8893e.
+            '&& entry.producer_client_id.as_ref() == client.as_ref())',
+            '&& entry.producer_client_id.as_ref() != client.as_ref())'),
 )
 
 
