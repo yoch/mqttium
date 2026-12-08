@@ -2184,29 +2184,25 @@ impl Owner {
         self.work
             .note(crate::work::Work::BindingSlotExamined, listed.len());
         let id = self.sessions.as_slice()[row].id;
-        let mut adopted = SmallIndexSet::default();
-        for index in listed.iter() {
-            if self
-                .slots
+        let slots = &self.slots;
+        let adopted = listed.take_where(|index| {
+            slots
                 .get(index)
                 .is_some_and(|slot| slot.session == id && slot.ack_pending_on() == Some(generation))
-            {
-                adopted.insert(index);
-            }
-        }
+        });
         if adopted.is_empty() {
             return;
-        }
-        for index in adopted.iter() {
-            listed.remove(&index);
         }
         if listed.is_empty() {
             self.slots_by_closing.remove(&generation);
         }
-        let acks = &mut self.sessions.as_mut_slice()[row].acks;
-        for index in adopted.iter() {
-            acks.insert(index);
-        }
+        // The adopted ones were counted where they were listed.
+        let adopted_count = adopted.len();
+        let visited = self.sessions.as_mut_slice()[row].acks.merge(adopted);
+        self.work.note(
+            crate::work::Work::BindingSlotExamined,
+            visited - adopted_count,
+        );
     }
 
     /// `generation` is no longer bound to the session at `row`: the
@@ -2216,12 +2212,12 @@ impl Owner {
         if acks.is_empty() {
             return;
         }
+        let visited = self
+            .slots_by_closing
+            .get_or_insert_default(generation)
+            .merge(acks);
         self.work
-            .note(crate::work::Work::BindingSlotExamined, acks.len());
-        let listed = self.slots_by_closing.get_or_insert_default(generation);
-        for index in acks.iter() {
-            listed.insert(index);
-        }
+            .note(crate::work::Work::BindingSlotExamined, visited);
     }
 
     /// The exchanges the close of `connection` ends, in slot order, taken
@@ -2238,9 +2234,7 @@ impl Owner {
                 _ if acks.is_empty() => {}
                 None => candidates = Some(acks),
                 Some(listed) => {
-                    for index in acks.iter() {
-                        listed.insert(index);
-                    }
+                    listed.merge(acks);
                 }
             }
         }
