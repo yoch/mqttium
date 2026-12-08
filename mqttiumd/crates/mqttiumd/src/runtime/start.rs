@@ -1092,9 +1092,35 @@ pub(super) fn owner_step_end(
     step: OwnerStep,
     _now: Instant,
 ) -> OwnerStepEnd {
+    // What is runnable decides only a step that wrote only (`Deferred`)
+    // or that neither drove nor signalled (`Wait`): any other step goes
+    // on within the budget whatever is runnable, and does not read it.
+    let end = if step.wrote_only || (!step.drove && !step.signalled) {
+        step_end_with(runtime, step, runtime.pass_runnable(!step.turned, true))
+    } else if step.steps >= OWNER_STEPS {
+        OwnerStepEnd::Leftover
+    } else {
+        OwnerStepEnd::Again
+    };
+    // The oracle: the decision is the one the runnable state, read at
+    // every step, gives.
+    #[cfg(any(test, feature = "test-hooks"))]
+    assert_eq!(
+        end,
+        step_end_with(runtime, step, runtime.pass_runnable(!step.turned, true)),
+        "a step's end differs from the one its runnable state gives ({step:?})"
+    );
+    end
+}
+
+/// `owner_step_end` given what the step left runnable.
+fn step_end_with(
+    runtime: &Runtime<'_>,
+    step: OwnerStep,
+    runnable: Option<Runnable>,
+) -> OwnerStepEnd {
     // The decision only: the wait's bound is computed once, by the poll
     // that blocks (`owner_wait`), not after every step.
-    let runnable = runtime.pass_runnable(!step.turned, true);
     // Runnable whatever the transports did.
     let untried = matches!(runnable, Some(Runnable::Untried | Runnable::ScanLeft));
     // A transport step that only wrote published write completions
