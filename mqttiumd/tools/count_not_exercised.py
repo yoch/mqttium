@@ -3,7 +3,7 @@
 
 Usage: count_not_exercised.py RECEPTION_OUTPUT_DIRECTORY
 
-Scans every receipt.json below the directory for records whose status is
+Scans every top receipt.json or result.json below the directory for records whose status is
 NOT_EXERCISED (tests/system/tcp_probe.py: not_exercised), writes
 not-exercised.json beside them and prints one line per case. The exit status
 does not depend on the count: such a case is neither a pass nor a failure.
@@ -26,9 +26,19 @@ def records(value):
             yield from records(item)
 
 
+NAMES = ("receipt.json", "result.json")
+
+
 def collect(root: Path) -> list[dict]:
+    """Records of every top receipt: a receipt.json or result.json below a
+    directory that already holds one repeats its parent's records."""
+    files = sorted(path for name in NAMES for path in root.rglob(name))
+    holders = {path.parent for path in files}
     found = []
-    for path in sorted(root.rglob("receipt.json")):
+    for path in files:
+        if any(parent in holders for parent in path.parent.parents if parent != root.parent
+               and root in (parent, *parent.parents)):
+            continue
         for record in records(json.loads(path.read_text())):
             found.append({"receipt": str(path.relative_to(root)), **record})
     return found
