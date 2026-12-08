@@ -64,11 +64,11 @@ ELIGIBILITY = '''                        (Some(expiry), Some(now)) => matches!(
                         ),'''
 UNKNOWN_FRESH = ELIGIBILITY.replace('ExpiryState::Fresh { .. }',
                                     'ExpiryState::Fresh { .. } | ExpiryState::TemporalUncertain')
-FIRST_WRITE_GATE = '''        if offset == 0
-            && let Some(expiry) = expiry'''
-RETAINED_BYPASS = '''        if offset == 0
-            && bytes[0] & 1 == 0
-            && let Some(expiry) = expiry'''
+FIRST_WRITE_GATE = '''        if active.offset == 0
+            && let Some(expiry) = active.frame.expiry.as_deref().copied()'''
+RETAINED_BYPASS = '''        if active.offset == 0
+            && active.frame.bytes[0] & 1 == 0
+            && let Some(expiry) = active.frame.expiry.as_deref().copied()'''
 CONTROLS = (
     Control('replay-refreshes-ttl', SQLITE + 'retained.rs', 'mqttiumd-store-sqlite',
             ('--test', 'message_expiry'), 'thirty_two_timed_replays_keep_original_ttl',
