@@ -155,6 +155,8 @@ if int(sys.argv[2]) != 1 or result.get('failure', {}).get('code') != 'receipt_ca
     raise SystemExit('historical ceiling was not reproduced for its precise reason')
 PY
 fi
+# Frozen cases a raised quota leaves unplayed (decision 0044) are named and counted.
+"$receipt_python" tools/count_not_exercised.py "$receipt_out"
 "$receipt_python" - "$receipt_out" "$receipt_sha" "${#receipt_trace[@]}" <<'PY'
 from pathlib import Path
 import hashlib, json, sys
@@ -168,30 +170,20 @@ expected_failures = {'unknown-hole': 'closure_crossed_unknown',
                      'old-publication': 'retired_publication_reused',
                      'old-payload': 'retired_payload_reused',
                      'double-credit': 'receipt_credit_double_returned'}
+# Decision 0044: the two normal cases are sized by the 8192-slot quota and are
+# frozen, named and not played; they can never count as a pass.
+frozen = ('normal-ceiling', 'normal-live')
 for name, result in receipts.items():
-    if result['status'] != ('FAIL' if name in expected_failures else 'PASS') or result['source_head'] != sys.argv[2]:
+    wanted = 'FAIL' if name in expected_failures else 'NOT_EXERCISED' if name in frozen else 'PASS'
+    if result['status'] != wanted or result['source_head'] != sys.argv[2]:
         raise SystemExit('receipt or source did not match the tested source')
     if name in expected_failures and result.get('failure', {}).get('code') != expected_failures[name]:
         raise SystemExit('mutation reason changed')
     binary = result['binary']
     if hashlib.sha256(Path(binary['path']).read_bytes()).hexdigest() != binary['sha256']:
         raise SystemExit('executed and retained binary differ')
-live = receipts['normal-live']['cases'][0]['workload']
-samples = [window['storage'] for window in live['windows']]
-live_summary = {'business_terminal': live['business_terminal'],
-                'business_terminal_total': sum(live['business_terminal'].values()),
-                'pid': samples[0]['pid'], 'file_inode': samples[0]['file_inode'],
-                'client_connections': {'mqttium': live['client_connections'], 'paho': live['paho_connections']},
-                'receipt_limit': 8192,
-                'observed_frontier_advances': live['frontier_advances_observed'],
-                'elapsed_ms': live['elapsed_ms'],
-                'receipt_rows': {'min': min(sample['counts']['operations'] for sample in samples),
-                                 'max': max(sample['counts']['operations'] for sample in samples)},
-                'resident_bytes': {'min': min(sample['resident_bytes'] for sample in samples),
-                                   'max': max(sample['resident_bytes'] for sample in samples)},
-                'last_file_bytes': samples[-1]['file_bytes'],
-                'last_page_count': samples[-1]['sqlite_file']['page_count'],
-                'last_freelist_count': samples[-1]['sqlite_file']['freelist_count']}
+# The live run is frozen: its summary is the not-exercised record itself.
+live_summary = receipts['normal-live']['cases'][0]
 index = {'format': 'mqttiumd.receipt-system-reception-index', 'schema_version': 1,
          'status': 'PASS', 'qualification': 'system-test-only', 'source_head': sys.argv[2],
          'source_archive': {'path': 'source.tar', 'sha256': hashlib.sha256((out / 'source.tar').read_bytes()).hexdigest()},
@@ -208,6 +200,7 @@ index = {'format': 'mqttiumd.receipt-system-reception-index', 'schema_version': 
                          'Outgoing QoS 1 Packet Identifiers and finite session/epoch bounds remain.',
                          'Database free-list pages can be reusable while the physical file remains large.',
                          'Normal-build WAL observations use the ordinary SQLite checkpoint policy.']}
+index['not_exercised'] = json.loads((out / 'not-exercised.json').read_text())
 (out / 'index.json').write_text(json.dumps(index, indent=2, sort_keys=True) + '\n')
 files = sorted(path for path in out.rglob('*') if path.is_file())
 (out / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out)}\n' for path in files))
