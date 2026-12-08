@@ -1338,7 +1338,11 @@ impl Owner {
         }))
     }
     fn valid_session_change(&self, flight: &Flight, change: SessionChange) -> bool {
-        let Some(submitted) = self.route_revision else {
+        // The revision an answer carries is checked against the one the
+        // owner held at the operation's submission: answers of one group
+        // are applied in any order, and one applied earlier may carry a
+        // later revision (ADR 0069).
+        let (Some(_), Some(submitted)) = (self.route_revision, flight.submitted_revision) else {
             return false;
         };
         match (&flight.command.action, change) {
@@ -1703,7 +1707,7 @@ impl Owner {
                         if bound {
                             self.hand_discovery_owed(session);
                         }
-                        self.route_revision = Some(route_revision);
+                        self.merge_route_revision(route_revision);
                     }
                     SessionChange::Detached {
                         session,
@@ -1725,7 +1729,7 @@ impl Owner {
                         ..
                     } => {
                         self.retire_session(session)?;
-                        self.route_revision = Some(route_revision);
+                        self.merge_route_revision(route_revision);
                     }
                 }
                 self.remember_finished(finished)?;
@@ -1779,6 +1783,14 @@ impl Owner {
             }
         }
         Ok(())
+    }
+    /// The route revision an applied answer carries, merged by its
+    /// maximum: answers of one group are applied in any order (ADR 0069).
+    fn merge_route_revision(&mut self, route_revision: Revision) {
+        self.route_revision = Some(
+            self.route_revision
+                .map_or(route_revision, |held| held.max(route_revision)),
+        );
     }
     pub(super) fn retire_session(&mut self, session: SessionId) -> Result<(), CoreFault> {
         if let Some(&index) = self.session_by_id.get(&session) {
