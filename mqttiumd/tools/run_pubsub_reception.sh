@@ -91,17 +91,36 @@ ps_run product "$ps_out/binaries/mqttiumd-hooks" --mode complete
 for ps_mutation in early-outgoing early-finish notifications-only; do
     ps_worktree="$ps_scratch/$ps_mutation"
     git -C "$ps_repo" worktree add --detach -- "$ps_worktree" "$ps_sha" >"$ps_out/$ps_mutation-worktree.log" 2>&1
-    "$ps_python" - "$ps_worktree/mqttiumd/crates/mqttiumd/src/runtime.rs" "$ps_mutation" <<'PY'
+    "$ps_python" - "$ps_worktree/mqttiumd/crates" "$ps_mutation" <<'PY'
 from pathlib import Path
 import sys
-source = Path(sys.argv[1])
+crates = Path(sys.argv[1])
 name = {'early-outgoing': 'MUTANT_EARLY_OUTGOING', 'early-finish': 'MUTANT_EARLY_FINISH',
         'notifications-only': 'MUTANT_NOTIFICATIONS_ONLY'}[sys.argv[2]]
-old = f'const {name}: bool = false;'
-text = source.read_text()
-if text.count(old) != 1:
-    raise SystemExit(f'exactly one mutation site required: {name}')
-source.write_text(text.replace(old, f'const {name}: bool = true;'))
+sites = [('mqttiumd/src/runtime.rs', f'const {name}: bool = false;', f'const {name}: bool = true;')]
+if sys.argv[2] == 'notifications-only':
+    # The constant removes the 100 ms full-session rescan that test-hooks keeps
+    # behind the dropped-notification fault (decision 0065, item 2). Since that
+    # lot the owner also names each unclaimed target of a committed admission
+    # (`push_inline_ready_target`) and the runtime wakes it without any
+    # notification (`rearm_ready_work`): that wake now carries the work, so
+    # "notifications only" cuts it too. The session stays dirty; only its wake
+    # is lost.
+    sites.append(('mqttiumd-core/src/owner.rs',
+                  '                    if self.session_by_id.contains_key(&target) {\n'
+                  '                        self.mark_session_dirty_from(target, publication);\n'
+                  '                        self.push_inline_ready_target(target);\n'
+                  '                        self.last_step_may_unblock_work = true;\n'
+                  '                    }',
+                  '                    if self.session_by_id.contains_key(&target) {\n'
+                  '                        self.mark_session_dirty_from(target, publication);\n'
+                  '                    }'))
+for path, old, new in sites:
+    source = crates / path
+    text = source.read_text()
+    if text.count(old) != 1:
+        raise SystemExit(f'exactly one mutation site required: {name} in {path}')
+    source.write_text(text.replace(old, new))
 PY
     git -C "$ps_worktree" diff --binary >"$ps_out/$ps_mutation.mutant"
     ps_record "$ps_mutation-build" cargo build --manifest-path "$ps_worktree/mqttiumd/Cargo.toml" -p mqttiumd --no-default-features --features test-hooks --locked --target-dir "$ps_targets/$ps_mutation"
