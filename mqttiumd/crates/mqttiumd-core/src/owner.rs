@@ -2153,6 +2153,8 @@ impl Owner {
         let Some(indices) = self.slots_by_session.get(&session) else {
             return;
         };
+        self.work
+            .note(crate::work::Work::BindingSlotExamined, indices.len());
         let mut moved = SmallIndexSet::default();
         for index in indices {
             if self.slots.get(index).and_then(Slot::ack_pending_on) == Some(generation) {

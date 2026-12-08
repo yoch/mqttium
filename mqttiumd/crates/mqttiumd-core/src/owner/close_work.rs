@@ -20,7 +20,7 @@ const WHOLE: TurnGrant = TurnGrant {
 
 /// The work an owner reported since it was watched, by kind.
 #[derive(Debug, Default)]
-pub(super) struct Counts([AtomicUsize; 5]);
+pub(super) struct Counts([AtomicUsize; 6]);
 
 impl Counts {
     /// Makes `owner` report its work to the counts it returns.
@@ -37,6 +37,7 @@ impl Counts {
             Work::RouteMoved => 2,
             Work::RouteIndexRebuilt => 3,
             Work::ReadyRowExamined => 4,
+            Work::BindingSlotExamined => 5,
         }
     }
 
@@ -346,4 +347,43 @@ fn a_close_ends_the_slots_its_connection_closes() {
         let expected = closed_by(&owner, connection);
         assert_eq!(closing(&mut owner, connection), expected, "{connection}");
     }
+}
+
+/// Removing a session moves the last row of the table into its place: the
+/// session moved keeps its binding, and none of its exchanges is examined.
+/// The third session, bound with its 30 000 exchanges awaiting their
+/// PUBREL, moves into the place of the first, removed.
+#[test]
+fn removing_a_session_examines_no_exchange_of_the_session_moved_into_its_place() {
+    let mut owner = crowded();
+    let reader = ConnectionGeneration::new(CONN + 3);
+    let _ = applied(
+        &mut owner,
+        Input::Packet {
+            connection: reader,
+            ingress_order: 0,
+            packet: InboundPacket::ConnectResume {
+                client_id: bytes(b"c"),
+            },
+        },
+    );
+    assert_eq!(
+        owner.session_for_connection(reader),
+        Some(SessionId::new(3))
+    );
+    let counts = Counts::watch(&mut owner);
+    let removed = owner.remove_session_at(0).expect("the first session");
+    assert_eq!(removed.id, SessionId::new(1));
+    assert_eq!(
+        counts.take(Work::BindingSlotExamined),
+        0,
+        "the exchanges of the session moved were examined"
+    );
+    assert_eq!(
+        owner.session_for_connection(reader),
+        Some(SessionId::new(3))
+    );
+    assert_eq!(owner.session_by_id.get(&SessionId::new(3)), Some(&0));
+    assert_eq!(owner.session_by_client.get(&bytes(b"c")), Some(&0));
+    assert_eq!(owner.slots.len(), usize::from(OTHERS));
 }
