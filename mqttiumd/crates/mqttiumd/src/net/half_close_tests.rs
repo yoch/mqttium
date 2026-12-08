@@ -15,6 +15,39 @@ fn pair() -> (Connection, TcpStream) {
     (spawn(server).unwrap(), peer)
 }
 
+/// A connection whose task only the test runs, turn by turn, and the peer
+/// of its socket.
+fn manual() -> (Connection, Task, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let (_, connection) = open(server, Wake::new(), None, false).unwrap();
+    let task = Task {
+        core: Arc::clone(&connection.core),
+        clock: Arc::new(SystemClock::new().unwrap()),
+        leftover: None,
+        parser: Parser::default(),
+        stalled: None,
+        active: None,
+        read_owed: false,
+        short_rests: false,
+        may_hold_wakes: false,
+        paused: None,
+    };
+    (connection, task, peer)
+}
+
+/// Runs `task` until a turn moves nothing or it fails, at most `limit` turns.
+fn run(task: &mut Task, limit: usize) -> Result<(), &'static str> {
+    let mut scratch = ReactorScratch::new();
+    for _ in 0..limit {
+        if !task.turn(&mut scratch)?.progress {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// The next item of the lane towards the core, as text: a packet by its
 /// first byte, any other item by its form.
 fn next(connection: &Connection) -> String {
@@ -383,4 +416,97 @@ fn a_reset_after_the_peers_end_ends_the_transport() {
         || connection.is_finished(),
     );
     assert_eq!(connection.terminal_reason(), Some("read_io"));
+}
+
+/// The peer's end and a reset of its socket arrive together, reported by
+/// one edge: the read meets the end, and the error the reset left pending
+/// raises no further edge. The transport asks for it as it enters the end
+/// and ends on it at once.
+#[test]
+fn a_reset_reported_with_the_peers_end_ends_the_transport() {
+    let (connection, mut task, peer) = manual();
+    peer.shutdown(Shutdown::Write).unwrap();
+    socket2::SockRef::from(&peer)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(peer);
+    std::thread::sleep(Duration::from_millis(50));
+    // The one edge that reported both.
+    task.readable(true);
+    let outcome = run(&mut task, 8);
+    assert!(
+        connection.input_ended() || outcome.is_err(),
+        "set-up: the task never met the end: {outcome:?}"
+    );
+    assert_eq!(outcome, Err("read_io"), "the pending reset was never seen");
+}
+
+/// The lane towards the core is full: the peer's end waits in the task
+/// behind it. The end lifts the wait of a blocked output in the core, so a
+/// core that consumed its last wake-up is woken by the end itself.
+#[test]
+fn the_peers_end_held_behind_a_full_lane_wakes_the_core() {
+    let (connection, mut task, peer) = manual();
+    let mut filler: Vec<Incoming> = (0..=INPUT_SLOTS)
+        .map(|_| Incoming::Packet {
+            first: 0xc0,
+            body: FrameBytes::default(),
+            observed: Ok(MessageTime {
+                domain: [1; 32],
+                tick: 1,
+            }),
+        })
+        .collect();
+    let mut kept = None;
+    connection
+        .core
+        .push_incoming_batch(&mut filler, &mut kept, None)
+        .unwrap();
+    assert!(kept.is_some(), "set-up: the lane towards the core has room");
+    // The core consumed its last wake-up of this connection.
+    connection.core.activity.store(false, Ordering::SeqCst);
+    peer.shutdown(Shutdown::Write).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    task.readable(true);
+    run(&mut task, 8).unwrap();
+    assert!(connection.input_ended(), "set-up: the task never met the end");
+    assert!(
+        task.stalled.as_ref().is_some_and(|st| !st.held.is_empty()),
+        "set-up: the end did not wait behind the full lane"
+    );
+    assert!(
+        connection.core.activity.load(Ordering::SeqCst),
+        "the end held behind a full lane woke no one"
+    );
+}
+
+/// A header the transport refuses, in the lane towards the core, whose
+/// wake-up the core consumed without reading it; the peer's end comes in a
+/// later turn and adds no item: the refusal already ended the reading of
+/// packets. The end lifts the core's wait on a blocked output
+/// (`Connection::input_ended`), so the end itself wakes the core.
+#[test]
+fn the_peers_end_after_a_queued_refusal_wakes_the_core() {
+    let (connection, mut task, mut peer) = manual();
+    peer.write_all(&[0xc0, 0xff, 0xff, 0xff, 0xff, 0xff])
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    task.readable(false);
+    run(&mut task, 8).unwrap();
+    assert_eq!(next(&connection), r#"Refused { code: "malformed_header" }"#);
+    assert!(
+        !connection.input_ended(),
+        "set-up: the end came with the refusal"
+    );
+    // The core consumed its last wake-up of this connection.
+    connection.core.activity.store(false, Ordering::SeqCst);
+    peer.shutdown(Shutdown::Write).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    task.readable(true);
+    run(&mut task, 8).unwrap();
+    assert!(connection.input_ended(), "set-up: the task never met the end");
+    assert!(
+        connection.core.activity.load(Ordering::SeqCst),
+        "the end after a queued refusal woke no one"
+    );
 }
