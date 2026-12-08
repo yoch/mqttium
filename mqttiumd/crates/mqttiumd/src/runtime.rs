@@ -978,6 +978,23 @@ impl PeerTable {
         self.entries[slot as usize].as_mut().map(|(_, p)| p)
     }
 
+    /// The row of `key` in the table, for `heard_at_row`.
+    #[inline]
+    fn row(&self, key: &ConnectionGeneration) -> Option<u32> {
+        self.index.get(key).copied()
+    }
+
+    /// What the transport of `key` has heard (`net::Connection::heard_mark`),
+    /// read at its `row` without the index: `None` when the row holds
+    /// another connection or none.
+    #[inline]
+    fn heard_at_row(&self, row: u32, key: ConnectionGeneration) -> Option<u64> {
+        match self.entries.get(row as usize) {
+            Some(Some((held, peer))) if *held == key => Some(peer.io.heard_mark()),
+            _ => None,
+        }
+    }
+
     fn insert(&mut self, key: ConnectionGeneration, peer: Peer) -> Option<Peer> {
         if let Some(&slot) = self.index.get(&key) {
             return self.entries[slot as usize]
