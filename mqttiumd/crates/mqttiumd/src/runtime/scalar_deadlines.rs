@@ -245,9 +245,18 @@ impl Runtime<'_> {
     /// throttle after the last. Nothing while none can start (none owed,
     /// or the owner would discard it: `will_discovery_startable`), while
     /// one is queued, or while the control lane has no room.
+    #[inline]
     pub(super) fn will_discovery_due(&self) -> Option<Instant> {
-        if !self.will_discovery_startable()
-            || self.control_room() == 0
+        if !self.will_discovery_startable() {
+            return None;
+        }
+        self.will_discovery_room()
+    }
+
+    /// `will_discovery_due` while a Will inventory read can start.
+    #[inline(never)]
+    fn will_discovery_room(&self) -> Option<Instant> {
+        if self.control_room() == 0
             || self
                 .control_inputs
                 .iter()

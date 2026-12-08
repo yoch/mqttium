@@ -2814,6 +2814,14 @@ impl Runtime<'_> {
         if earliest > now {
             return Some(earliest);
         }
+        self.timers_due_crossed(now)
+    }
+
+    /// `timers_due_from` once a timer is due: the earliest of those the
+    /// lanes have room to queue, and of those not due.
+    #[cold]
+    #[inline(never)]
+    fn timers_due_crossed(&self, now: Instant) -> Option<Instant> {
         let ordinary_full = self.ordinary_deadline_count() >= DEADLINE_INPUTS;
         let control_full = self.control_room() == 0;
         self.timers
@@ -2852,6 +2860,7 @@ impl Runtime<'_> {
     /// when it cannot be read (the next pass reports that). The
     /// coordinator's clock is read before the session clock, so that the
     /// instant is never later than the one the session clock gives.
+    #[inline(never)]
     fn expiry_instant(&self, due: u64, now: Instant) -> Option<Instant> {
         let at = crate::mono::now();
         let Ok(logical) = self
@@ -2874,10 +2883,17 @@ impl Runtime<'_> {
     /// release signals), and its degradation one nanosecond after 31 s
     /// until that is recorded. A reply that advances the checkpoint moves
     /// both.
+    #[inline]
     fn checkpoint_due(&self) -> Option<Instant> {
         if self.expiry_timers.is_empty() {
             return None;
         }
+        self.checkpoint_thresholds()
+    }
+
+    /// `checkpoint_due` while a finite session deadline is held.
+    #[inline(never)]
+    fn checkpoint_thresholds(&self) -> Option<Instant> {
         let submit = (self.clock_checkpoint.is_none()
             && !self.session_deadlines.checkpoint_refused)
             .then(|| {
