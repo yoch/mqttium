@@ -90,6 +90,46 @@ fn a_publish_of_the_identifier_of_a_pending_subscribe_closes_before_the_gate() {
     );
 }
 
+
+/// The places of the box that receipt maintenance keeps in `owner`.
+fn kept(owner: &Owner) -> usize {
+    if owner.receipts.enabled { 2 } else { 0 }
+}
+
+/// While SUBSCRIBE(40) waits for its result, a PUBLISH(40) whose close
+/// finds no usable place of the box (all are held but those receipt
+/// maintenance keeps) is handed back intact: nothing is drawn, emitted or
+/// changed. With one usable place returned, its retry closes the
+/// connection, with exactly one close and nothing else.
+#[test]
+fn a_collision_without_room_for_its_close_is_handed_back_and_closes_once_on_retry() {
+    let mut owner = subscribed();
+    let kept = kept(&owner);
+    let key = squeeze(&mut owner, kept);
+    let counters = owner.counters;
+    let queued = owner.outbox().len();
+    let outcome = owner.step_checked(publish(40, 2), WHOLE);
+    let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
+        panic!("no place for the close: {outcome:?}");
+    };
+    assert_eq!(input, publish(40, 2), "handed back intact");
+    assert_eq!(need.resource, Resource::EffectSlots);
+    assert_eq!(owner.counters, counters, "nothing drawn");
+    assert_eq!(owner.outbox().len(), queued, "nothing emitted");
+    assert_eq!(phase(&owner, 40), None, "no exchange");
+    assert!(owner.outbox.release(key).is_ok());
+
+    let key = squeeze(&mut owner, kept + 1);
+    let outcome = owner.step_checked(publish(40, 2), WHOLE);
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "one usable place: the retry closes: {outcome:?}"
+    );
+    assert!(owner.outbox.release(key).is_ok());
+    assert_eq!(kinds(&taken(&mut owner)), ["CloseConnection"], "one close");
+    assert_eq!(phase(&owner, 40), None, "no exchange");
+}
+
 // A fenced refusal is answered once; the release then retains it until
 // its reissue.
 
@@ -194,6 +234,7 @@ fn a_second_fenced_refusal_of_a_release_arms_no_second_deadline() {
         })
     );
 }
+
 
 // An answer held for the reception order of its connection is not emitted
 // by the step that holds it; one emitted by a step may be another
