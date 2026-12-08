@@ -125,6 +125,18 @@ class ProbeTests(unittest.TestCase):
                     self.read_product_event(kind, details)
                 self.assertEqual(failure.exception.code, "product_event_details")
 
+    def test_counters_carry_one_bounded_map_of_decimal_tallies(self):
+        accepted = {"counts": {"frame_written": "8", "other": "18446744073709551615"}}
+        self.assertEqual(self.read_product_event("counters", accepted)[0]["details"], accepted)
+        for details in ({"counts": {}}, {"counts": {"frame_written": 8}},
+                        {"counts": {"frame_written": "18446744073709551616"}},
+                        {"counts": {"frame_written": "8"}, "extra": 1},
+                        {"counts": {f"kind_{i}": "1" for i in range(114)}}, {"frame_written": "8"}):
+            with self.subTest(details=str(details)[:60]):
+                with self.assertRaises(ReceiptFailure) as failure:
+                    self.read_product_event("counters", details)
+                self.assertEqual(failure.exception.code, "product_event_details")
+
     def test_lifecycle_optional_identity_nulls_keep_their_exact_context(self):
         for kind, details in (
                 ("command_submitted", {"recipe_kind": "SessionOpen", "action": "Open",
