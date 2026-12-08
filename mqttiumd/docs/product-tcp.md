@@ -936,8 +936,12 @@ pressure returns Unknown without writes, so reserved Resolve/fence capacity can
 establish nonexecution. The session, message reference and receipt limits
 remain unchanged. Full intention storage refuses a new Will CONNECT.
 Fanout or message-capacity pressure retains Pending state and emits a bounded
-`will_deferred` cause; it never truncates the target set. A bounded one-row
-continuation and100ms recovery scan run independently of ordinary notifications.
+`will_deferred` cause; it never truncates the target set. The inventory is read
+one row at a time, only while a read is owed: a deferred Will is read again one
+resolution delay later (record 0071), and a Will deferred for its fan-out also as
+soon as an UNSUBSCRIBE or a subscription replacement removes or replaces a route,
+so that a reconnect of its ClientID waiting behind it is answered within the
+CONNECT deadline.
 No historical intention row remains after cancellation or admission.
 
 The original Will uses kind 8 actions 5/6 and kind 17 for the admission. The

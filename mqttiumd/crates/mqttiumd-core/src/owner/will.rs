@@ -48,6 +48,10 @@ pub(super) struct State {
     /// a fence (record 0071) or a decided refusal, one resolution delay
     /// later, never at once.
     retry: Option<DeadlineToken>,
+    /// A Will was deferred for its fan-out since the last read from the
+    /// inventory's start: a subscription change that removes or replaces
+    /// a route may bring it within the limit, and owes that read.
+    fanout: bool,
 }
 impl State {
     pub(super) const fn new() -> Self {
@@ -58,6 +62,7 @@ impl State {
             deferred: None,
             rescan: true,
             retry: None,
+            fanout: false,
         }
     }
     fn owed(&self) -> bool {
@@ -168,6 +173,16 @@ impl Owner {
             })
             .min(capacity_of(self.routes.capacity()));
         targets.saturating_mul(16).saturating_add(256)
+    }
+    /// A subscription change removed or replaced a route: a Will deferred
+    /// for its fan-out may fit now, so the inventory owes a read from its
+    /// start (record 0037: a capacity refusal is retried after route
+    /// changes), not only at the retry deadline. A reconnect of its
+    /// ClientID waits behind it, within the CONNECT deadline.
+    pub(super) fn will_routes_removed(&mut self) {
+        if self.wills.fanout {
+            self.wills.rescan = true;
+        }
     }
     pub(super) fn plan_will_discover(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
         if self.wills.read.is_some()
@@ -479,6 +494,7 @@ impl Owner {
             Change::Scan(read) => {
                 if read.after.is_none() {
                     self.wills.rescan = false;
+                    self.wills.fanout = false;
                 }
                 self.wills.read = Some(read);
             }
@@ -491,6 +507,7 @@ impl Owner {
                 self.wills.read = None;
                 self.wills.after = next;
                 self.wills.deferred = deferred;
+                self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
                 self.wills.rescan |= again && next.is_none();
                 if retry.is_some() {
                     self.wills.retry = retry;
