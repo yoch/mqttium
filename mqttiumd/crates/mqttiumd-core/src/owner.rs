@@ -266,6 +266,23 @@ struct Session {
     detached: Option<alloc::boxed::Box<crate::contract::session::SessionDetachment>>,
     /// Product closure authority carries an explicit Will disposition.
     will_managed: bool,
+    /// The exchanges of this session whose PUBACK awaits its write on
+    /// `connection`, the connection bound to it, in slot order: those its
+    /// close ends besides the ones `Owner::slots_by_closing` lists under
+    /// it. Entered and left where the exchange enters and leaves
+    /// `AckPending` (`Owner::index_closing`), and moved to or from that
+    /// index when the binding changes.
+    acks: SmallIndexSet,
+}
+
+/// Where an exchange is listed for the close that ends it
+/// (`Owner::closing_place`).
+#[derive(Clone, Copy)]
+enum ClosingPlace {
+    /// Under the generation, in `Owner::slots_by_closing`.
+    Listed(ConnectionGeneration),
+    /// In the `acks` of the session at this row of the table.
+    Session(usize),
 }
 
 impl Session {
@@ -1262,10 +1279,9 @@ pub struct Owner {
     /// session's own exchanges do not list: those whose answer is held
     /// after a PUBLISH it received, and those whose PUBACK awaits its write
     /// on a generation no longer bound to their session. A PUBACK awaited
-    /// on the generation bound to its session is found among that
-    /// session's exchanges (`closing_slots`): a healthy QoS 1 exchange
-    /// enters and leaves no index here. In slot order, the order a close
-    /// ends them.
+    /// on the generation bound to its session is kept in that session's
+    /// `acks` (`closing_slots`): a healthy QoS 1 exchange enters and
+    /// leaves no map here. In slot order, the order a close ends them.
     slots_by_closing: FlatMap<ConnectionGeneration, SmallIndexSet>,
     /// Told the work of some transitions; nothing reads it back.
     work: alloc::boxed::Box<dyn crate::work::WorkObserver>,
@@ -1945,9 +1961,8 @@ impl Owner {
         self.session_by_client
             .insert(session.client_id.clone(), index);
         if let Some(conn) = session.connection {
-            let id = session.id;
             self.session_by_conn.insert(conn, index);
-            self.rebind_closing(id, conn, true);
+            self.bind_acks(index, conn);
         }
     }
 
@@ -1956,9 +1971,8 @@ impl Owner {
         self.session_by_id.remove(&session.id);
         self.session_by_client.remove(&session.client_id);
         if let Some(conn) = session.connection {
-            let id = session.id;
             self.session_by_conn.remove(&conn);
-            self.rebind_closing(id, conn, false);
+            self.unbind_acks(index, conn);
         }
     }
 
@@ -1999,14 +2013,14 @@ impl Owner {
         }
         held.connection = connection;
         if let Some(old) = unbound {
-            self.rebind_closing(session, old, false);
+            self.unbind_acks(index, old);
         }
         if let Some(old) = replaced {
             self.keep_discovery_of(session, old);
         }
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
-            self.rebind_closing(session, new, true);
+            self.bind_acks(index, new);
             self.hand_discovery_owed(session);
         }
         Ok(())
@@ -2111,103 +2125,124 @@ impl Owner {
             })
     }
 
-    /// The generation under which `slots_by_closing` lists the slot at
-    /// `index`: the connection whose close ends it, unless it is a PUBACK
-    /// awaited on the generation bound to its own session, which the
-    /// session's exchanges list.
-    fn closing_key(&self, index: usize) -> Option<ConnectionGeneration> {
+    /// Where the slot at `index` is listed for the close that ends it:
+    /// in the `acks` of its own session when it is a PUBACK awaited on the
+    /// generation bound to that session, under the generation in
+    /// `slots_by_closing` otherwise. `None` when no close ends it.
+    #[inline]
+    fn closing_place(&self, index: usize) -> Option<ClosingPlace> {
         let slot = self.slots.get(index)?;
         let generation = slot.closed_by()?;
-        if slot.ack_pending_on().is_some() && self.bound_to(generation, slot.session) {
-            return None;
+        if slot.ack_pending_on().is_some()
+            && let Some(row) = self.session_of(generation)
+            && self.sessions.as_slice()[row].id == slot.session
+        {
+            return Some(ClosingPlace::Session(row));
         }
-        Some(generation)
+        Some(ClosingPlace::Listed(generation))
     }
 
-    /// Whether `generation` is the connection bound to `session`.
-    fn bound_to(&self, generation: ConnectionGeneration, session: SessionId) -> bool {
-        self.session_of(generation)
-            .is_some_and(|index| self.sessions.as_slice()[index].id == session)
-    }
-
-    /// Enters the slot at `index` under the connection whose close ends it.
+    /// Enters the slot at `index` where the close that ends it finds it.
     fn index_closing(&mut self, index: usize) {
-        if let Some(generation) = self.closing_key(index) {
-            self.slots_by_closing
-                .get_or_insert_default(generation)
-                .insert(index);
-        }
-    }
-
-    fn unindex_closing(&mut self, index: usize) {
-        if let Some(generation) = self.closing_key(index) {
-            self.unlist_closing(generation, index);
-        }
-    }
-
-    fn unlist_closing(&mut self, generation: ConnectionGeneration, index: usize) {
-        if let Some(set) = self.slots_by_closing.get_mut(&generation) {
-            set.remove(&index);
-            if set.is_empty() {
-                self.slots_by_closing.remove(&generation);
+        match self.closing_place(index) {
+            Some(ClosingPlace::Session(row)) => {
+                self.sessions.as_mut_slice()[row].acks.insert(index);
             }
-        }
-    }
-
-    /// `generation` was bound to `session` (`bound`) or unbound from it:
-    /// the session's PUBACKs awaited on it leave `slots_by_closing` or
-    /// enter it, so that each stays listed where its close finds it.
-    fn rebind_closing(
-        &mut self,
-        session: SessionId,
-        generation: ConnectionGeneration,
-        bound: bool,
-    ) {
-        let Some(indices) = self.slots_by_session.get(&session) else {
-            return;
-        };
-        self.work
-            .note(crate::work::Work::BindingSlotExamined, indices.len());
-        let mut moved = SmallIndexSet::default();
-        for index in indices {
-            if self.slots.get(index).and_then(Slot::ack_pending_on) == Some(generation) {
-                moved.insert(index);
-            }
-        }
-        for index in moved.iter() {
-            if bound {
-                self.unlist_closing(generation, index);
-            } else {
+            Some(ClosingPlace::Listed(generation)) => {
                 self.slots_by_closing
                     .get_or_insert_default(generation)
                     .insert(index);
             }
+            None => {}
+        }
+    }
+
+    fn unindex_closing(&mut self, index: usize) {
+        match self.closing_place(index) {
+            Some(ClosingPlace::Session(row)) => {
+                self.sessions.as_mut_slice()[row].acks.remove(&index);
+            }
+            Some(ClosingPlace::Listed(generation)) => {
+                if let Some(set) = self.slots_by_closing.get_mut(&generation) {
+                    set.remove(&index);
+                    if set.is_empty() {
+                        self.slots_by_closing.remove(&generation);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// `generation` is now bound to the session at `row`: that session's
+    /// PUBACKs awaited on it leave `slots_by_closing` for its `acks`. Only
+    /// the slots listed under the generation are examined.
+    fn bind_acks(&mut self, row: usize, generation: ConnectionGeneration) {
+        let Some(listed) = self.slots_by_closing.get_mut(&generation) else {
+            return;
+        };
+        self.work
+            .note(crate::work::Work::BindingSlotExamined, listed.len());
+        let id = self.sessions.as_slice()[row].id;
+        let mut adopted = SmallIndexSet::default();
+        for index in listed.iter() {
+            if self.slots.get(index).is_some_and(|slot| {
+                slot.session == id && slot.ack_pending_on() == Some(generation)
+            }) {
+                adopted.insert(index);
+            }
+        }
+        if adopted.is_empty() {
+            return;
+        }
+        for index in adopted.iter() {
+            listed.remove(&index);
+        }
+        if listed.is_empty() {
+            self.slots_by_closing.remove(&generation);
+        }
+        let acks = &mut self.sessions.as_mut_slice()[row].acks;
+        for index in adopted.iter() {
+            acks.insert(index);
+        }
+    }
+
+    /// `generation` is no longer bound to the session at `row`: the
+    /// PUBACKs that session awaited on it go to `slots_by_closing`.
+    fn unbind_acks(&mut self, row: usize, generation: ConnectionGeneration) {
+        let acks = core::mem::take(&mut self.sessions.as_mut_slice()[row].acks);
+        if acks.is_empty() {
+            return;
+        }
+        self.work
+            .note(crate::work::Work::BindingSlotExamined, acks.len());
+        let listed = self.slots_by_closing.get_or_insert_default(generation);
+        for index in acks.iter() {
+            listed.insert(index);
         }
     }
 
     /// The exchanges the close of `connection` ends, in slot order, taken
-    /// from `slots_by_closing`: those it lists under the generation, and
-    /// the PUBACKs awaited on it among the exchanges of the session it is
-    /// bound to. `None` when there is none.
+    /// from where they are listed: under the generation in
+    /// `slots_by_closing`, and in the `acks` of the session it is bound
+    /// to. No other exchange is examined. `None` when there is none.
     fn closing_slots(&mut self, connection: ConnectionGeneration) -> Option<SmallIndexSet> {
         let mut candidates = self.slots_by_closing.remove(&connection);
-        self.work.note(
-            crate::work::Work::ClosedSlot,
-            candidates.as_ref().map_or(0, SmallIndexSet::len),
-        );
-        if let Some(session) = self.session_of(connection)
-            && let Some(indices) = self
-                .slots_by_session
-                .get(&self.sessions.as_slice()[session].id)
-        {
-            self.work
-                .note(crate::work::Work::ClosedSlot, indices.len());
-            for index in indices {
-                if self.slots.get(index).and_then(Slot::ack_pending_on) == Some(connection) {
-                    candidates.get_or_insert_default().insert(index);
+        let mut examined = candidates.as_ref().map_or(0, SmallIndexSet::len);
+        if let Some(row) = self.session_of(connection) {
+            let acks = core::mem::take(&mut self.sessions.as_mut_slice()[row].acks);
+            examined += acks.len();
+            match candidates.as_mut() {
+                _ if acks.is_empty() => {}
+                None => candidates = Some(acks),
+                Some(listed) => {
+                    for index in acks.iter() {
+                        listed.insert(index);
+                    }
                 }
             }
         }
+        self.work.note(crate::work::Work::ClosedSlot, examined);
         candidates
     }
 
@@ -3189,6 +3224,7 @@ impl Owner {
                 opened_by: None,
                 detached: None,
                 will_managed: false,
+                acks: SmallIndexSet::default(),
             }),
         })
     }
@@ -5496,9 +5532,9 @@ impl Owner {
 
     /// Ends the exchanges the close of `connection` ends, in slot order:
     /// a held answer goes where it would have taken the exchange, and a
-    /// PUBACK not yet written is dropped. Only the slots indexed under the
-    /// generation are examined; none is examined, and nothing allocated,
-    /// for a connection that has none.
+    /// PUBACK not yet written is dropped. Only the slots listed for the
+    /// generation are examined (`closing_slots`); none is examined, and
+    /// nothing allocated, for a connection that has none.
     fn finish_closed_acks(&mut self, connection: ConnectionGeneration) -> Result<(), CoreFault> {
         let Some(candidates) = self.closing_slots(connection) else {
             return Ok(());
@@ -5635,6 +5671,7 @@ impl Owner {
                     opened_by: *opened_by,
                     detached: detached.map(alloc::boxed::Box::new),
                     will_managed: false,
+                    acks: SmallIndexSet::default(),
                 };
                 self.push_session(session)?;
             }
