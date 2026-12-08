@@ -1162,8 +1162,9 @@ def main() -> int:
             # Frozen by decision 0044: sized by four times the 8192-slot quota; not played.
             observed = not_exercised("B-live", "receipt_slots", HISTORICAL_RECEIPT_LIMIT, 65536, "0051")
         elif args.case == "C-pressure":
-            require(args.build_mode == "test-hooks", "instrumented_build_required")
-            observed = unknown_hole(args.binary.resolve(), args.out / args.case)
+            # Frozen by decision 0044: sized by the 512-slot data window of the
+            # v1 profile (3584 since 09632cd0); not played.
+            observed = not_exercised("C-pressure", "receipt_data_window", BUSINESS_WINDOW, 3584, "0051")
         elif args.case == "E-replay":
             require(args.build_mode == "test-hooks", "instrumented_build_required")
             observed = retired_replays(args.binary.resolve(), args.out / args.case)
