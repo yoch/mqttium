@@ -273,3 +273,40 @@ registry against the code. The core witnesses are in
 `crates/mqttiumd-core/src/owner/registry_fidelity.rs`, the contract tests in
 `crates/mqttiumd-lab/tests/contracts.rs`, and five more mutants in
 `tests/mutants/release-requested/`.
+
+## Amendment of 8 December 2026: a step short of room for what its guard point allows
+
+A review of the corrected rows found two points where the row a guard
+point selects predicts an applied step that the owner hands back for want
+of a place in the box, and one row whose unreachability holds only in a
+profile. The core is unchanged; the registry is corrected in place, each
+change with one row in the digest ledger of `contracts/README.md`.
+
+- **A collision closes only with room for the close.** With a SUBSCRIBE or
+  UNSUBSCRIBE pending, a PUBLISH of its identifier plans the close of the
+  connection, which takes a place of the box: with no usable place (the
+  places receipt maintenance keeps excluded) the owner hands the PUBLISH
+  back intact, and its retry closes once a place is returned. The row
+  `inbound_qos2.absent.publish.collision` is scoped to
+  `effect_capacity: sufficient`; a row `.absent.publish.collision_defer`
+  (DEFER, an empty effect set) covers `insufficient`.
+- **A held repeat may need room for another exchange's answer.** A repeat
+  at AwaitPubrel behind an unanswered publication holds its own PUBREC, but
+  its step releases the held answer of another exchange that nothing
+  precedes any more, beside it. Without room for that answer the repeat is
+  handed back intact; both answers stay held and the exchange still awaits
+  its PUBREL. The row `.await_pubrel.publish.replay_held` is scoped to
+  `sufficient`; a row `.await_pubrel.publish.replay_held_defer` (DEFER, an
+  empty effect set) covers `insufficient`. With no answer to release, the
+  repeat consumes nothing and its capacity is sufficient.
+- **A retired outcome of a retained refusal is unreachable under S0 only.**
+  The row `.release_pending.retired.unreachable` holds for the profile S0,
+  which collects no receipts. In a product that collects them, the first
+  fenced refusal marks the operation consumed, and a late
+  RetiredOutcomeUnavailable after a collection, for a release that retains
+  that refusal, is absorbed like a repeated refusal; the original deadline
+  stands. The row says so and is no product evidence for that point.
+
+The core witnesses are in
+`crates/mqttiumd-core/src/owner/registry_fidelity.rs`, the contract tests in
+`crates/mqttiumd-lab/tests/contracts.rs`.
