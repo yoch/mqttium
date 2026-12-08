@@ -5,9 +5,14 @@
 //! act then brings it forward, and the next wait is refused as late. For
 //! the kept part, a maintenance owed while the wait kept the part as if
 //! none were (`Planted::OwedKept`); a sweep input written without
-//! discarding the part is `scalar_bound`'s case.
+//! discarding the part is `scalar_bound`'s case, and a Will barrier
+//! installed while the part kept is empty. The scalar part is also
+//! compared on its own: an earlier tick hides a stale scalar instant from
+//! the whole bound. An earlier bound is refused too: a removed core timer
+//! kept as their earliest.
 use super::scalar_snapshot::{open_persistent, with_snapshotting_runtime};
 use super::scalar_waits::*;
+use super::scalar_will_barrier::pending_barrier;
 use super::*;
 use crate::runtime::wait_bound::{PLANTED, Planted, Source};
 
@@ -87,14 +92,16 @@ fn a_connection_deadline_read_stale_is_caught() {
         let _uncapped = Uncapped::on();
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
+        let mut socket = None;
         caught(runtime, &clock, Planted::Stale(Source::Peers), |r, _| {
-            let (generation, socket) = peer(r);
-            std::mem::forget(socket);
+            let (generation, client) = peer(r);
+            socket = Some(client);
             let peer = r.peers.get_mut(&generation).unwrap();
             r.peer_deadlines
                 .arm(generation, peer, r.started, r.credit_progress);
             assert!(r.peer_deadlines.earliest().is_some(), "no deadline armed");
         });
+        drop(socket);
     });
 }
 
@@ -215,10 +222,11 @@ fn a_direct_snapshot_read_stale_is_caught() {
         let _uncapped = Uncapped::on();
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
+        let mut socket = None;
         caught(runtime, &clock, Planted::Stale(Source::Snapshot), |r, _| {
-            let (_, socket) = open_persistent(r, b"oracle-snapshot");
-            std::mem::forget(socket);
+            socket = Some(open_persistent(r, b"oracle-snapshot").1);
         });
+        drop(socket);
     });
 }
 
@@ -250,5 +258,77 @@ fn a_maintenance_owed_while_the_part_is_kept_is_caught() {
         caught(runtime, &clock, Planted::OwedKept, |r, _| {
             r.maintenance_needed = true;
         });
+    });
+}
+
+#[test]
+fn a_will_barrier_owed_while_the_empty_part_is_kept_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let mut socket = None;
+        caught(runtime, &clock, Planted::OwedKept, |r, now| {
+            let (_, client) =
+                pending_barrier(r, b"oracle-barrier", now + Duration::from_millis(5), None);
+            socket = Some(client);
+        });
+        drop(socket);
+    });
+}
+
+/// With the tick bounding the wait 20 ms from now, a scalar instant 50 ms
+/// from now read stale leaves the whole bound the same instant: the
+/// scalar part's own comparison refuses it.
+#[test]
+fn a_scalar_instant_read_stale_behind_the_tick_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        rest(runtime, &clock);
+        let now = clock.now();
+        // The tick bounds every wait again (`_uncapped` restores the
+        // test's setting).
+        UNCAPPED_IDLE.with(|uncapped| uncapped.set(false));
+        let _plant = Plant::on(Planted::Stale(Source::ParkedPage));
+        runtime.scalars_moved();
+        assert_eq!(runtime.wait_bound(now), now.checked_add(IDLE_TICK));
+        let message = panic_of(|| {
+            runtime.parked_page_due = Some(now + Duration::from_millis(50));
+            assert_eq!(runtime.wait_bound(now), now.checked_add(IDLE_TICK));
+        })
+        .expect("the stale scalar instant passed the oracle");
+        assert!(
+            message.contains("the stored scalar bound"),
+            "caught for another reason: {message}"
+        );
+    });
+}
+
+/// A removed core timer kept as their earliest instant makes the wait end
+/// at it with nothing due: the bound is refused as early.
+#[test]
+fn a_removed_timer_kept_as_the_earliest_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        rest(runtime, &clock);
+        let now = clock.now();
+        let _plant = Plant::on(Planted::RemovedTimerKept);
+        let token = mqttiumd_contract::ids::DeadlineToken::new(u64::MAX);
+        let at = now + Duration::from_millis(5);
+        runtime.timers.insert(token, at);
+        assert_eq!(runtime.wait_bound(now), Some(at));
+        let message = panic_of(|| {
+            runtime.timers.remove(&token);
+            runtime.wait_bound(now);
+        })
+        .expect("the early bound passed the oracle");
+        assert!(
+            message.contains("the stored wait bound is early"),
+            "caught for another reason: {message}"
+        );
     });
 }

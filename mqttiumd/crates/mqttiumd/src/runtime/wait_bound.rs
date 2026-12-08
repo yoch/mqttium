@@ -74,6 +74,9 @@ pub(crate) enum Planted {
     /// The kept part is taken as it is while maintenance or a Will
     /// barrier is owed.
     OwedKept,
+    /// A removed core timer stays the earliest kept
+    /// (`Timers::remove`): the bound is early.
+    RemovedTimerKept,
 }
 
 #[cfg(test)]
