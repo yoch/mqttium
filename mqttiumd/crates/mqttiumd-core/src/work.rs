@@ -10,6 +10,9 @@
 pub(crate) enum Work {
     /// A slot examined because a connection closed.
     ClosedSlot,
+    /// A slot examined because a connection was bound to its session or
+    /// unbound from it.
+    BindingSlotExamined,
     /// A route read while the routes of a retired session are removed.
     RouteInspected,
     /// A route moved to its new place while those routes are removed.
