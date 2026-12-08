@@ -67,6 +67,54 @@ directory to `--reference`. The ARM64 tools above take the broker executable.
 Generated JSON outputs and compiled binaries must stay outside the repository
 (e.g. `/tmp/`) and are never committed.
 
+## Comparing builds over code layouts (`layout_ab.py`)
+
+`run_ab_campaign.py` alternates single binaries. On a Cortex-A76 a single
+linked binary is one draw of code layout: on `--io-threads 0` QoS 0 at
+50 000/s, six relinks of the same commit spread the broker's CPU per
+delivery over 4 % (interquartile range 1.8 %), more than the changes usually
+under evaluation, while two runs of the same layout agree within about 1 %.
+`instructions:u` per delivery does not move with layout (0.1 %).
+`layout_ab.py` therefore compares distributions of layouts:
+
+```bash
+# Once per commit, from mqttiumd/ with the commit checked out (a build):
+python3 tools/arm64_bench/layout_ab.py layouts --out-dir /var/tmp/layouts --name base
+# ... check out the other commit ...
+python3 tools/arm64_bench/layout_ab.py layouts --out-dir /var/tmp/layouts --name head
+
+# The measurement (alone on the host):
+python3 tools/arm64_bench/layout_ab.py run --io-threads 0 --cases 16:0:50000 \
+  --side 'base=/var/tmp/layouts/base-s*' --side 'head=/var/tmp/layouts/head-s*' --out ab.jsonl
+python3 tools/arm64_bench/layout_ab.py summary ab.jsonl
+```
+
+- `layouts` builds the `dist` broker once through `capture_link.sh`, a linker
+  wrapper that keeps the final link, then links it again with the
+  toolchain's `ld.lld` and `--shuffle-sections=.text.*=SEED` for each seed
+  (default six). Each link takes seconds, with no recompilation. `PROVENANCE`
+  records the commit, the `Compiling` line and the md5 of every layout.
+- `run` plays layout k of every side in turn, alternating the order of the
+  sides, under `setarch <arch> -R`. With `--io-threads 0` the broker is
+  pinned to CPU 0; otherwise it gets 0,1,2, and the generator gets 3. Each
+  run records `broker_threads_window`: the coordinator (the main thread)
+  and the I/O threads appear separately. One more round per layout
+  (`--counters extra`) counts `perf stat --per-thread` events, enabled and
+  disabled at the driver's window marks, with user and kernel counts kept
+  apart. Counting raises the counted threads' CPU (6.5 % in the case above),
+  so the CPU figures come from the rounds without counters.
+- `summary` prints, per case and metric, the median over layouts with its
+  interquartile range and range. Metrics are per delivery: `total_us`,
+  `coord_us`, `io_us`, `coord_insn_u`, `coord_cyc_k`, `io_bmiss_u` and so on.
+  Each later side is then compared with the first: the difference of
+  medians, the layout floor (the wider relative interquartile range), how
+  many layouts move in the direction of the medians, and an exact rank-sum
+  p-value. The verdict is `real` when at least ⌈5K/6⌉ layouts move that way,
+  the interquartile ranges are disjoint, and p ≤ 0.05. It is
+  `within the floor` when the difference is no larger than the floor, and
+  `not resolved` otherwise (add layouts). `--per-run` gives the spread of
+  repeated runs of one side (an A/A).
+
 ## Open-Loop Protocol & Performance Gate v2
 
 Both `arm64_bench.c` and `arm64_matrix_bench.c` implement a strict open-loop
