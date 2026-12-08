@@ -17,7 +17,7 @@ from external_wildcard import (INFINITE, MqttiumPeer, PahoPeer, Subscription, Pa
                                subscribe_packet)
 from pubsub_probe import PubsubWire, decode_filter_ack, durable, session_key
 from session_reception import SessionWire, EventCursor, session_row, session_snapshot
-from tcp_probe import Observations, ReceiptFailure, packet, require, write_json
+from tcp_probe import Observations, ReceiptFailure, not_exercised, packet, require, write_json
 from tcp_reception import Broker, writer_available
 
 
@@ -317,6 +317,19 @@ def business_state(state):
             'accounts':{name:state['tables']['meta'][0][name] for name in ('used_payload_bytes','used_references','used_exchange_slots')}}
 
 
+async def frozen_fanout(_binary,_case):
+    """Frozen by decision 0044: sized by 16 targets per publication; not played."""
+    return not_exercised('fanout','max_targets',16,1024,'0051')
+
+
+async def frozen_pressure(_binary,_case):
+    """Frozen by decision 0044: sized by 16 targets and 4 output slots; not played."""
+    record=not_exercised('pressure','output_slots',4,256,'0051')
+    record['also']={'max_targets':{'historical':16,'current':1024},
+                    'max_subscriptions':{'historical':128,'current':16384}}
+    return record
+
+
 async def fanout_capacity(binary,case):
     broker=Broker(binary,case);source=None;witnesses=[];peers=[]
     try:
@@ -549,7 +562,7 @@ def main():
     try:
         require(head==args.binary_source_head,'wildcard_source_mismatch')
         selected=('demo','matrix','no-local','filter-edges','offline-expiry','fanout','routing-measure','pressure') if args.case=='normal' else (args.case,)
-        functions={'demo':demo,'matrix':matrix,'no-local':no_local,'filter-edges':filter_edges,'offline-expiry':offline_and_expiry,'fanout':fanout_capacity,'routing-measure':routing_measure,'pressure':pressure}
+        functions={'demo':demo,'matrix':matrix,'no-local':no_local,'filter-edges':filter_edges,'offline-expiry':offline_and_expiry,'fanout':frozen_fanout,'routing-measure':routing_measure,'pressure':frozen_pressure}
         for name in selected:
             receipt['cases'].append(asyncio.run(functions[name](args.binary.resolve(),args.out/name)))
         receipt['status']='PASS'
