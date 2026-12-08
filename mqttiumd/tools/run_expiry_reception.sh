@@ -116,6 +116,8 @@ expiry_record product-event-schema-check "$expiry_python" tools/check_product_ev
 expiry_record compiled-negative-controls "$expiry_python" tools/run_expiry_mutants.py "$expiry_out/mutants"
 MQTTIUMD_EXPIRY_MUTANT_TARGET_ROOT="${MQTTIUMD_EXPIRY_MUTANT_TARGET_ROOT:-$expiry_targets/mutants}" \
     "$expiry_python" tools/run_expiry_mutants.py "$expiry_out/mutants" >"$expiry_out/mutants.log" 2>&1
+# Frozen cases a raised quota leaves unplayed (decision 0044) are named and counted.
+"$expiry_python" tools/count_not_exercised.py "$expiry_out"
 "$expiry_python" - "$expiry_out" "$expiry_sha" "${#expiry_trace[@]}" <<'PY'
 from pathlib import Path
 import hashlib,json,sys
@@ -132,8 +134,9 @@ for name,receipt in [('normal',normal),('faults',faults)]:
         raise SystemExit(f'{name} retained and executed binary differs')
 criteria={row['criterion']:row for row in normal['cases']}
 if set(criteria)!={'B','E','F','C-corrupt-format'}: raise SystemExit('public/responsibility/capacity criteria missing')
-if criteria['F']['quota']!=128 or criteria['F']['rearms']!=64:
-    raise SystemExit('capacity quota or finite rearm budget differs')
+# Decision 0044: F is sized by the 128-session quota, frozen and not played.
+if criteria['F']['status']!='NOT_EXERCISED':
+    raise SystemExit('frozen capacity case must be recorded as not exercised')
 controlled={row['criterion']:row for row in faults['cases']}
 if set(controlled)!={'D-unknown','D-crashes'}: raise SystemExit('uncertainty/crash criteria missing')
 crashes=controlled['D-crashes']['cases']
@@ -153,7 +156,7 @@ if (mutants['status']!='PASS' or mutants['source_head']!=sys.argv[2] or not muta
 index={'format':'mqttiumd.finite-expiry-system-reception-index','schema_version':1,
        'status':'PASS','qualification':'system-test-only','source_head':sys.argv[2],
        'scope':['B-public-finite-paths','D-authentic-unknown-and-five-product-cuts',
-                'E-shared-responsibilities','F-full-capacity-and-bounded-rearms',
+                'E-shared-responsibilities','F-full-capacity-and-bounded-rearms-NOT-EXERCISED-decision-0051',
                 'C-typed-invalid-deadline-before-anchor','G-four-compiled-controls'],
        'source_pin':json.loads((out/'source-pin.json').read_text()),
        'source_archive':{'path':'source.tar','sha256':hashlib.sha256((out/'source.tar').read_bytes()).hexdigest()},
@@ -170,6 +173,7 @@ index={'format':'mqttiumd.finite-expiry-system-reception-index','schema_version'
                       'Deterministic clock/domain/mutation/model results are separate receipts.',
                       'Local DISCONNECT completion alone is not a broker detachment fact.',
                       'Unrecognized clock domains conservatively omit unknown downtime.']}
+index['not_exercised'] = json.loads((out / 'not-exercised.json').read_text())
 (out/'index.json').write_text(json.dumps(index,indent=2,sort_keys=True)+'\n')
 files=sorted(path for path in out.rglob('*') if path.is_file())
 (out/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out)}\n' for path in files))
