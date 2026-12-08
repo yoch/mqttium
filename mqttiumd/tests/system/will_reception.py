@@ -19,7 +19,8 @@ from external_mqttium import client_identity
 from external_will import MqttiumWill, PahoWill, PacketTap
 from external_wildcard import Subscription
 from pubsub_probe import durable, session_key
-from tcp_probe import FrameDecoder, Observations, ReceiptFailure, operation_hex, packet, require, write_json
+from tcp_probe import (FrameDecoder, Observations, ReceiptFailure, not_exercised, operation_hex, packet, require,
+                       write_json)
 from tcp_reception import Broker, expect_rejection, writer_available
 from will_probe import WillWire, assert_will_frame, decode_will_connect, will_connect_packet
 
@@ -527,7 +528,8 @@ async def finite_source(binary, case):
 
 async def takeover(binary, case):
     first = await takeover_order(binary, case / 'same-session-takeover')
-    first['clean_start_at_full_capacity'] = await full_session_replacement(binary, case / 'full-capacity')
+    # Frozen by decision 0044: sized by the 128-session quota; not played.
+    first['clean_start_at_full_capacity'] = not_exercised('full-capacity', 'sessions', 128, 4096, '0051')
     first['finite_source_expiry'] = await finite_source(binary, case / 'finite-source')
     return first
 
