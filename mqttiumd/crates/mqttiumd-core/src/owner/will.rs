@@ -538,6 +538,8 @@ impl Owner {
 }
 
 #[cfg(test)]
+mod route_wake;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::contract::command::StartupNonce;
