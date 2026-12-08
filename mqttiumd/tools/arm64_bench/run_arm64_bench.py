@@ -150,13 +150,15 @@ def run_driver_with_sync(
     timeout_s: float = 45.0,
     watch: "HostWatch | None" = None,
     threads: dict | None = None,
+    probe=None,
 ) -> tuple[int, str, str, float, float, float, bool, str]:
     """Run a C driver with --sync-fd so broker CPU brackets [MEAS_START, MEAS_END] before drain.
 
     Returns (rc, stdout, stderr, broker_cpu_window_s, broker_cpu_with_drain_s,
     gen_proc_cpu_s, synced, clock_source). When `threads` is a dict, it
     receives the broker's per-thread window (`thread_window`) under "window"
-    once both marks were seen.
+    once both marks were seen. A `probe` (an object with `window_start()` and
+    `window_end()`, such as windowed hardware counters) is called at both marks.
     """
     thread_start: tuple[float, dict] | None = None
     r_fd, w_fd = os.pipe()
@@ -203,6 +205,8 @@ def run_driver_with_sync(
                         thread_start = (time.monotonic(), thread_sample(broker_pid))
                     if watch is not None:
                         watch.window_start()
+                    if probe is not None:
+                        probe.window_start()
                 elif tag == "MEAS_END":
                     broker_meas_after, _ = process_cpu_with_source(broker_pid)
                     if threads is not None and thread_start is not None:
@@ -211,6 +215,8 @@ def run_driver_with_sync(
                         )
                     if watch is not None:
                         watch.window_end()
+                    if probe is not None:
+                        probe.window_end()
                 elif tag == "DRAIN_END":
                     broker_drain_after, _ = process_cpu_with_source(broker_pid)
     finally:
@@ -598,7 +604,13 @@ def run_one(
     max_host_busy: float = 0.5,
     max_foreign_busy: float = 0.3,
     settle_s: float = 20.0,
+    broker_prefix: list[str] | None = None,
+    probe=None,
 ) -> dict:
+    """One pairs run. `broker_prefix` goes before the broker command, inside its CPU pinning
+    (e.g. `setarch <arch> -R` to turn address-space randomisation off). A `probe` (see
+    `run_driver_with_sync`) also receives `ready(pid)` once the broker is ready and `finish()`
+    after the run, whose result is recorded as `window_probe`."""
     resolved = resolve_pairs_profile_params(
         compat_0050=compat_0050,
         send_window=send_window,
@@ -685,6 +697,8 @@ def run_one(
                     str(pki / "identities.json"),
                 ]
             cmd += clean_extra
+        if broker_prefix:
+            cmd = [*broker_prefix, *cmd]
         if broker_cpus:
             cmd = ["taskset", "-c", broker_cpus, *cmd]
         with log.open("wb") as out:
@@ -705,6 +719,8 @@ def run_one(
                         time.sleep(0.01)
                     else:
                         raise RuntimeError(f"mqttiumd ready timeout:\n{log.read_text()}")
+                if probe is not None:
+                    probe.ready(proc.pid)
                 dcmd = [
                     str(driver),
                     str(port),
@@ -737,7 +753,8 @@ def run_one(
                     gen_proc_cpu,
                     synced,
                     clock_source,
-                ) = run_driver_with_sync(dcmd, proc.pid, timeout_s=timeout_s, watch=watch, threads=threads)
+                ) = run_driver_with_sync(dcmd, proc.pid, timeout_s=timeout_s, watch=watch, threads=threads,
+                                         probe=probe)
                 if rc != 0:
                     raise RuntimeError(f"driver failed ({rc}): {stderr}\n{log.read_text()}")
                 row = json.loads(stdout.strip())
@@ -758,6 +775,8 @@ def run_one(
                 row["generator_cpu_process_s"] = gen_proc_cpu
                 # Per broker thread over [MEAS_START, MEAS_END]; absent when unsynced.
                 row["broker_threads_window"] = threads.get("window")
+                if probe is not None:
+                    row["window_probe"] = probe.finish()
                 row["run_params"] = {
                     **resolved,
                     "pairs": pairs,
@@ -784,6 +803,8 @@ def run_one(
                     row["config_text"] = config_text
                 return row
             finally:
+                if probe is not None:
+                    probe.close()
                 if proc.poll() is None:
                     proc.send_signal(signal.SIGTERM)
                     try:
