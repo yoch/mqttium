@@ -61,9 +61,20 @@ pub(super) const SETTLE_GRID: Duration = Duration::from_millis(100);
 /// Whether `a` and `b` lie in the same cell of `SETTLE_GRID`.
 #[inline]
 pub(super) fn same_cell(started: Instant, a: Instant, b: Instant) -> bool {
-    let cell =
-        |at: Instant| at.saturating_duration_since(started).as_nanos() / SETTLE_GRID.as_nanos();
-    cell(a) == cell(b)
+    grid_cell(started, a) == grid_cell(started, b)
+}
+
+/// The cell of `SETTLE_GRID` (a tenth of a second) that `at` lies in,
+/// counted from `started`: whole seconds and the tenth of the second's
+/// nanoseconds, without a division of 128-bit nanoseconds.
+#[inline]
+fn grid_cell(started: Instant, at: Instant) -> u64 {
+    const _: () = assert!(SETTLE_GRID.as_nanos() == 100_000_000);
+    let since = at.saturating_duration_since(started);
+    since
+        .as_secs()
+        .saturating_mul(10)
+        .saturating_add(u64::from(since.subsec_nanos() / 100_000_000))
 }
 
 /// The first instant at which a check of `now - base` against `span`

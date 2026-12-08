@@ -387,7 +387,10 @@ impl Wake {
             crate::model_trace::emit_in("wake", || {
                 wake_record("Check", serde_json::json!({ "pending": false })).sync(held.clone())
             });
-            let remaining = wait_left(until, Instant::now());
+            // No clock reading for a wait that only a signal ends.
+            let remaining = until.map_or(Duration::MAX, |until| {
+                until.saturating_duration_since(Instant::now())
+            });
             if remaining.is_zero() {
                 #[cfg(feature = "model-trace")]
                 crate::model_trace::emit_in("wake", || {
