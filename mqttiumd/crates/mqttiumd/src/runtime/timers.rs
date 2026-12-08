@@ -60,6 +60,12 @@ impl Timers {
     #[inline]
     pub(crate) fn remove(&mut self, token: &DeadlineToken) -> Option<Instant> {
         let removed = self.map.remove(token);
+        #[cfg(test)]
+        if super::wait_bound::PLANTED.with(std::cell::Cell::get)
+            == super::wait_bound::Planted::RemovedTimerKept
+        {
+            return removed;
+        }
         if removed.is_some() {
             self.forget();
         }

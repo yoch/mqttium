@@ -7,7 +7,7 @@ use super::*;
 
 /// A connection with a Will whose barrier waits for its retry at
 /// `retry_at`, taking over `previous`.
-fn pending_barrier(
+pub(super) fn pending_barrier(
     runtime: &mut Runtime<'_>,
     client: &[u8],
     retry_at: Instant,
