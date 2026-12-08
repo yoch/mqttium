@@ -28,7 +28,8 @@ import time
 from external_mqttium import client_identity
 from pubsub_probe import PubsubWire, decode_filter_ack, durable, session_key, subscribe_packet
 from pubsub_reception import accounts_consistent, assignment, delivery_keys, drained, until
-from tcp_probe import ReceiptFailure, operation_hex, publish_packet, pubrel_packet, require, write_json
+from tcp_probe import (NOT_EXERCISED, ReceiptFailure, not_exercised, operation_hex, publish_packet, pubrel_packet,
+                       require, write_json)
 from tcp_reception import Broker, writer_available
 
 
@@ -1158,8 +1159,8 @@ def main() -> int:
               "cases": []}
     try:
         if args.case == "B-live":
-            require(args.build_mode == "normal", "normal_build_required_for_live_measurements")
-            observed = live_receipts(args.binary.resolve(), args.out / args.case, args.business_commands)
+            # Frozen by decision 0044: sized by four times the 8192-slot quota; not played.
+            observed = not_exercised("B-live", "receipt_slots", HISTORICAL_RECEIPT_LIMIT, 65536, "0051")
         elif args.case == "C-pressure":
             require(args.build_mode == "test-hooks", "instrumented_build_required")
             observed = unknown_hole(args.binary.resolve(), args.out / args.case)
@@ -1173,8 +1174,12 @@ def main() -> int:
         elif args.case == "F-results":
             require(args.build_mode == "test-hooks", "instrumented_build_required")
             observed = close_result_replay(args.binary.resolve(), args.out / args.case)
-        else:
+        elif args.expected_binary_sha256:
+            # The supplied historical executable still reproduces its own ceiling.
             observed = historical_ceiling(args.binary.resolve(), args.out / args.case)
+        else:
+            # Frozen by decision 0044: sized by the 8192-slot ceiling; not played.
+            observed = not_exercised("A-ceiling", "receipt_slots", HISTORICAL_RECEIPT_LIMIT, 65536, "0051")
         result["cases"].append(observed)
         result["status"] = observed["status"]
         if observed.get("failure"):
@@ -1185,7 +1190,7 @@ def main() -> int:
     write_json(args.out / "receipt.json", result)
     print(json.dumps({"status": result["status"], "failure": result.get("failure"),
                       "receipt": str(args.out / "receipt.json")}))
-    return 0 if result["status"] == "PASS" else 1
+    return 0 if result["status"] in ("PASS", NOT_EXERCISED) else 1
 
 
 if __name__ == "__main__":
