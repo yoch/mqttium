@@ -1053,6 +1053,9 @@ pub(super) struct ConnCore {
     /// the producer that grew it, cleared by the shrink that releases it.
     grown: AtomicBool,
     in_pending: AtomicBool,
+    /// The peer ended its input (`Incoming::InputEnded`, or its end after a
+    /// refused header): the transport reads no more and only writes.
+    input_ended: AtomicBool,
     // Slots held by the coordinator until it consumes or returns the batch.
     incoming_borrowed: AtomicU8,
     written_pending: AtomicBool,
@@ -1491,6 +1494,7 @@ impl ConnCore {
             activity: AtomicBool::new(initial_activity),
             grown: AtomicBool::new(false),
             in_pending: AtomicBool::new(false),
+            input_ended: AtomicBool::new(false),
             incoming_borrowed: AtomicU8::new(0),
             written_pending: AtomicBool::new(false),
             progress_pending: AtomicBool::new(false),
@@ -3792,9 +3796,11 @@ impl Connection {
     /// hold of its lock and nothing taken: the first byte of each packet
     /// and the byte count of each completed write receipt (started,
     /// unstarted and failed writes are not among them), each in order, and
-    /// whether it has ended its publications (no packet or write receipt
-    /// can be queued any more). Read together, a fact queued just before
-    /// the end is never taken for absent beside that end.
+    /// whether it has ended its input: the peer's end of input is queued
+    /// (`Incoming::InputEnded`, the transport still writes) or the task has
+    /// ended its publications. No packet can be queued any more. Read
+    /// together, a fact queued just before the end is never taken for
+    /// absent beside that end.
     #[cfg(test)]
     pub(crate) fn queued_for_core(&self) -> (Vec<u8>, Vec<usize>, bool) {
         let state = self.core.to_core.lock().unwrap();
@@ -3814,7 +3820,11 @@ impl Connection {
                 _ => None,
             })
             .collect();
-        let ended = state.alive & (ALIVE_IN_TX | ALIVE_WRITTEN_TX) == 0;
+        let ended = state.alive & (ALIVE_IN_TX | ALIVE_WRITTEN_TX) == 0
+            || state
+                .incoming
+                .iter()
+                .any(|incoming| matches!(incoming, Incoming::InputEnded { .. }));
         (packets, writes, ended)
     }
 
@@ -4310,6 +4320,12 @@ impl Connection {
     #[inline]
     pub fn join_finished(&mut self) -> bool {
         self.is_finished()
+    }
+
+    /// Whether the peer ended its input while the transport still writes:
+    /// what it sent is all in the lane towards the core.
+    pub fn input_ended(&self) -> bool {
+        self.core.input_ended.load(Ordering::Acquire)
     }
 
     pub fn terminal_reason(&self) -> Option<&'static str> {
@@ -5936,6 +5952,7 @@ impl Task {
             self.leftover = None;
             self.read_owed = false;
             scratch.incoming_batch.extend(self.parser.end(code));
+            self.core.input_ended.store(true, Ordering::Release);
             progressed = true;
         }
         if !scratch.incoming_batch.is_empty() {

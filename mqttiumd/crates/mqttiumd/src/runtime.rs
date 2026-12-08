@@ -9378,7 +9378,9 @@ impl Runtime<'_> {
                         .pending()
                         .any(|pending| pending.id() == effect)
                 {
-                    peer.io.terminal_reason().is_none()
+                    // The transport whose peer ended its input still writes,
+                    // but what it read is to be taken: its end among it.
+                    peer.io.terminal_reason().is_none() && !peer.io.input_ended()
                 } else {
                     if let Some(c) = peer.cold.as_mut() {
                         c.blocked_output = None;

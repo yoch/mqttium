@@ -1082,6 +1082,7 @@ impl Task {
             parse_err = None;
             self.machine.read_owed = false;
             scratch.incoming_batch.extend(self.machine.parser.end(code));
+            self.core.input_ended.store(true, Ordering::Release);
             progressed = true;
         }
         // The end the turn read, a TLS error among them, prevails over the
