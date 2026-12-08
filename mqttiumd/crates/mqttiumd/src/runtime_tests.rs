@@ -27,6 +27,9 @@ thread_local! {
     /// The payload cache of the runtimes this thread builds, when a test
     /// sets one: 4 MiB otherwise.
     static PAYLOAD_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The destinations of one admission the owners this thread builds
+    /// recover, when a test sets fewer than the store's.
+    static ADMISSION_TARGETS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 struct Directory(PathBuf);
@@ -418,8 +421,19 @@ fn with_runtime_at(
             else {
                 panic!("recovery response");
             };
-            let page = page.unwrap();
+            let mut page = page.unwrap();
             cursor = page.next;
+            if let Some(targets) = ADMISSION_TARGETS.with(std::cell::Cell::get) {
+                for fact in page.facts.as_mut_slice() {
+                    if let mqttiumd_contract::effects::RecoveredFact::Limits {
+                        max_targets_per_admission,
+                        ..
+                    } = fact
+                    {
+                        *max_targets_per_admission = targets;
+                    }
+                }
+            }
             runtime
                 .queue(Input::Recovery {
                     facts: page.facts,
@@ -11463,5 +11477,7 @@ mod wait_bound_oracle;
 mod will_barrier_quiet;
 #[path = "runtime_tests/will_barrier_wake.rs"]
 mod will_barrier_wake;
+#[path = "runtime_tests/will_fanout_reconnect.rs"]
+mod will_fanout_reconnect;
 #[path = "runtime_tests/writer_budget.rs"]
 mod writer_budget;
