@@ -1437,9 +1437,11 @@ mod tests {
     /// Fills the socket of `connection` towards a peer that reads nothing,
     /// until it takes no more bytes. The bytes are no TLS records: the peer
     /// never reads them.
-    fn fill(connection: &Connection) {
+    /// Returns how many bytes it wrote.
+    fn fill(connection: &Connection) -> usize {
         let chunk = vec![0u8; 64 * 1024];
         let mut quiet = 0;
+        let mut total = 0usize;
         while quiet < 3 {
             let mut took = 0usize;
             loop {
@@ -1449,9 +1451,11 @@ mod tests {
                     Err(error) => panic!("filling the socket: {error}"),
                 }
             }
+            total += took;
             quiet = if took == 0 { quiet + 1 } else { 0 };
             std::thread::sleep(Duration::from_millis(20));
         }
+        total
     }
 
     fn within(what: &str, done: impl Fn() -> bool) {
@@ -2434,6 +2438,189 @@ mod tests {
             bytes.is_empty(),
             "{} bytes left after the deadline",
             bytes.len()
+        );
+    }
+
+    /// What the peer reads to the end of the stream: `Ok` with the
+    /// plaintext when a close_notify alert came and then the end of the TCP
+    /// stream, in that order and nothing between them; `Err` when the stream
+    /// ended without the alert (`UnexpectedEof`) or did not end.
+    fn read_to_clean_end(
+        client: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    ) -> Result<Vec<u8>, String> {
+        let mut plaintext = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match client.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => plaintext.extend_from_slice(&chunk[..count]),
+                Err(error) => return Err(format!("{error:?} after {plaintext:02x?}")),
+            }
+        }
+        match client.sock.read(&mut chunk) {
+            Ok(0) => Ok(plaintext),
+            other => Err(format!("after the close_notify: {other:?}")),
+        }
+    }
+
+    /// Writes `bytes` as application data of `client`.
+    fn send_plain(
+        client: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+        bytes: &[u8],
+    ) {
+        client.write_all(bytes).unwrap();
+        client.flush().unwrap();
+    }
+
+    /// The length of a TLS 1.3 record of `plaintext` bytes, as the peer
+    /// reads it: one alert is a record of two.
+    const fn record(plaintext: usize) -> usize {
+        plaintext + RECORD_OVERHEAD
+    }
+
+    /// RFC 8446 §6.1: a close the core decided (`cancelled`: a client or
+    /// server DISCONNECT, Keep Alive, a take-over, a refused CONNECT, the
+    /// shutdown) ends with a close_notify after the last frame and then the
+    /// end of the stream.
+    #[test]
+    fn a_close_the_core_decides_sends_close_notify_after_the_last_frame_then_ends() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        connection.try_send_outgoing(pingresp()).unwrap();
+        let mut frame = [0u8; 2];
+        client.read_exact(&mut frame).unwrap();
+        assert_eq!(frame, [0xd0, 0]);
+        connection.close();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        assert_eq!(reason, Some("cancelled"));
+        assert_eq!(read_to_clean_end(&mut client), Ok(Vec::new()));
+    }
+
+    /// The peer's own close_notify is answered with the alert, then the end.
+    #[test]
+    fn the_peers_close_notify_is_answered_with_close_notify_then_the_end() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        client.conn.send_close_notify();
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut client.sock).unwrap();
+        }
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        assert_eq!(reason, Some("tls_close_notify"));
+        assert_eq!(read_to_clean_end(&mut client), Ok(Vec::new()));
+    }
+
+    /// The peer ends its write side without the alert, as libmosquitto does
+    /// after its DISCONNECT (`shutdown(SHUT_WR)`): the broker's write side is
+    /// still open, and it ends it with the alert.
+    #[test]
+    fn the_peers_end_of_stream_after_a_disconnect_is_answered_with_close_notify() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        send_plain(&mut client, &[0xe0, 0]);
+        client.sock.shutdown(std::net::Shutdown::Write).unwrap();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        assert_eq!(reason, Some("tls_eof"));
+        assert_eq!(read_to_clean_end(&mut client), Ok(Vec::new()));
+    }
+
+    /// A packet the peer leaves partial, by its end of stream or by its
+    /// close_notify, and a header the transport refused, whose stream the
+    /// peer then ends: the broker's write side is open, and it ends it with
+    /// the alert.
+    #[test]
+    fn a_partial_or_refused_packet_the_peer_ends_is_answered_with_close_notify() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        for (bytes, alert, code) in [
+            (&[0xc0][..], false, "truncated_packet"),
+            (&[0xc0][..], true, "truncated_packet"),
+            (
+                &[0xc0, 0xff, 0xff, 0xff, 0xff, 0xff][..],
+                false,
+                "malformed_header",
+            ),
+        ] {
+            let (connection, mut client) = established(&pool, &pki);
+            send_plain(&mut client, bytes);
+            if alert {
+                client.conn.send_close_notify();
+                while client.conn.wants_write() {
+                    client.conn.write_tls(&mut client.sock).unwrap();
+                }
+            } else {
+                client.sock.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+            assert_eq!(reason, Some(code), "{bytes:02x?}, alert {alert}");
+            assert_eq!(
+                read_to_clean_end(&mut client),
+                Ok(Vec::new()),
+                "{bytes:02x?}, alert {alert}"
+            );
+        }
+    }
+
+    /// A peer that reads nothing does not hold an orderly close: the alert
+    /// is one attempt that never waits, and the transport ends at once.
+    #[test]
+    fn a_peer_that_reads_nothing_does_not_hold_an_orderly_close() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        let filled = fill(&connection);
+        let started = Instant::now();
+        connection.close();
+        let (reason, took, _) = ended(&pool, &connection, started, 0);
+        assert_eq!(reason, Some("cancelled"));
+        assert!(took < WRITE_TIMEOUT, "closed after {took:?}");
+        let mut bytes = Vec::new();
+        client.sock.read_to_end(&mut bytes).unwrap();
+        assert!(
+            bytes.len() - filled <= record(2),
+            "{} bytes after the filler",
+            bytes.len() - filled
+        );
+    }
+
+    /// A record the peer sealed wrong ends the transport on a TLS error:
+    /// no close_notify follows it, and nothing else.
+    #[test]
+    fn a_tls_error_ends_the_transport_with_nothing_written_after_it() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        let mut forged = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+        forged.extend_from_slice(&[0u8; 32]);
+        client.sock.write_all(&forged).unwrap();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        assert_eq!(reason, Some("tls_protocol_error"));
+        let mut bytes = Vec::new();
+        client.sock.read_to_end(&mut bytes).unwrap();
+        assert!(bytes.is_empty(), "the peer read {bytes:02x?}");
+    }
+
+    /// A frame the socket does not take ends the transport at its write
+    /// deadline: what left of its record is all the peer reads after the
+    /// filler, with no close_notify after it.
+    #[test]
+    fn a_write_timeout_ends_the_transport_with_no_close_notify_after_it() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        let filled = fill(&connection);
+        connection.try_send_outgoing(pingresp()).unwrap();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        assert_eq!(reason, Some("tls_write_timeout"));
+        let mut bytes = Vec::new();
+        client.sock.read_to_end(&mut bytes).unwrap();
+        assert!(
+            bytes.len() - filled < record(2),
+            "{} bytes after the filler",
+            bytes.len() - filled
         );
     }
 }
