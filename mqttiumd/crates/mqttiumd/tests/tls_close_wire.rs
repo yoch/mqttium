@@ -89,6 +89,44 @@ impl Broker {
             .collect()
     }
 
+    /// The connections opened so far, in order.
+    fn opened(&self) -> Vec<String> {
+        self.events("connection_opened")
+            .into_iter()
+            .map(|event| event["connection"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    /// Waits for the close of `connection` and returns its code.
+    fn close_of(&self, connection: &str, limit: Duration) -> String {
+        let end = std::time::Instant::now() + limit;
+        loop {
+            if let Some(event) = self
+                .events("connection_closed")
+                .into_iter()
+                .find(|event| event["connection"].as_str() == Some(connection))
+            {
+                return event["details"]["code"].as_str().unwrap_or("").to_owned();
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "no close of connection {connection} within {limit:?}: {:?}",
+                self.closed()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The events of kind `kind` recorded so far, in order.
+    fn events(&self, kind: &str) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.dir.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["kind"] == kind)
+            .collect()
+    }
+
     /// Waits for the `count`th close and returns its code.
     fn nth_close(&self, count: usize, limit: Duration) -> String {
         let end = std::time::Instant::now() + limit;
@@ -395,6 +433,9 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds_without_clos
     send(&mut subscriber, &subscribe(b"atelier/+"));
     let (first, body) = read_packet(&mut subscriber);
     assert_eq!((first, body.last()), (0x90, Some(&1)), "SUBACK");
+    let opened = broker.opened();
+    assert_eq!(opened.len(), 1, "set-up: one connection");
+    let slow = opened[0].clone();
     let socket = TcpStream::connect(broker.addr).unwrap();
     let mut publisher = broker.client_on("sensor", socket);
     send(&mut publisher, &connect(b"capteur-1"));
@@ -419,14 +460,28 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds_without_clos
     send(&mut subscriber, &[0xc0, 0xff, 0xff, 0xff, 0xff, 0xff]);
     let ended = std::time::Instant::now();
     subscriber.sock.shutdown(Shutdown::Write).unwrap();
-    let code = broker.nth_close(1, BOUND + Duration::from_secs(2));
+    // The subscriber's own close, not that of another connection.
+    let code = broker.close_of(&slow, BOUND + Duration::from_secs(2));
     let took = ended.elapsed();
     assert!(took < BOUND, "closed after {took:?} ({code})");
+    // Its end of stream or its reset, within the same bound, and no
+    // close_notify before it: a read that times out is no end.
+    subscriber
+        .sock
+        .set_read_timeout(Some(
+            BOUND
+                .saturating_sub(ended.elapsed())
+                .max(Duration::from_millis(1)),
+        ))
+        .unwrap();
     let end = read_to_clean_end(&mut subscriber);
-    assert!(
-        end.is_err(),
-        "a clean end after a stream cut short ({code})"
-    );
+    let took = ended.elapsed();
+    match &end {
+        Err(reason) if reason.starts_with("the end without close_notify") => {}
+        Err(reason) if reason.starts_with("Os {") && reason.contains("ConnectionReset") => {}
+        other => panic!("no cut end of stream within the bound: {other:?} ({code})"),
+    }
+    assert!(took < BOUND, "stream ended after {took:?} ({code})");
 }
 
 /// A header the broker refuses (MQTT 5 Malformed Packet, 0x81) and a
