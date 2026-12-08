@@ -2109,6 +2109,45 @@ mod tests {
         records
     }
 
+    /// A task that holds the only thread of `pool` until the sender returned
+    /// is sent to (or dropped), so that what arrives meanwhile is reported
+    /// by one poll; the socket returned is its descriptor's peer.
+    fn hold_reactor(pool: &Reactors) -> (std::sync::mpsc::SyncSender<()>, TcpStream) {
+        struct Barrier {
+            stream: TcpStream,
+            hold: Option<super::FinishHold>,
+        }
+        impl Driven for Barrier {
+            fn descriptor(&self) -> RawFd {
+                self.stream.as_raw_fd()
+            }
+            fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+                if let Some((reached, release)) = self.hold.take() {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+                Err("barrier_done")
+            }
+            fn finish(self: Box<Self>, _code: &'static str) {}
+        }
+        let (other, peer) = socket_pair();
+        other.set_nonblocking(true).unwrap();
+        let (reached, at_barrier) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let link = pool.link(Wake::new());
+        pool.register(
+            &link,
+            Box::new(Barrier {
+                stream: other,
+                hold: Some((reached, held)),
+            }),
+        );
+        at_barrier
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the reactor never reached the barrier");
+        (release, peer)
+    }
+
     /// An established transport past its authentication: its receipt taken
     /// and its task at rest.
     fn quiet(
@@ -2185,19 +2224,22 @@ mod tests {
         let _ = ended(&pool, &connection, Instant::now(), 0);
     }
 
-    /// A last record and the end of the stream behind one edge: the short
-    /// read that takes the record does not prove the socket drained, since
-    /// the edge reported the end; the end is read, and the transport ends,
-    /// with no further edge. Both when the task rested before and when it
-    /// had not started yet.
+    /// A last record and the end of the stream behind one edge, after the
+    /// task rested: the reactor is held until both are queued, so one poll
+    /// reports them. The short read that takes the record does not prove
+    /// the socket drained, since that edge reported the end; the end is
+    /// read, and the transport ends, with no further edge.
     #[test]
     fn a_last_tls_record_and_the_end_behind_one_edge_end_the_transport() {
         let pki = pki();
         let pool = Reactors::new(1).unwrap();
         let (connection, mut client) = quiet(&pool, &pki);
         let records = sealed(&mut client, &[0xc0, 0]);
+        let (release, _other) = hold_reactor(&pool);
         client.sock.write_all(&records).unwrap();
         client.sock.shutdown(std::net::Shutdown::Write).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        release.send(()).unwrap();
         within("the end behind the last record was never read", || {
             connection.is_finished()
         });
@@ -2217,23 +2259,6 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_tls_record_behind_a_tcp_urgent_mark_is_read_without_another_arrival() {
-        struct Barrier {
-            stream: TcpStream,
-            hold: Option<super::FinishHold>,
-        }
-        impl Driven for Barrier {
-            fn descriptor(&self) -> RawFd {
-                self.stream.as_raw_fd()
-            }
-            fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
-                if let Some((reached, release)) = self.hold.take() {
-                    let _ = reached.send(());
-                    let _ = release.recv();
-                }
-                Err("barrier_done")
-            }
-            fn finish(self: Box<Self>, _code: &'static str) {}
-        }
         let pki = pki();
         let pool = Reactors::new(1).unwrap();
         let (connection, mut client) = quiet(&pool, &pki);
@@ -2241,21 +2266,7 @@ mod tests {
         let second = sealed(&mut client, &[0xc0, 0]);
         // The reactor waits inside another task while the record, the
         // urgent byte and the next record queue behind one edge.
-        let (other, _peer) = socket_pair();
-        other.set_nonblocking(true).unwrap();
-        let (reached, at_barrier) = std::sync::mpsc::sync_channel(1);
-        let (release, held) = std::sync::mpsc::sync_channel(1);
-        let link = pool.link(Wake::new());
-        pool.register(
-            &link,
-            Box::new(Barrier {
-                stream: other,
-                hold: Some((reached, held)),
-            }),
-        );
-        at_barrier
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the reactor never reached the barrier");
+        let (release, _other) = hold_reactor(&pool);
         client.sock.write_all(&first).unwrap();
         socket2::SockRef::from(&client.sock)
             .send_out_of_band(&[0xff])
@@ -2271,5 +2282,109 @@ mod tests {
         assert!(!connection.is_finished());
         connection.close();
         let _ = ended(&pool, &connection, Instant::now(), 0);
+    }
+
+    /// Packets that arrive with the client's last handshake flight, read
+    /// by a handshake turn after an earlier one saw EAGAIN and with no
+    /// readiness reported since, are all taken without another edge: the
+    /// task does not rest while the session holds their plaintext, though
+    /// the first active turn ends at its packet bound on a packet boundary.
+    #[test]
+    fn packets_read_with_the_last_handshake_flight_all_come_without_another_edge() {
+        const PINGS: usize = 200;
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let security = Security::load(&TlsFiles {
+            cert: pki.0.join("server.crt"),
+            key: pki.0.join("server.key"),
+            client_ca: pki.0.join("ca.crt"),
+            identities: pki.0.join("identities.json"),
+        })
+        .unwrap();
+        let (server, socket) = socket_pair();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (core, connection) = open_on(&pool, server, Wake::new(), None, true).unwrap();
+        let mut task = Task {
+            core: Arc::clone(&core),
+            state: ServerConnection::new(security.tls).unwrap(),
+            clock: shared_clock(),
+            policy: security.policy,
+            stalled: None,
+            machine: Machine::new(),
+            #[cfg(feature = "test-hooks")]
+            trace: (
+                crate::writer::Hooks::default(),
+                crate::events::Events::open(&pki.0.join("events-tls-flight.jsonl")).unwrap(),
+            ),
+        };
+        task.state
+            .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
+        let mut scratch = ReactorScratch::new();
+        let mut client = rustls::StreamOwned::new(client(&pki), socket);
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut client.sock).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        // The server's flight, then EAGAIN: the read debt is paid.
+        task.turn(&mut scratch).unwrap();
+        assert!(
+            !task.machine.read_owed,
+            "the handshake turn never saw EAGAIN"
+        );
+        while client.conn.is_handshaking() {
+            client.conn.read_tls(&mut client.sock).unwrap();
+            client.conn.process_new_packets().unwrap();
+        }
+        let flight = sealed(&mut client, &[0xc0, 0].repeat(PINGS));
+        client.sock.write_all(&flight).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // No readiness is reported: the turns run as the reactor runs them,
+        // until one neither advances nor leaves work behind.
+        let (mut pings, mut incoming) = (0, VecDeque::new());
+        for _ in 0..4 * super::reactor::TURNS {
+            let turn = task.turn(&mut scratch).unwrap();
+            connection.drain_incoming(&mut incoming, 64);
+            pings += incoming
+                .drain(..)
+                .filter(|packet| matches!(packet, Incoming::Packet { first: 0xc0, .. }))
+                .count();
+            if !turn.progress || turn.settled {
+                break;
+            }
+        }
+        assert_eq!(
+            pings, PINGS,
+            "packets read with the handshake were stranded"
+        );
+    }
+
+    /// A first ciphertext write that a signal interrupts after it held the
+    /// thread past the write budget: the budget counts from before the
+    /// frame was sealed, so the retry finds it spent; the transport ends at
+    /// the write deadline and no byte of the frame leaves.
+    #[test]
+    fn a_first_ciphertext_write_interrupted_past_its_budget_ends_without_a_second_budget() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        connection.interrupt_writes(1);
+        connection
+            .on_interrupted_write(|| std::thread::sleep(WRITE_TIMEOUT + Duration::from_millis(50)));
+        connection.try_send_outgoing(pingresp()).unwrap();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        assert_eq!(reason, Some("tls_write_timeout"));
+        client
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let _ = client.sock.read_to_end(&mut bytes);
+        assert!(
+            bytes.is_empty(),
+            "{} bytes left after the deadline",
+            bytes.len()
+        );
     }
 }
