@@ -140,10 +140,17 @@ try:
         after = wait_for(empty)
         mechanism = 'established-expiry-in-continuous-domain'
     else:
-        wait_for(lambda: any(e.get('kind') == 'message_expiry_sweep' and
-                            e.get('details', {}).get('quarantined', 0) > 0 for e in events()))
+        # At the default ops event level a sweep is a counter; its detailed
+        # record (with `quarantined`) is an audit-level event.
+        wait_for(lambda: any((e.get('kind') == 'message_expiry_sweep' and
+                              e.get('details', {}).get('quarantined', 0) > 0) or
+                             (e.get('kind') == 'counters' and
+                              'message_expiry_sweep' in e.get('details', {}).get('counts', {}))
+                             for e in events()))
         after = counts()
-        if after['retained'] != 1:
+        with sqlite3.connect((data / 'broker.sqlite').as_uri() + '?mode=ro', uri=True) as db:
+            stamps = [row[0].hex() for row in db.execute('SELECT expiry_domain FROM publications')]
+        if after['retained'] != 1 or stamps != [first['domain']] or stamps[0] == second['domain']:
             raise RuntimeError('unrecognized origin was not preserved in bounded quarantine')
         mechanism = 'temporal-quarantine-not-proven-expiry'
     observations.append({'case': 'process-restart', 'mechanism': mechanism,
