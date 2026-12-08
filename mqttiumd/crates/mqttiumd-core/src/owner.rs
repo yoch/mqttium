@@ -2023,7 +2023,6 @@ impl Owner {
         }
         self.unindex_session(index);
         if index != last {
-            self.unindex_session(last);
             self.sessions.as_mut_slice().swap(index, last);
         }
         let removed = self.sessions.pop().ok_or(CoreFault::StalePlan)?;
@@ -2037,9 +2036,23 @@ impl Owner {
         self.pubsub.drop_session_cache(removed.id);
         self.pubsub.discovery_owed.remove(&removed.id);
         if index != last {
-            self.index_session(index);
+            self.moved_session(index);
         }
         Ok(removed)
+    }
+
+    /// The session now at `index` was moved there from another row of the
+    /// table: its indexes name its new row. Its binding does not change,
+    /// and neither does anything indexed under it.
+    fn moved_session(&mut self, index: usize) {
+        let session = &self.sessions.as_slice()[index];
+        self.session_by_id.insert(session.id, index);
+        if let Some(row) = self.session_by_client.get_mut(&session.client_id) {
+            *row = index;
+        }
+        if let Some(conn) = session.connection {
+            self.session_by_conn.insert(conn, index);
+        }
     }
 
     /// Whether any pending admission or subscription update depends on the
