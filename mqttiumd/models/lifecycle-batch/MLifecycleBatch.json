@@ -1,0 +1,162 @@
+{
+  "module": "MLifecycleBatch.tla",
+  "status": "specification",
+  "summary": "Session lifecycle operations of disjoint entities batched into one store group (stage 1 of the lifecycle head-of-line design; amends decision records 0069 and 0030), extending MSessionOpenBatch from opens to detachments, closes, Will ends and expiries. Design 'released' is the owner's global exclusion (a batch-safe open joins batch-safe opens only; every other operation alone); design 'batched' admits any operation whose client has no live flight and no fenced end, a fresh open only while the owner's sessions plus the fresh opens in flight leave room (an uncommitted expiry or close frees nothing), and an operation that may leave a fenced end only while the fenced ends plus the live ones fit their bound; live takeovers, destructive clean starts and expired replacements stay exclusive. The store decides a FIFO prefix of the lane in order inside one transaction; with faults members fail alone or together and answers are lost; the owner applies answers in any order, merges the route revision by its maximum and checks it against the revision held at submission. Both designs keep every safety invariant; each batched safeguard removed gives its counterexample. SpecProgress: with due expiries queued ahead of an unrelated open (the runtime's static priority), the released design and the batched design with an expiry budget equal to the lifecycle bound fail OpenServedWithin, the batched design with an expiry budget below the bound satisfies it.",
+  "issues": [
+    685
+  ],
+  "tests": [],
+  "counterexample_tests": [
+    {
+      "config": "MLifecycleBatch-mut-no-disjointness.cfg",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "test": "lifecycle_batch_admits_one_flight_per_client",
+      "scenario": "An operation of a client whose operation is live waits: two opens of one client, an open beside the expiry of the client's session, a close beside a detachment of the same session; an expiry of another detached session joins."
+    },
+    {
+      "config": "MLifecycleBatch-mut-expiry-counts-free.cfg",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "test": "lifecycle_batch_fresh_open_does_not_count_an_uncommitted_close_as_free",
+      "scenario": "Owner full (capacity 2), the close of one session in flight: a fresh open waits; once the close's answer is applied the open is admitted. Counterexample: close and open in one group, the store commits both, the owner applies the open's answer first and holds three sessions (CoreFault::ContradictoryOutcome in the code)."
+    },
+    {
+      "config": "MLifecycleBatch-mut-overwrite-revision.cfg",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "test": "lifecycle_batch_out_of_order_answers_keep_the_highest_route_revision",
+      "scenario": "A fresh open (route revision 0) and the close of another session (revision 1) committed in one group; the close's answer applied first, then the open's: the owner keeps revision 1."
+    },
+    {
+      "config": "MLifecycleBatch-mut-current-revision-check.cfg",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "test": "lifecycle_batch_an_earlier_revision_answered_after_a_later_one_is_no_contradiction",
+      "scenario": "The same group; the open's answer, carrying revision 0, applied after the close's (1): accepted, not CoreFault::ContradictoryOutcome."
+    },
+    {
+      "config": "MLifecycleBatch-mut-no-fenced-bound.cfg",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "test": "lifecycle_batch_fenced_ends_stay_within_their_bound",
+      "scenario": "Ends in flight count against the fenced-ends bound: with the table one short of the bound, only one end is admitted; a group of ends whose transaction rolls back, every member resolved fenced, leaves the table at its bound, not above."
+    },
+    {
+      "config": "MLifecycleBatch-progress-batched-full-budget.cfg",
+      "file": "mqttiumd/crates/mqttiumd/tests/limits_wire.rs",
+      "test": "session_expiry_with_the_session_store_full",
+      "scenario": "Stage 2: due expiries offered first and filling every lifecycle place keep an unrelated CONNECT out of the groups; stage 1 alone leaves it so."
+    },
+    {
+      "config": "MLifecycleBatch-progress-released.cfg",
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
+      "test": "an_unrelated_open_joins_the_groups_of_queued_expiries",
+      "scenario": "Due expiries queued, an unrelated fresh CONNECT: under the released exclusion it waits for every expiry; batched, its open commits within the first groups."
+    }
+  ],
+  "not_replayed": "Status specification: no implementation of the batched design exists yet; counterexample_tests names the deterministic test each counterexample will be replayed by, written with the code. The released configurations describe the code at the base of this model.",
+  "configs": [
+    {
+      "config": "MLifecycleBatch-safety-released.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "CapacityRespected",
+        "AtMostOneFlightPerClient",
+        "ExclusiveAlone",
+        "NoFlightBesideItsFencedEnd",
+        "OwnerStoreConsistentWhenIdle",
+        "KnowledgeMatchesDecision",
+        "NoUnexpectedBatchRefusal",
+        "RouteRevisionMonotonic",
+        "NoContradictoryOutcome",
+        "FencedEndsBounded",
+        "RouteQuiescence",
+        "NeverMixedLifecycleGroup"
+      ]
+    },
+    {
+      "config": "MLifecycleBatch-safety-batched.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "CapacityRespected",
+        "AtMostOneFlightPerClient",
+        "ExclusiveAlone",
+        "NoFlightBesideItsFencedEnd",
+        "OwnerStoreConsistentWhenIdle",
+        "KnowledgeMatchesDecision",
+        "NoUnexpectedBatchRefusal",
+        "RouteRevisionMonotonic",
+        "NoContradictoryOutcome",
+        "FencedEndsBounded",
+        "RouteQuiescence"
+      ]
+    },
+    {
+      "config": "MLifecycleBatch-reach-mixed-group.cfg",
+      "expect": "violation",
+      "invariant": "NeverMixedLifecycleGroup"
+    },
+    {
+      "config": "MLifecycleBatch-reach-followup-grouped.cfg",
+      "expect": "violation",
+      "invariant": "NeverFollowupGrouped"
+    },
+    {
+      "config": "MLifecycleBatch-reach-revisions-out-of-order.cfg",
+      "expect": "violation",
+      "invariant": "NeverRevisionsOutOfOrder"
+    },
+    {
+      "config": "MLifecycleBatch-mut-no-disjointness.cfg",
+      "expect": "violation",
+      "invariant": "AtMostOneFlightPerClient"
+    },
+    {
+      "config": "MLifecycleBatch-mut-expiry-counts-free.cfg",
+      "expect": "violation",
+      "invariant": "CapacityRespected"
+    },
+    {
+      "config": "MLifecycleBatch-mut-overwrite-revision.cfg",
+      "expect": "violation",
+      "invariant": "RouteRevisionMonotonic"
+    },
+    {
+      "config": "MLifecycleBatch-mut-current-revision-check.cfg",
+      "expect": "violation",
+      "invariant": "NoContradictoryOutcome"
+    },
+    {
+      "config": "MLifecycleBatch-mut-no-fenced-bound.cfg",
+      "expect": "violation",
+      "invariant": "FencedEndsBounded"
+    },
+    {
+      "config": "MLifecycleBatch-progress-released.cfg",
+      "expect": "violation",
+      "invariant": "OpenServedWithin"
+    },
+    {
+      "config": "MLifecycleBatch-progress-batched.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "CapacityRespected",
+        "AtMostOneFlightPerClient",
+        "ExclusiveAlone",
+        "NoFlightBesideItsFencedEnd",
+        "OwnerStoreConsistentWhenIdle",
+        "KnowledgeMatchesDecision",
+        "NoUnexpectedBatchRefusal",
+        "RouteRevisionMonotonic",
+        "NoContradictoryOutcome",
+        "FencedEndsBounded",
+        "RouteQuiescence",
+        "OpenServedWithin"
+      ]
+    },
+    {
+      "config": "MLifecycleBatch-progress-batched-full-budget.cfg",
+      "expect": "violation",
+      "invariant": "OpenServedWithin"
+    }
+  ]
+}
