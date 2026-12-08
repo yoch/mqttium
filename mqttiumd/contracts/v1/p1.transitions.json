@@ -2989,7 +2989,7 @@
         "P1-02"
       ],
       "mutations": [],
-      "justification": "S0 retires no identity space: collection is outside the profile, and the closing of an epoch at restart answers RejectedCertain. RetiredOutcomeUnavailable cannot be reported for an operation the slot still waits for."
+      "justification": "S0 retires no identity space: collection is outside the profile, and the closing of an epoch at restart answers RejectedCertain. RetiredOutcomeUnavailable cannot be reported for an operation the slot still waits for. This holds under S0 only, and the row is no product evidence beyond it (record 0074, as amended 8 December 2026): a product that collects receipts marks the operation consumed at its first fenced refusal, and a late RetiredOutcomeUnavailable after a collection, for a release that retains that refusal, is absorbed as inbound_qos2.release_pending.release_result.retained absorbs a repeated refusal; the original deadline stands."
     },
     {
       "id": "inbound_qos2.release_pending.release_result.stale",
