@@ -142,7 +142,7 @@ def broker_with(binary, out, pki, *, db=None, label="broker", pauses=(), policy=
         ready = child.ready()["details"]
         require(ready["profile"] == ("mtls-will-pubsub-v1" if pki else "tcp-will-pubsub-v1"),
                 "requested_security_profile_not_ready")
-        require(ready["sqlite_schema"] == (13 if pki else 12), "wrong_security_schema")
+        require(ready["sqlite_schema"] == (15 if pki else 14), "wrong_security_schema")
         return child
     except BaseException:
         child.cleanup()
@@ -153,7 +153,7 @@ def state(broker):
     with sqlite3.connect(broker.db.as_uri() + "?mode=ro", uri=True) as sql:
         counts = {table: sql.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                   for table in ("sessions", "routes", "wills", "retained", "obligations", "outbound", "payloads", "operations")}
-        if sql.execute("PRAGMA user_version").fetchone()[0] == 13:
+        if sql.execute("PRAGMA user_version").fetchone()[0] == 15:
             counts["owners"] = sql.execute(
                 "SELECT CAST(s.client_id AS TEXT), hex(s.id), o.principal FROM sessions s "
                 "JOIN security_session_owners o ON o.session=s.id ORDER BY s.client_id"
