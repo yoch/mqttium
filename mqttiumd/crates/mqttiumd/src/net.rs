@@ -4207,6 +4207,17 @@ impl Connection {
         self.core.progress_waiting.load(Ordering::Acquire)
     }
 
+    /// Records `at` as the instant the transport heard its last packet,
+    /// as a read does, and publishes nothing to the coordinator: an
+    /// acknowledgement read without credit and parked in the task
+    /// (`ConnCore::park_unpaid_ack`). Tests.
+    #[cfg(test)]
+    pub fn heard_at(&self, at: Instant) {
+        let since = u64::try_from(at.saturating_duration_since(epoch()).as_nanos())
+            .unwrap_or(u64::MAX - 1);
+        self.core.heard.store(since + 1, Ordering::Relaxed);
+    }
+
     /// When the transport received its last complete packet, whether or
     /// not the core has taken it. Keep Alive runs from this instant: what
     /// the peer sent counts when the broker hears it, and a packet the
