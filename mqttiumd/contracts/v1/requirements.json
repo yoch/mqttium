@@ -172,7 +172,7 @@
     {
       "decision": "0030",
       "path": "docs/decisions/0030-finite-session-expiry.md",
-      "sha256": "194d718ee596b2c07aa54508b0846cc5fb8e9f2b3ef5b66cd8495feb9270680a"
+      "sha256": "3c3bba6118f212f8c197f84e4bf90ec44462561051413a0e2747b98a4581f5d4"
     },
     {
       "decision": "0031",
@@ -348,6 +348,11 @@
       "decision": "0065",
       "path": "docs/decisions/0065-lot9-refusals-fairness-and-atomic-fanout.md",
       "sha256": "946b1753ba52a71ab8e7f08ffca19c1ab6903313c6d99798cde4f39782eefea7"
+    },
+    {
+      "decision": "0069",
+      "path": "docs/decisions/0069-concurrent-distinct-session-open-batching.md",
+      "sha256": "af7bb2d29f43021094bad1bcd78c779f6789d0b18304f80d176861b33052bdc6"
     },
     {
       "decision": "0070",

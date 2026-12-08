@@ -1,7 +1,10 @@
 # 0030 — Finite session expiry with a durable temporal anchor
 
 Status: **Accepted** (21 November 2026, by the repository owner). This extends
-0029.
+0029. Amended on 8 December 2026 by the repository owner (decision 0069,
+section 3): lifecycle operations are serialised per session and client
+identifier, not by a singleton owner flight; expired sessions are discarded in
+bounded batches.
 Message Expiry, Will, finite-session eviction and general migration are separate.
 
 ## Profile and authority
@@ -15,8 +18,10 @@ Malformed and duplicate properties keep their existing errors. See MQTT 5
 incarnation semantics.
 
 ClientID is reusable; SessionId, OperationId and attachment identities are not.
-OpenAt, Detach and Expire use the existing canonical lifecycle recipe and its
-singleton owner flight, durable receipt, unknown-result resolution and reserved
+OpenAt, Detach and Expire use the existing canonical lifecycle recipe, an owner
+flight serialised per session and client identifier (decision 0069, section 3:
+operations of disjoint sessions share the live flights and a store group),
+durable receipt, unknown-result resolution and reserved
 writer lane. Legacy Open/Close action tags0/1 retain their bytes; new tags2/3/4
 carry explicit logical nanoseconds. Finite policy is forbidden in legacy Open,
 which has no temporal authority. A repeated command keeps its exact recipe and
@@ -37,7 +42,8 @@ updates owner/cache state; unknown results retain the original operation.
 
 ## Reconnect versus expiry
 
-The serialized owner lifecycle transition is the decision order. Immediately
+The owner lifecycle transitions of one session and one client identifier are
+serialised, and that order is the decision order. Immediately
 before an unaccepted OpenAt is planned, the adapter reads admissible logical
 time; a capacity retry refreshes that time before any operation exists. Once
 submitted, recipe/time never change. The store applies this decision atomically:
@@ -51,6 +57,15 @@ A stale timer after resume, re-detach, takeover, replacement or ClientID reuse
 cannot close the current occurrence. Expire uses the same target-only atomic
 cleanup as explicit Close: cancellations are not successful deliveries, and
 payloads/obligations owed to other destinations survive producer or target loss.
+
+Logical non-resumption is exact: an OpenAt at or after the deadline retires the
+expired incarnation in the store, whether or not its Expire has run. The
+physical discard is asynchronous and bounded: the runtime queues and takes at
+most 16 due expiries per pass, and at most 12 ends share the 16 live flights
+(the others are kept for opens), so `N` sessions expiring together are
+discarded in about `ceil(N / 12)` group commits, beside the opens and route
+admissions that arrive meanwhile. A fresh CONNECT on a store full with nothing
+due is refused at once with 0x97.
 
 ## Time outside the pure core
 
@@ -106,8 +121,8 @@ The physical512 control reserve remains unchanged. Resolution and checkpoint
 allocate no receipt; collection keeps its existing bounded maintenance lane.
 Known certain Detach/Expire failure stops observably instead of silently losing
 the continuation; it does not claim that the requested transition committed.
-A singleton lifecycle flight and at most one checkpoint leave control-lane
-capacity for receipt maintenance. No timer directly releases owner credits.
+At most `MAX_CONCURRENT_SESSION_OPENS` lifecycle flights and at most one
+checkpoint leave control-lane capacity for receipt maintenance. No timer directly releases owner credits.
 
 SQLite schema6 adds detachment columns and one clock table. Versions1..5 and
 future formats are refused before write-affecting pragmas, with no implicit

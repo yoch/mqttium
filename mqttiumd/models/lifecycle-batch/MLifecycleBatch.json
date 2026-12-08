@@ -1,80 +1,84 @@
 {
   "module": "MLifecycleBatch.tla",
-  "status": "specification",
+  "status": "refinement",
   "summary": "Session lifecycle operations of disjoint entities batched into one store group (stage 1 of the lifecycle head-of-line design; amends decision records 0069 and 0030), extending MSessionOpenBatch from opens to detachments, closes, Will ends and expiries. Design 'released' is the owner's global exclusion (a batch-safe open joins batch-safe opens only; every other operation alone); design 'batched' admits any operation whose client has no live flight and no fenced end, a fresh open only while the owner's sessions plus the fresh opens in flight leave room (an uncommitted expiry or close frees nothing), and an operation that may leave a fenced end only while the fenced ends plus the live ones fit their bound; live takeovers, destructive clean starts and expired replacements stay exclusive. The store decides a FIFO prefix of the lane in order inside one transaction; with faults members fail alone or together and answers are lost; the owner applies answers in any order, merges the route revision by its maximum and checks it against the revision held at submission. Both designs keep every safety invariant; each batched safeguard removed gives its counterexample. SpecProgress, with a held PUBLISH and a waiting open: with due expiries queued ahead of an unrelated open (the runtime's static priority), the released design and the batched design with an expiry budget equal to the lifecycle bound fail OpenServedWithin, the batched design with an expiry budget below the bound satisfies it. A held publication is admitted within MaxConcurrent group commits in the released design (the lifecycle empties after each operation and the deferred packet is retried first) and starves in the batched design (the lifecycle is refilled before it empties), whatever the expiry budget. The smallest rule found that keeps both properties is a drain barrier (while a route admission waits, nothing joins a live lifecycle) together with places reserved for opens (other operations take at most MaxConcurrent - OpenReserve); either alone fails one of the two properties, and a barrier on a waiting open instead of the reserve delays the open past the bound. An owed read of the Will inventory, which also needs an empty lifecycle, starves the same way without the barrier and is read within MaxConcurrent group commits with it, when the read is asked as soon as an answer empties the lifecycle.",
   "issues": [
     685
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs"
+  ],
   "counterexample_tests": [
     {
       "config": "MLifecycleBatch-mut-no-disjointness.cfg",
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
       "test": "lifecycle_batch_admits_one_flight_per_client",
       "scenario": "An operation of a client whose operation is live waits: two opens of one client, an open beside the expiry of the client's session, a close beside a detachment of the same session; an expiry of another detached session joins."
     },
     {
       "config": "MLifecycleBatch-mut-expiry-counts-free.cfg",
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
       "test": "lifecycle_batch_fresh_open_does_not_count_an_uncommitted_close_as_free",
       "scenario": "Owner full (capacity 2), the close of one session in flight: a fresh open waits; once the close's answer is applied the open is admitted. Counterexample: close and open in one group, the store commits both, the owner applies the open's answer first and holds three sessions (CoreFault::ContradictoryOutcome in the code)."
     },
     {
       "config": "MLifecycleBatch-mut-overwrite-revision.cfg",
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
       "test": "lifecycle_batch_out_of_order_answers_keep_the_highest_route_revision",
       "scenario": "A fresh open (route revision 0) and the close of another session (revision 1) committed in one group; the close's answer applied first, then the open's: the owner keeps revision 1."
     },
     {
       "config": "MLifecycleBatch-mut-current-revision-check.cfg",
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
       "test": "lifecycle_batch_an_earlier_revision_answered_after_a_later_one_is_no_contradiction",
       "scenario": "The same group; the open's answer, carrying revision 0, applied after the close's (1): accepted, not CoreFault::ContradictoryOutcome."
     },
     {
       "config": "MLifecycleBatch-mut-no-fenced-bound.cfg",
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
       "test": "lifecycle_batch_fenced_ends_stay_within_their_bound",
       "scenario": "Ends in flight count against the fenced-ends bound: with the table one short of the bound, only one end is admitted; a group of ends whose transaction rolls back, every member resolved fenced, leaves the table at its bound, not above."
     },
     {
       "config": "MLifecycleBatch-progress-released.cfg",
-      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
       "test": "an_unrelated_open_joins_the_groups_of_queued_expiries",
       "scenario": "Due expiries queued, an unrelated fresh CONNECT: under the released exclusion it waits for every expiry; with the rule it is admitted beside the expiries of the first group."
     },
     {
       "config": "MLifecycleBatch-progress-batched-full-budget.cfg",
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
       "test": "lifecycle_batch_leaves_places_to_opens",
       "scenario": "As many expiries offered as there are places: without the reserve they take all of them and the open waits; with it the open is admitted beside them."
     },
     {
       "config": "MLifecycleBatch-progress-batched-barrier-without-reserve.cfg",
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
       "test": "lifecycle_batch_leaves_places_to_opens",
       "scenario": "The same with the barrier alone."
     },
     {
       "config": "MLifecycleBatch-progress-batched-publication-starved.cfg",
-      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
       "test": "a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains",
       "scenario": "A PUBLISH held by a live lifecycle while expiries are queued: without the barrier the lifecycle is refilled before it empties and the PUBLISH waits for the whole expiry; with it the lifecycle drains and the PUBLISH is admitted before the next expiry."
     },
     {
       "config": "MLifecycleBatch-progress-batched-reserve-without-barrier.cfg",
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
       "test": "lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle",
       "scenario": "With the barrier raised, no operation joins a live lifecycle (an expiry, a detachment, an open wait); the lifecycle empty, one is admitted."
     },
     {
       "config": "MLifecycleBatch-progress-batched-will-starved.cfg",
-      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
-      "test": "a_will_owed_during_a_mass_expiry_is_discovered_once_the_lifecycle_drains",
-      "scenario": "A read of the Will inventory owed while expiries are queued: without the barrier the lifecycle never empties and the read waits for the whole expiry; with it, and the read asked as soon as the lifecycle is empty, it starts within the groups live when it became owed."
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
+      "test": "lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle",
+      "scenario": "The runtime raises the drain barrier while a read of the Will inventory is owed (Owner::will_discovery_owed) and asks for the read as soon as an answer empties the lifecycle; the core test replays the barrier. No runtime test owes a Will read during a mass expiry."
     }
   ],
-  "not_replayed": "Status specification: no implementation of the batched design exists yet; counterexample_tests names the deterministic test each counterexample will be replayed by, written with the code. The released configurations describe the code at the base of this model.",
+  "not_replayed": "Each safety mutant's counterexample is replayed by a deterministic core test (owner/sessions/lifecycle_batch.rs) on the real owner; the reachability witnesses by the same tests and by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives (an end of one session beside the resume of another). The progress counterexamples are replayed by the runtime tests of runtime_tests/lifecycle_batch.rs on the real coordinator and writer, one thread: an unrelated open joins the first group of queued expiries, and a PUBLISH held by a live lifecycle is admitted before the rest of the expiry. The starvation itself (the lifecycle refilled before it empties) is the model's adversarial schedule: whether the released runtime order reaches it was not shown, and those tests fail on the released code because it batches nothing, not because it starves. limits_wire::session_expiry_with_the_session_store_full (ignored as a finding) also needs the input lanes of stage 2. The Will read is replayed through the barrier only (no runtime test owes a Will read during a mass expiry). Faults inside a mixed group (a member failing alone, the whole group rolling back) are replayed for opens by the session-open-batch tests only.",
   "configs": [
     {
       "config": "MLifecycleBatch-safety-released.cfg",
@@ -241,6 +245,52 @@
         "PublicationServedWithin",
         "WillDiscoveredWithin"
       ]
+    }
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
+      "test": "lifecycle_batch_admits_one_flight_per_client"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
+      "test": "lifecycle_batch_fresh_open_does_not_count_an_uncommitted_close_as_free"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
+      "test": "lifecycle_batch_out_of_order_answers_keep_the_highest_route_revision"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
+      "test": "lifecycle_batch_an_earlier_revision_answered_after_a_later_one_is_no_contradiction"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
+      "test": "lifecycle_batch_fenced_ends_stay_within_their_bound"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
+      "test": "an_unrelated_open_joins_the_groups_of_queued_expiries"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
+      "test": "lifecycle_batch_leaves_places_to_opens"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
+      "test": "a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
+      "test": "lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
+      "test": "an_open_closed_in_flight_has_its_close_follow_up_batched_beside_other_operations"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "test": "concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives"
     }
   ]
 }
