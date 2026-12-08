@@ -616,6 +616,10 @@ impl Task {
             return Err("tls_authentication_receipt");
         }
         self.machine.phase = Phase::Active;
+        // Handshake reads ignore the read debt: the last of them may have
+        // taken application records after an earlier one saw EAGAIN, and no
+        // edge will report them. The first active turn owes a read.
+        self.machine.read_owed = true;
         // Application data may already be decrypted: the next turn reads it.
         Ok(Turn {
             progress: true,
@@ -1081,10 +1085,11 @@ impl Task {
         }
         progress |= self.input_turn(scratch)?;
         // Nothing a follow-up turn could act on without an event: the read
-        // debt is paid (EAGAIN or a short rest, so the TLS state holds no
-        // plaintext), no frame or control record is pending, no lane is
+        // debt is paid (EAGAIN or a short rest), the TLS state holds no
+        // plaintext (`wants_read`, checked whatever ended the turn), no frame or control record is pending, no lane is
         // stalled, no packet is partial and the lane has no frame queued.
         let mut settled = !self.machine.read_owed
+            && self.state.wants_read()
             && !self.machine.eof
             && self.machine.output.is_none()
             && self.machine.control_pending.is_none()
