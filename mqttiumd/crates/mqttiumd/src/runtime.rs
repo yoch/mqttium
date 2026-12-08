@@ -2076,6 +2076,31 @@ impl Runtime<'_> {
         if let Some(runnable) = self.pass_runnable(idle, accepts_drained) {
             return PassEnd::Again(runnable);
         }
+        let until = self.wait_end(now);
+        match self.remainder() {
+            Some(blocked) => PassEnd::WaitFor(blocked, until),
+            None => PassEnd::WaitUntil(until),
+        }
+    }
+
+    /// `after_pass` for the served loop, which then waits: what is
+    /// runnable is decided once, and a pass that waits first settles the
+    /// earliest connection deadline (`settle_wait`). Its wait carries no
+    /// remainder: only the tests of the decision name one (`after_pass`),
+    /// and a wait for a resource and a wait for nothing both end at the
+    /// same signal or instant.
+    pub(super) fn end_pass(&mut self, idle: bool, accepts_drained: bool, now: Instant) -> PassEnd {
+        if let Some(runnable) = self.pass_runnable(idle, accepts_drained) {
+            return PassEnd::Again(runnable);
+        }
+        self.settle_wait(now);
+        PassEnd::WaitUntil(self.wait_end(now))
+    }
+
+    /// The bound of the wait after a pass at `now` that leaves nothing
+    /// runnable (`after_pass`), with its oracles in a test build.
+    #[inline]
+    fn wait_end(&self, now: Instant) -> Option<Instant> {
         #[cfg(test)]
         self.check_peer_deadlines(now);
         #[cfg(test)]
@@ -2092,10 +2117,7 @@ impl Runtime<'_> {
             };
             WAIT_BOUNDS.with(|bounds| *bounds.borrow_mut().entry(bound).or_default() += 1);
         }
-        match self.remainder() {
-            Some(blocked) => PassEnd::WaitFor(blocked, until),
-            None => PassEnd::WaitUntil(until),
-        }
+        until
     }
 
     /// What ends a pass in another pass at once (`after_pass`), decided

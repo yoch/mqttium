@@ -1598,10 +1598,17 @@ pub(super) fn run_inner_with(
                 #[cfg(test)]
                 census_pass(!idle);
                 if !(held && !runtime.accept_waits_for_close_credit()) {
-                    if runtime.pass_runnable(idle, accepts_drained).is_none() {
-                        runtime.settle_wait(now);
+                    // A signal raised during the pass would end the wait at
+                    // once (`Wake::wait_until` consumes it first): the next
+                    // pass follows without the wait's decision and bound.
+                    if runtime.wake.take_pending() {
+                        #[cfg(test)]
+                        if runtime.pass_runnable(idle, accepts_drained).is_none() {
+                            census_woke(Some(true), true, None, Instant::now());
+                        }
+                        continue;
                     }
-                    let end = runtime.after_pass(idle, accepts_drained, now);
+                    let end = runtime.end_pass(idle, accepts_drained, now);
                     #[cfg(test)]
                     if let Some(until) = end.wait_until() {
                         census_bound(&runtime, until);
