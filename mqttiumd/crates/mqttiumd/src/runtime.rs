@@ -519,6 +519,11 @@ struct PeerCold {
     /// Set once `uncorrelated_complete_seen >= closing_write_seq` while
     /// `closing.is_some()`, persisting retirement across TLS deferral passes.
     closing_flushed: bool,
+    /// The peer ended its input while frames queued before were unwritten
+    /// (`output_owed_past_input_end`): `closing_flushed` also waits for
+    /// every frame of the connection up to this effect (`None`: no
+    /// correlated frame was owed).
+    input_end_flush: Option<Option<EffectId>>,
     deferred_publish: Option<DeferredPublish>,
     /// The packets read past `deferred_publish`, in their order, with their
     /// bytes counted.
@@ -556,6 +561,7 @@ impl PeerCold {
             && self.closing.is_none()
             && self.uncorrelated_complete_seen == 0
             && !self.closing_flushed
+            && self.input_end_flush.is_none()
             && self.deferred_publish.is_none()
             && self.behind.is_empty()
             && self.blocked_output.is_none()
@@ -7893,6 +7899,67 @@ impl Runtime<'_> {
         }
     }
 
+    /// The peer ended its input (`code`), its transport still writes, and
+    /// no closing reply is owed: frames the core queued for the connection
+    /// before (a PINGRESP, an acknowledgement, a publication) keep it open
+    /// until they are written, or the closing fallback, as a closing
+    /// connection. Frames queued later are not waited for. The session's
+    /// fate is the one the end decides: the close is observed now and
+    /// records `code`.
+    fn output_owed_past_input_end(
+        &mut self,
+        generation: ConnectionGeneration,
+        code: &'static str,
+    ) -> Result<bool, Failure> {
+        let Some(peer) = self.peers.get(&generation) else {
+            return Ok(false);
+        };
+        if peer.retire_code().is_some() || peer.closing().is_some() {
+            return Ok(false);
+        }
+        let last = self
+            .frames
+            .iter()
+            .filter(|(_, frame)| frame.connection.generation == generation)
+            .map(|(id, _)| id)
+            .max();
+        let seen = peer
+            .cold
+            .as_deref()
+            .map_or(0, |cold| cold.uncorrelated_complete_seen);
+        if last.is_none() && peer.io.uncorrelated_complete_enqueued() <= seen {
+            return Ok(false);
+        }
+        let observed = self.session_now()?;
+        let peer = self.peers.get_mut(&generation).expect("checked peer");
+        peer.set_closing((code, crate::mono::now()));
+        let cold = peer.cold_mut();
+        cold.input_end_flush = Some(last);
+        cold.close_observed_at.get_or_insert(observed);
+        self.pending_peers.insert(generation);
+        Ok(true)
+    }
+
+    /// The code of the close of a connection whose peer ended its input
+    /// once what was owed then is written (`output_owed_past_input_end`).
+    fn input_end_flushed(&self, generation: ConnectionGeneration) -> Option<&'static str> {
+        let cold = self.peers.get(&generation)?.cold.as_deref()?;
+        let last = cold.input_end_flush?;
+        let (code, _) = cold.closing?;
+        if cold.closing_flushed || cold.uncorrelated_complete_seen < cold.closing_write_seq {
+            return None;
+        }
+        if let Some(last) = last
+            && self
+                .frames
+                .iter()
+                .any(|(id, frame)| frame.connection.generation == generation && id <= last)
+        {
+            return None;
+        }
+        Some(code)
+    }
+
     /// A fixed header the transport refused: the transport reads no
     /// further packet. An MQTT 5 client that holds its CONNACK is told why
     /// before the close. A refused first header names no protocol version
@@ -8878,7 +8945,9 @@ impl Runtime<'_> {
                                             break;
                                         }
                                         self.drain_inputs()?;
-                                        if !self.reply_owed_past_input_end(generation, code) {
+                                        if !self.reply_owed_past_input_end(generation, code)
+                                            && !self.output_owed_past_input_end(generation, code)?
+                                        {
                                             self.close(generation, code)?;
                                         }
                                         stopped_early = true;
@@ -9148,7 +9217,9 @@ impl Runtime<'_> {
                                         break;
                                     }
                                     self.drain_inputs()?;
-                                    if !self.reply_owed_past_input_end(generation, code) {
+                                    if !self.reply_owed_past_input_end(generation, code)
+                                        && !self.output_owed_past_input_end(generation, code)?
+                                    {
                                         self.close(generation, code)?;
                                     }
                                     break;
@@ -9229,7 +9300,8 @@ impl Runtime<'_> {
                         self.drain_inputs()?;
                         if ended_open
                             && write_close.is_none()
-                            && self.reply_owed_past_input_end(generation, code)
+                            && (self.reply_owed_past_input_end(generation, code)
+                                || self.output_owed_past_input_end(generation, code)?)
                         {
                             continue;
                         }
@@ -9670,6 +9742,7 @@ impl Runtime<'_> {
                             cold.uncorrelated_complete_seen =
                                 cold.uncorrelated_complete_seen.saturating_add(1);
                             if let Some((code, _)) = cold.closing
+                                && cold.input_end_flush.is_none()
                                 && cold.uncorrelated_complete_seen >= cold.closing_write_seq
                             {
                                 cold.closing_flushed = true;
@@ -9699,6 +9772,18 @@ impl Runtime<'_> {
                         }
                     }
                 }
+            }
+            if tls_close.is_none()
+                && let Some(code) = self.input_end_flushed(generation)
+            {
+                if let Some(cold) = self
+                    .peers
+                    .get_mut(&generation)
+                    .and_then(|peer| peer.cold.as_deref_mut())
+                {
+                    cold.closing_flushed = true;
+                }
+                tls_close = Some(code);
             }
             if !broke_early && status == net::DrainStatus::Disconnected {
                 if tls {
