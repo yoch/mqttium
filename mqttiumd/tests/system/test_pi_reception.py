@@ -112,18 +112,18 @@ print('mqttiumd features=' if sys.argv[1]=='tree' else 'cargo-test-stub')
     def test_receipt_registration_alone_does_not_prove_active_collection(self):
         evidence, final = self.long_evidence((0, 0, 0, 0))
         with self.assertRaises(ReceiptFailure) as raised:
-            verify_normal_bounds(evidence, final)
+            verify_normal_bounds(evidence, final, 8192)
         self.assertEqual(raised.exception.code, 'receipt_collection_not_observed')
 
     def test_changed_receipt_quota_cannot_be_hidden_in_long_summary(self):
         evidence, final = self.long_evidence(limit=16384)
         with self.assertRaises(ReceiptFailure) as raised:
-            verify_normal_bounds(evidence, final)
+            verify_normal_bounds(evidence, final, 8192)
         self.assertEqual(raised.exception.code, 'receipt_limit_changed')
 
     def test_multiple_real_floor_advances_and_unchanged_quota_are_received(self):
         evidence, final = self.long_evidence()
-        verify_normal_bounds(evidence, final)
+        verify_normal_bounds(evidence, final, 8192)
 
     def test_product_cursor_starts_at_the_real_sequence_one(self):
         with tempfile.TemporaryDirectory() as directory:

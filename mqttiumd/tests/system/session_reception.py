@@ -78,6 +78,21 @@ class EventCursor:
             self.recent.append(event)
 
 
+def announced(broker) -> dict:
+    """The quotas this broker announced in its ready event, read once.
+
+    Decision 0051 (09632cd0) raised them from the historical 128 sessions and
+    8192 receipt slots; the persisted quotas must still equal the announced
+    ones throughout a run.
+    """
+    details = getattr(broker, 'session_announced', None)
+    if details is None:
+        ready = [event for event in broker.events() if event['kind'] == 'ready']
+        require(len(ready) == 1, 'session_ready_not_unique')
+        details = broker.session_announced = ready[0]['details']
+    return details
+
+
 def session_snapshot(broker):
     """Independent read-only SQL, bounded before materializing session values."""
     for _ in range(8):
@@ -91,8 +106,10 @@ def session_snapshot(broker):
     sample['sessions'] = rows
     sample['active_sessions'] = states.get(1, 0)
     sample['terminal_sessions'] = states.get(2, 0)
-    require(int(sample['metadata']['max_sessions'], 16) == MAX_SESSIONS, 'session_quota_changed')
-    require(int(sample['metadata']['limit_receipt_slots'], 16) == 8192, 'session_receipt_quota_changed')
+    quotas = announced(broker)
+    require(int(sample['metadata']['max_sessions'], 16) == quotas['max_sessions'], 'session_quota_changed')
+    require(int(sample['metadata']['limit_receipt_slots'], 16) == quotas['receipt_slots'],
+            'session_receipt_quota_changed')
     return sample
 
 
@@ -105,7 +122,8 @@ def _session_rows(broker):
         require(set(states) <= {1, 2}, 'session_state_invalid')
         oversized = db.execute('SELECT count(*) FROM sessions WHERE length(client_id)>1024').fetchone()[0]
         require(not oversized, 'session_client_field_budget')
-        require(sum(states.values()) <= 2 * MAX_SESSIONS, 'session_inspection_row_budget')
+        require(sum(states.values()) <= 2 * announced(broker)['max_sessions'],
+                'session_inspection_row_budget')
         columns = [row[1] for row in db.execute('PRAGMA table_info(sessions)')]
         rows = []
         for values in db.execute('SELECT * FROM sessions ORDER BY id LIMIT 257'):
