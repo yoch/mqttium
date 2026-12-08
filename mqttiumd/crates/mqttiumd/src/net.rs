@@ -7216,9 +7216,8 @@ mod tests {
         let receipts: Vec<_> = written
             .iter()
             .filter(|receipt| match receipt {
-                Written::Complete { correlation: c, .. } | Written::Failed { correlation: c, .. } => {
-                    *c == correlation(1)
-                }
+                Written::Complete { correlation: c, .. }
+                | Written::Failed { correlation: c, .. } => *c == correlation(1),
                 _ => false,
             })
             .collect();

@@ -469,7 +469,10 @@ fn the_peers_end_held_behind_a_full_lane_wakes_the_core() {
     std::thread::sleep(Duration::from_millis(50));
     task.readable(true);
     run(&mut task, 8).unwrap();
-    assert!(connection.input_ended(), "set-up: the task never met the end");
+    assert!(
+        connection.input_ended(),
+        "set-up: the task never met the end"
+    );
     assert!(
         task.stalled.as_ref().is_some_and(|st| !st.held.is_empty()),
         "set-up: the end did not wait behind the full lane"
