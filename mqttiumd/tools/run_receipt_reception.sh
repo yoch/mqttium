@@ -93,7 +93,10 @@ done
 
 # The two identity mutations are separate builds in the same risk group. Each
 # changes one existing boolean site and must fail for the intended invariant.
-for receipt_mutation in unknown-hole no-closure old-publication old-payload double-credit; do
+# Decision 0044: the unknown-hole control is read through C-pressure, which is
+# frozen; the control is recorded as not exercised and not built.
+receipt_run unknown-hole "$receipt_out/binaries/mqttiumd-hooks" --build-mode test-hooks --case C-pressure
+for receipt_mutation in no-closure old-publication old-payload double-credit; do
     receipt_worktree="$receipt_scratch/$receipt_mutation"
     git -C "$receipt_repo" worktree add --detach -- "$receipt_worktree" "$receipt_sha" >"$receipt_out/$receipt_mutation-worktree.log" 2>&1
     "$receipt_python" - "$receipt_worktree/mqttiumd/crates" "$receipt_mutation" <<'PY'
@@ -170,14 +173,14 @@ expected_failures = {'unknown-hole': 'closure_crossed_unknown',
                      'old-publication': 'retired_publication_reused',
                      'old-payload': 'retired_payload_reused',
                      'double-credit': 'receipt_credit_double_returned'}
-# Decision 0044: the two normal cases are sized by the 8192-slot quota and are
-# frozen, named and not played; they can never count as a pass.
-frozen = ('normal-ceiling', 'normal-live')
+# Decision 0044: the cases sized by the 8192-slot quota or the 512-slot data
+# window are frozen, named and not played; they can never count as a pass.
+frozen = ('normal-ceiling', 'normal-live', 'hooks-C-pressure', 'unknown-hole')
 for name, result in receipts.items():
-    wanted = 'FAIL' if name in expected_failures else 'NOT_EXERCISED' if name in frozen else 'PASS'
+    wanted = 'NOT_EXERCISED' if name in frozen else 'FAIL' if name in expected_failures else 'PASS'
     if result['status'] != wanted or result['source_head'] != sys.argv[2]:
         raise SystemExit('receipt or source did not match the tested source')
-    if name in expected_failures and result.get('failure', {}).get('code') != expected_failures[name]:
+    if name in expected_failures and name not in frozen and result.get('failure', {}).get('code') != expected_failures[name]:
         raise SystemExit('mutation reason changed')
     binary = result['binary']
     if hashlib.sha256(Path(binary['path']).read_bytes()).hexdigest() != binary['sha256']:
