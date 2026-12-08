@@ -244,8 +244,6 @@ impl SessionDeadlines {
         self.page
     }
 
-    /// What the boot-time timer is owed now.
-    #[inline]
     /// Whether `settle` and `fallback_changed` have nothing to do: no
     /// deadline or page expiry owed, no timer ever opened and no fallback
     /// reported (what `settle` returns at first in that state, and what
@@ -258,6 +256,8 @@ impl SessionDeadlines {
             && self.reported.is_none()
     }
 
+    /// What the boot-time timer is owed now.
+    #[inline]
     fn owed(&self) -> Owed {
         (self.earliest(), self.page)
     }

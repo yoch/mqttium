@@ -388,9 +388,10 @@ impl Wake {
                 wake_record("Check", serde_json::json!({ "pending": false })).sync(held.clone())
             });
             // No clock reading for a wait that only a signal ends.
-            let remaining = until.map_or(Duration::MAX, |until| {
-                until.saturating_duration_since(Instant::now())
-            });
+            let remaining = match until {
+                None => Duration::MAX,
+                Some(_) => wait_left(until, Instant::now()),
+            };
             if remaining.is_zero() {
                 #[cfg(feature = "model-trace")]
                 crate::model_trace::emit_in("wake", || {
@@ -815,7 +816,8 @@ impl<T> Drop for LaneReceiver<T> {
 }
 
 impl<T> LaneReceiver<T> {
-    /// Whether the lane holds an item now. Nothing is taken.
+    /// Whether the lane holds an item now. Nothing is taken (tests).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn has_items(&self) -> bool {
         self.shared.has_items.load(LaneOrdering::Acquire)

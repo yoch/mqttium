@@ -172,7 +172,9 @@ pub(crate) enum PassEnd {
     Again(Runnable),
     /// Every input left waits for a resource whose release signals the
     /// coordinator's `Wake`, the first named; the wait ends at a signal or
-    /// at the instant, if any.
+    /// at the instant, if any. Named only by the tests of the decision
+    /// (`after_pass`): the served loop's wait ends the same way.
+    #[cfg(test)]
     WaitFor(Blocked, Option<Instant>),
     /// Nothing is left: the wait ends at a signal or at the instant.
     WaitUntil(Option<Instant>),
@@ -194,7 +196,9 @@ impl PassEnd {
     pub(crate) fn wait_until(self) -> Option<Option<Instant>> {
         match self {
             Self::Again(_) => None,
-            Self::WaitFor(_, until) | Self::WaitUntil(until) => Some(until),
+            #[cfg(test)]
+            Self::WaitFor(_, until) => Some(until),
+            Self::WaitUntil(until) => Some(until),
         }
     }
 }
@@ -210,7 +214,8 @@ pub(crate) enum Runnable {
     Untried,
 }
 
-/// What the work a waiting pass left waits for, the first found.
+/// What the work a waiting pass left waits for, the first found (tests).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Blocked {
     /// The core refused an input for this resource.
@@ -2074,6 +2079,7 @@ impl Runtime<'_> {
     /// deadline bounds both, and so does the tick or the boot-time timer's
     /// fallback (`tick_bound`). `idle`: the pass
     /// made no progress; `now` is its clock reading.
+    #[cfg(test)]
     pub(super) fn after_pass(&self, idle: bool, accepts_drained: bool, now: Instant) -> PassEnd {
         if let Some(runnable) = self.pass_runnable(idle, accepts_drained) {
             return PassEnd::Again(runnable);
@@ -2157,6 +2163,7 @@ impl Runtime<'_> {
     }
 
     /// Every input of the core's lanes, tried or not.
+    #[cfg(test)]
     fn queued_inputs(&self) -> usize {
         self.inputs.total()
             + self.ack_inputs.len()
@@ -2695,6 +2702,7 @@ impl Runtime<'_> {
 
     /// The first kind of work a pass left, whatever the test overrides of
     /// `settled` say: `None` when nothing is left.
+    #[cfg(test)]
     fn remainder(&self) -> Option<Blocked> {
         let queued = self.queued_inputs();
         if let Some(resource) = self.last_refusal

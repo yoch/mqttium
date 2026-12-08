@@ -2806,7 +2806,9 @@ impl StoreHandle<'_> {
         }
     }
 
-    /// Whether a reply of the store is readable now in the writer's lanes.
+    /// Whether a reply of the store is readable now in the writer's lanes
+    /// (tests).
+    #[cfg(test)]
     pub(crate) fn replies_queued(&self) -> bool {
         match self {
             Self::Threaded(writer) => {
