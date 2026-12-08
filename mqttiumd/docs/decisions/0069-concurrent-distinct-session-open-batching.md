@@ -1,6 +1,6 @@
 # 0069 — Concurrent distinct-client session open batching
 
-Status: **Proposed** (27 November 2026). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`).
+Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
 
 ## Context
 
@@ -35,7 +35,9 @@ opening throughput was capped at one client per `fsync` round-trip.
      - for fresh creations (`known.is_none()`),
        `sessions.len() + pending_fresh < sessions.capacity()` so the batch
        cannot overcommit session capacity.
-   - All exclusive transitions (`Close`, `Detach`, `Expire`, `EndWill`, live
+   - Superseded by section 3 for every operation but live takeovers,
+     destructive clean starts and expired replacements: all exclusive
+     transitions (`Close`, `Detach`, `Expire`, `EndWill`, live
      connection takeovers, destructive `clean_start`, expired replacements,
      and non-Will `OnDisconnect` opens) wait until `lifecycle.is_empty()` and
      block any concurrent open until they finish.
@@ -58,6 +60,73 @@ opening throughput was capped at one client per `fsync` round-trip.
      preserving stale-replay fencing across epochs and past batches without
      unbounded memory growth.
 
+3. **Lifecycle operations of disjoint entities (amendment of 8 December
+   2026)**. Section 1's exclusion of every operation other than a batch-safe
+   open is replaced. Expiries, detachments, closes, Will ends and session
+   opens were applied one at a time for the whole broker, so a CONNECT
+   starved behind a mass expiry or a burst of disconnections while the
+   store already grouped any lifecycle commands (`SqliteStore::apply_group`,
+   a savepoint per member).
+   - **Admission** (`Owner::lifecycle_admits`). Any operation joins an idle
+     lifecycle. Otherwise an operation joins the live flights when: neither
+     it nor a live flight is exclusive (a live takeover, a destructive clean
+     start, an expired replacement); fewer than
+     `MAX_CONCURRENT_SESSION_OPENS` flights are live; no live flight shares
+     its client identifier, its session or its connection (an expiry has
+     no connection: its placeholder generation is never compared); no
+     fenced end of its session waits; a fresh open fits the sessions held
+     plus the fresh opens in flight, an uncommitted expiry or close freeing
+     nothing (alone, a fresh open at capacity is still admitted and the
+     store refuses it with 0x97); an operation that may leave a fenced end
+     (an end, an open with expiry on disconnect without a Will, an
+     exclusive open, whose close follow-ups take their place without a new
+     admission) is admitted only while the fenced ends plus the live ones
+     that may leave one stay below the bound of the fenced ends
+     (`MAX_CONCURRENT_SESSION_OPENS`). The transport-closed and
+     fenced-end reissue planners admit as the others do.
+   - **Route revision**. The owner merges the route revision of an applied
+     answer by its maximum, and checks the revision an answer carries
+     against the revision it held when the operation was submitted
+     (`Flight::submitted_revision`): one open beside one close in a group
+     is enough for the open's answer, carrying the revision before the
+     close, to be applied after the close's.
+   - **Progress** (the rule chosen from the model). The drain barrier: while
+     a PUBLISH, SUBSCRIBE or UNSUBSCRIBE deferred by the adapter may wait for
+     the lifecycle to empty (`Owner::set_lifecycle_barrier`, raised by the
+     runtime for any such deferred packet), or a read of the Will inventory
+     is owed, nothing joins a live lifecycle; the read is asked for as soon
+     as an answer empties the lifecycle. The places kept for opens:
+     detachments, closes, Will ends and expiries take at most
+     `MAX_CONCURRENT_SESSION_OPENS - LIFECYCLE_OPEN_RESERVE` = 12 of the 16
+     places. The runtime queues and takes 16 due expiries per pass
+     (`SESSION_EXPIRY_PER_TURN`).
+   - **Baseline**. With one operation at a time a held PUBLISH waits for at
+     most the operation in flight: every store answer makes the runtime
+     retry its deferred packets first, with the lifecycle empty. This was
+     read from the code (`owner.rs`, the PUBLISH admission;
+     `runtime.rs`, the retry after a store result) and reproduced by the
+     model; it was not measured. The barrier's floor is that behaviour:
+     while a packet waits, the lifecycle forms groups of one operation.
+   - **Cost**. At most 12 expiries per group commit: 4 095 simultaneous
+     expiries take 342 group commits (256 at 16, 4 095 one at a time). A
+     packet deferred for another reason than the lifecycle also raises the
+     barrier.
+   - **Where the code differed from the design note** (the code decided):
+     (a) the plain overwrite of the route revision could not regress
+     silently: the answer's check against the owner's current revision made
+     an earlier revision applied after a later one a fatal
+     `ContradictoryOutcome`; both the merge and the check changed. (b) No
+     separate bound of the fenced ends existed: their bound is
+     `MAX_CONCURRENT_SESSION_OPENS` (`fenced_ends_full`), kept. (c) The
+     runtime's record of completions within a batch
+     (`batch_session_changes`) already covers every live lifecycle
+     operation, not opens only: unchanged. (d) An expiry carries the
+     placeholder connection 0: a comparison of connections would have made
+     every two expiries collide. (e) The transport-closed and fenced-end
+     reissue planners were also globally exclusive. (f) The close follow-up
+     of an open whose transport closed joins without admission: the open
+     counts as an operation that may leave a fenced end from its admission.
+
 ## Verification
 
 - Formal model: [`../../models/session-open-batch/MSessionOpenBatch.tla`](../../models/session-open-batch/MSessionOpenBatch.tla)
@@ -65,6 +134,14 @@ opening throughput was capped at one client per `fsync` round-trip.
   `NoExclusiveOverlap`, `OwnerStoreConsistentWhenIdle`, and
   `NoUnexpectedBatchRefusal`, witnesses multi-open group commits
   (`NeverBatched`), and rejects three targeted mutants removing each guard.
+- Formal model of section 3: [`../../models/lifecycle-batch/MLifecycleBatch.tla`](../../models/lifecycle-batch/MLifecycleBatch.tla):
+  the released exclusion and the batched design keep every safety
+  invariant; each safeguard removed (entity disjointness, the capacity
+  count, the maximum merge, the check against the submitted revision, the
+  bound of the fenced ends) gives a counterexample replayed by a test of
+  `mqttiumd-core/src/owner/sessions/lifecycle_batch.rs`; a waiting open, a
+  held PUBLISH and an owed Will read are served within their bounds under
+  the progress rule, and each part of the rule removed starves one.
 - Deterministic core replay test:
   `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives`
   in `mqttiumd-core/src/owner/sessions.rs`.
@@ -77,7 +154,11 @@ opening throughput was capped at one client per `fsync` round-trip.
 - Distinct-client connection bursts coalesce up to 16 opens per durable store
   group commit (`apply_group`), turning serial per-client `fsync` stalls into
   batched commits.
-- Takeovers, clean starts, closures, detachments, expiries, Will handling,
+- Section 3: a mass expiry or a burst of disconnections is committed in
+  groups of up to 12 ends beside up to 16 opens, instead of one operation
+  per commit; a PUBLISH, a subscription change or a Will read waiting for
+  the lifecycle drains it first.
+- Before section 3: takeovers, clean starts, closures, detachments, expiries, Will handling,
   per-client ordering, and route-mutation serialization (`lifecycle_mutates_routes`
   remains `false` for non-destructive batch-safe opens and `true` for exclusive
   transitions) preserve their exact prior semantics.

@@ -113,7 +113,7 @@ no flight live.
 | `progress-batched-publication-starved` | batched, no rule, PUBLISH | `PublicationServedWithin` violated | the lifecycle is refilled after each answer before it empties: the PUBLISH waits for the whole expiry | `a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains` (runtime) |
 | `progress-batched-barrier-without-reserve` | barrier only, both | `OpenServedWithin` violated | as `full-budget`: the barrier does not stop expiries taking every place | `lifecycle_batch_leaves_places_to_opens` |
 | `progress-batched-reserve-without-barrier` | reserve only, both | `PublicationServedWithin` violated | the reserve leaves the lifecycle refilled: the PUBLISH starves | `lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle` |
-| `progress-batched-will-starved` | batched, no rule, Will read owed | `WillDiscoveredWithin` violated | as the PUBLISH: the lifecycle never empties, the read waits for the whole expiry | `a_will_owed_during_a_mass_expiry_is_discovered_once_the_lifecycle_drains` (runtime) |
+| `progress-batched-will-starved` | batched, no rule, Will read owed | `WillDiscoveredWithin` violated | as the PUBLISH: the lifecycle never empties, the read waits for the whole expiry | `lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle` (the barrier; no runtime test owes a Will read during a mass expiry) |
 | `progress-batched-rule` | barrier and reserve 1, open, PUBLISH and Will read | pass, with every safety invariant | | the tests above |
 
 Explored and not kept: a barrier raised by a waiting open instead of the
@@ -131,8 +131,9 @@ group, so 4 095 simultaneous expiries need 342 group commits instead of
 per wave of held route admissions: while one waits the lifecycle forms no
 group beside a live one, which is the released behaviour, never worse.
 
-The sidecar lists the same tests under `counterexample_tests`; they are
-written with the code, and the model then becomes a `refinement`.
+The sidecar lists the same tests under `counterexample_tests` and `replays`;
+the core tests are in `crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs`,
+the runtime tests in `crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
 
 ## What the reduction does not cover
 
@@ -170,19 +171,19 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 
 | Model action | Code | Replay |
 | - | - | - |
-| `Submit` | `Owner::plan_session_open`, `Owner::plan_session_detach`, `Owner::plan_session_end`, `Owner::plan_session_will_end`, `Owner::plan_session_expire` | none yet (specification) |
-| `BecomeDue` | a detached session's expiry deadline passes (`Runtime::expire_sessions`) | none yet (specification) |
-| `TransportClose` | `Owner::plan_session_transport_closed` on an open in flight | none yet (specification) |
-| `GroupCommit` | the writer's group of consecutive lifecycle `Persist`s, `SqliteStore::apply_group` with a savepoint per member | none yet (specification) |
-| `TimeoutAndResolve` | `Owner::plan_session_deadline` emitting `ResolveAndFence` | none yet (specification) |
-| `Resolve` | the store's `resolve_and_fence`, applied by `Owner::plan_session_result` | none yet (specification) |
-| `ApplyResult` | `Owner::plan_session_result`, `Owner::apply_session` (route revision, close follow-up, fenced end) | none yet (specification) |
-| `Reissue` | `Owner::plan_session_deadline` of a fenced end | none yet (specification) |
-| `SubscribeStart` | a SUBSCRIBE admitted with no lifecycle flight live | none yet (specification) |
-| `SubscribeEnd` | its route change committed | none yet (specification) |
-| `Done` | quiescence | none yet (specification) |
-| `Pass` | `Runtime::pop_selected_input`: expiries before session opens | none yet (specification) |
-| `PublicationArrives` | a PUBLISH tried with the lifecycle live: held, deferred (`Runtime::retain_deferred`) | none yet (specification) |
-| `WillOwed` | `Owner::will_discovery_startable` asked when the inventory owes a read | none yet (specification) |
-| `ProgressApply` | `Owner::apply_session`, then the deferred packets retried first | none yet (specification) |
-| `ProgressDone` | quiescence | none yet (specification) |
+| `Submit` | `Owner::plan_session_open`, `Owner::plan_session_detach`, `Owner::plan_session_end`, `Owner::plan_session_will_end`, `Owner::plan_session_expire` | see the sidecar's `replays` |
+| `BecomeDue` | a detached session's expiry deadline passes (`Runtime::expire_sessions`) | see the sidecar's `replays` |
+| `TransportClose` | `Owner::plan_session_transport_closed` on an open in flight | see the sidecar's `replays` |
+| `GroupCommit` | the writer's group of consecutive lifecycle `Persist`s, `SqliteStore::apply_group` with a savepoint per member | see the sidecar's `replays` |
+| `TimeoutAndResolve` | `Owner::plan_session_deadline` emitting `ResolveAndFence` | see the sidecar's `replays` |
+| `Resolve` | the store's `resolve_and_fence`, applied by `Owner::plan_session_result` | see the sidecar's `replays` |
+| `ApplyResult` | `Owner::plan_session_result`, `Owner::apply_session` (route revision, close follow-up, fenced end) | see the sidecar's `replays` |
+| `Reissue` | `Owner::plan_session_deadline` of a fenced end | see the sidecar's `replays` |
+| `SubscribeStart` | a SUBSCRIBE admitted with no lifecycle flight live | see the sidecar's `replays` |
+| `SubscribeEnd` | its route change committed | see the sidecar's `replays` |
+| `Done` | quiescence | see the sidecar's `replays` |
+| `Pass` | `Runtime::pop_selected_input`: expiries before session opens | see the sidecar's `replays` |
+| `PublicationArrives` | a PUBLISH tried with the lifecycle live: held, deferred (`Runtime::retain_deferred`) | see the sidecar's `replays` |
+| `WillOwed` | `Owner::will_discovery_startable` asked when the inventory owes a read | see the sidecar's `replays` |
+| `ProgressApply` | `Owner::apply_session`, then the deferred packets retried first | see the sidecar's `replays` |
+| `ProgressDone` | quiescence | see the sidecar's `replays` |
