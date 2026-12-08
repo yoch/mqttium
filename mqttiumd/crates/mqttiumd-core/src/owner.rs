@@ -2186,9 +2186,11 @@ impl Owner {
         let id = self.sessions.as_slice()[row].id;
         let mut adopted = SmallIndexSet::default();
         for index in listed.iter() {
-            if self.slots.get(index).is_some_and(|slot| {
-                slot.session == id && slot.ack_pending_on() == Some(generation)
-            }) {
+            if self
+                .slots
+                .get(index)
+                .is_some_and(|slot| slot.session == id && slot.ack_pending_on() == Some(generation))
+            {
                 adopted.insert(index);
             }
         }
