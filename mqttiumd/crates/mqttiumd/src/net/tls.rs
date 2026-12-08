@@ -1337,6 +1337,39 @@ mod tests {
         connection
     }
 
+    /// A TLS transport of `pool` on `server` with the test hooks `hooks`,
+    /// its events written to `events`.
+    #[cfg(feature = "test-hooks")]
+    fn spawn_with_hooks(
+        pool: &Reactors,
+        pki: &Pki,
+        server: TcpStream,
+        hooks: crate::writer::Hooks,
+        events: &Path,
+    ) -> Connection {
+        let security = Security::load(&TlsFiles {
+            cert: pki.0.join("server.crt"),
+            key: pki.0.join("server.key"),
+            client_ca: pki.0.join("ca.crt"),
+            identities: pki.0.join("identities.json"),
+        })
+        .unwrap();
+        let (core, connection) = open_on(pool, server, Wake::new(), None, true).unwrap();
+        let mut task = Task {
+            core: Arc::clone(&core),
+            state: ServerConnection::new(security.tls).unwrap(),
+            clock: shared_clock(),
+            policy: security.policy,
+            stalled: None,
+            machine: Machine::new(),
+            trace: (hooks, crate::events::Events::open(events).unwrap()),
+        };
+        task.state
+            .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
+        pool.register(&core.link, Box::new(task));
+        connection
+    }
+
     /// A client of the demo credentials past its handshake with the
     /// transport of `pool`, which has authenticated it.
     fn established(
@@ -2487,22 +2520,66 @@ mod tests {
     /// What the peer reads to the end of the stream: `Ok` with the
     /// plaintext when a close_notify alert came and then the end of the TCP
     /// stream, in that order and nothing between them; `Err` when the stream
-    /// ended without the alert (`UnexpectedEof`) or did not end.
+    /// ended without the alert, a record did not decrypt, a byte followed
+    /// the alert, or the stream did not end. The records are given to the
+    /// TLS state one at a time: given several at once, it would discard what
+    /// follows the alert unseen.
     fn read_to_clean_end(
         client: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     ) -> Result<Vec<u8>, String> {
+        records_to_clean_end(&mut client.conn, &mut client.sock)
+    }
+
+    fn records_to_clean_end(
+        tls: &mut rustls::ClientConnection,
+        socket: &mut TcpStream,
+    ) -> Result<Vec<u8>, String> {
         let mut plaintext = Vec::new();
+        let first = tls.process_new_packets().map_err(|e| format!("{e:?}"))?;
+        if first.peer_has_closed() {
+            return Err("the alert was read before the record-wise reading".into());
+        }
+        let mut pending = vec![0u8; first.plaintext_bytes_to_read()];
+        tls.reader().read_exact(&mut pending).unwrap();
+        plaintext.extend_from_slice(&pending);
+        let mut raw = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
-            match client.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) => plaintext.extend_from_slice(&chunk[..count]),
+            while raw.len() >= 5 {
+                let length = 5 + usize::from(u16::from_be_bytes([raw[3], raw[4]]));
+                if raw.len() < length {
+                    break;
+                }
+                let record: Vec<u8> = raw.drain(..length).collect();
+                let mut slice = &record[..];
+                while !slice.is_empty() {
+                    tls.read_tls(&mut slice).map_err(|e| format!("{e:?}"))?;
+                }
+                let state = tls
+                    .process_new_packets()
+                    .map_err(|e| format!("{e:?} after {plaintext:02x?}"))?;
+                let mut more = vec![0u8; state.plaintext_bytes_to_read()];
+                tls.reader().read_exact(&mut more).unwrap();
+                plaintext.extend_from_slice(&more);
+                if state.peer_has_closed() {
+                    if !raw.is_empty() {
+                        return Err(format!("{raw:02x?} after the close_notify"));
+                    }
+                    return match socket.read(&mut chunk) {
+                        Ok(0) => Ok(plaintext),
+                        other => Err(format!("after the close_notify: {other:?}")),
+                    };
+                }
+            }
+            match socket.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(format!(
+                        "the end without close_notify after {plaintext:02x?} and {raw:02x?}"
+                    ));
+                }
+                Ok(count) => raw.extend_from_slice(&chunk[..count]),
                 Err(error) => return Err(format!("{error:?} after {plaintext:02x?}")),
             }
-        }
-        match client.sock.read(&mut chunk) {
-            Ok(0) => Ok(plaintext),
-            other => Err(format!("after the close_notify: {other:?}")),
         }
     }
 
@@ -2664,6 +2741,304 @@ mod tests {
             bytes.len() - filled < record(2),
             "{} bytes after the filler",
             bytes.len() - filled
+        );
+    }
+
+    /// A correlated frame of these tests.
+    fn correlation(sequence: u64) -> Option<(EffectId, ConnectionKey)> {
+        use mqttiumd_contract::ids::{EffectSeq, RunEpoch, SessionId};
+        Some((
+            EffectId {
+                epoch: RunEpoch::new(1),
+                owner: LogicalOwnerId::new(1),
+                sequence: EffectSeq::new(sequence),
+            },
+            ConnectionKey {
+                session: SessionId::new(1),
+                generation: ConnectionGeneration::new(1),
+            },
+        ))
+    }
+
+    /// A server DISCONNECT of reason `reason`.
+    fn disconnect(reason: u8, correlation: Option<(EffectId, ConnectionKey)>) -> Write {
+        Write {
+            correlation,
+            bytes: FrameBytes::from_slice(&[0xe0, 2, reason, 0]),
+            payload: None,
+            expiry: None,
+            report: WriteReport::Complete,
+        }
+    }
+
+    /// The write receipts `connection` published.
+    fn receipts(connection: &Connection) -> Vec<Written> {
+        let mut written = Vec::new();
+        let _ = connection.drain_written(&mut written, 64);
+        written
+    }
+
+    /// A packet read in the turn that then reads a record the peer sealed
+    /// wrong, the input lane being closed: the transport ends on the TLS
+    /// error, not on the lane, and writes nothing after it (RFC 8446 §6.2:
+    /// no close_notify once a fatal error was met).
+    #[test]
+    fn a_tls_error_behind_a_packet_the_closed_input_lane_refuses_ends_on_the_tls_error() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let mut bytes = sealed(&mut client, &[0xc0, 0]);
+        assert_eq!(bytes.len(), record(2));
+        bytes.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x20]);
+        bytes.extend_from_slice(&[0u8; 32]);
+        // The first read takes the PINGREQ record alone, without being
+        // short: the same turn reads the forged record next.
+        connection.script_reads(&[super::ScriptedRead::AtMost(record(2))]);
+        connection.core.to_core.lock().unwrap().alive &= !super::ALIVE_IN_RX;
+        let (release, _other) = hold_reactor(&pool);
+        client.sock.write_all(&bytes).unwrap();
+        release.send(()).unwrap();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        let mut after = Vec::new();
+        client.sock.read_to_end(&mut after).unwrap();
+        assert!(after.is_empty(), "the peer read {after:02x?} ({reason:?})");
+        assert_eq!(reason, Some("tls_protocol_error"));
+    }
+
+    /// A server DISCONNECT queued while the turn that meets the peer's end
+    /// of stream reads it (after its output pass): the DISCONNECT leaves,
+    /// then the alert, then the end; its receipt is complete.
+    #[test]
+    fn a_reply_queued_as_the_peer_ends_leaves_before_close_notify() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let (reached, at_read) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        *connection.core.read_hold.lock().unwrap() = Some((reached, held));
+        client.sock.shutdown(std::net::Shutdown::Write).unwrap();
+        at_read
+            .recv_timeout(Duration::from_secs(5))
+            .expect("set-up: the transport never read the end");
+        connection
+            .try_send_outgoing(disconnect(0x8e, correlation(7)))
+            .unwrap();
+        release.send(()).unwrap();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        assert_eq!(reason, Some("tls_eof"));
+        assert_eq!(read_to_clean_end(&mut client), Ok(vec![0xe0, 2, 0x8e, 0]));
+        let written = receipts(&connection);
+        assert!(
+            matches!(
+                written.as_slice(),
+                [Written::Complete { correlation: c, bytes: 4 }] if *c == correlation(7)
+            ),
+            "{written:?}"
+        );
+    }
+
+    /// The same reply, which the socket of a peer that reads nothing does
+    /// not take: no alert follows it, the peer sees a truncated stream, and
+    /// its receipt is a failure.
+    #[test]
+    fn a_reply_the_socket_does_not_take_as_the_peer_ends_is_followed_by_no_alert() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let filled = fill(&connection);
+        let (reached, at_read) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        *connection.core.read_hold.lock().unwrap() = Some((reached, held));
+        client.sock.shutdown(std::net::Shutdown::Write).unwrap();
+        at_read
+            .recv_timeout(Duration::from_secs(5))
+            .expect("set-up: the transport never read the end");
+        connection
+            .try_send_outgoing(disconnect(0x8e, correlation(8)))
+            .unwrap();
+        release.send(()).unwrap();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        assert_eq!(reason, Some("tls_eof"));
+        let mut bytes = Vec::new();
+        client.sock.read_to_end(&mut bytes).unwrap();
+        assert!(
+            bytes.len() - filled < record(4),
+            "{} bytes after the filler",
+            bytes.len() - filled
+        );
+        let written = receipts(&connection);
+        assert!(
+            matches!(
+                written.as_slice(),
+                [Written::Failed { correlation: c, .. }] if *c == correlation(8)
+            ),
+            "{written:?}"
+        );
+    }
+
+    /// The answer to a key update that a full socket did not take, past its
+    /// write budget when the reactor's poll fails: the end writes neither
+    /// its remainder nor an alert.
+    #[test]
+    fn a_control_record_past_its_budget_is_not_flushed_at_an_orderly_end() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let filled = fill(&connection);
+        client.conn.refresh_traffic_keys().unwrap();
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut client.sock).unwrap();
+        }
+        // The transport reads the request and queues its answer, which the
+        // full socket does not take.
+        std::thread::sleep(Duration::from_millis(50));
+        let (release, _other) = hold_reactor(&pool);
+        std::thread::sleep(WRITE_TIMEOUT + Duration::from_millis(50));
+        let mut filler = vec![0u8; filled];
+        client.sock.read_exact(&mut filler).unwrap();
+        pool.fail_for_test(0);
+        release.send(()).unwrap();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        assert_eq!(reason, Some("reactor_poll"), "set-up");
+        let mut after = Vec::new();
+        client.sock.read_to_end(&mut after).unwrap();
+        assert!(after.is_empty(), "the peer read {after:02x?}");
+    }
+
+    /// A frame sealed at the `tls.frame.sealed` barrier whose connection is
+    /// closed there: its records never leave, so no alert may follow (it
+    /// would be sealed with a sequence number the peer cannot decrypt), and
+    /// its receipt is a failure.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_frame_sealed_at_a_barrier_and_closed_there_is_followed_by_no_alert() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let hooks = pki.0.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let (server, socket) = socket_pair();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let events = pki.0.join("barrier-events.jsonl");
+        let connection = spawn_with_hooks(
+            &pool,
+            &pki,
+            server,
+            crate::writer::Hooks {
+                directory: Some(hooks.clone()),
+                pause: vec!["tls.frame.sealed".into()],
+            },
+            &events,
+        );
+        let mut client = rustls::StreamOwned::new(client(&pki), socket);
+        while client.conn.is_handshaking() {
+            client.conn.complete_io(&mut client.sock).unwrap();
+        }
+        let now = shared_clock().read().unwrap();
+        let encoded = crate::codec::encode_qos0_expiring(
+            &SharedBytes::copy_from(b"t", 1).unwrap(),
+            &SharedBytes::copy_from(b"payload", 7).unwrap(),
+            false,
+            Some(60),
+        )
+        .unwrap();
+        std::fs::write(hooks.join("hold-next-tls-frame"), b"").unwrap();
+        connection
+            .try_send_outgoing(Write {
+                correlation: correlation(9),
+                bytes: FrameBytes::from(encoded.bytes),
+                payload: None,
+                expiry: Some(Box::new(WriteExpiry {
+                    expiry: MessageExpiry {
+                        observed: MessageTime {
+                            domain: now.domain,
+                            tick: now.tick,
+                        },
+                        interval: 60,
+                    },
+                    value_offset: encoded.expiry_value_offset,
+                    started: false,
+                })),
+                report: WriteReport::Complete,
+            })
+            .unwrap();
+        within("set-up: the frame never reached its barrier", || {
+            std::fs::read_to_string(&events).is_ok_and(|text| text.contains("barrier_hit"))
+        });
+        connection.close();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        assert_eq!(reason, Some("cancelled"));
+        let mut after = Vec::new();
+        client.sock.read_to_end(&mut after).unwrap();
+        assert!(after.is_empty(), "the peer read {after:02x?}");
+        let written = receipts(&connection);
+        assert!(
+            written.iter().any(
+                |w| matches!(w, Written::Failed { correlation: c, .. } if *c == correlation(9))
+            ),
+            "{written:?}"
+        );
+    }
+
+    /// The reader of these tests sees a byte that follows close_notify in
+    /// the same socket read, which a stream reader of the TLS state does
+    /// not: given both at once, the state discards it and reports a clean
+    /// end, and the end of the TCP stream follows.
+    #[test]
+    fn the_record_wise_reader_sees_a_byte_after_close_notify() {
+        let pki = pki();
+        let security = Security::load(&TlsFiles {
+            cert: pki.0.join("server.crt"),
+            key: pki.0.join("server.key"),
+            client_ca: pki.0.join("ca.crt"),
+            identities: pki.0.join("identities.json"),
+        })
+        .unwrap();
+        // A client past its handshake with an in-memory server, and a
+        // socket that carries the server's close_notify, one byte more,
+        // then the end.
+        let closed_then_byte = || {
+            let mut server = ServerConnection::new(Arc::clone(&security.tls)).unwrap();
+            let mut tls = client(&pki);
+            while tls.is_handshaking() || server.is_handshaking() {
+                let mut flight = Vec::new();
+                while tls.wants_write() {
+                    tls.write_tls(&mut flight).unwrap();
+                }
+                server.read_tls(&mut &flight[..]).unwrap();
+                server.process_new_packets().unwrap();
+                let mut answer = Vec::new();
+                while server.wants_write() {
+                    server.write_tls(&mut answer).unwrap();
+                }
+                tls.read_tls(&mut &answer[..]).unwrap();
+                tls.process_new_packets().unwrap();
+            }
+            server.send_close_notify();
+            let mut bytes = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut bytes).unwrap();
+            }
+            bytes.push(0x17);
+            let (mut near, far) = socket_pair();
+            far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            near.write_all(&bytes).unwrap();
+            near.shutdown(std::net::Shutdown::Both).unwrap();
+            // The bytes are in the peer's receive queue before it reads.
+            std::thread::sleep(Duration::from_millis(20));
+            rustls::StreamOwned::new(tls, far)
+        };
+        let mut stream = closed_then_byte();
+        let mut chunk = [0u8; 64];
+        assert_eq!(stream.read(&mut chunk).unwrap(), 0);
+        assert_eq!(stream.sock.read(&mut chunk).unwrap(), 0);
+        let mut records = closed_then_byte();
+        let read = read_to_clean_end(&mut records);
+        assert!(
+            read.as_ref()
+                .is_err_and(|e| e.contains("after the close_notify")),
+            "{read:?}"
         );
     }
 }

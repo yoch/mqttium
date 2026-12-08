@@ -173,21 +173,59 @@ fn read_packet(client: &mut Client) -> (u8, Vec<u8>) {
 
 /// What the client reads to the end of the stream: `Ok` with the plaintext
 /// when the broker's close_notify came and then the end of the TCP stream,
-/// in that order ("peer closed cleanly"); `Err` when the stream ended
-/// without the alert ("unexpected EOF") or did not end.
+/// in that order and nothing between them ("peer closed cleanly"); `Err`
+/// when the stream ended without the alert ("unexpected EOF"), a record did
+/// not decrypt, a byte followed the alert, or the stream did not end. The
+/// records are given to the TLS state one at a time: given several at once,
+/// it would discard what follows the alert unseen.
 fn read_to_clean_end(client: &mut Client) -> Result<Vec<u8>, String> {
+    let tls = &mut client.conn;
     let mut plaintext = Vec::new();
+    let first = tls.process_new_packets().map_err(|e| format!("{e:?}"))?;
+    if first.peer_has_closed() {
+        return Err("the alert was read before the record-wise reading".into());
+    }
+    let mut pending = vec![0u8; first.plaintext_bytes_to_read()];
+    tls.reader().read_exact(&mut pending).unwrap();
+    plaintext.extend_from_slice(&pending);
+    let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        match client.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(count) => plaintext.extend_from_slice(&chunk[..count]),
+        while raw.len() >= 5 {
+            let length = 5 + usize::from(u16::from_be_bytes([raw[3], raw[4]]));
+            if raw.len() < length {
+                break;
+            }
+            let record: Vec<u8> = raw.drain(..length).collect();
+            let mut slice = &record[..];
+            while !slice.is_empty() {
+                tls.read_tls(&mut slice).map_err(|e| format!("{e:?}"))?;
+            }
+            let state = tls
+                .process_new_packets()
+                .map_err(|e| format!("{e:?} after {plaintext:02x?}"))?;
+            let mut more = vec![0u8; state.plaintext_bytes_to_read()];
+            tls.reader().read_exact(&mut more).unwrap();
+            plaintext.extend_from_slice(&more);
+            if state.peer_has_closed() {
+                if !raw.is_empty() {
+                    return Err(format!("{raw:02x?} after the close_notify"));
+                }
+                return match client.sock.read(&mut chunk) {
+                    Ok(0) => Ok(plaintext),
+                    other => Err(format!("after the close_notify: {other:?}")),
+                };
+            }
+        }
+        match client.sock.read(&mut chunk) {
+            Ok(0) => {
+                return Err(format!(
+                    "the end without close_notify after {plaintext:02x?} and {raw:02x?}"
+                ));
+            }
+            Ok(count) => raw.extend_from_slice(&chunk[..count]),
             Err(error) => return Err(format!("{error:?} after {plaintext:02x?}")),
         }
-    }
-    match client.sock.read(&mut chunk) {
-        Ok(0) => Ok(plaintext),
-        other => Err(format!("after the close_notify: {other:?}")),
     }
 }
 
