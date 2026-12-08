@@ -56,8 +56,10 @@ def main() -> None:
         },
         {
             "name": "other-destination",
-            "before": "WHERE o.target=?1 ORDER BY o.publication,o.idx",
-            "after": "WHERE (?1 IS NOT NULL) ORDER BY o.publication,o.idx",
+            # The SQL literal spans two source lines joined by Rust's `\`
+            # continuation since 63ac1c51; the string value is unchanged.
+            "before": "WHERE o.target=?1 \\\n" + " " * 44 + "ORDER BY o.publication,o.idx",
+            "after": "WHERE (?1 IS NOT NULL) \\\n" + " " * 44 + "ORDER BY o.publication,o.idx",
             "test": "loaded_termination_cancels_only_its_target_and_keeps_shared_payloads",
             "reason": "session_other_destination_cancelled",
         },
