@@ -4218,6 +4218,14 @@ impl Connection {
         self.core.heard.store(since + 1, Ordering::Relaxed);
     }
 
+    /// A mark of what the transport has heard: it changes whenever the
+    /// transport hears a packet (`last_heard`), whether or not anything
+    /// is published to the coordinator. One load.
+    #[inline]
+    pub fn heard_mark(&self) -> u64 {
+        self.core.heard.load(Ordering::Relaxed)
+    }
+
     /// When the transport received its last complete packet, whether or
     /// not the core has taken it. Keep Alive runs from this instant: what
     /// the peer sent counts when the broker hears it, and a packet the

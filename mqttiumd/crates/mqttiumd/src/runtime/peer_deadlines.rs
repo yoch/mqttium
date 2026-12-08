@@ -238,16 +238,28 @@ pub(super) fn wire_progress_overdue(peer: &Peer, now: Instant) -> bool {
         .is_none_or(|window| window.can_publish_qos(id.get(), *qos))
 }
 
+/// The earliest entry a `settle` left, when, and where to read what its
+/// connection's transport had heard then (`PeerDeadlines::settle`).
+#[derive(Clone, Copy)]
+struct Settled {
+    at: Instant,
+    head: (Instant, ConnectionGeneration, PeerDeadline),
+    /// The connection's row in `PeerTable`.
+    row: u32,
+    /// `net::Connection::heard_mark` of its transport.
+    heard: u64,
+}
+
 /// The connections' deadlines, earliest first (module documentation).
 #[derive(Default)]
 pub(super) struct PeerDeadlines {
     heap: BinaryHeap<Reverse<(Instant, ConnectionGeneration, PeerDeadline)>>,
     scratch: Vec<(Instant, ConnectionGeneration, PeerDeadline)>,
-    /// The instant of the last `settle` that settled the earliest entry,
-    /// and that entry; forgotten when the connection of that entry is
-    /// touched (`touch`). A wait less than `SETTLE_GRID` after it does not
-    /// settle again while the same entry is the earliest.
-    last_settle: Option<(Instant, (Instant, ConnectionGeneration, PeerDeadline))>,
+    /// The last `settle` that settled the earliest entry; forgotten when
+    /// the connection of that entry is touched (`touch`). A wait less than
+    /// `SETTLE_GRID` after it does not settle again while the same entry
+    /// is the earliest and, a Keep Alive, its transport heard nothing since.
+    last_settle: Option<Settled>,
     /// Entries pushed, slides included (tests: the hot path pushes none).
     #[cfg(test)]
     pub(super) pushes: u64,
@@ -313,7 +325,7 @@ impl PeerDeadlines {
     pub(super) fn touch(&mut self, generation: ConnectionGeneration) {
         if self
             .last_settle
-            .is_some_and(|(_, (_, settled, _))| settled == generation)
+            .is_some_and(|settled| settled.head.1 == generation)
         {
             self.last_settle = None;
         }
@@ -424,10 +436,14 @@ impl PeerDeadlines {
     /// activity only slides entries later, and a stale entry is moved when
     /// it is popped. Neither does a wait less than `SETTLE_GRID` after the
     /// last settle while the earliest entry is the one it settled, is not
-    /// due, and its connection was not touched since (`touch`): the
-    /// earliest is then exact or within its cell, and a busy loop settles
-    /// about once per cell instead of at every wait. An entry pushed or
-    /// popped since that changed the earliest is settled.
+    /// due, its connection was not touched since (`touch`) and, a Keep
+    /// Alive, its transport heard nothing since: the earliest is then exact
+    /// or within its cell, and a busy loop settles about once per cell
+    /// instead of at every wait. A packet heard and kept in the transport
+    /// (an acknowledgement parked for credit) moves a Keep Alive without a
+    /// visit; reading the transport's mark at the row recorded is a load
+    /// and a compare. An entry pushed or popped since that changed the
+    /// earliest is settled.
     #[inline]
     pub(super) fn settle(
         &mut self,
@@ -437,12 +453,14 @@ impl PeerDeadlines {
         credit_progress: Instant,
     ) {
         self.discard_closed(peers);
-        if let Some((last, settled)) = self.last_settle
-            && now.saturating_duration_since(last) < SETTLE_GRID
+        if let Some(settled) = self.last_settle
+            && now.saturating_duration_since(settled.at) < SETTLE_GRID
             && self
                 .heap
                 .peek()
-                .is_some_and(|Reverse(head)| *head == settled && head.0 > now)
+                .is_some_and(|Reverse(head)| *head == settled.head && head.0 > now)
+            && (settled.head.2 != PeerDeadline::KeepAlive
+                || peers.heard_at_row(settled.row, settled.head.1) == Some(settled.heard))
         {
             return;
         }
@@ -458,7 +476,15 @@ impl PeerDeadlines {
         credit_progress: Instant,
     ) {
         self.settle_head(peers, started, credit_progress);
-        self.last_settle = self.heap.peek().map(|Reverse(head)| (now, *head));
+        self.last_settle = self.heap.peek().and_then(|&Reverse(head)| {
+            let row = peers.row(&head.1)?;
+            Some(Settled {
+                at: now,
+                head,
+                row,
+                heard: peers.heard_at_row(row, head.1)?,
+            })
+        });
         #[cfg(test)]
         {
             self.settled = Some(now);
