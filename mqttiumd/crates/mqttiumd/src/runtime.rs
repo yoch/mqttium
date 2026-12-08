@@ -8838,6 +8838,19 @@ impl Runtime<'_> {
                                         stopped_early = true;
                                         break;
                                     }
+                                    net::Incoming::InputEnded { code } => {
+                                        hit_terminal = true;
+                                        if tls {
+                                            input_ended = true;
+                                            tls_close = Some(code);
+                                            stopped_early = true;
+                                            break;
+                                        }
+                                        self.drain_inputs()?;
+                                        self.close(generation, code)?;
+                                        stopped_early = true;
+                                        break;
+                                    }
                                     net::Incoming::Closed { code } => {
                                         hit_terminal = true;
                                         if tls {
@@ -9092,6 +9105,16 @@ impl Runtime<'_> {
                                 }
                                 Ok(net::Incoming::Refused { code }) => {
                                     self.header_refused(generation, code)?;
+                                    break;
+                                }
+                                Ok(net::Incoming::InputEnded { code }) => {
+                                    if tls {
+                                        input_ended = true;
+                                        tls_close = Some(code);
+                                        break;
+                                    }
+                                    self.drain_inputs()?;
+                                    self.close(generation, code)?;
                                     break;
                                 }
                                 Ok(net::Incoming::Closed { code }) => {

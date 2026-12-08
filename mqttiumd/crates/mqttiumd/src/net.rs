@@ -85,6 +85,13 @@ pub enum Incoming {
     Refused {
         code: &'static str,
     },
+    /// The peer ended its input direction cleanly (`eof`, `truncated_packet`,
+    /// `partial_packet_timeout`, `tls_eof`, `tls_close_notify`), behind every
+    /// packet read before. The transport reads no more but still writes:
+    /// it ends when the runtime closes it, or on a failure of its socket.
+    InputEnded {
+        code: &'static str,
+    },
     Closed {
         code: &'static str,
     },
@@ -2290,6 +2297,40 @@ impl ConnCore {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// An input turn of a transport whose peer ended its input: it reads no
+    /// more, delivers what it holds for the runtime, and, after a readiness
+    /// report (`probe`: the end, a reset, an error), asks the socket for a
+    /// pending error, which ends the transport as `failure`. Without a
+    /// report it does nothing: no event, no turn, no spin.
+    pub(super) fn ended_input_turn(
+        &self,
+        stalled: &mut Option<Box<StalledState>>,
+        probe: bool,
+        failure: &'static str,
+    ) -> Result<bool, &'static str> {
+        let mut progressed = false;
+        if let Some(st) = stalled.as_mut()
+            && !st.held.is_empty()
+        {
+            let before = st.held.len();
+            self.flush_held_incoming(st)?;
+            progressed = st.held.len() < before;
+            if st.is_empty() {
+                *stalled = None;
+            }
+        }
+        if probe && !matches!(self.stream.take_error(), Ok(None)) {
+            return Err(failure);
+        }
+        Ok(progressed)
+    }
+
+    /// Whether the outgoing lane holds no frame. A poisoned lane holds
+    /// frames nobody can account for: not empty.
+    pub(super) fn outgoing_is_empty(&self) -> bool {
+        self.outgoing.lock().is_ok_and(|out| out.queue.is_empty())
     }
 
     pub(super) fn flush_held_incoming(&self, st: &mut StalledState) -> Result<bool, &'static str> {
@@ -4715,6 +4756,17 @@ struct PartialParse {
 struct ParserCold {
     previous: Option<MessageTime>,
     refused: Option<&'static str>,
+    /// The peer ended its input: the transport reads no more.
+    ended: bool,
+}
+
+/// Whether a read that ended with `code` is a clean end of the peer's input
+/// (`Incoming::InputEnded`) rather than a failure of the transport.
+fn input_end(code: &'static str) -> bool {
+    matches!(
+        code,
+        "eof" | "truncated_packet" | "partial_packet_timeout" | "tls_eof" | "tls_close_notify"
+    )
 }
 
 /// Incremental MQTT framing within the current packet's absolute budget.
@@ -4748,10 +4800,35 @@ impl Parser {
                 Box::new(ParserCold {
                     previous: None,
                     refused: None,
+                    ended: false,
                 })
             })
             .refused = Some(code);
         Incoming::Refused { code }
+    }
+
+    /// Ends framing on the peer's end of input (`input_end`): no packet has
+    /// a deadline any more. The item that reports it to the runtime, none
+    /// after a refused header, which already ended its reading of packets.
+    fn end(&mut self, code: &'static str) -> Option<Incoming> {
+        self.partial = None;
+        let cold = self.cold.get_or_insert_with(|| {
+            Box::new(ParserCold {
+                previous: None,
+                refused: None,
+                ended: false,
+            })
+        });
+        cold.ended = true;
+        cold.refused
+            .is_none()
+            .then_some(Incoming::InputEnded { code })
+    }
+
+    /// Whether the peer ended its input (`end`).
+    #[inline]
+    fn input_ended(&self) -> bool {
+        self.cold.as_ref().is_some_and(|c| c.ended)
     }
 
     #[inline]
@@ -4784,6 +4861,7 @@ impl Parser {
             Box::new(ParserCold {
                 previous: None,
                 refused: None,
+                ended: false,
             })
         });
         frame_observation(clock, &mut cold.previous)
@@ -4791,7 +4869,11 @@ impl Parser {
 
     #[inline]
     fn is_idle(&self) -> bool {
-        self.partial.is_none() && self.cold.as_ref().is_none_or(|c| c.refused.is_none())
+        self.partial.is_none()
+            && self
+                .cold
+                .as_ref()
+                .is_none_or(|c| c.ended || c.refused.is_none())
     }
 
     /// Zero-copy fast path for complete packets sitting contiguously in the
@@ -4866,7 +4948,11 @@ impl Parser {
     ) -> Result<Option<Incoming>, &'static str> {
         if let Some(code) = self.cold.as_ref().and_then(|c| c.refused) {
             let mut dropped = [0u8; 512];
-            let count = source.pull(&mut dropped, false).map_err(|_| code)?;
+            // The peer's end of input after the refused header is no
+            // failure: the transport still writes the runtime's answer.
+            let count = source
+                .pull(&mut dropped, false)
+                .map_err(|error| if input_end(error) { error } else { code })?;
             self.consumed = self.consumed.wrapping_add(count);
             return Ok(None);
         }
@@ -5751,6 +5837,12 @@ impl Task {
     }
 
     fn input_turn(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
+        if self.parser.input_ended() {
+            let probe = std::mem::take(&mut self.read_owed);
+            return self
+                .core
+                .ended_input_turn(&mut self.stalled, probe, "read_io");
+        }
         if !self.read_owed
             && self.leftover.is_none()
             && self.stalled.is_none()
@@ -5837,6 +5929,15 @@ impl Task {
             &mut scratch.incoming_batch,
             without_credit,
         );
+        // The peer ended its input: reported behind the packets read
+        // before, and the transport goes on writing (`Parser::end`).
+        if let Some(code) = parse_err.filter(|code| input_end(code)) {
+            parse_err = None;
+            self.leftover = None;
+            self.read_owed = false;
+            scratch.incoming_batch.extend(self.parser.end(code));
+            progressed = true;
+        }
         if !scratch.incoming_batch.is_empty() {
             self.core.push_incoming_batch(
                 &mut scratch.incoming_batch,
@@ -7165,11 +7266,17 @@ mod tests {
         }
     }
 
-    fn closed(connection: &Connection, expected: &str) {
+    /// The peer's end of input, which leaves the transport open for output.
+    fn input_ended(connection: &Connection, expected: &str) {
         match incoming(connection) {
-            Incoming::Closed { code } => assert_eq!(code, expected),
-            packet => panic!("expected closure, got {packet:?}"),
+            Incoming::InputEnded { code } => assert_eq!(code, expected),
+            packet => panic!("expected the end of the input, got {packet:?}"),
         }
+        assert!(
+            !connection.is_finished(),
+            "{:?}",
+            connection.terminal_reason()
+        );
     }
 
     fn finish(connection: &mut Connection) {
@@ -8146,9 +8253,17 @@ mod tests {
         peer.read_exact(&mut answer).unwrap();
         assert_eq!(answer, [0xe0, 2, 0x95, 0]);
         assert!(connection.incoming.try_recv().is_err());
-        // The peer closing first keeps the cause.
+        // The peer's end adds nothing to the refusal, and the transport
+        // still writes until it is closed.
         drop(peer);
-        closed(&connection, "packet_too_large");
+        thread::sleep(Duration::from_millis(50));
+        assert!(connection.incoming.try_recv().is_err());
+        assert!(
+            !connection.is_finished(),
+            "{:?}",
+            connection.terminal_reason()
+        );
+        connection.close();
         finish(&mut connection);
     }
 
@@ -8157,11 +8272,13 @@ mod tests {
         let (mut connection, mut peer) = pair();
         peer.write_all(&[0x34, 3, 0]).unwrap();
         peer.shutdown(Shutdown::Write).unwrap();
-        closed(&connection, "truncated_packet");
+        input_ended(&connection, "truncated_packet");
+        connection.close();
         finish(&mut connection);
         let (mut connection, peer) = pair();
         peer.shutdown(Shutdown::Write).unwrap();
-        closed(&connection, "eof");
+        input_ended(&connection, "eof");
+        connection.close();
         finish(&mut connection);
     }
 
@@ -8531,10 +8648,10 @@ mod tests {
             "the final packet was not read: {incoming:?}"
         );
         assert!(
-            owner.finished(),
-            "the end of file behind the final packet was never read"
+            matches!(incoming.get(1), Some(Incoming::InputEnded { code: "eof" })),
+            "the end of file behind the final packet was never read: {incoming:?}"
         );
-        assert_eq!(connection.terminal_reason(), Some("eof"));
+        assert!(!owner.finished(), "the task ended on the peer's end");
     }
 
     /// Threaded plain-TCP tasks share `Loop::wait_with` -> `Driven::readable(closed)`
@@ -8612,20 +8729,25 @@ mod tests {
             peer.write_all(&[0xc0, 0]).unwrap();
             peer.shutdown(Shutdown::Write).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
-            while !connection.is_finished() {
+            let mut incoming = VecDeque::new();
+            while incoming.len() < 2 {
                 assert!(
                     Instant::now() < deadline,
                     "EOF behind final packet was never read after rest"
                 );
+                connection.drain_incoming(&mut incoming, 8);
                 thread::sleep(Duration::from_millis(1));
             }
-            let mut incoming = VecDeque::new();
-            connection.drain_incoming(&mut incoming, 8);
             assert!(
                 matches!(incoming.front(), Some(Incoming::Packet { first: 0xc0, .. })),
                 "the final packet was not read: {incoming:?}"
             );
-            assert_eq!(connection.terminal_reason(), Some("eof"));
+            assert!(
+                matches!(incoming.get(1), Some(Incoming::InputEnded { code: "eof" })),
+                "{incoming:?}"
+            );
+            assert!(!connection.is_finished());
+            connection.close();
         }
 
         // Case 2: final packet + FIN already queued before registration.
@@ -8636,20 +8758,25 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
             let connection = spawn_plain_on(&pool, server, clock);
             let deadline = Instant::now() + Duration::from_secs(2);
-            while !connection.is_finished() {
+            let mut incoming = VecDeque::new();
+            while incoming.len() < 2 {
                 assert!(
                     Instant::now() < deadline,
                     "pre-queued EOF behind final packet was never read"
                 );
+                connection.drain_incoming(&mut incoming, 8);
                 thread::sleep(Duration::from_millis(1));
             }
-            let mut incoming = VecDeque::new();
-            connection.drain_incoming(&mut incoming, 8);
             assert!(
                 matches!(incoming.front(), Some(Incoming::Packet { first: 0xc0, .. })),
                 "the pre-queued final packet was not read: {incoming:?}"
             );
-            assert_eq!(connection.terminal_reason(), Some("eof"));
+            assert!(
+                matches!(incoming.get(1), Some(Incoming::InputEnded { code: "eof" })),
+                "{incoming:?}"
+            );
+            assert!(!connection.is_finished());
+            connection.close();
         }
     }
 
@@ -8693,7 +8820,13 @@ mod tests {
         task.readable(true);
         let done = task.turn(&mut scratch).unwrap();
         assert!(done.progress && !done.settled);
-        assert_eq!(task.turn(&mut scratch), Err("eof"));
+        assert!(task.turn(&mut scratch).unwrap().progress);
+        let mut incoming = VecDeque::new();
+        connection.drain_incoming(&mut incoming, 8);
+        assert!(
+            matches!(incoming.back(), Some(Incoming::InputEnded { code: "eof" })),
+            "{incoming:?}"
+        );
     }
 
     /// A core that takes nothing slows the peer through its transport. The
@@ -8763,10 +8896,11 @@ mod tests {
             .recv_timeout(Duration::from_millis(2800))
             .unwrap()
         {
-            Incoming::Closed { code } => assert_eq!(code, "partial_packet_timeout"),
+            Incoming::InputEnded { code } => assert_eq!(code, "partial_packet_timeout"),
             packet => panic!("incomplete packet was accepted: {packet:?}"),
         }
         assert!(start.elapsed() < Duration::from_millis(2800));
+        connection.close();
         finish(&mut connection);
     }
 
@@ -8943,16 +9077,22 @@ mod tests {
             let connection = driver.spawn(server);
             assert!(
                 driver.until(PARTIAL_PACKET_TIMEOUT + Duration::from_secs(2), || {
-                    connection.is_finished()
+                    connection.queued_incoming() != 0
                 }),
                 "{}: the partial packet was never closed",
                 driver.name()
             );
             let took = started.elapsed();
-            assert_eq!(
-                connection.terminal_reason(),
-                Some("partial_packet_timeout"),
-                "{}",
+            let mut incoming = VecDeque::new();
+            connection.drain_incoming(&mut incoming, 8);
+            assert!(
+                matches!(
+                    incoming.front(),
+                    Some(Incoming::InputEnded {
+                        code: "partial_packet_timeout"
+                    })
+                ),
+                "{}: {incoming:?}",
                 driver.name()
             );
             assert!(
@@ -9449,7 +9589,11 @@ mod tests {
             gate.close();
             peer1.write_all(&[0xc0, 0]).unwrap();
             wait_gate_deferred(&gate, 1, "subtest A conn1 deferred first");
-            peer2.shutdown(Shutdown::Write).unwrap();
+            // A reset: an error that ends the transport.
+            socket2::SockRef::from(&peer2)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(peer2);
             wait_gate_deferred(&gate, 2, "subtest A conn2 deferred second");
             assert_eq!(pool.blocked_bound_for_test(0), None);
 
@@ -9480,7 +9624,7 @@ mod tests {
 
             release.send(()).unwrap();
             finish(&mut conn2);
-            assert_eq!(conn2.terminal_reason(), Some("eof"));
+            assert_eq!(conn2.terminal_reason(), Some("read_io"));
             conn1.close();
             finish(&mut conn1);
         }
@@ -10265,14 +10409,16 @@ mod tests {
             peer.shutdown(Shutdown::Write).unwrap();
 
             let deadline = Instant::now() + Duration::from_secs(2);
-            while !conn.is_finished() && Instant::now() < deadline {
+            while conn.queued_incoming() == 0 && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
             }
+            let mut incoming = VecDeque::new();
+            conn.drain_incoming(&mut incoming, 8);
             assert!(
-                conn.is_finished(),
-                "threaded connection hung after one-shot TimedOut + EOF under one readiness event"
+                matches!(incoming.front(), Some(Incoming::InputEnded { code: "eof" })),
+                "threaded connection hung after one-shot TimedOut + EOF under one readiness event: {incoming:?}"
             );
-            assert_eq!(conn.terminal_reason(), Some("eof"));
+            conn.close();
         }
 
         // Subtest B: single-owner InlineHarness.
@@ -10290,15 +10436,17 @@ mod tests {
 
             for _ in 0..4 {
                 let _ = owner.pass();
-                if owner.finished() {
+                if connection.queued_incoming() != 0 {
                     break;
                 }
             }
+            let mut incoming = VecDeque::new();
+            connection.drain_incoming(&mut incoming, 8);
             assert!(
-                owner.finished(),
-                "InlineHarness hung after one-shot TimedOut + EOF under one readiness event"
+                matches!(incoming.front(), Some(Incoming::InputEnded { code: "eof" })),
+                "InlineHarness hung after one-shot TimedOut + EOF under one readiness event: {incoming:?}"
             );
-            assert_eq!(connection.terminal_reason(), Some("eof"));
+            assert!(!owner.finished());
         }
     }
 
