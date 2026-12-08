@@ -29,6 +29,8 @@ use crate::security::{Policy, Principal};
 use crate::session_time::{SessionClock, SystemClock, TimeError};
 use crate::wake::Wake;
 
+#[cfg(test)]
+mod half_close_tests;
 pub(crate) mod reactor;
 mod tls;
 
