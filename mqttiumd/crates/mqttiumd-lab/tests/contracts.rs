@@ -1419,3 +1419,30 @@ fn an_answer_held_for_reception_order_is_not_an_effect_of_the_step() {
     let sufficient = meaning(&catalog, "effect_capacity", "sufficient");
     assert!(sufficient.contains("held answer"), "{sufficient:?}");
 }
+
+/// Record 0074, as amended 8 December 2026: the row for a retired outcome
+/// of a release at ReleasePending is unreachable under the profile S0
+/// only. In a product that collects receipts, a late
+/// RetiredOutcomeUnavailable for a release that retains its fenced refusal
+/// is absorbed (`registry_fidelity::a_retired_answer_to_a_release_that_retains_its_fenced_refusal_is_absorbed`):
+/// the row says so, and is no product evidence for that point.
+#[test]
+fn the_retired_release_row_keeps_its_profile_qualification_explicit() {
+    let (_, registry) = p1();
+    let row = registry["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .find(|rule| rule["id"] == "inbound_qos2.release_pending.retired.unreachable")
+        .expect("the row");
+    assert_eq!(row["disposition"], "UNREACHABLE");
+    let justification = row["justification"].as_str().expect("a justification");
+    for phrase in [
+        "under S0 only",
+        "collects receipts",
+        "inbound_qos2.release_pending.release_result.retained",
+        "no product evidence",
+    ] {
+        assert!(justification.contains(phrase), "{phrase}: {justification}");
+    }
+}
