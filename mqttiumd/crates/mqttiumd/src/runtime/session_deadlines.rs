@@ -431,7 +431,7 @@ impl SessionDeadlines {
     /// A hold on the boot-time timer's descriptor, open or given up, as
     /// its task's: the descriptor is not released while it lives (tests).
     #[cfg(test)]
-    pub(super) fn hold_boot_timer(&self) -> Box<dyn std::any::Any> {
+    pub(super) fn hold_boot_timer(&self) -> Box<dyn std::any::Any + Send> {
         match &self.boot {
             Boot::Open(timer) => Box::new(timer.shared.clone()),
             Boot::Closed(shared, _, _) => Box::new(shared.upgrade().expect("a timer held")),
