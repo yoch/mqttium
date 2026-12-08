@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from tcp_probe import (
     Frame, FrameDecoder, Observations, ReceiptFailure, Wire, assert_no_positive_ack,
-    assert_stale_filtered, connect_packet, publish_packet, read_events, variable_integer,
+    assert_stale_filtered, connect_packet, positive_acknowledgements, publish_packet, read_events, variable_integer,
 )
 
 
@@ -124,6 +124,11 @@ class ProbeTests(unittest.TestCase):
                 with self.assertRaises(ReceiptFailure) as failure:
                     self.read_product_event(kind, details)
                 self.assertEqual(failure.exception.code, "product_event_details")
+
+    def test_only_a_puback_may_report_no_matching_subscribers(self):
+        self.assertEqual(positive_acknowledgements(0x40), (0, 0x10))
+        self.assertEqual(positive_acknowledgements(0x50), (0,))
+        self.assertEqual(positive_acknowledgements(0x70), (0,))
 
     def test_counters_carry_one_bounded_map_of_decimal_tallies(self):
         accepted = {"counts": {"frame_written": "8", "other": "18446744073709551615"}}
