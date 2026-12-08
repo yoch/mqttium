@@ -90,7 +90,10 @@ class RetainedWire(SessionWire):
         if qos == 0:
             return
         first = self.wait(0x40 if qos == 1 else 0x50, identifier)
-        require(first.ack() == (identifier, 0), 'retained_publisher_ack_refused', repr(first.ack()))
+        # Decision 0049: the PUBACK of a publication that matched no
+        # subscription carries 0x10 (No matching subscribers); a PUBREC stays 0.
+        accepted = ((identifier, 0), (identifier, 0x10)) if qos == 1 else ((identifier, 0),)
+        require(first.ack() in accepted, 'retained_publisher_ack_refused', repr(first.ack()))
         if qos == 2:
             self.send(pubrel_packet(identifier))
             require(self.wait(0x70, identifier).ack() == (identifier, 0), 'retained_publisher_completion_refused')
