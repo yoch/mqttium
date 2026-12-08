@@ -13,11 +13,13 @@ import tempfile
 
 CASES = (
     ('discard-retain-bit', 'mqttiumd/src/codec.rs',
-     'retain: flags & 0x20 != 0,', 'retain: false,',
+     # The non-mutant build's site since commit ec23f1ff.
+     'let retain = flags & 0x20 != 0;', 'let retain = false;',
      'no-targets', 'retained_will_flag_lost_at_open'),
     ('skip-retained-without-targets', 'mqttiumd-store-sqlite/src/lib.rs',
-     'if retained_mask.is_some() && length > 0 && !expired {',
-     'if retained_mask.is_some() && length > 0 && !expired && (admit.will_source.is_none() || !targets.is_empty()) {',
+     # The install condition is a named value since commit 6ff8893e.
+     'let will_install_retained = retained_mask.is_some() && length > 0 && !expired;',
+     'let will_install_retained = retained_mask.is_some() && length > 0 && !expired && (admit.will_source.is_none() || !targets.is_empty());',
      'no-targets', 'will_without_targets_missing_retained_value'),
     ('release-owed-previous-payload', 'mqttiumd-store-sqlite/src/retained.rs',
      'if refs == 0 {', 'if refs <= 1 {',
