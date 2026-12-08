@@ -234,8 +234,10 @@ def framing(binary: Path, case: Path) -> dict:
         # A valid MQTT feature outside the narrow profile must not be confused
         # with a syntactically malformed fixed header.
         start = len(broker.events())
-        with Wire(broker.address, broker.observations, "unsupported-response-information") as wire:
-            wire.send(connect_packet("unsupported", properties=b"\x19\x01"))
+        # Since 99ed5add a CONNECT that only requests Response Information is
+        # taken (none is returned); one that carries a user name is outside.
+        with Wire(broker.address, broker.observations, "unsupported-user-name") as wire:
+            wire.send(connect_packet("unsupported", user_name="u"))
             expect_rejection(wire, before_connect=True)
         unsupported = broker.wait_event("packet_refused", after=start - 1)
         require(unsupported["details"]["code"] == "ConnectOutsideProfile",

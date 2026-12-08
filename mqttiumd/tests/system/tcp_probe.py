@@ -61,10 +61,14 @@ def packet(header: int, body: bytes) -> bytes:
 
 
 def connect_packet(client_id: str, keep_alive: int = 30, *, properties: bytes | None = None,
-                   flags: int = 0) -> bytes:
+                   flags: int = 0, user_name: str | None = None) -> bytes:
     properties = b"\x11\xff\xff\xff\xff" if properties is None else properties
+    if user_name is not None:
+        flags |= 0x80
     body = b"\x00\x04MQTT\x05" + bytes([flags]) + keep_alive.to_bytes(2, "big")
-    return packet(0x10, body + variable_integer(len(properties)) + properties + utf8(client_id))
+    credentials = b"" if user_name is None else utf8(user_name)
+    return packet(0x10, body + variable_integer(len(properties)) + properties + utf8(client_id)
+                  + credentials)
 
 
 def publish_packet(topic: str, payload: bytes, identifier: int, *, dup: bool = False,
