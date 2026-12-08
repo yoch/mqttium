@@ -48,6 +48,8 @@ class PreviewCommandTests(unittest.TestCase):
             (root/"tests/system/normal_helper.py").write_text("recovery = True\n")
             (root/"contracts/v1").mkdir(parents=True)
             (root/"contracts/v1/product-profile.json").write_text('{"receipt_slots":8192}\n')
+            (root/"contracts/schema/v1").mkdir(parents=True)
+            (root/"contracts/schema/v1/product-event.schema.json").write_text('{"$defs":{}}\n')
             for name in ("LICENSE","NOTICE"):
                 (root.parent/name).write_text("license fixture")
             product=root/"crates"/"mqttiumd"
@@ -78,7 +80,8 @@ class PreviewCommandTests(unittest.TestCase):
                              "run-forward-reception.sh", "pilot/forward_client.py", "SPLIT.md", "run-split-reception.sh", "SITE.md", "run-site-reception.sh", "pilot/operate.py",
                              "tests/system/policy_transition_reception.py", "tests/system/normal_helper.py",
                              "preview/demo-pki.py", "preview/policy-demo.py", "qualification/decision.md",
-                             "contracts/v1/product-profile.json"):
+                             "contracts/v1/product-profile.json",
+                             "contracts/schema/v1/product-event.schema.json"):
                     self.assertTrue(any(member.endswith("/"+name) for member in names),
                                     "packaged_pilot_dependency_missing: "+name)
                 info=next(item for item in packed.getmembers() if item.name.endswith("/BUILD.json"))

@@ -6,6 +6,7 @@ wire grammar serves adversarial system probes, not a general MQTT client.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 import hashlib
 import json
 import os
@@ -312,6 +313,22 @@ def assert_stale_filtered(events: list[dict], generation: str) -> None:
     require(any(event["kind"] == "stale_generation_ignored" for event in stale), "missing_stale_rejection")
 
 
+@functools.cache
+def ready_details_limit() -> int:
+    """Read the field bound of `ready` from the v1 product-event schema.
+
+    `ready` has its own closed record (decision 0067); a second numeric copy
+    here would fall behind the schema when the readiness record grows.
+    """
+    path = Path(__file__).resolve().parents[2] / "contracts/schema/v1/product-event.schema.json"
+    with path.open("rb") as stream:
+        encoded = stream.read(262145)
+    require(len(encoded) <= 262144, "product_event_schema_budget")
+    limit = json.loads(encoded)["$defs"]["ready_details"]["maxProperties"]
+    require(isinstance(limit, int) and 40 <= limit <= 256, "product_event_schema_bound")
+    return limit
+
+
 def read_events(path: Path) -> list[dict]:
     if not path.exists():
         return []
@@ -333,7 +350,8 @@ def read_events(path: Path) -> list[dict]:
         require(isinstance(event.get("kind"), str) and len(event["kind"]) <= 48, "product_event_kind")
         require(isinstance(event.get("pid"), int) and event["pid"] > 0, "product_event_pid")
         details = event.get("details", {})
-        require(isinstance(details, dict) and len(details) <= 40, "product_event_details")
+        limit = ready_details_limit() if event["kind"] == "ready" else 40
+        require(isinstance(details, dict) and len(details) <= limit, "product_event_details")
         # Only these typed optional identities admit null. A missing old or
         # expected incarnation is a fact, not an empty diagnostic string.
         nullable = {("command_submitted", "expected_session"),

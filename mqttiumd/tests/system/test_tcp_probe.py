@@ -112,13 +112,18 @@ class ProbeTests(unittest.TestCase):
             path.write_text(json.dumps(event) + "\n")
             return read_events(path)
 
-    def test_ready_capabilities_have_a_bounded_forty_field_budget(self):
-        details = {f"field_{i}": i for i in range(40)}
-        self.assertEqual(self.read_product_event("ready", details)[0]["details"], details)
-        details["field_40"] = 40
-        with self.assertRaises(ReceiptFailure) as failure:
-            self.read_product_event("ready", details)
-        self.assertEqual(failure.exception.code, "product_event_details")
+    def test_ready_capabilities_are_bounded_by_the_schema_and_other_kinds_by_forty(self):
+        schema = Path(__file__).resolve().parents[2] / "contracts/schema/v1/product-event.schema.json"
+        limit = json.loads(schema.read_text())["$defs"]["ready_details"]["maxProperties"]
+        self.assertGreater(limit, 40)
+        for kind, bound in (("ready", limit), ("starting", 40)):
+            with self.subTest(kind=kind):
+                details = {f"field_{i}": i for i in range(bound)}
+                self.assertEqual(self.read_product_event(kind, details)[0]["details"], details)
+                details[f"field_{bound}"] = bound
+                with self.assertRaises(ReceiptFailure) as failure:
+                    self.read_product_event(kind, details)
+                self.assertEqual(failure.exception.code, "product_event_details")
 
     def test_lifecycle_optional_identity_nulls_keep_their_exact_context(self):
         for kind, details in (

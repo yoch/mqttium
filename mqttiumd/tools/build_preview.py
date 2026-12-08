@@ -42,6 +42,10 @@ def copy_pilot_files(root: Path, package: Path) -> None:
     (package / "contracts/v1").mkdir(parents=True, exist_ok=True)
     shutil.copy2(root / "contracts/v1/product-profile.json",
                  package / "contracts/v1/product-profile.json")
+    # The copied probe bounds the readiness record by this schema.
+    (package / "contracts/schema/v1").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(root / "contracts/schema/v1/product-event.schema.json",
+                 package / "contracts/schema/v1/product-event.schema.json")
     # Ship the existing normal socket helpers used by charged restoration.
     # Follow only local Python imports, without copying proof laboratories.
     modules = ["policy_transition_reception"]
