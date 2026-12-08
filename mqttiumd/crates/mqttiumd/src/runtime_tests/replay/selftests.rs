@@ -129,6 +129,39 @@ fn a_signal_left_on_a_runnable_pass_is_consumed_and_the_next_idle_pass_waits() {
     );
 }
 
+/// A transport accepted while the close credit it needs is not there
+/// waits in the acceptor's lane, as the served loop leaves it
+/// (`start::accept_some`): the replay's pass neither takes nor refuses it,
+/// and a pass after the credit returned takes it. The credit is short here
+/// because the test lowers the closing lane's bound, which stands for
+/// queued closing facts holding its places.
+#[test]
+fn a_transport_waiting_for_close_credit_stays_in_the_acceptors_lane() {
+    let (_dir, world, result) = started("close-credit", "connect a\nacceptor\n");
+    result.unwrap();
+    let mut world = world.borrow_mut();
+    let bound = {
+        let runtime = world.runtime.as_mut().unwrap();
+        let bound = runtime.limits.closing_inputs;
+        runtime.limits.closing_inputs = 1;
+        assert!(runtime.accept_waits_for_close_credit());
+        bound
+    };
+    assert!(world.enabled(Actor::Coord), "the acceptor's signal");
+    let outcome = world.step(Actor::Coord).unwrap();
+    assert!(!outcome.contains("accepted a"), "{outcome}");
+    assert_eq!(world.accepted.len(), 1, "the lane lost the transport");
+    // The credit returns; the pass that returns it asks for the next one.
+    let runtime = world.runtime.as_mut().unwrap();
+    runtime.limits.closing_inputs = bound;
+    assert!(!runtime.accept_waits_for_close_credit());
+    runtime.wake.wake();
+    let outcome = world.step(Actor::Coord).unwrap();
+    assert!(outcome.contains("accepted a as "), "{outcome}");
+    assert!(!outcome.contains("accepted a as 0;"), "refused: {outcome}");
+    assert!(world.accepted.is_empty());
+}
+
 #[test]
 fn a_step_of_an_actor_that_is_not_enabled_fails_the_replay() {
     let dir = Directory::new("not-enabled");
