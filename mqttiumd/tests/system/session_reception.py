@@ -87,7 +87,15 @@ def announced(broker) -> dict:
     """
     details = getattr(broker, 'session_announced', None)
     if details is None:
-        ready = [event for event in broker.events() if event['kind'] == 'ready']
+        # Broker.ready() already read and checked the ready record. Only it
+        # is read here: later lifecycle records carry structured details.
+        ready = []
+        with broker.events_path.open('rb') as stream:
+            for line in stream:
+                if line.endswith(b'\n') and b'"kind":"ready"' in line:
+                    event = json.loads(line)
+                    if event.get('kind') == 'ready' and event.get('pid') == broker.process.pid:
+                        ready.append(event)
         require(len(ready) == 1, 'session_ready_not_unique')
         details = broker.session_announced = ready[0]['details']
     return details
