@@ -367,3 +367,63 @@ fn a_repeat_of_a_pending_admission_releases_another_exchanges_held_answer() {
     assert!(taken(&mut owner).is_empty());
     assert!(owner.outbox.release(key).is_ok());
 }
+
+/// Identifier 1 awaits its PUBREL. On the connection Y (20) is pending,
+/// C (21) and H (22) are committed behind it with their PUBRECs held, and
+/// a repeat of 1 has its PUBREC held behind H. Y's commit answers Y and
+/// releases C's PUBREC: H's is eligible and still held, and 1's behind it.
+fn repeat_held_behind_an_eligible_answer() -> Owner {
+    let mut owner = resumed_with(64, 1);
+    let y = applied(&mut owner, publish(20, 1));
+    let c = applied(&mut owner, publish(21, 2));
+    let h = applied(&mut owner, publish(22, 3));
+    assert!(admit(&mut owner, &c, 21).is_empty(), "C's PUBREC waits");
+    assert!(admit(&mut owner, &h, 22).is_empty(), "H's PUBREC waits");
+    assert!(
+        applied(&mut owner, publish(1, 4)).is_empty(),
+        "the repeated PUBREC waits"
+    );
+    assert_eq!(pubrecs(&admit(&mut owner, &y, 20)), [20, 21]);
+    assert_eq!(phase(&owner, 22), Some(ExchangePhase::AnswerHeld));
+    assert_eq!(phase(&owner, 1), Some(ExchangePhase::AnswerHeld));
+    owner
+}
+
+/// A second repeat of the exchange whose repeated PUBREC is held: its own
+/// PUBREC stays held, but its step releases H's eligible one. With the box
+/// temporarily too full for that PUBREC, the repeat is handed back intact,
+/// nothing changes, and the exchange still awaits its PUBREL. Once room
+/// returns, the repeat emits H's PUBREC, not its own, which stays held.
+#[test]
+fn a_second_held_repeat_without_room_for_another_exchanges_answer_is_handed_back() {
+    let mut owner = repeat_held_behind_an_eligible_answer();
+    let session = super::release_requested::SESSION;
+    let identifier = super::release_requested::id(1);
+    let kept = kept(&owner);
+    let key = squeeze(&mut owner, kept);
+    let counters = owner.counters;
+    let outcome = owner.step_checked(publish(1, 5), WHOLE);
+    let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
+        panic!("short of room for H's PUBREC: {outcome:?}");
+    };
+    assert_eq!(input, publish(1, 5), "handed back intact");
+    assert_eq!(need.resource, Resource::EffectSlots);
+    assert_eq!(owner.counters, counters, "nothing drawn");
+    assert_eq!(phase(&owner, 22), Some(ExchangePhase::AnswerHeld));
+    assert_eq!(phase(&owner, 1), Some(ExchangePhase::AnswerHeld));
+    assert!(
+        owner.awaits_release(session, identifier),
+        "the client may still send PUBREL"
+    );
+    assert!(owner.outbox.release(key).is_ok());
+
+    let emitted = applied(&mut owner, publish(1, 5));
+    assert_eq!(pubrecs(&emitted), [22], "H's PUBREC, not the repeat's");
+    assert_eq!(phase(&owner, 22), Some(ExchangePhase::AwaitPubrel));
+    assert_eq!(
+        phase(&owner, 1),
+        Some(ExchangePhase::AnswerHeld),
+        "the repeat's PUBREC stays held"
+    );
+    assert!(owner.awaits_release(session, identifier));
+}
