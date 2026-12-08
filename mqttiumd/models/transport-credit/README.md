@@ -168,6 +168,13 @@ read (a poisoned lock), which is not modelled.
   PUBLISH; the model lets it sweep at any instant after the retirement
   began, a superset that contains the one chunk. The witness pins the
   chunk: a completion at `WRITTEN_SLOTS + 1`.
+- `finish_close` waits for the task while a tracked frame remains; the
+  runtime waits only while a publication (QoS 0 or above) of the
+  connection waits for its receipt, or on TLS. A tracked acknowledgement,
+  CONNACK or PINGRESP the close fails without waiting, as the released
+  code did: its Failed says the write is not known to have completed, and
+  no message's outcome depends on it. The model's frames stand for the
+  publications.
 - The session clock has two instants: the flush either ends before it
   moves or after; the fallback fires once it has moved.
 - The three steps of `ConnCore::stop` are in `MTakeoverInFlight`; the
