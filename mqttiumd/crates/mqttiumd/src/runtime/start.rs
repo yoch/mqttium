@@ -1601,14 +1601,13 @@ pub(super) fn run_inner_with(
                     // A signal raised during the pass would end the wait at
                     // once (`Wake::wait_until` consumes it first): the next
                     // pass follows without the wait's decision and bound.
-                    if runtime.wake.take_pending() {
+                    let Some(end) = runtime.served_end(idle, accepts_drained, now) else {
                         #[cfg(test)]
                         if runtime.pass_runnable(idle, accepts_drained).is_none() {
                             census_woke(Some(true), true, None, Instant::now());
                         }
                         continue;
-                    }
-                    let end = runtime.end_pass(idle, accepts_drained, now);
+                    };
                     #[cfg(test)]
                     if let Some(until) = end.wait_until() {
                         census_bound(&runtime, until);

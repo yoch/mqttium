@@ -2122,6 +2122,25 @@ impl Runtime<'_> {
         PassEnd::WaitUntil(self.wait_end(now))
     }
 
+    /// How a pass of the served loop ends (`runtime/start.rs`; the
+    /// replay's coordinator makes the same decision): a signal raised
+    /// during the pass would end the wait at once (`Wake::wait_until`
+    /// consumes it first), so it is consumed here, whatever the pass left,
+    /// and the next pass follows without the wait's decision and bound
+    /// (`None`); otherwise `end_pass`.
+    #[inline]
+    pub(super) fn served_end(
+        &mut self,
+        idle: bool,
+        accepts_drained: bool,
+        now: Instant,
+    ) -> Option<PassEnd> {
+        if self.wake.take_pending() {
+            return None;
+        }
+        Some(self.end_pass(idle, accepts_drained, now))
+    }
+
     /// The bound of the wait after a pass at `now` that leaves nothing
     /// runnable (`after_pass`), with its oracles in a test build.
     #[inline]

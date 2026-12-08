@@ -1596,7 +1596,9 @@ impl World {
     }
 
     /// One pass of the served loop of `runtime/start.rs`: the accepts, one
-    /// reading of the clock, `turn_at`, then `after_pass`.
+    /// reading of the clock, `turn_at`, then its decision (`served_end`):
+    /// a signal raised during the pass is consumed and the next pass
+    /// follows at once, as in the served loop.
     fn coord_serve(&mut self) -> ActionResult {
         self.check_send_room()?;
         let mut accepted = Vec::new();
@@ -1624,7 +1626,7 @@ impl World {
             return self.coord_fails(failure);
         }
         let idle = runtime.progress == before;
-        let end = runtime.after_pass(idle, accepts_drained, now);
+        let end = runtime.served_end(idle, accepts_drained, now);
         let mut outcome = String::new();
         for (client, generation) in accepted {
             outcome.push_str(&format!("accepted {client} as {}; ", generation.get()));
@@ -1632,7 +1634,7 @@ impl World {
                 entry.generation = Some(generation);
             }
         }
-        match end.wait_until() {
+        match end.and_then(PassEnd::wait_until) {
             Some(until) => {
                 self.coord_state = State::Waiting { until };
                 match until {
