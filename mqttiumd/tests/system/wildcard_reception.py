@@ -226,18 +226,26 @@ async def filter_edges(binary, case):
                 require(refused.body and refused.body[0]==0x82,'invalid_filter_not_protocol_error')
                 rows.append({'invalid_filter':filter_name,'disconnect_reason':0x82})
             finally:invalid.close()
-        subscriber.send(subscribe_packet(211,(Subscription('$share/group/a',1),)))
-        _,reasons=decode_filter_ack(subscriber.wait(0x90,211))
-        require(reasons==(0x9e,), 'shared_filter_not_explicitly_refused')
+        # Since 81acd13a a shared filter, which the CONNACK announces as
+        # unavailable, refuses its whole SUBSCRIBE with DISCONNECT 0x9E
+        # (docs/migration-from-mosquitto.md), alone or among valid filters.
+        for index,filters in enumerate(((Subscription('$share/group/a',1),),
+                                        (Subscription('valid/#',2),Subscription('$share/group/a',1),Subscription('valid/+',0)))):
+            shared=PubsubWire(broker.address,broker.observations,f'shared-filter-{index}')
+            try:
+                shared.connect(f'shared-filter-{index}',session_present=False)
+                shared.send(subscribe_packet(211,filters));refused=shared.wait(0xe0)
+                require(refused.body and refused.body[0]==0x9e,'shared_filter_not_explicitly_refused')
+            finally:shared.close()
         # SUBSCRIBE mixed results remain in request order.
-        subscriber.send(subscribe_packet(212,(Subscription('valid/#',2),Subscription('$share/group/a',1),Subscription('valid/+',0))))
+        subscriber.send(subscribe_packet(212,(Subscription('valid/#',2),Subscription('valid/a',1),Subscription('valid/+',0))))
         _,reasons=decode_filter_ack(subscriber.wait(0x90,212))
-        require(reasons==(2,0x9e,0),'wildcard_filter_results_reordered',repr(reasons))
-        subscriber.unsubscribe(213,['valid/#','valid/+'])
+        require(reasons==(2,1,0),'wildcard_filter_results_reordered',repr(reasons))
+        subscriber.unsubscribe(213,['valid/#','valid/a','valid/+'])
         subscriber.close();subscriber=None;source.close();source=None
         broker.stop()
         return {'criterion':'filter-edges','status':'PASS','cases':rows,'mixed_reasons':list(reasons),
-                'shared_reason':0x9e,'stop_status':broker.process.returncode}
+                'shared_reason':0x9e,'shared_refusal':'disconnect','stop_status':broker.process.returncode}
     finally:
         if subscriber is not None:subscriber.close()
         if source is not None:source.close()
