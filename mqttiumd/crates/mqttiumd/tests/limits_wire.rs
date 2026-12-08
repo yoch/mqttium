@@ -1488,7 +1488,7 @@ fn a_retained_will_at_the_retained_and_destination_limits() {
 /// only then is the Will admitted, seconds later. At the former limits
 /// (16 targets) the reconnect was answered.
 #[test]
-#[ignore = "finding: a reconnect waiting on a pending retained Will holds the Will back until its CONNECT deadline closes it"]
+#[ignore = "on demand: about 75 s (1 025 destinations); was a finding until a route removal made the deferred Will read again"]
 fn a_reconnect_waits_for_a_retained_will_at_the_destination_limit() {
     retained_will_at_the_limits(true);
 }
