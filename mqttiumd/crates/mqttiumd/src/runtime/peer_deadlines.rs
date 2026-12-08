@@ -145,7 +145,7 @@ pub(super) fn deadline_of(
     if cold.is_some_and(|c| c.retire_code.is_some()) {
         return None;
     }
-    let closing = cold.and_then(|c| c.closing);
+    let closing = cold.and_then(|c| c.closing).map(|f| (f.code, f.decided));
     match kind {
         PeerDeadline::CloseFlush => {
             closing.and_then(|(_, since)| fire_instant(since, CLOSE_FLUSH_FALLBACK, true))

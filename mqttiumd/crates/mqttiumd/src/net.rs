@@ -1044,7 +1044,6 @@ pub(super) struct ConnCore {
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     pub(super) heard: AtomicU64,
-    uncorrelated_complete_enqueued: AtomicU64,
     /// The watermark: every frame admitted up to this sequence number
     /// (`OutgoingState::admitted`) finished on the wire, written or expired
     /// before its first byte, and the receipt it asked for is in its
@@ -1498,7 +1497,6 @@ impl ConnCore {
             wake,
             ready,
             heard: AtomicU64::new(0),
-            uncorrelated_complete_enqueued: AtomicU64::new(0),
             published_seq: AtomicU64::new(0),
             flush_target: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
@@ -2329,11 +2327,11 @@ impl ConnCore {
     pub(super) fn arm_flush(&self) -> (u64, u64) {
         let target = match self.outgoing.lock() {
             Ok(state) => {
-                self.closing.store(true, Ordering::Release);
+                self.mark_closing();
                 state.admitted
             }
             Err(_) => {
-                self.closing.store(true, Ordering::Release);
+                self.mark_closing();
                 return (0, 0);
             }
         };
@@ -2389,9 +2387,7 @@ impl ConnCore {
         shard_events: &mut Vec<ShardIoEvent>,
     ) -> Option<Written> {
         match route {
-            Some(route)
-                if written_effect(&written).map(|id| id.owner) == Some(route.owner_id) =>
-            {
+            Some(route) if written_effect(&written).map(|id| id.owner) == Some(route.owner_id) => {
                 shard_events.extend(route.written_event(written));
                 None
             }
@@ -3158,11 +3154,7 @@ impl ConnCore {
             .map(|route| &**route);
         let mut shard_events = Vec::new();
         let mut reports: Vec<Report> = Vec::new();
-        for report in stalled
-            .into_iter()
-            .flat_map(|st| st.reports)
-            .chain(retired)
-        {
+        for report in stalled.into_iter().flat_map(|st| st.reports).chain(retired) {
             match report {
                 Report::Written(w) => {
                     if let Some(w) = Self::route_written(route, w, &mut shard_events) {
@@ -3173,9 +3165,11 @@ impl ConnCore {
             }
         }
         for correlation in active.into_iter().chain(queued) {
-            if let Some(w) =
-                Self::route_written(route, Written::Failed { correlation, code }, &mut shard_events)
-            {
+            if let Some(w) = Self::route_written(
+                route,
+                Written::Failed { correlation, code },
+                &mut shard_events,
+            ) {
                 reports.push(Report::Written(w));
             }
         }
@@ -4156,33 +4150,14 @@ impl Connection {
     )]
     #[inline]
     pub fn try_send_outgoing(&self, frame: Write) -> Result<(), TrySendError<Write>> {
-        let track_uncorrelated = frame.correlation.is_none() && frame.report != WriteReport::None;
-        let res = {
-            #[cfg(test)]
-            {
-                self.outgoing.try_send(frame)
-            }
-            #[cfg(not(test))]
-            {
-                self.core.try_send_outgoing(frame)
-            }
-        };
-        if res.is_ok() && track_uncorrelated {
-            self.core
-                .uncorrelated_complete_enqueued
-                .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        {
+            self.outgoing.try_send(frame)
         }
-        res
-    }
-
-    /// Monotonic count of uncorrelated frames enqueued with a completion
-    /// report on this connection, used to tie graceful close to the terminal
-    /// frame's own completion.
-    #[inline]
-    pub fn uncorrelated_complete_enqueued(&self) -> u64 {
-        self.core
-            .uncorrelated_complete_enqueued
-            .load(Ordering::Relaxed)
+        #[cfg(not(test))]
+        {
+            self.core.try_send_outgoing(frame)
+        }
     }
 
     /// Begins the closing flush (`ConnCore::arm_flush`): the target, every
@@ -7466,9 +7441,8 @@ mod tests {
         let receipts: Vec<_> = written
             .iter()
             .filter(|receipt| match receipt {
-                Written::Complete { correlation: c, .. } | Written::Failed { correlation: c, .. } => {
-                    *c == correlation(1)
-                }
+                Written::Complete { correlation: c, .. }
+                | Written::Failed { correlation: c, .. } => *c == correlation(1),
                 _ => false,
             })
             .collect();

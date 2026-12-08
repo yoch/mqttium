@@ -76,7 +76,7 @@ python ../tools/formal/run_tlc.py --models-dir models/shard-detach
 
 | Model action | Code | Replay |
 | - | - | - |
-| `CoordMarkClosing` | `Peer::set_closing` / `Runtime::close` -> `Connection::mark_closing` | `shard_sink_refuses_writes_to_closing_connection_and_oversize_publish` |
+| `CoordMarkClosing` | `Runtime::begin_closing_flush` -> `Connection::arm_flush`, or `Runtime::close` -> `Connection::mark_closing` | `shard_sink_refuses_writes_to_closing_connection_and_oversize_publish` |
 | `IoPublishAck` | `ConnCore::push_incoming_batch` -> `ShardInbox::push_batch` (`Unpublished` only) | `runtime::tests::sharded_detach` (trace check) |
 | `IoPublishWritten` | `ConnCore::flush_reports` / `finish_task` -> `ShardInbox::push_batch` (`Unpublished` only) | `runtime::tests::sharded_detach` (trace check) |
 | `IoFinish` | I/O task publishes final shard events and exits | `submitted_ack_precedes_detach_even_when_the_writer_withholds_credit` |

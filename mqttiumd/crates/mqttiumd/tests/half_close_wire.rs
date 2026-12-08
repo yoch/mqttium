@@ -337,7 +337,11 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds() {
         // Its end of stream or its reset, within the same bound: a read
         // that times out is no end.
         subscriber
-            .set_read_timeout(Some(BOUND.saturating_sub(ended.elapsed()).max(Duration::from_millis(1))))
+            .set_read_timeout(Some(
+                BOUND
+                    .saturating_sub(ended.elapsed())
+                    .max(Duration::from_millis(1)),
+            ))
             .unwrap();
         let mut rest = Vec::new();
         match subscriber.read_to_end(&mut rest) {
@@ -346,7 +350,10 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds() {
             Err(error) => panic!("{mode:?}: no end of stream within the bound: {error:?} ({code})"),
         }
         let took = ended.elapsed();
-        assert!(took < BOUND, "{mode:?}: stream ended after {took:?} ({code})");
+        assert!(
+            took < BOUND,
+            "{mode:?}: stream ended after {took:?} ({code})"
+        );
         assert!(
             !rest.ends_with(&[0xe0, 2, 0x81, 0]),
             "{mode:?}: the reply left whole ({code})"

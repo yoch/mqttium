@@ -1052,8 +1052,7 @@ impl EffectSink for Sink<'_, '_> {
                 self.outgoing_bindings.insert(binding_key, binding);
                 let track_written = write_expiry.is_some()
                     || peer.blocked_output() == Some(id)
-                    || self.events.records("frame_written")
-                    || cfg!(any(test, feature = "test-hooks"));
+                    || self.events.records("frame_written");
                 match peer.io.try_send_outgoing(net::Write {
                     expiry: write_expiry,
                     correlation: track_written.then_some((id, connection)),

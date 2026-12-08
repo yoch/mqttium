@@ -493,15 +493,35 @@ pub struct Config {
     pub tls: Option<TlsFiles>,
     pub delivery_shards: usize,
 }
+/// The facts of a connection's close, latched once, at the first decision to
+/// close it (`Runtime::latch_close_facts`): neither the length of the flush
+/// before the transport retires, nor a failure of a write during it, nor the
+/// fallback that ends it changes them (ADR 0076).
+#[derive(Clone, Copy)]
+struct CloseFacts {
+    code: &'static str,
+    /// The monotonic instant of the decision: the flush fallback runs from it.
+    decided: Instant,
+    /// The session clock at the decision: a finite session expiry runs from
+    /// it. `None` only between `Peer::set_closing` and the end of the step
+    /// that called it (`Runtime::settle_closing`).
+    observed_at: Option<u64>,
+    /// The client's DISCONNECT: the session expiry it set, if it set one.
+    expiry: Option<SessionExpiry>,
+    /// The client's DISCONNECT: whether the Will is published.
+    will: Option<bool>,
+}
+
 /// Cold connection state allocated lazily only when a peer holds backpressure
 /// buffers, multi-part subscribe requests, deferred publishes, or close state.
 /// Idle and steady-state peers keep `cold == None` (zero heap bytes).
 #[derive(Default)]
 struct PeerCold {
     opened_by_foreign: Option<OperationId>,
-    will_disconnect: Option<bool>,
-    disconnect_expiry: Option<SessionExpiry>,
-    close_observed_at: Option<u64>,
+    /// The facts of the close, latched once at the first decision to close
+    /// (`Runtime::latch_close_facts`; a closing reply's code and instant by
+    /// `Peer::set_closing`, its session clock then in the same step).
+    closing: Option<CloseFacts>,
     /// The next packet of this connection, taken from its lane and not
     /// yet given to the core: a packet behind a CONNECT that is still
     /// being opened, or a business packet the lane has no place for.
@@ -510,15 +530,9 @@ struct PeerCold {
     /// other work holds.
     capacity_wait: Option<Instant>,
     requests: Option<Requests>,
-    closing: Option<(&'static str, Instant)>,
-    /// Uncorrelated completion sequence of the terminal closing frame that
-    /// triggered `closing`; graceful retirement waits until `collect_written`
-    /// observes at least this sequence so earlier completions never close early.
-    closing_write_seq: u64,
-    uncorrelated_complete_seen: u64,
-    /// Set once `uncorrelated_complete_seen >= closing_write_seq` while
-    /// `closing.is_some()`, persisting retirement across TLS deferral passes.
-    closing_flushed: bool,
+    /// The target of the closing flush (`Connection::arm_flush`): the
+    /// retirement begins once the transport's watermark reaches it.
+    flush_target: Option<u64>,
     deferred_publish: Option<DeferredPublish>,
     /// The packets read past `deferred_publish`, in their order, with their
     /// bytes counted.
@@ -547,15 +561,11 @@ impl PeerCold {
     #[inline]
     fn is_empty(&self) -> bool {
         self.opened_by_foreign.is_none()
-            && self.will_disconnect.is_none()
-            && self.disconnect_expiry.is_none()
-            && self.close_observed_at.is_none()
+            && self.closing.is_none()
             && self.held_packet.is_none()
             && self.capacity_wait.is_none()
             && self.requests.is_none()
-            && self.closing.is_none()
-            && self.uncorrelated_complete_seen == 0
-            && !self.closing_flushed
+            && self.flush_target.is_none()
             && self.deferred_publish.is_none()
             && self.behind.is_empty()
             && self.blocked_output.is_none()
@@ -572,7 +582,6 @@ impl PeerCold {
             || self.requests.is_some()
             || self.blocked_output.is_some()
             || self.closing.is_some()
-            || self.closing_flushed
     }
 
     #[inline]
@@ -721,17 +730,43 @@ impl Peer {
         }
     }
 
-    #[inline]
-    fn closing(&self) -> Option<(&'static str, Instant)> {
-        self.cold.as_ref().and_then(|c| c.closing)
+    /// Latches close facts as a decision to close at `decided` would
+    /// (tests that place the decision in time).
+    #[cfg(test)]
+    fn decide_close_for_test(&mut self, code: &'static str, decided: Instant) {
+        self.cold_mut().closing = Some(CloseFacts {
+            code,
+            decided,
+            observed_at: Some(0),
+            expiry: None,
+            will: None,
+        });
     }
 
+    /// The code and the instant of the decision to close, once taken.
+    #[inline]
+    fn closing(&self) -> Option<(&'static str, Instant)> {
+        self.cold
+            .as_ref()
+            .and_then(|c| c.closing)
+            .map(|facts| (facts.code, facts.decided))
+    }
+
+    /// A closing reply was queued: its code and the instant of the
+    /// decision, unless a decision came before. The connection is closing
+    /// from now on (no shard frame, no packet read). The step that called
+    /// this latches the session clock and arms the flush
+    /// (`Runtime::settle_closing`).
     #[inline]
     fn set_closing(&mut self, value: (&'static str, Instant)) {
-        let terminal_seq = self.io.uncorrelated_complete_enqueued();
         let cold = self.cold_mut();
-        cold.closing = Some(value);
-        cold.closing_write_seq = terminal_seq;
+        cold.closing.get_or_insert(CloseFacts {
+            code: value.0,
+            decided: value.1,
+            observed_at: None,
+            expiry: None,
+            will: None,
+        });
         self.io.mark_closing();
     }
 
@@ -1966,12 +2001,12 @@ impl Runtime<'_> {
                                     })
                                     .is_ok()
                             {
-                                peer.set_closing((code, crate::mono::now()));
-                                self.pending_peers.insert(generation);
                                 flushing = true;
                             }
                         }
-                        if !flushing {
+                        if flushing {
+                            self.begin_closing_flush(generation, code)?;
+                        } else {
                             self.close(generation, code)?;
                         }
                     }
@@ -3903,21 +3938,159 @@ impl Runtime<'_> {
         ) || matches!(input, Input::StoreResult { operation, .. } if self.owner.lifecycle_operation_is_live(*operation) || self.owner.will_operation_is_live(*operation))
             || matches!(input,Input::Deadline {token,..} if self.owner.collection_deadline_is_live(*token) || self.owner.lifecycle_deadline_is_live(*token) || self.owner.will_deadline_is_live(*token))
     }
+    /// The one writer of a connection's close facts (`CloseFacts`): the
+    /// first decision to close latches its code and the clocks, and the
+    /// client's DISCONNECT (`disconnect`: its session expiry, its Will
+    /// decision and the session clock at its decoding) its intent. A later
+    /// call changes nothing and returns what was latched.
+    fn latch_close_facts(
+        &mut self,
+        generation: ConnectionGeneration,
+        code: &'static str,
+        disconnect: Option<(Option<SessionExpiry>, Option<bool>, u64)>,
+    ) -> Result<Option<CloseFacts>, Failure> {
+        let Some(peer) = self.peers.get(&generation) else {
+            return Ok(None);
+        };
+        let latched = peer.cold.as_ref().and_then(|c| c.closing);
+        if let Some(facts) = latched
+            && facts.observed_at.is_some()
+        {
+            return Ok(Some(facts));
+        }
+        let observed_at = match disconnect {
+            Some((_, _, observed_at)) => observed_at,
+            None => self.session_now()?,
+        };
+        if let Some(mut facts) = latched {
+            // A closing reply's decision (`Peer::set_closing`): its clock.
+            facts.observed_at = Some(observed_at);
+            return Ok(self.write_close_facts(generation, facts, true));
+        }
+        let facts = CloseFacts {
+            code,
+            decided: crate::mono::now(),
+            observed_at: Some(observed_at),
+            expiry: disconnect.and_then(|(expiry, _, _)| expiry),
+            will: disconnect.and_then(|(_, will, _)| will),
+        };
+        Ok(self.write_close_facts(generation, facts, false))
+    }
+
+    /// The one store of `PeerCold::closing` besides the code and instant a
+    /// closing reply records (`Peer::set_closing`): once, unless `replace`
+    /// (the clock of that reply, or the end of the peer's input, whose
+    /// decision came before the reply the same pass applied). Returns what
+    /// is latched.
+    fn write_close_facts(
+        &mut self,
+        generation: ConnectionGeneration,
+        facts: CloseFacts,
+        replace: bool,
+    ) -> Option<CloseFacts> {
+        let cold = self.peers.get_mut(&generation)?.cold_mut();
+        match cold.closing {
+            Some(latched) if !replace => Some(latched),
+            _ => {
+                cold.closing = Some(facts);
+                Some(facts)
+            }
+        }
+    }
+
+    /// The closing flush (ADR 0076): the facts are latched now, the
+    /// shard's frames refused, and the connection retires once every frame
+    /// admitted so far has left its transport (the watermark,
+    /// `Connection::flush_complete`), at the closing fallback, or when its
+    /// transport ends. Taken for a closing reply the core queued (a
+    /// refusal, its DISCONNECT, a take-over) and for the end of the peer's
+    /// input (`on_input_ended`); a second call raises the target to what
+    /// was admitted since.
+    fn begin_closing_flush(
+        &mut self,
+        generation: ConnectionGeneration,
+        code: &'static str,
+    ) -> Result<(), Failure> {
+        let Some(facts) = self.latch_close_facts(generation, code, None)? else {
+            return Ok(());
+        };
+        let peer = self.peers.get_mut(&generation).expect("live peer");
+        if peer.retire_code().is_some() {
+            return Ok(());
+        }
+        let (target, done) = peer.io.arm_flush();
+        // On TLS the visit of the connection retires it, once the frame
+        // facts before the flush are applied (its terminal grace).
+        if done >= target && !peer.io.is_tls() {
+            return self.close(generation, facts.code);
+        }
+        peer.cold_mut().flush_target = Some(target);
+        self.pending_peers.insert(generation);
+        Ok(())
+    }
+
+    /// The peer ended its input (`code`) and its transport still writes.
+    /// The end is the decision to close, unless one came before. The
+    /// inputs already queued are applied first, as the connection's last:
+    /// their replies are queued (a closing one among them, whose facts the
+    /// end's then replace: the end was decided before it); then
+    /// everything queued for the connection is flushed before it retires.
+    fn on_input_ended(
+        &mut self,
+        generation: ConnectionGeneration,
+        code: &'static str,
+    ) -> Result<(), Failure> {
+        let Some(peer) = self.peers.get(&generation) else {
+            return Ok(());
+        };
+        let decided_before = peer.cold.as_ref().is_some_and(|c| c.closing.is_some());
+        let end = if decided_before {
+            None
+        } else {
+            Some(CloseFacts {
+                code,
+                decided: crate::mono::now(),
+                observed_at: Some(self.session_now()?),
+                expiry: None,
+                will: None,
+            })
+        };
+        self.drain_inputs()?;
+        if let Some(end) = end
+            && self
+                .peers
+                .get(&generation)
+                .is_some_and(|peer| peer.retire_code().is_none())
+        {
+            self.write_close_facts(generation, end, true);
+        }
+        self.begin_closing_flush(generation, code)
+    }
+
+    /// Begins the retirement of a connection under the facts of the first
+    /// decision to close it (`code` when there was none). Every receipt its
+    /// transport published is read first, to the lane's end. While a
+    /// tracked frame of the connection remains, or for TLS, the transport
+    /// must finish before the close: its last receipts then follow, and
+    /// the close fails only what none of them answered.
     fn close(
         &mut self,
         generation: ConnectionGeneration,
         code: &'static str,
     ) -> Result<(), Failure> {
-        let Some(peer) = self.peers.get_mut(&generation) else {
+        let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
         if peer.retire_code().is_some() {
             return Ok(());
         }
+        let code = self
+            .latch_close_facts(generation, code, None)?
+            .map_or(code, |facts| facts.code);
+        let peer = self.peers.get_mut(&generation).expect("live peer");
         let cold = peer.cold_mut();
         cold.retire_code = Some(code);
-        cold.closing.get_or_insert((code, crate::mono::now()));
-        let needs_observed = cold.close_observed_at.is_none();
+        cold.flush_target = None;
         peer.io.mark_closing();
         self.pending_peers.insert(generation);
         #[cfg(feature = "model-trace")]
@@ -3926,56 +4099,76 @@ impl Runtime<'_> {
             "BeginClose",
             serde_json::json!({ "code": code }),
         );
-        if needs_observed {
-            let observed = self.session_now()?;
-            self.peers
-                .get_mut(&generation)
-                .expect("live retiring peer")
-                .cold_mut()
-                .close_observed_at = Some(observed);
-        }
         self.peers[&generation].io.close();
-        let must_preserve_write_facts = self.frames.values().any(|frame| {
-            frame.connection.generation == generation && frame.kind == FrameKind::Publish
-        }) || self.terminal_inputs.iter().any(|input| {
-            matches!(input,
-            Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..}
-                if connection.generation == generation)
-        });
-        // The completion of a QoS 0 frame its transport already published
-        // (parked for the next single-owner pass, or published by a reactor
-        // thread at any instant) is collected under this generation before
-        // the close refuses what is left (SO2).
-        let qos0_pending = self.frames.values().any(|frame| {
-            frame.connection.generation == generation && frame.kind == FrameKind::Publish0
-        });
-        if must_preserve_write_facts || qos0_pending {
-            self.collect_written(generation)?;
+        self.collect_written_to_empty(generation)?;
+        let tls = self.peers[&generation].io.is_tls();
+        if tls || self.frames_of(generation) || self.terminal_inputs_of(generation) {
             self.drain_inputs()?;
-            // An accepted QoS 1 frame retains its authoritative generation
-            // until its stopped producer has published all network facts.
-            if must_preserve_write_facts
-                && (self
-                    .frames
-                    .values()
-                    .any(|frame| frame.connection.generation == generation)
-                    || self.terminal_inputs.iter().any(|input| {
-                        matches!(input,
-                        Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..}
-                            if connection.generation == generation)
-                    }))
-            {
+        }
+        if tls || self.frames_of(generation) || self.terminal_inputs_of(generation) {
+            // The transport's last receipts are published before
+            // `is_finished` reads true.
+            if !self.peers[&generation].io.is_finished() {
+                return Ok(());
+            }
+            self.collect_written_to_empty(generation)?;
+            self.drain_inputs()?;
+            if self.terminal_inputs_of(generation) {
                 return Ok(());
             }
         }
-        // A TLS task ends its own transport: close_notify, then the
-        // shutdown. Its peer keeps its place until the task has finished,
-        // so nothing is bound to another generation while the old socket
-        // can still write. The retiring pass of `connections` finishes it.
-        if self.peers[&generation].io.is_tls() && !self.peers[&generation].io.is_finished() {
-            return Ok(());
-        }
         self.finish_close(generation, code)
+    }
+
+    /// The connections the sink marked: each is visited, and a closing
+    /// reply it queued (`Peer::set_closing`) begins its flush now.
+    #[cold]
+    fn sink_marked_pending(&mut self) -> Result<(), Failure> {
+        let mut marked = std::mem::take(&mut self.sink_mark_pending);
+        let mut res = Ok(());
+        for generation in marked.drain(..) {
+            self.pending_peers.insert(generation);
+            if res.is_ok() {
+                res = self.settle_closing(generation);
+            }
+        }
+        self.sink_mark_pending = marked;
+        res
+    }
+
+    /// A closing reply recorded by `Peer::set_closing` (its code and its
+    /// instant) begins its flush: the session clock of the decision is
+    /// latched and the flush armed (`begin_closing_flush`). Called in the
+    /// step that recorded it: the sink's, or the visit of the connection.
+    fn settle_closing(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
+        let Some(code) = self.peers.get(&generation).and_then(|peer| {
+            let facts = peer.cold.as_ref()?.closing?;
+            (facts.observed_at.is_none() && peer.retire_code().is_none()).then_some(facts.code)
+        }) else {
+            return Ok(());
+        };
+        self.begin_closing_flush(generation, code)
+    }
+
+    /// Whether a publication of `generation`, of any QoS, waits for its
+    /// receipt: its outcome is the message's, which a close must not
+    /// decide in place of the transport. Another frame (an acknowledgement,
+    /// a CONNACK, a PINGRESP) a close fails without waiting, as before:
+    /// Failed says that its write is not known to have completed.
+    fn frames_of(&self, generation: ConnectionGeneration) -> bool {
+        self.frames.values().any(|frame| {
+            frame.connection.generation == generation
+                && matches!(frame.kind, FrameKind::Publish | FrameKind::Publish0)
+        })
+    }
+
+    /// Whether a frame result of `generation` waits in the terminal lane.
+    fn terminal_inputs_of(&self, generation: ConnectionGeneration) -> bool {
+        self.terminal_inputs.iter().any(|input| {
+            matches!(input,
+            Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..}
+                if connection.generation == generation)
+        })
     }
 
     fn finish_close(
@@ -4012,9 +4205,9 @@ impl Runtime<'_> {
                 match peer.cold.as_deref() {
                     Some(c) => (
                         c.capacity_wait,
-                        c.close_observed_at,
-                        c.disconnect_expiry,
-                        c.will_disconnect,
+                        c.closing.and_then(|facts| facts.observed_at),
+                        c.closing.and_then(|facts| facts.expiry),
+                        c.closing.and_then(|facts| facts.will),
                     ),
                     None => (None, None, None, None),
                 };
@@ -4411,16 +4604,23 @@ impl Runtime<'_> {
                         }
                         peer.session = Some(session);
                         peer.set_opened_by(changed_by, origin);
-                        if let Some(intent) = close_intent {
-                            let cold = peer.cold_mut();
-                            cold.will_disconnect = intent.will;
-                            cold.disconnect_expiry = Some(intent.expiry);
-                            cold.close_observed_at = Some(intent.observed_at);
-                        }
                         peer.connected = true;
                         // The ordered CONNACK, not cache installation, releases
                         // the bounded pre-CONNACK ingress gate.
                         peer.pending = true;
+                        // The client's DISCONNECT, read while the session
+                        // opened, latched the facts of the close already.
+                        if let Some(intent) = close_intent {
+                            self.latch_close_facts(
+                                generation,
+                                "client_disconnect",
+                                Some((
+                                    intent.explicit.then_some(intent.expiry),
+                                    intent.will,
+                                    intent.observed_at,
+                                )),
+                            )?;
+                        }
                     } else {
                         if let Some(intent) = close_intent.or_else(|| {
                             (expiry == SessionExpiry::OnDisconnect).then_some(CloseIntent {
@@ -5746,9 +5946,7 @@ impl Runtime<'_> {
                         self.releases.effect("inline dispatch")?;
                     }
                     if !self.sink_mark_pending.is_empty() {
-                        for generation in self.sink_mark_pending.drain(..) {
-                            self.pending_peers.insert(generation);
-                        }
+                        self.sink_marked_pending()?;
                     }
                     if !self.sink_attach_ready.is_empty() || !self.sink_suback_ready.is_empty() {
                         self.inline_shard_ready()?;
@@ -6656,9 +6854,7 @@ impl Runtime<'_> {
             self.writer.wake_control();
         }
         if !self.sink_mark_pending.is_empty() {
-            for generation in self.sink_mark_pending.drain(..) {
-                self.pending_peers.insert(generation);
-            }
+            self.sink_marked_pending()?;
         }
         if !self.sink_attach_ready.is_empty() {
             let mut ready = std::mem::take(&mut self.sink_attach_ready);
@@ -7866,33 +8062,6 @@ impl Runtime<'_> {
         self.close(generation, "not_authorized")
     }
 
-    /// The peer ended its input (`code`) and its transport still writes:
-    /// whether a reply the inputs just applied left owed (a refusal, a
-    /// server DISCONNECT, `closing`) keeps the connection open until that
-    /// reply is written or the closing fallback, as any closing connection.
-    /// Its close then records `code`, as it did when the transport retired
-    /// on the end.
-    fn reply_owed_past_input_end(
-        &mut self,
-        generation: ConnectionGeneration,
-        code: &'static str,
-    ) -> bool {
-        let Some(peer) = self.peers.get_mut(&generation) else {
-            return false;
-        };
-        let Some(cold) = peer.cold.as_mut() else {
-            return false;
-        };
-        match cold.closing {
-            Some((_, since)) if !cold.closing_flushed && cold.retire_code.is_none() => {
-                cold.closing = Some((code, since));
-                self.pending_peers.insert(generation);
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// A fixed header the transport refused: the transport reads no
     /// further packet. An MQTT 5 client that holds its CONNACK is told why
     /// before the close. A refused first header names no protocol version
@@ -8288,12 +8457,11 @@ impl Runtime<'_> {
                     .ok_or_else(|| Failure::plain("generation_missing"))?;
                 let connect_expiry = p.connect_expiry;
                 let will_managed = p.will_managed;
-                {
-                    let cold = p.cold_mut();
-                    cold.will_disconnect = Some(publish_will);
-                    cold.disconnect_expiry = expiry;
-                    cold.close_observed_at = Some(observed_at);
-                }
+                self.latch_close_facts(
+                    generation,
+                    "client_disconnect",
+                    Some((expiry, Some(publish_will), observed_at)),
+                )?;
                 if let Some(pending) = self
                     .session_requests
                     .values_mut()
@@ -8694,9 +8862,6 @@ impl Runtime<'_> {
                     let mut tls_close = None;
                     let mut write_close = None;
                     let mut input_ended = false;
-                    // The input end came from a transport still open for
-                    // output (`Incoming::InputEnded`).
-                    let mut ended_open = false;
                     if has_wire_progress {
                         self.wire_progress(generation)?;
                     }
@@ -8870,17 +9035,7 @@ impl Runtime<'_> {
                                     }
                                     net::Incoming::InputEnded { code } => {
                                         hit_terminal = true;
-                                        if tls {
-                                            input_ended = true;
-                                            ended_open = true;
-                                            tls_close = Some(code);
-                                            stopped_early = true;
-                                            break;
-                                        }
-                                        self.drain_inputs()?;
-                                        if !self.reply_owed_past_input_end(generation, code) {
-                                            self.close(generation, code)?;
-                                        }
+                                        self.on_input_ended(generation, code)?;
                                         stopped_early = true;
                                         break;
                                     }
@@ -9141,16 +9296,7 @@ impl Runtime<'_> {
                                     break;
                                 }
                                 Ok(net::Incoming::InputEnded { code }) => {
-                                    if tls {
-                                        input_ended = true;
-                                        ended_open = true;
-                                        tls_close = Some(code);
-                                        break;
-                                    }
-                                    self.drain_inputs()?;
-                                    if !self.reply_owed_past_input_end(generation, code) {
-                                        self.close(generation, code)?;
-                                    }
+                                    self.on_input_ended(generation, code)?;
                                     break;
                                 }
                                 Ok(net::Incoming::Closed { code }) => {
@@ -9195,6 +9341,19 @@ impl Runtime<'_> {
                     {
                         write_close.get_or_insert(code);
                     }
+                    // A closing reply the packets just read queued
+                    // (`Peer::set_closing`) begins its flush in this step.
+                    let (unsettled, flushing) = self
+                        .peers
+                        .get(&generation)
+                        .and_then(|peer| peer.cold.as_deref())
+                        .and_then(|cold| cold.closing.map(|facts| (facts, cold.flush_target)))
+                        .map_or((false, false), |(facts, target)| {
+                            (facts.observed_at.is_none(), target.is_some())
+                        });
+                    if unsettled {
+                        self.settle_closing(generation)?;
+                    }
                     if let Some(code) = write_close {
                         if tls {
                             tls_close.get_or_insert(code);
@@ -9202,16 +9361,22 @@ impl Runtime<'_> {
                             self.close(generation, code)?;
                         }
                     }
-                    if tls
-                        && tls_close.is_none()
-                        && let Some((code, _)) = self
-                            .peers
-                            .get(&generation)
-                            .and_then(|peer| peer.cold.as_deref())
-                            .filter(|cold| cold.closing_flushed)
-                            .and_then(|cold| cold.closing)
+                    // The closing flush is done once the transport's
+                    // watermark reaches its target: the retirement begins,
+                    // on TLS once the frame facts before it are applied.
+                    if (unsettled || flushing)
+                        && let Some(code) = self.peers.get(&generation).and_then(|peer| {
+                            let cold = peer.cold.as_deref()?;
+                            let target = cold.flush_target?;
+                            (cold.retire_code.is_none() && peer.io.flush_complete(target))
+                                .then(|| peer.closing().map_or("closing_flushed", |(code, _)| code))
+                        })
                     {
-                        tls_close = Some(code);
+                        if tls {
+                            tls_close.get_or_insert(code);
+                        } else {
+                            self.close(generation, code)?;
+                        }
                     }
                     // A TLS write terminal can precede a decoded normal DISCONNECT.
                     // Defer this close until the ordered input terminal. Keep running
@@ -9227,19 +9392,15 @@ impl Runtime<'_> {
                         // from one TLS task. Apply the frame facts while the exact
                         // generation still owns its exchange.
                         self.drain_inputs()?;
-                        if ended_open
-                            && write_close.is_none()
-                            && self.reply_owed_past_input_end(generation, code)
+                        if self.terminal_inputs_of(generation)
+                            && let Some(facts) = self.latch_close_facts(generation, code, None)?
                         {
-                            continue;
-                        }
-                        if let Some(peer) = self.peers.get_mut(&generation)
-                            && self.terminal_inputs.iter().any(|input| matches!(input,
-                                Input::FrameResult { connection, .. } | Input::Qos0EmitRefused { connection, .. }
-                                    if connection.generation == generation))
-                        {
-                            let cold = peer.cold_mut();
-                            let (_, since) = *cold.closing.get_or_insert((code, now));
+                            let since = facts.decided;
+                            let cold = self
+                                .peers
+                                .get_mut(&generation)
+                                .expect("live peer")
+                                .cold_mut();
                             if now.saturating_duration_since(since)
                                 < peer_deadlines::TLS_TERMINAL_GRACE
                             {
@@ -9333,7 +9494,7 @@ impl Runtime<'_> {
         code: &'static str,
     ) -> Result<(), Failure> {
         self.wire_progress(generation)?;
-        self.collect_written(generation)?;
+        self.collect_written_to_empty(generation)?;
         self.drain_inputs()?;
         if !self
             .peers
@@ -9345,16 +9506,14 @@ impl Runtime<'_> {
         // `takeover`: the load above returned true.
         #[cfg(feature = "model-trace")]
         self.trace_seen_finished(generation);
-        // JoinHandle completion makes the producer's final sends visible.
-        self.collect_written(generation)?;
+        // JoinHandle completion makes the producer's final sends visible:
+        // read to the lane's end, past its slots, before the close fails
+        // anything.
+        self.collect_written_to_empty(generation)?;
         self.drain_inputs()?;
-        if self
-                .terminal_inputs
-                .iter()
-                .any(|input| matches!(input, Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..} if connection.generation == generation))
-            {
-                return Ok(());
-            }
+        if self.terminal_inputs_of(generation) {
+            return Ok(());
+        }
         self.finish_close(generation, code)?;
         Ok(())
     }
@@ -9510,6 +9669,45 @@ impl Runtime<'_> {
         &mut self,
         generation: ConnectionGeneration,
     ) -> Result<Option<&'static str>, Failure> {
+        Ok(self.collect_written_once(generation)?.0)
+    }
+
+    /// `collect_written` until the lane is empty, the inputs it queued
+    /// applied between two chunks (the caller applies the last chunk's):
+    /// what a task published past the lane's slots at its end is read
+    /// before anything is failed by a close.
+    fn collect_written_to_empty(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<Option<&'static str>, Failure> {
+        let mut first = None;
+        loop {
+            if !self
+                .peers
+                .get(&generation)
+                .is_some_and(|peer| peer.io.has_pending_written())
+            {
+                return Ok(first);
+            }
+            let (close, status) = self.collect_written_once(generation)?;
+            if let Some(code) = close {
+                first.get_or_insert(code);
+            }
+            if status != net::DrainStatus::More {
+                return Ok(first);
+            }
+            // The inputs of a chunk are applied before the next: the
+            // terminal lane holds at most one chunk's.
+            self.drain_inputs()?;
+        }
+    }
+
+    /// One chunk of the receipt lane (`WRITTEN_SLOTS`): the failure code
+    /// that ends the connection, if one was read, and whether more waits.
+    fn collect_written_once(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<(Option<&'static str>, net::DrainStatus), Failure> {
         let mut batch = std::mem::take(&mut self.scratch_written);
         batch.clear();
         let (tls, status) = match self.peers.get(&generation) {
@@ -9519,11 +9717,10 @@ impl Runtime<'_> {
             ),
             None => {
                 self.scratch_written = batch;
-                return Ok(None);
+                return Ok((None, net::DrainStatus::Empty));
             }
         };
         let mut tls_close = None;
-        let mut broke_early = false;
         let res = (|| -> Result<(), Failure> {
             for written in batch.drain(..) {
                 self.progress = self.progress.wrapping_add(1);
@@ -9665,16 +9862,6 @@ impl Runtime<'_> {
                             self.written_complete(effect, connection, bytes)?;
                             #[cfg(feature = "model-trace")]
                             self.trace_collect(effect, connection, "Complete");
-                        } else if let Some(peer) = self.peers.get_mut(&generation) {
-                            let cold = peer.cold_mut();
-                            cold.uncorrelated_complete_seen =
-                                cold.uncorrelated_complete_seen.saturating_add(1);
-                            if let Some((code, _)) = cold.closing
-                                && cold.uncorrelated_complete_seen >= cold.closing_write_seq
-                            {
-                                cold.closing_flushed = true;
-                                tls_close = Some(code);
-                            }
                         }
                     }
                     net::Written::Failed { correlation, code } => {
@@ -9690,17 +9877,11 @@ impl Runtime<'_> {
                             #[cfg(feature = "model-trace")]
                             self.trace_collect(effect, connection, "Failed");
                         }
-                        if tls {
-                            tls_close.get_or_insert(code);
-                        } else {
-                            tls_close = Some(code);
-                            broke_early = true;
-                            break;
-                        }
+                        tls_close.get_or_insert(code);
                     }
                 }
             }
-            if !broke_early && status == net::DrainStatus::Disconnected {
+            if status == net::DrainStatus::Disconnected {
                 if tls {
                     let reason = self
                         .peers
@@ -9708,7 +9889,7 @@ impl Runtime<'_> {
                         .and_then(|peer| peer.io.terminal_reason());
                     tls_close.get_or_insert(reason.unwrap_or("writer_closed"));
                 } else {
-                    tls_close = Some("writer_closed");
+                    tls_close.get_or_insert("writer_closed");
                 }
             }
             Ok(())
@@ -9716,7 +9897,7 @@ impl Runtime<'_> {
         batch.clear();
         self.scratch_written = batch;
         res?;
-        Ok(tls_close)
+        Ok((tls_close, status))
     }
 
     /// Network completion and core receipt consumption have separate lanes.

@@ -744,10 +744,17 @@ fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
         runtime
             .close(generation, "test_close_before_written")
             .unwrap();
-        assert!(
-            !runtime.frames.contains_key(&effect),
-            "closed transport must not retain a write receipt forever"
-        );
+        // The close waits for the transport to finish: its last receipts
+        // come first, then the close fails what none of them answered.
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.frames.contains_key(&effect) {
+            assert!(
+                Instant::now() < deadline,
+                "closed transport must not retain a write receipt forever"
+            );
+            runtime.connections().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
         assert!(runtime.terminal_inputs.iter().any(|i|matches!(i,Input::Qos0EmitRefused{effect:e,connection,reason:Qos0DropReason::ConnectionClosed} if *e==effect && connection.generation==generation)),"the owner must receive exact terminal loss, not lose an accepted effect silently");
         runtime.drain_inputs().unwrap();
     });
@@ -9588,8 +9595,11 @@ fn a_queued_refusal_survives_past_connect_deadline_until_flushed() {
         // while now - since = 200 ms < CLOSE_FLUSH_FALLBACK (2 s).
         let created = runtime.peers[&refused].created_instant(runtime.started);
         let queued_at = created + CONNECT_DEADLINE - Duration::from_millis(100);
-        runtime.peers.get_mut(&refused).unwrap().cold_mut().closing =
-            Some(("packet_refused", queued_at));
+        runtime
+            .peers
+            .get_mut(&refused)
+            .unwrap()
+            .decide_close_for_test("packet_refused", queued_at);
         runtime
             .peer_deadline_check(
                 refused,
@@ -9670,8 +9680,8 @@ fn overlapping_takeovers_preserve_incumbent_disconnect_0x8e() {
 
 /// On TLS, when a terminal close completion arrives while an earlier frame
 /// fact of the same connection is still queued in `terminal_inputs`, the
-/// connection pass defers the close, and the persisted `closing_flushed`
-/// retires the quiet TLS connection on the next pass once that fact has
+/// connection pass does not remove it, and the flush the watermark marks
+/// done retires the quiet TLS connection on the next pass once that fact has
 /// drained, instead of waiting for `CLOSE_FLUSH_FALLBACK`. The fact is a
 /// real one, the completion of a PUBACK, held in its lane by a pass budget
 /// of zero terminal facts.
@@ -9723,9 +9733,13 @@ fn tls_flushed_terminal_close_retires_immediately_after_terminal_input_drains() 
             .peers
             .get(&generation)
             .expect("the close waits for the earlier frame fact");
-        assert_eq!(peer.retire_code(), None, "not retiring yet");
         assert!(
-            peer.cold.as_deref().is_some_and(|c| c.closing_flushed),
+            peer.retire_code().is_some()
+                || peer
+                    .cold
+                    .as_deref()
+                    .and_then(|c| c.flush_target)
+                    .is_some_and(|target| peer.io.flush_complete(target)),
             "the terminal completion is remembered across passes"
         );
 
