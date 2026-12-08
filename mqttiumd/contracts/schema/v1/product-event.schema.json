@@ -125,7 +125,8 @@
         "MessageExpiry",
         "WillPublication",
         "WillAdmission",
-        "WillEnd"
+        "WillEnd",
+        "Resolve"
       ]
     },
     "cause": {
@@ -1701,7 +1702,6 @@
     },
     "ready_details": {
       "type": "object",
-      "maxProperties": 50,
       "additionalProperties": false,
       "properties": {
         "address": {
@@ -1851,6 +1851,9 @@
         "shared_subscriptions": {
           "type": "boolean"
         },
+        "single_owner": {
+          "type": "boolean"
+        },
         "snapshot_interval_secs": {
           "type": "integer",
           "minimum": 0,
@@ -1902,7 +1905,7 @@
           "$ref": "#/$defs/count_integer"
         }
       },
-      "description": "Readiness fields from the TCP and mTLS broker, including the earlier inline Will capabilities. Historical producers emitted subsets."
+      "description": "Readiness fields from the TCP and mTLS broker, including the earlier inline Will capabilities. Historical producers emitted subsets. Closed, with every field optional: a record holds at most the named fields, all of them at once if a producer writes them all (decision 0077)."
     },
     "receipt_policy_details": {
       "type": "object",

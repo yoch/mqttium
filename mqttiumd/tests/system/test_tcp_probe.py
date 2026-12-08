@@ -9,7 +9,8 @@ from unittest.mock import Mock, patch
 
 from tcp_probe import (
     Frame, FrameDecoder, Observations, ReceiptFailure, Wire, assert_no_positive_ack,
-    assert_stale_filtered, connect_packet, positive_acknowledgements, publish_packet, read_events, variable_integer,
+    assert_stale_filtered, connect_packet, positive_acknowledgements, publish_packet, read_events,
+    schema_detail_limits, variable_integer,
 )
 
 
@@ -114,7 +115,9 @@ class ProbeTests(unittest.TestCase):
 
     def test_ready_capabilities_are_bounded_by_the_schema_and_other_kinds_by_forty(self):
         schema = Path(__file__).resolve().parents[2] / "contracts/schema/v1/product-event.schema.json"
-        limit = json.loads(schema.read_text())["$defs"]["ready_details"]["maxProperties"]
+        # The closed record is bounded by its named fields (decision 0077).
+        limit = len(json.loads(schema.read_text())["$defs"]["ready_details"]["properties"])
+        self.assertEqual(schema_detail_limits()[0], limit)
         self.assertGreater(limit, 40)
         for kind, bound in (("ready", limit), ("starting", 40)):
             with self.subTest(kind=kind):

@@ -3826,7 +3826,8 @@ capabilities = env("mqttiumd.product-event", seq="1", kind="ready", pid=1, detai
 })
 ok("product-hierarchical-capabilities.json", capabilities)
 
-# Current diagnostics and historic subsets share the v1 event envelope.
+# Current diagnostics and historic subsets share the v1 event envelope. The
+# limits example names every readiness field at once (decision 0077).
 ready_limits = env("mqttiumd.product-event", seq="1", pid=1, kind="ready", details={'address': '127.0.0.1:1883',
  'commands_in_flight': 512,
  'connect_ms': 3000,
@@ -3846,6 +3847,9 @@ ready_limits = env("mqttiumd.product-event", seq="1", pid=1, kind="ready", detai
  'max_targets': 1024,
  'max_timers': 131072,
  'max_topic_bytes': 1024,
+ 'max_will_bytes': 33554432,
+ 'max_will_intents': 1024,
+ 'max_will_receipt_bytes': 8388608,
  'no_local': True,
  'outgoing_metadata': 32768,
  'outgoing_packet_identifier_bitmap_bits': 512,
@@ -3868,11 +3872,17 @@ ready_limits = env("mqttiumd.product-event", seq="1", pid=1, kind="ready", detai
  'session_expiry_per_turn': 4,
  'session_expiry_timer_slots': 4096,
  'shared_subscriptions': False,
+ 'single_owner': False,
  'snapshot_interval_secs': 0,
  'sqlite_schema': 15,
  'storage_mode': 'volatile',
  'subscription_identifiers': False,
  'wildcard_subscriptions': True,
+ 'will': True,
+ 'will_delay_interval': 0,
+ 'will_message_expiry': False,
+ 'will_qos': 1,
+ 'will_retain': True,
  'work_page_items': 8,
  'work_scan_ms': 100,
  'write_ms': 250,
