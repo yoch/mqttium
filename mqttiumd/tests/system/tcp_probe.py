@@ -244,7 +244,7 @@ class Wire:
         if identifier is not None:
             actual, reason = frame.ack()
             require(actual == identifier, "wrong_packet_identifier", f"{actual} != {identifier}")
-            require(reason == 0, "negative_business_ack", str(reason))
+            require(reason in positive_acknowledgements(frame.kind), "negative_business_ack", str(reason))
         return frame
 
     def expect_batch(self, expected: list[tuple[int, int | None]], timeout: float = 5) -> None:
@@ -258,7 +258,7 @@ class Wire:
             identifier = None
             if frame.kind in (0x40, 0x50, 0x70):
                 identifier, reason = frame.ack()
-                require(reason == 0, "negative_business_ack", str(reason))
+                require(reason in positive_acknowledgements(frame.kind), "negative_business_ack", str(reason))
             actual = (frame.kind, identifier)
             require(actual in pending, "unexpected_frame", repr(actual))
             pending.remove(actual)
@@ -311,6 +311,11 @@ def assert_stale_filtered(events: list[dict], generation: str) -> None:
     stale = [event for event in events if event.get("connection") == generation]
     require(not any(event["kind"] == "stale_generation_accepted" for event in stale), "stale_generation_forwarded")
     require(any(event["kind"] == "stale_generation_ignored" for event in stale), "missing_stale_rejection")
+
+
+def positive_acknowledgements(kind: int) -> tuple[int, ...]:
+    """Decision 0049: a PUBACK may say 0x10 (No matching subscribers); PUBREC and PUBCOMP say 0."""
+    return (0, 0x10) if kind == 0x40 else (0,)
 
 
 @functools.cache
