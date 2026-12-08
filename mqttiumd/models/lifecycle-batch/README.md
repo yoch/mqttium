@@ -37,6 +37,14 @@ newcomer while it is.
   ends plus the live operations that may leave one are below `MaxFenced`;
 - no subscription change is pending (route quiescence).
 
+and, the rule chosen for progress (below):
+
+- while a route admission (a PUBLISH, a SUBSCRIBE or UNSUBSCRIBE) waits
+  for the lifecycle, or a read of the Will inventory is owed, nothing joins a live lifecycle: it
+  drains (`BarrierOnRoute`, the drain barrier);
+- operations other than opens take at most `MaxConcurrent - OpenReserve`
+  places (`OpenReserve`, the places reserved for opens).
+
 The owner applies the answers it has in any order, merges the route
 revision of an answer with its own by the maximum, and checks an answer's
 revision against the revision it held when the operation was submitted.
@@ -71,13 +79,20 @@ follow-up, which joins the live flights without a new admission.
 | `FencedEndsBounded` | the fenced ends never exceed `MaxFenced` |
 | `RouteQuiescence` | no lifecycle flight beside a pending subscription change |
 | `OpenServedWithin` | (SpecProgress) the unrelated open commits within `Bound` group commits |
+| `PublicationServedWithin` | (SpecProgress) the held PUBLISH is admitted within `PubBound` group commits |
+| `WillDiscoveredWithin` | (SpecProgress) the owed read of the Will inventory starts within `PubBound` group commits |
 
 ## Configurations
 
 Safety: 3 clients, capacity 2, 2 concurrent flights, fenced bound 1, 4
 submitted operations (follow-ups and reissues add up to 6 more).
 Progress: 4 detached sessions due and queued, 1 fresh client, capacity 5,
-2 concurrent flights, fenced bound 2, no faults, `Bound = 1`.
+2 concurrent flights, fenced bound 2, no faults, `Bound = 1`,
+`PubBound = 2` (= `MaxConcurrent`: the operations live when the PUBLISH is
+held may take one group each). The PUBLISH is tried when it arrives and
+again right after each answer the owner applies, as the runtime retries
+its deferred packets first after a store result; it is admitted only with
+no flight live.
 
 | Configuration | Design, mutation | Expected | Counterexample in one line | Test that replays it |
 | - | - | - | - | - |
@@ -91,9 +106,30 @@ Progress: 4 detached sessions due and queued, 1 fresh client, capacity 5,
 | `mut-overwrite-revision` | `OverwriteRevision` | `RouteRevisionMonotonic` violated | a fresh open (revision 0) and a close (revision 1) in one group; close applied, then the open: the owner's revision goes back to 0 | `lifecycle_batch_out_of_order_answers_keep_the_highest_route_revision` |
 | `mut-current-revision-check` | `CurrentRevisionCheck` | `NoContradictoryOutcome` violated | the same group: the open's answer (0) checked against the owner's current revision (1) is refused as contradictory | `lifecycle_batch_an_earlier_revision_answered_after_a_later_one_is_no_contradiction` |
 | `mut-no-fenced-bound` | `NoFencedBound`, `Faults` | `FencedEndsBounded` violated | two detachments in one group, the group rolls back, both resolved fenced: two fenced ends, bound 1 | `lifecycle_batch_fenced_ends_stay_within_their_bound` |
-| `progress-released` | released | `OpenServedWithin` violated | each pass admits a due expiry first, which excludes the open: the open waits for every expiry | `an_unrelated_open_joins_the_groups_of_queued_expiries` (runtime; fails on the released code) |
-| `progress-batched` | batched, 1 expiry per pass | pass | | `an_unrelated_open_joins_the_groups_of_queued_expiries` |
-| `progress-batched-full-budget` | batched, 2 expiries per pass (= the bound) | `OpenServedWithin` violated | expiries offered first fill every place on each pass: the open waits for every expiry, batched or not | `limits_wire::session_expiry_with_the_session_store_full` (stage 2: input lanes and turn sharing) |
+| `progress-released` | released, open | `OpenServedWithin` violated | each pass admits a due expiry first, which excludes the open: the open waits for every expiry | `an_unrelated_open_joins_the_groups_of_queued_expiries` (runtime; fails on the released code) |
+| `progress-released-publication` | released, PUBLISH | pass: the baseline | the lifecycle empties after each operation and the PUBLISH is retried first | |
+| `progress-batched` | batched, 1 expiry per pass, open | pass | | |
+| `progress-batched-full-budget` | batched, 2 expiries per pass (= the bound), open | `OpenServedWithin` violated | expiries offered first fill every place on each pass | `lifecycle_batch_leaves_places_to_opens` |
+| `progress-batched-publication-starved` | batched, no rule, PUBLISH | `PublicationServedWithin` violated | the lifecycle is refilled after each answer before it empties: the PUBLISH waits for the whole expiry | `a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains` (runtime) |
+| `progress-batched-barrier-without-reserve` | barrier only, both | `OpenServedWithin` violated | as `full-budget`: the barrier does not stop expiries taking every place | `lifecycle_batch_leaves_places_to_opens` |
+| `progress-batched-reserve-without-barrier` | reserve only, both | `PublicationServedWithin` violated | the reserve leaves the lifecycle refilled: the PUBLISH starves | `lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle` |
+| `progress-batched-will-starved` | batched, no rule, Will read owed | `WillDiscoveredWithin` violated | as the PUBLISH: the lifecycle never empties, the read waits for the whole expiry | `a_will_owed_during_a_mass_expiry_is_discovered_once_the_lifecycle_drains` (runtime) |
+| `progress-batched-rule` | barrier and reserve 1, open, PUBLISH and Will read | pass, with every safety invariant | | the tests above |
+
+Explored and not kept: a barrier raised by a waiting open instead of the
+reserve admits the open only after a drain and one more group (3 group
+commits, over `Bound` even at 2); a budget of one expiry per pass serves
+the open but not the PUBLISH.
+
+### The rule and its cost
+
+Barrier and reserve only add conditions to an admission, so every safety
+configuration covers them. In the product: `OPEN_RESERVE = 4` of the 16
+places; expiries, detachments, closes and Will ends take at most 12 per
+group, so 4 095 simultaneous expiries need 342 group commits instead of
+256 (one per expiry in the released design). The barrier costs one drain
+per wave of held route admissions: while one waits the lifecycle forms no
+group beside a live one, which is the released behaviour, never worse.
 
 The sidecar lists the same tests under `counterexample_tests`; they are
 written with the code, and the model then becomes a `refinement`.
@@ -104,10 +140,14 @@ written with the code, and the model then becomes a `refinement`.
   of one client, a connection reused by another client, and the
   transportless expiry's placeholder connection are not modelled. The code
   must compare connections of transport-bearing flights only.
-- Will publication, Will discovery and PUBLISH admission are not modelled;
-  a single subscription change stands for the route admissions that wait
-  while a lifecycle flight is live. Their progress under continuous
-  batching is not checked.
+- An owed read of the Will inventory is modelled as asked again right
+  after each answer that empties the lifecycle: the released runtime asks
+  for it from a poll at most every 100 ms instead, so the model gives no
+  released baseline for it, and the batched code asks for it at once.
+- Will publication is not modelled. One held PUBLISH
+  (progress) and one subscription change (safety) stand for the route
+  admissions that wait while a lifecycle flight is live; the PUBLISH is
+  assumed to wait for the lifecycle only.
 - The resolution room, the prompt resolutions of opens (ADR 0071) and the
   persist room are not modelled; a resolution is always admitted.
 - A route-mutating operation always advances the revision (the store does
@@ -142,4 +182,7 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `SubscribeEnd` | its route change committed | none yet (specification) |
 | `Done` | quiescence | none yet (specification) |
 | `Pass` | `Runtime::pop_selected_input`: expiries before session opens | none yet (specification) |
+| `PublicationArrives` | a PUBLISH tried with the lifecycle live: held, deferred (`Runtime::retain_deferred`) | none yet (specification) |
+| `WillOwed` | `Owner::will_discovery_startable` asked when the inventory owes a read | none yet (specification) |
+| `ProgressApply` | `Owner::apply_session`, then the deferred packets retried first | none yet (specification) |
 | `ProgressDone` | quiescence | none yet (specification) |

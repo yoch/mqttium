@@ -57,7 +57,14 @@ CONSTANTS
     Design,
     Mutation,
     ExpiryPerPass,
-    Bound
+    Bound,
+    WithOpen,
+    WithPublication,
+    PubBound,
+    WithWill,
+    BarrierOnRoute,
+    BarrierOnOpen,
+    OpenReserve
 
 VARIABLES
     sstat, sod, srev,       \* the store: each client's session, expiry on disconnect, route revision
@@ -68,21 +75,26 @@ VARIABLES
     next_op,
     sub_pending, sub_done,  \* one subscription change (route quiescence)
     queue, open_state, waits, \* SpecProgress only
+    pub_state, pub_waits,   \* SpecProgress: one held PUBLISH
+    will_state, will_waits, \* SpecProgress: one owed Will discovery
+    open_waiting,           \* an open refused and waiting
     mixed_group, followup_grouped, revs_out_of_order,
     unexpected_refusal, contradiction, rev_regressed
 
 store_vars == << sstat, sod, srev >>
 owner_vars == << ostat, ood, orev, due >>
-progress_vars == << queue, open_state, waits >>
+progress_vars == << queue, open_state, waits, pub_state, pub_waits,
+                   will_state, will_waits, open_waiting >>
 witnesses == << mixed_group, followup_grouped, revs_out_of_order,
                 unexpected_refusal, contradiction, rev_regressed >>
 vars == << sstat, sod, srev, ostat, ood, orev, due, flights, fenced, next_op,
            sub_pending, sub_done, queue, open_state, waits,
+           pub_state, pub_waits, will_state, will_waits, open_waiting,
            mixed_group, followup_grouped, revs_out_of_order,
            unexpected_refusal, contradiction, rev_regressed >>
 
 Clients == 1..MaxClients
-Ops == 1..(2 * MaxOps + 2)
+Ops == 1..(3 * MaxOps + 1)
 Status == {"none", "attached", "detached"}
 Kinds == {"Open", "XOpen", "Detach", "Close", "EndWill", "Expire"}
 EndKinds == {"Detach", "Close", "EndWill", "Expire"}
@@ -134,6 +146,11 @@ Init ==
     /\ queue = {}
     /\ open_state = "served"
     /\ waits = 0
+    /\ pub_state = "served"
+    /\ pub_waits = 0
+    /\ will_state = "read"
+    /\ will_waits = 0
+    /\ open_waiting = FALSE
 
 \* SpecProgress: every client but the last holds a detached session whose
 \* expiry is due and queued; the last is a fresh client whose open waits.
@@ -145,8 +162,13 @@ InitProgress ==
     /\ ood = sod
     /\ due = [c \in Clients |-> c < MaxClients]
     /\ queue = 1..(MaxClients - 1)
-    /\ open_state = "waiting"
+    /\ open_state = IF WithOpen THEN "waiting" ELSE "served"
     /\ waits = 0
+    /\ pub_state = IF WithPublication THEN "absent" ELSE "served"
+    /\ pub_waits = 0
+    /\ will_state = IF WithWill THEN "absent" ELSE "read"
+    /\ will_waits = 0
+    /\ open_waiting = FALSE
 
 TypeOK ==
     /\ sstat \in [Clients -> Status]
@@ -157,11 +179,16 @@ TypeOK ==
     /\ srev \in Nat /\ orev \in Nat
     /\ flights \subseteq FlightRecord
     /\ fenced \subseteq [client : Clients, kind : EndKinds]
-    /\ next_op \in 1..(2 * MaxOps + 2)
+    /\ next_op \in 1..(3 * MaxOps + 1)
     /\ sub_pending \in BOOLEAN /\ sub_done \in BOOLEAN
     /\ queue \subseteq Clients
     /\ open_state \in {"waiting", "admitted", "served"}
     /\ waits \in Nat
+    /\ pub_state \in {"absent", "waiting", "served"}
+    /\ pub_waits \in Nat
+    /\ will_state \in {"absent", "owed", "read"}
+    /\ will_waits \in Nat
+    /\ open_waiting \in BOOLEAN
 
 (* ---------------------------- admission ---------------------------- *)
 
@@ -174,6 +201,10 @@ MayFence(kind, od) == kind \in EndKinds \/ kind = "XOpen" \/ (kind = "Open" /\ o
 BatchSafe(kind, od) == kind = "Open" /\ ~od
 
 Removes(f) == f.kind \in {"Close", "Expire", "EndWill"}
+
+\* A route admission waits for the lifecycle: the held PUBLISH, or the owed
+\* read of the Will inventory.
+RouteWaiting == pub_state = "waiting" \/ will_state = "owed"
 
 \* Whether an operation of client c joins the live flights fl.
 CanJoin(fl, c, kind, creates, od) ==
@@ -207,6 +238,16 @@ CanJoin(fl, c, kind, creates, od) ==
              /\ Cardinality(fl) < MaxConcurrent
              /\ (Mutation = "NoDisjointness" \/ \A f \in fl : f.client # c)
              /\ (~creates \/ fits)
+             \* The drain barrier: while a route admission (PUBLISH,
+             \* SUBSCRIBE, Will discovery) waits, and with BarrierOnOpen
+             \* while an open waits, nothing but that open joins a live
+             \* lifecycle: it empties.
+             /\ ~(BarrierOnRoute /\ RouteWaiting)
+             /\ (kind = "Open" \/ ~(BarrierOnOpen /\ open_waiting))
+             \* The places reserved for opens: operations other than opens
+             \* take at most MaxConcurrent - OpenReserve of them.
+             /\ (kind = "Open"
+                 \/ Cardinality({ f \in fl : f.kind # "Open" }) < MaxConcurrent - OpenReserve)
 
 NewFlight(c, kind, creates, at_cap, od, followup, op) == [
     op |-> op, client |-> c, kind |-> kind, creates |-> creates,
@@ -350,7 +391,10 @@ CommitGroup(k, failed, answered) ==
                      THEN "served" ELSE open_state
     /\ waits' = IF open_state # "served" /\ ~(\E f \in batch : f.client = MaxClients)
                 THEN waits + 1 ELSE waits
+    /\ pub_waits' = IF pub_state = "waiting" THEN pub_waits + 1 ELSE pub_waits
+    /\ will_waits' = IF will_state = "owed" THEN will_waits + 1 ELSE will_waits
     /\ UNCHANGED << owner_vars, fenced, next_op, sub_pending, sub_done, queue >>
+    /\ UNCHANGED << pub_state, will_state, open_waiting >>
     /\ UNCHANGED << revs_out_of_order, contradiction, rev_regressed >>
 
 GroupCommit ==
@@ -395,7 +439,7 @@ Resolve == \E f \in flights : ResolveOf(f)
 CarriesRevision(f) == f.result # "detached"
 
 \* The owner applies an answer, in any order (Owner::apply_session).
-ApplyResultOf(f) ==
+ApplyCore(f) ==
     /\ f \in flights
     /\ f.stage \in {"Committed", "Refused"}
     /\ LET c == f.client
@@ -426,8 +470,9 @@ ApplyResultOf(f) ==
                /\ UNCHANGED next_op
        /\ fenced' = IF fence_end THEN fenced \cup {[client |-> c, kind |-> f.kind]} ELSE fenced
     /\ UNCHANGED << store_vars, sub_pending, sub_done >>
-    /\ UNCHANGED progress_vars
     /\ UNCHANGED << mixed_group, followup_grouped, unexpected_refusal >>
+
+ApplyResultOf(f) == ApplyCore(f) /\ UNCHANGED progress_vars
 
 ApplyResult == \E f \in flights : ApplyResultOf(f)
 
@@ -448,7 +493,7 @@ ReissueOf(e) ==
                        /\ \A f \in flights : f.client # c
        IN
        IF owed
-       THEN /\ next_op <= 2 * MaxOps + 1
+       THEN /\ next_op <= 2 * MaxOps
             /\ joins
             /\ fenced' = others
             /\ flights' = flights \cup {NewFlight(c, e.kind, FALSE, FALSE, FALSE, FALSE, next_op)}
@@ -520,25 +565,67 @@ Offer(k, q, fl, op) ==
 Pass ==
     LET r == Offer(ExpiryPerPass, queue, flights, next_op)
         o == MaxClients
-        admit == open_state = "waiting" /\ CanJoin(r[2], o, "Open", TRUE, FALSE)
+        offered == open_state = "waiting"
+        admit == offered /\ CanJoin(r[2], o, "Open", TRUE, FALSE)
     IN
-    /\ (r[1] # queue \/ admit)
+    /\ (r[1] # queue \/ offered)
     /\ queue' = r[1]
     /\ flights' = IF admit THEN r[2] \cup {NewFlight(o, "Open", TRUE, FALSE, FALSE, FALSE, r[3])}
                   ELSE r[2]
     /\ next_op' = IF admit THEN r[3] + 1 ELSE r[3]
     /\ open_state' = IF admit THEN "admitted" ELSE open_state
+    /\ open_waiting' = (offered /\ ~admit)
     /\ UNCHANGED << store_vars, owner_vars, fenced, sub_pending, sub_done, waits >>
+    /\ UNCHANGED << pub_state, pub_waits, will_state, will_waits >>
     /\ UNCHANGED witnesses
 
+\* The held PUBLISH is tried when it arrives and again after each store
+\* answer the owner applies (the deferred packets are retried first after a
+\* result, Runtime::retain_deferred): it is admitted only with no lifecycle
+\* flight live and no subscription change pending.
+TryPublication(fl) ==
+    pub_state' = IF fl = {} /\ ~sub_pending THEN "served" ELSE "waiting"
+
+\* An owed read of the Will inventory starts only with no lifecycle flight
+\* live (Owner::will_discovery_startable); it is asked for when it becomes
+\* owed and again right after each answer that empties the lifecycle.
+TryWill(fl) ==
+    will_state' = IF fl = {} /\ ~sub_pending THEN "read" ELSE "owed"
+
+PublicationArrives ==
+    /\ pub_state = "absent"
+    /\ TryPublication(flights)
+    /\ UNCHANGED << store_vars, owner_vars, flights, fenced, next_op, sub_pending, sub_done >>
+    /\ UNCHANGED << queue, open_state, waits, pub_waits, will_state, will_waits, open_waiting >>
+    /\ UNCHANGED witnesses
+
+WillOwed ==
+    /\ will_state = "absent"
+    /\ TryWill(flights)
+    /\ UNCHANGED << store_vars, owner_vars, flights, fenced, next_op, sub_pending, sub_done >>
+    /\ UNCHANGED << queue, open_state, waits, pub_state, pub_waits, will_waits, open_waiting >>
+    /\ UNCHANGED witnesses
+
+ProgressApply ==
+    \E f \in flights :
+        /\ ApplyCore(f)
+        /\ IF pub_state = "waiting" THEN TryPublication(flights')
+           ELSE UNCHANGED pub_state
+        /\ IF will_state = "owed" THEN TryWill(flights')
+           ELSE UNCHANGED will_state
+        /\ UNCHANGED << queue, open_state, waits, pub_waits, will_waits, open_waiting >>
+
 ProgressDone ==
-    /\ queue = {} /\ open_state = "served" /\ flights = {}
+    /\ queue = {} /\ open_state = "served" /\ flights = {} /\ pub_state # "waiting"
+    /\ will_state # "owed"
     /\ UNCHANGED vars
 
 ProgressNext ==
     \/ Pass
+    \/ PublicationArrives
+    \/ WillOwed
     \/ GroupCommit
-    \/ ApplyResult
+    \/ ProgressApply
     \/ ProgressDone
 
 SpecProgress == InitProgress /\ [][ProgressNext]_vars
@@ -583,6 +670,14 @@ RouteQuiescence == sub_pending => flights = {}
 \* Bounded progress: the open of the unrelated client is in a group commit
 \* within Bound group commits.
 OpenServedWithin == waits <= Bound
+
+\* Bounded progress: the held publication is admitted within PubBound group
+\* commits.
+PublicationServedWithin == pub_waits <= PubBound
+
+\* Bounded progress: the owed Will discovery starts within PubBound group
+\* commits.
+WillDiscoveredWithin == will_waits <= PubBound
 
 \* Reachability witnesses (violated where they must be reachable).
 NeverMixedLifecycleGroup == ~mixed_group
