@@ -125,6 +125,8 @@ wildcard_record product-event-schema-check "$wildcard_python" tools/check_produc
 wildcard_record compiled-negative-controls "$wildcard_python" tools/run_wildcard_mutants.py "$wildcard_out/mutants"
 MQTTIUMD_WILDCARD_MUTANT_TARGET_ROOT="${MQTTIUMD_WILDCARD_MUTANT_TARGET_ROOT:-$wildcard_targets/mutants}" \
     "$wildcard_python" tools/run_wildcard_mutants.py "$wildcard_out/mutants" >"$wildcard_out/mutants.log" 2>&1
+# Frozen cases a raised quota leaves unplayed (decision 0044) are named and counted.
+"$wildcard_python" tools/count_not_exercised.py "$wildcard_out"
 "$wildcard_python" - "$wildcard_out" "$wildcard_sha" "${#wildcard_trace[@]}" <<'PY'
 from pathlib import Path
 import hashlib,json,sys
@@ -142,8 +144,12 @@ for name,receipt in [('normal',normal),('boundaries',boundaries)]:
 cases={row['criterion']:row for row in normal['cases']}
 if set(cases)!={'demo','matrix','no-local','filter-edges','offline-expiry','fanout','routing-measure','pressure'}:
     raise SystemExit('normal wildcard criteria missing')
-if len(cases['matrix']['cells'])!=12 or cases['fanout']['no_local_eligible_targets']!=16:
-    raise SystemExit('QoS matrix or post-NoLocal destination budget missing')
+if len(cases['matrix']['cells'])!=12:
+    raise SystemExit('QoS matrix missing')
+# Decision 0044: fanout and pressure are sized by the historical 16 targets
+# and 4 output slots, frozen and not played.
+if cases['fanout']['status']!='NOT_EXERCISED' or cases['pressure']['status']!='NOT_EXERCISED':
+    raise SystemExit('frozen fanout and pressure cases must be recorded as not exercised')
 measurement=cases['routing-measure']
 if (measurement['modes']!=['exact','wildcard'] or measurement['sizes']!=[1,16,64,128]
         or len(measurement['measurements'])!=8
@@ -167,7 +173,8 @@ index={'format':'mqttiumd.wildcard-system-reception-index','schema_version':1,
        'status':'PASS','qualification':'system-test-only','source_head':source,
        'scope':['public-three-client-demo','six-QoS-cells-two-directions','NoLocal-per-contribution',
                 'hierarchical-grammar-and-system-topics','literal-filter-mutations','durable-offline-and-finite-expiry',
-                'sixteen-seventeen-complete-fanout','wildcard-output-pressure-and-independent-progress',
+                'sixteen-seventeen-complete-fanout-NOT-EXERCISED-decision-0051',
+                'wildcard-output-pressure-and-independent-progress-NOT-EXERCISED-decision-0051',
                 'real-subscription-update-boundaries',
                 'bounded-exact-and-wildcard-measurements','four-compiled-controls','Linux-preview-archive-smoke'],
        'source_pin':json.loads((out/'source-pin.json').read_text()),
@@ -183,6 +190,7 @@ index={'format':'mqttiumd.wildcard-system-reception-index','schema_version':1,
        'limitations':['Finite system evidence, not independent-oracle qualification or complete MQTT conformance.',
                      'Measurements include TCP, SQLite and scheduling; they do not isolate matcher CPU cost.',
                      'Mosquitto 2.0 CLI exercises wildcard interoperability; No Local uses public mqttium/Paho APIs.']}
+index['not_exercised'] = json.loads((out / 'not-exercised.json').read_text())
 (out/'index.json').write_text(json.dumps(index,indent=2,sort_keys=True)+'\n')
 files=sorted(path for path in out.rglob('*') if path.is_file())
 (out/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out)}\n' for path in files))
