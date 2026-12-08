@@ -113,6 +113,8 @@ session_record core-negative-controls "$session_python" tools/run_session_core_c
 session_record store-negative-controls "$session_python" tools/run_session_store_controls.py "$session_out/store-controls"
 "$session_python" tools/run_session_store_controls.py "$session_out/store-controls" >"$session_out/store-controls.log" 2>&1
 session_run normal nominal
+# Frozen cases a raised quota leaves unplayed (decision 0044) are named and counted.
+"$session_python" tools/count_not_exercised.py "$session_out"
 "$session_python" - "$session_out" "$session_sha" "${#session_trace[@]}" <<'PY'
 from pathlib import Path
 import hashlib,json,sys
@@ -133,8 +135,12 @@ if set(fault_criteria)!=set('EF'):
 if fault_criteria['E'].get('source_admission_unknown', {}).get('status')!='PASS':
     raise SystemExit('committed unknown source admission did not survive session termination')
 cycles=by_criterion['B']
-if cycles['completed_cycles']<512 or not cycles['long_requirement_met'] or cycles['session_quota']!=128:
+if (cycles['completed_cycles']<512 or not cycles['long_requirement_met']
+        or cycles['session_quota']!=cycles['startup']['details']['max_sessions']):
     raise SystemExit('512 complete sessions with unchanged quota required')
+# Decision 0044: C is sized by the 128-session quota, frozen and not played.
+if by_criterion['C']['status']!='NOT_EXERCISED':
+    raise SystemExit('frozen capacity case must be recorded as not exercised')
 core=json.loads((out/'core-controls/result.json').read_text())
 store=json.loads((out/'store-controls/result.json').read_text())
 core_reasons={'session_capacity_released_before_close_commit','old_session_close_rebound'}
@@ -149,7 +155,7 @@ if (store['source_sha']!=sys.argv[2] or not store['original_checkout_unchanged']
     raise SystemExit('compiled store negative controls not detected exactly')
 index={'format':'mqttiumd.session-system-reception-index','schema_version':1,
        'status':'PASS','qualification':'system-test-only','source_head':sys.argv[2],
-       'scope':['A-public-matrix','B-512-cycles','C-128-capacity','D-targeted-cancellation',
+       'scope':['A-public-matrix','B-512-cycles','C-128-capacity-NOT-EXERCISED-decision-0051','D-targeted-cancellation',
                 'E-authentic-unknown-results-and-old-events','F-product-SIGKILL','G-four-compiled-mutations'],
        'complete_mission_scope':True,
        'source_pin':json.loads((out/'source-pin.json').read_text()),
@@ -163,6 +169,7 @@ index={'format':'mqttiumd.session-system-reception-index','schema_version':1,
        'limitations':['Finite system and compiled transition/store evidence; no automatic independent-oracle qualification.',
                       'Local DISCONNECT completion alone is not a broker cleanup fact.',
                       'Intermediate finite expirations remain outside the product profile.']}
+index['not_exercised'] = json.loads((out / 'not-exercised.json').read_text())
 (out/'index.json').write_text(json.dumps(index,indent=2,sort_keys=True)+'\n')
 files=sorted(path for path in out.rglob('*') if path.is_file())
 (out/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out)}\n' for path in files))

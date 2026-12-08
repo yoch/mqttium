@@ -17,8 +17,8 @@ from external_mqttium import client_identity
 from external_sessions import INFINITE, MqttiumSession, PahoSession
 from pubsub_probe import PubsubWire, durable
 from receipt_reception import storage_sample
-from tcp_probe import (Observations, ReceiptFailure, connect_packet, operation_hex, packet,
-                       publish_packet, require, write_json)
+from tcp_probe import (Observations, ReceiptFailure, connect_packet, not_exercised, operation_hex,
+                       packet, publish_packet, require, write_json)
 from tcp_reception import Broker, writer_available
 
 
@@ -571,7 +571,8 @@ async def cycles(binary, case, count=TARGET_CYCLES):
             restart.cleanup()
         return {'criterion': 'B', 'status': 'PASS', 'required_cycles': TARGET_CYCLES,
                 'completed_cycles': count, 'long_requirement_met': count >= TARGET_CYCLES,
-                'same_main_pid': pid, 'same_sqlite_inode': inode, 'session_quota': MAX_SESSIONS,
+                'same_main_pid': pid, 'same_sqlite_inode': inode,
+                'session_quota': startup['details']['max_sessions'],
                 'elapsed_ms': (time.monotonic_ns() - started) / 1e6,
                 'ledger': {'path': str(ledger_path), 'sha256': digest.hexdigest(), 'records': count},
                 'startup': startup, 'restart_ready': restart_ready,
@@ -583,6 +584,11 @@ async def cycles(binary, case, count=TARGET_CYCLES):
         if client is not None and not client.closed:
             await client.disconnect()
         broker.cleanup()
+
+
+async def frozen_capacity(_binary, _case, criterion, limit, historical, current):
+    """Frozen by decision 0044: a case sized by a raised quota is not played."""
+    return not_exercised(criterion, limit, historical, current, '0051')
 
 
 async def capacity(binary, case):
@@ -1264,6 +1270,8 @@ def main():
             function = {'A': matrix, 'B': cycles, 'C': capacity, 'D': loaded_termination,
                         'E': uncertain_lifecycle, 'F': lifecycle_crashes}[name]
             parameters = (args.cycles,) if name == 'B' else ()
+            if name == 'C':
+                function, parameters = frozen_capacity, ('C', 'sessions', MAX_SESSIONS, 4096)
             receipt['cases'].append(asyncio.run(function(args.binary.resolve(), directory, *parameters)))
         receipt['status'] = 'PASS'
     except Exception as error:
