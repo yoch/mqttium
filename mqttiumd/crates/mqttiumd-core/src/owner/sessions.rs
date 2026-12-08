@@ -493,6 +493,18 @@ impl Owner {
         {
             return false;
         }
+        // The drain barrier: a route admission or an owed read of the Will
+        // inventory waits for the lifecycle to empty.
+        if self.lifecycle_barrier {
+            return false;
+        }
+        // The places kept for opens.
+        if !joining.opens
+            && self.lifecycle.iter().filter(|f| !f.opens()).count()
+                >= MAX_CONCURRENT_SESSION_OPENS - LIFECYCLE_OPEN_RESERVE
+        {
+            return false;
+        }
         if joining.creates_session {
             let pending_fresh = self.lifecycle.iter().filter(|f| f.creates_session).count();
             if self.sessions.len().saturating_add(pending_fresh) >= self.sessions.capacity() {

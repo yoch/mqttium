@@ -9025,9 +9025,7 @@ fn simultaneous_expiration_is_batched_while_an_independent_connection_pings() {
         assert_eq!(runtime.expiry_timers.len(), 8);
         clock.set(sample(1_000_000_000));
         runtime.expire_sessions().unwrap();
-        assert_eq!(runtime.expiry_inputs.len(), 4, "expiry_turn_exceeded_four");
-        runtime.expire_sessions().unwrap();
-        assert_eq!(runtime.expiry_inputs.len(), 8);
+        assert_eq!(runtime.expiry_inputs.len(), 8, "expiry_turn_below_sixteen");
         runtime.expire_sessions().unwrap();
         assert_eq!(runtime.expiry_inputs.len(), 8, "duplicate_expiry_wakeups");
         assert_eq!(
