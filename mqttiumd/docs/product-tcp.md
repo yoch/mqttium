@@ -339,6 +339,24 @@ with it, at sixteen connections.
 | Timers | 512 | 512 per sixteen connections |
 | Physical receipts | 8,192 | 65,536 |
 | Closed generations remembered | 8 | 8 |
+| TLS handshakes in progress at once | 8 | 64 |
+
+On the mTLS listener, a connection is authenticating from its accept until
+its handshake completes, and at most 64 are at once. While 64 are, the
+listener takes no further connection: the next ones wait in its TCP backlog,
+neither refused nor answered, and are taken in order as handshakes complete,
+fail or reach their 2-second deadline (`connection_closed` with
+`tls_handshake_deadline`); connections already established are served
+meanwhile. The frozen reception profile refused such a connection
+(`connection_refused` with `tls_handshake_limit`); since commit `bf7d72ee`
+the product holds it back instead, a change no decision record states. The
+refusal remains only for a connection taken while the count is reached. The
+connection limit applies to the TLS listener as to the cleartext one: with
+`--max-connections` transports open (4,096 by default, each established
+with a session of its own), the next connection is taken and closed at once
+without a byte (`connection_refused` with `connection_limit`); when one
+ends, a new one is served. `crates/mqttiumd/tests/limits_wire.rs` drives
+both limits.
 
 Timers, ordinary inputs, the effect box and the outgoing identifier bindings
 are multiplied for every further sixteen connections of the limit; the effect

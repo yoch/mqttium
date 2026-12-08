@@ -101,4 +101,10 @@ retaining the stored authority and work. Startup requires the exact committed
 authorization policy. This preview offers static
 configuration only. Username/password, dynamic ACLs, automatic rotation,
 revocation feeds, remote administration and tenant isolation are separate.
+At most 64 connections complete their TLS handshake at once; further ones
+wait in the listener's TCP backlog, unanswered, until one completes or
+reaches its 2-second deadline. With `--max-connections` connections open
+(4,096 by default) a further one is closed at once, recorded as
+`connection_refused` with `connection_limit`. See
+[Bounds and transport](../docs/product-tcp.md#bounds-and-transport).
 The acceptance scope is a bounded private-network preview on Linux x86_64.
