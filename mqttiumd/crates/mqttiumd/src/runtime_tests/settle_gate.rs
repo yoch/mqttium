@@ -63,10 +63,15 @@ fn a_keep_alive_moved_across_cells_since_the_last_settle_is_settled_before_the_w
         runtime.turn_at(clock.now()).unwrap();
         runtime.settle_wait(clock.now());
         let owed = owed(runtime, generation).expect("a Keep Alive owed");
-        assert!(owed > due + SETTLE_GRID, "the PINGREQ did not move the Keep Alive");
+        assert!(
+            owed > due + SETTLE_GRID,
+            "the PINGREQ did not move the Keep Alive"
+        );
         let head = runtime.peer_deadlines.head();
         assert!(
-            head.is_some_and(|(at, _)| at <= owed && (at == owed || same_cell(runtime.started, at, owed))),
+            head.is_some_and(
+                |(at, _)| at <= owed && (at == owed || same_cell(runtime.started, at, owed))
+            ),
             "the wait ends {:?} from now, the connection owes nothing for {:?}",
             head.map(|(at, _)| at.saturating_duration_since(clock.now())),
             owed.saturating_duration_since(clock.now()),

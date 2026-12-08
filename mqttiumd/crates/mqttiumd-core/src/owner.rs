@@ -2144,7 +2144,12 @@ impl Owner {
     /// `generation` was bound to `session` (`bound`) or unbound from it:
     /// the session's PUBACKs awaited on it leave `slots_by_closing` or
     /// enter it, so that each stays listed where its close finds it.
-    fn rebind_closing(&mut self, session: SessionId, generation: ConnectionGeneration, bound: bool) {
+    fn rebind_closing(
+        &mut self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+        bound: bool,
+    ) {
         let Some(indices) = self.slots_by_session.get(&session) else {
             return;
         };
