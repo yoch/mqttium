@@ -256,6 +256,77 @@ impl SmallIndexSet {
         }
     }
 
+    /// Adds every index of `other` in one pass over both sets, each entry
+    /// written once: an insertion per entry would shift the higher entries
+    /// of `self` at each. Returns the entries visited, those of both sets.
+    pub(crate) fn merge(&mut self, other: Self) -> usize {
+        let visited = self.len() + other.len();
+        if other.is_empty() {
+            return visited;
+        }
+        if self.is_empty() {
+            *self = other;
+            return visited;
+        }
+        if visited <= SMALL_SET_INLINE {
+            for index in other.iter() {
+                self.insert(index);
+            }
+            return visited;
+        }
+        let mut merged = Vec::with_capacity(visited);
+        let mut ours = self.iter().peekable();
+        let mut theirs = other.iter().peekable();
+        while let (Some(&a), Some(&b)) = (ours.peek(), theirs.peek()) {
+            if a <= b {
+                merged.push(a);
+                ours.next();
+                if a == b {
+                    theirs.next();
+                }
+            } else {
+                merged.push(b);
+                theirs.next();
+            }
+        }
+        merged.extend(ours);
+        merged.extend(theirs);
+        *self = Self::Large(merged);
+        visited
+    }
+
+    /// Removes the entries `taken` selects and returns them, in one pass,
+    /// both sets in order.
+    pub(crate) fn take_where(&mut self, mut taken: impl FnMut(usize) -> bool) -> Self {
+        let mut out = Self::default();
+        match self {
+            Self::Inline { len, items } => {
+                let n = usize::from(*len);
+                let mut kept: u8 = 0;
+                let mut pos = 0;
+                while pos < n {
+                    let item = items[pos];
+                    if taken(item as usize) {
+                        out.insert(item as usize);
+                    } else {
+                        items[usize::from(kept)] = item;
+                        kept += 1;
+                    }
+                    pos += 1;
+                }
+                *len = kept;
+            }
+            Self::Large(v) => v.retain(|&index| {
+                let take = taken(index);
+                if take {
+                    out.insert(index);
+                }
+                !take
+            }),
+        }
+        out
+    }
+
     pub(crate) fn iter(&self) -> SmallIndexIter<'_> {
         match self {
             Self::Inline { len, items } => SmallIndexIter::Inline {
@@ -464,6 +535,61 @@ mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_merge_is_the_union_in_order_and_visits_both_sets_once() {
+        let set = |items: &[usize]| {
+            let mut set = SmallIndexSet::default();
+            for &item in items {
+                set.insert(item);
+            }
+            set
+        };
+        let low: alloc::vec::Vec<usize> = (0..20).collect();
+        let high: alloc::vec::Vec<usize> = (20..40).collect();
+        let odd: alloc::vec::Vec<usize> = (0..40).filter(|i| i % 2 == 1).collect();
+        for (ours, theirs) in [
+            (&[][..], &[3, 1][..]),
+            (&[3, 1][..], &[][..]),
+            (&[1, 5][..], &[2, 5, 9][..]),
+            (&low[..], &high[..]),
+            (&high[..], &low[..]),
+            (&low[..], &odd[..]),
+            (&[7][..], &high[..]),
+            (&[usize::MAX, 4][..], &[2, 3][..]),
+        ] {
+            let mut merged = set(ours);
+            let visited = merged.merge(set(theirs));
+            let mut model = alloc::collections::BTreeSet::new();
+            model.extend(ours.iter().copied());
+            model.extend(theirs.iter().copied());
+            assert_eq!(visited, ours.len() + theirs.len());
+            assert_eq!(
+                merged.iter().collect::<alloc::vec::Vec<_>>(),
+                model.into_iter().collect::<alloc::vec::Vec<_>>(),
+                "{ours:?} {theirs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn taking_entries_keeps_both_parts_in_order() {
+        for count in [0, 5, 8, 9, 40] {
+            let mut set = SmallIndexSet::default();
+            for item in (0..count).rev() {
+                set.insert(item);
+            }
+            let taken = set.take_where(|item| item % 3 == 0);
+            assert_eq!(
+                taken.iter().collect::<alloc::vec::Vec<_>>(),
+                (0..count).filter(|i| i % 3 == 0).collect::<alloc::vec::Vec<_>>()
+            );
+            assert_eq!(
+                set.iter().collect::<alloc::vec::Vec<_>>(),
+                (0..count).filter(|i| i % 3 != 0).collect::<alloc::vec::Vec<_>>()
+            );
+        }
+    }
+
     #[test]
     fn an_unordered_set_is_a_set_inline_and_spilled() {
         let mut set = UnorderedIndexSet::default();
