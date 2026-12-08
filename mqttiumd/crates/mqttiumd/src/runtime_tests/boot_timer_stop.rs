@@ -107,20 +107,28 @@ fn a_boot_timer_given_up_for_a_failed_arm_is_waited_for_at_the_stop() {
 }
 
 /// The last holder of the boot-time timer closes its descriptor in its
-/// drop, after the count of holders has reached zero; the reactor thread
-/// that runs that drop may be descheduled in between. Paused there, the
-/// timer is not released and the stop fails at its bound; let go, the
-/// descriptor is closed and the stop succeeds.
+/// drop, after the count of holders has reached zero; the thread that
+/// runs that drop, the reactor's or another, may be descheduled in
+/// between. Paused there, the timer is not released and the stop fails at
+/// its bound; let go, the descriptor is closed and the stop succeeds.
+///
+/// The coordinator's own hold may be the last one: the retire sets the
+/// closing flag and signals the task before it drops its hold, and the
+/// task may end and drop its own in between. That drop would pause the
+/// thread that lets it go, so a third hold, dropped on a thread of its own
+/// once the coordinator's is gone, keeps the last drop off this thread.
 #[test]
 fn a_boot_timer_whose_last_drop_is_paused_before_the_close_is_not_released() {
     with_runtime(128, |runtime, _| {
         detached(runtime, b"paused-drop", 3600);
         runtime.turn_at(Instant::now()).unwrap();
         let pause = LetGo(runtime.session_deadlines.pause_boot_timer_drop());
+        let held = runtime.session_deadlines.hold_boot_timer();
         runtime.session_deadlines.retire_boot_timer();
+        let holder = std::thread::spawn(move || drop(held));
         assert!(
             pause.0.reached(Duration::from_secs(5)),
-            "the timer's task did not end"
+            "the last hold's drop was not reached"
         );
         assert!(
             !runtime.session_deadlines.boot_timer_released(),
@@ -133,6 +141,7 @@ fn a_boot_timer_whose_last_drop_is_paused_before_the_close_is_not_released() {
         drop(pause);
         assert_eq!(stop_code(runtime, Duration::from_secs(5)), Ok(()));
         assert!(runtime.session_deadlines.boot_timer_released());
+        holder.join().unwrap();
     });
 }
 
