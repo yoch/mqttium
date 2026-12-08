@@ -372,6 +372,183 @@ fn a_definitive_refusal_of_an_end_stops_before_a_successor_resumes() {
     });
 }
 
+/// The number of session opens the runtime handed to the writer, by the
+/// events it recorded.
+fn opens_submitted(directory: &Path) -> usize {
+    std::fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| {
+            line.contains("\"command_submitted\"") && line.contains("\"action\":\"Open\"")
+        })
+        .count()
+}
+
+/// As the refusal above, with D, an unrelated peer, whose close the
+/// dispatch after the refusal performs: D subscribed to `d` with its
+/// output held, a QoS 0 publication to D queued on its transport and not
+/// yet written; when A's Close is in the box, a PINGRESP of D waits there
+/// for its transport, which a DISCONNECT then closes to further frames.
+/// The step that applies the refusal is followed by a dispatch: the
+/// PINGRESP finds D's transport disconnected, D is closed, and its
+/// unwritten publication makes that close collect its write facts and
+/// drain the inputs again. B's open, queued behind A's end, must not reach
+/// the writer: the broker stops as soon as the refusal settles the end of
+/// the current session, before anything can drain the inputs.
+#[test]
+fn a_definitive_refusal_of_an_end_stops_before_a_nested_drain_submits_the_successor() {
+    with_runtime(128, |runtime, directory| {
+        let (d, mut d_client) = peer(runtime);
+        runtime.connect(d, connect_packet(b"ended-d")).unwrap();
+        let frames = serve(runtime, &mut [&mut d_client], PATIENCE, |frames| {
+            connack(&frames[0]).is_some()
+        });
+        assert!(connack(&frames[0]).is_some(), "D's CONNACK: {frames:?}");
+        runtime
+            .packet(d, 0x82, vec![0, 1, 0, 0, 1, b'd', 0])
+            .unwrap();
+        let frames = serve(runtime, &mut [&mut d_client], PATIENCE, |frames| {
+            frames[0].iter().any(|(kind, _)| *kind == 0x90)
+        });
+        assert!(
+            frames[0].iter().any(|(kind, _)| *kind == 0x90),
+            "D's SUBACK: {frames:?}"
+        );
+        runtime.peers[&d].io.hold_output(true);
+        runtime.packet(d, 0x30, vec![0, 1, b'd', 0, b'x']).unwrap();
+        let unwritten = |runtime: &Runtime<'_>| {
+            runtime
+                .frames
+                .values()
+                .any(|frame| frame.connection.generation == d && frame.kind == FrameKind::Publish0)
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while !unwritten(runtime) {
+            assert!(
+                Instant::now() < deadline,
+                "D's publication never reached its transport; {}",
+                runtime.rest_report()
+            );
+            round(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let (b, _b_client, _c, _c_client) =
+            successor_behind_an_unrelated_open(runtime, vec![0, 5, 0x11, 0, 0, 0, 0]);
+        for _ in 0..50 {
+            round(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.limits.drain_steps = 1;
+        let deadline = Instant::now() + PATIENCE;
+        let failure = loop {
+            assert!(
+                Instant::now() < deadline,
+                "A's Close never reached the box; {}",
+                runtime.rest_report()
+            );
+            if let Err(failure) = held_round(runtime) {
+                panic!("stopped before the refusal: {}", failure.code);
+            }
+            if !close_in_box(runtime) {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let mut sink = SwallowClose { taken: None };
+            let _ = runtime.owner.dispatch(&mut sink);
+            let (effect, operation) = sink.taken.expect("A's Close is at the head of the box");
+            // With nothing dispatched, B's Will barrier is sent and
+            // answered, and its open waits behind A's end in the owner.
+            let deadline = Instant::now() + PATIENCE;
+            while runtime.will_connects.contains_key(&b) {
+                assert!(
+                    Instant::now() < deadline,
+                    "B's open never queued behind A's end; {}",
+                    runtime.rest_report()
+                );
+                runtime.writer_results().unwrap();
+                runtime.connections().unwrap();
+                runtime.due_deadlines_at(Instant::now()).unwrap();
+                runtime.drain_inputs().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Its open is then taken and parked, waiting for a result.
+            for _ in 0..20 {
+                runtime.writer_results().unwrap();
+                runtime.connections().unwrap();
+                runtime.drain_inputs().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !submitted(runtime, b),
+                "B's open was stepped before the refusal"
+            );
+            // D's PINGRESP waits in the box behind its transport.
+            runtime.packet(d, 0xc0, Vec::new()).unwrap();
+            runtime.drain_inputs().unwrap();
+            assert!(
+                runtime.owner.outbox().pending().any(|pending| matches!(
+                    pending.effect(),
+                    Effect::EmitFrame { frame: OutboundFrame::Pingresp, connection, .. }
+                        if connection.generation == d
+                )),
+                "D's PINGRESP is not in the box"
+            );
+            // D's transport takes no frame any more.
+            runtime.peers[&d]
+                .io
+                .try_send_outgoing(net::Write {
+                    expiry: None,
+                    correlation: None,
+                    bytes: net::FrameBytes::from(codec::disconnect_reason(0)),
+                    payload: None,
+                    report: net::WriteReport::None,
+                })
+                .unwrap();
+            runtime
+                .queue(Input::StoreResult {
+                    effect,
+                    operation,
+                    reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                        mqttiumd_contract::outcome::RejectReason::PreconditionFailed,
+                    )),
+                })
+                .unwrap();
+            runtime.hold_effects = false;
+            let deadline = Instant::now() + PATIENCE;
+            break loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "the refusal never stopped the broker; {}",
+                    runtime.rest_report()
+                );
+                if let Err(failure) = runtime.drain_inputs() {
+                    break failure;
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+        };
+        assert_eq!(failure.code, "session_close_rejected");
+        assert!(
+            !submitted(runtime, b),
+            "B's open was submitted after the refusal; {}",
+            runtime.rest_report()
+        );
+        assert!(
+            runtime.owner.lifecycle_op_for_connection(b).is_none(),
+            "B's open was stepped after the refusal; {}",
+            runtime.rest_report()
+        );
+        // The events of the opens of D, A and C, and none of B's.
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            opens_submitted(directory),
+            3,
+            "B's open reached the writer after the refusal"
+        );
+    });
+}
+
 /// As above, but A's DISCONNECT keeps its Session Expiry Interval (Never,
 /// as at its CONNECT): its detach changes nothing stored and waits for C's
 /// open like the end did. It does not keep B from the batch C's open is
