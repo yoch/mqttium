@@ -81,7 +81,7 @@
       "values": [
         {
           "value": "collision",
-          "meaning": "The PUBLISH carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE that waits for its store result on the same connection: the identifier is in use, and the connection is closed for the protocol error before the guard held and the slot of the identifier are examined. It takes precedence over every other guard of a PUBLISH (record 0074, as amended). Only an Absent slot meets it: a SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending no PUBLISH of its identifier on its connection creates an exchange."
+          "meaning": "The PUBLISH carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE that waits for its store result on the same connection: the identifier is in use, and the connection is closed for the protocol error before the guard held and the slot of the identifier are examined; the close takes a place of the box, and without one the PUBLISH is handed back intact until one is returned (guard effect_capacity). It takes precedence over every other guard of a PUBLISH (record 0074, as amended). Only an Absent slot meets it: a SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending no PUBLISH of its identifier on its connection creates an exchange."
         },
         {
           "value": "held",

@@ -116,6 +116,9 @@
       "guard_partition": {
         "publish_gate": [
           "collision"
+        ],
+        "effect_capacity": [
+          "sufficient"
         ]
       },
       "disposition": "CLOSE",
@@ -146,7 +149,49 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: a PUBLISH that carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE waiting for its result on the same connection uses an identifier in use. The owner closes the connection for the protocol error before the guard every PUBLISH meets is examined, whatever the capacity: the collision takes precedence over inbound_qos2.absent.publish.held and every other PUBLISH row of the state. Nothing else is emitted and no exchange is created."
+      "justification": "Record 0074, as amended: a PUBLISH that carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE waiting for its result on the same connection uses an identifier in use. The owner closes the connection for the protocol error before the guard every PUBLISH meets is examined, when the box has a usable place for the close: the collision takes precedence over inbound_qos2.absent.publish.held and every other PUBLISH row of the state. Without that place the PUBLISH is handed back (inbound_qos2.absent.publish.collision_defer). Nothing else is emitted and no exchange is created."
+    },
+    {
+      "id": "inbound_qos2.absent.publish.collision_defer",
+      "machine": "inbound_qos2",
+      "state_class": "Absent",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "publish_gate": [
+          "collision"
+        ],
+        "effect_capacity": [
+          "insufficient"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "Absent",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0074, as amended 8 December 2026: the identifier collision is judged before the guard every PUBLISH meets, but the close it plans takes a place of the box. With no usable place (the places receipt maintenance keeps excluded), the PUBLISH is handed back intact and nothing changes; once a place is returned, its retry closes the connection, once (inbound_qos2.absent.publish.collision). An empty effect set."
     },
     {
       "id": "inbound_qos2.admission_pending.publish.replay_after_reconnect",
