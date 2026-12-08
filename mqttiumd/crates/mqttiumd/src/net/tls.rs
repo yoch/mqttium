@@ -3028,6 +3028,71 @@ mod tests {
         assert!(took < Duration::from_secs(1), "ended after {took:?}");
     }
 
+    /// The peer's end and a reset of its socket arrive together, reported by
+    /// one edge: the read meets the end, the error the reset left pending
+    /// raises no further edge. The transport asks for it as it enters the
+    /// end, and ends on it at once, with no alert.
+    #[test]
+    fn a_reset_reported_with_the_peers_end_ends_the_transport() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, client) = quiet(&pool, &pki);
+        let (release, _other) = hold_reactor(&pool);
+        client.sock.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(
+            read_closed_within(&connection, Duration::from_secs(5)),
+            "set-up: the server socket never received the end"
+        );
+        socket2::SockRef::from(&client.sock)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        release.send(()).unwrap();
+        let (reason, took, _) = ended(&pool, &connection, started, 0);
+        assert_eq!(reason, Some("tls_read_io"));
+        assert!(took < Duration::from_secs(1), "ended after {took:?}");
+    }
+
+    /// The lane towards the core is full: the peer's end waits in the task
+    /// behind it. The end lifts the wait of a blocked output in the core,
+    /// so a core that consumed its last wake-up is woken by the end itself.
+    #[test]
+    fn the_peers_end_held_behind_a_full_lane_wakes_the_core() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, client) = quiet(&pool, &pki);
+        let mut filler: Vec<Incoming> = (0..=INPUT_SLOTS)
+            .map(|_| Incoming::Packet {
+                first: 0xc0,
+                body: FrameBytes::default(),
+                observed: Ok(MessageTime {
+                    domain: [1; 32],
+                    tick: 1,
+                }),
+            })
+            .collect();
+        let mut kept = None;
+        connection
+            .core
+            .push_incoming_batch(&mut filler, &mut kept, None)
+            .unwrap();
+        assert!(kept.is_some(), "set-up: the lane towards the core has room");
+        // The core consumed its last wake-up of this connection.
+        connection.core.activity.store(false, Ordering::SeqCst);
+        client.sock.shutdown(std::net::Shutdown::Write).unwrap();
+        within("the transport never met the end", || {
+            connection.input_ended()
+        });
+        rested(&connection, "the transport never rested after the end");
+        assert!(
+            connection.core.activity.load(Ordering::SeqCst),
+            "the end held behind a full lane woke no one"
+        );
+        drop(client);
+    }
+
     /// A record the peer sealed wrong ends the transport on a TLS error:
     /// no close_notify follows it, and nothing else.
     #[test]

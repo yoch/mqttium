@@ -87,6 +87,44 @@ impl Broker {
             .collect()
     }
 
+    /// The connections opened so far, in order.
+    fn opened(&self) -> Vec<String> {
+        self.events("connection_opened")
+            .into_iter()
+            .map(|event| event["connection"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    /// Waits for the close of `connection` and returns its code.
+    fn close_of(&self, connection: &str, limit: Duration) -> String {
+        let end = std::time::Instant::now() + limit;
+        loop {
+            if let Some(event) = self
+                .events("connection_closed")
+                .into_iter()
+                .find(|event| event["connection"].as_str() == Some(connection))
+            {
+                return event["details"]["code"].as_str().unwrap_or("").to_owned();
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "no close of connection {connection} within {limit:?}: {:?}",
+                self.closed()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The events of kind `kind` recorded so far, in order.
+    fn events(&self, kind: &str) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.dir.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["kind"] == kind)
+            .collect()
+    }
+
     /// Waits for the `count`th close and returns its code.
     fn nth_close(&self, count: usize, limit: Duration) -> String {
         let end = Instant::now() + limit;
@@ -278,6 +316,9 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds() {
         subscriber.write_all(&subscribe(b"flood")).unwrap();
         let (first, _) = read_packet(&mut subscriber);
         assert_eq!(first, 0x90, "{mode:?}: SUBACK");
+        let opened = broker.opened();
+        assert_eq!(opened.len(), 1, "{mode:?}: set-up: one connection");
+        let slow = opened[0].clone();
         let mut publisher = broker.connected(b"publisher");
         let payload = vec![0x55u8; 16 * 1024];
         // Far beyond the socket buffers of both ends and the lane.
@@ -289,12 +330,23 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds() {
             .unwrap();
         let ended = Instant::now();
         subscriber.shutdown(Shutdown::Write).unwrap();
-        let code = broker.nth_close(1, BOUND + Duration::from_secs(2));
+        // The subscriber's own close, not that of another connection.
+        let code = broker.close_of(&slow, BOUND + Duration::from_secs(2));
         let took = ended.elapsed();
         assert!(took < BOUND, "{mode:?}: closed after {took:?} ({code})");
-        // The broker may reset the stream: what came before is enough.
+        // Its end of stream or its reset, within the same bound: a read
+        // that times out is no end.
+        subscriber
+            .set_read_timeout(Some(BOUND.saturating_sub(ended.elapsed()).max(Duration::from_millis(1))))
+            .unwrap();
         let mut rest = Vec::new();
-        let _ = subscriber.read_to_end(&mut rest);
+        match subscriber.read_to_end(&mut rest) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(error) => panic!("{mode:?}: no end of stream within the bound: {error:?} ({code})"),
+        }
+        let took = ended.elapsed();
+        assert!(took < BOUND, "{mode:?}: stream ended after {took:?} ({code})");
         assert!(
             !rest.ends_with(&[0xe0, 2, 0x81, 0]),
             "{mode:?}: the reply left whole ({code})"

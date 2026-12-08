@@ -7093,7 +7093,7 @@ mod tests {
     }
 
     #[test]
-    fn a_receipt_refused_for_the_whole_wait_ends_the_task_and_a_full_lane_drops_its_facts() {
+    fn a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane() {
         let (connection, _peer) = manual_pair();
         let mut task = manual_task(&connection);
         fill_written_lane(&connection);
@@ -7111,19 +7111,27 @@ mod tests {
         let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
         assert_eq!(code, "write_result_queue_full");
         Box::new(task).finish(code);
-        // The terminal facts were offered once to a lane that had no room:
-        // neither the completion of the first frame nor the failure of the
-        // second is there. The owner of the frames fails them at its close.
+        // The lane had no room for the terminal facts, and nothing follows
+        // them: they go past its slots, behind what it held. The
+        // completion of the first frame and the failure of the second.
         let mut written = Vec::new();
         assert_eq!(
             connection.drain_written(&mut written, WRITTEN_SLOTS + 2),
             DrainStatus::Empty
         );
         assert_eq!(
-            completed(&written),
+            completed(&written[..WRITTEN_SLOTS]),
             (0..WRITTEN_SLOTS as u64)
                 .map(|filler| correlation(10_000 + filler))
                 .collect::<Vec<_>>()
+        );
+        assert!(
+            matches!(&written[WRITTEN_SLOTS..], [
+                Written::Complete { correlation: first, bytes: 2 },
+                Written::Failed { correlation: second, code: "write_result_queue_full" },
+            ] if *first == correlation(1) && *second == correlation(2)),
+            "{:?}",
+            &written[WRITTEN_SLOTS..]
         );
         written.clear();
         assert_eq!(
@@ -7131,6 +7139,64 @@ mod tests {
             DrainStatus::Disconnected
         );
         assert!(written.is_empty());
+    }
+
+    /// A frame written whole while the progress lane has no room: its
+    /// progress and its completion wait in the task. The core closes the
+    /// connection before it collects anything: the completion of the bytes
+    /// already written reaches the core once, and no failure of that frame.
+    #[test]
+    fn a_completion_held_behind_a_full_progress_lane_survives_the_close() {
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        for filler in 0..WIRE_PROGRESS_SLOTS as u64 {
+            let (effect, connection_key) = correlation(20_000 + filler).unwrap();
+            let mut fresh = vec![Report::Progress(WireProgress {
+                effect,
+                connection: connection_key,
+            })];
+            assert!(
+                connection
+                    .core
+                    .flush_reports(&mut fresh, &mut None)
+                    .unwrap()
+            );
+        }
+        connection
+            .try_send_outgoing(Write {
+                report: WriteReport::CompleteAndWireProgress,
+                ..pingresp(1)
+            })
+            .unwrap();
+        assert!(task.turn(&mut ReactorScratch::new()).unwrap().progress);
+        let mut frame = [0u8; 2];
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        peer.read_exact(&mut frame).unwrap();
+        assert_eq!(frame, [0xd0, 0], "set-up: the frame left whole");
+        assert_eq!(
+            task.stalled.as_ref().map(|s| s.reports.len()),
+            Some(2),
+            "set-up: its progress and its completion wait in the task"
+        );
+        connection.close();
+        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
+        assert_eq!(code, "cancelled");
+        Box::new(task).finish(code);
+        let mut written = Vec::new();
+        connection.drain_written(&mut written, WRITTEN_SLOTS);
+        let receipts: Vec<_> = written
+            .iter()
+            .filter(|receipt| match receipt {
+                Written::Complete { correlation: c, .. } | Written::Failed { correlation: c, .. } => {
+                    *c == correlation(1)
+                }
+                _ => false,
+            })
+            .collect();
+        assert!(
+            matches!(receipts.as_slice(), [Written::Complete { bytes: 2, .. }]),
+            "one completion of the written frame, no failure: {written:?}"
+        );
     }
 
     #[test]
