@@ -2,10 +2,12 @@
 //! kept beside them (`Timers::earliest`), so that a wait does not scan
 //! the map for it.
 //!
-//! An insertion tightens the kept instant; every other change (a
-//! removal, a retain, a mutable visit) forgets it, and the next read
-//! scans the map once and keeps the result. A forgotten instant is never
-//! read stale: the read that follows a change rescans.
+//! An insertion tightens the kept instant; a removal or a replacement
+//! keeps it when the instant removed was later than it, and records an
+//! empty map as such; every other change (a removal of the earliest, a
+//! retain, a mutable visit) forgets it, and the next read scans the map
+//! once and keeps the result. A forgotten instant is never read stale: the
+//! read that follows a change rescans.
 use mqttiumd_contract::ids::DeadlineToken;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -47,12 +49,12 @@ impl Timers {
     pub(crate) fn insert(&mut self, token: DeadlineToken, at: Instant) -> Option<Instant> {
         let replaced = self.map.insert(token, at);
         match (replaced, self.earliest.get()) {
-            // A replaced instant may have been the earliest.
-            (Some(_), _) => self.forget(),
-            (None, Some(earliest)) => self
+            (_, None) => {}
+            // The replaced instant was the earliest, or tied with it.
+            (Some(old), Some(Some(earliest))) if old <= earliest => self.forget(),
+            (_, Some(earliest)) => self
                 .earliest
                 .set(Some(Some(earliest.map_or(at, |earliest| earliest.min(at))))),
-            (None, None) => {}
         }
         replaced
     }
@@ -66,8 +68,17 @@ impl Timers {
         {
             return removed;
         }
-        if removed.is_some() {
-            self.forget();
+        if let Some(removed) = removed {
+            if self.map.is_empty() {
+                self.earliest.set(Some(None));
+            } else if self
+                .earliest
+                .get()
+                .is_some_and(|earliest| earliest.is_none_or(|earliest| removed <= earliest))
+            {
+                // The earliest, or tied with it.
+                self.forget();
+            }
         }
         removed
     }
@@ -118,5 +129,56 @@ impl Timers {
     pub(crate) fn values_mut(&mut self) -> btree_map::ValuesMut<'_, DeadlineToken, Instant> {
         self.forget();
         self.map.values_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// After every insertion, replacement and removal of a sequence that
+    /// removes and replaces the earliest, a later one and ties, the kept
+    /// earliest is the minimum of the map.
+    #[test]
+    fn the_kept_earliest_is_the_minimum_after_every_change() {
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let token = DeadlineToken::new;
+        let mut timers = Timers::default();
+        let check = |timers: &Timers, step: &str| {
+            assert_eq!(
+                timers.earliest(),
+                timers.map.values().min().copied(),
+                "after {step}"
+            );
+        };
+        let steps: [(&str, u64, Option<u64>); 12] = [
+            ("insert 1 at 30", 1, Some(30)),
+            ("insert 2 at 10", 2, Some(10)),
+            ("insert 3 at 10 (tie)", 3, Some(10)),
+            ("remove 2 (tied earliest)", 2, None),
+            ("remove 1 (later)", 1, None),
+            ("insert 4 at 50", 4, Some(50)),
+            ("replace 3 later, at 60", 3, Some(60)),
+            ("replace 4 earlier, at 5", 4, Some(5)),
+            ("replace 3 at 70 (not the earliest)", 3, Some(70)),
+            ("remove 4 (earliest)", 4, None),
+            ("remove 3 (last)", 3, None),
+            ("insert 5 at 20 into the empty map", 5, Some(20)),
+        ];
+        for (step, raw, instant) in steps {
+            match instant {
+                Some(ms) => {
+                    timers.insert(token(raw), at(ms));
+                }
+                None => {
+                    timers.remove(&token(raw));
+                }
+            }
+            check(&timers, step);
+            // A second read, from the kept instant.
+            check(&timers, step);
+        }
     }
 }

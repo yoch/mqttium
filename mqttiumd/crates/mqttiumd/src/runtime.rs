@@ -7316,7 +7316,14 @@ impl Runtime<'_> {
         }
     }
 
+    #[inline]
     fn drain_pending_work(&mut self) {
+        if !self.pending_work.is_empty() {
+            self.drain_pending_work_listed();
+        }
+    }
+
+    fn drain_pending_work_listed(&mut self) {
         while self.ordinary_room() != 0 {
             let Some(session) = self.pending_work.pop_front() else {
                 break;
