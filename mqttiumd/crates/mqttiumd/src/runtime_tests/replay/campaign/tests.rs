@@ -335,7 +335,7 @@ fn takeover_over_an_unread_puback(executed: &str) -> bool {
 #[ignore = "a search for the seed the kept takeover test names"]
 fn search_takeover_over_an_unread_puback() {
     for k in [0, 2] {
-        let found = (0..600).find(|seed| {
+        let found = (0..1200).find(|seed| {
             let outcome = run_seed(spec(Family::Takeover, k, true), *seed, Mutant::None);
             takeover_over_an_unread_puback(&outcome.executed[0])
         });
@@ -346,7 +346,11 @@ fn search_takeover_over_an_unread_puback() {
 /// Each oracle bites: a planted defect, a seed of `s6-uniform/6` (the same
 /// run as in `s6-uniform/5` and `s6-uniform/4` for these families) that
 /// meets it, and the oracle's words in the failure. The same seed without
-/// the defect passes every oracle.
+/// the defect passes every oracle. Since the replay's coordinator consumes
+/// a signal left on a runnable pass, as the served loop does, the first
+/// seeds that meet them (`search_mutant_seeds`, both modes) replace those
+/// kept before for quiescence (0), DUP (75), routing (1) and a message
+/// expired (96).
 const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     // Session Present and refusals against the store.
     (
@@ -372,7 +376,7 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
         Family::PubSub,
         2,
         false,
-        0,
+        1,
         "quiescence: not quiescent",
     ),
     // A second read of a QoS 1 publication is DUP.
@@ -381,7 +385,7 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
         Family::Takeover,
         0,
         true,
-        75,
+        2,
         "again without DUP",
     ),
     // A named shutdown, clean when nothing failed.
@@ -426,7 +430,7 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
         Family::Opens,
         0,
         false,
-        1,
+        7,
         "with no subscription",
     ),
     // No panic of the test thread.
@@ -462,7 +466,7 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
         Family::Expiry,
         0,
         false,
-        96,
+        14,
         "a new PUBLISH of a message expired",
     ),
     // Nothing left in the store after its expiry.
@@ -499,10 +503,12 @@ fn each_oracle_catches_its_planted_defect_on_a_kept_seed() {
 /// an unread PUBACK, at K = 0 and K = 2: the old connection's PUBACK held
 /// in its input, the new connection's CONNECT taken, the delivery read
 /// again with DUP by the new connection; every oracle holds, and the kept
-/// text replays to itself.
+/// text replays to itself. Seeds 960 and 430, the first that reach it in
+/// both modes since the replay's coordinator consumes a signal left on a
+/// runnable pass (75 and 158 before).
 #[test]
 fn the_generator_reaches_a_takeover_over_an_unread_puback() {
-    for (k, seed) in [(0, 75), (2, 158)] {
+    for (k, seed) in [(0, 960), (2, 430)] {
         let spec = spec(Family::Takeover, k, true);
         let outcome = run_seed(spec, seed, Mutant::None);
         assert!(
@@ -529,11 +535,14 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
 /// no longer does once no Will discovery is due while a Will read, an
 /// admission, a lifecycle operation or a subscription change is pending
 /// (the stop finds nothing stored for `s`). Without it, no seed of 0..300
-/// meets them, and the first above are seeds 446 and 463; seed 95, kept
+/// meets them, and the first above were seeds 446 and 463; seed 95, kept
 /// before, no longer does on the same revision (the stop finds only m1
-/// stored for `s`).
+/// stored for `s`). Since the replay's coordinator consumes a signal left
+/// on a runnable pass, as the served loop does, 446 no longer does either
+/// (the stop finds nothing stored for `s`), and seeds 185, 319, 524 and
+/// 551 do (with the tick: 200, 304, 305 and 398).
 const CAPPED_PUBREL_SEED: u64 = 200;
-const UNCAPPED_PUBREL_SEED: u64 = 446;
+const UNCAPPED_PUBREL_SEED: u64 = 185;
 
 /// Whether the faulted run of `seed` reaches the preconditions of the next
 /// test: two executions, m0 and m1 stored for `s` at the stop, m0 claimed,
@@ -621,14 +630,15 @@ fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
 }
 
 /// Kept seed of the pubsub family (`s6-uniform/6`, the run of
-/// `s6-uniform/5`, K = 0, no fault, seed
-/// 100), no reopen involved: m0 reaches S's transport, S closes without
+/// `s6-uniform/5`, K = 0, no fault, seed 2; seed 100 until the replay's
+/// coordinator consumed a signal left on a runnable pass), no reopen
+/// involved: m0 reaches S's transport, S closes without
 /// reading it, m1 and m2 are committed for s while it is offline, S2
 /// resumes, reads m0 again with DUP and acknowledges it; m1 and m2 must
 /// follow before the end of the drain.
 #[test]
 fn a_resumed_session_gets_what_was_committed_while_it_was_offline() {
-    let outcome = run_seed(spec(Family::PubSub, 0, false), 100, Mutant::None);
+    let outcome = run_seed(spec(Family::PubSub, 0, false), 2, Mutant::None);
     let run = &outcome.executed[0];
     assert!(
         run.lines()
@@ -636,7 +646,7 @@ fn a_resumed_session_gets_what_was_committed_while_it_was_offline() {
     );
     assert!(
         outcome.failures.is_empty(),
-        "pubsub k=0 seed 100: {:?}",
+        "pubsub k=0 seed 2: {:?}",
         outcome.failures
     );
 }
@@ -1073,8 +1083,10 @@ fn a_disconnect_overtaken_by_a_takeover_keeps_the_connect_interval() {
 }
 
 /// Expiry family, undecided answers, K = 0, seed 192, and K = 2 with
-/// faults, seeds 310 and 387 (985, 1091 and 2596 until the writer waited
-/// for a signal only; no other seed below 2400 at K = 0 reaches it now):
+/// faults, seed 387 (985, 1091 and 2596 until the writer waited for a
+/// signal only; 310 until the replay's coordinator consumed a signal left
+/// on a runnable pass, after which no other seed below 1200 at K = 2
+/// reaches it; no other seed below 2400 at K = 0 reaches it now):
 /// the run stops early while a session's end
 /// (a Detach, or the Close of a DISCONNECT with Session Expiry Interval 0)
 /// is not committed, its answer withheld or its command not yet issued.
@@ -1085,7 +1097,7 @@ fn a_disconnect_overtaken_by_a_takeover_keeps_the_connect_interval() {
 /// with Session Present.
 #[test]
 fn an_end_lost_at_a_crash_like_stop_is_resumed() {
-    for (seed, k, faults) in [(192, 0, false), (310, 2, true), (387, 2, true)] {
+    for (seed, k, faults) in [(192, 0, false), (387, 2, true)] {
         let spec = Spec {
             undecided: true,
             ..spec(Family::Expiry, k, faults)

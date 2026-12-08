@@ -10,7 +10,8 @@ use super::*;
 /// writer answers, a later pass applies the answer, and the next finds the
 /// owner's collection ready and listens. Then its first served passes:
 /// the answer of its registration left its wake signalled (its pauses
-/// were not waits on it), so its first wait returns by signal.
+/// were not waits on it), and the first consumes the signal, so the
+/// second waits until its time-out.
 const START_UP: &str = "
 mqttiumd-replay/v1 scenario=start-up k=0 store=sqlite
 writer
@@ -27,12 +28,11 @@ advance 1
 coord
 coord
 coord
-coord
 ";
 
 /// What `START_UP` does, step by step, kept with the 20 ms tick (the
 /// coordinator's first served waits; `as_executed_in_this_mode`).
-const START_UP_OUTCOMES: [&str; 15] = [
+const START_UP_OUTCOMES: [&str; 14] = [
     "writer # boot offered",
     "coord # booted",
     "coord # recovery asked",
@@ -47,7 +47,6 @@ const START_UP_OUTCOMES: [&str; 15] = [
     "coord # registered; listening",
     "coord # again",
     "coord # wait 20ms",
-    "coord # by signal; wait 20ms",
 ];
 
 fn started(name: &str, extra: &str) -> (Directory, Shared, Result<(), String>) {
