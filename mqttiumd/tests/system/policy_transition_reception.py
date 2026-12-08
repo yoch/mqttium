@@ -266,8 +266,11 @@ def validate_public_recovery(binary, root, db, pki, claim):
 def apply_and_recover(binary, root, pki, case, seeded):
     old_plan = case.expect("plan", "main", "Planned")
     counts = old_plan["business"]["counts"]
-    require(counts["exact_routes"] == counts["wildcard_routes"] == counts["claims"] == counts["inbound"] == 1
-            and counts["will_armed"] == 1, "plan_missed_live_durable_state")
+    # Decision 0056 claims a publication for its active target at admission:
+    # the transmitted retained message and the QoS 2 message it holds behind
+    # Receive Maximum 1 are both claimed.
+    require(counts["exact_routes"] == counts["wildcard_routes"] == counts["inbound"] == 1
+            and counts["claims"] == 2 and counts["will_armed"] == 1, "plan_missed_live_durable_state")
     pre = demo.inspect(case.db)
     try:
         result = case.expect("apply", "main", "Applied", diagnosis="transition_touched_mqtt_business_rows")
