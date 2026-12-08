@@ -1,24 +1,60 @@
-"""Check the product journal with the field limits for each event kind."""
+"""Check the product journal with the field limits for each event kind.
+
+Beside the fixed examples, two families of tests read what the broker
+actually emits, so that a field or a name the code adds and the closed
+v1 schema forgets cannot pass unseen:
+
+* the `ready` event of a real start of the executable, in each serving
+  mode that changes its fields, read by the repository's stream checker;
+* each closed list of the schema (an enumeration, or the named fields of a
+  closed details record) compared both ways with the list the source code
+  can emit.
+
+The executable is ``$MQTTIUMD_BINARY``, else ``target/debug/mqttiumd`` or
+``target/release/mqttiumd`` under ``$CARGO_TARGET_DIR`` or this workspace.
+"""
 import json
+import os
 from pathlib import Path
+import re
+import subprocess
 import tempfile
+import time
 import unittest
 
 from check_product_event_stream import check_streams
 from check_schemas import load_validators
 
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = ROOT / "contracts/schema/v1/product-event.schema.json"
+RUNTIME = ROOT / "crates/mqttiumd/src"
+
+
+def schema() -> dict:
+    return json.loads(SCHEMA.read_text())
+
+
+def branch_details(kind: str) -> dict:
+    """The `details` schema the `allOf` branch of one event kind applies."""
+    found = [branch["then"]["properties"]["details"] for branch in schema()["allOf"]
+             if branch.get("if", {}).get("properties", {}).get("kind", {}).get("const") == kind]
+    assert len(found) == 1, kind
+    return found[0]
+
 
 class OperationalEventDetailsTests(unittest.TestCase):
     def test_each_event_kind_keeps_its_own_field_bounds(self):
-        examples = Path(__file__).resolve().parents[1] / "contracts/examples/v1"
+        examples = ROOT / "contracts/examples/v1"
         ready = json.loads((examples / "valid/product-ready-limits.json").read_text())["details"]
         names = [f"field{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(114)]
         validators = load_validators()
         cases = (
             ("starting", dict.fromkeys(names[:40], 1), "PASS"),
             ("starting", dict.fromkeys(names[:41], 1), "FAIL"),
+            # Every named readiness field at once (decision 0077).
             ("ready", ready, "PASS"),
-            ("ready", {**ready, "will": True}, "FAIL"),
+            ("ready", {**ready, "single_owner": 1}, "FAIL"),
+            ("ready", {**ready, "qos0_typo": 1}, "FAIL"),
             ("ready", {"qos0_window": 1, "qos0_typo": 1}, "FAIL"),
             ("starting", {"qos0_window": 1}, "FAIL"),
             ("counters", {"counts": dict.fromkeys(names[:113], "1")}, "PASS"),
@@ -34,6 +70,225 @@ class OperationalEventDetailsTests(unittest.TestCase):
                     path.write_text(json.dumps(event) + "\n")
                     result = check_streams([path], validators=validators)
                     self.assertEqual(result["status"], expected, result.get("failure"))
+
+    def test_the_readiness_record_is_bounded_by_its_names_alone(self):
+        """Decision 0077: closed, and no second number to keep in step."""
+        ready = schema()["$defs"]["ready_details"]
+        self.assertIs(ready["additionalProperties"], False)
+        self.assertFalse("maxProperties" in ready, "a closed record is bounded by its named fields")
+        example = ROOT / "contracts/examples/v1/valid/product-ready-limits.json"
+        self.assertEqual(sorted(json.loads(example.read_text())["details"]), sorted(ready["properties"]),
+                         "the limits example carries every named readiness field")
+
+
+# --- What the source code can emit -----------------------------------------
+
+STRING = r'"(?:[^"\\]|\\.)*"'
+
+
+def source(path: Path) -> str:
+    return path.read_text()
+
+
+def runtime_sources() -> list[Path]:
+    """The product source files of the runtime crate; test-only files are left out."""
+    return sorted(path for path in RUNTIME.rglob("*.rs") if "test" not in path.relative_to(RUNTIME).as_posix())
+
+
+def returned_names(text: str, *anchors: str) -> set[str]:
+    """String literals the match arms of a function return.
+
+    The function is the first one after the successive ``anchors``; its
+    body ends at the first line that closes it at its own indentation.
+    """
+    start = 0
+    for anchor in anchors:
+        start = text.index(anchor, start)
+    indentation = text[text.rindex("\n", 0, start) + 1:start]
+    indentation = indentation[:len(indentation) - len(indentation.lstrip())]
+    end = text.index(f"\n{indentation}}}\n", start)
+    return set(re.findall(r'=>\s*"([^"]+)"', text[start:end]))
+
+
+def detail_keys(text: str, anchor: str) -> set[str]:
+    """Top-level names of the first `"details": {...}` literal after ``anchor``."""
+    start = text.index('"details"', text.index(anchor))
+    tokens = re.finditer(rf'({STRING})\s*(:)?|[{{}}]', text[text.index("{", start):])
+    depth, keys = 0, set()
+    for token in tokens:
+        if token.group(0) == "{":
+            depth += 1
+        elif token.group(0) == "}":
+            depth -= 1
+            if depth == 0:
+                return keys
+        elif depth == 1 and token.group(2):
+            keys.add(json.loads(token.group(1)))
+    raise AssertionError(f"unterminated details after {anchor!r}")
+
+
+def emitted_command_kinds() -> set[str]:
+    writer = source(RUNTIME / "writer.rs")
+    names = returned_names(writer, "impl CommandKind", "pub const fn name(self)")
+    for path in runtime_sources():
+        names |= set(re.findall(r'"command_kind"\s*:\s*"([A-Za-z0-9]+)"', source(path)))
+    return names
+
+
+def emitted_ready_fields() -> set[str]:
+    start = source(RUNTIME / "runtime/start.rs")
+    block = start[start.index("let mut readiness = json!("):start.index('events.emit("ready"')]
+    # Readiness is the first literal; the fields added to it after are
+    # inserted until the TLS and Will records begin.
+    inserted = block[:block.index("if let Some(security)")]
+    return detail_keys(block, "let mut readiness") | set(
+        re.findall(r'details\s*\.insert\(\s*"([a-z0-9_]+)"', inserted))
+
+
+def closed_lists() -> dict[str, tuple[set[str], set[str], set[str]]]:
+    """Each closed list of the schema: (emitted by the code, admitted, kept unemitted).
+
+    The last set names what the schema still admits and the code no longer
+    emits: historical producers wrote it, and a stream checker must keep
+    reading their streams. It is pinned so that a new one is reported, not
+    removed silently.
+    """
+    document = schema()
+    ready = document["$defs"]["ready_details"]["properties"]
+    store = source(ROOT / "crates/mqttiumd-store-api/src/lib.rs")
+    writer = source(RUNTIME / "writer.rs")
+    start = source(RUNTIME / "runtime/start.rs")
+    will = {"will", "will_qos", "will_retain", "will_delay_interval", "will_message_expiry",
+            "max_will_intents", "max_will_bytes", "max_will_receipt_bytes"}
+    return {
+        "command_kind": (emitted_command_kinds(), set(document["properties"]["command_kind"]["enum"]),
+                         {"WillPublication"}),
+        "cause": (returned_names(store, "impl ReadError", "pub const fn code"),
+                  set(document["properties"]["cause"]["enum"]), set()),
+        "phase": (returned_names(store, "impl ReadPhase", "pub const fn code"),
+                  set(document["properties"]["phase"]["enum"]), set()),
+        "ready.storage_mode": (returned_names(writer, "impl StorageMode", "pub const fn mode_name"),
+                               set(ready["storage_mode"]["enum"]), set()),
+        "ready.durability_guarantee": (
+            returned_names(writer, "impl StorageMode", "pub const fn durability_guarantee"),
+            set(ready["durability_guarantee"]["enum"]), set()),
+        # The Will capabilities moved to their own event (`will_capabilities`).
+        "ready.details": (emitted_ready_fields(), set(ready), will),
+        "receipt_policy.details": (detail_keys(start, 'events.emit("receipt_policy"'),
+                                   set(document["$defs"]["receipt_policy_details"]["properties"]), set()),
+        "tls_profile.details": (detail_keys(start, '"tls_profile",'),
+                                set(branch_details("tls_profile")["properties"]), set()),
+    }
+
+
+class EmittedNamesTests(unittest.TestCase):
+    def test_the_source_lists_are_read(self):
+        lists = closed_lists()
+        self.assertIn("Resolve", lists["command_kind"][0])
+        self.assertIn("ReceiptCollection", lists["command_kind"][0])
+        self.assertGreaterEqual(len(lists["ready.details"][0]), 50)
+        self.assertIn("single_owner", lists["ready.details"][0])
+
+    def test_every_emitted_name_is_admitted_by_the_schema(self):
+        for name, (emitted, admitted, _) in closed_lists().items():
+            with self.subTest(list=name):
+                self.assertEqual(sorted(emitted - admitted), [], "emitted, not admitted by the schema")
+
+    def test_every_literal_closed_record_names_admitted_fields(self):
+        """Each closed `details` record of one event kind, against each literal emission of it."""
+        checked = 0
+        for branch in schema()["allOf"]:
+            condition = branch.get("if", {}).get("properties", {})
+            details = branch.get("then", {}).get("properties", {}).get("details", {})
+            if set(condition) != {"kind"} or "const" not in condition["kind"] \
+                    or details.get("additionalProperties") is not False:
+                continue
+            kind = condition["kind"]["const"]
+            for path in runtime_sources():
+                text = source(path)
+                for emission in re.finditer(rf'\.emit(?:_with)?\(\s*"{kind}",\s*(?:\|\|\s*)?json!\(', text):
+                    checked += 1
+                    with self.subTest(kind=kind, file=path.name):
+                        fields = detail_keys(text[emission.start():], f'"{kind}"')
+                        self.assertEqual(sorted(fields - set(details["properties"])), [])
+        self.assertGreaterEqual(checked, 5)
+
+    def test_a_name_the_code_no_longer_emits_is_reported(self):
+        for name, (emitted, admitted, kept) in closed_lists().items():
+            with self.subTest(list=name):
+                self.assertEqual(sorted(admitted - emitted), sorted(kept),
+                                 "admitted, not emitted: report it, do not remove it")
+
+
+# --- A real start of the executable ----------------------------------------
+
+def binary() -> Path | None:
+    named = os.environ.get("MQTTIUMD_BINARY")
+    if named:
+        return Path(named)
+    targets = [Path(os.environ["CARGO_TARGET_DIR"])] if os.environ.get("CARGO_TARGET_DIR") else []
+    targets.append(ROOT / "target")
+    for target in targets:
+        for profile in ("debug", "release"):
+            path = target / profile / "mqttiumd"
+            if path.is_file():
+                return path
+    return None
+
+
+# Each serving mode changes a field of `ready`.
+MODES = {
+    "volatile": ["--storage-mode", "volatile"],
+    "volatile-snapshots": ["--storage-mode", "volatile", "--snapshot-interval", "5"],
+    "log": ["--storage-mode", "log"],
+    "durable": ["--storage-mode", "durable"],
+    "single-owner": ["--storage-mode", "volatile", "--io-threads", "0"],
+    "delivery-shards": ["--storage-mode", "volatile", "--delivery-shards", "1"],
+}
+
+
+def started_events(executable: Path, directory: Path, extra: list[str]) -> Path:
+    """Start the broker until it is ready, stop it, return its event stream."""
+    events = directory / "events.jsonl"
+    child = subprocess.Popen(
+        [str(executable), "--db", str(directory / "store.sqlite"), "--listen", "127.0.0.1:0",
+         "--events", str(events), *extra],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        line = child.stdout.readline()
+        if not line.startswith("mqttiumd ready "):
+            child.kill()
+            raise AssertionError(f"not ready: {line!r} {child.stderr.read()[:2000]!r}")
+        deadline = time.monotonic() + 10
+        while not any(json.loads(record).get("kind") == "ready"
+                      for record in events.read_text().splitlines() if record.strip()):
+            if time.monotonic() > deadline:
+                raise AssertionError("no ready event")
+            time.sleep(0.05)
+    finally:
+        child.kill()
+        child.wait()
+        child.stdout.close()
+        child.stderr.close()
+    # Keep only complete records: the broker was killed.
+    text = events.read_text()
+    events.write_text(text[:text.rindex("\n") + 1])
+    return events
+
+
+class LiveReadyEventTests(unittest.TestCase):
+    def test_the_ready_event_of_each_serving_mode_satisfies_the_schema(self):
+        executable = binary()
+        self.assertIsNotNone(executable, "build the broker (cargo build -p mqttiumd) or set MQTTIUMD_BINARY")
+        validators = load_validators()
+        for mode, extra in MODES.items():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                events = started_events(executable, Path(directory), extra)
+                ready = [json.loads(line) for line in events.read_text().splitlines()
+                         if json.loads(line).get("kind") == "ready"]
+                self.assertEqual(len(ready), 1)
+                result = check_streams([events], validators=validators)
+                self.assertEqual(result["status"], "PASS", (result.get("failure"), sorted(ready[0]["details"])))
 
 
 if __name__ == "__main__":
