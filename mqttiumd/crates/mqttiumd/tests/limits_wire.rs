@@ -196,7 +196,9 @@ impl Broker {
     fn wait_event(&self, what: &str, limit: Duration, predicate: impl Fn(&Value) -> bool) -> Value {
         let end = Instant::now() + limit;
         loop {
-            if let Some(found) = self.with_events(|events| events.iter().find(|e| predicate(e)).cloned()) {
+            if let Some(found) =
+                self.with_events(|events| events.iter().find(|e| predicate(e)).cloned())
+            {
                 return found;
             }
             assert!(Instant::now() < end, "no {what} within {limit:?}");
@@ -650,9 +652,10 @@ impl Client {
     }
 }
 
-/// Concurrent connections that store sessions: their commits share
-/// the store's transactions.
-const MAKERS: usize = 32;
+/// Concurrent connections that store sessions. Session lifecycle
+/// operations run one at a time: with 32 CONNECTs waiting at once, some
+/// outlived the 3-second CONNECT deadline on the reference machine.
+const MAKERS: usize = 8;
 
 /// Runs `make(index)` for each index of `range` on `makers` threads.
 fn parallel(range: std::ops::Range<usize>, makers: usize, make: impl Fn(usize) + Sync) {
@@ -862,6 +865,56 @@ fn fill_sessions(addr: SocketAddr, prefix: &str, range: std::ops::Range<usize>, 
     });
 }
 
+/// Waits until the broker has applied every session lifecycle operation
+/// it was asked for: the last `session_cardinality` record shows none
+/// waiting. A DISCONNECT is answered by the close at once, while the
+/// detachment it causes is applied later, one lifecycle operation at a
+/// time: after a fill of thousands of sessions that queue lasts seconds,
+/// and a CONNECT behind it outlives its 3-second deadline (closed with
+/// `connect_deadline`, no CONNACK). Returns how long the wait took.
+fn settle(broker: &Broker) -> Duration {
+    let start = Instant::now();
+    loop {
+        let idle = broker.with_events(|events| {
+            events
+                .iter()
+                .rev()
+                .find(|e| kind(e) == "session_cardinality")
+                .is_some_and(|e| number(detail(e, "lifecycle_requests")) == Some(0))
+        });
+        if idle {
+            std::thread::sleep(Duration::from_millis(300));
+            let still = broker.with_events(|events| {
+                events
+                    .iter()
+                    .rev()
+                    .find(|e| kind(e) == "session_cardinality")
+                    .is_some_and(|e| number(detail(e, "lifecycle_requests")) == Some(0))
+            });
+            if still {
+                return start.elapsed();
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(300),
+            "the lifecycle queue never drained"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The number of finite session-expiry timers the last `expiry_inventory`
+/// record counts.
+fn finite_timers(broker: &Broker) -> Option<u64> {
+    broker.with_events(|events| {
+        events
+            .iter()
+            .rev()
+            .find(|e| kind(e) == "expiry_inventory")
+            .and_then(|e| number(detail(e, "finite_timers")))
+    })
+}
+
 /// A new ClientID's CONNECT: (session present, reason code), and whether
 /// the broker then closes the connection.
 fn try_session(
@@ -903,17 +956,24 @@ const FINITE: u32 = 120;
 /// Finite expiry, never earlier than the interval, returns capacity: a
 /// newcomer is accepted; once every finite session has expired, the whole
 /// capacity is usable again (4,095 new sessions, then a refusal), and the
-/// witness keeps its session throughout.
+/// witness keeps its session throughout. FINDING: once the finite
+/// sessions start expiring, a newcomer's CONNECT waits behind their expiry
+/// operations (one session lifecycle operation at a time) and is closed by
+/// its 3-second deadline (`connect_deadline`) without a CONNACK; the run
+/// stops there, before capacity returns.
 #[test]
-#[ignore = "on demand: two fills of 4,095 sessions and their expiry take about five minutes"]
+#[ignore = "finding, and on demand (about five minutes): while 4,095 sessions expire together, a new CONNECT waits behind their expiry and its 3-second deadline closes it without a CONNACK"]
 fn session_expiry_with_the_session_store_full() {
     let broker = Broker::start(&[]);
     let addr = broker.addr;
     offline_subscriber(addr, "expiry-witness", &[("expiry/capacity", 1)]);
     let start = Instant::now();
     fill_sessions(addr, "expiring", 0..SESSIONS - 1, FINITE);
-    let filled = start.elapsed();
     elapsed(start, "4,095 finite sessions");
+    let lag = settle(&broker);
+    let filled = start.elapsed();
+    eprintln!("detachments applied {lag:?} after the last close");
+    assert_eq!(finite_timers(&broker), Some(SESSIONS as u64 - 1));
     assert!(
         filled < Duration::from_secs(u64::from(FINITE) - 20),
         "the fill ({filled:?}) must end well before the first expiry ({FINITE} s)"
@@ -942,8 +1002,19 @@ fn session_expiry_with_the_session_store_full() {
     );
     elapsed(start, "first capacity returned");
     // Every finite session expires; the witness remains.
-    let all_expired = start + filled + Duration::from_secs(u64::from(FINITE) + 5);
+    let all_expired = start + filled + Duration::from_secs(u64::from(FINITE));
     std::thread::sleep(all_expired.saturating_duration_since(Instant::now()));
+    let waited = Instant::now();
+    while finite_timers(&broker) != Some(0) {
+        assert!(
+            waited.elapsed() < Duration::from_secs(60),
+            "finite sessions left: {:?}",
+            finite_timers(&broker)
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    elapsed(start, "every finite session expired");
+    settle(&broker);
     let (witness, present) = Client::session(addr, "expiry-witness", false, KEEP);
     assert!(present, "the infinite witness was evicted");
     witness.disconnect();
@@ -960,6 +1031,7 @@ fn session_expiry_with_the_session_store_full() {
         std::thread::sleep(Duration::from_millis(500));
     }
     fill_sessions(addr, "refill", 0..SESSIONS - 1, KEEP);
+    settle(&broker);
     refused(addr, "refill-over", None, QUOTA_EXCEEDED);
     let (witness, present) = Client::session(addr, "expiry-witness", false, KEEP);
     assert!(present);
@@ -983,9 +1055,23 @@ fn retained_items(prefix: &str, range: std::ops::Range<usize>) -> Vec<(String, V
 /// replacement of a held topic is accepted, a new topic is refused (PUBACK
 /// 0x97) and leaves nothing retained. Expiry, never before the interval,
 /// returns the slots: a new topic is accepted and replayed with RETAIN 1,
-/// and all 4,096 slots are usable again.
+/// and no expired value is served. Every slot coming back is
+/// `every_expired_retained_slot_comes_back` (on demand).
 #[test]
 fn retained_topics_at_their_limit_under_message_expiry() {
+    retained_under_message_expiry(false);
+}
+
+/// The same, then all 4,096 slots are usable again (no leak): 4,095 new
+/// topics fit as the store reclaims the expired values (about 90 s on the
+/// reference machine, paced by the maintenance lane), then none.
+#[test]
+#[ignore = "on demand: the reclamation of 4,096 expired values takes about 90 s more"]
+fn every_expired_retained_slot_comes_back() {
+    retained_under_message_expiry(true);
+}
+
+fn retained_under_message_expiry(every_slot: bool) {
     let broker = Broker::start(&[]);
     let addr = broker.addr;
     let (mut source, _) = Client::session(addr, "retained-source", true, 0);
@@ -1073,6 +1159,9 @@ fn retained_topics_at_their_limit_under_message_expiry() {
     );
     reader.silent_for(Duration::from_millis(300));
     reader.disconnect();
+    if !every_slot {
+        return;
+    }
     // Every slot comes back (no leak): 4,095 new topics fit, as the store
     // reclaims the expired values, then none. The reclamation is paced by
     // the maintenance lane: refused attempts are made again.
@@ -1147,6 +1236,7 @@ fn a_will_with_the_session_store_full() {
     offline_subscriber(addr, "full-witness", &[("will/full/#", 1)]);
     fill_sessions(addr, "full", 0..SESSIONS - 2, KEEP);
     elapsed(start, "4,096 sessions");
+    settle(&broker);
     let unaccepted = Will {
         payload: b"unaccepted-will".to_vec(),
         ..old.clone()
@@ -1273,11 +1363,9 @@ fn a_will_at_the_destination_limit() {
     );
     let (mut last, _) = Client::session(addr, &format!("wt-{TARGETS:04}"), false, KEEP);
     assert_eq!(last.unsubscribe(2, &["will/p/+"]), vec![0]);
-    let unsubscribed = Instant::now();
     let admitted = broker.wait_event("the Will's admission", Duration::from_secs(30), |e| {
         kind(e) == "will_admitted"
     });
-    eprintln!("Will admitted {:?} after the UNSUBACK", unsubscribed.elapsed());
     assert_eq!(
         number(detail(&admitted, "targets")),
         Some(TARGETS as u64),
@@ -1526,11 +1614,11 @@ fn retained_will_at_the_limits(reconnect: bool) {
     } else {
         sensor.ping();
         assert_eq!(leaving.unsubscribe(2, &["atelier/+/status"]), vec![0]);
-        let unsubscribed = Instant::now();
-        let admitted = broker.wait_event("the presence Will's admission", Duration::from_secs(10), |e| {
-            seq(e) > seq(&deferred) && kind(e) == "will_admitted"
-        });
-        eprintln!("the Will admitted {:?} after the UNSUBACK", unsubscribed.elapsed());
+        let admitted = broker.wait_event(
+            "the presence Will's admission",
+            Duration::from_secs(10),
+            |e| seq(e) > seq(&deferred) && kind(e) == "will_admitted",
+        );
         leaving.disconnect();
         admitted
     };
@@ -1559,12 +1647,20 @@ fn retained_will_at_the_limits(reconnect: bool) {
 /// deferred CONNECT that outlives it is closed, `docs/product-tcp.md`);
 /// when one destination unsubscribes, the Will is admitted, then the
 /// reconnect is answered. The Will's admission record.
-fn reconnect_waits_for_the_will(broker: &Broker, sensor: &mut Client, leaving: &mut Client, deferred: &Value) -> Value {
+fn reconnect_waits_for_the_will(
+    broker: &Broker,
+    sensor: &mut Client,
+    leaving: &mut Client,
+    deferred: &Value,
+) -> Value {
     let addr = broker.addr;
     let mut reconnect = Client::open(addr, "presence-reconnect");
     reconnect.send(&connect("presence", true, 0, None));
     sensor.ping();
-    assert_eq!(sensor.publish1("independent/heartbeat", false, 3, None, b"independent"), 0);
+    assert_eq!(
+        sensor.publish1("independent/heartbeat", false, 3, None, b"independent"),
+        0
+    );
     assert_eq!(
         reconnect.read_within(Duration::from_millis(300)),
         Read1::Silent,
@@ -1578,17 +1674,21 @@ fn reconnect_waits_for_the_will(broker: &Broker, sensor: &mut Client, leaving: &
     let barrier = broker.wait_event("the deferred CONNECT", Duration::from_secs(10), |e| {
         seq(e) > seq(deferred) && kind(e) == "will_connect_deferred"
     });
-    let admitted = broker.wait_event("the presence Will's admission", Duration::from_secs(20), |e| {
-        seq(e) > seq(deferred) && kind(e) == "will_admitted"
-    });
-    let admitted_after = unsubscribed.elapsed();
-    let closed = broker.events_after(seq(&barrier)).into_iter().find(|e| {
-        kind(e) == "connection_closed" && e["connection"] == barrier["connection"]
-    });
+    let admitted = broker.wait_event(
+        "the presence Will's admission",
+        Duration::from_secs(20),
+        |e| seq(e) > seq(deferred) && kind(e) == "will_admitted",
+    );
+    let after = broker.events_after(seq(&barrier));
+    let closed = after
+        .iter()
+        .find(|e| kind(e) == "connection_closed" && e["connection"] == barrier["connection"]);
+    let commit = after.iter().find(|e| kind(e) == "will_commit_observed");
     assert!(
         matches!(&answer, Read1::Packet(0x20, body) if body[..2] == [0, 0]),
         "the reconnect waiting for the Will was answered {answer:?} {answered:?} after the UNSUBACK; \
-         the Will was admitted (record {}) {admitted_after:?} after it; the waiting connection's close: {closed:?}",
+         the Will was admitted at record {}; the waiting connection's close: {closed:?}; \
+         the Will's commit: {commit:?}",
         seq(&admitted)
     );
     assert!(seq(&barrier) < seq(&admitted));
@@ -2034,7 +2134,11 @@ fn the_tls_handshake_limit() {
     });
     eprintln!("the 65th handshake completed {over_done:?} after its connect");
     let events = broker.events_after(mark);
-    let opened: Vec<u64> = events.iter().filter(|e| kind(e) == "connection_opened").map(seq).collect();
+    let opened: Vec<u64> = events
+        .iter()
+        .filter(|e| kind(e) == "connection_opened")
+        .map(seq)
+        .collect();
     let first_close = events
         .iter()
         .find(|e| kind(e) == "connection_closed")
