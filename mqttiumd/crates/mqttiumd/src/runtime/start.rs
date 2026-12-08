@@ -165,8 +165,10 @@ pub fn run(config: Config) -> Result<(), Failure> {
 }
 
 /// The steps of the end of a threaded run, each journalled as a
-/// `shutdown_step` when it is reached (Lot 14, slice 1). A clean stop has
-/// reached all five; any other is incomplete.
+/// `shutdown_step` when it is reached (Lot 14, slice 1). A clean stop of a
+/// writer that entered its loop has reached all five; any other is
+/// incomplete. A writer that ended in its start-up took no command: its
+/// Stop has nothing to answer for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct StopSteps {
     /// Every delivery shard thread was joined (vacuous without shards).
@@ -198,8 +200,14 @@ impl StopSteps {
         }
     }
 
-    fn clean(self) -> bool {
-        self.shards_joined && self.requested && self.accepted && self.consumed && self.writer_joined
+    /// Whether the stop is clean, for a writer that `entered` its loop or
+    /// not: an unanswered Stop leaves unknown only the outcome of what a
+    /// writer that entered its loop may have accepted.
+    fn clean(self, entered: bool) -> bool {
+        self.shards_joined
+            && self.requested
+            && self.writer_joined
+            && (!entered || (self.accepted && self.consumed))
     }
 }
 
@@ -307,6 +315,8 @@ pub(super) fn finish_threaded(
     // one published after the last read of the loop.
     drain(writer, &mut steps);
     steps.reach(events, "writer_joined");
+    // Read once the writer is joined: its last word on its start-up.
+    let clean = steps.clean(writer.entered_its_loop());
     // What the writer counted while it stopped precedes `stopped`, and a
     // journal that lost a record, whoever wrote it, is not a clean stop.
     let writer_result = writer_result
@@ -314,7 +324,7 @@ pub(super) fn finish_threaded(
         .and(journal_complete(events));
     if let Err(failure) = &writer_result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
-    } else if steps.clean() {
+    } else if clean {
         let stopped = events.emit(
             "stopped",
             json!({
@@ -335,7 +345,7 @@ pub(super) fn finish_threaded(
     // Here `stopped` was written exactly when the stop was clean.
     crate::model_trace::emit(|| {
         Some(trace_report(
-            writer_result.is_ok() && steps.clean(),
+            writer_result.is_ok() && clean,
             result.is_ok() && writer_result.is_ok(),
         ))
     });

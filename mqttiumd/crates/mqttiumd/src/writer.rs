@@ -979,6 +979,10 @@ pub struct Writer {
     /// for or executing inside the writer thread, decremented as soon as the
     /// writer finishes each request (independent of lossy outcome replies).
     lifecycle_resolve_pending: Arc<AtomicUsize>,
+    /// Set by the writer's thread once its start-up handed the boot over,
+    /// before it reads any lane: a writer that ended with it clear never
+    /// took a command (`Self::entered_its_loop`).
+    entered: Arc<AtomicBool>,
     shard_handles: Vec<ShardStoreHandle>,
     /// Close the request and control lanes of every delivery shard
     /// (`Self::close_shard_lanes`).
@@ -1284,6 +1288,8 @@ impl Writer {
         let worker_has_expiring = Arc::clone(&has_expiring);
         let lifecycle_resolve_pending = Arc::new(AtomicUsize::new(0));
         let worker_resolve_pending = Arc::clone(&lifecycle_resolve_pending);
+        let entered = Arc::new(AtomicBool::new(false));
+        let worker_entered = Arc::clone(&entered);
 
         let mut lanes = Vec::with_capacity(1 + extra_owners);
         lanes.push(OwnerLane {
@@ -1339,6 +1345,7 @@ impl Writer {
                 wake,
                 has_expiring,
                 lifecycle_resolve_pending,
+                entered,
                 shard_handles,
                 shard_closers,
                 handle: None,
@@ -1360,9 +1367,16 @@ impl Writer {
                 cancel,
                 worker_has_expiring,
                 worker_resolve_pending,
+                worker_entered,
                 idle,
             },
         ))
+    }
+    /// Whether the writer's thread left its start-up for its loop, where it
+    /// takes commands from its lanes. A writer that ended in its start-up
+    /// (its store refused, its thread failed there) accepted none.
+    pub(crate) fn entered_its_loop(&self) -> bool {
+        self.entered.load(Ordering::Acquire)
     }
     pub fn is_finished(&self) -> bool {
         #[cfg(test)]
@@ -1408,6 +1422,7 @@ pub(crate) struct WriterStart {
     cancel: Arc<AtomicBool>,
     worker_has_expiring: Arc<AtomicBool>,
     worker_resolve_pending: Arc<AtomicUsize>,
+    worker_entered: Arc<AtomicBool>,
     idle: Option<Duration>,
 }
 
@@ -1456,6 +1471,7 @@ impl WriterStart {
             cancel,
             worker_has_expiring,
             worker_resolve_pending,
+            worker_entered,
             idle,
         } = self;
         let (store, boot) = match bootstrap_bound(
@@ -1476,6 +1492,7 @@ impl WriterStart {
         if btx.send(Ok(boot)).is_err() {
             return None;
         }
+        worker_entered.store(true, Ordering::Release);
         // Barriers and one-shot controls of a test run address one
         // command at a time: no group is formed while they exist.
         let group = if hooks.directory.is_some() || group_of_one_for_test() {
