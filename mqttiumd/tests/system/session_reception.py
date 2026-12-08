@@ -456,7 +456,6 @@ async def protocol_matrix(broker, cursor, case):
         await gone(broker, cursor, name)
     for name, properties, reason in (
         ('duplicate_disconnect', b'\x11\0\0\0\0' * 2, 0x82),
-        ('disconnect_outside_profile_reason', b'', 0x83),
         ('truncated_disconnect', b'\x11\0\0\0', 0x81),
     ):
         wire = SessionWire(broker.address, observations, name)
@@ -464,7 +463,7 @@ async def protocol_matrix(broker, cursor, case):
             wire.session_connect(name, expiry=INFINITE, expected_present=False)
             old = session_row(session_snapshot(broker), name)
             declared = len(properties) + (name == 'truncated_disconnect')
-            wire.send(packet(0xE0, bytes([0x80 if name == 'disconnect_outside_profile_reason' else 0, declared]) + properties))
+            wire.send(packet(0xE0, bytes([0, declared]) + properties))
             observed.append({'case': name, 'response': rejected(wire, 0xE0, reason)})
         finally:
             wire.close()
@@ -477,6 +476,33 @@ async def protocol_matrix(broker, cursor, case):
         finally:
             cleanup.close()
         await gone(broker, cursor, name)
+    # Every reason a client may send is a DISCONNECT since 9a4f34bc (decision
+    # 0058, MQTT 5 3.14.2.1): 0x80 closes without an answer and, with no
+    # Session Expiry override, keeps the session.
+    name = 'disconnect80-unspecified-error'
+    wire = SessionWire(broker.address, observations, name)
+    try:
+        wire.session_connect(name, expiry=INFINITE, expected_present=False)
+        previous = session_row(session_snapshot(broker), name)
+        wire.send(packet(0xE0, b'\x80\x00'))
+        try:
+            unexpected = wire.wait(0xE0)
+        except ReceiptFailure as error:
+            require(error.code == 'peer_closed', 'disconnect80_not_closed', error.code)
+        else:
+            raise ReceiptFailure('disconnect80_refused', unexpected.body.hex())
+        require(session_row(session_snapshot(broker), name)['id'] == previous['id'],
+                'disconnect80_erased_session')
+        observed.append({'case': 'disconnect80_unspecified_error', 'clean_close': True, 'same_session': True})
+    finally:
+        wire.close()
+    cleanup = SessionWire(broker.address, observations, name + '-cleanup')
+    try:
+        cleanup.session_connect(name, expiry=INFINITE, expected_present=True)
+        cleanup.session_disconnect(0)
+    finally:
+        cleanup.close()
+    await gone(broker, cursor, name)
     # Reason4 is now a supported Will request. With no installed Will it still
     # closes normally and must not manufacture a publication or end the session.
     name = 'disconnect04-without-installed-will'
