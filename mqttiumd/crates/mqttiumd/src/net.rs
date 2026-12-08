@@ -2991,7 +2991,14 @@ impl ConnCore {
         }
     }
 
-    /// Offers the terminal facts once, without waiting, and closes all task-side lanes.
+    /// Publishes the terminal facts, without waiting, and closes all
+    /// task-side lanes. Nothing follows them, so they go past the slot
+    /// bounds of a lane the core has not emptied: a completion of bytes
+    /// already written reaches the core, and so does each failure. What goes past is bounded by the receipts the task held
+    /// (those of one output turn: it takes no frame while one waits), one
+    /// failure per frame of the outgoing lane and the frame in flight; it
+    /// stays in the lanes of `ConnCore` until the core collects it or drops
+    /// the connection.
     pub(super) fn finish_task(
         &self,
         stalled: Option<Box<StalledState>>,
@@ -3034,10 +3041,8 @@ impl ConnCore {
                 for report in st.reports {
                     match report {
                         Report::Written(w) => {
-                            if state.alive & ALIVE_WRITTEN_RX == 0
-                                || state.written.len() >= WRITTEN_SLOTS
-                            {
-                                break;
+                            if state.alive & ALIVE_WRITTEN_RX == 0 {
+                                continue;
                             }
                             #[cfg(feature = "model-trace")]
                             published.push(receipt_entry(&w));
@@ -3049,9 +3054,8 @@ impl ConnCore {
                             self.note_capacity(state.written.capacity());
                         }
                         Report::Progress(p) => {
-                            let len = state.wire_progress.as_deref().map_or(0, VecDeque::len);
-                            if state.alive & ALIVE_PROG_RX == 0 || len >= WIRE_PROGRESS_SLOTS {
-                                break;
+                            if state.alive & ALIVE_PROG_RX == 0 {
+                                continue;
                             }
                             #[cfg(feature = "model-trace")]
                             {
@@ -3078,7 +3082,7 @@ impl ConnCore {
                     shard_failed.extend(route.written_event(Written::Failed { correlation, code }));
                     continue;
                 }
-                if state.alive & ALIVE_WRITTEN_RX == 0 || state.written.len() >= WRITTEN_SLOTS {
+                if state.alive & ALIVE_WRITTEN_RX == 0 {
                     continue;
                 }
                 #[cfg(feature = "model-trace")]

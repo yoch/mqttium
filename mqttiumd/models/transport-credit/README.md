@@ -82,10 +82,12 @@ start, or on a transport error at any time.
 `ConnCore::finish_task` is two steps. `FinishSeal`, under the output lock:
 the queue stops accepting (`OutgoingState::accepting_frames`) and its
 frames are taken. `FinishPublish`, under the lock of the lanes towards the
-core: the pending receipts are offered once, in order, then Failed for the
-frames in progress and for the frames taken from the queue; what the lane
-has no room for is dropped. `retire` sets `Link::finished` after that
-(`FinishFlag`).
+core: the pending receipts are published, in order, then Failed for the
+frames in progress and for the frames taken from the queue, past the slots
+of a lane the core has not emptied, since nothing follows them. `retire`
+sets `Link::finished` after that (`FinishFlag`). The mutation
+`DropAtFinish` is the released behaviour, which offered each once and
+dropped what the lane had no room for.
 
 `Preserve` selects the path of `Runtime::close`. With a correlated PUBLISH
 above QoS 0 pending (`must_preserve_write_facts`) the core reads the lane
@@ -103,10 +105,11 @@ frame that cannot be started stays a frame in progress in both
 - `WireProgress` and its lane. Product builds request no wire progress
   (`Sink::try_submit` asks for it under `cfg(test)` or `test-hooks` only).
   In those builds a progress the full lane refuses stalls the receipts
-  behind it exactly as a refused receipt does, and at the end of the task
-  it makes `finish_task` drop them although the receipt lane has room:
-  `TerminalWhenRoom` reads "no report was refused", which this model can
-  only reach through the receipt lane.
+  behind it exactly as a refused receipt does. At the end of the task
+  `finish_task` publishes it and the receipts behind it past the slots of
+  both lanes; the released transport dropped them there although the
+  receipt lane had room (`a_completion_held_behind_a_full_progress_lane_survives_the_close`
+  in `net.rs`).
 - The input lane and its `Incoming::Closed` fact. A full input lane is
   backpressure and ends no task (record 0046): a held packet is delivered
   once the core takes values or its task is cancelled, which `MLaneOwed`
@@ -138,20 +141,21 @@ frame that cannot be started stays a frame in progress in both
 
 | Invariant | Meaning |
 | - | - |
-| `LanesFit` | The queue and the lane hold at most their capacity. |
+| `LanesFit` | The queue holds at most its capacity, the lane too until the task ends; then at most, beyond it, the receipts the task held and a failure for each frame in progress or left in the queue. |
 | `ReportsBounded` | The task holds at most `Burst - 1` receipts of a turn plus those of one more write outside the lane: `BURST - 1 + MAX_COALESCE_FRAMES`, 95, in a product build. |
 | `AtMostOneTerminal` | The task produces at most one of NotStarted, Complete, Failed for a frame. |
 | `StartedBeforeTerminal` | Started is published only before the terminal receipt of its frame. |
 | `NothingAfterFinished` | Nothing is published once `Link::finished` reads true. |
 | `TerminalWhenRoom` | A task that ended with room in the receipt lane left a terminal receipt for every accepted frame. |
+| `NoRefusedAtEndWitness` | No receipt of an ending task is refused: with it, `TerminalWhenRoom` holds whatever room the lane had. |
 | `OneResultPerFrame` | An accepted frame is in `Runtime::frames` until its one terminal result is queued; none is queued twice, none for a receipt that correlates with nothing. |
 | `RetiredFramesResolved` | Once the peer is removed every accepted frame has its terminal result. |
 | `FactsPreserved` | With `Preserve`, a terminal fact the task published is the result of its frame. |
 | `EveryFrameResolved` | Under weak fairness of the task, its deadlines and the core's reads, every accepted frame gets its terminal result. |
 
 "Exactly one terminal receipt per accepted frame" is therefore two
-statements. The task alone gives at most one, and exactly one when the
-receipt lane has room at its end. The core gives exactly one terminal
+statements. The task alone gives at most one, and exactly one at its end
+whatever room the receipt lane has. The core gives exactly one terminal
 result in every case, because `finish_close` fails what is left in its
 table.
 
@@ -166,7 +170,6 @@ refused: `reach-sealed-refusal` reaches that refusal, and
 
 | Configuration | Behaviour |
 | - | - |
-| `reach-refused-at-end` | `finish_task` offers each terminal fact once and waits for nothing. A task that ends while the core has left the receipt lane full (it ends for that very reason after `RESULT_WAIT`) drops its pending receipts and the Failed of its frames. `RetiredFramesResolved` holds all the same. |
 | `reach-fact-replaced` | Without `Preserve` the core may fail a frame whose Complete is already in the lane. Failed says that the write is not known to have completed, never that it did not happen. |
 | `reach-receipts-of-two-frames`, `reach-coalesced-write` | The task holds the receipts of several frames at once, and one write carries two frames. An earlier version of this model stated the opposite of the first (at most the two receipts of one frame), which was true of the transport it described. |
 | `reach-sealed-refusal` | The core has a frame for a peer it has not closed and the queue is sealed: `Sink::try_submit` gets Disconnected and closes the connection. |
@@ -182,6 +185,7 @@ with another frame waiting, and one frame written while another failed.
 | `mut-lost-receipt-on-close` | `finish_task` empties the queue and fails the frames in progress only. | `TerminalWhenRoom` |
 | `mut-drop-unsealed-frame` | Frames the task took and cannot start are forgotten, as the TLS task did before `967e95d`, when `next_write` held the frame in a local variable. | `TerminalWhenRoom`: the frame gets no receipt although the lane has room |
 | `mut-no-seal-at-finish` | `finish_task` empties the queue and leaves it open. | `TerminalWhenRoom`: a frame accepted afterwards gets no receipt |
+| `mut-drop-at-finish` | The released `finish_task`: each terminal fact is offered once, and a task that ends while the core has left the receipt lane full (it ends for that very reason after `RESULT_WAIT`, or on a close) drops its pending receipts and the Failed of its frames. `RetiredFramesResolved` holds all the same, but a Complete dropped there makes the close fail a frame written whole. | `NoRefusedAtEndWitness` |
 | `mut-no-close-sweep`, `mut-no-close-sweep-liveness` | `finish_close` removes the peer and leaves its frames in the table. | `RetiredFramesResolved`; `EveryFrameResolved` |
 | `mut-finished-first` | `Link::finished` is set before the terminal facts are published. | `NothingAfterFinished` |
 | `mut-take-while-pending` | A frame is taken while a receipt the lane refused is pending. | `ReportsBounded` |
@@ -323,7 +327,7 @@ the runtime's frame table and close.
 | `TaskTransportError` | Any other `Err` of `turn` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) |
 | `TaskSealFails` | `WriteFailure::Failed` of `prepare_expiry` in `write_attempt`, the frame staying in `Task::active`; `next_write` in `net/tls.rs`, which keeps the frames in `Machine::unsealed` when `prepare_expiry` or `frame_ciphertext` fails | `a_frame_that_cannot_start_fails_once_and_the_frame_before_it_keeps_its_completion` (`net.rs`) for the plain task; no test makes a TLS frame fail to seal |
 | `FinishRetire` | `Task::finish`, `Active::retire_written`: the whole frames of a write the socket took in part, or of every frame when `write_attempt`'s check of the budget after the last byte ended the task, before `finish_task`; the TLS task retires none | `a_failed_write_after_a_partial_batch_reports_its_whole_frames_written` (`net.rs`); `a_coalesced_write_whose_last_byte_meets_its_deadline_retires_every_frame` (`net.rs`) for every frame; the trace check (`trace/`) |
-| `FinishSeal`, `FinishPublish` | `ConnCore::finish_task`, called by `Driven::finish` of both tasks | `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once`, `cancellation_reports_every_accepted_output_frame`; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_a_full_lane_drops_its_facts` for a lane with no room (`reach-refused-at-end`) |
+| `FinishSeal`, `FinishPublish` | `ConnCore::finish_task`, called by `Driven::finish` of both tasks | `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once`, `cancellation_reports_every_accepted_output_frame`; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane` for a lane with no room (`mut-drop-at-finish` is the released behaviour) |
 | `FinishFlag` | `retire` in `net/reactor.rs`: `finished.store(true)` after `task.finish(code)` | `a_link_does_not_read_finished_while_its_task_publishes_its_terminal_facts` (`net/reactor.rs`) |
 | `SocketChanges` | The peer reads or does not | `nonreading_peer_expires_one_absolute_write_budget` |
 | `Quiescent` | The end of a run of the model | Not an action of the code |
@@ -343,6 +347,10 @@ restoring the code: `mut-no-seal-at-finish` and `mut-lost-receipt-on-close`
 (`a_link_does_not_read_finished_while_its_task_publishes_its_terminal_facts`)
 and `mut-no-close-sweep`
 (`closing_qos0_without_collecting_written_retires_the_exact_attempt`).
+`mut-drop-at-finish` is the released code, on which
+`a_completion_held_behind_a_full_progress_lane_survives_the_close` and
+`a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane`
+fail.
 `a_terminal_turn_publishes_its_facts_before_the_link_reads_finished`
 (`net/reactor.rs`) passes with the flag set first and is not a replay.
 

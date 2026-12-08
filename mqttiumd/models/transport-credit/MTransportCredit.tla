@@ -40,16 +40,18 @@
 (* critical sections. Under the output lock the queue is sealed            *)
 (* (`accepting_frames`) and emptied: no frame is accepted afterwards.      *)
 (* Under the lock of the lanes towards the core, the refused receipts are  *)
-(* offered once, in order, then Failed for the frames in progress and for  *)
-(* the frames that were in the queue; what the lane has no room for is     *)
-(* dropped. A frame the task took and could not start (a bad expiry        *)
-(* offset, a TLS frame that cannot be sealed) is a frame in progress.      *)
+(* published, in order, then Failed for the frames in progress and for the *)
+(* frames that were in the queue, past the slots of a lane the core has    *)
+(* not emptied: nothing follows them. A frame the task took and could not  *)
+(* start (a bad expiry offset, a TLS frame that cannot be sealed) is a    *)
+(* frame in progress.                                                      *)
 (* `retire` sets `Link::finished` after that.                              *)
 (*                                                                         *)
 (* The core removes a frame from `Runtime::frames` when it reads its       *)
 (* terminal receipt. `finish_close` fails every frame the connection       *)
 (* still has there and removes the peer, whose lanes are never read        *)
-(* again: it covers a receipt the full lane refused at the end.            *)
+(* again. DropAtFinish is the released behaviour: what the lane had no     *)
+(* room for at the end was dropped, and the close failed it.               *)
 (*                                                                         *)
 (* WireProgress, the input lane, uncorrelated frames and the scheduling of *)
 (* the task are not here: a task step may happen at any time. A full input *)
@@ -70,7 +72,7 @@ CONSTANTS
 
 Mutations == {"none", "DoubleReceipt", "LostReceiptOnClose", "NoCloseSweep",
               "FinishedFirst", "TakeWhilePending", "FlushNewestFirst",
-              "DropUnsealedFrame", "NoSealAtFinish"}
+              "DropUnsealedFrame", "NoSealAtFinish", "DropAtFinish"}
 
 ASSUME /\ NumFrames \in Nat \ {0} /\ OutSlots \in Nat \ {0}
        /\ WrittenCap \in Nat \ {0}
@@ -384,12 +386,15 @@ FinishSeal ==
                    writable, histVars>>
 
 \* Under the lock of the lanes: the pending receipts, in order, then
-\* Failed for each frame in progress or taken from the queue, each offered
-\* once. What the lane has no room for is dropped.
+\* Failed for each frame in progress or taken from the queue, past the
+\* slots of the lane. DropAtFinish offers each once and drops what the
+\* lane has no room for.
 FinishPublish ==
     /\ tpc = "finPublish"
-    /\ LET kept == Min(Free, Len(reports))
-           failed == SubSeq(active, 1, Min(Free - kept, Len(active)))
+    /\ LET room == IF Mutation = "DropAtFinish" THEN Free
+                   ELSE Len(reports) + Len(active)
+           kept == Min(room, Len(reports))
+           failed == SubSeq(active, 1, Min(room - kept, Len(active)))
        IN /\ Publish(SubSeq(reports, 1, kept) \o ReceiptsFor(failed, "Failed"))
           /\ Produced(failed)
           /\ hRefused' = (hRefused \/ kept < Len(reports) \/ Len(failed) < Len(active))
@@ -477,7 +482,15 @@ TypeOK ==
     /\ hLateStart \in BOOLEAN /\ hAfterEnd \in BOOLEAN /\ hRefused \in BOOLEAN
 
 \* The queue and the lane never hold more than their capacity.
-LanesFit == Len(out) <= OutSlots /\ Len(written) <= WrittenCap
+\* The receipt lane goes past its slots only with what an ending task
+\* published: the receipts it held and a failure for each frame in
+\* progress or left in the queue.
+LanesFit ==
+    /\ Len(out) <= OutSlots
+    /\ Len(written) <= WrittenCap
+                       + IF tpc \in {"finFlag", "done"}
+                         THEN (Burst - 1) + Max(Coalesce, 2) + Coalesce + OutSlots
+                         ELSE 0
 
 \* What the task holds outside the lane is bounded: the receipts of a
 \* turn below Burst, and those of one more write.
@@ -543,7 +556,8 @@ NoCoalescedWriteWitness == Len(active) <= 1
 OneFrameOutsideLaneWitness ==
     \A i, j \in 1..Len(reports) : reports[i].frame = reports[j].frame
 
-\* The receipt lane refused a receipt of the ending task.
+\* The receipt lane refused a receipt of the ending task: the released
+\* behaviour (DropAtFinish) reaches it, the repaired one does not.
 NoRefusedAtEndWitness == ~hRefused
 
 \* One frame was written and another failed.
