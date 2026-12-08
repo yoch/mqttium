@@ -755,7 +755,10 @@ def filter_admission_order(binary: Path, case: Path) -> dict:
             require(frame is None, "publication_bypassed_pending_route_projection")
             broker.release("subscription.prepared")
             require(decode_filter_ack(subscriber.wait(0xB0, 2)) == (2, (0,)), "unsubscribe_not_confirmed")
-            require(source.wait(0x40, 1).ack() == (1, 0), "ordered_publication_refused")
+            # Decision 0049: after the route's removal the publication matches no
+            # subscription, and its PUBACK says so with 0x10.
+            ack = source.wait(0x40, 1).ack()
+            require(ack == (1, 0x10), "ordered_publication_refused", repr(ack))
             subscriber.no_publication(.2, code="admission_used_removed_route_projection")
         state = drained(broker, case, admissions=1)
         require(state["counts"]["routes"] == 0, "route_removal_not_durable")
