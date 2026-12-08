@@ -543,6 +543,9 @@ struct OutgoingState {
     #[cfg(test)]
     held: Option<HeldOutput>,
     queue: VecDeque<Write>,
+    /// Frames ever admitted, of every producer and every report mode: the
+    /// sequence number of the last one (`enqueue`, the only writer).
+    admitted: u64,
     tx_alive: bool,
     accepting_frames: bool,
     /// Saturating count of popped outgoing frames; while `< 3` (CONNACK
@@ -590,6 +593,7 @@ impl OutgoingState {
         if seal && frame.bytes.first() == Some(&0xe0) {
             self.accepting_frames = false;
         }
+        self.admitted += 1;
         push_kept(&mut self.queue, frame);
     }
 }
@@ -1041,6 +1045,14 @@ pub(super) struct ConnCore {
     ready: Option<(Arc<ReadyQueue>, u64)>,
     pub(super) heard: AtomicU64,
     uncorrelated_complete_enqueued: AtomicU64,
+    /// The watermark: every frame admitted up to this sequence number
+    /// (`OutgoingState::admitted`) finished on the wire, written or expired
+    /// before its first byte, and the receipt it asked for is in its
+    /// owner's lane. Written by the task only (`advance_published_seq`).
+    published_seq: AtomicU64,
+    /// The target of the core's closing flush (`arm_flush`), 0 for none:
+    /// the watermark reaching it wakes the core.
+    flush_target: AtomicU64,
     pub(super) cancelled: AtomicBool,
     closing: AtomicBool,
     outgoing_waiter: AtomicBool,
@@ -1487,6 +1499,8 @@ impl ConnCore {
             ready,
             heard: AtomicU64::new(0),
             uncorrelated_complete_enqueued: AtomicU64::new(0),
+            published_seq: AtomicU64::new(0),
+            flush_target: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             outgoing_waiter: AtomicBool::new(false),
@@ -1519,6 +1533,7 @@ impl ConnCore {
                 #[cfg(test)]
                 held: None,
                 queue: VecDeque::new(),
+                admitted: 0,
                 tx_alive: true,
                 accepting_frames: true,
                 sent_seen: 0,
@@ -2303,6 +2318,87 @@ impl ConnCore {
         Ok(true)
     }
 
+    /// The core begins its closing flush: under the lock that admits a
+    /// frame, the connection becomes `closing`, which refuses every frame
+    /// of a delivery shard from now on, and the target is every frame
+    /// admitted so far. Then the target is published for the task and the
+    /// watermark read: whichever of the two stores comes first, either the
+    /// task sees the target and wakes the core (`advance_published_seq`),
+    /// or this load sees the watermark at the target. `(target, watermark)`;
+    /// a poisoned lane gives `(0, 0)`, a flush done at once.
+    pub(super) fn arm_flush(&self) -> (u64, u64) {
+        let target = match self.outgoing.lock() {
+            Ok(state) => {
+                self.closing.store(true, Ordering::Release);
+                state.admitted
+            }
+            Err(_) => {
+                self.closing.store(true, Ordering::Release);
+                return (0, 0);
+            }
+        };
+        if target == 0 {
+            return (0, 0);
+        }
+        self.flush_target.store(target, Ordering::SeqCst);
+        (target, self.published_seq.load(Ordering::SeqCst))
+    }
+
+    /// The task's one write of the watermark, at the end of an output turn
+    /// whose frames finished on the wire while it holds no receipt: every
+    /// frame up to `seq` is written (or expired before its first byte) and
+    /// its receipt is in its owner's lane. A flush whose target it reaches
+    /// wakes the core.
+    #[inline]
+    pub(super) fn advance_published_seq(&self, seq: u64) {
+        self.published_seq.store(seq, Ordering::SeqCst);
+        let target = self.flush_target.load(Ordering::SeqCst);
+        if target != 0 && seq >= target {
+            #[cfg(test)]
+            self.changed.notify_one();
+            self.mark_active();
+        }
+    }
+
+    /// The task has just met the end of its peer's input. The edge that
+    /// reported the end may have reported a socket error with it, which
+    /// raises no further edge: the socket is asked for it now, and one
+    /// pending ends the transport as `failure`. The end lifts the core's
+    /// wait on a blocked output (`Connection::input_ended`): its first
+    /// setting wakes the core, whatever the lane took (the end may add no
+    /// item, after a refused header, or wait behind a full lane).
+    pub(super) fn enter_input_end(&self, failure: &'static str) -> Result<(), &'static str> {
+        if !matches!(self.stream.take_error(), Ok(None)) {
+            return Err(failure);
+        }
+        if !self.input_ended.swap(true, Ordering::AcqRel) {
+            #[cfg(test)]
+            self.changed.notify_one();
+            self.mark_active();
+        }
+        Ok(())
+    }
+
+    /// The one router of a write receipt: a receipt of a frame the shard
+    /// owns goes to its events (`ShardIoRoute::written_event`, which ends
+    /// the frame's reservation with its terminal receipt); any other is
+    /// the coordinator's, handed back.
+    fn route_written(
+        route: Option<&ShardIoRoute>,
+        written: Written,
+        shard_events: &mut Vec<ShardIoEvent>,
+    ) -> Option<Written> {
+        match route {
+            Some(route)
+                if written_effect(&written).map(|id| id.owner) == Some(route.owner_id) =>
+            {
+                shard_events.extend(route.written_event(written));
+                None
+            }
+            _ => Some(written),
+        }
+    }
+
     /// An input turn of a transport whose peer ended its input: it reads no
     /// more, delivers what it holds for the runtime, and, after a readiness
     /// report (`probe`: the end, a reset, an error), asks the socket for a
@@ -2386,8 +2482,12 @@ impl ConnCore {
             let mut shard_written = Vec::new();
             for report in std::mem::take(fresh) {
                 match report {
-                    Report::Written(written) if written_effect(&written).map(|id| id.owner) == Some(route.owner_id) => {
-                        shard_written.extend(route.written_event(written));
+                    Report::Written(written) => {
+                        if let Some(written) =
+                            Self::route_written(Some(route), written, &mut shard_written)
+                        {
+                            fresh.push(Report::Written(written));
+                        }
                     }
                     other => fresh.push(other),
                 }
@@ -2991,10 +3091,35 @@ impl ConnCore {
         }
     }
 
-    /// Offers the terminal facts once, without waiting, and closes all task-side lanes.
+    /// Publishes the terminal facts, without waiting, and closes all
+    /// task-side lanes. The receipts the task held (`stalled`), then those
+    /// `Task::finish` retired from a batch the socket took in part
+    /// (`retired`), in order, then a failure for each frame in progress
+    /// (`active`) or left in the outgoing lane: each through the one router
+    /// of its owner (`route_written`), a delivery shard's to its inbox, the
+    /// coordinator's to its lanes. Nothing follows them, so the
+    /// coordinator's go past the slot bounds of a lane the core has not
+    /// emptied: a completion of bytes already written reaches the core,
+    /// and so does each failure. What goes past is bounded by the receipts
+    /// the task held (those of one output turn: it takes no frame while one
+    /// waits), one failure per frame of the outgoing lane and the frames in
+    /// flight; it stays in the lanes of `ConnCore` until the core collects
+    /// it or drops the connection.
     pub(super) fn finish_task(
         &self,
         stalled: Option<Box<StalledState>>,
+        code: &'static str,
+        active: impl IntoIterator<Item = Option<(EffectId, ConnectionKey)>>,
+    ) {
+        self.finish_task_retired(stalled, Vec::new(), code, active);
+    }
+
+    /// `finish_task`, with the receipts `Task::finish` retired from a
+    /// batch the socket took in part, which follow those the task held.
+    pub(super) fn finish_task_retired(
+        &self,
+        stalled: Option<Box<StalledState>>,
+        retired: Vec<Report>,
         code: &'static str,
         active: impl IntoIterator<Item = Option<(EffectId, ConnectionKey)>>,
     ) {
@@ -3025,86 +3150,90 @@ impl ConnCore {
             }
             Err(_) => Vec::new(),
         };
+        let route = self
+            .shard_route_active
+            .load(Ordering::Acquire)
+            .then(|| self.shard_route.get())
+            .flatten()
+            .map(|route| &**route);
+        let mut shard_events = Vec::new();
+        let mut reports: Vec<Report> = Vec::new();
+        for report in stalled
+            .into_iter()
+            .flat_map(|st| st.reports)
+            .chain(retired)
+        {
+            match report {
+                Report::Written(w) => {
+                    if let Some(w) = Self::route_written(route, w, &mut shard_events) {
+                        reports.push(Report::Written(w));
+                    }
+                }
+                progress @ Report::Progress(_) => reports.push(progress),
+            }
+        }
+        for correlation in active.into_iter().chain(queued) {
+            if let Some(w) =
+                Self::route_written(route, Written::Failed { correlation, code }, &mut shard_events)
+            {
+                reports.push(Report::Written(w));
+            }
+        }
+        if let Some(route) = route {
+            // Every reservation belongs to a frame routed above; one left
+            // is a frame a poisoned outgoing lane hid: it fails.
+            let mut remaining = route.writes.lock().expect("shard writes");
+            for (effect, slot) in remaining.drain() {
+                shard_events.push(route.count_written(
+                    Written::Failed {
+                        correlation: Some((effect, route.connection)),
+                        code,
+                    },
+                    Some(slot),
+                ));
+            }
+            drop(remaining);
+            #[cfg(feature = "model-trace")]
+            let traced = self.trace_shard_events(&shard_events);
+            route.inbox.push_batch(&mut shard_events);
+            #[cfg(feature = "model-trace")]
+            for record in traced {
+                self.trace_family("detach", "io", || record);
+            }
+        }
         if let Ok(mut state) = self.to_core.lock() {
             #[cfg(feature = "model-trace")]
             let mut published: Vec<serde_json::Value> = Vec::new();
             #[cfg(feature = "model-trace")]
             let mut progress = false;
-            if let Some(st) = stalled {
-                for report in st.reports {
-                    match report {
-                        Report::Written(w) => {
-                            if state.alive & ALIVE_WRITTEN_RX == 0
-                                || state.written.len() >= WRITTEN_SLOTS
-                            {
-                                break;
-                            }
-                            #[cfg(feature = "model-trace")]
-                            published.push(receipt_entry(&w));
-                            push_kept(&mut state.written, w);
-                            #[cfg(test)]
-                            {
-                                state.written_published += 1;
-                            }
-                            self.note_capacity(state.written.capacity());
+            for report in reports {
+                match report {
+                    Report::Written(w) => {
+                        if state.alive & ALIVE_WRITTEN_RX == 0 {
+                            continue;
                         }
-                        Report::Progress(p) => {
-                            let len = state.wire_progress.as_deref().map_or(0, VecDeque::len);
-                            if state.alive & ALIVE_PROG_RX == 0 || len >= WIRE_PROGRESS_SLOTS {
-                                break;
-                            }
-                            #[cfg(feature = "model-trace")]
-                            {
-                                progress = true;
-                            }
-                            state
-                                .wire_progress
-                                .get_or_insert_with(Default::default)
-                                .push_back(p);
+                        #[cfg(feature = "model-trace")]
+                        published.push(receipt_entry(&w));
+                        push_kept(&mut state.written, w);
+                        #[cfg(test)]
+                        {
+                            state.written_published += 1;
                         }
+                        self.note_capacity(state.written.capacity());
                     }
-                }
-            }
-            let route = self
-                .shard_route_active
-                .load(Ordering::Acquire)
-                .then(|| self.shard_route.get())
-                .flatten();
-            let mut shard_failed = Vec::new();
-            for correlation in active.into_iter().chain(queued) {
-                if let Some(route) = route
-                    && correlation.is_some_and(|(eff, _)| eff.owner == route.owner_id)
-                {
-                    shard_failed.extend(route.written_event(Written::Failed { correlation, code }));
-                    continue;
-                }
-                if state.alive & ALIVE_WRITTEN_RX == 0 || state.written.len() >= WRITTEN_SLOTS {
-                    continue;
-                }
-                #[cfg(feature = "model-trace")]
-                published.push(serde_json::json!([frame_id(correlation), "Failed"]));
-                state
-                    .written
-                    .push_back(Written::Failed { correlation, code });
-            }
-            if let Some(route) = route {
-                let mut remaining = route.writes.lock().expect("shard writes");
-                for (effect, slot) in remaining.drain() {
-                    shard_failed.push(route.count_written(
-                        Written::Failed {
-                            correlation: Some((effect, route.connection)),
-                            code,
-                        },
-                        Some(slot),
-                    ));
-                }
-                drop(remaining);
-                #[cfg(feature = "model-trace")]
-                let traced = self.trace_shard_events(&shard_failed);
-                route.inbox.push_batch(&mut shard_failed);
-                #[cfg(feature = "model-trace")]
-                for record in traced {
-                    self.trace_family("detach", "io", || record);
+                    Report::Progress(p) => {
+                        if state.alive & ALIVE_PROG_RX == 0 {
+                            continue;
+                        }
+                        #[cfg(feature = "model-trace")]
+                        {
+                            progress = true;
+                        }
+                        state
+                            .wire_progress
+                            .get_or_insert_with(Default::default)
+                            .push_back(p);
+                    }
                 }
             }
             if state.alive & ALIVE_IN_RX != 0 && self.incoming_room(&state) > 0 {
@@ -3736,6 +3865,7 @@ fn spawn_plain_on_pool(
         read_owed: true,
         short_rests,
         may_hold_wakes,
+        watermark: Watermark::default(),
         #[cfg(test)]
         paused: None,
     };
@@ -4053,6 +4183,19 @@ impl Connection {
         self.core
             .uncorrelated_complete_enqueued
             .load(Ordering::Relaxed)
+    }
+
+    /// Begins the closing flush (`ConnCore::arm_flush`): the target, every
+    /// frame admitted so far, and the watermark read after it is armed.
+    pub fn arm_flush(&self) -> (u64, u64) {
+        self.core.arm_flush()
+    }
+
+    /// Whether every frame up to `target` finished on the wire and its
+    /// receipt is in its owner's lane (the watermark).
+    #[inline]
+    pub fn flush_complete(&self, target: u64) -> bool {
+        self.core.published_seq.load(Ordering::Acquire) >= target
     }
 
     /// Records a SUBSCRIBE read on this connection: frames of a delivery
@@ -5386,8 +5529,41 @@ struct Task {
     /// cannot invoke a caller-supplied `SessionClock` that might wait for a
     /// coordinator wake held from an earlier peer.
     may_hold_wakes: bool,
+    /// The frames taken from the output lane and the watermark published.
+    watermark: Watermark,
     #[cfg(test)]
     paused: Option<Instant>,
+}
+
+/// What a task counts for the watermark (`ConnCore::published_seq`): the
+/// frames it took from the output lane, in their order of admission, and
+/// the watermark it last published. The frames taken and no longer in
+/// progress finished on the wire: written whole, or expired before their
+/// first byte, since a frame that fails ends the task.
+#[derive(Default)]
+pub(super) struct Watermark {
+    taken: u64,
+    published: u64,
+}
+
+impl Watermark {
+    /// Frames taken from the output lane.
+    #[inline]
+    pub(super) fn took(&mut self, frames: usize) {
+        self.taken += frames as u64;
+    }
+
+    /// At the end of an output turn: publishes the frames that finished on
+    /// the wire, all but `in_progress` of those taken, once the task holds
+    /// no receipt (`held`), when that number moved.
+    #[inline]
+    pub(super) fn advance(&mut self, core: &ConnCore, in_progress: usize, held: bool) {
+        let done = self.taken - in_progress as u64;
+        if done != self.published && !held {
+            self.published = done;
+            core.advance_published_seq(done);
+        }
+    }
 }
 
 impl Task {
@@ -5485,6 +5661,7 @@ impl Task {
                 if scratch.write_batch.is_empty() {
                     break;
                 }
+                self.watermark.took(scratch.write_batch.len());
                 if scratch.write_batch.len() == 1 {
                     let frame = scratch.write_batch.pop().expect("len == 1");
                     // Fast path: non-expiring single frame completing in one non-blocking write.
@@ -5947,13 +6124,14 @@ impl Task {
         );
         // The peer ended its input: reported behind the packets read
         // before, and the transport goes on writing (`Parser::end`).
+        let mut ended = false;
         if let Some(code) = parse_err.filter(|code| input_end(code)) {
             parse_err = None;
             self.leftover = None;
             self.read_owed = false;
             scratch.incoming_batch.extend(self.parser.end(code));
-            self.core.input_ended.store(true, Ordering::Release);
             progressed = true;
+            ended = true;
         }
         if !scratch.incoming_batch.is_empty() {
             self.core.push_incoming_batch(
@@ -5961,6 +6139,9 @@ impl Task {
                 &mut self.stalled,
                 credit,
             )?;
+        }
+        if ended {
+            self.core.enter_input_end("read_io")?;
         }
         if let Some(code) = parse_err {
             return Err(code);
@@ -6001,7 +6182,15 @@ impl Driven for Task {
             .core
             .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
         match self.output_turn(scratch) {
-            Ok(moved) => progress |= moved,
+            Ok(moved) => {
+                progress |= moved;
+                let in_progress = self
+                    .active
+                    .as_ref()
+                    .map_or(0, |active| active.batch.len().max(1));
+                let held = self.has_stalled_reports();
+                self.watermark.advance(&self.core, in_progress, held);
+            }
             Err(code) => {
                 // A successful write or first byte can precede this failure in
                 // the same turn. Publish its evidence before finish_task emits
@@ -6048,11 +6237,11 @@ impl Driven for Task {
         let mut retired: Vec<String> = Vec::new();
         #[cfg(feature = "model-trace")]
         let offset = task.active.as_ref().map_or(0, |act| act.offset);
+        // The whole frames of a batch the socket took in part are reported
+        // written, before the failures of the rest, each to its owner.
+        let mut written = Vec::new();
         let active = match task.active.take() {
             Some(mut act) if !act.batch.is_empty() => {
-                // The whole frames of a batch the socket took in part are
-                // reported written, before the failures of the rest.
-                let mut written = Vec::new();
                 act.retire_written(&mut written);
                 #[cfg(feature = "model-trace")]
                 retired.extend(written.iter().filter_map(|report| match report {
@@ -6061,12 +6250,6 @@ impl Driven for Task {
                     }
                     _ => None,
                 }));
-                if !written.is_empty() {
-                    task.stalled
-                        .get_or_insert_with(Default::default)
-                        .reports
-                        .extend(written);
-                }
                 if act.batch.is_empty() {
                     Vec::new()
                 } else {
@@ -6083,7 +6266,8 @@ impl Driven for Task {
                 serde_json::json!({ "frames": retired, "offset": offset }),
             )
         });
-        task.core.finish_task(task.stalled, code, active);
+        task.core
+            .finish_task_retired(task.stalled, written, code, active);
     }
 
     #[cfg(feature = "model-trace")]
@@ -6833,6 +7017,7 @@ mod tests {
             read_owed: true,
             short_rests: false,
             may_hold_wakes: false,
+            watermark: Watermark::default(),
             paused: None,
         };
         let (first, key) = correlation(1).unwrap();
@@ -7022,6 +7207,7 @@ mod tests {
             read_owed: true,
             short_rests: false,
             may_hold_wakes: false,
+            watermark: Watermark::default(),
             paused: None,
         }
     }
@@ -9233,6 +9419,7 @@ mod tests {
                 read_owed: true,
                 short_rests: true,
                 may_hold_wakes: true,
+                watermark: Watermark::default(),
                 paused: None,
             };
             self.pool().register(&core.link, Box::new(task));

@@ -36,6 +36,9 @@ pub(super) struct Machine {
     control_pending: Option<Instant>,
     /// Frame correlations taken from the lane that could not be sealed.
     unsealed: Vec<Option<(EffectId, ConnectionKey)>>,
+    /// The frames taken from the output lane and the watermark published
+    /// (`net::Watermark`).
+    watermark: super::Watermark,
     /// The transport reported its end; the TLS state names the reason.
     eof: bool,
     /// The TLS state met a fatal error, the peer's alert or its own: no
@@ -66,6 +69,7 @@ impl Machine {
             output: None,
             control_pending: None,
             unsealed: Vec::new(),
+            watermark: super::Watermark::default(),
             read_owed: true,
             short_rests: super::SHORT_RESTS_SUPPORTED,
             eof: false,
@@ -680,6 +684,7 @@ impl Task {
         if scratch.write_batch.is_empty() {
             return Ok(Next::Idle(false));
         }
+        self.machine.watermark.took(scratch.write_batch.len());
         // A coalesced batch, or one frame without expiry within one record:
         // sealed into the scratch, with no box unless its first write leaves
         // some of it (`write_sealed`). Its write budget starts here, before
@@ -1078,12 +1083,13 @@ impl Task {
         // the packets read before, and the transport goes on writing until
         // the core closes it (`Parser::end`). The next output turn sends
         // the answer to a key update read with the end.
+        let mut ended = false;
         if let Some(code) = parse_err.filter(|code| input_end(code) && !self.machine.tls_failed) {
             parse_err = None;
             self.machine.read_owed = false;
             scratch.incoming_batch.extend(self.machine.parser.end(code));
-            self.core.input_ended.store(true, Ordering::Release);
             progressed = true;
+            ended = true;
         }
         // The end the turn read, a TLS error among them, prevails over the
         // input lane's refusal of what it read before.
@@ -1098,6 +1104,9 @@ impl Task {
         }
         if let Some(code) = parse_err {
             return Err(code);
+        }
+        if ended {
+            self.core.enter_input_end("tls_read_io")?;
         }
         Ok(progressed)
     }
@@ -1137,6 +1146,15 @@ impl Task {
         // A frame in progress stays visible to the terminal facts.
         self.machine.output = output;
         written?;
+        let in_progress = self
+            .machine
+            .output
+            .as_ref()
+            .map_or(0, |encoded| encoded.batch.len().max(1));
+        let held = self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty());
+        self.machine
+            .watermark
+            .advance(&self.core, in_progress, held);
         if self.machine.output.is_none() && self.state.wants_write() {
             let first = self
                 .machine
@@ -1908,6 +1926,7 @@ mod tests {
                 read_owed: true,
                 short_rests: true,
                 may_hold_wakes: true,
+                watermark: super::super::Watermark::default(),
                 paused: None,
             }),
         );
