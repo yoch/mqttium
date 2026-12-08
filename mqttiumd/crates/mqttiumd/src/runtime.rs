@@ -59,7 +59,10 @@ use std::time::{Duration, Instant};
 const CONNECTIONS: usize = Limits::BOUNDED.connections;
 const IN_FLIGHT: usize = 16;
 const TIMERS: usize = 512;
-const SESSION_EXPIRY_PER_TURN: usize = 4;
+/// Expiries queued per pass, and taken per pass: as many as the lifecycle
+/// has places (ADR 0069), the places kept for opens limiting how many are
+/// in flight at once.
+const SESSION_EXPIRY_PER_TURN: usize = 16;
 const MESSAGE_EXPIRY_PAGE_SIZE: u32 = 4;
 // One FIFO with reserved capacity for accepted writer requests and due deadlines.
 const WRITER_INPUTS: usize = crate::writer::QUEUE;
@@ -2351,6 +2354,23 @@ impl Runtime<'_> {
 
     /// Whether the step of `input`, unless it is an answer of the store
     /// that holds a reply permit, may emit a lifecycle or Will `Persist`.
+    /// Whether a deferred packet may wait for the session lifecycle to
+    /// empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE (ADR 0069, the drain
+    /// barrier). One deferred for another reason raises the barrier too:
+    /// the lifecycle then forms its groups one operation at a time.
+    fn route_admission_deferred(&self) -> bool {
+        self.deferred_inputs.iter().any(|input| {
+            matches!(
+                input,
+                Input::Packet {
+                    packet: InboundPacket::Publish { .. }
+                        | InboundPacket::Subscribe { .. }
+                        | InboundPacket::Unsubscribe { .. },
+                    ..
+                }
+            )
+        })
+    }
     fn may_persist_lifecycle(input: &Input) -> bool {
         matches!(
             input,
@@ -4783,7 +4803,7 @@ impl Runtime<'_> {
         // effect in the core's box, which the dispatch after the step empties.
         let mut closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
         let mut terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
-        let mut expiry_budget = self.expiry_inputs.len().min(4);
+        let mut expiry_budget = self.expiry_inputs.len().min(SESSION_EXPIRY_PER_TURN);
         // The message expiry, as a control input, has one turn per round.
         let mut expiry_turn = self.message_expiry_input.is_some();
         let mut step_budget = (self.inputs.len()
@@ -4991,6 +5011,9 @@ impl Runtime<'_> {
                 if answer_effect.is_some() || Self::may_persist_lifecycle(input) {
                     self.owner
                         .set_persist_room(self.persist_room(answer_effect));
+                    self.owner.set_lifecycle_barrier(
+                        self.route_admission_deferred() || self.owner.will_discovery_owed(),
+                    );
                 }
                 // A page of stored work, whose permit returns at its
                 // disposition (K = 0).
@@ -5613,6 +5636,14 @@ impl Runtime<'_> {
                         }
                         if wakes_business && self.owner.collection_ready() {
                             self.maintenance_needed = true;
+                        }
+                        // A read of the Will inventory owed while the
+                        // lifecycle was live is asked for as soon as an
+                        // answer empties it, before a new lifecycle
+                        // operation: the drain barrier held the lifecycle
+                        // for it (ADR 0069).
+                        if wakes_business && self.owner.lifecycle_count() == 0 {
+                            self.ask_will_discovery();
                         }
                         if let Some(collected) = collected {
                             self.receipt_collection_applied(collected)?;
@@ -7394,11 +7425,10 @@ impl Runtime<'_> {
     fn will_discovery_startable(&self) -> bool {
         self.owner.will_discovery_startable()
     }
-    fn discover_work_at(&mut self, now: Instant) {
-        // A read of the Will inventory is asked for only while one is owed
-        // (`will_discovery_owed`): an idle broker reads none.
-        if now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
-            && self.will_discovery_startable()
+    /// Asks for a read of the Will inventory now if the owner would start
+    /// it and none is queued.
+    fn ask_will_discovery(&mut self) -> bool {
+        if self.will_discovery_startable()
             && self.control_room() != 0
             && !self
                 .control_inputs
@@ -7406,8 +7436,18 @@ impl Runtime<'_> {
                 .chain(self.inputs.all())
                 .any(|input| matches!(input, Input::DiscoverWills))
         {
-            self.last_will_scan = now;
             self.control_inputs.push_back(Input::DiscoverWills);
+            return true;
+        }
+        false
+    }
+    fn discover_work_at(&mut self, now: Instant) {
+        // A read of the Will inventory is asked for only while one is owed
+        // (`will_discovery_owed`): an idle broker reads none.
+        if now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
+            && self.ask_will_discovery()
+        {
+            self.last_will_scan = now;
         }
         #[cfg(feature = "test-hooks")]
         if MUTANT_NOTIFICATIONS_ONLY {
