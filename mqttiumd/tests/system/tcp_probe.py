@@ -317,6 +317,22 @@ def assert_stale_filtered(events: list[dict], generation: str) -> None:
     require(any(event["kind"] == "stale_generation_ignored" for event in stale), "missing_stale_rejection")
 
 
+NOT_EXERCISED = "NOT_EXERCISED"
+
+
+def not_exercised(criterion: str, limit: str, historical: int, current: int, decision: str) -> dict:
+    """The record of a frozen case that is deliberately not played.
+
+    Decision 0044 freezes these receptions: a case sized by a quota that a
+    later decision raised is not resized. It is named and counted, never
+    removed, and never reads as a verified capacity behaviour.
+    """
+    return {"criterion": criterion, "status": NOT_EXERCISED,
+            "not_exercised": f"quota changed by decision {decision} ({limit} {historical} \u2192 {current})",
+            "limit": limit, "historical": historical, "current": current,
+            "decision": decision, "frozen_by": "0044", "verified": False}
+
+
 def positive_acknowledgements(kind: int) -> tuple[int, ...]:
     """Decision 0049: a PUBACK may say 0x10 (No matching subscribers); PUBREC and PUBCOMP say 0."""
     return (0, 0x10) if kind == 0x40 else (0,)
