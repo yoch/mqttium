@@ -155,8 +155,33 @@ fn successor_behind_an_unrelated_open(
     ConnectionGeneration,
     TcpStream,
 ) {
+    successor_behind_an_unrelated_open_at(runtime, SessionExpiry::Never, disconnect, || {})
+}
+
+/// As `successor_behind_an_unrelated_open`, with A's CONNECT requesting
+/// `expiry`, and `before_successor` called once A's transport's close is
+/// applied, before B's CONNECT.
+fn successor_behind_an_unrelated_open_at(
+    runtime: &mut Runtime<'_>,
+    expiry: SessionExpiry,
+    disconnect: Vec<u8>,
+    before_successor: impl FnOnce(),
+) -> (
+    ConnectionGeneration,
+    TcpStream,
+    ConnectionGeneration,
+    TcpStream,
+) {
     let (a, mut a_client) = peer(runtime);
-    runtime.connect(a, connect_packet(b"ended-a")).unwrap();
+    runtime
+        .connect(
+            a,
+            codec::Connect {
+                expiry,
+                ..connect_packet(b"ended-a")
+            },
+        )
+        .unwrap();
     let frames = serve(runtime, &mut [&mut a_client], PATIENCE, |frames| {
         connack(&frames[0]).is_some()
     });
@@ -198,6 +223,7 @@ fn successor_behind_an_unrelated_open(
         round(runtime);
         thread::sleep(Duration::from_millis(1));
     }
+    before_successor();
     let (b, b_client) = peer(runtime);
     runtime.connect(b, connect_packet(b"ended-a")).unwrap();
     (b, b_client, c, c_client)
@@ -398,5 +424,71 @@ fn an_unchanged_detach_does_not_keep_a_successor_from_the_batch() {
             frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
             "B did not inherit A's subscription: {frames:?}"
         );
+    });
+}
+
+/// As above, but A's CONNECT requested a Session Expiry Interval of one
+/// second, and its DISCONNECT keeps it. The interval is unchanged, but the
+/// detach gives the session an absolute deadline it does not have before
+/// it is applied. The session clock then passes that deadline before B
+/// requests `ended-a` with Clean Start false: once the box is released, B
+/// must get Session Present 0 and must not receive a publication through
+/// A's subscription. Its session expired.
+#[test]
+fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_detach() {
+    let clock = Arc::new(crate::session_time::testing::FakeClock::new(
+        SessionClockReading {
+            domain: [0x4d; 32],
+            tick: 100,
+        },
+    ));
+    let advance = clock.clone();
+    with_runtime_clock(128, clock, |runtime, _| {
+        let (b, mut b_client, c, mut c_client) = successor_behind_an_unrelated_open_at(
+            runtime,
+            SessionExpiry::After(1),
+            vec![0, 0],
+            move || {
+                advance.set(SessionClockReading {
+                    domain: [0x4d; 32],
+                    tick: 100 + 5_000_000_000,
+                });
+            },
+        );
+        for _ in 0..50 {
+            round(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.hold_effects = false;
+        let frames = serve(
+            runtime,
+            &mut [&mut b_client, &mut c_client],
+            PATIENCE,
+            |frames| connack(&frames[0]).is_some() && connack(&frames[1]).is_some(),
+        );
+        assert_eq!(
+            connack(&frames[1]).map(|body| body[..2].to_vec()),
+            Some(vec![0, 0]),
+            "C's CONNACK: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        assert_eq!(
+            connack(&frames[0]).map(|body| body[..2].to_vec()),
+            Some(vec![0, 0]),
+            "B resumed a session whose expiry passed: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        runtime.packet(c, 0x30, vec![0, 1, b't', 0, b'x']).unwrap();
+        let frames = serve(
+            runtime,
+            &mut [&mut b_client],
+            Duration::from_millis(300),
+            |frames| frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
+        );
+        assert!(
+            !frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
+            "B received a publication through the expired session's subscription: {frames:?}"
+        );
+        assert!(runtime.peers.contains_key(&b), "B closed");
     });
 }
