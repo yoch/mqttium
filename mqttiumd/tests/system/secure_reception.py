@@ -537,13 +537,19 @@ def deadlines(binary, out, pki, *, only=None):
                     # CLOCK_BOOTTIME is also visible to this independent peer.
                     received = broker.wait_event("message_expiry_received", after=before)
                     due = int(received["details"]["tick"]) + 1_000_000_000
+                    def declared_started():
+                        return any(e["kind"] == "message_transmission_started"
+                                   and e.get("details", {}).get("effect") == barrier["details"]["effect"]
+                                   for e in broker.events())
                     while time.clock_gettime_ns(time.CLOCK_BOOTTIME) < due:
-                        require(not any(e["kind"] == "message_transmission_started"
-                            and e.get("details", {}).get("effect") == barrier["details"]["effect"]
-                            for e in broker.events()), "tls_plaintext_declared_started")
+                        require(not declared_started(), "tls_plaintext_declared_started")
                         time.sleep(.01)
                     broker.release("tls.frame.sealed")
                     refused = broker.wait_event("message_transmission_not_started", after=before)
+                    # The writer batches its reports for the end of its turn
+                    # (commit 0252fdc5): a fact recorded during the hold is
+                    # only visible once the hold is released.
+                    require(not declared_started(), "tls_plaintext_declared_started")
                     require(refused["details"]["effect"] == barrier["details"]["effect"]
                             and refused["details"]["reason"] == "Expired", "tls_expiry_wrong_zero_progress_fact")
                     observed(broker, lambda: state(broker)["obligations"] == 0,
@@ -561,13 +567,16 @@ def deadlines(binary, out, pki, *, only=None):
                     barrier = broker.wait_event("barrier_hit", point="tls.frame.first_bytes", after=before)
                     require(barrier["details"]["ciphertext_bytes_sent"] == 3,
                             "tls_fragmentation_control_not_reached")
-                    started = broker.wait_event("message_transmission_started", after=before)
-                    require(started["details"]["effect"] == barrier["details"]["effect"],
-                            "wrong_tls_started_effect")
                     # Only a prefix of the first TLS record is in the socket.
                     # The subsequent fragment has yet to be offered to TLS.
                     require(dashboard.poll(.025) is None, "partial_tls_record_yielded_publication")
                     broker.release("tls.frame.first_bytes")
+                    # The writer batches its reports for the end of its turn
+                    # (commit 0252fdc5): the started fact of these first bytes
+                    # is visible once the hold inside that turn is released.
+                    started = broker.wait_event("message_transmission_started", after=before)
+                    require(started["details"]["effect"] == barrier["details"]["effect"],
+                            "wrong_tls_started_effect")
                     message = dashboard.message(payload, ack=False)
                     require(message.message_expiry_interval in (0, 1), "bad_tls_expiry_property")
                     held = broker.wait_event("outgoing_written_held", after=before)
