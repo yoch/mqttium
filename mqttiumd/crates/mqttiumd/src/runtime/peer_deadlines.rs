@@ -246,7 +246,9 @@ struct Settled {
     head: (Instant, ConnectionGeneration, PeerDeadline),
     /// The connection's row in `PeerTable`.
     row: u32,
-    /// `net::Connection::heard_mark` of its transport.
+    /// `net::Connection::heard_mark` of its transport, read before the
+    /// entry's deadline was computed: a packet heard after that read
+    /// differs from it.
     heard: u64,
 }
 
@@ -475,18 +477,20 @@ impl PeerDeadlines {
         started: Instant,
         credit_progress: Instant,
     ) {
-        self.settle_head(peers, started, credit_progress);
+        let heard = self.settle_head(peers, started, credit_progress);
         #[cfg(test)]
         if let Some(between) = BETWEEN_SETTLE_READS.with(|seam| seam.borrow_mut().take()) {
             between(peers);
         }
-        self.last_settle = self.heap.peek().and_then(|&Reverse(head)| {
-            let row = peers.row(&head.1)?;
+        // The mark read before the head's deadline was computed: one heard
+        // since, even before this record, differs from it.
+        self.last_settle = heard.and_then(|heard| {
+            let &Reverse(head) = self.heap.peek()?;
             Some(Settled {
                 at: now,
                 head,
-                row,
-                heard: peers.heard_at_row(row, head.1)?,
+                row: peers.row(&head.1)?,
+                heard,
             })
         });
         #[cfg(test)]
@@ -501,11 +505,19 @@ impl PeerDeadlines {
     /// connection active, a credit returned) moved its deadline later, and
     /// the wait after the pass would otherwise end at the old instant only
     /// to find nothing due. An entry no longer owed is dropped. One
-    /// deadline computed per wait when the head is settled.
-    fn settle_head(&mut self, peers: &mut PeerTable, started: Instant, credit_progress: Instant) {
+    /// deadline computed per wait when the head is settled. Returns the
+    /// transport's heard mark of the head's connection, read before its
+    /// deadline was computed; `None` when no entry is left.
+    fn settle_head(
+        &mut self,
+        peers: &mut PeerTable,
+        started: Instant,
+        credit_progress: Instant,
+    ) -> Option<u64> {
         #[cfg(test)]
         if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation {
-            return;
+            let &Reverse((_, generation, _)) = self.heap.peek()?;
+            return peers.get(&generation).map(|peer| peer.io.heard_mark());
         }
         while let Some(&Reverse((at, generation, kind))) = self.heap.peek() {
             let Some(peer) = peers.get_mut(&generation) else {
@@ -513,13 +525,14 @@ impl PeerDeadlines {
                 peers.dead_entries = peers.dead_entries.saturating_sub(1);
                 continue;
             };
+            let heard = peer.io.heard_mark();
             match deadline_of(peer, kind, started, credit_progress) {
-                Some(actual) if actual <= at => break,
+                Some(actual) if actual <= at => return Some(heard),
                 // Still in the entry's cell: a lower bound less than
                 // `SETTLE_GRID` early, kept as it is (activity slides a
                 // busy connection's deadline at every packet). A wait that
                 // ends at it moves it to its instant (`revalidate`).
-                Some(actual) if same_cell(started, at, actual) => break,
+                Some(actual) if same_cell(started, at, actual) => return Some(heard),
                 // Moved in place: one sift down, not a pop and a push.
                 Some(actual) => {
                     if let Some(mut head) = self.heap.peek_mut() {
@@ -536,6 +549,7 @@ impl PeerDeadlines {
                 }
             }
         }
+        None
     }
 
     /// Drops the entries of removed connections from the head of the
