@@ -60,6 +60,47 @@ fn subscriber(runtime: &mut Runtime<'_>, name: &[u8]) -> (ConnectionGeneration, 
 }
 
 /// Three destinations for two: the retained Will of `presence` is
+/// deferred for its fan-out (its connection lost), and nothing else is
+/// owed. The three destinations.
+fn deferred_will(runtime: &mut Runtime<'_>) -> Vec<(ConnectionGeneration, TcpStream)> {
+    let destinations: Vec<_> = [b"dest-a".as_slice(), b"dest-b", b"dest-c"]
+        .into_iter()
+        .map(|name| subscriber(runtime, name))
+        .collect();
+    let (dying, mut dying_client) = peer(runtime);
+    let connect = codec::Connect {
+        keep_alive: 0,
+        clean_start: true,
+        expiry: SessionExpiry::OnDisconnect,
+        will: Some(mqttiumd_contract::will::WillSpec {
+            retain: true,
+            topic: SharedBytes::copy_from(TOPIC, 1024).unwrap(),
+            payload: SharedBytes::copy_from(b"offline", 1024).unwrap(),
+        }),
+        ..connect_packet(b"presence")
+    };
+    runtime.connect(dying, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut dying_client).0, 0x20);
+    runtime.close(dying, "test_close").unwrap();
+    let fanout = std::cell::Cell::new(false);
+    until(runtime, |r| {
+        let status = r.owner.will_status();
+        if matches!(
+            status.deferred,
+            Some((_, mqttiumd_core::owner::WillDeferredReason::Fanout))
+        ) {
+            fanout.set(true);
+        }
+        fanout.get()
+            && !r.owner.will_discovery_owed()
+            && !status.reading
+            && !status.admission_pending
+    });
+    destinations
+}
+
+/// Three destinations for two: the retained Will of `presence` is
 /// deferred for its fan-out, and `presence` reconnects behind it. One
 /// destination unsubscribes: the reconnect is answered within a second,
 /// after the Will reached the two destinations left.
@@ -67,42 +108,7 @@ fn subscriber(runtime: &mut Runtime<'_>, name: &[u8]) -> (ConnectionGeneration, 
 fn a_reconnect_behind_a_will_deferred_for_its_fanout_is_answered_once_a_destination_leaves() {
     ADMISSION_TARGETS.with(|targets| targets.set(Some(LIMIT)));
     with_runtime(128, |runtime, _| {
-        let mut destinations: Vec<_> = [b"dest-a".as_slice(), b"dest-b", b"dest-c"]
-            .into_iter()
-            .map(|name| subscriber(runtime, name))
-            .collect();
-        // `presence` connects with a retained Will, and its connection is
-        // lost.
-        let (dying, mut dying_client) = peer(runtime);
-        let connect = codec::Connect {
-            keep_alive: 0,
-            clean_start: true,
-            expiry: SessionExpiry::OnDisconnect,
-            will: Some(mqttiumd_contract::will::WillSpec {
-                retain: true,
-                topic: SharedBytes::copy_from(TOPIC, 1024).unwrap(),
-                payload: SharedBytes::copy_from(b"offline", 1024).unwrap(),
-            }),
-            ..connect_packet(b"presence")
-        };
-        runtime.connect(dying, connect).unwrap();
-        until(runtime, |r| r.session_requests.is_empty());
-        assert_eq!(read_frame(&mut dying_client).0, 0x20);
-        runtime.close(dying, "test_close").unwrap();
-        let fanout = std::cell::Cell::new(false);
-        until(runtime, |r| {
-            let status = r.owner.will_status();
-            if matches!(
-                status.deferred,
-                Some((_, mqttiumd_core::owner::WillDeferredReason::Fanout))
-            ) {
-                fanout.set(true);
-            }
-            fanout.get()
-                && !r.owner.will_discovery_owed()
-                && !status.reading
-                && !status.admission_pending
-        });
+        let mut destinations = deferred_will(runtime);
         // `presence` reconnects: its CONNECT waits behind the Will.
         let (reconnect, mut reconnect_client) = peer(runtime);
         let connect = codec::Connect {
@@ -139,6 +145,30 @@ fn a_reconnect_behind_a_will_deferred_for_its_fanout_is_answered_once_a_destinat
             assert_eq!(first >> 4, 3);
             assert_eq!(&body[2..2 + TOPIC.len()], TOPIC);
         }
+    });
+    ADMISSION_TARGETS.with(|targets| targets.set(None));
+}
+
+/// While the Will of `presence` is deferred for its fan-out, a CONNECT of
+/// another ClientID does not wait behind it: it is answered at once.
+#[test]
+fn another_client_connects_while_a_will_is_deferred_for_its_fanout() {
+    ADMISSION_TARGETS.with(|targets| targets.set(Some(LIMIT)));
+    with_runtime(128, |runtime, _| {
+        let _destinations = deferred_will(runtime);
+        let (other, mut other_client) = peer(runtime);
+        let connect = codec::Connect {
+            keep_alive: 0,
+            clean_start: true,
+            ..connect_packet(b"presence-neighbour")
+        };
+        runtime.connect(other, connect).unwrap();
+        let answer = frame_within(runtime, &mut other_client, Duration::from_secs(1));
+        assert!(
+            matches!(&answer, Some((0x20, body)) if body[..2] == [0, 0]),
+            "another ClientID waited behind the deferred Will: {answer:?}"
+        );
+        assert!(!runtime.will_connects.contains_key(&other));
     });
     ADMISSION_TARGETS.with(|targets| targets.set(None));
 }
