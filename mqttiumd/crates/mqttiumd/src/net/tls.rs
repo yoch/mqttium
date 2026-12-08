@@ -172,6 +172,48 @@ impl io::Write for CiphertextOut<'_> {
     }
 }
 
+/// Whether an active transport that ends for `code` still has a usable
+/// write side and a TLS state that sealed every record it wrote whole, so
+/// that its end is announced with close_notify (`Task::close_notify`).
+///
+/// - The core's close (`cancelled`): a client or server DISCONNECT, a
+///   refused CONNECT after its CONNACK, Keep Alive, a take-over, the
+///   shutdown. The core closes once the frames it owed have left.
+/// - The peer ended its write side: with its close_notify
+///   (`tls_close_notify`), without it (`tls_eof`, as libmosquitto after its
+///   DISCONNECT), within a packet (`truncated_packet`), or behind a header
+///   the transport refused (`malformed_header`, `packet_too_large`). Only its
+///   direction is closed.
+/// - A packet left partial too long (`partial_packet_timeout`), a lane the
+///   runtime no longer serves (`input_consumer_closed`,
+///   `output_producer_closed`, `write_result_queue_full`,
+///   `wire_progress_unavailable`) or the reactor's poll failing
+///   (`reactor_poll`): the socket and the TLS state are intact.
+///
+/// Any other code is not orderly: a socket error or a peer reset
+/// (`tls_read_io`, `tls_write_io`, `tls_write_zero`), a write budget spent
+/// (`tls_write_timeout`, `tls_control_write_timeout`), a TLS error whose
+/// alert rustls decided (`tls_failure`), a record sealed but skipped
+/// (`tls_expired_before_ciphertext`, `tls_expiry_value_aged`), a failure to
+/// seal or allocate, and every end before the transport is active.
+fn orderly_end(code: &str) -> bool {
+    matches!(
+        code,
+        "cancelled"
+            | "tls_close_notify"
+            | "tls_eof"
+            | "truncated_packet"
+            | "malformed_header"
+            | "packet_too_large"
+            | "partial_packet_timeout"
+            | "input_consumer_closed"
+            | "output_producer_closed"
+            | "write_result_queue_full"
+            | "wire_progress_unavailable"
+            | "reactor_poll"
+    )
+}
+
 fn tls_failure(error: &Error) -> &'static str {
     match error {
         Error::NoCertificatesPresented => "tls_client_certificate_missing",
@@ -516,15 +558,16 @@ impl Task {
     }
 
     /// RFC 8446 §6.1: close_notify precedes the end of the write side unless
-    /// an error alert was sent. Only an orderly end says it: the close the
-    /// core decided, and the answer to the peer's own close_notify. A sealed
-    /// frame that did not leave whole would make the alert undecryptable,
-    /// and the stream is then truncated in fact. The attempt never waits: a
-    /// peer that does not read gets the end of the transport alone.
+    /// an error alert was sent. Every orderly end says it (`orderly_end`).
+    /// A sealed frame that did not leave whole would make the alert
+    /// undecryptable, and the stream is then truncated in fact. The attempt
+    /// never waits: a peer that does not read gets the end of the transport
+    /// alone.
     fn close_notify(&mut self, code: &'static str) {
         if !matches!(self.machine.phase, Phase::Active)
-            || !matches!(code, "cancelled" | "tls_close_notify")
+            || !orderly_end(code)
             || self.machine.output.is_some()
+            || !self.machine.unsealed.is_empty()
         {
             return;
         }

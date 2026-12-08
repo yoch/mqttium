@@ -88,6 +88,7 @@ its source; a test fails when the register and the records drift apart.
 | [0071](0071-undecided-store-answers-and-session-open-resolution.md) | Accepted | Typed `Applied`/`Settled`/`UnknownCause` invariants, operator-only `attempt_may_have_committed`, and one budgeted prompt `ResolveAndFence` probe (`0x00` / `0x88` / `0x03` / silent fallback) for undecided session opens | Store API, stores, core, runtime |
 | [0072](0072-lot14-loom-and-trace-evidence-seams.md) | Accepted | Lot 14 test-only `cfg(loom)` and `model-trace` seams excluded from `dist`/`release` and pure crates, NDJSON `mqttiumd-trace/v1` schema versioning, and ADR 0044 Runtime-tier placement | Runtime (`mqttiumd`) |
 | [0073](0073-owner-step-absorption-hint.md) | Accepted | `Owner::last_step_absorbed`: true only for an applied `Change::Nothing` with no effect, reset by every step entry, read before anything can step the owner again; undecided self-transitions are absorbed | Core, runtime |
+| [0074](0074-close-notify-on-every-orderly-tls-end.md) | Proposed | close_notify on every orderly end of an active TLS transport, the peer's end of stream without the alert included; none after a socket, write-budget or TLS error (amends 0058) | Runtime |
 
 What each record leaves open is tracked in
 [`../reception/open-conditions.md`](../reception/open-conditions.md).
