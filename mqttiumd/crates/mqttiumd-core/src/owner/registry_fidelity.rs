@@ -236,6 +236,38 @@ fn a_second_fenced_refusal_of_a_release_arms_no_second_deadline() {
 }
 
 
+/// In this owner receipts are collected, outside the profile S0. A late
+/// RetiredOutcomeUnavailable for a release that retains its fenced refusal
+/// is absorbed like a repeated refusal: nothing emitted or drawn, and the
+/// original deadline still reissues the release. The registry's row for a
+/// retired outcome at ReleasePending (`.retired.unreachable`) states this
+/// point as unreachable under S0 only.
+#[test]
+fn a_retired_answer_to_a_release_that_retains_its_fenced_refusal_is_absorbed() {
+    let (mut owner, release, deadline) = fenced_once();
+    assert!(owner.receipts.enabled, "receipts are collected");
+    let counters = owner.counters;
+    let outcome = owner.step_checked(
+        answer(release, StoreOutcome::RetiredOutcomeUnavailable),
+        WHOLE,
+    );
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "absorbed: {outcome:?}"
+    );
+    assert!(taken(&mut owner).is_empty(), "nothing emitted");
+    assert_eq!(owner.counters, counters, "no second deadline drawn");
+    assert_eq!(phase(&owner, 1), Some(ExchangePhase::ReleasePending));
+    let reissued = applied(
+        &mut owner,
+        Input::Deadline {
+            token: deadline,
+            now: crate::contract::ids::LogicalTime::new(10_000),
+        },
+    );
+    assert_eq!(kinds(&reissued), ["ReleaseInbound", "ArmDeadline"]);
+}
+
 // An answer held for the reception order of its connection is not emitted
 // by the step that holds it; one emitted by a step may be another
 // exchange's.
