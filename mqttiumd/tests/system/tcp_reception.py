@@ -40,8 +40,10 @@ class Broker:
         self.control = case / f"{label}.control"
         self.control.mkdir()
         self.observations = Observations(case / f"{label}.observer.jsonl")
+        # These receptions read per-message facts. Since commit 1dcc354a the
+        # normal executable only counts them unless the audit level is asked.
         command = [str(self.binary), "--db", str(self.db), "--listen", "127.0.0.1:0",
-                   "--events", str(self.events_path)]
+                   "--events", str(self.events_path), "--event-level", "audit"]
         if pauses or test_control:
             command += ["--test-control", str(self.control)]
         if pauses:
