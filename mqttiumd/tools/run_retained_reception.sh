@@ -137,6 +137,8 @@ retained_record product-event-schema-check "$retained_python" tools/check_produc
 retained_record compiled-negative-controls "$retained_python" tests/system/retained_mutants.py "$retained_out/mutants"
 MQTTIUMD_RETAINED_MUTANT_TARGET_ROOT="${MQTTIUMD_RETAINED_MUTANT_TARGET_ROOT:-$retained_targets/mutants}" \
     "$retained_python" tests/system/retained_mutants.py "$retained_out/mutants" >"$retained_out/mutants.log" 2>&1
+# Frozen cases a raised quota leaves unplayed (decision 0044) are named and counted.
+"$retained_python" tools/count_not_exercised.py "$retained_out"
 "$retained_python" - "$retained_out" "$retained_sha" "${#retained_trace[@]}" <<'PY'
 from pathlib import Path
 import hashlib,json,sys
@@ -154,8 +156,11 @@ for name,receipt in [('normal',normal),('boundaries',boundaries)]:
 cases={row['criterion']:row for row in normal['cases']}
 if set(cases)!={'minimal','demo','matrix','options','replacement','capacity'}:
     raise SystemExit('normal retained criteria missing')
-if len(cases['matrix']['cells'])!=24 or cases['capacity']['current_topics']!=32 or cases['capacity']['current_payload_bytes_at_full']!=1048576:
-    raise SystemExit('retained matrix or unchanged inventory quotas incomplete')
+if len(cases['matrix']['cells'])!=24:
+    raise SystemExit('retained matrix incomplete')
+# Decision 0044: the capacity case is sized by 32 topics and 1 MiB, frozen and not played.
+if cases['capacity']['status']!='NOT_EXERCISED':
+    raise SystemExit('frozen capacity case must be recorded as not exercised')
 if len(boundaries['cases'])!=9 or sum(row.get('kill_status')==-9 for row in boundaries['cases'])!=6:
     raise SystemExit('six actual retained/replay process kills and three lost outcomes required')
 if not all(row.get('same_operation') for row in boundaries['cases'] if row['criterion'].startswith('lost-')):
@@ -181,7 +186,7 @@ index={'format':'mqttiumd.retained-system-reception-index','schema_version':1,
        'scope':['retained-after-producer-termination-and-restart','three-public-client-implementations',
                 'six-QoS-cells-both-RAP-values-two-directions','ordered-RH-and-filter-occurrences',
                 'NoLocal-by-producer-ClientID','replacement-clear-and-old-owed-payload',
-                '32-topic-1MiB-inventory-and-atomic-replay-capacity','six-own-SIGKILL-runs',
+                '32-topic-1MiB-inventory-and-atomic-replay-capacity-NOT-EXERCISED-decision-0051','six-own-SIGKILL-runs',
                 'three-authentic-unknown-outcomes','compiled-controls','standalone-packaged-public-demo'],
        'source_pin':json.loads((out/'source-pin.json').read_text()),
        'source_archive':{'path':'source.tar','sha256':hashlib.sha256((out/'source.tar').read_bytes()).hexdigest()},
@@ -196,6 +201,7 @@ index={'format':'mqttiumd.retained-system-reception-index','schema_version':1,
        'limitations':['Finite system evidence, not independent-oracle qualification or complete MQTT conformance.',
                      'QoS0 publisher completion proves only a local write; actual recipient/SQLite observations establish the tested facts.',
                      'Replay duplicates from separate filter occurrences are intentional; live overlap remains one delivery/session.']}
+index['not_exercised'] = json.loads((out / 'not-exercised.json').read_text())
 (out/'index.json').write_text(json.dumps(index,indent=2,sort_keys=True)+'\n')
 files=sorted(path for path in out.rglob('*') if path.is_file())
 (out/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out)}\n' for path in files))

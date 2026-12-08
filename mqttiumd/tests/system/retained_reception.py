@@ -18,7 +18,7 @@ from external_wildcard import Subscription, MosquittoReceiver, mosquitto_identit
 from pubsub_probe import durable, session_key
 from retained_probe import RetainedWire
 from retained_probe import retained_publish_packet
-from tcp_probe import Observations, ReceiptFailure, require, write_json
+from tcp_probe import Observations, ReceiptFailure, not_exercised, require, write_json
 from tcp_reception import Broker, writer_available
 
 
@@ -329,6 +329,11 @@ def business_state(state):
     return result
 
 
+async def frozen_capacity(_binary, _case):
+    """Frozen by decision 0044: sized by 32 retained topics of 32 KiB; not played."""
+    return not_exercised('capacity', 'retained_topics', 32, 4096, '0051')
+
+
 async def capacity(binary, case):
     broker = Broker(binary, case); source = target = None
     try:
@@ -431,7 +436,7 @@ def main():
     try:
         require(head == args.binary_source_head, 'retained_source_mismatch')
         functions = {'minimal': minimal, 'demo': demo, 'matrix': matrix, 'options': options,
-                     'replacement': replacement, 'capacity': capacity}
+                     'replacement': replacement, 'capacity': frozen_capacity}
         selected = tuple(functions) if args.case == 'normal' else (args.case,)
         for name in selected:
             receipt['cases'].append(asyncio.run(functions[name](args.binary.resolve(), args.out / name)))
