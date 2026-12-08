@@ -2160,6 +2160,38 @@ mod tests {
         (release, peer)
     }
 
+    /// Whether the peer's end of stream (`EPOLLRDHUP`) reaches the socket of
+    /// `connection` within `limit`, observed on a poll instance of the test
+    /// alone, which reads nothing from the socket.
+    fn read_closed_within(connection: &Connection, limit: Duration) -> bool {
+        use mio::unix::SourceFd;
+        let mut poll = mio::Poll::new().unwrap();
+        let descriptor = connection.core.stream.as_raw_fd();
+        poll.registry()
+            .register(
+                &mut SourceFd(&descriptor),
+                mio::Token(0),
+                mio::Interest::READABLE,
+            )
+            .unwrap();
+        let mut events = mio::Events::with_capacity(4);
+        let end = Instant::now() + limit;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            match poll.poll(&mut events, Some(left)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("polling the server socket: {error}"),
+            }
+            if events.iter().any(mio::event::Event::is_read_closed) {
+                return true;
+            }
+        }
+    }
+
     /// An established transport past its authentication: its receipt taken
     /// and its task at rest.
     fn quiet(
@@ -2250,7 +2282,12 @@ mod tests {
         let (release, _other) = hold_reactor(&pool);
         client.sock.write_all(&records).unwrap();
         client.sock.shutdown(std::net::Shutdown::Write).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        // The end has reached the server socket before the reactor runs
+        // again: both are reported by the edge of its next pass.
+        assert!(
+            read_closed_within(&connection, Duration::from_secs(5)),
+            "set-up: the server socket never received the end"
+        );
         release.send(()).unwrap();
         within("the end behind the last record was never read", || {
             connection.is_finished()
