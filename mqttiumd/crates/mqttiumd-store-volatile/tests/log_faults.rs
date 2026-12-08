@@ -1,8 +1,12 @@
-//! Faults of the `log` store around its inline checkpoint and its open: a
-//! rename whose directory sync failed, a name a power loss could still
-//! undo, a checkpoint image gone before its rename, a replayed frame never
-//! synced, a creator delayed before the lease. A failed step is an error a
-//! hook returns at a store point in place of the call or its result.
+//! Faults of the `log` store around its checkpoint and its open: a rename
+//! whose directory sync failed, a name a power loss could still undo, a
+//! checkpoint image gone before its rename, a replayed frame never synced,
+//! a creator delayed before the lease. A failed step is an error a hook
+//! returns at a store point in place of the call or its result. The
+//! checkpoint rotates the log (`.mlog` sealed, `.mlog.next` appended to,
+//! the image installed, then `.mlog.next` promoted): each guarantee is
+//! provoked at the point of the rotation that stands where the inline
+//! checkpoint had its own.
 
 #![cfg(feature = "log-write-points")]
 
@@ -18,6 +22,9 @@ use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{LogWritePoint, StoreHook, StorePoint};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// The length of a log header: the frames follow it.
+const WAL_HEADER_LEN: usize = 44;
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -91,9 +98,15 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
 
 /// A hook that fails `point` while `broken` holds.
 fn failing(point: StorePoint, broken: &Arc<Mutex<bool>>) -> StoreHook {
+    failing_any(&[point], broken)
+}
+
+/// A hook that fails every one of `points` while `broken` holds.
+fn failing_any(points: &[StorePoint], broken: &Arc<Mutex<bool>>) -> StoreHook {
     let broken = Arc::clone(broken);
+    let points = points.to_vec();
     Box::new(move |at| {
-        if at == point && *broken.lock().unwrap() {
+        if points.contains(&at) && *broken.lock().unwrap() {
             return Err(std::io::Error::other("injected"));
         }
         Ok(())
@@ -101,10 +114,11 @@ fn failing(point: StorePoint, broken: &Arc<Mutex<bool>>) -> StoreHook {
 }
 
 /// A checkpoint whose save failed after its rename took effect (its
-/// directory sync failed): `<path>` already holds the state at its
-/// revision. A write acknowledged after it must not go to a log based
-/// before that revision, which the next open replaces as stale: the store
-/// restarted (no power loss) gives back every acknowledged write.
+/// directory sync failed, and so does the sync owed before the
+/// promotion): `<path>` already holds the state at its revision. A write
+/// acknowledged after it must not go to a log based before that revision,
+/// which the next open replaces as stale: the store restarted (no power
+/// loss) gives back every acknowledged write.
 #[test]
 fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
     let dir = temp_dir("checkpoint-sync");
@@ -118,7 +132,7 @@ fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
             .expect("acknowledged");
     }
     let broken = Arc::new(Mutex::new(true));
-    store.set_store_hook(Some(failing(StorePoint::CheckpointRenamed, &broken)));
+    store.set_store_hook(Some(failing_any(&CHECKPOINT_DIR_SYNCS, &broken)));
     assert!(
         store.compact().is_err(),
         "the checkpoint is reported failed"
@@ -144,12 +158,18 @@ fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The directory syncs that make the checkpoint's name durable: the one
+/// after its rename, and the one owed before `.mlog.next` is promoted.
+const CHECKPOINT_DIR_SYNCS: [StorePoint; 2] =
+    [StorePoint::CheckpointDirSync, StorePoint::DirectorySync];
+
 /// The same failed checkpoint, then a restart at once: the open finds
-/// `<path>` at the new revision and the log based before it, and the
-/// checkpoint's name may not be durable. That log is the only durable copy
-/// of every write acknowledged since the previous checkpoint: it must not
-/// be replaced before the directory is synced, or a power loss could keep
-/// the replacement and restore the previous checkpoint.
+/// `<path>` at the new revision and the log based before it (the sealed
+/// `.mlog`, beside `.mlog.next`), and the checkpoint's name may not be
+/// durable. That log is the only durable copy of every write acknowledged
+/// since the previous checkpoint: it must not be replaced before the
+/// directory is synced (recovery's sync before the promotion), or a power
+/// loss could keep the replacement and restore the previous checkpoint.
 #[test]
 fn a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced() {
     let dir = temp_dir("reopen-checkpoint-sync");
@@ -165,7 +185,7 @@ fn a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced() {
             .expect("acknowledged");
     }
     let broken = Arc::new(Mutex::new(true));
-    store.set_store_hook(Some(failing(StorePoint::CheckpointRenamed, &broken)));
+    store.set_store_hook(Some(failing_any(&CHECKPOINT_DIR_SYNCS, &broken)));
     assert!(
         store.compact().is_err(),
         "the checkpoint is reported failed"
@@ -179,7 +199,10 @@ fn a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced() {
         limits(),
         None,
         true,
-        failing(StorePoint::DirectorySync, &broken),
+        failing_any(
+            &[StorePoint::DirectorySync, StorePoint::RecoveryDirSync],
+            &broken,
+        ),
     );
     assert_eq!(
         std::fs::read(&log_path).expect("the log"),
@@ -219,8 +242,9 @@ fn image_vanishes(dir: PathBuf) -> StoreHook {
 /// The prepared checkpoint image disappears before its rename: the rename
 /// fails and the temporary name is gone, which does not establish that the
 /// image was installed (here it was not). The compact must fail and keep
-/// the old log, the stalled store must refuse another write and leave the
-/// log as it was, and every earlier acknowledgement is recovered.
+/// the frames of the old log (sealed, its header's flags aside), the
+/// stalled store must refuse another write and leave both segments as they
+/// were, and every earlier acknowledgement is recovered.
 #[test]
 fn a_checkpoint_image_gone_before_its_rename_fails_the_compact_and_keeps_the_log() {
     let dir = temp_dir("image-gone");
@@ -242,14 +266,28 @@ fn a_checkpoint_image_gone_before_its_rename_fails_the_compact_and_keeps_the_log
         store.compact().is_err(),
         "a rename whose effect cannot be told fails the compact"
     );
+    let sealed_log = std::fs::read(&log_path).expect("the log");
+    assert_eq!(
+        sealed_log.get(WAL_HEADER_LEN..),
+        old_log.get(WAL_HEADER_LEN..),
+        "the frames of the old log are kept"
+    );
+    let mut next_path = log_path.clone();
+    next_path.push(".next");
+    let next = std::fs::read(&next_path).expect("the second segment");
     assert!(
         store.admin(session("after-stall")).is_err(),
         "the stalled store refuses another write"
     );
     assert_eq!(
         std::fs::read(&log_path).expect("the log"),
-        old_log,
-        "the old log is kept, and the refused write leaves it as it was"
+        sealed_log,
+        "the refused write leaves the old log as it was"
+    );
+    assert_eq!(
+        std::fs::read(&next_path).expect("the second segment"),
+        next,
+        "and the second segment"
     );
     assert_eq!(store.snapshot().unwrap(), expected, "nothing applied");
     drop(store);
@@ -490,9 +528,12 @@ fn a_reopen_of_a_log_with_no_frame_syncs_its_directory_or_fails() {
 
 /// A checkpoint the store starts by itself at its threshold stalls it (its
 /// image gone before the rename): the write that reached the threshold is
-/// acknowledged and the checkpoint's error goes to no caller. The stall is
-/// reported once, and every later write is answered unknown with the
-/// stall as its cause, nothing written.
+/// acknowledged and the checkpoint's error goes to no caller. The image is
+/// written by the worker and installed by a later write: at the latest the
+/// one that reaches the cap of `.mlog.next` waits for it, and is refused
+/// with the stall as its cause. The stall is reported once, and every
+/// later write is answered unknown with the stall as its cause, nothing
+/// written.
 #[test]
 fn a_stall_in_a_threshold_checkpoint_is_reported_once_and_named_by_later_writes() {
     let dir = temp_dir("threshold-stall");
@@ -518,11 +559,24 @@ fn a_stall_in_a_threshold_checkpoint_is_reported_once_and_named_by_later_writes(
         world.store.apply(&first).committed_now(),
         "the write that reached the threshold is acknowledged"
     );
-    assert!(world.store.is_stalled());
+    let mut seq = 10;
+    while !world.store.is_stalled() {
+        assert!(seq < 14, "the cap of the second segment installs the image");
+        let more = world.admission(seq, u16::try_from(seq).unwrap(), b"more", &[world.b]);
+        let answer = world.store.apply(&more);
+        assert!(
+            answer.committed_now() || answer == Applied::unknown(UnknownCause::Stalled),
+            "{answer:?}"
+        );
+        seq += 1;
+    }
     assert!(world.store.take_stall_notice(), "the stall is reported");
     assert!(!world.store.take_stall_notice(), "once");
     let held = world.store.snapshot().unwrap();
     let stalled_log = std::fs::read(&log_path).expect("the log");
+    let mut next_path = log_path.clone();
+    next_path.push(".next");
+    let stalled_next = std::fs::read(&next_path).expect("the second segment");
     let second = world.admission(2, 2, b"second", &[world.b]);
     assert_eq!(
         world.store.apply(&second),
@@ -535,6 +589,10 @@ fn a_stall_in_a_threshold_checkpoint_is_reported_once_and_named_by_later_writes(
         .expect("a group");
     assert_eq!(group, [Applied::unknown(UnknownCause::Stalled); 2]);
     assert_eq!(std::fs::read(&log_path).expect("the log"), stalled_log);
+    assert_eq!(
+        std::fs::read(&next_path).expect("the second segment"),
+        stalled_next
+    );
     assert_eq!(world.store.snapshot().unwrap(), held);
     assert!(!world.store.take_stall_notice(), "still reported once");
     drop(world);
