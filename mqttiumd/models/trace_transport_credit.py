@@ -193,6 +193,8 @@ def register(ct: ModuleType):
             f"    Coalesce = {scope['coalesce']}\n"
             f"    Writable = {ct._tla(scope['writable'])}\n"
             f"    Preserve = {ct._tla(scope['preserve'])}\n"
+            "    WithShard = FALSE\n"
+            "    WithFlush = FALSE\n"
             '    Mutation = "none"\n'
         )
 
