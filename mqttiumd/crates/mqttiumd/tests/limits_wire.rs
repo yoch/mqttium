@@ -1,0 +1,2165 @@
+//! The broker's behaviour AT its current production limits, on the wire,
+//! against the real executable (record 0051 raised the limits; the
+//! frozen receptions sized for the former ones are not played, record
+//! 0044). Each test drives the broker to a limit with ordinary MQTT 5
+//! traffic, and asserts both sides of it: the last unit the limit admits
+//! is accepted and served, the next one is refused with the reason code
+//! and the event the product documents, and once the holder releases the
+//! capacity it is usable again.
+//!
+//! The limits are the production constants, not stand-ins: the ones a
+//! build with or without `test-hooks` shares (sessions, references,
+//! receipts, retained topics, targets, output places, TLS handshakes);
+//! the connection limit, which a `test-hooks` build lowers by default, is
+//! given on the command line where a test depends on it. Reason codes are
+//! those of the MQTT 5 specification (`docs/spec/`) and of
+//! `docs/product-tcp.md`: 0x97 Quota exceeded for a refused session,
+//! publication or Will CONNECT.
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// The production limits (record 0051, `docs/product-tcp.md`).
+const SESSIONS: usize = 4_096;
+const REFERENCES: usize = 65_536;
+const RECEIPT_SLOTS: usize = 65_536;
+const RETAINED_TOPICS: usize = 4_096;
+const TARGETS: usize = 1_024;
+const OUTPUT_SLOTS: usize = 256;
+const TLS_HANDSHAKES: usize = 64;
+const CONNECTIONS: usize = 4_096;
+
+/// Quota exceeded.
+const QUOTA_EXCEEDED: u8 = 0x97;
+/// Infinite Session Expiry Interval.
+const KEEP: u32 = 0xFFFF_FFFF;
+
+// -- The broker -------------------------------------------------------------
+
+struct Broker {
+    child: Child,
+    addr: SocketAddr,
+    dir: PathBuf,
+    /// The events file of this run (a restart writes a new one).
+    events: PathBuf,
+    extra: Vec<String>,
+    keep_dir: bool,
+    /// The records read so far, and the bytes of the file they came from.
+    read: std::sync::Mutex<(usize, Vec<Value>)>,
+}
+
+impl Broker {
+    fn start(extra: &[&str]) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-limits-wire-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut extra: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+        // The production connection limit, which a `test-hooks` build
+        // lowers to sixteen by default.
+        if !extra.iter().any(|arg| arg == "--max-connections") {
+            extra.extend(["--max-connections".to_owned(), CONNECTIONS.to_string()]);
+        }
+        Self::run(dir, extra, 0)
+    }
+
+    /// The broker killed (SIGKILL), then started again on the same store.
+    fn restart(mut self) -> Self {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.keep_dir = true;
+        let run = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
+        Self::run(self.dir.clone(), self.extra.clone(), run)
+    }
+
+    fn run(dir: PathBuf, extra: Vec<String>, run: u64) -> Self {
+        let events = dir.join(format!("events-{run}.jsonl"));
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
+        if let Ok(more) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+            command.args(more.split_whitespace());
+        }
+        command.args([
+            if run == 0 { "--db" } else { "--existing-db" },
+            dir.join("store.sqlite").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--events",
+            events.to_str().unwrap(),
+        ]);
+        // Every record, unless the test names the level.
+        if !extra.iter().any(|arg| arg == "--event-level") {
+            command.args(["--event-level", "audit"]);
+        }
+        command.args(&extra);
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self {
+            child,
+            addr,
+            dir,
+            events,
+            extra,
+            keep_dir: false,
+            read: std::sync::Mutex::new((0, Vec::new())),
+        }
+    }
+
+    /// Every record written so far; complete lines only, each parsed once.
+    fn events(&self) -> Vec<Value> {
+        self.events_refresh();
+        self.read.lock().unwrap().1.clone()
+    }
+
+    /// Parses the records written since the last read.
+    fn events_refresh(&self) {
+        let mut read = self.read.lock().unwrap();
+        let bytes = std::fs::read(&self.events).unwrap_or_default();
+        if bytes.len() < read.0 {
+            // Rotated (16 MiB): the rest of the previous file, then the new.
+            let mut previous = self.events.clone().into_os_string();
+            previous.push(".previous");
+            let old = std::fs::read(previous).unwrap_or_default();
+            let fresh: Vec<Value> = old
+                .get(read.0..)
+                .unwrap_or_default()
+                .split(|&b| b == b'\n')
+                .filter_map(|line| serde_json::from_slice(line).ok())
+                .collect();
+            read.1.extend(fresh);
+            read.0 = 0;
+        }
+        if let Some(end) = bytes[read.0.min(bytes.len())..]
+            .iter()
+            .rposition(|&b| b == b'\n')
+        {
+            let end = read.0 + end + 1;
+            let fresh: Vec<Value> = bytes[read.0..end]
+                .split(|&b| b == b'\n')
+                .filter_map(|line| serde_json::from_slice(line).ok())
+                .collect();
+            read.1.extend(fresh);
+            read.0 = end;
+        }
+    }
+
+    /// `look` over every record written so far, without a copy of them.
+    fn with_events<T>(&self, look: impl FnOnce(&[Value]) -> T) -> T {
+        // Brings the records read up to date, then looks at them.
+        self.events_refresh();
+        look(&self.read.lock().unwrap().1)
+    }
+
+    /// The details of the readiness record: the effective limits.
+    fn ready(&self) -> Value {
+        self.wait_event("the ready record", Duration::from_secs(10), |e| {
+            kind(e) == "ready"
+        })["details"]
+            .clone()
+    }
+
+    /// The sequence number of the last record written so far.
+    fn mark(&self) -> u64 {
+        self.with_events(|events| events.iter().map(seq).max().unwrap_or(0))
+    }
+
+    fn events_after(&self, mark: u64) -> Vec<Value> {
+        self.with_events(|events| events.iter().filter(|e| seq(e) > mark).cloned().collect())
+    }
+
+    /// The first record matching `predicate`, waited for up to `limit`.
+    fn wait_event(&self, what: &str, limit: Duration, predicate: impl Fn(&Value) -> bool) -> Value {
+        let end = Instant::now() + limit;
+        loop {
+            if let Some(found) = self.with_events(|events| events.iter().find(|e| predicate(e)).cloned()) {
+                return found;
+            }
+            assert!(Instant::now() < end, "no {what} within {limit:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn count(&self, predicate: impl Fn(&Value) -> bool) -> usize {
+        self.with_events(|events| events.iter().filter(|e| predicate(e)).count())
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if self.keep_dir {
+            return;
+        }
+        if std::env::var_os("MQTTIUMD_LIMITS_KEEP").is_none() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        } else {
+            eprintln!("kept {}", self.dir.display());
+        }
+    }
+}
+
+fn kind(event: &Value) -> &str {
+    event["kind"].as_str().unwrap_or("")
+}
+
+fn seq(event: &Value) -> u64 {
+    match &event["seq"] {
+        Value::Number(n) => n.as_u64().unwrap_or(0),
+        Value::String(s) => s.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn detail<'a>(event: &'a Value, name: &str) -> &'a Value {
+    &event["details"][name]
+}
+
+fn number(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+// -- Encoding ---------------------------------------------------------------
+
+fn varint(mut n: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (n % 128) as u8;
+        n /= 128;
+        if n > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+fn field(value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+fn packet(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![first];
+    varint(body.len(), &mut out);
+    out.extend_from_slice(body);
+    out
+}
+
+fn properties(props: &[u8], out: &mut Vec<u8>) {
+    varint(props.len(), out);
+    out.extend_from_slice(props);
+}
+
+/// A Will: its topic, payload, and whether it is retained. QoS 1, the
+/// only Will QoS the product admits.
+#[derive(Clone)]
+struct Will {
+    topic: String,
+    payload: Vec<u8>,
+    retain: bool,
+}
+
+/// An MQTT 5 CONNECT with Keep Alive 0.
+fn connect(client_id: &str, clean_start: bool, expiry: u32, will: Option<&Will>) -> Vec<u8> {
+    let mut flags = if clean_start { 0x02 } else { 0 };
+    if let Some(will) = will {
+        flags |= 0x04 | 0x08;
+        if will.retain {
+            flags |= 0x20;
+        }
+    }
+    let mut body = Vec::new();
+    field(b"MQTT", &mut body);
+    body.push(5);
+    body.push(flags);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    let mut props = Vec::new();
+    if expiry != 0 {
+        props.push(0x11);
+        props.extend_from_slice(&expiry.to_be_bytes());
+    }
+    properties(&props, &mut body);
+    field(client_id.as_bytes(), &mut body);
+    if let Some(will) = will {
+        properties(&[], &mut body);
+        field(will.topic.as_bytes(), &mut body);
+        field(&will.payload, &mut body);
+    }
+    packet(0x10, &body)
+}
+
+fn subscribe(id: u16, filters: &[(&str, u8)]) -> Vec<u8> {
+    let mut body = id.to_be_bytes().to_vec();
+    properties(&[], &mut body);
+    for (filter, options) in filters {
+        field(filter.as_bytes(), &mut body);
+        body.push(*options);
+    }
+    packet(0x82, &body)
+}
+
+fn unsubscribe(id: u16, filters: &[&str]) -> Vec<u8> {
+    let mut body = id.to_be_bytes().to_vec();
+    properties(&[], &mut body);
+    for filter in filters {
+        field(filter.as_bytes(), &mut body);
+    }
+    packet(0xa2, &body)
+}
+
+/// A PUBLISH; `id` is ignored at QoS 0; `expiry` is a Message Expiry
+/// Interval in seconds.
+fn publish(
+    topic: &str,
+    qos: u8,
+    retain: bool,
+    id: u16,
+    expiry: Option<u32>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    field(topic.as_bytes(), &mut body);
+    if qos > 0 {
+        body.extend_from_slice(&id.to_be_bytes());
+    }
+    let mut props = Vec::new();
+    if let Some(seconds) = expiry {
+        props.push(0x02);
+        props.extend_from_slice(&seconds.to_be_bytes());
+    }
+    properties(&props, &mut body);
+    body.extend_from_slice(payload);
+    packet(0x30 | (qos << 1) | u8::from(retain), &body)
+}
+
+const PINGREQ: [u8; 2] = [0xc0, 0];
+const DISCONNECT: [u8; 2] = [0xe0, 0];
+
+// -- Decoding ---------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Read1 {
+    Packet(u8, Vec<u8>),
+    /// End of stream or a reset.
+    Closed,
+    /// Nothing within the time given.
+    Silent,
+}
+
+/// A received PUBLISH.
+#[derive(Debug, Clone)]
+struct Message {
+    topic: String,
+    qos: u8,
+    retain: bool,
+    id: u16,
+    payload: Vec<u8>,
+}
+
+fn message(first: u8, body: &[u8]) -> Message {
+    assert_eq!(first >> 4, 3, "not a PUBLISH: {first:02x}");
+    let qos = (first >> 1) & 3;
+    let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let topic = String::from_utf8(body[2..2 + length].to_vec()).unwrap();
+    let mut at = 2 + length;
+    let mut id = 0;
+    if qos > 0 {
+        id = u16::from_be_bytes([body[at], body[at + 1]]);
+        at += 2;
+    }
+    let (props, used) = read_varint(&body[at..]);
+    at += used + props;
+    Message {
+        topic,
+        qos,
+        retain: first & 1 == 1,
+        id,
+        payload: body[at..].to_vec(),
+    }
+}
+
+fn read_varint(bytes: &[u8]) -> (usize, usize) {
+    let (mut value, mut shift) = (0usize, 0);
+    for (index, byte) in bytes.iter().enumerate() {
+        value |= usize::from(byte & 0x7f) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            return (value, index + 1);
+        }
+    }
+    panic!("truncated variable integer");
+}
+
+/// The reason code of an acknowledgement body (packet identifier first):
+/// success when it is absent.
+fn ack_reason(body: &[u8]) -> u8 {
+    body.get(2).copied().unwrap_or(0)
+}
+
+/// A PUBACK reason with No matching subscribers (0x10), a success, read
+/// as Success (0x00): the tests tell acceptance from refusal.
+fn accepted(reason: u8) -> u8 {
+    if reason == 0x10 { 0 } else { reason }
+}
+
+// -- The client -------------------------------------------------------------
+
+struct Client {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+    name: String,
+}
+
+impl Client {
+    fn open(addr: SocketAddr, name: &str) -> Self {
+        let stream = TcpStream::connect(addr).expect("connect");
+        stream.set_nodelay(true).unwrap();
+        let writer = stream.try_clone().unwrap();
+        Self {
+            reader: BufReader::new(stream),
+            writer,
+            name: name.to_owned(),
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        let _ = self.writer.write_all(bytes);
+    }
+
+    /// The next frame within `limit`.
+    fn read_within(&mut self, limit: Duration) -> Read1 {
+        self.reader.get_ref().set_read_timeout(Some(limit)).unwrap();
+        let mut first = [0u8; 1];
+        loop {
+            match self.reader.read(&mut first) {
+                Ok(0) => return Read1::Closed,
+                Ok(_) => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Read1::Silent;
+                }
+                Err(e) => {
+                    eprintln!("{}: read error {e}", self.name);
+                    return Read1::Closed;
+                }
+            }
+        }
+        // The rest of a frame that began is waited for generously.
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let (mut length, mut shift) = (0usize, 0);
+        loop {
+            let mut byte = [0u8; 1];
+            if self.reader.read_exact(&mut byte).is_err() {
+                return Read1::Closed;
+            }
+            length |= usize::from(byte[0] & 0x7f) << shift;
+            shift += 7;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length];
+        if self.reader.read_exact(&mut body).is_err() {
+            return Read1::Closed;
+        }
+        Read1::Packet(first[0], body)
+    }
+
+    /// The next frame, which must come within 30 s.
+    fn read(&mut self) -> (u8, Vec<u8>) {
+        match self.read_within(Duration::from_secs(30)) {
+            Read1::Packet(first, body) => (first, body),
+            other => panic!("{}: expected a frame, read {other:?}", self.name),
+        }
+    }
+
+    /// The next frame, which must be of `kind` (high nibble).
+    fn expect(&mut self, kind: u8) -> Vec<u8> {
+        let (first, body) = self.read();
+        assert_eq!(
+            first >> 4,
+            kind >> 4,
+            "{}: expected {kind:02x}, read {first:02x} {body:02x?}",
+            self.name
+        );
+        body
+    }
+
+    /// CONNECT, and its CONNACK: (session present, reason code).
+    fn connect(&mut self, packet: &[u8]) -> (bool, u8) {
+        self.send(packet);
+        let body = self.expect(0x20);
+        (body[0] & 1 == 1, body[1])
+    }
+
+    /// Opens a connection and connects; the CONNACK must be a success.
+    fn session(addr: SocketAddr, client_id: &str, clean_start: bool, expiry: u32) -> (Self, bool) {
+        let mut client = Self::open(addr, client_id);
+        let (present, reason) = client.connect(&connect(client_id, clean_start, expiry, None));
+        assert_eq!(reason, 0, "{client_id}: CONNACK reason");
+        (client, present)
+    }
+
+    fn subscribe(&mut self, id: u16, filters: &[(&str, u8)]) -> Vec<u8> {
+        self.send(&subscribe(id, filters));
+        let body = self.expect(0x90);
+        assert_eq!(
+            &body[..2],
+            &id.to_be_bytes(),
+            "{}: SUBACK identifier",
+            self.name
+        );
+        let (props, used) = read_varint(&body[2..]);
+        body[2 + used + props..].to_vec()
+    }
+
+    fn unsubscribe(&mut self, id: u16, filters: &[&str]) -> Vec<u8> {
+        self.send(&unsubscribe(id, filters));
+        let body = self.expect(0xb0);
+        let (props, used) = read_varint(&body[2..]);
+        body[2 + used + props..].to_vec()
+    }
+
+    /// A QoS 1 PUBLISH and the reason code of its PUBACK.
+    fn publish1(
+        &mut self,
+        topic: &str,
+        retain: bool,
+        id: u16,
+        expiry: Option<u32>,
+        payload: &[u8],
+    ) -> u8 {
+        self.send(&publish(topic, 1, retain, id, expiry, payload));
+        let body = self.expect(0x40);
+        assert_eq!(
+            &body[..2],
+            &id.to_be_bytes(),
+            "{}: PUBACK identifier",
+            self.name
+        );
+        accepted(ack_reason(&body))
+    }
+
+    /// QoS 1 PUBLISHes of `payloads` on `topic`, eight in flight (the
+    /// broker's Receive Maximum): the reason code of each PUBACK, in order.
+    fn publish1_many(
+        &mut self,
+        topic: &str,
+        retain: bool,
+        expiry: Option<u32>,
+        payloads: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let items: Vec<(String, Vec<u8>)> = payloads
+            .iter()
+            .map(|payload| (topic.to_owned(), payload.clone()))
+            .collect();
+        self.publish1_each(&items, retain, expiry)
+    }
+
+    /// QoS 1 PUBLISHes of `(topic, payload)` items, eight in flight: the
+    /// reason code of each PUBACK, in order.
+    fn publish1_each(
+        &mut self,
+        items: &[(String, Vec<u8>)],
+        retain: bool,
+        expiry: Option<u32>,
+    ) -> Vec<u8> {
+        let mut reasons = Vec::with_capacity(items.len());
+        for chunk in items.chunks(8) {
+            let mut bytes = Vec::new();
+            for (offset, (topic, payload)) in chunk.iter().enumerate() {
+                let id = u16::try_from(offset + 1).unwrap();
+                bytes.extend(publish(topic, 1, retain, id, expiry, payload));
+            }
+            self.send(&bytes);
+            for offset in 0..chunk.len() {
+                let body = self.expect(0x40);
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([body[0], body[1]])),
+                    offset + 1,
+                    "{}: PUBACK order",
+                    self.name
+                );
+                reasons.push(accepted(ack_reason(&body)));
+            }
+        }
+        reasons
+    }
+
+    /// A PINGREQ answered: the connection is served.
+    fn ping(&mut self) {
+        self.send(&PINGREQ);
+        let body = self.expect(0xd0);
+        assert!(body.is_empty());
+    }
+
+    /// The next PUBLISH, acknowledged when it is QoS 1.
+    fn next_message(&mut self) -> Message {
+        let (first, body) = self.read();
+        let value = message(first, &body);
+        if value.qos == 1 {
+            self.send(&packet(0x40, &value.id.to_be_bytes()));
+        }
+        value
+    }
+
+    /// Nothing arrives within `limit`.
+    fn silent_for(&mut self, limit: Duration) {
+        let read = self.read_within(limit);
+        assert_eq!(read, Read1::Silent, "{}: expected silence", self.name);
+    }
+
+    fn disconnect(mut self) {
+        self.send(&DISCONNECT);
+        let read = self.read_within(Duration::from_secs(10));
+        assert_eq!(read, Read1::Closed, "{}: close after DISCONNECT", self.name);
+    }
+}
+
+/// Concurrent connections that store sessions: their commits share
+/// the store's transactions.
+const MAKERS: usize = 32;
+
+/// Runs `make(index)` for each index of `range` on `makers` threads.
+fn parallel(range: std::ops::Range<usize>, makers: usize, make: impl Fn(usize) + Sync) {
+    std::thread::scope(|scope| {
+        for maker in 0..makers {
+            let make = &make;
+            let range = range.clone();
+            scope.spawn(move || {
+                for index in (range.start + maker..range.end).step_by(makers) {
+                    make(index);
+                }
+            });
+        }
+    });
+}
+
+/// Stores a session `client_id` that holds `filters` (QoS 1) and is left
+/// offline with an infinite expiry.
+fn offline_subscriber(addr: SocketAddr, client_id: &str, filters: &[(&str, u8)]) {
+    let (mut client, present) = Client::session(addr, client_id, true, KEEP);
+    assert!(!present);
+    if !filters.is_empty() {
+        let codes = client.subscribe(1, filters);
+        assert!(
+            codes.iter().all(|&c| c < 0x80),
+            "{client_id}: SUBACK {codes:02x?}"
+        );
+    }
+    client.disconnect();
+}
+
+fn payloads(prefix: &str, count: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| format!("{prefix}:{i}").into_bytes())
+        .collect()
+}
+
+fn elapsed(start: Instant, what: &str) {
+    eprintln!("{what}: {:.1} s", start.elapsed().as_secs_f64());
+}
+
+// -- The announced limits -----------------------------------------------------
+
+/// The limits the executable announces in its readiness record are the
+/// production constants these tests drive to (a build with `test-hooks`
+/// and one without share them, except the connection limit, given here).
+#[test]
+fn the_announced_limits_are_the_production_constants() {
+    let broker = Broker::start(&[]);
+    let ready = broker.ready();
+    let expect = |name: &str, value: usize| {
+        assert_eq!(
+            number(&ready[name]),
+            Some(value as u64),
+            "ready.{name} in {ready}"
+        );
+    };
+    expect("max_sessions", SESSIONS);
+    expect("receipt_slots", RECEIPT_SLOTS);
+    expect("retained_topics", RETAINED_TOPICS);
+    expect("max_targets", TARGETS);
+    expect("output_slots", OUTPUT_SLOTS);
+    expect("max_connections", CONNECTIONS);
+}
+
+// -- 1. References -------------------------------------------------------------
+
+/// The message references (65,536): offline QoS 1 obligations hold all but
+/// one; a publication to two online subscribers (QoS 0 and QoS 1) needs
+/// two and is refused whole (PUBACK 0x97, `publication_rejected`), neither
+/// subscriber receiving it; the publication that takes the last reference
+/// is accepted, the next refused. When one held session drains its 128
+/// deliveries, exactly 128 references are usable again, and the mixed
+/// publication is then admitted and served to both.
+#[test]
+fn references_at_their_limit() {
+    let broker = Broker::start(&[]);
+    let addr = broker.addr;
+    let start = Instant::now();
+    // 1,023 held sessions on `held/most`; session 0 also on `held/one`.
+    const HELD: usize = TARGETS - 1;
+    parallel(0..HELD, MAKERS, |index| {
+        let name = format!("held-{index:04}");
+        if index == 0 {
+            offline_subscriber(addr, &name, &[("held/most", 1), ("held/one", 1)]);
+        } else {
+            offline_subscriber(addr, &name, &[("held/most", 1)]);
+        }
+    });
+    elapsed(start, "held sessions");
+    let (mut zero, _) = Client::session(addr, "mixed-zero", true, 0);
+    assert_eq!(zero.subscribe(1, &[("mixed", 0)]), vec![0]);
+    let (mut one, _) = Client::session(addr, "mixed-one", true, 0);
+    assert_eq!(one.subscribe(1, &[("mixed", 1)]), vec![1]);
+    let (mut source, _) = Client::session(addr, "source", true, 0);
+    // 64 x 1,023 + 63 = 65,535 references: one left.
+    assert_eq!(64 * HELD + 63, REFERENCES - 1);
+    let most = source.publish1_many("held/most", false, None, &payloads("most", 64));
+    assert!(most.iter().all(|&r| r == 0), "held/most: {most:02x?}");
+    let ones = source.publish1_many("held/one", false, None, &payloads("one", 63));
+    assert!(ones.iter().all(|&r| r == 0), "held/one: {ones:02x?}");
+    elapsed(start, "65,535 references held");
+
+    // Two references needed, one left: refused whole.
+    let mark = broker.mark();
+    assert_eq!(
+        source.publish1("mixed", false, 1, None, b"no-partial-fanout"),
+        QUOTA_EXCEEDED,
+        "a publication short of references"
+    );
+    // The store refused the admission whole, certainly.
+    let refused = broker.events_after(mark);
+    assert!(
+        refused.iter().any(|e| kind(e) == "store_result"
+            && e["command_kind"] == "Admission"
+            && detail(e, "outcome") == "RejectedCertain"),
+        "no certain refusal of the admission"
+    );
+    zero.silent_for(Duration::from_millis(200));
+    one.silent_for(Duration::from_millis(200));
+    // The last reference, then none.
+    assert_eq!(
+        source.publish1("held/one", false, 1, None, b"last"),
+        0,
+        "the 65,536th reference"
+    );
+    assert_eq!(
+        source.publish1("held/one", false, 1, None, b"over"),
+        QUOTA_EXCEEDED,
+        "the 65,537th reference"
+    );
+
+    // Release: session 0 drains its 128 deliveries.
+    let (mut drain, present) = Client::session(addr, "held-0000", false, KEEP);
+    assert!(present);
+    let mut seen = 0;
+    while seen < 128 {
+        let value = drain.next_message();
+        assert_eq!(value.qos, 1);
+        assert!(
+            value.topic == "held/most" || value.topic == "held/one",
+            "{value:?}"
+        );
+        seen += 1;
+    }
+    drain.silent_for(Duration::from_millis(200));
+    drain.disconnect();
+    wait_for_release(&mut source, &broker);
+    // Exactly the 128 released references are usable again.
+    let refill = source.publish1_many("held/one", false, None, &payloads("refill", 128));
+    assert!(refill.iter().all(|&r| r == 0), "refill: {refill:02x?}");
+    assert_eq!(
+        source.publish1("held/one", false, 1, None, b"over-again"),
+        QUOTA_EXCEEDED,
+        "the 129th reference after a release of 128"
+    );
+    // Release again, then the mixed publication is admitted and served.
+    let (mut drain, _) = Client::session(addr, "held-0000", false, KEEP);
+    for _ in 0..128 {
+        assert_eq!(drain.next_message().topic, "held/one");
+    }
+    drain.silent_for(Duration::from_millis(200));
+    drain.disconnect();
+    wait_for_release(&mut source, &broker);
+    assert_eq!(
+        source.publish1("mixed", false, 1, None, b"capacity-restored"),
+        0
+    );
+    let (z, o) = (zero.next_message(), one.next_message());
+    assert_eq!(
+        (z.payload.as_slice(), z.qos),
+        (&b"capacity-restored"[..], 0)
+    );
+    assert_eq!(
+        (o.payload.as_slice(), o.qos),
+        (&b"capacity-restored"[..], 1)
+    );
+    zero.silent_for(Duration::from_millis(150));
+    one.silent_for(Duration::from_millis(150));
+    elapsed(start, "references");
+}
+
+/// Waits until the durable Finish of every delivery acknowledged so far
+/// is applied: no `core_finish_observed` record arrives for 300 ms after a
+/// PINGREQ round trip.
+fn wait_for_release(control: &mut Client, broker: &Broker) {
+    control.ping();
+    let mut last = broker.count(|e| kind(e) == "core_finish_observed");
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = broker.count(|e| kind(e) == "core_finish_observed");
+        if now == last {
+            return;
+        }
+        last = now;
+    }
+}
+
+/// Stores `count` sessions `{prefix}-{index}` with Session Expiry Interval
+/// `expiry`, each closed by a normal DISCONNECT, `MAKERS` at once.
+fn fill_sessions(addr: SocketAddr, prefix: &str, range: std::ops::Range<usize>, expiry: u32) {
+    parallel(range, MAKERS, |index| {
+        let (client, present) =
+            Client::session(addr, &format!("{prefix}-{index:04}"), true, expiry);
+        assert!(!present);
+        client.disconnect();
+    });
+}
+
+/// A new ClientID's CONNECT: (session present, reason code), and whether
+/// the broker then closes the connection.
+fn try_session(
+    addr: SocketAddr,
+    client_id: &str,
+    expiry: u32,
+    will: Option<&Will>,
+) -> (bool, u8, Client) {
+    let mut client = Client::open(addr, client_id);
+    let (present, reason) = client.connect(&connect(client_id, true, expiry, will));
+    (present, reason, client)
+}
+
+/// A refused CONNECT: CONNACK `reason` with Session Present 0, then the
+/// close.
+fn refused(addr: SocketAddr, client_id: &str, will: Option<&Will>, reason: u8) {
+    let (present, code, mut client) = try_session(addr, client_id, 0, will);
+    assert_eq!(
+        (present, code),
+        (false, reason),
+        "{client_id}: refusal CONNACK"
+    );
+    assert_eq!(
+        client.read_within(Duration::from_secs(5)),
+        Read1::Closed,
+        "{client_id}: close after refusal"
+    );
+}
+
+// -- 3. Session expiry with the store full ------------------------------------
+
+/// Seconds a filler session outlives its close: more than the fill of
+/// 4,095 sessions takes on the reference machine (about 60 s).
+const FINITE: u32 = 120;
+
+/// The session store at its limit (4,096): an offline witness with an
+/// infinite expiry and 4,095 sessions with a finite one. A new ClientID is
+/// refused (CONNACK 0x97, Session Present 0) and nothing is evicted.
+/// Finite expiry, never earlier than the interval, returns capacity: a
+/// newcomer is accepted; once every finite session has expired, the whole
+/// capacity is usable again (4,095 new sessions, then a refusal), and the
+/// witness keeps its session throughout.
+#[test]
+#[ignore = "on demand: two fills of 4,095 sessions and their expiry take about five minutes"]
+fn session_expiry_with_the_session_store_full() {
+    let broker = Broker::start(&[]);
+    let addr = broker.addr;
+    offline_subscriber(addr, "expiry-witness", &[("expiry/capacity", 1)]);
+    let start = Instant::now();
+    fill_sessions(addr, "expiring", 0..SESSIONS - 1, FINITE);
+    let filled = start.elapsed();
+    elapsed(start, "4,095 finite sessions");
+    assert!(
+        filled < Duration::from_secs(u64::from(FINITE) - 20),
+        "the fill ({filled:?}) must end well before the first expiry ({FINITE} s)"
+    );
+    refused(addr, "expiry-over", None, QUOTA_EXCEEDED);
+    // Not before the first finite session's interval has run.
+    let first_expiry = start + Duration::from_secs(u64::from(FINITE));
+    let accepted_at = loop {
+        let (present, reason, client) = try_session(addr, "expiry-newcomer", 0, None);
+        if reason == 0 {
+            assert!(!present);
+            client.disconnect();
+            break Instant::now();
+        }
+        assert_eq!(reason, QUOTA_EXCEEDED, "newcomer refusal");
+        assert!(
+            start.elapsed() < filled + Duration::from_secs(u64::from(FINITE) + 30),
+            "expiry did not return capacity"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(
+        accepted_at + Duration::from_millis(100) >= first_expiry,
+        "capacity returned {:?} before the first finite interval ran",
+        first_expiry - accepted_at
+    );
+    elapsed(start, "first capacity returned");
+    // Every finite session expires; the witness remains.
+    let all_expired = start + filled + Duration::from_secs(u64::from(FINITE) + 5);
+    std::thread::sleep(all_expired.saturating_duration_since(Instant::now()));
+    let (witness, present) = Client::session(addr, "expiry-witness", false, KEEP);
+    assert!(present, "the infinite witness was evicted");
+    witness.disconnect();
+    // The whole capacity is usable again: 4,095 new sessions, then none.
+    let mut tries = 0;
+    loop {
+        let (_, reason, client) = try_session(addr, "expiry-probe", 0, None);
+        if reason == 0 {
+            client.disconnect();
+            break;
+        }
+        tries += 1;
+        assert!(tries < 60, "finite sessions never all expired");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    fill_sessions(addr, "refill", 0..SESSIONS - 1, KEEP);
+    refused(addr, "refill-over", None, QUOTA_EXCEEDED);
+    let (witness, present) = Client::session(addr, "expiry-witness", false, KEEP);
+    assert!(present);
+    witness.disconnect();
+    elapsed(start, "session expiry");
+}
+
+// -- 4. Retained topics under Message Expiry ------------------------------------
+
+/// Seconds a retained value of the fill lives.
+const RETAINED_TTL: u32 = 30;
+
+fn retained_items(prefix: &str, range: std::ops::Range<usize>) -> Vec<(String, Vec<u8>)> {
+    range
+        .map(|i| (format!("{prefix}/{i:04}"), format!("slot:{i}").into_bytes()))
+        .collect()
+}
+
+/// The retained inventory at its limit (4,096 topics), every value with a
+/// Message Expiry Interval: the 4,096th topic is accepted and replayed, a
+/// replacement of a held topic is accepted, a new topic is refused (PUBACK
+/// 0x97) and leaves nothing retained. Expiry, never before the interval,
+/// returns the slots: a new topic is accepted and replayed with RETAIN 1,
+/// and all 4,096 slots are usable again.
+#[test]
+fn retained_topics_at_their_limit_under_message_expiry() {
+    let broker = Broker::start(&[]);
+    let addr = broker.addr;
+    let (mut source, _) = Client::session(addr, "retained-source", true, 0);
+    let start = Instant::now();
+    let fill = source.publish1_each(
+        &retained_items("me/cap", 0..RETAINED_TOPICS),
+        true,
+        Some(RETAINED_TTL),
+    );
+    assert!(
+        fill.iter().all(|&r| r == 0),
+        "fill: {:02x?}",
+        fill.iter().position(|&r| r != 0)
+    );
+    let filled = start.elapsed();
+    elapsed(start, "4,096 retained topics");
+    assert!(filled < Duration::from_secs(u64::from(RETAINED_TTL) - 10));
+    assert_eq!(
+        source.publish1("me/cap/0001", true, 1, Some(RETAINED_TTL), b"replaced"),
+        0,
+        "a replacement at the limit"
+    );
+    assert_eq!(
+        source.publish1("me/over", true, 1, Some(RETAINED_TTL), b"no-room"),
+        QUOTA_EXCEEDED,
+        "the 4,097th retained topic"
+    );
+    // The last admitted topic is served; the refused one holds nothing.
+    let (mut reader, _) = Client::session(addr, "retained-reader", true, 0);
+    reader.subscribe(1, &[("me/cap/4095", 1), ("me/cap/0001", 1), ("me/over", 1)]);
+    let mut got: Vec<(String, Vec<u8>, bool)> = (0..2)
+        .map(|_| {
+            let m = reader.next_message();
+            (m.topic, m.payload, m.retain)
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("me/cap/0001".into(), b"replaced".to_vec(), true),
+            ("me/cap/4095".into(), b"slot:4095".to_vec(), true),
+        ]
+    );
+    reader.silent_for(Duration::from_millis(200));
+    reader.disconnect();
+    // Expiry returns the slots, not before the interval.
+    let expires = start + Duration::from_secs(u64::from(RETAINED_TTL));
+    let accepted_at = loop {
+        let reason = source.publish1("me/over", true, 1, None, b"fits-after-expiry");
+        if reason == 0 {
+            break Instant::now();
+        }
+        assert_eq!(reason, QUOTA_EXCEEDED);
+        assert!(
+            start.elapsed() < filled + Duration::from_secs(u64::from(RETAINED_TTL) + 30),
+            "expiry did not return a retained slot"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(
+        accepted_at + Duration::from_millis(100) >= expires,
+        "a slot returned before its value expired"
+    );
+    let (mut reader, _) = Client::session(addr, "retained-reader", true, 0);
+    reader.subscribe(1, &[("me/over", 1)]);
+    let m = reader.next_message();
+    assert_eq!(
+        (m.topic.as_str(), m.payload.as_slice(), m.retain),
+        ("me/over", &b"fits-after-expiry"[..], true)
+    );
+    // The fill's values all expire: every slot is usable again.
+    reader.silent_for(Duration::from_millis(100));
+    reader.disconnect();
+    std::thread::sleep(
+        (start + filled + Duration::from_secs(u64::from(RETAINED_TTL) + 3))
+            .saturating_duration_since(Instant::now()),
+    );
+    let (mut reader, _) = Client::session(addr, "retained-reader", true, 0);
+    reader.subscribe(1, &[("me/#", 1)]);
+    let m = reader.next_message();
+    assert_eq!(
+        m.topic, "me/over",
+        "a value outlived its Message Expiry Interval"
+    );
+    reader.silent_for(Duration::from_millis(300));
+    reader.disconnect();
+    // Every slot comes back (no leak): 4,095 new topics fit, as the store
+    // reclaims the expired values, then none. The reclamation is paced by
+    // the maintenance lane: refused attempts are made again.
+    let expired_at = Instant::now();
+    let mut waiting = retained_items("me/again", 0..RETAINED_TOPICS - 1);
+    while !waiting.is_empty() {
+        let end = waiting.len().min(64);
+        let reasons = source.publish1_each(&waiting[..end], true, None);
+        assert!(
+            reasons.iter().all(|&r| r == 0 || r == QUOTA_EXCEEDED),
+            "refill: {reasons:02x?}"
+        );
+        // A refused topic holds nothing: it is published again later.
+        let mut index = 0;
+        waiting.retain(|_| {
+            index += 1;
+            index > end || reasons[index - 1] != 0
+        });
+        if reasons.contains(&QUOTA_EXCEEDED) {
+            assert!(
+                expired_at.elapsed() < Duration::from_secs(300),
+                "{} of 4,095 expired slots still held after 300 s",
+                waiting.len()
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    eprintln!(
+        "4,095 expired slots usable {:.1} s after the expiry",
+        expired_at.elapsed().as_secs_f64()
+    );
+    assert_eq!(
+        source.publish1("me/again-over", true, 1, None, b"x"),
+        QUOTA_EXCEEDED
+    );
+    // Clearing a topic returns its slot at once.
+    assert_eq!(source.publish1("me/over", true, 1, None, b""), 0);
+    assert_eq!(source.publish1("me/again-over", true, 1, None, b"x"), 0);
+    elapsed(start, "retained expiry");
+}
+
+// -- 5. Wills at the session limit and at the destination limit -----------------
+
+/// Waits for the close of `client` (its connection ends without a frame
+/// the test reads further).
+fn drop_transport(client: Client) {
+    let _ = client.writer.shutdown(std::net::Shutdown::Both);
+}
+
+/// The session store full (4,096) while a Will source is connected: a new
+/// ClientID with a Will is refused (CONNACK 0x97) and evicts nothing; the
+/// source's own ClientID with Clean Start takes over its slot: the old
+/// Will is admitted before the new CONNACK, and the new Will is cancelled
+/// by a normal DISCONNECT. The offline witness receives the old Will and
+/// nothing else. When the source's session ends, one session fits again,
+/// and the next is refused.
+#[test]
+fn a_will_with_the_session_store_full() {
+    let broker = Broker::start(&[]);
+    let addr = broker.addr;
+    let start = Instant::now();
+    let old = Will {
+        topic: "will/full/status".into(),
+        payload: b"old-will-before-full-capacity-replacement".to_vec(),
+        retain: false,
+    };
+    let mut source = Client::open(addr, "full-source");
+    assert_eq!(
+        source.connect(&connect("full-source", true, 0, Some(&old))),
+        (false, 0)
+    );
+    offline_subscriber(addr, "full-witness", &[("will/full/#", 1)]);
+    fill_sessions(addr, "full", 0..SESSIONS - 2, KEEP);
+    elapsed(start, "4,096 sessions");
+    let unaccepted = Will {
+        payload: b"unaccepted-will".to_vec(),
+        ..old.clone()
+    };
+    refused(addr, "full-overflow", Some(&unaccepted), QUOTA_EXCEEDED);
+    source.ping();
+    // Clean Start on the source's ClientID: its own slot is reused.
+    let mark = broker.mark();
+    let new = Will {
+        payload: b"new-will-must-be-cancelled".to_vec(),
+        ..old.clone()
+    };
+    let mut replacement = Client::open(addr, "full-replacement");
+    assert_eq!(
+        replacement.connect(&connect("full-source", true, 0, Some(&new))),
+        (false, 0),
+        "Clean Start of a connected ClientID at full capacity"
+    );
+    let admitted = broker.wait_event("the old Will's admission", Duration::from_secs(10), |e| {
+        seq(e) > mark && kind(e) == "will_admitted"
+    });
+    let connack = broker.wait_event("the replacement CONNACK", Duration::from_secs(10), |e| {
+        seq(e) > mark && kind(e) == "frame_queued" && detail(e, "packet_kind") == "CONNACK"
+    });
+    assert!(
+        seq(&admitted) < seq(&connack),
+        "the CONNACK preceded the old Will's admission"
+    );
+    // The takeover reused the slot: still full.
+    refused(addr, "full-overflow-again", None, QUOTA_EXCEEDED);
+    drop(source);
+    replacement.disconnect();
+    let (mut witness, present) = Client::session(addr, "full-witness", false, KEEP);
+    assert!(present, "the witness was evicted");
+    let will = witness.next_message();
+    assert_eq!(
+        (will.topic.as_str(), will.payload.as_slice(), will.qos),
+        ("will/full/status", old.payload.as_slice(), 1)
+    );
+    witness.silent_for(Duration::from_millis(300));
+    witness.disconnect();
+    // The source's session has ended (expiry 0): one slot, then none.
+    let (after, _) = Client::session(addr, "full-after", true, KEEP);
+    after.disconnect();
+    refused(addr, "full-after-over", None, QUOTA_EXCEEDED);
+    elapsed(start, "will at full sessions");
+}
+
+/// `count` offline sessions `{prefix}-{index}` hold `filter`, and one
+/// more, `{prefix}-{count}`, holds `extra`: `count + 1` sessions match a
+/// topic both filters match, through two distinct route literals (each
+/// literal holds at most 1,024 destinations).
+fn matching_sessions(addr: SocketAddr, prefix: &str, count: usize, filter: &str, extra: &str) {
+    parallel(0..count, MAKERS, |index| {
+        offline_subscriber(addr, &format!("{prefix}-{index:04}"), &[(filter, 1)]);
+    });
+    offline_subscriber(addr, &format!("{prefix}-{count:04}"), &[(extra, 1)]);
+}
+
+/// Resumes each session `{prefix}-{index}` of `range`, which must have
+/// exactly one message, `payload` on `topic` at QoS 1, and acknowledges it.
+fn drain_one_each(
+    addr: SocketAddr,
+    prefix: &str,
+    range: std::ops::Range<usize>,
+    topic: &str,
+    payload: &[u8],
+) {
+    parallel(range, MAKERS, |index| {
+        let (mut client, present) =
+            Client::session(addr, &format!("{prefix}-{index:04}"), false, KEEP);
+        assert!(present);
+        let m = client.next_message();
+        assert_eq!(
+            (m.topic.as_str(), m.payload.as_slice(), m.qos),
+            (topic, payload, 1),
+            "{prefix}-{index}"
+        );
+        client.silent_for(Duration::from_millis(50));
+        client.disconnect();
+    });
+}
+
+/// A Will whose topic 1,025 sessions match is never truncated: it stays
+/// pending (`will_deferred`, `fanout_capacity`, the intention preserved),
+/// nothing is delivered, and connections progress. When one destination
+/// unsubscribes, the same Will is admitted with exactly 1,024 targets and
+/// each of them receives it once.
+#[test]
+fn a_will_at_the_destination_limit() {
+    let broker = Broker::start(&[]);
+    let addr = broker.addr;
+    let start = Instant::now();
+    matching_sessions(addr, "wt", TARGETS, "will/p/#", "will/p/+");
+    elapsed(start, "1,025 destinations");
+    let will = Will {
+        topic: "will/p/x".into(),
+        payload: b"pending-will-survives-fanout-pressure".to_vec(),
+        retain: false,
+    };
+    let mut source = Client::open(addr, "wt-source");
+    assert_eq!(
+        source.connect(&connect("wt-source", true, 0, Some(&will))),
+        (false, 0)
+    );
+    drop_transport(source);
+    let deferred = broker.wait_event("the Will's deferral", Duration::from_secs(10), |e| {
+        kind(e) == "will_deferred"
+    });
+    assert_eq!(detail(&deferred, "code"), "fanout_capacity", "{deferred}");
+    assert_eq!(
+        detail(&deferred, "durable_intention_preserved"),
+        true,
+        "{deferred}"
+    );
+    let (mut control, _) = Client::session(addr, "wt-0000", false, KEEP);
+    control.silent_for(Duration::from_millis(300));
+    control.ping();
+    control.disconnect();
+    assert_eq!(
+        broker.count(|e| kind(e) == "will_admitted"),
+        0,
+        "a truncated Will was admitted"
+    );
+    let (mut last, _) = Client::session(addr, &format!("wt-{TARGETS:04}"), false, KEEP);
+    assert_eq!(last.unsubscribe(2, &["will/p/+"]), vec![0]);
+    let unsubscribed = Instant::now();
+    let admitted = broker.wait_event("the Will's admission", Duration::from_secs(30), |e| {
+        kind(e) == "will_admitted"
+    });
+    eprintln!("Will admitted {:?} after the UNSUBACK", unsubscribed.elapsed());
+    assert_eq!(
+        number(detail(&admitted, "targets")),
+        Some(TARGETS as u64),
+        "{admitted}"
+    );
+    last.silent_for(Duration::from_millis(300));
+    last.disconnect();
+    drain_one_each(addr, "wt", 0..TARGETS, "will/p/x", &will.payload);
+    assert_eq!(broker.count(|e| kind(e) == "will_admitted"), 1);
+    elapsed(start, "will at 1,024 destinations");
+}
+
+// -- 6. Wildcard fan-out at the destination limit, output pressure ---------------
+
+/// The answer to a QoS 1 or 2 PUBLISH whose destinations exceed the limit:
+/// a refusal with Quota exceeded or Implementation specific error (the
+/// two codes `docs/product-tcp.md` allows for a certain refusal), either
+/// in the acknowledgement or in a DISCONNECT followed by the close.
+fn refused_publication(client: &mut Client, qos: u8, id: u16) -> u8 {
+    let (first, body) = client.read();
+    let reason = match first >> 4 {
+        4 | 5 => {
+            assert_eq!(&body[..2], &id.to_be_bytes());
+            ack_reason(&body)
+        }
+        0xe => {
+            let reason = body.first().copied().unwrap_or(0);
+            assert_eq!(
+                client.read_within(Duration::from_secs(5)),
+                Read1::Closed,
+                "close after DISCONNECT"
+            );
+            reason
+        }
+        _ => panic!("QoS {qos}: unexpected {first:02x} {body:02x?}"),
+    };
+    assert!(
+        reason == QUOTA_EXCEEDED || reason == 0x83,
+        "QoS {qos} over the destination limit: reason {reason:02x}"
+    );
+    reason
+}
+
+/// 1,025 sessions match a topic through a multi-level and a single-level
+/// wildcard. A QoS 0 publication is dropped whole (`qos0_dropped`,
+/// `capacity_exceeded`) and QoS 1 and 2 ones are refused whole: no online
+/// destination receives any of them. When one destination unsubscribes,
+/// a QoS 1 publication is admitted with exactly 1,024 targets, each of
+/// which receives it once.
+#[test]
+fn wildcard_fanout_at_the_destination_limit() {
+    let broker = Broker::start(&[]);
+    let addr = broker.addr;
+    let start = Instant::now();
+    matching_sessions(addr, "ft", TARGETS, "fan/#", "fan/+/value");
+    elapsed(start, "1,025 destinations");
+    let (mut first, _) = Client::session(addr, "ft-0000", false, KEEP);
+    let (mut last, _) = Client::session(addr, &format!("ft-{TARGETS:04}"), false, KEEP);
+    let (mut source, _) = Client::session(addr, "ft-source", true, KEEP);
+    let topic = "fan/room/value";
+    let mark = broker.mark();
+    source.send(&publish(topic, 0, false, 0, None, b"over-limit-qos0"));
+    source.ping();
+    broker.wait_event("the QoS 0 drop", Duration::from_secs(10), |e| {
+        seq(e) > mark && kind(e) == "qos0_dropped" && detail(e, "reason") == "capacity_exceeded"
+    });
+    let mut reasons = Vec::new();
+    for (qos, id) in [(1u8, 11u16), (2, 12)] {
+        let (mut over, _) = Client::session(addr, "ft-source", false, KEEP);
+        over.send(&publish(
+            topic,
+            qos,
+            false,
+            id,
+            None,
+            format!("over-limit-qos{qos}").as_bytes(),
+        ));
+        reasons.push(refused_publication(&mut over, qos, id));
+    }
+    eprintln!("over-limit refusals: {reasons:02x?}");
+    first.silent_for(Duration::from_millis(300));
+    last.silent_for(Duration::from_millis(100));
+    // One destination less: exactly 1,024, admitted whole.
+    assert_eq!(last.unsubscribe(2, &["fan/+/value"]), vec![0]);
+    let (mut source, _) = Client::session(addr, "ft-source", false, KEEP);
+    assert_eq!(
+        source.publish1(topic, false, 13, None, b"exactly-1024-destinations"),
+        0
+    );
+    let m = first.next_message();
+    assert_eq!(m.payload, b"exactly-1024-destinations");
+    first.silent_for(Duration::from_millis(100));
+    first.disconnect();
+    last.silent_for(Duration::from_millis(200));
+    last.disconnect();
+    drain_one_each(addr, "ft", 1..TARGETS, topic, b"exactly-1024-destinations");
+    elapsed(start, "wildcard fanout");
+}
+
+// -- 8. Retained Will at the retained and destination limits ---------------------
+
+const PRESENCE: &str = "atelier/presence/status";
+
+/// The retained inventory full (4,096 topics): a retained Will that
+/// replaces a held topic is admitted; one for a new topic stays pending
+/// until a topic is cleared, then is admitted. With 1,025 destinations a
+/// retained Will stays pending (`fanout_capacity`) and leaves the retained
+/// value as it was while other connections progress; when one destination
+/// unsubscribes, the Will is admitted with 1,024 targets and replaces the
+/// retained value, which the destinations receive.
+#[test]
+fn a_retained_will_at_the_retained_and_destination_limits() {
+    retained_will_at_the_limits(false);
+}
+
+/// The same, with the Will's ClientID reconnecting while the Will is
+/// pending for its destinations. FINDING: the waiting CONNECT is not
+/// answered: after the unsubscription the Will is not admitted while the
+/// CONNECT waits; the CONNECT deadline closes it (`connect_deadline`), and
+/// only then is the Will admitted, seconds later. At the former limits
+/// (16 targets) the reconnect was answered.
+#[test]
+#[ignore = "finding: a reconnect waiting on a pending retained Will holds the Will back until its CONNECT deadline closes it"]
+fn a_reconnect_waits_for_a_retained_will_at_the_destination_limit() {
+    retained_will_at_the_limits(true);
+}
+
+fn retained_will_at_the_limits(reconnect: bool) {
+    let broker = Broker::start(&[]);
+    let addr = broker.addr;
+    let start = Instant::now();
+    let (mut sensor, _) = Client::session(addr, "sensor", true, 0);
+    let fill = sensor.publish1_each(&retained_items("fill", 0..RETAINED_TOPICS - 1), true, None);
+    assert!(fill.iter().all(|&r| r == 0));
+    assert_eq!(sensor.publish1(PRESENCE, true, 1, None, b"online"), 0);
+    assert_eq!(
+        sensor.publish1("fill/over", true, 1, None, b"x"),
+        QUOTA_EXCEEDED,
+        "the inventory is full"
+    );
+    elapsed(start, "4,096 retained topics");
+    let retained_will = |client: &str, topic: &str, payload: &[u8]| {
+        let will = Will {
+            topic: topic.into(),
+            payload: payload.to_vec(),
+            retain: true,
+        };
+        let mut c = Client::open(addr, client);
+        assert_eq!(
+            c.connect(&connect(client, true, 0, Some(&will))),
+            (false, 0)
+        );
+        drop_transport(c);
+    };
+    let admissions = || broker.count(|e| kind(e) == "will_admitted");
+    // A net replacement at capacity.
+    retained_will("replacement", "fill/0001", b"changed");
+    broker.wait_event(
+        "the replacing Will's admission",
+        Duration::from_secs(10),
+        |e| kind(e) == "will_admitted",
+    );
+    // A new topic: pending until a slot is free.
+    let mark = broker.mark();
+    retained_will("extra", "fill/new", b"added");
+    broker.wait_event(
+        "the new-topic Will's deferral",
+        Duration::from_secs(10),
+        |e| seq(e) > mark && kind(e) == "will_deferred",
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        admissions(),
+        1,
+        "a retained Will over the inventory was admitted"
+    );
+    let replay = |filters: &[(&str, u8)], count: usize| -> Vec<(String, Vec<u8>)> {
+        let (mut reader, _) = Client::session(addr, "replay-reader", true, 0);
+        reader.subscribe(1, filters);
+        let mut got: Vec<_> = (0..count)
+            .map(|_| {
+                let m = reader.next_message();
+                assert!(m.retain);
+                (m.topic, m.payload)
+            })
+            .collect();
+        reader.silent_for(Duration::from_millis(200));
+        reader.disconnect();
+        got.sort();
+        got
+    };
+    assert_eq!(
+        replay(&[("fill/0001", 1), ("fill/new", 1)], 1),
+        vec![("fill/0001".into(), b"changed".to_vec())]
+    );
+    assert_eq!(
+        sensor.publish1("fill/0030", true, 2, None, b""),
+        0,
+        "clearing a topic"
+    );
+    broker.wait_event(
+        "the new-topic Will's admission",
+        Duration::from_secs(10),
+        |e| seq(e) > mark && kind(e) == "will_admitted",
+    );
+    assert_eq!(
+        replay(&[("fill/new", 1)], 1),
+        vec![("fill/new".into(), b"added".to_vec())]
+    );
+    // 1,025 destinations of the presence topic, through three literals.
+    let filters = [PRESENCE, "atelier/+/status", "atelier/#"];
+    parallel(0..TARGETS + 1, MAKERS, |index| {
+        let filter = if index == TARGETS {
+            "atelier/+/status"
+        } else {
+            filters[index % 3]
+        };
+        // Retain Handling 2: no replay at subscription.
+        offline_subscriber(addr, &format!("pt-{index:04}"), &[(filter, 0x21)]);
+    });
+    elapsed(start, "1,025 destinations");
+    let mark = broker.mark();
+    let presence = Will {
+        topic: PRESENCE.into(),
+        payload: b"offline".to_vec(),
+        retain: true,
+    };
+    let mut dying = Client::open(addr, "presence");
+    assert_eq!(
+        dying.connect(&connect("presence", true, 0, Some(&presence))),
+        (false, 0)
+    );
+    drop_transport(dying);
+    let deferred = broker.wait_event(
+        "the presence Will's deferral",
+        Duration::from_secs(10),
+        |e| seq(e) > mark && kind(e) == "will_deferred" && detail(e, "code") == "fanout_capacity",
+    );
+    assert_eq!(
+        replay(&[(PRESENCE, 1)], 1),
+        vec![(PRESENCE.into(), b"online".to_vec())]
+    );
+    let (mut leaving, _) = Client::session(addr, &format!("pt-{TARGETS:04}"), false, KEEP);
+    let admitted = if reconnect {
+        reconnect_waits_for_the_will(&broker, &mut sensor, &mut leaving, &deferred)
+    } else {
+        sensor.ping();
+        assert_eq!(leaving.unsubscribe(2, &["atelier/+/status"]), vec![0]);
+        let unsubscribed = Instant::now();
+        let admitted = broker.wait_event("the presence Will's admission", Duration::from_secs(10), |e| {
+            seq(e) > seq(&deferred) && kind(e) == "will_admitted"
+        });
+        eprintln!("the Will admitted {:?} after the UNSUBACK", unsubscribed.elapsed());
+        leaving.disconnect();
+        admitted
+    };
+    assert_eq!(
+        number(detail(&admitted, "targets")),
+        Some(TARGETS as u64),
+        "{admitted}"
+    );
+    assert_eq!(
+        replay(&[(PRESENCE, 1)], 1),
+        vec![(PRESENCE.into(), b"offline".to_vec())]
+    );
+    let (mut target, _) = Client::session(addr, "pt-0000", false, KEEP);
+    let m = target.next_message();
+    assert_eq!(
+        (m.topic.as_str(), m.payload.as_slice()),
+        (PRESENCE, &b"offline"[..])
+    );
+    target.disconnect();
+    elapsed(start, "retained will");
+}
+
+/// The reconnect of a retained Will's ClientID while the Will is pending
+/// for its destinations: it waits (`will_connect_deferred`, no CONNACK)
+/// while other connections progress, within the CONNECT deadline (3 s; a
+/// deferred CONNECT that outlives it is closed, `docs/product-tcp.md`);
+/// when one destination unsubscribes, the Will is admitted, then the
+/// reconnect is answered. The Will's admission record.
+fn reconnect_waits_for_the_will(broker: &Broker, sensor: &mut Client, leaving: &mut Client, deferred: &Value) -> Value {
+    let addr = broker.addr;
+    let mut reconnect = Client::open(addr, "presence-reconnect");
+    reconnect.send(&connect("presence", true, 0, None));
+    sensor.ping();
+    assert_eq!(sensor.publish1("independent/heartbeat", false, 3, None, b"independent"), 0);
+    assert_eq!(
+        reconnect.read_within(Duration::from_millis(300)),
+        Read1::Silent,
+        "the reconnect overtook the pending Will"
+    );
+    // One destination less: the Will is admitted, then the reconnect.
+    assert_eq!(leaving.unsubscribe(2, &["atelier/+/status"]), vec![0]);
+    let unsubscribed = Instant::now();
+    let answer = reconnect.read_within(Duration::from_secs(5));
+    let answered = unsubscribed.elapsed();
+    let barrier = broker.wait_event("the deferred CONNECT", Duration::from_secs(10), |e| {
+        seq(e) > seq(deferred) && kind(e) == "will_connect_deferred"
+    });
+    let admitted = broker.wait_event("the presence Will's admission", Duration::from_secs(20), |e| {
+        seq(e) > seq(deferred) && kind(e) == "will_admitted"
+    });
+    let admitted_after = unsubscribed.elapsed();
+    let closed = broker.events_after(seq(&barrier)).into_iter().find(|e| {
+        kind(e) == "connection_closed" && e["connection"] == barrier["connection"]
+    });
+    assert!(
+        matches!(&answer, Read1::Packet(0x20, body) if body[..2] == [0, 0]),
+        "the reconnect waiting for the Will was answered {answer:?} {answered:?} after the UNSUBACK; \
+         the Will was admitted (record {}) {admitted_after:?} after it; the waiting connection's close: {closed:?}",
+        seq(&admitted)
+    );
+    assert!(seq(&barrier) < seq(&admitted));
+    reconnect.disconnect();
+    admitted
+}
+
+// -- 2. Receipts ------------------------------------------------------------------
+
+/// `count` replacements of one subscription, eight SUBSCRIBEs in flight,
+/// the granted QoS alternating every 1,024: each SUBACK must grant it.
+fn replace_subscription(client: &mut Client, count: usize) {
+    let mut done = 0;
+    while done < count {
+        let n = (count - done).min(8);
+        let mut bytes = Vec::new();
+        for k in 0..n {
+            let qos = u8::try_from(((done + k) / 1_024) % 2).unwrap();
+            bytes.extend(subscribe(
+                u16::try_from(k + 1).unwrap(),
+                &[("receipt/live", qos)],
+            ));
+        }
+        client.send(&bytes);
+        for k in 0..n {
+            let qos = u8::try_from(((done + k) / 1_024) % 2).unwrap();
+            let body = client.expect(0x90);
+            assert_eq!(&body[..2], &u16::try_from(k + 1).unwrap().to_be_bytes());
+            assert_eq!(body[3..], [qos], "replacement {}: SUBACK", done + k + 1);
+        }
+        done += n;
+    }
+}
+
+/// Sessions that replace their subscription at once: their commands share
+/// the store's transactions.
+const REPLACERS: usize = 8;
+
+/// `total` replacements spread over `REPLACERS` sessions
+/// `receipt-{index}`, each SUBACK granting what was asked; then a PINGREQ
+/// of each is answered.
+fn replacements(addr: SocketAddr, total: usize) {
+    std::thread::scope(|scope| {
+        for index in 0..REPLACERS {
+            scope.spawn(move || {
+                let (mut client, _) =
+                    Client::session(addr, &format!("receipt-{index}"), false, KEEP);
+                let share = total / REPLACERS + usize::from(index < total % REPLACERS);
+                replace_subscription(&mut client, share);
+                client.ping();
+            });
+        }
+    });
+}
+
+/// More business operations than the broker has receipt slots (65,536):
+/// 65,537 replacements of a subscription, each answered with the QoS it
+/// asks for (none refused or left unanswered at the former ceiling); the
+/// receipts are collected as the operations end, and after a kill the same
+/// store serves the next replacements.
+#[test]
+#[ignore = "on demand: 65,537 durable operations take about four minutes on the reference machine"]
+fn receipts_beyond_their_slot_count() {
+    let broker = Broker::start(&["--event-level", "ops"]);
+    let start = Instant::now();
+    replacements(broker.addr, RECEIPT_SLOTS + 1);
+    elapsed(start, "65,537 replacements");
+    let broker = broker.restart();
+    let (mut client, present) = Client::session(broker.addr, "receipt-0", false, KEEP);
+    assert!(present);
+    replace_subscription(&mut client, 8);
+    client.disconnect();
+    elapsed(start, "receipts");
+}
+
+/// The live window: four times the slot count of business operations
+/// (262,145 replacements, with no restart), each answered; collection
+/// keeps up: receipts are collected in many cycles, and the broker still
+/// answers at the end. Several minutes: on demand.
+#[test]
+#[ignore = "on demand: 262,145 durable operations take several minutes"]
+fn receipts_live_window_over_four_slot_counts() {
+    let broker = Broker::start(&["--event-level", "ops"]);
+    let start = Instant::now();
+    replacements(broker.addr, 4 * RECEIPT_SLOTS + 1);
+    elapsed(start, "262,145 replacements");
+    // At the production event level, collections are counted in the
+    // periodic `counters` records.
+    std::thread::sleep(Duration::from_secs(2));
+    let cycles: u64 = broker
+        .events()
+        .iter()
+        .filter(|e| kind(e) == "counters")
+        .filter_map(|e| number(&e["details"]["counts"]["receipt_collection_applied"]))
+        .sum();
+    assert!(
+        cycles >= 4,
+        "{cycles} collection cycles over four slot counts"
+    );
+    replacements(broker.addr, 8 * REPLACERS);
+}
+
+// -- 6. Output pressure ------------------------------------------------------------
+
+/// A wildcard subscriber that does not read (two overlapping filters, one
+/// delivery each) under a burst of large QoS 0 publications: its own
+/// deliveries are dropped (`output_saturated` once its window of 224 and
+/// the 1,024 deliveries it may keep waiting are used, or `write_failed`
+/// when its write deadline ends first) while an independent destination
+/// receives, PINGREQs are answered, and nothing durable is created. Once
+/// it reads again, or connects again, it is served again. The window and
+/// the waiting bound at the production constants are the core's tests
+/// (`owner/tests.rs`, `product_qos0_*`).
+#[test]
+fn output_pressure_on_a_wildcard_destination() {
+    let broker = Broker::start(&[]);
+    let addr = broker.addr;
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.set_recv_buffer_size(1024).unwrap();
+    socket.connect(&addr.into()).unwrap();
+    let stream: TcpStream = socket.into();
+    let writer = stream.try_clone().unwrap();
+    let mut slow = Client {
+        reader: BufReader::new(stream),
+        writer,
+        name: "slow".into(),
+    };
+    assert_eq!(
+        slow.connect(&connect("pressure-slow", true, 0, None)),
+        (false, 0)
+    );
+    assert_eq!(
+        slow.subscribe(1, &[("pressure/slow/#", 0), ("pressure/slow/value", 0)]),
+        vec![0, 0]
+    );
+    let (mut independent, _) = Client::session(addr, "pressure-independent", true, 0);
+    assert_eq!(
+        independent.subscribe(1, &[("pressure/control/+", 0)]),
+        vec![0]
+    );
+    let (mut source, _) = Client::session(addr, "pressure-source", true, 0);
+    let mark = broker.mark();
+    let pressured = |e: &Value| {
+        seq(e) > mark
+            && kind(e) == "qos0_dropped"
+            && (detail(e, "reason") == "output_saturated" || detail(e, "reason") == "write_failed")
+    };
+    let filler = vec![b's'; 32_768];
+    let mut sent = 0;
+    while sent < 4_096 && broker.count(pressured) == 0 {
+        let mut burst = Vec::new();
+        for _ in 0..64 {
+            let mut payload = format!("{sent:08}").into_bytes();
+            payload.extend_from_slice(&filler[8..]);
+            burst.extend(publish("pressure/slow/value", 0, false, 0, None, &payload));
+            sent += 1;
+        }
+        source.send(&burst);
+    }
+    let first = broker.wait_event("output pressure", Duration::from_secs(10), pressured);
+    eprintln!("pressure after {sent} publications: {first}");
+    source.ping();
+    source.send(&publish(
+        "pressure/control/value",
+        0,
+        false,
+        0,
+        None,
+        b"independent-1",
+    ));
+    let m = independent.next_message();
+    assert_eq!(
+        m.payload, b"independent-1",
+        "the independent destination was blocked"
+    );
+    independent.ping();
+    source.ping();
+    let durable = broker.count(|e| {
+        seq(e) > mark && kind(e) == "command_submitted" && e["command_kind"] == "Admission"
+    });
+    assert_eq!(durable, 0, "volatile pressure created durable work");
+    // The slow destination is served again: it drains what reached it,
+    // then receives a new publication, on its connection or, when its
+    // write deadline closed it, on a new one.
+    let drained = loop {
+        match slow.read_within(Duration::from_millis(500)) {
+            Read1::Packet(..) => {}
+            Read1::Silent => break true,
+            Read1::Closed => break false,
+        }
+    };
+    eprintln!("slow connection kept: {drained}");
+    let mut slow = if drained {
+        slow
+    } else {
+        drop(slow);
+        let (mut again, _) = Client::session(addr, "pressure-slow", true, 0);
+        assert_eq!(again.subscribe(1, &[("pressure/slow/#", 0)]), vec![0]);
+        again
+    };
+    source.send(&publish(
+        "pressure/slow/value",
+        0,
+        false,
+        0,
+        None,
+        b"after-pressure",
+    ));
+    let m = slow.next_message();
+    assert_eq!(m.payload, b"after-pressure");
+}
+
+// -- 7. TLS: the handshake limit and the connection limit ------------------------
+
+mod tls {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use std::sync::Arc;
+
+    pub struct Pki {
+        pub dir: PathBuf,
+        /// The sensor's certificate.
+        pub config: Arc<rustls::ClientConfig>,
+        /// The dashboard's certificate, granted `dashboard` and
+        /// `dashboard-check`.
+        pub dashboard: Arc<rustls::ClientConfig>,
+    }
+
+    /// Credentials made by the repository's demonstration PKI, the
+    /// sensor's certificate granted `client_ids`.
+    pub fn pki(dir: &std::path::Path, client_ids: &[String]) -> Pki {
+        let pki = dir.join("pki");
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py");
+        let made = std::process::Command::new("python3")
+            .arg(&script)
+            .arg(&pki)
+            .stdout(Stdio::null())
+            .status()
+            .expect("python3 runs the demonstration PKI");
+        assert!(made.success());
+        let path = pki.join("identities.json");
+        let mut policy: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        policy["principals"][0]["client_ids"] = Value::from(client_ids.to_vec());
+        std::fs::write(&path, serde_json::to_string_pretty(&policy).unwrap()).unwrap();
+        let pem = |name: &str| BufReader::new(std::fs::File::open(pki.join(name)).unwrap());
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_pemfile::certs(&mut pem("ca.crt")) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let config = |name: &str| {
+            let certs: Vec<CertificateDer<'static>> =
+                rustls_pemfile::certs(&mut pem(&format!("{name}.crt")))
+                    .map(Result::unwrap)
+                    .collect();
+            let key: PrivateKeyDer<'static> =
+                rustls_pemfile::private_key(&mut pem(&format!("{name}.key")))
+                    .unwrap()
+                    .unwrap();
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_client_auth_cert(certs, key)
+            .unwrap();
+            Arc::new(config)
+        };
+        Pki {
+            config: config("sensor"),
+            dashboard: config("dashboard"),
+            dir: pki,
+        }
+    }
+
+    pub fn args(pki: &Pki) -> Vec<String> {
+        let path = |name: &str| pki.dir.join(name).to_str().unwrap().to_owned();
+        vec![
+            "--tls-cert".into(),
+            path("server.crt"),
+            "--tls-key".into(),
+            path("server.key"),
+            "--client-ca".into(),
+            path("ca.crt"),
+            "--identities".into(),
+            path("identities.json"),
+        ]
+    }
+
+    pub struct TlsClient {
+        stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    }
+
+    impl TlsClient {
+        /// A TCP connection and a complete TLS 1.3 handshake, or `None`
+        /// when the broker ends the connection first.
+        pub fn open(addr: SocketAddr, pki: &Pki) -> Option<Self> {
+            Self::open_as(addr, &pki.config)
+        }
+
+        pub fn open_as(addr: SocketAddr, config: &Arc<rustls::ClientConfig>) -> Option<Self> {
+            let tcp = TcpStream::connect(addr).ok()?;
+            tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let name = ServerName::try_from("127.0.0.1").unwrap();
+            let connection = rustls::ClientConnection::new(config.clone(), name).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, tcp);
+            while stream.conn.is_handshaking() {
+                stream.conn.complete_io(&mut stream.sock).ok()?;
+            }
+            Some(Self { stream })
+        }
+
+        pub fn send(&mut self, bytes: &[u8]) {
+            self.stream.write_all(bytes).unwrap();
+            self.stream.flush().unwrap();
+        }
+
+        pub fn read(&mut self) -> Option<(u8, Vec<u8>)> {
+            let mut first = [0u8; 1];
+            self.stream.read_exact(&mut first).ok()?;
+            let (mut length, mut shift) = (0usize, 0);
+            loop {
+                let mut byte = [0u8; 1];
+                self.stream.read_exact(&mut byte).ok()?;
+                length |= usize::from(byte[0] & 0x7f) << shift;
+                shift += 7;
+                if byte[0] & 0x80 == 0 {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; length];
+            self.stream.read_exact(&mut body).ok()?;
+            Some((first[0], body))
+        }
+
+        /// CONNECT (Clean Start, expiry 0): the CONNACK reason code.
+        pub fn connect(&mut self, client_id: &str) -> u8 {
+            self.send(&connect(client_id, true, 0, None));
+            let (first, body) = self.read().expect("CONNACK");
+            assert_eq!(first, 0x20);
+            body[1]
+        }
+
+        pub fn ping(&mut self) {
+            self.send(&PINGREQ);
+            assert_eq!(self.read(), Some((0xd0, vec![])));
+        }
+
+        pub fn disconnect(mut self) {
+            self.send(&DISCONNECT);
+            assert_eq!(self.read(), None);
+        }
+    }
+
+    /// Whether the broker ends a TCP connection without reading from it:
+    /// end of stream or a reset within `limit`.
+    pub fn ended_within(stream: &mut TcpStream, limit: Duration) -> bool {
+        stream.set_read_timeout(Some(limit)).unwrap();
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        }
+    }
+}
+
+/// The TLS handshake limit (64 connections authenticating at once): with
+/// 63 silent TCP connections authenticating, a 64th completes its
+/// handshake and is served; with 64 silent ones, the next connection is
+/// not taken (it waits in the listener's backlog, `admits_handshake`;
+/// nothing is refused) while the established connections are served; when
+/// one silent connection leaves, it is taken and its handshake completes.
+/// The handshake deadline reaps the silent ones (`tls_handshake_deadline`),
+/// and a handshake succeeds again. The frozen reception expected the 65th
+/// refused (`tls_handshake_limit`); the product now holds it back instead.
+#[test]
+fn the_tls_handshake_limit() {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-limits-pki-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids: Vec<String> = (0..4).map(|i| format!("t{i:04}")).collect();
+    let pki = tls::pki(&dir, &ids);
+    let args = tls::args(&pki);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let broker = Broker::start(&args);
+    let addr = broker.addr;
+    let mut control = tls::TlsClient::open(addr, &pki).expect("handshake");
+    assert_eq!(control.connect("t0000"), 0);
+    let reaped = || {
+        broker.count(|e| {
+            kind(e) == "connection_closed" && detail(e, "code") == "tls_handshake_deadline"
+        })
+    };
+    let wait_reaped = |n: usize| {
+        let start = Instant::now();
+        while reaped() < n {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{} of {n} silent handshakes reaped",
+                reaped()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // 63 silent connections authenticate (no byte sent): the 64th
+    // handshake is admitted and served.
+    let silent: Vec<TcpStream> = (0..TLS_HANDSHAKES - 1)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+    let mut last = tls::TlsClient::open(addr, &pki).expect("the 64th handshake");
+    assert_eq!(last.connect("t0001"), 0);
+    last.ping();
+    wait_reaped(TLS_HANDSHAKES - 1);
+    drop(silent);
+    // 64 silent ones: the 65th waits in the listener's backlog, not
+    // taken, while the established connections are served
+    // (`Runtime::admits_handshake`); when a slot frees, it is taken and
+    // its handshake completes.
+    let mark = broker.mark();
+    let mut silent: Vec<TcpStream> = (0..TLS_HANDSHAKES)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+    let (pki_ref, over_started) = (&pki, Instant::now());
+    let over_done = std::thread::scope(|scope| {
+        let over = scope.spawn(move || {
+            let mut over = tls::TlsClient::open(addr, pki_ref).expect("the 65th handshake");
+            assert_eq!(over.connect("t0002"), 0);
+            over.ping();
+            over_started.elapsed()
+        });
+        control.ping();
+        last.ping();
+        std::thread::sleep(Duration::from_millis(300));
+        // One silent connection leaves: its slot frees.
+        drop(silent.remove(0));
+        over.join().unwrap()
+    });
+    eprintln!("the 65th handshake completed {over_done:?} after its connect");
+    let events = broker.events_after(mark);
+    let opened: Vec<u64> = events.iter().filter(|e| kind(e) == "connection_opened").map(seq).collect();
+    let first_close = events
+        .iter()
+        .find(|e| kind(e) == "connection_closed")
+        .map(seq)
+        .expect("a silent connection closed");
+    assert_eq!(opened.len(), TLS_HANDSHAKES + 1, "{opened:?}");
+    assert!(
+        opened[..TLS_HANDSHAKES].iter().all(|&o| o < first_close),
+        "the 64 silent handshakes were not all taken at once"
+    );
+    assert!(
+        opened[TLS_HANDSHAKES] > first_close,
+        "a 65th handshake was taken while 64 were in progress"
+    );
+    assert!(
+        events.iter().all(|e| kind(e) != "connection_refused"),
+        "a connection was refused"
+    );
+    // The deadline reaps the silent ones; a handshake succeeds again.
+    let start = Instant::now();
+    for stream in &mut silent {
+        assert!(
+            tls::ended_within(stream, Duration::from_secs(5)),
+            "a silent handshake outlived its deadline"
+        );
+    }
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let mut again = tls::TlsClient::open(addr, &pki).expect("a handshake after the reaping");
+    assert_eq!(again.connect("t0003"), 0);
+    again.ping();
+    control.ping();
+    drop(broker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The connection limit on the TLS listener (4,096, the production
+/// default): 4,096 mTLS connections, each with a session of its own, are
+/// all served; the next TCP connection is refused (`connection_refused`,
+/// `connection_limit`) while the held ones are served; when one ends, a
+/// new one is served, and the next is refused again.
+#[test]
+fn the_tls_connection_limit() {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-limits-pki-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The policy holds at most 4,096 ClientIDs: the sensor's 4,094 and
+    // the dashboard's two.
+    let mut ids: Vec<String> = (0..CONNECTIONS - 2).map(|i| format!("t{i:04}")).collect();
+    let pki = tls::pki(&dir, &ids);
+    ids.extend(["dashboard".to_owned(), "dashboard-check".to_owned()]);
+    let args = tls::args(&pki);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let broker = Broker::start(&args);
+    let addr = broker.addr;
+    let start = Instant::now();
+    let held: Vec<tls::TlsClient> = std::thread::scope(|scope| {
+        let makers: Vec<_> = (0..8)
+            .map(|maker| {
+                let (pki, ids) = (&pki, &ids);
+                scope.spawn(move || {
+                    (maker..CONNECTIONS)
+                        .step_by(8)
+                        .map(|index| {
+                            let config = if index >= CONNECTIONS - 2 {
+                                &pki.dashboard
+                            } else {
+                                &pki.config
+                            };
+                            let mut client =
+                                tls::TlsClient::open_as(addr, config).expect("handshake");
+                            assert_eq!(client.connect(&ids[index]), 0, "{}", ids[index]);
+                            (index, client)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<_> = makers.into_iter().flat_map(|m| m.join().unwrap()).collect();
+        all.sort_by_key(|(index, _)| *index);
+        all.into_iter().map(|(_, client)| client).collect()
+    });
+    elapsed(start, "4,096 mTLS connections");
+    let mut held = held;
+    let refused = |broker: &Broker| {
+        let mark = broker.mark();
+        let mut over = TcpStream::connect(addr).unwrap();
+        assert!(
+            tls::ended_within(&mut over, Duration::from_secs(2)),
+            "a connection over the limit was kept"
+        );
+        let refusal = broker.wait_event("the refusal", Duration::from_secs(5), |e| {
+            seq(e) > mark && kind(e) == "connection_refused"
+        });
+        assert_eq!(detail(&refusal, "code"), "connection_limit", "{refusal}");
+    };
+    refused(&broker);
+    held[0].ping();
+    held[CONNECTIONS - 1].ping();
+    // One ends: one fits again, then none.
+    let mark = broker.mark();
+    held.remove(0).disconnect();
+    broker.wait_event(
+        "the end of a held connection",
+        Duration::from_secs(10),
+        |e| seq(e) > mark && kind(e) == "connection_closed",
+    );
+    let mut tries = 0;
+    let mut replacement = loop {
+        if let Some(mut client) = tls::TlsClient::open(addr, &pki) {
+            assert_eq!(client.connect("t0000"), 0);
+            break client;
+        }
+        tries += 1;
+        assert!(tries < 50, "the released connection never became usable");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    replacement.ping();
+    refused(&broker);
+    held[0].ping();
+    elapsed(start, "TLS connection limit");
+    drop(held);
+    drop(replacement);
+    drop(broker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
