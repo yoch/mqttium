@@ -71,7 +71,10 @@ mod shard;
 mod will;
 pub use deliveries::{OUTGOING_PI_BITMAP_BITS, outgoing_pi_candidate_limit};
 pub use pubsub::{MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW};
-pub use sessions::{PROMPT_OPEN_RESOLUTIONS, PersistRoom, ResolutionRoom, SessionStatus};
+pub use sessions::{
+    LIFECYCLE_OPEN_RESERVE, MAX_CONCURRENT_SESSION_OPENS, PROMPT_OPEN_RESOLUTIONS, PersistRoom,
+    ResolutionRoom, SessionStatus,
+};
 pub use shard::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
     InlineClaimOracle, ShardAckProgress, ShardLimits, ShardStepOutcome,
@@ -1391,6 +1394,9 @@ pub struct Owner {
     /// deadline under a fresh operation (at most
     /// [`sessions::MAX_CONCURRENT_SESSION_OPENS`]).
     fenced_ends: alloc::vec::Vec<sessions::FencedEnd>,
+    /// The drain barrier (ADR 0069): a route admission waits for the
+    /// lifecycle to empty, so nothing joins a live lifecycle.
+    lifecycle_barrier: bool,
     lifecycle_enabled: bool,
     inline_claim_enabled: bool,
     delegated_deliveries: bool,
@@ -1637,6 +1643,7 @@ impl Owner {
             wills: will::State::new(),
             lifecycle: alloc::vec::Vec::new(),
             fenced_ends: alloc::vec::Vec::new(),
+            lifecycle_barrier: false,
             lifecycle_enabled: false,
             inline_claim_enabled: false,
             delegated_deliveries: false,
