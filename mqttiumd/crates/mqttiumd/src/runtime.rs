@@ -7866,6 +7866,33 @@ impl Runtime<'_> {
         self.close(generation, "not_authorized")
     }
 
+    /// The peer ended its input (`code`) and its transport still writes:
+    /// whether a reply the inputs just applied left owed (a refusal, a
+    /// server DISCONNECT, `closing`) keeps the connection open until that
+    /// reply is written or the closing fallback, as any closing connection.
+    /// Its close then records `code`, as it did when the transport retired
+    /// on the end.
+    fn reply_owed_past_input_end(
+        &mut self,
+        generation: ConnectionGeneration,
+        code: &'static str,
+    ) -> bool {
+        let Some(peer) = self.peers.get_mut(&generation) else {
+            return false;
+        };
+        let Some(cold) = peer.cold.as_mut() else {
+            return false;
+        };
+        match cold.closing {
+            Some((_, since)) if !cold.closing_flushed && cold.retire_code.is_none() => {
+                cold.closing = Some((code, since));
+                self.pending_peers.insert(generation);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A fixed header the transport refused: the transport reads no
     /// further packet. An MQTT 5 client that holds its CONNACK is told why
     /// before the close. A refused first header names no protocol version
@@ -8667,6 +8694,9 @@ impl Runtime<'_> {
                     let mut tls_close = None;
                     let mut write_close = None;
                     let mut input_ended = false;
+                    // The input end came from a transport still open for
+                    // output (`Incoming::InputEnded`).
+                    let mut ended_open = false;
                     if has_wire_progress {
                         self.wire_progress(generation)?;
                     }
@@ -8842,12 +8872,15 @@ impl Runtime<'_> {
                                         hit_terminal = true;
                                         if tls {
                                             input_ended = true;
+                                            ended_open = true;
                                             tls_close = Some(code);
                                             stopped_early = true;
                                             break;
                                         }
                                         self.drain_inputs()?;
-                                        self.close(generation, code)?;
+                                        if !self.reply_owed_past_input_end(generation, code) {
+                                            self.close(generation, code)?;
+                                        }
                                         stopped_early = true;
                                         break;
                                     }
@@ -9110,11 +9143,14 @@ impl Runtime<'_> {
                                 Ok(net::Incoming::InputEnded { code }) => {
                                     if tls {
                                         input_ended = true;
+                                        ended_open = true;
                                         tls_close = Some(code);
                                         break;
                                     }
                                     self.drain_inputs()?;
-                                    self.close(generation, code)?;
+                                    if !self.reply_owed_past_input_end(generation, code) {
+                                        self.close(generation, code)?;
+                                    }
                                     break;
                                 }
                                 Ok(net::Incoming::Closed { code }) => {
@@ -9191,6 +9227,12 @@ impl Runtime<'_> {
                         // from one TLS task. Apply the frame facts while the exact
                         // generation still owns its exchange.
                         self.drain_inputs()?;
+                        if ended_open
+                            && write_close.is_none()
+                            && self.reply_owed_past_input_end(generation, code)
+                        {
+                            continue;
+                        }
                         if let Some(peer) = self.peers.get_mut(&generation)
                             && self.terminal_inputs.iter().any(|input| matches!(input,
                                 Input::FrameResult { connection, .. } | Input::Qos0EmitRefused { connection, .. }
