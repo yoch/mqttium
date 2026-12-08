@@ -425,3 +425,44 @@ fn binding_and_closing_a_session_with_no_puback_pending_examine_none_of_its_exch
         "slots examined by the bind, the close and the unbind"
     );
 }
+
+/// An unbind merges the PUBACKs its session awaited on the connection
+/// with those already listed under it in one pass: each entry of either
+/// set is visited once, and the result is in slot order. With low slots in
+/// the session's set and higher ones listed, an insertion per slot would
+/// shift every higher listed one at each, while the count reported only
+/// the session's set.
+#[test]
+fn an_unbind_merges_its_acknowledgements_with_those_listed_in_one_pass() {
+    const EACH: usize = 3_000;
+    let mut owner = crowded();
+    let generation = ConnectionGeneration::new(CONN + 9);
+    let mut acks = SmallIndexSet::default();
+    let mut listed = SmallIndexSet::default();
+    for index in 0..EACH {
+        acks.insert(index);
+        listed.insert(EACH + index);
+    }
+    for index in (2 * EACH..3 * EACH).step_by(2) {
+        acks.insert(index);
+        listed.insert(index + 1);
+    }
+    let visited = acks.len() + listed.len();
+    owner.sessions.as_mut_slice()[0].acks = acks;
+    *owner.slots_by_closing.get_or_insert_default(generation) = listed;
+    let counts = Counts::watch(&mut owner);
+    owner.unbind_acks(0, generation);
+    assert_eq!(
+        counts.take(Work::BindingSlotExamined),
+        visited,
+        "entries visited by the unbind"
+    );
+    assert!(owner.sessions.as_slice()[0].acks.is_empty());
+    let merged: Vec<usize> = owner
+        .slots_by_closing
+        .get(&generation)
+        .expect("listed")
+        .iter()
+        .collect();
+    assert_eq!(merged, (0..3 * EACH).collect::<Vec<_>>(), "slot order");
+}
