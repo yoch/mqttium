@@ -171,7 +171,8 @@ def normal_refusals(binary, case, root, pki, old, new):
         write_json(invalid_policy, value)
         case.expect("plan", label, "invalid_new_policy", new=invalid_policy)
     too_many = deepcopy(new)
-    too_many["principals"][0]["client_ids"].extend(f"extra-{i}" for i in range(129))
+    # One more client id than MAX_CLIENT_IDS (4096 since commit 09632cd0).
+    too_many["principals"][0]["client_ids"].extend(f"extra-{i}" for i in range(4097))
     write_json(pki / "oversized.json", too_many)
     case.expect("plan", "over-capacity", "capacity_exceeded", new=pki / "oversized.json")
 
