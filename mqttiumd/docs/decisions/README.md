@@ -89,6 +89,7 @@ its source; a test fails when the register and the records drift apart.
 | [0072](0072-lot14-loom-and-trace-evidence-seams.md) | Accepted | Lot 14 test-only `cfg(loom)` and `model-trace` seams excluded from `dist`/`release` and pure crates, NDJSON `mqttiumd-trace/v1` schema versioning, and ADR 0044 Runtime-tier placement | Runtime (`mqttiumd`) |
 | [0073](0073-owner-step-absorption-hint.md) | Accepted | `Owner::last_step_absorbed`: true only for an applied `Change::Nothing` with no effect, reset by every step entry, read before anything can step the owner again; undecided self-transitions are absorbed | Core, runtime |
 | [0076](0076-half-closed-transport.md) | Proposed | A transport whose peer ended its input stays open for output until the core closes it: `Incoming::InputEnded` behind the packets read, replies owed written through the ordinary output turn, close_notify only at the core's close on a healthy session (amends 0058) | Runtime |
+| [0077](0077-ready-single-owner-and-resolve-command-kind.md) | Accepted | The v1 product-event schema admits `single_owner` in `ready` and the command kind `Resolve`; the closed readiness record is bounded by its named fields alone, with no second cap (amends the schema described by 0067) | Contracts (`product-event.schema.json`), its readers |
 
 What each record leaves open is tracked in
 [`../reception/open-conditions.md`](../reception/open-conditions.md).

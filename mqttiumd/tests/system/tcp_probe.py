@@ -324,14 +324,19 @@ def schema_detail_limits() -> tuple[int, int]:
 
     Each has its own record (decision 0067): `ready` a closed set of fields,
     `counters` one `counts` map of decimal tallies. A second numeric copy
-    here would fall behind the schema when either record grows.
+    here would fall behind the schema when either record grows. The closed
+    `ready` record is bounded by its named fields alone (decision 0077):
+    every one is optional, so a record holds at most as many as it names.
     """
     path = Path(__file__).resolve().parents[2] / "contracts/schema/v1/product-event.schema.json"
     with path.open("rb") as stream:
         encoded = stream.read(262145)
     require(len(encoded) <= 262144, "product_event_schema_budget")
     schema = json.loads(encoded)
-    ready = schema["$defs"]["ready_details"]["maxProperties"]
+    ready_details = schema["$defs"]["ready_details"]
+    require(ready_details.get("additionalProperties") is False and "maxProperties" not in ready_details,
+            "product_event_schema_bound")
+    ready = len(ready_details["properties"])
     counters = [branch["then"]["properties"]["details"]["properties"]["counts"]["maxProperties"]
                 for branch in schema["allOf"]
                 if branch.get("if", {}).get("properties", {}).get("kind", {}).get("const") == "counters"]
