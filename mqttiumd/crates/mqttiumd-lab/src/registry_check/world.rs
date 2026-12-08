@@ -5,6 +5,7 @@
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 
+use mqttiumd_core::contract::capacity::Resource;
 use mqttiumd_core::contract::capacity::{BoundedVec, PayloadBytes, WorkUnits};
 use mqttiumd_core::contract::command::StartupNonce;
 use mqttiumd_core::contract::effects::{
@@ -19,7 +20,6 @@ use mqttiumd_core::contract::outcome::{
     CommitFacts, EpochOpened, EpochOpening, OpeningOutcome, OpeningReply, RejectReason,
     StoreOutcome, StoreReply,
 };
-use mqttiumd_core::contract::capacity::Resource;
 use mqttiumd_core::contract::packet::{InboundPacket, Qos, SharedBytes};
 use mqttiumd_core::contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::owner::{Owner, OwnerConfig};
@@ -113,15 +113,22 @@ pub enum OutcomeChoice {
 pub enum Action {
     /// A QoS 2 PUBLISH of the producer on its current connection; `big`
     /// carries a payload larger than the recovered limit.
-    Publish { pid: u16, big: bool },
-    Pubrel { pid: u16 },
+    Publish {
+        pid: u16,
+        big: bool,
+    },
+    Pubrel {
+        pid: u16,
+    },
     Result {
         op: usize,
         effect: EffectChoice,
         outcome: OutcomeChoice,
     },
     /// The latest deadline armed for an operation fires.
-    Deadline { op: usize },
+    Deadline {
+        op: usize,
+    },
     /// The transport of the producer's connection closed.
     Close,
     /// The producer connects again, on a new connection.
@@ -435,10 +442,7 @@ impl World {
             Action::Close => Some(Input::ConnectionClosed {
                 connection: shadow.conn?,
             }),
-            Action::Reconnect => Some(connect(
-                FIRST_CONN + shadow.connections,
-                b"producer",
-            )),
+            Action::Reconnect => Some(connect(FIRST_CONN + shadow.connections, b"producer")),
         }
     }
 

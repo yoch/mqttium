@@ -182,13 +182,7 @@ fn detached() {
 fn admission_limits() {
     // A payload larger than the recovered limit closes the connection.
     let mut world = at(S0, &[]);
-    let stepped = step(
-        &mut world,
-        Action::Publish {
-            pid: 1,
-            big: true,
-        },
-    );
+    let stepped = step(&mut world, Action::Publish { pid: 1, big: true });
     assert_eq!(kinds(&stepped), ["CloseConnection"]);
     // One exchange per session, the owner admitting it: the next waits.
     let mut world = at(ONE_EXCHANGE, &[publish(1)]);
