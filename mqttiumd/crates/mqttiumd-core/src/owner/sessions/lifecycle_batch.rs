@@ -502,3 +502,66 @@ fn an_open_closed_in_flight_has_its_close_follow_up_batched_beside_other_operati
     );
 }
 
+/// `progress-batched-full-budget`, `progress-batched-barrier-without-reserve`:
+/// expiries offered while every place is free take at most the places
+/// left by those kept for opens; an unrelated open joins them.
+#[test]
+fn lifecycle_batch_leaves_places_to_opens() {
+    let places = MAX_CONCURRENT_SESSION_OPENS as u64;
+    let mut owner = world(64);
+    let mut due = Vec::new();
+    for n in 1..=places {
+        let by = open_session(&mut owner, n, EXPIRY);
+        let detached = detach_session(&mut owner, n, by);
+        due.push(expire_input(n, by, detached));
+    }
+    let mut admitted_expiries = 0;
+    for input in due {
+        if admitted(&mut owner, input).is_some() {
+            admitted_expiries += 1;
+        }
+    }
+    assert_eq!(
+        admitted_expiries,
+        MAX_CONCURRENT_SESSION_OPENS - super::LIFECYCLE_OPEN_RESERVE
+    );
+    for n in 0..super::LIFECYCLE_OPEN_RESERVE as u64 {
+        assert!(admitted(&mut owner, open_input(100 + n, &[100 + n as u8], EXPIRY)).is_some());
+    }
+    assert_eq!(owner.lifecycle_count(), MAX_CONCURRENT_SESSION_OPENS);
+}
+
+/// `progress-batched-reserve-without-barrier`: with the drain barrier
+/// raised nothing joins a live lifecycle; an idle lifecycle still admits
+/// one operation, as with one operation at a time.
+#[test]
+fn lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle() {
+    let mut owner = world(8);
+    let by1 = open_session(&mut owner, 1, EXPIRY);
+    let by2 = open_session(&mut owner, 2, EXPIRY);
+    owner.set_lifecycle_barrier(true);
+    let detach = admitted(&mut owner, detach_input(1, by1)).expect("an idle lifecycle admits one");
+    assert!(admitted(&mut owner, detach_input(2, by2)).is_none());
+    assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_none());
+    let detach = persist(&detach);
+    assert!(matches!(
+        answer(
+            &mut owner,
+            detach,
+            committed(SessionChange::Detached {
+                session: SessionId::new(1),
+                expiry: EXPIRY,
+                detached: SessionDetachment {
+                    operation: detach.1,
+                    deadline: EXPIRY.deadline(20).unwrap(),
+                },
+            }),
+        ),
+        StepOutcome::Applied { .. }
+    ));
+    assert_eq!(owner.lifecycle_count(), 0);
+    owner.set_lifecycle_barrier(false);
+    assert!(admitted(&mut owner, detach_input(2, by2)).is_some());
+    assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_some());
+    assert_eq!(owner.lifecycle_count(), 2);
+}
