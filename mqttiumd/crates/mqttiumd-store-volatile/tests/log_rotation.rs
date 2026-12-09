@@ -358,12 +358,21 @@ impl Run {
     /// the image's installation or promotion is taken after a committed
     /// write, or, when the worker is slower than the log, by the write that
     /// reaches the cap of `.mlog.next`, before its frame, and a failure
-    /// there refuses that frame.
+    /// there refuses that frame. A step refused for any other reason fails.
     fn step_until_reached(&mut self, until: impl Fn(&Self) -> bool) {
         for _ in 0..64 {
+            let before = self.world.store.checkpoint_stats();
             let committed = self.step();
             if until(self) {
                 assert!(committed.is_ok(), "step {}: no crash", self.sequence);
+                let after = self.world.store.checkpoint_stats();
+                assert!(
+                    committed == Ok(true)
+                        || after.cap_waits > before.cap_waits
+                        || after.cap_refusals > before.cap_refusals,
+                    "step {}: refused below the cap {after:?}",
+                    self.sequence
+                );
                 return;
             }
             assert_eq!(
