@@ -211,11 +211,15 @@ fn held_resend() {
     );
 }
 
-/// `admission_pending.committed.authorize` requires EmitPubrec.
+/// With no current connection a commit is reconciled and nothing is
+/// emitted, even with a full box (`.committed.detached`).
 #[test]
 fn detached() {
     let mut world = at(S0, &[publish(1), Action::Close]);
-    let stepped = step(&mut world, result(0, OutcomeChoice::Committed));
+    world.fill(PROFILES[S0].box_slots);
+    let probe = result(0, OutcomeChoice::Committed);
+    expect_row(&world, probe, "admission_pending.committed.detached", "TRANSITION");
+    let stepped = step(&mut world, probe);
     assert!(applied(&stepped));
     assert!(kinds(&stepped).is_empty());
     assert_eq!(stored(&world, 1), Some(RawExchangeState::AwaitPubrel));

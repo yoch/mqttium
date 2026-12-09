@@ -150,6 +150,9 @@
         ],
         "effect_capacity": [
           "sufficient"
+        ],
+        "session_connection": [
+          "attached"
         ]
       },
       "disposition": "TRANSITION",
@@ -193,6 +196,9 @@
         ],
         "effect_capacity": [
           "insufficient"
+        ],
+        "session_connection": [
+          "attached"
         ]
       },
       "disposition": "DEFER",
@@ -353,6 +359,9 @@
         ],
         "terminal_answer": [
           "awaited"
+        ],
+        "session_connection": [
+          "attached"
         ]
       },
       "disposition": "TRANSITION",
@@ -398,6 +407,9 @@
         ],
         "terminal_answer": [
           "awaited"
+        ],
+        "session_connection": [
+          "attached"
         ]
       },
       "disposition": "DEFER",
@@ -1426,6 +1438,9 @@
         ],
         "effect_capacity": [
           "sufficient"
+        ],
+        "session_connection": [
+          "attached"
         ]
       },
       "disposition": "TRANSITION",
@@ -1473,6 +1488,9 @@
         ],
         "effect_capacity": [
           "insufficient"
+        ],
+        "session_connection": [
+          "attached"
         ]
       },
       "disposition": "DEFER",
@@ -1687,6 +1705,95 @@
         "DEM-MU-05"
       ],
       "justification": "DEM-010: a result that answers a retained effect of the operation it names and contradicts what the owner retains of it (a commit of the pending admission whose facts differ from those its recipe names, a late result of an earlier exchange of the identifier that contradicts its retained terminal history) is an internal fault, with a stop and a diagnostic, whatever its identity (record 0078)."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.committed.detached",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "committed"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "session_connection": [
+          "detached"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal"
+      ],
+      "resource_delta_class": "transfer",
+      "requirements": [
+        "ARC-011",
+        "ACK-001",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-01"
+      ],
+      "mutations": [
+        "MU-01"
+      ],
+      "justification": "ADR 0001: a PUBREC is emitted only on the connection current when the admission completes, and the commit is reconciled even when there is none. The session has no connection: the exchange awaits its PUBREL with nothing emitted, and the client, which received no PUBREC, sends its PUBLISH again when it resumes (MQTT 5.0, section 4.4); the PUBREC leaves then. The step takes no place of the box (record 0078)."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.rejected.detached",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "rejected_certain"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "session_connection": [
+          "detached"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "Absent",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal"
+      ],
+      "resource_delta_class": "release",
+      "requirements": [
+        "ARC-011",
+        "DEM-010",
+        "V3-006"
+      ],
+      "witnesses": [
+        "P1-01",
+        "P1-11"
+      ],
+      "mutations": [
+        "MU-08"
+      ],
+      "justification": "ARC-011: a certain refusal ends the exchange without distribution. The session has no connection, so the refusing PUBREC is not emitted (ADR 0001): a client that resumes and sends its PUBLISH again finds no exchange and has it admitted afresh. The step takes no place of the box (record 0078)."
     },
     {
       "id": "inbound_qos2.admission_pending.release_result.stale",
@@ -2735,6 +2842,52 @@
         "MU-08"
       ],
       "justification": "Record 0013, line 4, as amended; record 0074, as amended: the release already received its fenced refusal, which armed the deadline of its reissue (inbound_qos2.release_pending.rejected.prepare_again). Until that deadline prepares it again, the operation is finished: a repeated refusal, whatever its reason, or a late unknown answer agrees with the refusal retained and is absorbed. It arms no second deadline and emits nothing; the original deadline stands. An empty effect set."
+    },
+    {
+      "id": "inbound_qos2.release_pending.committed.detached",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "committed"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "terminal_answer": [
+          "awaited"
+        ],
+        "session_connection": [
+          "detached"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "Absent",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "release",
+      "requirements": [
+        "ARC-011",
+        "ACK-001"
+      ],
+      "witnesses": [
+        "P1-02"
+      ],
+      "mutations": [
+        "MU-01"
+      ],
+      "justification": "ADR 0001: PUBCOMP goes to the connection current when the release completes, and the commit is reconciled when there is none. The exchange ends with nothing emitted; a client that resumes and sends its PUBREL again is answered PUBCOMP with Packet Identifier not found (inbound_qos2.absent.pubrel.not_found). The step takes no place of the box (record 0078)."
     },
     {
       "id": "inbound_qos2.release_pending.admission_result.repeat",

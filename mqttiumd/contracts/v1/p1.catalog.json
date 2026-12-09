@@ -127,6 +127,19 @@
           "meaning": "The release the slot holds already received a fenced refusal, which armed the deadline of its reissue: until that deadline prepares it again under a new operation, the slot retains the refusal, and a further result of the operation is judged as a late answer of a finished one. A repeated refusal, whatever its reason, or a late unknown answer is absorbed and arms nothing; the original deadline stands. A commit contradicts the refusal (record 0013, line 4, as amended; record 0074, as amended)."
         }
       ]
+    },
+    {
+      "name": "session_connection",
+      "values": [
+        {
+          "value": "attached",
+          "meaning": "The session of the exchange has a current connection when the result arrives: an answer the result makes eligible leaves on it, or is held there for reception order (ADR 0001; record 0050)."
+        },
+        {
+          "value": "detached",
+          "meaning": "The session of the exchange has no current connection when the result arrives: the result is reconciled in the state of the exchange all the same, no answer is emitted and none is held, and no held answer of another exchange is released; the step takes no place of the effect box (ADR 0001; record 0078)."
+        }
+      ]
     }
   ],
   "event_classes": [
@@ -153,7 +166,8 @@
         "outcome",
         "correlation",
         "history",
-        "effect_capacity"
+        "effect_capacity",
+        "session_connection"
       ]
     },
     {
@@ -166,7 +180,8 @@
         "history",
         "effect_capacity",
         "refusal",
-        "terminal_answer"
+        "terminal_answer",
+        "session_connection"
       ]
     },
     {
