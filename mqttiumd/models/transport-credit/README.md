@@ -282,6 +282,10 @@ end of a task, each a deterministic test that fails on the released code:
 | `CoordOnlyCutoff` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`, `a_shard_pubrel_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |
 | `UnlatchedRefusalObservedAt` | `a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush` (`runtime_tests/input_end_flush.rs`) |
 | `TimeoutOverwritesCause` | `a_write_timeout_during_the_flush_keeps_the_latched_close_code` (`runtime_tests/input_end_flush.rs`) |
+| `SingleFrameFailedAtDeadline` | `a_single_frame_whose_last_byte_meets_its_deadline_is_reported_complete` (`net.rs`): `write_attempt` with a socket stand-in, then `Task::finish` |
+| `EndFactsAfterDrain` | `a_refusal_written_before_its_flush_is_armed_keeps_the_ends_close_code` (`runtime_tests/input_end_flush.rs`): the transport writes the refusal before the flush is armed (`Connection::write_before_arm`, tests) |
+| `CloseWaitsForPublicationsOnly` | `a_pubrel_written_before_the_close_is_complete_at_its_owner` (`runtime_tests/input_end_flush.rs`): the PUBREL's receipt held by the task (`Connection::pause_wire_progress`) across the close |
+| `ReplyClockAtNextVisit` | `a_takeovers_session_clock_is_the_decision_not_the_incumbents_next_visit` (`runtime_tests/input_end_flush.rs`), with a fake session clock |
 
 ## Trace check
 
@@ -416,7 +420,7 @@ the runtime's frame table and close.
 | `CoreInputEndLatch` | `Runtime::on_input_ended` after `drain_inputs`: `Runtime::begin_closing_flush`, unless the retirement began | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |
 | `CoreFlushComplete` | `Connection::flush_complete` against `PeerCold::flush_target` in `connections_at`, then `Runtime::close` under the latched facts; the task's `ConnCore::advance_published_seq` wakes the core | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`, `a_shard_pubrel_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |
 | `ClockAdvances` | The session clock moves | `a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush` (`runtime_tests/input_end_flush.rs`), with a fake clock |
-| `CoreFlushFallback` | `CLOSE_FLUSH_FALLBACK` in `peer_deadline_check`, from `CloseFacts::decided` | No deterministic replay: the fallback is a wait of two seconds |
+| `CoreFlushFallback` | `CLOSE_FLUSH_FALLBACK` in `peer_deadline_check`, from `CloseFacts::decided` | `a_closing_flush_falls_back_two_seconds_after_its_decision` (`runtime_tests/input_end_flush.rs`), on the frozen clock of the core's thread: not at two seconds, one nanosecond after |
 | `TaskTake` | `ConnCore::pop_outgoing_batch`, behind `has_stalled_reports` in `output_turn` and behind the same test in `next_write` of the TLS task | `a_turn_offers_its_receipts_together_and_takes_no_frame_while_one_is_refused` (`net.rs`): a write of two frames, two single writes, then no frame while their receipts are refused |
 | `TaskNotStarted` | `WriteFailure::NotStarted` in `output_turn`; `next_write` and `output_turn` of the TLS task | `expired_queued_publication_is_disposed_without_closing_the_transport` (`net.rs`) |
 | `TaskStart` | The `started` callback of `write_attempt`; `output_turn` of the TLS task at its first ciphertext bytes | `a_started_receipt_and_peer_ack_precede_the_local_completion_receipt` (`net.rs`) |

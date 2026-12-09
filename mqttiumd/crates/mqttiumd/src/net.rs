@@ -1087,6 +1087,10 @@ pub(super) struct ConnCore {
     input_held: AtomicBool,
     #[cfg(test)]
     progress_waiting: AtomicBool,
+    /// A test has a closing flush armed only once the task wrote every
+    /// frame admitted before it (`Connection::write_before_arm`).
+    #[cfg(test)]
+    written_before_arm: AtomicBool,
     /// `recv` calls on the socket, counted for the tests of the read turn.
     #[cfg(test)]
     socket_reads: AtomicUsize,
@@ -1547,6 +1551,8 @@ impl ConnCore {
             input_held: AtomicBool::new(false),
             #[cfg(test)]
             progress_waiting: AtomicBool::new(false),
+            #[cfg(test)]
+            written_before_arm: AtomicBool::new(false),
             #[cfg(test)]
             socket_reads: AtomicUsize::new(0),
             #[cfg(test)]
@@ -2325,6 +2331,8 @@ impl ConnCore {
     /// or this load sees the watermark at the target. `(target, watermark)`;
     /// a poisoned lane gives `(0, 0)`, a flush done at once.
     pub(super) fn arm_flush(&self) -> (u64, u64) {
+        #[cfg(test)]
+        self.await_written_before_arm();
         let target = match self.outgoing.lock() {
             Ok(state) => {
                 self.mark_closing();
@@ -2340,6 +2348,25 @@ impl ConnCore {
         }
         self.flush_target.store(target, Ordering::SeqCst);
         (target, self.published_seq.load(Ordering::SeqCst))
+    }
+
+    /// A test's schedule (`Connection::write_before_arm`): the task writes
+    /// every frame admitted so far, and publishes its watermark, before the
+    /// flush is armed. Bounded by five seconds.
+    #[cfg(test)]
+    fn await_written_before_arm(&self) {
+        if !self.written_before_arm.load(Ordering::Acquire) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let admitted = self.outgoing.lock().map_or(0, |state| state.admitted);
+            if self.published_seq.load(Ordering::SeqCst) >= admitted || Instant::now() >= deadline
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The task's one write of the watermark, at the end of an output turn
@@ -4164,6 +4191,13 @@ impl Connection {
     /// frame admitted so far, and the watermark read after it is armed.
     pub fn arm_flush(&self) -> (u64, u64) {
         self.core.arm_flush()
+    }
+
+    /// A test's schedule: a closing flush of this transport is armed only
+    /// once its task wrote every frame admitted before it.
+    #[cfg(test)]
+    pub fn write_before_arm(&self, first: bool) {
+        self.core.written_before_arm.store(first, Ordering::Release);
     }
 
     /// Whether every frame up to `target` finished on the wire and its
@@ -8328,6 +8362,60 @@ mod tests {
                 })
                 .collect();
             assert_eq!(retired, [correlation(1), correlation(2)]);
+            return;
+        }
+        panic!("no attempt wrote before its budget ran out");
+    }
+
+    /// The same deadline for a single tracked frame: the socket takes its
+    /// last byte, the check after the write ends the task with
+    /// `write_timeout`, and the peer has the whole frame. `Task::finish`
+    /// reports it Complete to its owner, not Failed.
+    #[test]
+    fn a_single_frame_whose_last_byte_meets_its_deadline_is_reported_complete() {
+        let clock = SystemClock::new().unwrap();
+        let cancelled = AtomicBool::new(false);
+        for _ in 0..1000 {
+            let mut active = Active::new(Write {
+                correlation: correlation(1),
+                bytes: FrameBytes::from(vec![0x62, 2, 0, 1]),
+                payload: None,
+                expiry: None,
+                report: WriteReport::Complete,
+            });
+            // The first byte left in an earlier turn.
+            active.offset = 1;
+            active.deadline = Instant::now() + Duration::from_millis(1);
+            let mut taken = 0usize;
+            let mut write = |head: &[u8], tail: &[u8], budget: Duration| {
+                let called = Instant::now();
+                while called.elapsed() < budget {
+                    std::hint::spin_loop();
+                }
+                taken = head.len() + tail.len();
+                Ok(taken)
+            };
+            let result = write_attempt(&mut active, &cancelled, &clock, &mut write, &mut || true);
+            if taken == 0 {
+                assert_eq!(result, Err(WriteFailure::Failed("write_timeout")));
+                continue;
+            }
+            assert_eq!(taken, 3);
+            assert_eq!(result, Err(WriteFailure::Failed("write_timeout")));
+            assert_eq!(active.offset, active.frame.total_len());
+            let (connection, _peer) = manual_pair();
+            let mut task = manual_task(&connection);
+            task.active = Some(Box::new(active));
+            Box::new(task).finish("write_timeout");
+            let mut written = Vec::new();
+            connection.drain_written(&mut written, 8);
+            assert!(
+                matches!(
+                    written.as_slice(),
+                    [Written::Complete { correlation: done, bytes: 4 }] if *done == correlation(1)
+                ),
+                "the frame the peer received whole: {written:?}"
+            );
             return;
         }
         panic!("no attempt wrote before its budget ran out");
