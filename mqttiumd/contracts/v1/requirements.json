@@ -377,7 +377,7 @@
     {
       "decision": "0078",
       "path": "docs/decisions/0078-inbound-registry-checked-fidelity.md",
-      "sha256": "8ec0577d8350a54584961266c72d367a29b0524040a4c466eef8c8ef38556029"
+      "sha256": "7484c13529e2e61f418a18b94d93605b50a8c8165b69358d40f2e790074bbca6"
     }
   ],
   "entries": [

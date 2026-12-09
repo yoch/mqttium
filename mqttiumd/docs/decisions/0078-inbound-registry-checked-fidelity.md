@@ -4,9 +4,11 @@ Status: **Accepted** (8 December 2026, by the project owner). Amends revision 1
 of the contracts in place, by one named amendment of the transition registry
 P1 ([ADR 0004](0004-contract-revision-status.md)), for the machine
 `inbound_qos2` only. Applies to `contracts/v1` (`p1.catalog.json`,
-`p1.transitions.json`), `contracts/README.md` and the registry checker of
-`mqttiumd-lab`. The owner of the core (`mqttiumd-core`) is unchanged: one
-data-only field is added to a hidden probe the checker reads.
+`p1.transitions.json`), the catalogue schema
+(`contracts/schema/v1/catalogs.schema.json`), `contracts/README.md` and the
+registry checker of `mqttiumd-lab`. The owner of the core
+(`mqttiumd-core`) is unchanged: one data-only field is added to a hidden
+probe the checker reads.
 
 ## Context
 
@@ -62,6 +64,12 @@ AdmissionPending, but the close it plans ends the connection that carried
 the held answer: the acceptance is then taken as sent (AwaitPubrel), the
 refusal ends the exchange (Absent), as at any close of that connection
 (record 0050).
+
+ReleaseResult now has nine guard dimensions, one more than the catalogue
+schema allowed an event class (`contracts/schema/v1/catalogs.schema.json`).
+The bound becomes twelve: twelve two-valued dimensions are the 4 096 points
+a cell may have, and the coverage budget, computed before any point exists,
+still refuses a wider cell.
 
 The machine `inbound_qos2` has seven state classes (Absent, AdmissionPending,
 AnswerHeldAccept, AnswerHeldRefusal, AnswerHeldResent, AwaitPubrel,
