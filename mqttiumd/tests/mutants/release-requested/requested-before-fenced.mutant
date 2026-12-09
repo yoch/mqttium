@@ -1,0 +1,16 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -4168,6 +4168,13 @@ impl Owner {
+     ) -> Result<Change, Stop> {
+         if self.release_continuation == Some(continuation) {
+             let control = self.receipts.control_available();
++            // MUTANT requested-before-fenced: a requested release is
++            // served before a known fenced release awaiting its retry.
++            if let Some(slot) = self.requested_release() {
++                let change = self.plan_release(slot, None, draft)?;
++                self.plan_held_release(self.slots[slot].session, None, draft)?;
++                return Ok(change);
++            }
+             if control
+                 && let Some((slot, refused)) =
+                     self.release_retry_slots.first().copied().and_then(|slot| {

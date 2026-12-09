@@ -1,0 +1,15 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -4770,9 +4770,9 @@ impl Owner {
+         }
+         let contradiction = Stop::Fatal(CoreFault::ContradictoryOutcome { operation });
+         let event = CommandEvent::StoreResult(OutcomeClass::of(&outcome));
+-        if known.phase.on(event) == Verdict::Fault {
+-            return Err(contradiction);
+-        }
++        // MUTANT history-not-judged: a late result of another terminal
++        // class than its operation's retained history is absorbed.
++        let _ = event;
+         if let StoreOutcome::Committed(facts) = outcome
+             && !known.facts_match(facts)
+         {
