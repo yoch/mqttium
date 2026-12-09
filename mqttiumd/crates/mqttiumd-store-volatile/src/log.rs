@@ -265,8 +265,12 @@ const WAL_FLAG_KEYED_FOOTERS: u16 = 0x0001;
 /// that predates it refuses a v2 header whose flags are not exactly
 /// `WAL_FLAG_KEYED_FOOTERS` (`OpenError::UnsupportedLogFormat`) before it
 /// compares revisions, so it can neither discard nor append to a sealed
-/// segment, whose successor it would not read.
-const WAL_FLAG_SEALED: u16 = 0x0002;
+/// segment, whose successor it would not read. Two bits, so that the
+/// sealed flags (`0x0007`) are two bits away from the unsealed ones
+/// (`0x0001`): no single flipped bit of a sealed header gives the one value
+/// the older binary accepts. `0x0003`, the one-bit form of the seal, was
+/// never released and is refused.
+const WAL_FLAG_SEALED: u16 = 0x0006;
 const FOOTER_KEY_LEN: usize = 16;
 const FRAME_HEADER_LEN: u64 = 4;
 const FRAME_FOOTER_MAGIC: &[u8; 4] = b"MLGE";
@@ -639,13 +643,11 @@ fn encode_wal_header(
 ///
 /// The check is accepted when it matches the header as written or the
 /// header with the other of the two legal flags values (`0x0001`,
-/// `0x0003`): the seal changes the flags in place and nothing else, and a
+/// `0x0007`): the seal changes the flags in place and nothing else, and a
 /// check that covers only one of the two values must not hide the frames
 /// of a segment whose seal a power loss interrupted. The flags byte as
-/// written says whether the segment is sealed. A flipped seal bit is not
-/// detected by the check, and need not be: a sealed `.mlog` alone is read
-/// as any log, and an unsealed `.mlog` beside `.mlog.next`, or a sealed
-/// `.mlog.next`, is refused.
+/// written says whether the segment is sealed. The two values are two bits
+/// apart: a single flipped bit of the flags gives neither, and is refused.
 fn decode_wal_header_v2(
     prefix: &[u8; WAL_HEADER_V1_LEN as usize],
     rest: &[u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize],
@@ -731,7 +733,7 @@ fn read_v2_header(file: &mut File, file_len: u64) -> Result<SegmentHeader, OpenE
 
 /// Sets the sealed flag in the header of the segment `file`, in place, and
 /// syncs it. It writes one byte, the low byte of the flags (`0x01` to
-/// `0x03`), and leaves the check as it was, computed with the flags before
+/// `0x07`), and leaves the check as it was, computed with the flags before
 /// the seal: a write no medium can tear, so after a power loss the header
 /// is either the one before or the sealed one, and the reader accepts both
 /// (`decode_wal_header_v2`). Nothing else of the segment changes.
@@ -3373,12 +3375,13 @@ mod tests {
     /// header with either legal flags value, and then as the flags byte
     /// says; anything else is refused. An older binary refuses every mix
     /// but the header before the seal. No other damage is masked: a single
-    /// bit flipped anywhere else in either header is refused.
+    /// bit flipped anywhere in either header, the flags included, is
+    /// refused.
     #[test]
     fn every_torn_mix_of_the_seal_reads_as_a_header_or_is_refused() {
         let unsealed = encode_wal_header(StoreIncarnation::new(7), 41, &[0x5c; 16]);
         let mut whole = unsealed;
-        whole[7] = 0x03;
+        whole[7] = 0x07;
         let check = crc32c(&whole[..40]);
         whole[40..44].copy_from_slice(&check.to_be_bytes());
         let differing: Vec<usize> = (0..44).filter(|&i| unsealed[i] != whole[i]).collect();
@@ -3392,7 +3395,7 @@ mod tests {
                 }
             }
             let check_of_either = mix[40..44] == unsealed[40..44] || mix[40..44] == whole[40..44];
-            let sealed_flag = mix[7] == 0x03;
+            let sealed_flag = mix[7] == 0x07;
             match reads(&mix) {
                 Ok(sealed) => {
                     assert!(check_of_either, "{mix:02x?}");
@@ -3417,16 +3420,14 @@ mod tests {
         );
 
         let mut one_byte = unsealed;
-        one_byte[7] = 0x03;
+        one_byte[7] = 0x07;
         for base in [unsealed, whole, one_byte] {
             for at in 0..44 {
                 for bit in 0..8 {
                     let mut damaged = base;
                     damaged[at] ^= 1 << bit;
-                    let toggles_the_seal = at == 7 && bit == 1;
-                    assert_eq!(
-                        reads(&damaged).is_ok(),
-                        toggles_the_seal,
+                    assert!(
+                        reads(&damaged).is_err(),
                         "byte {at} bit {bit} of {base:02x?}"
                     );
                 }
