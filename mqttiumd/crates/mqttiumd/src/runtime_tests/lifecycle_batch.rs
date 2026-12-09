@@ -123,3 +123,89 @@ fn a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains
         println!("group sizes: first {first_group}, while a PUBLISH was held {held_group}");
     });
 }
+
+/// `progress-batched-will-starved` and `progress-batched-rule-without-will-connect`:
+/// a client with a Will loses its transport as a mass expiry starts and
+/// reconnects. Its Will is stored pending, and the store refuses its open
+/// while the Will is present: the CONNECT waits for the read of the Will
+/// inventory, which needs an empty lifecycle. While it waits nothing joins
+/// the lifecycle, which drains, and the read is asked for at once: the
+/// reconnect is answered while expiries remain, not after the whole wave
+/// (nor closed by its CONNECT deadline).
+#[test]
+fn a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
+        let (holder, mut first) = peer(runtime);
+        runtime
+            .connect(
+                holder,
+                will_connect(b"will-holder", SessionExpiry::After(600)),
+            )
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut first).0, 0x20);
+        queue_due_expiries(runtime, &clock, 4 * places);
+        let due_left = |r: &Runtime<'_>| {
+            r.sessions
+                .keys()
+                .filter(|id| id.as_slice().starts_with(b"due-"))
+                .count()
+        };
+        // The transport is lost as the wave starts: its end joins the
+        // expiries and stores the Will pending.
+        runtime.close(holder, "test_lost").unwrap();
+        drop(first);
+        runtime.drain_inputs().unwrap();
+        assert!(
+            runtime.owner.lifecycle_count() > 1,
+            "the expiries are not batched"
+        );
+        until(runtime, |r| {
+            r.sessions
+                .get(b"will-holder".as_slice())
+                .is_some_and(|session| r.owner.connection_of(session.id).is_none())
+                && r.owner.will_discovery_owed()
+        });
+        assert!(
+            due_left(runtime) > 0,
+            "the wave ended before the Will was stored"
+        );
+        let (reconnect, mut client) = peer(runtime);
+        runtime
+            .connect(reconnect, connect_packet_expiring(b"will-holder", 600))
+            .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.will_connects.contains_key(&reconnect) && Instant::now() < deadline {
+            pump(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !runtime.will_connects.contains_key(&reconnect),
+            "the reconnect still waits for its Will"
+        );
+        let left = due_left(runtime);
+        assert!(
+            runtime.peers.contains_key(&reconnect),
+            "the reconnect was closed while it waited for its Will"
+        );
+        // Its Will was published and its open admitted while expiries
+        // remain: the lifecycle drained for it.
+        assert!(left > 0, "the reconnect waited for the whole expiry");
+        assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+        until(runtime, |r| {
+            r.expiry_inputs.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && !r.owner.session_status().lifecycle_pending
+        });
+        assert_eq!(due_left(runtime), 0);
+        println!("due sessions left when the reconnect's Will check passed: {left}");
+    });
+}
+
+fn connect_packet_expiring(client: &[u8], seconds: u32) -> codec::Connect {
+    let mut connect = connect_packet(client);
+    connect.expiry = SessionExpiry::After(seconds);
+    connect
+}
