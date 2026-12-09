@@ -350,6 +350,9 @@
         ],
         "effect_capacity": [
           "sufficient"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "TRANSITION",
@@ -392,6 +395,9 @@
         ],
         "effect_capacity": [
           "insufficient"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "DEFER",
@@ -2312,6 +2318,9 @@
         ],
         "refusal": [
           "fenced"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "TRANSITION",
@@ -2339,7 +2348,7 @@
         "MU-08",
         "MU-01"
       ],
-      "justification": "DEM-009: after a certain refusal a new preparation gets another OperationId and keeps the logical request. Only a fence placed by a resolution of the owner before the command arrived can be overcome so (record 0013, line 4, as amended on 5 December 2026; record 0071, section 4): the fence ended the operation, not the release. The result arms a deadline one resolution delay ahead and persists nothing; that deadline prepares the release again, as often as it is fenced, without spinning. The exchange is still durably open, the client is owed a PUBCOMP only after a commit, and on a live connection it will not send PUBREL again."
+      "justification": "DEM-009: after a certain refusal a new preparation gets another OperationId and keeps the logical request. Only a fence placed by a resolution of the owner before the command arrived can be overcome so (record 0013, line 4, as amended on 5 December 2026; record 0071, section 4): the fence ended the operation, not the release. The result arms a deadline one resolution delay ahead and persists nothing; that deadline prepares the release again, as often as it is fenced, without spinning. The exchange is still durably open, the client is owed a PUBCOMP only after a commit, and on a live connection it will not send PUBREL again. This is the first terminal answer of the release (terminal_answer: awaited); a further refusal of the same operation is absorbed (inbound_qos2.release_pending.release_result.retained)."
     },
     {
       "id": "inbound_qos2.release_pending.rejected.defer",
@@ -2364,6 +2373,9 @@
         ],
         "refusal": [
           "fenced"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "DEFER",
@@ -2405,6 +2417,9 @@
         ],
         "refusal": [
           "definitive"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "FAULT",
@@ -2445,6 +2460,9 @@
         ],
         "history": [
           "consistent"
+        ],
+        "terminal_answer": [
+          "awaited"
         ]
       },
       "disposition": "TRANSITION",
@@ -2510,7 +2528,7 @@
         "P1-02"
       ],
       "mutations": [],
-      "justification": "S0 retires no identity space: collection is outside the profile, and the closing of an epoch at restart answers RejectedCertain. RetiredOutcomeUnavailable cannot be reported for an operation the slot still waits for."
+      "justification": "S0 retires no identity space: collection is outside the profile, and the closing of an epoch at restart answers RejectedCertain. RetiredOutcomeUnavailable cannot be reported for an operation the slot still waits for. This holds under S0 only, and the row is no product evidence beyond it (record 0074, as amended 8 December 2026): a product that collects receipts marks the operation consumed at its first fenced refusal, and a late RetiredOutcomeUnavailable after a collection, for a release that retains that refusal, is absorbed as inbound_qos2.release_pending.release_result.retained absorbs a repeated refusal; the original deadline stands."
     },
     {
       "id": "inbound_qos2.release_pending.release_result.stale",
@@ -2621,6 +2639,102 @@
         "MU-04"
       ],
       "justification": "Record 0074, as amended (ADR 0001): a release result that answers no effect the owner retains for the operation it names is absorbed, whatever it reports. An answer to a resolution of the release the exchange waits for that the owner no longer retains changes nothing: the next resolution answers again."
+    },
+    {
+      "id": "inbound_qos2.release_pending.committed.retained",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "committed"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "terminal_answer": [
+          "retained"
+        ]
+      },
+      "disposition": "UNREACHABLE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-11"
+      ],
+      "mutations": [],
+      "justification": "By the guard history: a commit of an operation whose retained terminal history is a certain refusal is another terminal class, a contradiction, never consistent. The owner faults on it (inbound_qos2.release_pending.release_result.contradiction)."
+    },
+    {
+      "id": "inbound_qos2.release_pending.release_result.retained",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "rejected_certain",
+          "unknown"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "terminal_answer": [
+          "retained"
+        ]
+      },
+      "disposition": "IGNORE_STALE",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-009",
+        "DEM-010",
+        "ACK-001"
+      ],
+      "witnesses": [
+        "P1-11"
+      ],
+      "mutations": [
+        "MU-08"
+      ],
+      "justification": "Record 0013, line 4, as amended; record 0074, as amended: the release already received its fenced refusal, which armed the deadline of its reissue (inbound_qos2.release_pending.rejected.prepare_again). Until that deadline prepares it again, the operation is finished: a repeated refusal, whatever its reason, or a late unknown answer agrees with the refusal retained and is absorbed. It arms no second deadline and emits nothing; the original deadline stands. An empty effect set."
     },
     {
       "id": "inbound_qos2.release_pending.admission_result.repeat",

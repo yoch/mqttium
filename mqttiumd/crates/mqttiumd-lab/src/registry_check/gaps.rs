@@ -353,24 +353,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         depth: 0,
     },
     KnownGap {
-        rule: "inbound_qos2.release_pending.rejected.defer",
-        kind: Kind::Disposition,
-        cause: Cause::KeptFencedRelease,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.rejected.definitive.stop",
-        kind: Kind::Disposition,
-        cause: Cause::KeptFencedRelease,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.rejected.prepare_again",
-        kind: Kind::RequiredEffectMissing,
-        cause: Cause::KeptFencedRelease,
-        depth: 0,
-    },
-    KnownGap {
         rule: "inbound_qos2.release_pending.unknown.keep",
         kind: Kind::Disposition,
         cause: Cause::UnknownArmsDeadline,
