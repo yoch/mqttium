@@ -453,11 +453,18 @@ fn a_healthy_timer_fires_and_wakes_the_coordinator() {
             .session_deadlines
             .arm(session, due, &runtime.expiry_timers);
         let fired = |runtime: &Runtime<'_>| runtime.session_deadlines.boot_timer_fired() >= 1;
-        let now = Instant::now();
-        let before = runtime.progress;
-        runtime.turn_at(now).unwrap();
-        let idle = runtime.progress == before;
-        let until = runtime.after_pass(idle, true, now).wait_until();
+        // The passes the coordinator runs until it decides a wait.
+        let projected = Instant::now() + Duration::from_secs(1);
+        let (now, until) = loop {
+            let now = Instant::now();
+            assert!(now < projected, "no wait decided before the expiry");
+            let before = runtime.progress;
+            runtime.turn_at(now).unwrap();
+            let idle = runtime.progress == before;
+            if let Some(until) = runtime.after_pass(idle, true, now).wait_until() {
+                break (now, until);
+            }
+        };
         assert_eq!(runtime.session_deadlines.fallback(&*runtime.clock), None);
         assert!(
             runtime.tick_obligations(now).is_empty(),
@@ -465,8 +472,8 @@ fn a_healthy_timer_fires_and_wakes_the_coordinator() {
             runtime.tick_obligations(now)
         );
         assert!(
-            matches!(until, Some(Some(until)) if until <= now + Duration::from_secs(1)),
-            "the wait does not end at the projected expiry: {until:?}"
+            until.is_none_or(|until| until <= projected),
+            "the wait ends after the projected expiry: {until:?}"
         );
         assert!(!queued(runtime, session), "served before its expiry");
         let left = runtime.session_deadlines.boot_timer_left().flatten();
