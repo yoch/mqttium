@@ -30,6 +30,7 @@ or a reception stays bound to the digest it names.
 | 9 December 2026 | Record 0078: one named amendment of P1 for `inbound_qos2` (guards `correlation`, `history`, `terminal_answer`, `session_connection`, `deadline`, `admission_limits`, `answer_order`, the bystander clause of `effect_capacity`, three held state classes; the catalogue schema admits twelve guard dimensions per event class), applied by a series of commits integrated as a whole, and the requirement register regenerated with record 0078; one row for the series | `49f7f01f79f058a70b384bb8475616e39d7aba4ef001e868ade45ddd5061b9f3` | `94b81409b653d284ec16606e37d3ebebfd3b8b99a4891ee36aa18ba4fd0b5e60` |
 | 9 December 2026 | Record 0069 accepted with its section 3 (lifecycle operations of disjoint sessions share the live flights, with the drain barrier and the places kept for opens) and record 0030 amended (per-session serialisation, bounded batches of expiries); the requirement register regenerated | `94b81409b653d284ec16606e37d3ebebfd3b8b99a4891ee36aa18ba4fd0b5e60` | `c4f0cfce932d227c0e00a459be7c8791cdbf399b4c06c7ea2494f5c6547686e7` |
 | 9 December 2026 | Record 0069 amended (the drain barrier also raised while a CONNECT waits for its own pending Will, the Will read going first; the Will page's guarantee between two answers stated as the store's per-target check; the cost figures stated for a wave without route admissions) and record 0030 amended (a fresh CONNECT on a full store is refused at once only on an idle lifecycle); the requirement register regenerated | `c4f0cfce932d227c0e00a459be7c8791cdbf399b4c06c7ea2494f5c6547686e7` | `6cce22272812edc5be619c36ab5c4e3ba3e5a193534a36fa3982c1aa4e452e97` |
+| 9 December 2026 | Record 0074 (a PUBREL short of capacity consumed into a requested release, with its amendments of 7 and 8 December 2026) ported after record 0078, the two amendments one registry: guard dimensions `publish_gate` (PublishQos2, before every other) and `selection`; state class ReleaseRequested and event class ReleaseWake of `inbound_qos2`, with a `.publish.held` and an unreachable `.publish.collision` row in each state and a `.wake.unreachable` row in each state but ReleaseRequested; machine `release_continuation` (event classes ReleaseWakeAsked, now with `effect_capacity` and a row `.idle.asked.draw_defer`, and ReleaseContinuation); `.await_pubrel.pubrel.defer` and `.answer_held_resent.pubrel.defer` replaced by `.pubrel.request`; the meaning of `effect_capacity: sufficient` as record 0074 words it; the requirement register regenerated with record 0074 | `6cce22272812edc5be619c36ab5c4e3ba3e5a193534a36fa3982c1aa4e452e97` | `2a2317af03a638e656cbe441cc5cface504f4fc6c4d7d078080337bc95dc71a5` |
 
 Earlier digests are named by the reports and journals of the receptions that
 used them (`docs/reports/`, `docs/reception/`).
@@ -407,6 +408,15 @@ rules on one point are an overlap: there is no implicit priority. No rule on
 a point is a hole: an error in a `complete` registry, a listed note in a
 `seed` one. A seed registry cannot support a PASS.
 
+A rule describes the effects the step emits for the exchange its event
+addresses. An answer held for the reception order of its connection
+(record 0050) is not an effect of the step that holds it; the held answer
+of another exchange that a step releases beside its own effects belongs to
+that exchange, though the step needs room for it (guard dimensions
+`answer_order` and `effect_capacity` of the catalogue). Coverage is
+structural: that one rule covers a point does not establish that the owner
+behaves as the rule says from every pre-state that maps to that point.
+
 Coverage is a product of dimensions, so it is sized before it is
 enumerated. A cell may have at most 4 096 guard points and a registry
 262 144 over all its cells; the sizes are computed with checked arithmetic
@@ -439,13 +449,17 @@ while all of these hold:
   and that predicted held answer only, and each probe runs one place short
   of it and with exactly enough.
 
-The perimeter is stage 1: the events PublishQos2, Pubrel, AdmissionResult
-and ReleaseResult in the seven states of the machine. The deadlines of an
-operation and the reissue of a fenced release as events of the registry,
-SUBSCRIBE and UNSUBSCRIBE and what they hold back, the release continuation
-and requested releases of record 0074, the end of a session, a store that
-collects receipts or retires identities, and the machine `command` are not
-checked yet.
+The perimeter is stage 1: the events PublishQos2, Pubrel, AdmissionResult,
+ReleaseResult and ReleaseWake in the eight states of the machine, and the
+machine `release_continuation` of record 0074 beside it (the wake asked
+while one is owed, and the steps of the continuation), checked by the same
+rule. The deadlines of an operation and the reissue of a fenced release as
+events of the registry, SUBSCRIBE and UNSUBSCRIBE and what they hold back
+(the guard `publish_gate` is derived, but only its value `open` is
+reached), a wake asked while none is owed, a fenced retry or control work
+selected by the continuation, the end of a session, a store that collects
+receipts, retires identities or bounds the room for its answers, and the
+machine `command` are not checked yet.
 
 ### Results
 

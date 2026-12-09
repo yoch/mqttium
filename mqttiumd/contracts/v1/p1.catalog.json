@@ -68,11 +68,28 @@
       "values": [
         {
           "value": "sufficient",
-          "meaning": "The effect box and the result reserve can hold what the transition publishes, and the box can also hold the held answer of another exchange that the step releases beside its own effects (record 0050; record 0074, as amended)."
+          "meaning": "Everything the transition consumes is available: the effect box can hold what it publishes and still keep the two places receipt maintenance keeps when receipts are collected, a reservation of the box is available, the result reserve has room for the answers of the commands it submits, and a receipt can be taken for each of them, and the box can also hold the held answer of another exchange that the step releases beside its own effects (record 0050; record 0074, as amended)."
         },
         {
           "value": "insufficient",
-          "meaning": "At least one needed slot is missing."
+          "meaning": "At least one of these is temporarily missing. A permanent refusal is not a lack: a plan the box, less the places receipt maintenance keeps, can never hold, or a reservation refused for good, is a refusal of the step. A refused work grant precedes every rule. What holds every PUBLISH back is not a capacity: it is the guard publish_gate, which precedes this one."
+        }
+      ]
+    },
+    {
+      "name": "publish_gate",
+      "values": [
+        {
+          "value": "collision",
+          "meaning": "The PUBLISH carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE that waits for its store result on the same connection: the identifier is in use, and the connection is closed for the protocol error before the guard held and the slot of the identifier are examined; the close takes a place of the box, and without one the PUBLISH is handed back intact until one is returned (guard effect_capacity). It takes precedence over every other guard of a PUBLISH (record 0074, as amended). Only an Absent slot meets it: a SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending no PUBLISH of its identifier on its connection creates an exchange."
+        },
+        {
+          "value": "held",
+          "meaning": "No identifier collision, and a pending control result (a SUBSCRIBE or UNSUBSCRIBE that waits for its store result) or a lifecycle transition under way holds every PUBLISH back: before the slot of its identifier is examined, the PUBLISH is handed back intact and waits for the result to be delivered. It takes precedence over every other guard of a PUBLISH but the identifier collision, in every state (record 0074, as amended)."
+        },
+        {
+          "value": "open",
+          "meaning": "No identifier collision, no control result pending and no lifecycle transition under way: the PUBLISH reaches the slot of its identifier, where the other guards of the event decide."
         }
       ]
     },
@@ -183,6 +200,27 @@
           "meaning": "The publication can never be admitted as presented: the topic, the payload or the targets exceed the recovered limits, the payload exceeds the whole account, or the session is at its QoS 2 exchange bound and every one of them awaits the client's PUBREL. The connection is closed for CapacityExceeded, which takes a place of the effect box (record 0061; V3-007)."
         }
       ]
+    },
+    {
+      "name": "selection",
+      "values": [
+        {
+          "value": "fenced_retry",
+          "meaning": "A known fenced release awaits its fresh preparation and a control receipt is available. It takes precedence over every requested release."
+        },
+        {
+          "value": "requested",
+          "meaning": "No fenced retry is eligible and at least one exchange is in ReleaseRequested: the continuation selects the first one after the last one it served, in turn."
+        },
+        {
+          "value": "other_control",
+          "meaning": "No deferred release is eligible, a control receipt is available and control work of outbound deliveries is pending: the same continuation serves it, outside this registry."
+        },
+        {
+          "value": "none",
+          "meaning": "Nothing the continuation serves is eligible: every requested release ended with its session or was served, and no fenced retry or control work is eligible."
+        }
+      ]
     }
   ],
   "event_classes": [
@@ -190,6 +228,7 @@
       "name": "PublishQos2",
       "meaning": "A validated QoS 2 PUBLISH carrying the Packet Identifier of the slot.",
       "guard_dimensions": [
+        "publish_gate",
         "connection",
         "effect_capacity",
         "answer_order",
@@ -230,6 +269,29 @@
         "terminal_answer",
         "session_connection",
         "deadline"
+      ]
+    },
+    {
+      "name": "ReleaseWake",
+      "meaning": "The attempt the shared release continuation (machine release_continuation) makes for the one exchange it selected when it was stepped, an exchange in ReleaseRequested: its release is submitted, or the whole continuation is handed back. The attempt touches no other exchange (record 0074, as amended).",
+      "guard_dimensions": [
+        "effect_capacity"
+      ]
+    },
+    {
+      "name": "ReleaseWakeAsked",
+      "meaning": "The adapter asks the owner for the wake of its deferred releases (MaintainReceipts), once the room, the effect slots or the receipts they lacked may be back.",
+      "guard_dimensions": [
+        "selection",
+        "effect_capacity"
+      ]
+    },
+    {
+      "name": "ReleaseContinuation",
+      "meaning": "The one continuation the owner drew for its deferred releases is stepped. It is addressed to no exchange: it selects what it serves when it is stepped (record 0074, as amended).",
+      "guard_dimensions": [
+        "selection",
+        "effect_capacity"
       ]
     },
     {
@@ -284,13 +346,26 @@
         "AnswerHeldRefusal",
         "AnswerHeldResent",
         "AwaitPubrel",
+        "ReleaseRequested",
         "ReleasePending"
       ],
       "event_classes": [
         "PublishQos2",
         "Pubrel",
         "AdmissionResult",
-        "ReleaseResult"
+        "ReleaseResult",
+        "ReleaseWake"
+      ]
+    },
+    {
+      "name": "release_continuation",
+      "state_classes": [
+        "WakeIdle",
+        "WakeOutstanding"
+      ],
+      "event_classes": [
+        "ReleaseWakeAsked",
+        "ReleaseContinuation"
       ]
     },
     {
