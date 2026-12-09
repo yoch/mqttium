@@ -9,6 +9,12 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
+/// The connections of these cases are accepted at the product's instant:
+/// the CONNECT deadline they meet is the product's own.
+fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
+    super::accepted_peer(runtime)
+}
+
 /// The 20 ms tick removed and the message-expiry sweeps skipped while the
 /// store holds no expiring message, for this thread until dropped.
 pub(super) struct Untick(bool, bool);

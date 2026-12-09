@@ -12,6 +12,12 @@
 //! without one.
 use super::*;
 
+/// The connections of these cases are accepted at the product's instant:
+/// the CONNECT deadline they meet is the product's own.
+fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
+    super::accepted_peer(runtime)
+}
+
 /// `pump` with the timers of the owner: a due deadline is an input.
 fn pump_timed(runtime: &mut Runtime<'_>) {
     runtime.due_deadlines().unwrap();

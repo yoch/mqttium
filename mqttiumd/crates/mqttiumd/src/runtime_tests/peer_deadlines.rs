@@ -8,6 +8,12 @@
 use super::*;
 use crate::runtime::peer_deadlines::Planted;
 
+/// The connections of these cases are accepted at the product's instant:
+/// the CONNECT deadline they meet is the product's own.
+fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
+    super::accepted_peer(runtime)
+}
+
 /// The removal of the coordinator's tick, for this thread until dropped.
 pub(super) struct Uncapped(bool);
 
