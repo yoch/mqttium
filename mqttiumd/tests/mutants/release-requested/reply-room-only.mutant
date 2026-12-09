@@ -1,0 +1,13 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -4088,7 +4088,9 @@
+     /// work grant hands it back, before anything is planned.
+     #[inline]
+     fn records_release(stop: &Stop) -> bool {
+-        matches!(stop, Stop::Need(need) if need.resource != Resource::Work)
++        // MUTANT reply-room-only: only the room for the answer records the
++        // request; short of effect slots or receipts the PUBREL is handed back.
++        *stop == sessions::no_reply_room()
+     }
+ 
+     /// The release of a PUBREL of a known exchange at `slot`: planned

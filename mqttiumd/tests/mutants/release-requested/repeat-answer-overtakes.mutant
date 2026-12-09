@@ -1,0 +1,13 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -3437,7 +3437,9 @@
+                         };
+                         // The PUBREC sent again waits for the answers of
+                         // the publications received before this copy.
+-                        if self.preceded(session.id, ingress_order, None) {
++                        // MUTANT repeat-answer-overtakes: the PUBREC sent
++                        // again leaves past an unanswered earlier publication.
++                        if false && self.preceded(session.id, ingress_order, None) {
+                             return Ok(Change::Hold {
+                                 slot,
+                                 admission: None,

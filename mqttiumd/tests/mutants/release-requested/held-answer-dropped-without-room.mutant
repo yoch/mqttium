@@ -1,0 +1,12 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -4311,6 +4311,9 @@
+             || draft.released.is_some()
+             || draft.effects.count >= MAX_TRANSITION_EFFECTS
+             || draft.effects.count.saturating_add(1) > self.usable_effect_slots()
++            // MUTANT held-answer-dropped-without-room: a step short of room
++            // for the held answer it would release goes on without it.
++            || self.outbox.free_slots() < draft.effects.count.saturating_add(3)
+         {
+             return Ok(());
+         }

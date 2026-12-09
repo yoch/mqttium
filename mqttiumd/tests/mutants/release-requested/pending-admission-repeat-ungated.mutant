@@ -1,0 +1,19 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -3344,8 +3344,16 @@ impl Owner {
+         if self.control_collision(connection, packet) {
+             return protocol_error(draft);
+         }
++        // MUTANT pending-admission-repeat-ungated: a PUBLISH repeating an
++        // admission still pending passes the guard every PUBLISH meets and
++        // is absorbed behind a pending control result.
++        let pending_repeat = matches!(packet, InboundPacket::Publish { packet_id: Some(raw), .. }
++            if self.slot_of(session.id, *raw).is_some_and(|slot| {
++                matches!(self.slots[slot].state, SlotState::AdmissionPending(_))
++            }));
+         if matches!(packet, InboundPacket::Publish { .. })
+             && (self.pubsub.control_pending() || !self.lifecycle.is_empty())
++            && !pending_repeat
+         {
+             return Err(Stop::Need(CapacityNeed {
+                 resource: Resource::ResultSlots,

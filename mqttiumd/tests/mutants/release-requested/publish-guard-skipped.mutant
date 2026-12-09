@@ -1,0 +1,14 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -3344,8 +3344,9 @@ impl Owner {
+         if self.control_collision(connection, packet) {
+             return protocol_error(draft);
+         }
+-        if matches!(packet, InboundPacket::Publish { .. })
+-            && (self.pubsub.control_pending() || !self.lifecycle.is_empty())
++        // MUTANT publish-guard-skipped: a PUBLISH no longer waits behind a
++        // pending control result.
++        if matches!(packet, InboundPacket::Publish { .. }) && !self.lifecycle.is_empty()
+         {
+             return Err(Stop::Need(CapacityNeed {
+                 resource: Resource::ResultSlots,
