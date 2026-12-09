@@ -555,6 +555,8 @@ impl Owner {
 }
 
 #[cfg(test)]
+mod capacity_wake;
+#[cfg(test)]
 mod route_wake;
 #[cfg(test)]
 mod tests {

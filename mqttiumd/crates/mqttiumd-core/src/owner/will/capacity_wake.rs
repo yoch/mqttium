@@ -1,0 +1,675 @@
+//! A Will refused for a capacity is read again at its retry deadline or as
+//! soon as the owner observes that capacity released, whichever comes
+//! first (record 0071); a fenced Will keeps its delay. A reconnect of its
+//! ClientID waits behind it (record 0037), within the CONNECT deadline.
+//!
+//! The causes and the releases the owner observes:
+//! - the receipt window of the owner (`ReceiptCapacity`) and the receipt
+//!   slots of the store: a collection of receipts confirmed;
+//! - the message references and the payload bytes of the store, its
+//!   accounts and its retained inventory alike (the same refusal names
+//!   both): a stored delivery finished or consumed, a retained value
+//!   cleared or replaced, at QoS 0 or at QoS 1 and 2, or by a Will.
+//!
+//! The negative cases: a release owes no read with no Will waiting for
+//! that capacity, nor with one waiting for another.
+
+use super::super::*;
+use super::WillDeferredReason;
+use crate::contract::command::StartupNonce;
+use crate::contract::effects::{EffectSink, OwnerAuthority, SubmitResult};
+use crate::contract::ids::LogicalTime;
+use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
+use crate::contract::receipts::ReceiptCollectionReply;
+use crate::contract::session::SessionExpiry;
+use crate::contract::will::{WillIntent, WillSpec, WillState};
+use alloc::vec::Vec;
+
+const CONN: ConnectionGeneration = ConnectionGeneration::new(10);
+const TARGET: SessionId = SessionId::new(1);
+const WHOLE: TurnGrant = TurnGrant {
+    work_limit: WorkUnits::new(u64::MAX),
+};
+
+struct Taking(Vec<OwnedEffect>);
+
+impl EffectSink for Taking {
+    fn offer<'o>(
+        &mut self,
+        offer: crate::contract::effects::EffectOffer<'o>,
+    ) -> crate::contract::effects::SubmitDecision<'o> {
+        offer.submit_with(|effect: OwnedEffect| -> SubmitResult {
+            self.0.push(effect);
+            SubmitResult::Accepted
+        })
+    }
+}
+
+fn bound(count: u32) -> NonZeroU32 {
+    NonZeroU32::new(count).expect("at least one")
+}
+
+fn bytes(content: &[u8]) -> SharedBytes {
+    SharedBytes::copy_from(content, 64).expect("short")
+}
+
+fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
+    let outcome = owner.step_checked(input, WHOLE);
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    let mut sink = Taking(Vec::new());
+    let _ = owner.dispatch(&mut sink);
+    sink.0.into_iter().map(OwnedEffect::into_parts).collect()
+}
+
+/// An owner with the sessions `subscriber` (connected on `CONN`) and
+/// `other`, no route, the retained and lifecycle paths enabled.
+fn world() -> Owner {
+    let incarnation = StoreIncarnation::new(1);
+    let epoch = RunEpoch::new(2);
+    let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
+    let command = opening.submit(RunEpoch::new(1)).expect("first");
+    let reply = OpeningReply {
+        command,
+        outcome: OpeningOutcome::Committed(EpochOpened { incarnation, epoch }),
+    };
+    assert!(opening.observe(reply).is_ok());
+    let grant = opening.hand_over().expect("committed");
+    let mut authority = OwnerAuthority::from_grant(grant, bound(1)).expect("small");
+    let outbox = authority
+        .create_outbox(
+            LogicalOwnerId::new(4),
+            NonZeroUsize::new(64).unwrap(),
+            bound(64),
+        )
+        .expect("first box");
+    let config = OwnerConfig {
+        max_sessions: bound(8),
+        max_routes: bound(8),
+        max_exchanges: bound(16),
+        session_qos2_exchanges: NonZeroU32::MAX,
+        account: AccountId::new(1),
+        payload_bytes: PayloadBytes::new(4096),
+        resolution_delay: LogicalDuration::new(10_000),
+        retained_operations: bound(64),
+        remembered_connections: bound(8),
+    };
+    let mut owner = Owner::new(config, outbox).expect("large enough");
+    let session = |id: u64, client_id: &[u8]| RecoveredFact::Session {
+        session: SessionId::new(id),
+        client_id: bytes(client_id),
+        revision: Revision::new(1),
+        expiry: SessionExpiry::Never,
+        opened_by: None,
+        detached: None,
+    };
+    let facts = alloc::vec![
+        RecoveredFact::Epoch { incarnation, epoch },
+        RecoveredFact::Limits {
+            max_targets_per_admission: 4,
+            max_topic_bytes: 64,
+            max_payload_bytes: PayloadBytes::new(1024),
+        },
+        RecoveredFact::RouteTable {
+            revision: Revision::new(1),
+        },
+        session(1, b"subscriber"),
+        session(2, b"other"),
+    ];
+    let page = Input::Recovery {
+        facts: BoundedVec::from_slice(&facts, facts.len()).expect("fits"),
+        last: true,
+    };
+    assert!(applied(&mut owner, page).is_empty());
+    owner.enable_session_lifecycle();
+    applied(
+        &mut owner,
+        Input::Packet {
+            connection: CONN,
+            ingress_order: 0,
+            packet: InboundPacket::ConnectResume {
+                client_id: bytes(b"subscriber"),
+            },
+        },
+    );
+    applied(
+        &mut owner,
+        Input::ConnectionSettings {
+            connection: CONN,
+            receive_maximum: 8,
+            maximum_packet_size: 65536,
+        },
+    );
+    // Recovery leaves a read of the inventory owed, from its start.
+    assert!(owner.will_discovery_owed());
+    owner
+}
+
+/// The inventory read to its end, empty: nothing is owed.
+fn idle(owner: &mut Owner) {
+    assert!(read(owner, &[]).is_empty());
+    assert!(!owner.will_discovery_owed());
+}
+
+/// The Pending Will `sequence` of `presence`, whose session ended.
+fn will(sequence: u64) -> WillIntent {
+    WillIntent {
+        id: OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            OperationSeq::new(sequence),
+        ),
+        session: SessionId::new(99),
+        client_id: bytes(b"presence"),
+        spec: WillSpec {
+            retain: true,
+            topic: bytes(b"atelier/presence/status"),
+            payload: bytes(b"offline"),
+        },
+        state: WillState::Pending,
+    }
+}
+
+/// Reads the inventory once: `items` on the page, then nothing.
+fn read(owner: &mut Owner, items: &[WillIntent]) -> Vec<(EffectId, Effect)> {
+    let load = applied(owner, Input::DiscoverWills);
+    let [(effect, Effect::LoadWills { limit: 1, .. })] = load.as_slice() else {
+        panic!("no read of the inventory: {load:?}");
+    };
+    applied(
+        owner,
+        Input::WillPage {
+            effect: *effect,
+            items: BoundedVec::from_slice(items, 1).expect("one"),
+            next: items.first().map(|item| item.id),
+        },
+    )
+}
+
+/// The admission of the Will among `effects`: its `Persist` and operation.
+fn admission(effects: &[(EffectId, Effect)]) -> (EffectId, OperationId, CommitFacts) {
+    let Some((effect, Effect::Persist { command })) = effects.first() else {
+        panic!("the Will is not admitted: {effects:?}");
+    };
+    let Recipe::WillPublication(value) = command.recipe.get() else {
+        panic!("wrong recipe");
+    };
+    (
+        *effect,
+        value.operation,
+        CommitFacts::WillPublished {
+            will: value.will,
+            publication: value.publication,
+        },
+    )
+}
+
+/// The deadline the effects arm, if any.
+fn armed(effects: &[(EffectId, Effect)]) -> Option<DeadlineToken> {
+    effects.iter().find_map(|(_, effect)| match effect {
+        Effect::ArmDeadline { token, .. } => Some(*token),
+        _ => None,
+    })
+}
+
+/// The read the cursor owes after a deferred Will finds nothing after it:
+/// then nothing is owed until the retry deadline.
+fn settle(owner: &mut Owner) {
+    assert!(read(owner, &[]).is_empty());
+    assert!(!owner.will_discovery_owed(), "an idle inventory is read");
+}
+
+/// Will 9 admitted, then refused by the store for `reason`: deferred with
+/// its retry deadline armed, and nothing owed until it. The deadline.
+fn refused(owner: &mut Owner, reason: RejectReason) -> DeadlineToken {
+    let (effect, operation, _) = admission(&read(owner, &[will(9)]));
+    let effects = applied(
+        owner,
+        Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)),
+        },
+    );
+    let retry = armed(&effects).expect("the refused Will has its retry deadline");
+    assert_eq!(
+        owner.will_status().deferred,
+        Some((will(9).id, WillDeferredReason::StoreRefusal))
+    );
+    settle(owner);
+    retry
+}
+
+/// The receipt window registered with the store.
+fn register(owner: &mut Owner) {
+    collect(owner);
+}
+
+/// One collection of receipts, confirmed by the store.
+fn collect(owner: &mut Owner) {
+    owner.receipts.test_request_sweep();
+    let effects = applied(owner, Input::MaintainReceipts);
+    let Some((effect, collection)) = effects.iter().find_map(|(effect, value)| match value {
+        Effect::CollectReceipts { collection } => Some((*effect, *collection)),
+        _ => None,
+    }) else {
+        panic!("no collection: {effects:?}");
+    };
+    applied(
+        owner,
+        Input::ReceiptsCollected {
+            effect,
+            collection,
+            reply: ReceiptCollectionReply::Applied {
+                closure: collection.closure,
+                removed: 0,
+                retained: 0,
+                more: false,
+            },
+        },
+    );
+}
+
+/// The receipt window full of consumed receipts, the window registered:
+/// will 9 is deferred for it, and nothing owed until its retry deadline.
+fn deferred_for_receipts(owner: &mut Owner) {
+    register(owner);
+    // One Will published first leaves a consumed receipt in the window.
+    let (effect, operation, facts) = admission(&read(owner, &[will(8)]));
+    applied(
+        owner,
+        Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+        },
+    );
+    settle(owner);
+    owner.receipts.test_fill_consumed_window();
+    // Another session ends with its Will: the inventory owes a read.
+    owner.wills.rescan = true;
+    let effects = read(owner, &[will(9)]);
+    assert!(armed(&effects).is_some(), "{effects:?}");
+    assert_eq!(
+        owner.will_status().deferred,
+        Some((will(9).id, WillDeferredReason::ReceiptCapacity))
+    );
+    settle(owner);
+}
+
+/// The facts the store commits for a delivery command.
+fn delivered(owner: &mut Owner, effect: EffectId, command: &Command) -> Vec<(EffectId, Effect)> {
+    let facts = match command.recipe.get() {
+        Recipe::ClaimDelivery(c) => CommitFacts::DeliveryClaimed {
+            delivery: c.delivery,
+            target: c.target,
+            packet_id: c.packet_id,
+            claim: c.operation,
+        },
+        Recipe::FinishDelivery(c) => CommitFacts::DeliveryFinished {
+            delivery: c.delivery,
+            target: c.target,
+            packet_id: c.packet_id,
+            claim: c.claim,
+        },
+        other => panic!("not a delivery command: {other:?}"),
+    };
+    applied(
+        owner,
+        Input::StoreResult {
+            effect,
+            operation: command.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+        },
+    )
+}
+
+/// The stored QoS 1 delivery to `subscriber` of a publication, queued.
+fn queued(owner: &mut Owner) -> DeliveryId {
+    let id = DeliveryId {
+        publication: PublicationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            PublicationSeq::new(1),
+        ),
+        index: 0,
+    };
+    let mut row = super::super::deliveries::Delivery::metadata(
+        id,
+        TARGET,
+        Revision::new(1),
+        Qos::AtLeastOnce,
+        None,
+    );
+    row.topic = Some(bytes(b"atelier/value"));
+    row.payload = Some(bytes(b"value"));
+    owner.pubsub.deliveries.push(row).unwrap();
+    owner.pubsub.rebuild_indices();
+    id
+}
+
+/// One stored QoS 1 delivery to `subscriber`, healthy: claimed, sent,
+/// acknowledged, finished. The store returns its reference.
+fn deliver(owner: &mut Owner) {
+    queued(owner);
+    let claim = applied(owner, Input::WorkAvailable { session: TARGET });
+    let Some((effect, Effect::Persist { command })) = claim.first() else {
+        panic!("no claim: {claim:?}");
+    };
+    let sent = delivered(owner, *effect, command);
+    let Some((_, Effect::EmitPublish { packet_id, .. })) = sent.first() else {
+        panic!("no PUBLISH: {sent:?}");
+    };
+    let key = ConnectionKey {
+        session: TARGET,
+        generation: CONN,
+    };
+    let target = owner.puback_target(key, *packet_id);
+    let finish = applied(
+        owner,
+        Input::ObservedPuback {
+            connection: key,
+            packet_id: *packet_id,
+            reason: 0,
+            target,
+        },
+    );
+    let Some((effect, Effect::Persist { command })) = finish.first() else {
+        panic!("no finish: {finish:?}");
+    };
+    delivered(owner, *effect, command);
+    assert!(owner.pubsub.deliveries.is_empty(), "the delivery finished");
+}
+
+/// `subscriber` clears the retained value of `atelier/old` at `qos`: the
+/// store commits the mutation.
+fn clear_retained(owner: &mut Owner, qos: Qos, order: u64) {
+    let packet_id = (qos != Qos::AtMostOnce).then(|| InboundPacketId::new(7).unwrap());
+    let effects = applied(
+        owner,
+        Input::Packet {
+            connection: CONN,
+            ingress_order: order,
+            packet: InboundPacket::Publish {
+                expiry: None,
+                properties: None,
+                qos,
+                retain: true,
+                dup: false,
+                packet_id,
+                topic: bytes(b"atelier/old"),
+                payload: bytes(b""),
+            },
+        },
+    );
+    let Some((effect, Effect::Persist { command })) = effects
+        .iter()
+        .find(|(_, effect)| matches!(effect, Effect::Persist { .. }))
+    else {
+        panic!("no retained mutation: {effects:?}");
+    };
+    let facts = match command.recipe.get() {
+        Recipe::RetainedQos0(value) => CommitFacts::RetainedQos0Stored {
+            publication: value.publication,
+        },
+        Recipe::RetainedPublication(value) => CommitFacts::PublicationAdmitted {
+            publication: value.admission.publication,
+            exchange: value.admission.source.exchange,
+        },
+        other => panic!("not a retained mutation: {other:?}"),
+    };
+    applied(
+        owner,
+        Input::StoreResult {
+            effect: *effect,
+            operation: command.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+        },
+    );
+}
+
+/// The Will owed is read at once and admitted.
+fn admitted_at_once(owner: &mut Owner, release: &str) {
+    assert!(
+        owner.will_discovery_owed(),
+        "the refused Will waits for its retry deadline although {release}"
+    );
+    let (_, _, _) = admission(&read(owner, &[will(9)]));
+}
+
+#[test]
+fn a_finished_delivery_reads_again_a_will_refused_for_message_references() {
+    let mut owner = world();
+    refused(
+        &mut owner,
+        RejectReason::CapacityExceeded(Resource::References),
+    );
+    deliver(&mut owner);
+    admitted_at_once(&mut owner, "a delivery returned its reference");
+}
+
+/// The expiry sweep of the store removes an expired delivery and returns
+/// its reference.
+#[test]
+fn an_expired_delivery_reads_again_a_will_refused_for_message_references() {
+    let mut owner = world();
+    refused(
+        &mut owner,
+        RejectReason::CapacityExceeded(Resource::References),
+    );
+    let delivery = queued(&mut owner);
+    let expired = crate::contract::message_expiry::ExpiredDelivery {
+        delivery,
+        target: TARGET,
+    };
+    applied(
+        &mut owner,
+        Input::MessagesExpired {
+            deliveries: BoundedVec::from_slice(&[expired], 1).unwrap(),
+        },
+    );
+    assert!(owner.pubsub.deliveries.is_empty(), "the delivery expired");
+    admitted_at_once(&mut owner, "an expired delivery returned its reference");
+}
+
+#[test]
+fn a_finished_delivery_reads_again_a_will_refused_for_payload_bytes() {
+    let mut owner = world();
+    refused(
+        &mut owner,
+        RejectReason::CapacityExceeded(Resource::PayloadBytes),
+    );
+    deliver(&mut owner);
+    admitted_at_once(&mut owner, "a delivery returned its payload");
+}
+
+/// The retained inventory full refuses a retained Will for its references
+/// (a new topic) or its bytes: a retained value cleared, at QoS 0 or at
+/// QoS 1, makes room.
+#[test]
+fn a_retained_clear_reads_again_a_will_refused_for_the_retained_inventory() {
+    for (reason, qos) in [
+        (Resource::References, Qos::AtMostOnce),
+        (Resource::References, Qos::AtLeastOnce),
+        (Resource::PayloadBytes, Qos::AtMostOnce),
+        (Resource::PayloadBytes, Qos::AtLeastOnce),
+    ] {
+        let mut owner = world();
+        refused(&mut owner, RejectReason::CapacityExceeded(reason));
+        clear_retained(&mut owner, qos, 1);
+        admitted_at_once(&mut owner, "a retained value was cleared");
+    }
+}
+
+/// A retained Will published clears or replaces a retained value too: one
+/// read after a Will refused for the retained inventory publishes another.
+#[test]
+fn a_published_retained_will_reads_again_a_will_refused_for_the_retained_inventory() {
+    let mut owner = world();
+    let (effect, operation, _) = admission(&read(&mut owner, &[will(9)]));
+    applied(
+        &mut owner,
+        Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                RejectReason::CapacityExceeded(Resource::References),
+            )),
+        },
+    );
+    let mut other = will(12);
+    other.client_id = bytes(b"another");
+    other.spec.payload = bytes(b"");
+    let (effect, operation, facts) = admission(&read(&mut owner, &[other]));
+    applied(
+        &mut owner,
+        Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+        },
+    );
+    // The cursor finds nothing after it.
+    assert!(read(&mut owner, &[]).is_empty());
+    admitted_at_once(&mut owner, "a retained Will cleared its topic");
+}
+
+#[test]
+fn a_receipt_collection_reads_again_a_will_deferred_for_the_receipt_window() {
+    let mut owner = world();
+    deferred_for_receipts(&mut owner);
+    collect(&mut owner);
+    admitted_at_once(&mut owner, "a collection emptied the receipt window");
+}
+
+#[test]
+fn a_receipt_collection_reads_again_a_will_refused_for_receipt_slots() {
+    let mut owner = world();
+    register(&mut owner);
+    refused(
+        &mut owner,
+        RejectReason::CapacityExceeded(Resource::ReceiptSlots),
+    );
+    collect(&mut owner);
+    admitted_at_once(&mut owner, "a collection returned receipt slots");
+}
+
+/// The hot path: with no Will deferred, a healthy QoS 1 delivery, a
+/// retained clear and a collection of receipts owe no read: an idle or
+/// busy owner reads no inventory.
+#[test]
+fn releases_owe_no_read_without_a_deferred_will() {
+    let mut owner = world();
+    idle(&mut owner);
+    register(&mut owner);
+    deliver(&mut owner);
+    assert!(
+        !owner.will_discovery_owed(),
+        "a delivery read the inventory"
+    );
+    clear_retained(&mut owner, Qos::AtMostOnce, 1);
+    clear_retained(&mut owner, Qos::AtLeastOnce, 2);
+    assert!(!owner.will_discovery_owed(), "a retained clear read it");
+    collect(&mut owner);
+    assert!(!owner.will_discovery_owed(), "a collection read it");
+}
+
+/// Healthy QoS 1 deliveries one after the other, with no Will deferred:
+/// none owes a read. Run alone, the test counts the instructions of a
+/// healthy delivery with and without the wake-ups.
+#[test]
+fn healthy_deliveries_owe_no_read() {
+    let mut owner = world();
+    idle(&mut owner);
+    for _ in 0..256 {
+        deliver(&mut owner);
+        assert!(!owner.will_discovery_owed());
+    }
+}
+
+/// A release of another capacity than the one a Will waits for owes no
+/// read.
+#[test]
+fn a_release_of_another_capacity_owes_no_read() {
+    let mut owner = world();
+    register(&mut owner);
+    refused(
+        &mut owner,
+        RejectReason::CapacityExceeded(Resource::References),
+    );
+    collect(&mut owner);
+    assert!(
+        !owner.will_discovery_owed(),
+        "a collection read a Will waiting for references"
+    );
+    let mut owner = world();
+    register(&mut owner);
+    refused(
+        &mut owner,
+        RejectReason::CapacityExceeded(Resource::ReceiptSlots),
+    );
+    deliver(&mut owner);
+    clear_retained(&mut owner, Qos::AtMostOnce, 1);
+    clear_retained(&mut owner, Qos::AtLeastOnce, 2);
+    assert!(
+        !owner.will_discovery_owed(),
+        "a delivery or a retained clear read a Will waiting for receipts"
+    );
+}
+
+/// A fenced Will keeps its delay: no release makes it owed before its
+/// retry deadline, which does.
+#[test]
+fn a_fenced_will_keeps_its_delay_whatever_is_released() {
+    let mut owner = world();
+    register(&mut owner);
+    let (effect, operation, _) = admission(&read(&mut owner, &[will(9)]));
+    applied(
+        &mut owner,
+        Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+        },
+    );
+    let (_, deadline) = owner.will_dispatch().expect("undecided");
+    let resolve = applied(
+        &mut owner,
+        Input::Deadline {
+            token: deadline,
+            now: LogicalTime::new(100),
+        },
+    )
+    .iter()
+    .find_map(|(effect, value)| matches!(value, Effect::ResolveAndFence { .. }).then_some(*effect))
+    .expect("the undecided Will is resolved");
+    let fenced = applied(
+        &mut owner,
+        Input::StoreResult {
+            effect: resolve,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
+        },
+    );
+    let retry = armed(&fenced).expect("the fenced Will has its retry deadline");
+    settle(&mut owner);
+    deliver(&mut owner);
+    clear_retained(&mut owner, Qos::AtMostOnce, 1);
+    collect(&mut owner);
+    assert!(
+        !owner.will_discovery_owed(),
+        "a fenced Will was read before its delay"
+    );
+    applied(
+        &mut owner,
+        Input::Deadline {
+            token: retry,
+            now: LogicalTime::new(200),
+        },
+    );
+    admitted_at_once(&mut owner, "its retry deadline passed");
+}
