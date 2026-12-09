@@ -53,9 +53,10 @@ EXTENDS Integers, FiniteSets
  * - BarrierOnWillConnect : the drain barrier while a CONNECT waits for its
  *                          own pending Will (Runtime::will_connect_waits);
  * - PromptWillRead       : while a CONNECT waits for its Will, the read of
- *                          the Will inventory is asked for as soon as an
- *                          answer empties the lifecycle
- *                          (Runtime::ask_will_read_for_connect);
+ *                          the Will inventory starts as soon as an answer
+ *                          empties the lifecycle, before any operation
+ *                          joins it (Owner::set_will_read_first, and
+ *                          Runtime::ask_will_read_for_connect asks for it);
  * - OpenReserve          : the places kept for opens
  *                          (LIFECYCLE_OPEN_RESERVE);
  * - ExpiryPerPass        : expiries offered per pass

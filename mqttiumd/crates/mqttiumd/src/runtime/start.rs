@@ -1870,6 +1870,7 @@ pub(super) fn runtime_on_boot<'a>(
         sessions: boot.sessions,
         session_requests: BTreeMap::new(),
         will_connects: BTreeMap::new(),
+        will_pending_connects: BTreeSet::new(),
         will_reads: None,
         last_will_deferred: None,
         next_session_request: 0,
