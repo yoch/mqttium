@@ -1363,6 +1363,12 @@ impl LogStore {
                 self.advance_rotation(true)?;
             }
         }
+        // The last promotion can leave a repair due (`.mlog` no longer
+        // names the file appended to): a checkpoint whose repair failed is
+        // not done.
+        if self.repair.is_some() {
+            self.repair_now()?;
+        }
         // A checkpoint is reported done only once the log holds nothing
         // past its end (a frame that was not committed and whose cut
         // failed: a reopen would replay it over the checkpoint), also when
