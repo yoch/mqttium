@@ -256,8 +256,10 @@ const WAL_HEADER_LEN: u64 = 44;
 /// The flag only the keyed layout sets (review 2, B2): a v2 log written
 /// before its footers were keyed has flags 0 and no other marker, and its
 /// first frame could satisfy the header check by coincidence. A v2 header
-/// with any other flags is refused (`OpenError::UnsupportedLogFormat`);
-/// a v1 header keeps flags 0.
+/// with any other flags is refused: `OpenError::Corrupt` when its check
+/// matches it with a legal flags value (damage of the flags, see
+/// `unknown_flags`), `OpenError::UnsupportedLogFormat` otherwise; a v1
+/// header keeps flags 0.
 const WAL_FLAG_KEYED_FOOTERS: u16 = 0x0001;
 /// The flag of a sealed segment: set in place on `.mlog`, and synced, before
 /// `.mlog.next` is created, and never on a segment still appended to after
@@ -861,6 +863,53 @@ fn decode_wal_header(header: &[u8; 24]) -> Result<(u16, bool, StoreIncarnation, 
     Ok((version, sealed, incarnation, base_revision))
 }
 
+/// What a v2 header whose flags are neither legal value is, `prefix` read
+/// and `file` positioned after it: `Corrupt` when the check of the header
+/// matches it with one of the two legal flags values, so that the header
+/// was written by this format and only its flags changed since (a flipped
+/// bit: the two legal values are two bits apart, so at most one of them
+/// is a bit away); `UnsupportedLogFormat` otherwise, flags written whole
+/// with their own check, or a header too short to tell, as a format this
+/// binary does not know would write. A newer format's header matches with
+/// a substituted value only by a collision of the check, 2^-32.
+fn unknown_flags(
+    file: &mut File,
+    file_len: u64,
+    prefix: &[u8; WAL_HEADER_V1_LEN as usize],
+) -> OpenError {
+    let mut rest = [0u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize];
+    if file_len < WAL_HEADER_LEN || file.read_exact(&mut rest).is_err() {
+        return OpenError::UnsupportedLogFormat;
+    }
+    let stored = u32::from_be_bytes([rest[16], rest[17], rest[18], rest[19]]);
+    let mut covered = [0u8; 40];
+    covered[..24].copy_from_slice(prefix);
+    covered[24..40].copy_from_slice(&rest[..16]);
+    for flags in [
+        WAL_FLAG_KEYED_FOOTERS,
+        WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED,
+    ] {
+        covered[6..8].copy_from_slice(&flags.to_be_bytes());
+        if crc32c(&covered) == stored {
+            return OpenError::Corrupt;
+        }
+    }
+    OpenError::UnsupportedLogFormat
+}
+
+/// The prefix of the header of `file` decoded, a v2 header with unknown
+/// flags told apart as damage or a format (`unknown_flags`).
+fn decode_header_of(
+    file: &mut File,
+    file_len: u64,
+    prefix: &[u8; WAL_HEADER_V1_LEN as usize],
+) -> Result<(u16, bool, StoreIncarnation, u64), OpenError> {
+    match decode_wal_header(prefix) {
+        Err(OpenError::UnsupportedLogFormat) => Err(unknown_flags(file, file_len, prefix)),
+        decoded => decoded,
+    }
+}
+
 /// The header of a v2 segment, checked whole.
 struct SegmentHeader {
     sealed: bool,
@@ -880,7 +929,7 @@ fn read_v2_header(file: &mut File, file_len: u64) -> Result<SegmentHeader, OpenE
     let mut prefix = [0u8; WAL_HEADER_V1_LEN as usize];
     file.read_exact(&mut prefix)
         .map_err(OpenError::WriterLock)?;
-    let (version, sealed, incarnation, base_revision) = decode_wal_header(&prefix)?;
+    let (version, sealed, incarnation, base_revision) = decode_header_of(file, file_len, &prefix)?;
     if version != WAL_VERSION {
         return Err(OpenError::Corrupt);
     }
@@ -1299,7 +1348,8 @@ impl LogStore {
                 .map_err(OpenError::WriterLock)?;
             // A sealed segment alone: a rotation stopped before its
             // successor was named. It is the log, as any other.
-            let (wal_version, _sealed, wal_incarnation, base_rev) = decode_wal_header(&raw_header)?;
+            let (wal_version, _sealed, wal_incarnation, base_rev) =
+                decode_header_of(&mut file, file_len, &raw_header)?;
             // A v2 header is checked whole before anything else is read or
             // cut: a damaged secret would make every genuine footer fail.
             let key = if wal_version == WAL_VERSION {
