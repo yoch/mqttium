@@ -1869,6 +1869,31 @@ pub(crate) fn inline_wait(until: Option<Instant>) -> io::Result<Instant> {
     })
 }
 
+/// The owner's poll after a pass that left work: `epoll_wait` without
+/// blocking and without advertising sleep (`Shared::poll_now`), so no
+/// producer writes the eventfd for it, then the tasks it reported queued.
+/// The `Wake`'s signal is consumed as after a wait: the pass that follows
+/// takes what it announced. Returns the clock read after the poll.
+pub(crate) fn inline_poll_now() -> io::Result<Instant> {
+    OWNED.with(|owned| {
+        let mut guard = owned.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return Err(io::Error::other("the single-owner loop is not installed"));
+        };
+        let now = state.lp.wait_with(&state.shared, None, &|| false);
+        let _ = state.wake.take();
+        match now {
+            Some(now) => Ok(now),
+            None => {
+                if let Some(state) = guard.take() {
+                    state.shared.leave();
+                }
+                Err(io::Error::other("single-owner poll failed"))
+            }
+        }
+    })
+}
+
 /// A pause of the coordinator while it waits for its transports (takeover,
 /// shutdown): in the single-owner mode it drives them meanwhile.
 pub(crate) fn pause(duration: Duration) {
