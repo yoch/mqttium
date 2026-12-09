@@ -32,6 +32,8 @@ pub(super) struct Flight {
     /// The sessions its recipe stores a delivery for, at the revision
     /// each matched: on its commit, those that survive owe a scan.
     targets: alloc::boxed::Box<[(SessionId, Revision)]>,
+    /// A retained Will: its commit clears or replaces a retained value.
+    retain: bool,
 }
 #[derive(Debug)]
 pub(super) struct State {
@@ -52,6 +54,16 @@ pub(super) struct State {
     /// inventory's start: a subscription change that removes or replaces
     /// a route may bring it within the limit, and owes that read.
     fanout: bool,
+    /// A Will was deferred for the receipt window of the owner, or refused
+    /// by the store for its receipt slots, since the last read from the
+    /// inventory's start: a collection of receipts owes that read.
+    receipts: bool,
+    /// A Will was refused by the store for its message references or its
+    /// payload bytes, of its accounts or of its retained inventory (the
+    /// refusal does not tell them apart), since the last read from the
+    /// inventory's start: a stored delivery that ends, or a retained value
+    /// cleared or replaced, owes that read.
+    stored: bool,
 }
 impl State {
     pub(super) const fn new() -> Self {
@@ -63,6 +75,8 @@ impl State {
             rescan: true,
             retry: None,
             fanout: false,
+            receipts: false,
+            stored: false,
         }
     }
     fn owed(&self) -> bool {
@@ -97,10 +111,34 @@ pub(super) enum Change {
     Done {
         finished: Finished,
         deferred: bool,
+        /// The capacity a refusal waits for, if the owner observes its
+        /// release; a fence and the other refusals wait for the deadline.
+        waits: Option<Waits>,
         retry: Option<DeadlineToken>,
     },
     /// The retry deadline: the inventory is read again from its start.
     Retry,
+}
+/// A capacity a Will refused by the store waits for, whose release the
+/// owner observes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Waits {
+    /// Receipt slots: returned by a collection of receipts.
+    Receipts,
+    /// Message references or payload bytes: returned by a stored delivery
+    /// that ends, or by a retained value cleared or replaced.
+    Stored,
+}
+impl Waits {
+    fn of(reason: RejectReason) -> Option<Self> {
+        match reason {
+            RejectReason::CapacityExceeded(Resource::References | Resource::PayloadBytes) => {
+                Some(Self::Stored)
+            }
+            RejectReason::CapacityExceeded(Resource::ReceiptSlots) => Some(Self::Receipts),
+            _ => None,
+        }
+    }
 }
 fn changed(change: Change) -> super::Change {
     super::Change::Will(alloc::boxed::Box::new(change))
@@ -181,6 +219,25 @@ impl Owner {
     /// ClientID waits behind it, within the CONNECT deadline.
     pub(super) fn will_routes_removed(&mut self) {
         if self.wills.fanout {
+            self.wills.rescan = true;
+        }
+    }
+    /// A collection of receipts confirmed: a Will deferred for the receipt
+    /// window, or refused for receipt slots, may fit now, and owes a read
+    /// from the inventory's start (record 0071), not only at its retry
+    /// deadline.
+    pub(super) fn will_receipts_released(&mut self) {
+        if self.wills.receipts {
+            self.wills.rescan = true;
+        }
+    }
+    /// A stored delivery ended, or a retained value was cleared or
+    /// replaced: a Will refused for message references or payload bytes
+    /// may fit now, and owes a read from the inventory's start (record
+    /// 0071). With no such Will, nothing: a delivery reads no inventory.
+    #[inline]
+    pub(super) fn will_stored_released(&mut self) {
+        if self.wills.stored {
             self.wills.rescan = true;
         }
     }
@@ -368,6 +425,7 @@ impl Owner {
                 .iter()
                 .map(|target| (target.session, target.revision))
                 .collect(),
+            retain: intent.spec.retain,
         })))
     }
     pub(super) fn plan_will_result(
@@ -398,6 +456,10 @@ impl Owner {
             .in_flight
             .phase
             .on(CommandEvent::StoreResult(OutcomeClass::of(&outcome)));
+        let waits = match outcome {
+            StoreOutcome::RejectedCertain(reason) => Waits::of(reason),
+            _ => None,
+        };
         let (phase, facts, deferred) = match (verdict, outcome) {
             (Verdict::Transition(CommandPhase::Committed), StoreOutcome::Committed(facts)) => {
                 if facts
@@ -442,6 +504,7 @@ impl Owner {
         Ok(Some(changed(Change::Done {
             finished: Finished::new(operation, flight.in_flight.answers.clone(), phase, facts),
             deferred,
+            waits: waits.filter(|_| deferred),
             retry,
         })))
     }
@@ -495,6 +558,8 @@ impl Owner {
                 if read.after.is_none() {
                     self.wills.rescan = false;
                     self.wills.fanout = false;
+                    self.wills.receipts = false;
+                    self.wills.stored = false;
                 }
                 self.wills.read = Some(read);
             }
@@ -508,6 +573,8 @@ impl Owner {
                 self.wills.after = next;
                 self.wills.deferred = deferred;
                 self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
+                self.wills.receipts |=
+                    matches!(deferred, Some((_, WillDeferredReason::ReceiptCapacity)));
                 self.wills.rescan |= again && next.is_none();
                 if retry.is_some() {
                     self.wills.retry = retry;
@@ -531,9 +598,15 @@ impl Owner {
             Change::Done {
                 finished,
                 deferred,
+                waits,
                 retry,
             } => {
                 let flight = self.wills.flight.take().ok_or(CoreFault::StalePlan)?;
+                match waits {
+                    Some(Waits::Receipts) => self.wills.receipts = true,
+                    Some(Waits::Stored) => self.wills.stored = true,
+                    None => {}
+                }
                 if retry.is_some() {
                     self.wills.retry = retry;
                 }
@@ -542,6 +615,10 @@ impl Owner {
                     deferred.then_some((flight.will, WillDeferredReason::StoreRefusal));
                 if !deferred {
                     self.stored_targets_committed(flight.publication, &flight.targets);
+                    // A retained Will cleared or replaced a retained value.
+                    if flight.retain {
+                        self.will_stored_released();
+                    }
                 }
                 self.remember_finished(finished)?;
             }

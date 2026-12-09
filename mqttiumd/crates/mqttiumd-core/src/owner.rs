@@ -828,6 +828,9 @@ struct Slot {
     /// that no subscription matched (record 0049). `false` for an exchange
     /// read from durable data, whose targets this owner never selected.
     unmatched: bool,
+    /// A retained publication: its commit clears or replaces a retained
+    /// value. `false` for an exchange read from durable data.
+    retain: bool,
     /// The lease of the exchange in the account of the owner, held until
     /// the exchange ends.
     lease: LeaseKey,
@@ -1012,6 +1015,7 @@ enum Change {
         qos: Qos,
         publish_origin: (ConnectionGeneration, u64),
         unmatched: bool,
+        retain: bool,
         cost: Credits,
         in_flight: InFlight,
         inline_claims: InlineClaimPlans,
@@ -3953,6 +3957,7 @@ impl Owner {
             qos,
             publish_origin,
             unmatched: targets == 0,
+            retain: *retain,
             cost,
             in_flight,
             inline_claims,
@@ -5178,7 +5183,7 @@ impl Owner {
         const STALE: CoreFault = CoreFault::StalePlan;
         match core::mem::replace(change, Change::Nothing) {
             Change::Session(change) => self.apply_session(*change)?,
-            Change::Receipts(change) => self.receipts.apply(*change)?,
+            Change::Receipts(change) => self.apply_receipts(*change)?,
             Change::Pubsub(change) => {
                 let input_ref = input.as_ref().ok_or(STALE)?;
                 self.apply_pubsub(change, input_ref)?;
@@ -5231,6 +5236,7 @@ impl Owner {
                 qos,
                 publish_origin,
                 unmatched,
+                retain,
                 cost,
                 in_flight,
                 inline_claims,
@@ -5248,6 +5254,7 @@ impl Owner {
                     publish_origin: Some(publish_origin),
                     place_origin: Some(publish_origin),
                     unmatched,
+                    retain,
                     lease,
                     admission: None,
                     release_preparations: 0,
@@ -5364,6 +5371,7 @@ impl Owner {
                 ) {
                     return Err(STALE);
                 }
+                self.retained_admitted(slot, &admission);
                 self.slots[slot].admission = Some(admission);
                 self.await_pubrel(slot)?;
             }
@@ -5394,6 +5402,7 @@ impl Owner {
                 {
                     return Err(STALE);
                 }
+                self.retained_admitted(slot, &admission);
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
                 held.admission = Some(admission);
@@ -5420,6 +5429,9 @@ impl Owner {
                 if !expected {
                     return Err(STALE);
                 }
+                if let Some(admission) = &admission {
+                    self.retained_admitted(slot, admission);
+                }
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
                 if admission.is_some() {
@@ -5440,6 +5452,7 @@ impl Owner {
                 if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
                     return Err(STALE);
                 }
+                self.retained_admitted(slot, &finished);
                 let admission = self.remove_slot_at(slot)?;
                 // The operations of the exchange stay visible, the latest
                 // last.
@@ -5544,6 +5557,21 @@ impl Owner {
     }
 
     /// A held answer left: its exchange goes where the answer takes it.
+    /// The admission of the retained publication of `slot` committed: it
+    /// cleared or replaced a retained value, which a Will refused for
+    /// message references or payload bytes may wait for (record 0071).
+    fn retained_admitted(&mut self, slot: usize, admission: &Finished) {
+        if self.slots[slot].retain
+            && admission.phase == CommandPhase::Consumed
+            && matches!(
+                admission.facts,
+                Some(CompactFacts::PublicationAdmitted { .. })
+            )
+        {
+            self.will_stored_released();
+        }
+    }
+
     fn apply_release(&mut self, released: Released) -> Result<(), CoreFault> {
         const STALE: CoreFault = CoreFault::StalePlan;
         let Some(current) = self.slots.get(released.slot) else {
@@ -5772,6 +5800,7 @@ impl Owner {
                     publish_origin: None,
                     place_origin: None,
                     unmatched: false,
+                    retain: false,
                     lease,
                     admission: None,
                     release_preparations: 0,

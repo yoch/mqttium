@@ -212,6 +212,18 @@ impl State {
 }
 
 impl Owner {
+    /// Applies a change of the receipt window. A confirmed collection
+    /// returns receipt slots, of the window and of the store: a Will that
+    /// waits for them owes a read (record 0071).
+    pub(super) fn apply_receipts(&mut self, change: Change) -> Result<(), CoreFault> {
+        let confirmed = matches!(change, Change::Confirm { .. });
+        self.receipts.apply(change)?;
+        if confirmed {
+            self.will_receipts_released();
+        }
+        Ok(())
+    }
+
     /// Whether the control receipts, the last room of the receipt window,
     /// are all taken: a lifecycle transition that needs one waits for the
     /// collection that frees them.
