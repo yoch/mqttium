@@ -1002,11 +1002,6 @@ impl LogStore {
                 return Err(OpenError::Read(ReadError::Unavailable));
             }
             let _ = points.pass(StorePoint::Creating);
-            // A second segment without a checkpoint is no state this store
-            // leaves: it is kept, and nothing is created over it.
-            if !names_nothing(&next_path) {
-                return Err(OpenError::Corrupt);
-            }
             if let Some(p) = policy.as_ref()
                 && (p.owners.is_empty() || p.owners.len() > 4_096)
             {
@@ -1019,6 +1014,11 @@ impl LogStore {
             if path.try_exists().map_err(OpenError::WriterLock)? {
                 drop(lease);
             } else {
+                // A second segment without a checkpoint is no state this
+                // store leaves: it is kept, and nothing is created over it.
+                // Looked at under the lease only: before it, another process
+                // may have created the store and left a rotation that this
+                // open must recover, not report.
                 if !names_nothing(&next_path) {
                     return Err(OpenError::Corrupt);
                 }
