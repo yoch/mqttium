@@ -322,6 +322,9 @@ impl Link {
     /// this thread asks one of its own.
     #[inline]
     pub fn notify(self: &Arc<Self>) {
+        if self.shared.inline && self.notify_owned() {
+            return;
+        }
         let mark = if HOLDING.get() == self.shared.pool {
             thread_mark()
         } else {
@@ -340,6 +343,37 @@ impl Link {
         if seen != ASKED && seen != mark {
             self.ask_run();
         }
+    }
+
+    /// Single-owner mode, on the owner's thread between the steps of its
+    /// loop: the task's slot is marked runnable in the loop's ready line at
+    /// once, as `Message::RunSlot` would mark it at the next take, with no
+    /// `dirty` mark, no message, no lock and no wake-up (the owner is
+    /// awake: it is the caller, and its next transport step runs the ready
+    /// line). `false` falls through to the queue: another thread (it does
+    /// not own the loop), the owner while it steps its loop (the loop is
+    /// borrowed: a task's turn, a retirement), a link of another pool, or
+    /// one not registered yet or registered under generation 0 (its run
+    /// goes through `Message::Run`). A slot reused by a later generation is
+    /// not this task's: nothing to run, as the message would find.
+    #[inline]
+    fn notify_owned(&self) -> bool {
+        let packed = self.slot_gen.load(Ordering::Acquire);
+        if packed == UNREGISTERED_GEN || (packed >> 32) == 0 {
+            return false;
+        }
+        OWNED.with(|owned| {
+            let Ok(mut owned) = owned.try_borrow_mut() else {
+                return false;
+            };
+            match owned.as_mut() {
+                Some(owned) if Arc::ptr_eq(&owned.shared, &self.shared) => {
+                    owned.lp.run_slot(packed);
+                    true
+                }
+                _ => false,
+            }
+        })
     }
 
     /// Queues a run of the task; `Shared::send` gives the wake-up, unless
@@ -400,6 +434,8 @@ struct Shared {
     owing: AtomicBool,
     /// The thread left its loop: nothing queued from now on is served.
     dead: AtomicBool,
+    /// The single-owner loop's (`Link::notify_owned`), set at creation.
+    inline: bool,
     /// Tests: the bound of the blocking wait in progress, `Some(None)` for
     /// one only an event ends.
     #[cfg(test)]
@@ -428,6 +464,7 @@ impl Shared {
             waker,
             owing: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            inline: false,
             #[cfg(test)]
             blocked: Mutex::new(None),
             #[cfg(test)]
@@ -439,15 +476,24 @@ impl Shared {
         }
     }
 
+    /// The pool of the single-owner mode's (`Link::notify_owned`).
+    fn new_inline(waker: Waker, pool: usize) -> Self {
+        Self {
+            inline: true,
+            ..Self::new(waker, pool)
+        }
+    }
+
     fn send(&self, message: Message) {
         // Set before the push and on a poisoned lock too: the next take
-        // locks and sees the message or the poison.
+        // locks and sees the message or the poison. Sequentially consistent:
+        // `sleep` reads it after `sleeping` instead of taking the lock.
         match self.queue.lock() {
             Ok(mut queue) => {
-                self.queued.store(true, Ordering::Release);
+                self.queued.store(true, Ordering::SeqCst);
                 queue.push(message);
             }
-            Err(_) => self.queued.store(true, Ordering::Release),
+            Err(_) => self.queued.store(true, Ordering::SeqCst),
         }
         self.owing.store(true, Ordering::SeqCst);
         // Checked after the push, as the thread sets it before its last
@@ -519,7 +565,18 @@ impl Shared {
         also: &dyn Fn() -> bool,
     ) -> io::Result<()> {
         self.sleeping.store(true, Ordering::SeqCst);
-        let pending = self.queue.lock().map_or(true, |queue| !queue.is_empty()) || also();
+        // The queue's lock only when `queued` is set. A producer stores
+        // `queued` (SeqCst, under the lock, before its push) and then reads
+        // `sleeping` (SeqCst, in `kick`); this thread stores `sleeping` and
+        // then reads `queued`: in their single total order one of the two
+        // sees the other. Read clear, the producer's store comes after this
+        // read, its `kick` reads `sleeping` set and writes the waker, and
+        // the poll returns at once. Read set, the lock is taken and the
+        // queue read under it, as before. The owner clears `queued` only
+        // under the lock as it empties the queue (`take`).
+        let pending = (self.queued.load(Ordering::SeqCst)
+            && self.queue.lock().map_or(true, |queue| !queue.is_empty()))
+            || also();
         let timeout = if pending {
             Some(Duration::ZERO)
         } else {
@@ -752,7 +809,7 @@ impl Reactors {
     fn new_inline() -> io::Result<Self> {
         let poll = Poll::new()?;
         let id = POOLS.fetch_add(1, Ordering::Relaxed);
-        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER)?, id));
+        let shared = Arc::new(Shared::new_inline(Waker::new(poll.registry(), WAKER)?, id));
         *INLINE_POLL
             .lock()
             .map_err(|_| io::Error::other("single-owner poll lock"))? = Some(poll);
@@ -956,20 +1013,8 @@ fn apply_message(
             }
         }
         Message::RunSlot(packed) => {
-            let generation = (packed >> 32) as u32;
-            let raw_slot = (packed as u32) as usize;
-            if generation != 0
-                && let Some(Some(entry)) = slots.get_mut(raw_slot)
-                && entry.generation == generation
-            {
-                #[cfg(test)]
-                entry.link.mark_busy();
+            if let Some(entry) = Loop::runnable_slot(slots, ready, packed) {
                 entry.link.dirty.store(0, Ordering::SeqCst);
-                entry.run_needed = true;
-                if !entry.in_ready {
-                    entry.in_ready = true;
-                    ready.push_back((raw_slot, entry.slot_epoch));
-                }
             }
         }
         #[cfg(test)]
@@ -1053,6 +1098,38 @@ fn commit_deferred_runs(deferred: &mut Vec<(Arc<Link>, bool, bool)>) {
 }
 
 impl Loop {
+    /// The task of `packed` (`Link::slot_gen`) is marked runnable and put
+    /// in `ready` unless it is there: `None` when the slot holds no task
+    /// of that generation (generation 0 never matches).
+    #[inline]
+    fn runnable_slot<'a>(
+        slots: &'a mut [Option<Entry>],
+        ready: &mut VecDeque<(usize, u64)>,
+        packed: u64,
+    ) -> Option<&'a mut Entry> {
+        let generation = (packed >> 32) as u32;
+        let raw_slot = (packed as u32) as usize;
+        let entry = slots.get_mut(raw_slot)?.as_mut()?;
+        if generation == 0 || entry.generation != generation {
+            return None;
+        }
+        #[cfg(test)]
+        entry.link.mark_busy();
+        entry.run_needed = true;
+        if !entry.in_ready {
+            entry.in_ready = true;
+            ready.push_back((raw_slot, entry.slot_epoch));
+        }
+        Some(entry)
+    }
+
+    /// A run of the task of `packed` asked by the owner itself
+    /// (`Link::notify_owned`).
+    #[inline]
+    fn run_slot(&mut self, packed: u64) {
+        let _ = Self::runnable_slot(&mut self.slots, &mut self.ready, packed);
+    }
+
     fn new(poll: Poll) -> Self {
         Self {
             poll,
@@ -1655,9 +1732,11 @@ fn run(poll: Poll, shared: &Shared) {
 // The pool has one `Shared` and no thread; the coordinator thread owns its
 // `Loop` (`install_inline`) and steps it between its own passes
 // (`inline_drive`), and its idle wait is the loop's `epoll_wait`
-// (`inline_wait`). A task notified by the coordinator itself is queued under
-// an uncontended lock and costs no wake-up: `sleeping` is false while the
-// coordinator runs.
+// (`inline_wait`). A task notified by the coordinator itself between the
+// steps of its loop is marked runnable in the loop directly
+// (`Link::notify_owned`); one notified while the loop steps is queued under
+// an uncontended lock, and costs no wake-up either: `sleeping` is false
+// while the coordinator runs.
 
 static INLINE: AtomicBool = AtomicBool::new(false);
 static INLINE_POLL: Mutex<Option<Poll>> = Mutex::new(None);
@@ -1813,11 +1892,12 @@ pub(crate) fn inline_has_work() -> bool {
     OWNED.with(|owned| {
         owned.borrow().as_ref().is_some_and(|owned| {
             owned.lp.has_runnable_readonly()
-                || owned
-                    .shared
-                    .queue
-                    .lock()
-                    .map_or(true, |queue| !queue.is_empty())
+                || (owned.shared.queued.load(Ordering::Acquire)
+                    && owned
+                        .shared
+                        .queue
+                        .lock()
+                        .map_or(true, |queue| !queue.is_empty()))
         })
     })
 }
@@ -2014,7 +2094,7 @@ thread_local! {
 #[cfg(test)]
 fn install_test_owner() -> Arc<Shared> {
     let poll = Poll::new().unwrap();
-    let shared = Arc::new(Shared::new(
+    let shared = Arc::new(Shared::new_inline(
         Waker::new(poll.registry(), WAKER).unwrap(),
         POOLS.fetch_add(1, Ordering::Relaxed),
     ));
