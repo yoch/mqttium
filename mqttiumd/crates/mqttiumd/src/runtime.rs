@@ -7817,7 +7817,10 @@ impl Runtime<'_> {
                 .get(&old)
                 .is_none_or(|peer| peer.closing().is_some())
         {
-            return Ok(());
+            // A closing reply among those packets (a refused header) was
+            // decided in this CONNECT's step: its session clock is
+            // latched now, not at the incumbent's next visit.
+            return self.settle_takeover_closing(old);
         }
         #[cfg(feature = "model-trace")]
         self.trace_takeover(old, "NewConnect", serde_json::json!({}));
