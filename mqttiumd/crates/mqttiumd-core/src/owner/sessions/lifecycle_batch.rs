@@ -464,6 +464,78 @@ fn lifecycle_batch_fenced_ends_stay_within_their_bound() {
     assert_eq!(owner.fenced_ends.len(), MAX_CONCURRENT_SESSION_OPENS);
 }
 
+/// `mut-no-fenced-bound`, for an open: an open with expiry on disconnect
+/// and no Will may leave a fenced end, its close follow-up joining without
+/// an admission when its transport closes in flight. It counts against the
+/// bound like an end: with the fenced ends and the live ones one short of
+/// it, a second such open waits, and the first one's follow-up fenced
+/// beside the live end leaves the table at the bound, not above.
+#[test]
+fn lifecycle_batch_an_open_that_may_leave_a_fenced_end_counts_against_their_bound() {
+    let bound = MAX_CONCURRENT_SESSION_OPENS as u64;
+    let mut owner = world(64);
+    let mut by = Vec::new();
+    for n in 1..=bound - 1 {
+        by.push(open_session(&mut owner, n, EXPIRY));
+    }
+    for n in 1..bound - 1 {
+        let effects = apply(&mut owner, detach_input(n, by[n as usize - 1]));
+        fence(&mut owner, persist(&effects));
+    }
+    assert_eq!(owner.fenced_ends.len(), MAX_CONCURRENT_SESSION_OPENS - 2);
+    // A live end and an open that may leave one: the bound is reached.
+    let end = persist(
+        &admitted(&mut owner, detach_input(bound - 1, by[bound as usize - 2]))
+            .expect("an end is admitted"),
+    );
+    let open = persist(
+        &admitted(
+            &mut owner,
+            open_input(40, &[40], SessionExpiry::OnDisconnect),
+        )
+        .expect("an open on disconnect is admitted"),
+    );
+    assert!(
+        admitted(
+            &mut owner,
+            open_input(41, &[41], SessionExpiry::OnDisconnect)
+        )
+        .is_none(),
+        "a second open on disconnect joined beyond the bound of the fenced ends"
+    );
+    // An open that can leave no fenced end still joins.
+    assert!(admitted(&mut owner, open_input(42, &[42], EXPIRY)).is_some());
+    // The first one's transport closes in flight; its commit brings its
+    // close follow-up, which joins without an admission.
+    let _ = admitted(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: ConnectionGeneration::new(40),
+        },
+    );
+    assert!(matches!(
+        answer(
+            &mut owner,
+            open,
+            committed(opened(40, SessionExpiry::OnDisconnect, 0))
+        ),
+        StepOutcome::Applied { .. }
+    ));
+    let follow_up = owner
+        .lifecycle
+        .iter()
+        .find(|f| {
+            matches!(f.command.action,
+                SessionAction::Close { guard, .. } if guard.session == SessionId::new(40))
+        })
+        .map(|f| (f.in_flight.answers.persist_id(), f.in_flight.operation))
+        .expect("the close follow-up");
+    // Their group rolls back: the end and the follow-up are both fenced.
+    fence(&mut owner, end);
+    fence(&mut owner, follow_up);
+    assert_eq!(owner.fenced_ends.len(), MAX_CONCURRENT_SESSION_OPENS);
+}
+
 /// `reach-followup-grouped`: an open with expiry on disconnect whose
 /// transport closes in flight joins other operations, and its close
 /// follow-up takes its place beside them.
