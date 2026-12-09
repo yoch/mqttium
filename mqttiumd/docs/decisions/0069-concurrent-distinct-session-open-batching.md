@@ -93,9 +93,18 @@ opening throughput was capped at one client per `fsync` round-trip.
    - **Progress** (the rule chosen from the model). The drain barrier: while
      a PUBLISH, SUBSCRIBE or UNSUBSCRIBE deferred by the adapter may wait for
      the lifecycle to empty (`Owner::set_lifecycle_barrier`, raised by the
-     runtime for any such deferred packet), or a read of the Will inventory
-     is owed, nothing joins a live lifecycle; the read is asked for as soon
-     as an answer empties the lifecycle. The places kept for opens:
+     runtime for any such deferred packet), nothing joins a live lifecycle.
+     An owed read of the Will inventory, which also needs an empty
+     lifecycle, does not raise it: raised for it, it held every open alone
+     from the start-up read on and its prompt request reordered the
+     deterministic replays; its progress under a continuous lifecycle stays
+     open (the model's `progress-batched-will-starved`). With one operation
+     at a time the lifecycle emptied between two flights, so a Will read
+     could start between two expiries; section 3 can delay it to the end of
+     an expiry wave (about two seconds for 4 095 sessions on the reference
+     disk), a regression knowingly taken. The narrower rule (the barrier
+     raised for a Will read owed after the first read has run) belongs to
+     the change of the runtime's input scheduling that follows. The places kept for opens:
      detachments, closes, Will ends and expiries take at most
      `MAX_CONCURRENT_SESSION_OPENS - LIFECYCLE_OPEN_RESERVE` = 12 of the 16
      places. The runtime queues and takes 16 due expiries per pass
