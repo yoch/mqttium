@@ -218,6 +218,13 @@ impl Points {
 /// checkpoint threshold, or after this long, whichever comes first.
 const CHECKPOINT_RETRY_AFTER: Duration = Duration::from_secs(1);
 
+/// How long a frame at the cap of `.mlog.next` may wait for the worker of
+/// the image to end before it is refused. Zero: a hung or slow image
+/// write never holds the writer, whose every request would wait with it;
+/// a refusal there leaves operations undecided, resolved later (record
+/// 0075). The mechanism holds for a positive value.
+pub const CAP_WORKER_WAIT: Duration = Duration::ZERO;
+
 /// What the checkpoints of a log store cost its writer, since it was
 /// opened. Durations are in microseconds, on the writer thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -233,12 +240,17 @@ pub struct CheckpointStats {
     pub harvest_us_max: u64,
     /// Attempts of a checkpoint that failed (image, installation, worker).
     pub failures: u64,
-    /// Frames that reached the cap and waited for the checkpoint.
+    /// Frames that reached the cap and took the remaining steps of the
+    /// rotation there (a finished image installed, `.mlog.next` promoted,
+    /// or a failed attempt started again); never a wait for the worker.
     pub cap_waits: u64,
     pub cap_wait_us_total: u64,
     pub cap_wait_us_max: u64,
-    /// Frames refused at the cap.
+    /// Frames refused at the cap, for any reason.
     pub cap_refusals: u64,
+    /// Of those, frames refused at once because the worker was still
+    /// writing the image (`LogStore::take_checkpoint_stall_notice`).
+    pub cap_stalls: u64,
 }
 
 fn elapsed_us(since: Instant) -> u64 {
@@ -1128,6 +1140,9 @@ enum Checkpoint {
     Writing {
         state: Arc<DurableState>,
         worker: JoinHandle<Result<PreparedImage, OpenError>>,
+        /// Disconnected when the worker's body ends (a panic included):
+        /// what a bounded wait at the cap waits on.
+        done: std::sync::mpsc::Receiver<()>,
     },
     /// `<path>` names the checkpoint at `R1`.
     Installed,
@@ -1140,6 +1155,21 @@ enum Checkpoint {
 enum Repair {
     Checkpoint,
     Log,
+}
+
+/// How far a rotation may be advanced, and whether it may wait.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Advance {
+    /// After a committed write: a failed attempt is made again only once it
+    /// is due; a worker still writing is left to it.
+    Background,
+    /// A frame at the cap of `.mlog.next`: a failed attempt is made again
+    /// now (its pacing was checked by the caller), a finished image is
+    /// installed and `.mlog.next` promoted; a worker still writing is left
+    /// to it. Nothing waits on the worker: this is the request path.
+    AtCap,
+    /// The explicit checkpoint: every step now, the worker joined.
+    Join,
 }
 
 /// How the installation of a checkpoint image ended.
@@ -1214,6 +1244,12 @@ pub struct LogStore {
     stalled: bool,
     /// Whether the stall was reported ([`LogStore::take_stall_notice`]).
     stall_reported: bool,
+    /// A frame was refused at the cap while the worker was still writing
+    /// the image: cleared when that worker is joined.
+    image_stall: bool,
+    /// Whether this episode was reported
+    /// ([`LogStore::take_checkpoint_stall_notice`]).
+    image_stall_reported: bool,
     /// What looks like checkpoint images an earlier binary left beside the
     /// database, found at the open and kept (`images_left_beside`).
     left_beside: Vec<PathBuf>,
@@ -1368,6 +1404,8 @@ impl LogStore {
                     dir_sync_due: false,
                     stalled: false,
                     stall_reported: false,
+                    image_stall: false,
+                    image_stall_reported: false,
                     left_beside,
                     left_beside_reported: false,
                     points,
@@ -1565,6 +1603,8 @@ impl LogStore {
             dir_sync_due: false,
             stalled: false,
             stall_reported: false,
+            image_stall: false,
+            image_stall_reported: false,
             left_beside,
             left_beside_reported: false,
             points,
@@ -1639,6 +1679,32 @@ impl LogStore {
         )
     }
 
+    /// Whether frames past the cap of `.mlog.next` are being refused because
+    /// the worker is still writing the image: the episode starts at the
+    /// first frame refused for that and ends when the worker is joined,
+    /// which the first write after it finished does, at once.
+    #[must_use]
+    pub fn is_checkpoint_stalled(&self) -> bool {
+        self.image_stall
+    }
+
+    /// True once per episode of [`is_checkpoint_stalled`](Self::is_checkpoint_stalled),
+    /// the first time it is asked: the transition to report. Nothing is to
+    /// be done by the operator: writes resume once the image is written. A
+    /// worker that never finishes holds the episode, and the store's lease.
+    pub fn take_checkpoint_stall_notice(&mut self) -> bool {
+        let notice = self.image_stall && !self.image_stall_reported;
+        self.image_stall_reported |= notice;
+        notice
+    }
+
+    /// The worker of the image was joined: an episode of refusals at the
+    /// cap, if any, is over.
+    fn image_joined(&mut self) {
+        self.image_stall = false;
+        self.image_stall_reported = false;
+    }
+
     /// The cause of a write answered unknown before its frame was written.
     fn unwritten_cause(&self) -> UnknownCause {
         if self.stalled {
@@ -1710,7 +1776,7 @@ impl LogStore {
             self.repair_now()?;
         }
         if self.rotation.is_some() {
-            self.advance_rotation(true)?;
+            self.advance_rotation(Advance::Join)?;
         }
         if self.repair.is_some() {
             self.repair_now()?;
@@ -1718,7 +1784,7 @@ impl LogStore {
         if self.store.revision > self.wal_base_rev {
             self.start_rotation()?;
             if self.rotation.is_some() {
-                self.advance_rotation(true)?;
+                self.advance_rotation(Advance::Join)?;
             }
         }
         // The last promotion can leave a repair due (`.mlog` no longer
@@ -1970,7 +2036,13 @@ impl LogStore {
     fn spawn_image(
         &self,
         state: &Arc<DurableState>,
-    ) -> Result<JoinHandle<Result<PreparedImage, OpenError>>, OpenError> {
+    ) -> Result<
+        (
+            JoinHandle<Result<PreparedImage, OpenError>>,
+            std::sync::mpsc::Receiver<()>,
+        ),
+        OpenError,
+    > {
         let path = self.path.clone();
         let temp_dir = self.temp_dir.clone();
         let policy = self.policy.clone();
@@ -1978,15 +2050,20 @@ impl LogStore {
         let state = Arc::clone(state);
         #[cfg(feature = "log-write-points")]
         let gate = self.image_gate.clone();
+        // Dropped when the body ends, normally or by a panic: the receiver
+        // then reads the end without joining.
+        let (ended, done) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new()
             .name("mqttiumd-log-checkpoint".to_owned())
             .spawn(move || {
+                let _ended = ended;
                 #[cfg(feature = "log-write-points")]
                 if let Some(gate) = gate {
                     gate();
                 }
                 prepare_state_image_in(&temp_dir, &path, &state, policy.as_ref(), &lease)
             })
+            .map(|worker| (worker, done))
             .map_err(OpenError::WriterLock)
     }
 
@@ -2012,9 +2089,9 @@ impl LogStore {
 
     /// Advances a rotation in progress: starts the worker of its image when
     /// due, installs the image once the worker finished, then promotes
-    /// `.mlog.next`. With `force` every step is taken now, the worker
-    /// joined: the explicit checkpoint. Without, nothing here waits.
-    fn advance_rotation(&mut self, force: bool) -> Result<(), OpenError> {
+    /// `.mlog.next`. Only `Advance::Join` (the explicit checkpoint) waits
+    /// for the worker; otherwise nothing here waits.
+    fn advance_rotation(&mut self, mode: Advance) -> Result<(), OpenError> {
         let total = self.wal_len();
         let Some(mut rotation) = self.rotation.take() else {
             return Ok(());
@@ -2022,7 +2099,7 @@ impl LogStore {
         // A panic in a step puts the rotation back before it unwinds, so
         // that `Drop` still joins a worker that is writing its image.
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.step_rotation(&mut rotation, total, force)
+            self.step_rotation(&mut rotation, total, mode)
         }));
         let step = match step {
             Ok(step) => step,
@@ -2042,12 +2119,12 @@ impl LogStore {
         &mut self,
         rotation: &mut Rotation,
         total: u64,
-        force: bool,
+        mode: Advance,
     ) -> Result<bool, OpenError> {
         loop {
             match &rotation.checkpoint {
                 Checkpoint::Pending { state, retry_at } => {
-                    if !force
+                    if mode == Advance::Background
                         && total < *retry_at
                         && self.retry_after.is_some_and(|at| Instant::now() < at)
                     {
@@ -2055,8 +2132,12 @@ impl LogStore {
                     }
                     let state = Arc::clone(state);
                     match self.spawn_image(&state) {
-                        Ok(worker) => {
-                            rotation.checkpoint = Checkpoint::Writing { state, worker };
+                        Ok((worker, done)) => {
+                            rotation.checkpoint = Checkpoint::Writing {
+                                state,
+                                worker,
+                                done,
+                            };
                             let _ = self.points.pass(StorePoint::WorkerStarted);
                         }
                         Err(error) => {
@@ -2069,17 +2150,31 @@ impl LogStore {
                         }
                     }
                 }
-                Checkpoint::Writing { worker, .. } => {
-                    if !force && !worker.is_finished() {
+                Checkpoint::Writing { worker, done, .. } => {
+                    // At the cap the writer waits at most `CAP_WORKER_WAIT`
+                    // for the worker to end (its end signals `done`, by a
+                    // send or by the sender dropped, a panic included);
+                    // after a commit it does not wait at all.
+                    let ended = worker.is_finished()
+                        || (mode == Advance::AtCap
+                            && !matches!(
+                                done.recv_timeout(CAP_WORKER_WAIT),
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            ));
+                    if mode != Advance::Join && !ended {
                         return Ok(false);
                     }
-                    let Checkpoint::Writing { state, worker } =
+                    let Checkpoint::Writing { state, worker, .. } =
                         std::mem::replace(&mut rotation.checkpoint, Checkpoint::Installed)
                     else {
                         unreachable!("matched above");
                     };
-                    // The worker never waits on the writer: this join ends.
-                    let installed = match worker.join() {
+                    // Finished, or the explicit checkpoint: the worker never
+                    // waits on the writer, so this join ends when its image
+                    // write does.
+                    let joined = worker.join();
+                    self.image_joined();
+                    let installed = match joined {
                         Ok(Ok(image)) => self.install_prepared(&image),
                         Ok(Err(error)) => Err(error),
                         Err(_) => {
@@ -2136,15 +2231,20 @@ impl LogStore {
     /// Whether the frame that would end the segment appended to at
     /// `needed_end` may be written. Under a rotation, `.mlog.next` holds at
     /// most `2 × checkpoint_bytes` (one frame may cross the line): there the
-    /// writer completes the rotation first, waiting for the worker, which
-    /// is the backpressure of a checkpoint slower than the log; a failed
-    /// checkpoint is attempted at most once per `CHECKPOINT_RETRY_AFTER`
-    /// and the frame refused meanwhile. A refused frame is answered as a
-    /// failed write (`Commit` unknown for a command) although it was not
-    /// written: the store contract has no other answer for "not written"
-    /// than `FailingMedium`, which means a medium declared failing, and
-    /// the runtime treats every unknown cause alike. Disk use stays below the sealed
-    /// segment, the cap and one frame, a preallocation chunk and one image.
+    /// writer takes the remaining steps of the rotation first, without ever
+    /// waiting for the worker. While the worker is still writing the image
+    /// the frame is refused at once (the backpressure of a checkpoint
+    /// slower than the log), the episode reported once
+    /// (`take_checkpoint_stall_notice`); a finished image is installed and
+    /// `.mlog.next` promoted, then the frame is written; a failed checkpoint
+    /// is attempted at most once per `CHECKPOINT_RETRY_AFTER` and the frame
+    /// refused meanwhile. A refused frame is answered as a failed write
+    /// (`Commit` unknown for a command) although it was not written: the
+    /// store contract has no other answer for "not written" than
+    /// `FailingMedium`, which means a medium declared failing, and the
+    /// runtime treats every unknown cause alike. Disk use stays below the
+    /// sealed segment, the cap and one frame, a preallocation chunk and one
+    /// image.
     fn within_cap(&mut self, needed_end: u64) -> bool {
         let cap = self.checkpoint_bytes.saturating_mul(2);
         if self.wal_len < cap || needed_end <= cap {
@@ -2160,7 +2260,18 @@ impl LogStore {
             return false;
         }
         let started = Instant::now();
-        let done = self.advance_rotation(true).is_ok();
+        let advanced = self.advance_rotation(Advance::AtCap);
+        if matches!(
+            self.rotation.as_ref().map(|r| &r.checkpoint),
+            Some(Checkpoint::Writing { .. })
+        ) {
+            // Still writing when it was looked at: not waited for.
+            self.image_stall = true;
+            self.stats.cap_stalls += 1;
+            self.stats.cap_refusals += 1;
+            return false;
+        }
+        let done = advanced.is_ok() && self.rotation.is_none();
         let s = &mut self.stats;
         record(
             &mut s.cap_waits,
@@ -2184,7 +2295,7 @@ impl LogStore {
         if !matches!(rotation.checkpoint, Checkpoint::Writing { .. }) {
             return;
         }
-        let Checkpoint::Writing { state, worker } =
+        let Checkpoint::Writing { state, worker, .. } =
             std::mem::replace(&mut rotation.checkpoint, Checkpoint::Installed)
         else {
             unreachable!("matched above");
@@ -2197,6 +2308,7 @@ impl LogStore {
             Err(_) => remove_leftover_temps(&self.temp_dir),
         }
         rotation.checkpoint = Checkpoint::Pending { state, retry_at: 0 };
+        self.image_joined();
     }
 
     /// Renames `.mlog.next` over `.mlog`, once the checkpoint that
@@ -2344,7 +2456,7 @@ impl LogStore {
             }
             let before = self.rotation_phase();
             let started = Instant::now();
-            let _ = self.advance_rotation(false);
+            let _ = self.advance_rotation(Advance::Background);
             if self.repair.is_some() {
                 let _ = self.repair_now();
             }
@@ -2379,7 +2491,7 @@ impl LogStore {
             return;
         }
         // The worker writes the image; the writer goes on committing.
-        let _ = self.advance_rotation(false);
+        let _ = self.advance_rotation(Advance::Background);
     }
 
     fn prepare_frame(&mut self, record_count: u16, write_body: impl FnOnce(&mut Vec<u8>)) {

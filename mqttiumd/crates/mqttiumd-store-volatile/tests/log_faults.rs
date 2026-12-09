@@ -642,6 +642,17 @@ fn a_stall_in_a_threshold_checkpoint_is_reported_once_and_named_by_later_writes(
         assert!(seq < 14, "the cap of the second segment installs the image");
         let more = world.admission(seq, u16::try_from(seq).unwrap(), b"more", &[world.b]);
         let answer = world.store.apply(&more);
+        if answer == Applied::unknown(UnknownCause::Commit) && world.store.is_checkpoint_stalled()
+        {
+            // Refused at the cap while the worker writes the image, without
+            // waiting for it: submitted again once it ended.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while world.store.image_in_progress() {
+                assert!(std::time::Instant::now() < deadline, "the worker ends");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            continue;
+        }
         assert!(
             answer.committed_now() || answer == Applied::unknown(UnknownCause::Stalled),
             "{answer:?}"

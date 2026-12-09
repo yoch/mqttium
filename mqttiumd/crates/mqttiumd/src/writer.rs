@@ -197,7 +197,10 @@ impl StoreBackend {
 
     /// Reports once that a log store stalled: it writes nothing more until
     /// it is reopened. The stall can happen in a checkpoint the store
-    /// started by itself, whose error no caller sees.
+    /// started by itself, whose error no caller sees. Reports as well,
+    /// once each, an episode of writes refused at the cap while the
+    /// checkpoint image is written, and the files the open found beside
+    /// the database that look like images an earlier binary left.
     fn report_stall(&mut self, events: &Events) {
         if let Self::Log(store) = self {
             report_log_stall(store, events);
@@ -295,12 +298,29 @@ impl StoreBackend {
     }
 }
 
-/// Reports once that `store` stalled, with a reopen as the recovery.
+/// Reports once that `store` stalled, with a reopen as the recovery; once
+/// per episode that writes at the cap are refused while the worker writes
+/// the checkpoint image, which ends by itself when the image is written;
+/// and once the count of files beside the database the open kept although
+/// they look like images an earlier binary left (an operator's backup can
+/// have that name): theirs to remove.
 fn report_log_stall(store: &mut mqttiumd_store_volatile::LogStore, events: &Events) {
     if store.take_stall_notice() {
         let _ = events.emit(
             "log_store_stalled",
             json!({"details":{"cause":"checkpoint_rename_undetermined","recovery":"reopen"}}),
+        );
+    }
+    if store.take_checkpoint_stall_notice() {
+        let _ = events.emit(
+            "log_checkpoint_stalled",
+            json!({"details":{"cause":"image_write_pending","recovery":"automatic"}}),
+        );
+    }
+    if let Some(images) = store.take_leftover_notice() {
+        let _ = events.emit(
+            "log_store_leftovers",
+            json!({"details":{"images":images,"cleanup":"operator"}}),
         );
     }
 }
@@ -7658,7 +7678,10 @@ mod tests {
         let (open, gate) = std::sync::mpsc::channel::<()>();
         let gate = std::sync::Mutex::new(gate);
         log.set_image_gate(Some(Arc::new(move || {
-            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            let _ = gate
+                .lock()
+                .unwrap()
+                .recv_timeout(mqttiumd_store_volatile::log::CAP_WORKER_WAIT * 4 + Duration::from_secs(10));
         })));
         log.set_checkpoint_bytes(0);
         let mut store = StoreBackend::Log(log);
@@ -7677,7 +7700,7 @@ mod tests {
         for n in 1..40u8 {
             let (done, took) = create(&mut store, n);
             assert!(
-                took < Duration::from_secs(1),
+                took < mqttiumd_store_volatile::log::CAP_WORKER_WAIT + Duration::from_secs(1),
                 "write {n} waited {took:?} for the worker"
             );
             refused += u32::from(!done);
@@ -7758,9 +7781,19 @@ mod tests {
         );
         let stalled =
             |store: &StoreBackend| matches!(store, StoreBackend::Log(log) if log.is_stalled());
+        // A write at the cap is refused at once while the worker writes the
+        // image; the first one after it ended installs the image.
+        let busy = |store: &StoreBackend| {
+            matches!(store, StoreBackend::Log(log) if log.image_in_progress())
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
         for n in 0..4u8 {
             if stalled(&store) {
                 break;
+            }
+            while busy(&store) {
+                assert!(Instant::now() < deadline, "the worker ends");
+                std::thread::sleep(Duration::from_millis(2));
             }
             let _ = store.admin(mqttiumd_store_api::AdminCommand::CreateSession {
                 client_id: vec![b'w', n],

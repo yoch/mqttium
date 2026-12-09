@@ -1957,7 +1957,23 @@ fn log_does_not_retry_a_failed_checkpoint_at_every_commit() {
         sequence += 1;
         let packet_id = u16::try_from(sequence).expect("small");
         let command = world.admission(sequence, packet_id, &[0x5a; 1024], &[world.b]);
-        assert!(world.store.apply(&command).committed_now(), "{sequence}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let answer = world.store.apply(&command);
+            if answer.committed_now() {
+                break;
+            }
+            // Refused at the cap while the worker writes the image, without
+            // waiting for it: submitted again once it ended.
+            assert!(
+                world.store.is_checkpoint_stalled() && std::time::Instant::now() < deadline,
+                "{sequence}: {answer:?}"
+            );
+            while world.store.image_in_progress() {
+                assert!(std::time::Instant::now() < deadline, "the worker ends");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
     };
 
     // The checkpoint file cannot be replaced: every attempt fails.

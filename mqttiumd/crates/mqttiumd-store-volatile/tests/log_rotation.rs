@@ -24,7 +24,7 @@ use mqttiumd_lab::store::conformance::{World, fixture_limits};
 use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
 use mqttiumd_store_sqlite::OpenError;
 use mqttiumd_store_volatile::LogStore;
-use mqttiumd_store_volatile::log::{ImageGate, StoreHook, StorePoint};
+use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -284,8 +284,21 @@ impl Run {
     /// One more operation: an admission, or every seventh a session created
     /// by the administration, which is not idempotent. `Err(())` when it
     /// crashed; its frame is then synced and applied.
+    ///
+    /// A frame refused at the cap of `.mlog.next` because the worker was
+    /// still writing the image is submitted again once the worker ended
+    /// (`await_image`): what a client does with an unknown answer, and what
+    /// these scenarios assume of a worker slower than the log.
     fn step(&mut self) -> Result<bool, ()> {
-        self.step_once()
+        loop {
+            let stalls = self.world.store.checkpoint_stats().cap_stalls;
+            let committed = self.step_once();
+            if committed != Ok(false) || self.world.store.checkpoint_stats().cap_stalls == stalls {
+                return committed;
+            }
+            self.sequence -= 1;
+            await_image(&self.world.store);
+        }
     }
 
     /// One more operation, as `step`, answered by the store as it is.
@@ -315,11 +328,11 @@ impl Run {
     }
 
     /// One step while this thread holds the image worker at a closed gate
-    /// (`open` opens it). Below the cap of `.mlog.next` nothing waits for
-    /// that worker; at the cap the writer, this thread, would join it while
-    /// it waits for this thread: a step that could reach the cap opens the
-    /// gate first and fails, naming how close it came. `frame` is the
-    /// largest frame seen so far, updated.
+    /// (`open` opens it), below the cap of `.mlog.next`: at the cap the
+    /// frame would be refused while the worker is held, and `step` would
+    /// wait for the gate. A step that could reach the cap opens the gate
+    /// first and fails, naming how close it came. `frame` is the largest
+    /// frame seen so far, updated.
     fn step_held(
         &mut self,
         open: &std::sync::mpsc::Sender<()>,
@@ -2071,7 +2084,8 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
     let script = Arc::new(Mutex::new(Script::default()));
     let mut run = Run::new("cap-stall", &script);
     // Opened by the test below; by itself only long after any bound here.
-    let (gate, open) = closed_gate_within(std::time::Duration::from_secs(10));
+    let (gate, open) =
+        closed_gate_within(CAP_WORKER_WAIT * 4 + std::time::Duration::from_secs(10));
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
     run.step_to_the_cap();
@@ -2081,7 +2095,7 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
         let started = std::time::Instant::now();
         let answer = run.step_once();
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
+            started.elapsed() < CAP_WORKER_WAIT + std::time::Duration::from_secs(1),
             "attempt {attempt}: the frame at the cap waited {:?} for the worker",
             started.elapsed()
         );
@@ -2094,11 +2108,24 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
         "nothing written, both segments kept"
     );
     let stats = run.world.store.checkpoint_stats();
-    assert_eq!((stats.cap_waits, stats.cap_refusals), (0, 3), "{stats:?}");
+    assert_eq!(
+        (stats.cap_waits, stats.cap_refusals, stats.cap_stalls),
+        (0, 3, 3),
+        "{stats:?}"
+    );
+    assert!(run.world.store.is_checkpoint_stalled());
+    assert!(run.world.store.take_checkpoint_stall_notice(), "reported");
+    assert!(!run.world.store.take_checkpoint_stall_notice(), "once");
+    assert_eq!(run.step_once(), Ok(false));
+    assert!(
+        !run.world.store.take_checkpoint_stall_notice(),
+        "once per episode"
+    );
     assert_eq!(second_process_opens(&run.path), "WriterAlive");
     open.send(()).unwrap();
     await_image(&run.world.store);
     assert_eq!(run.step_once(), Ok(true), "the rotation completes, then the frame");
+    assert!(!run.world.store.is_checkpoint_stalled(), "the episode ends");
     let stats = run.world.store.checkpoint_stats();
     assert_eq!(stats.cap_waits, 1, "{stats:?}");
     let expected = run.world.store.snapshot().unwrap();
@@ -2112,6 +2139,51 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
         expected,
     }
     .recovers("after a wait at the cap");
+}
+
+/// A worker slower than the log that ends within `CAP_WORKER_WAIT`: the
+/// frame at the cap waits for it, takes the remaining steps of the
+/// rotation and is committed; no refusal, nothing reported. With the bound
+/// at zero no worker still writing ends within it: the frame is refused at
+/// once (the test above), and what remains here is that a worker already
+/// ended is harvested at the cap with no refusal and no report.
+#[test]
+fn a_worker_that_ends_within_the_wait_at_the_cap_holds_no_frame() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("cap-slow", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    run.step_to_the_cap();
+    let opener = if CAP_WORKER_WAIT.is_zero() {
+        open.send(()).unwrap();
+        await_image(&run.world.store);
+        None
+    } else {
+        let delay = CAP_WORKER_WAIT / 4;
+        Some(std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            open.send(()).unwrap();
+        }))
+    };
+    assert_eq!(run.step_once(), Ok(true), "the frame at the cap is committed");
+    if let Some(opener) = opener {
+        opener.join().unwrap();
+    }
+    let stats = run.world.store.checkpoint_stats();
+    assert_eq!((stats.cap_waits, stats.cap_stalls), (1, 0), "{stats:?}");
+    assert!(!run.world.store.take_checkpoint_stall_notice(), "nothing reported");
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a worker that ended within the wait");
 }
 
 /// A checkpoint that keeps failing does not let `.mlog.next` grow without
