@@ -518,6 +518,11 @@ struct CloseFacts {
 #[derive(Default)]
 struct PeerCold {
     opened_by_foreign: Option<OperationId>,
+    /// The end of the peer's input, decided while the core applies the
+    /// inputs queued before it (`Runtime::on_input_ended`): the facts the
+    /// next latch takes, unless the client's DISCONNECT latches its own. Not
+    /// a decision yet: the replies of those inputs are still queued.
+    input_end: Option<CloseFacts>,
     /// The facts of the close, latched once at the first decision to close
     /// (`Runtime::latch_close_facts`; a closing reply's code and instant by
     /// `Peer::set_closing`, its session clock then in the same step).
@@ -3958,6 +3963,20 @@ impl Runtime<'_> {
         {
             return Ok(Some(facts));
         }
+        // The end of the peer's input came first: a closing reply or a
+        // close decided while the inputs before it were applied keeps the
+        // end's facts. The client's DISCONNECT, read before the end, keeps
+        // its own.
+        let end = self
+            .peers
+            .get_mut(&generation)
+            .and_then(|peer| peer.cold.as_deref_mut())
+            .and_then(|cold| cold.input_end.take());
+        if let Some(end) = end
+            && disconnect.is_none()
+        {
+            return Ok(self.write_close_facts(generation, end, true));
+        }
         let observed_at = match disconnect {
             Some((_, _, observed_at)) => observed_at,
             None => self.session_now()?,
@@ -4030,11 +4049,13 @@ impl Runtime<'_> {
     }
 
     /// The peer ended its input (`code`) and its transport still writes.
-    /// The end is the decision to close, unless one came before. The
-    /// inputs already queued are applied first, as the connection's last:
-    /// their replies are queued (a closing one among them, whose facts the
-    /// end's then replace: the end was decided before it); then
-    /// everything queued for the connection is flushed before it retires.
+    /// The end is the decision to close, unless one came before. Its facts
+    /// are reserved (`PeerCold::input_end`) before the inputs already
+    /// queued are applied, as the connection's last: their replies are
+    /// queued, and a closing reply or a close among them takes the end's
+    /// facts (the end was decided before it), even when its flush is done
+    /// at once. Then everything queued for the connection is flushed
+    /// before it retires.
     fn on_input_ended(
         &mut self,
         generation: ConnectionGeneration,
@@ -4043,27 +4064,19 @@ impl Runtime<'_> {
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
-        let decided_before = peer.cold.as_ref().is_some_and(|c| c.closing.is_some());
-        let end = if decided_before {
-            None
-        } else {
-            Some(CloseFacts {
+        if !peer.cold.as_ref().is_some_and(|c| c.closing.is_some()) {
+            let end = CloseFacts {
                 code,
                 decided: crate::mono::now(),
                 observed_at: Some(self.session_now()?),
                 expiry: None,
                 will: None,
-            })
-        };
-        self.drain_inputs()?;
-        if let Some(end) = end
-            && self
-                .peers
-                .get(&generation)
-                .is_some_and(|peer| peer.retire_code().is_none())
-        {
-            self.write_close_facts(generation, end, true);
+            };
+            if let Some(peer) = self.peers.get_mut(&generation) {
+                peer.cold_mut().input_end = Some(end);
+            }
         }
+        self.drain_inputs()?;
         self.begin_closing_flush(generation, code)
     }
 
