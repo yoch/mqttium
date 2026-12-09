@@ -2201,14 +2201,14 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
 
 /// The binaries before the temporary directory wrote a checkpoint image
 /// beside the database, `<name>.snapshot.<pid>.<seq>.tmp`, and SQLite its
-/// `-journal`; a crash left them there. The open removes, under the lease,
-/// such a file only when it is a regular file of the effective user that
-/// holds a SQLite database header and no name of a store is derived from
-/// it (no store was ever opened at that name), and its journal with it.
-/// Anything else beside the database is kept: the broker's events journal
-/// or another store's checkpoint may have such a name.
+/// `-journal`; a crash left them there. The open removes none of them: an
+/// operator's backup can look the same. It counts, once, the files that
+/// look like such images (a regular file of the effective user that holds
+/// a SQLite database header, no name of a store derived from it), for the
+/// operator, and nothing else: not the broker's events journal, another
+/// store's checkpoint, a link, a journal alone.
 #[test]
-fn images_the_previous_binary_left_beside_the_database_are_removed_and_nothing_else() {
+fn images_the_previous_binary_left_beside_the_database_are_kept_and_counted() {
     let dir = temp_dir("old-images");
     let path = dir.join("store.sqlite");
     let mut store =
@@ -2225,7 +2225,7 @@ fn images_the_previous_binary_left_beside_the_database_are_removed_and_nothing_e
     assert!(image.starts_with(b"SQLite format 3\0"));
     let mut journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
     journal.resize(512, 0);
-    let removed = [
+    let counted = [
         (suffixed(&path, ".snapshot.41.7.tmp"), image.clone()),
         (
             suffixed(&path, ".snapshot.41.7.tmp-journal"),
@@ -2249,7 +2249,7 @@ fn images_the_previous_binary_left_beside_the_database_are_removed_and_nothing_e
         (suffixed(&a_store, ".writer-lock"), Vec::new()),
         (dir.join("other.sqlite.snapshot.41.13.tmp"), image.clone()),
     ];
-    for (name, bytes) in removed.iter().chain(&kept) {
+    for (name, bytes) in counted.iter().chain(&kept) {
         std::fs::write(name, bytes).unwrap();
     }
     let linked = suffixed(&path, ".snapshot.41.14.tmp");
@@ -2257,14 +2257,20 @@ fn images_the_previous_binary_left_beside_the_database_are_removed_and_nothing_e
     std::fs::write(&target, &image).unwrap();
     std::os::unix::fs::symlink(&target, &linked).unwrap();
 
-    let store =
+    let mut store =
         LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true).unwrap();
     assert_eq!(store.snapshot().unwrap(), expected);
+    assert_eq!(
+        store.images_left_beside(),
+        [
+            suffixed(&path, ".snapshot.41.7.tmp"),
+            suffixed(&path, ".snapshot.41.8.tmp"),
+        ]
+    );
+    assert_eq!(store.take_leftover_notice(), Some(2), "reported");
+    assert_eq!(store.take_leftover_notice(), None, "once");
     drop(store);
-    for (name, _) in &removed {
-        assert!(!name.exists(), "{} is removed", name.display());
-    }
-    for (name, bytes) in &kept {
+    for (name, bytes) in counted.iter().chain(&kept) {
         assert_eq!(
             std::fs::read(name).ok().as_ref(),
             Some(bytes),
