@@ -49,12 +49,19 @@ depend on one sector write; this record describes the corrected form.
   exactly `mqttiumd log store temporary directory\n`. It holds only
   temporary files, never needed across a restart: `snapshot.<pid>.<seq>.tmp`
   (a checkpoint image; SQLite may leave its `-journal` beside it) and
-  `mlog.rotate.<pid>.<seq>.tmp` (a segment before its rename). An open
+  `mlog.rotate.<pid>.<seq>.tmp` (a segment before its rename). The record
+  is published atomically: written and synced as `owner.staging`, renamed
+  to `owner`, the directory synced; a power loss leaves the record whole
+  or absent, with at most a torn staging file. An open
   adopts an existing directory only when it is owned by the effective user
   of the process and writable neither by its group nor by others
-  (`mode & 0o022 == 0`), and holds that record (or nothing but a prefix of
-  it, a crash while it was written); it removes there only regular files
-  with a temporary name, and refuses to open
+  (`mode & 0o022 == 0`), and holds that record; or holds nothing else than
+  a prefix of the record (written in place by an earlier form of this
+  change) or no record, and at most a staging file that is a torn write of
+  the record (no longer than it, each byte the record's or zero): the
+  record is then published again. A staging file beside a whole record is
+  removed; one with any other content refuses the open. It removes there
+  only regular files with a temporary name, and refuses to open
   (`log_temporary_directory_not_owned`) when anything else is at that name,
   a directory another user made or may write to included, empty or
   marked; such a directory is left as it is (no `chmod`). In a directory
@@ -368,7 +375,7 @@ Everything this record changes in what is written, in one place:
 |---|---|---|
 | `.mlog` header flags | `0x0001` unsealed, `0x0007` sealed (one byte written in place) | `0x0003` (the one-bit seal of the rotation line before its review): refused as `UnsupportedLogFormat` when written whole with its check, as `Corrupt` when the check is that of a legal value (below) |
 | `<path>.mlog.next` | an ordinary unsealed v2 segment | |
-| `<path>.mqttiumd-tmp/` and its `owner` record | created at every open of a `log` store, mode `0o700`, kept | temporaries beside the database: `<path>.mlog.rotate.*.tmp` no longer created or removed; `<path>.snapshot.<pid>.<seq>.tmp` no longer created by the `log` store, never removed by it, and counted and reported at its open under the rule below |
+| `<path>.mqttiumd-tmp/` and its `owner` record | created at every open of a `log` store, mode `0o700`, kept; the record published by a rename from `owner.staging` | temporaries beside the database: `<path>.mlog.rotate.*.tmp` no longer created or removed; `<path>.snapshot.<pid>.<seq>.tmp` no longer created by the `log` store, never removed by it, and counted and reported at its open under the rule below |
 | checkpoint `<path>` | unchanged SQLite format | |
 
 - A store written by the integration branch before this record (an
