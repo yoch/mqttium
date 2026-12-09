@@ -232,31 +232,36 @@ fn detached() {
     assert_eq!(stored(&world, 1), Some(RawExchangeState::AwaitPubrel));
 }
 
-/// `absent.publish.admit` says TRANSITION with Persist whenever the box
-/// has room; `.defer` says DEFER when it has not.
+/// A permanent limit closes the connection; a temporary one hands the
+/// PUBLISH back whatever the room of the box (`.absent.publish.limit_*`).
 #[test]
 fn admission_limits() {
     // A payload larger than the recovered limit closes the connection.
     let mut world = at(S0, &[]);
-    let stepped = step(&mut world, Action::Publish { pid: 1, big: true });
+    let probe = Action::Publish { pid: 1, big: true };
+    expect_row(&world, probe, "absent.publish.limit_close", "CLOSE");
+    let stepped = step(&mut world, probe);
     assert_eq!(kinds(&stepped), ["CloseConnection"]);
     // One exchange per session, the owner admitting it: the next waits.
     let mut world = at(ONE_EXCHANGE, &[publish(1)]);
-    let stepped = step(&mut world, publish(2));
-    assert!(matches!(
-        stepped.outcome,
-        StepOutcome::NeedCapacity { need, .. } if need.resource == Resource::ExchangeSlots
-    ));
-    // One exchange per session, owed by the client: the connection closes,
-    // even with a full box.
-    let mut world = at(
-        ONE_EXCHANGE,
-        &[publish(1), result(0, OutcomeChoice::Committed)],
-    );
+    let probe = publish(2);
+    expect_row(&world, probe, "absent.publish.limit_defer", "DEFER");
+    let stepped = step(&mut world, probe);
+    assert!(short_of(&stepped, Resource::ExchangeSlots));
+    // One exchange per session, owed by the client: the connection closes
+    // with the last place of the box, and waits for one when there is none.
+    let trace = [publish(1), result(0, OutcomeChoice::Committed)];
+    let mut world = at(ONE_EXCHANGE, &trace);
     world.fill(PROFILES[ONE_EXCHANGE].box_slots - 1);
+    expect_row(&world, publish(2), "absent.publish.limit_close", "CLOSE");
     let stepped = step(&mut world, publish(2));
     assert!(applied(&stepped));
     assert_eq!(kinds(&stepped), ["CloseConnection"]);
+    let mut world = at(ONE_EXCHANGE, &trace);
+    world.fill(PROFILES[ONE_EXCHANGE].box_slots);
+    expect_row(&world, publish(2), "absent.publish.limit_close_defer", "DEFER");
+    let stepped = step(&mut world, publish(2));
+    assert!(short_of(&stepped, Resource::EffectSlots));
 }
 
 /// `admission_pending.rejected.refuse` says TRANSITION when the box holds

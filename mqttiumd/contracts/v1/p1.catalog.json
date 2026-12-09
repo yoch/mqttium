@@ -153,6 +153,23 @@
           "meaning": "No resolution deadline is armed yet for the operation the result names: under a store adapter that answers every Persist when it accepts it, the submission arms none, and an unknown answer arms the first one, which takes a place of the effect box (record 0078; DEM-006, IO-002)."
         }
       ]
+    },
+    {
+      "name": "admission_limits",
+      "values": [
+        {
+          "value": "ok",
+          "meaning": "The topic, the payload and the targets are within the recovered limits, the session holds fewer QoS 2 exchanges than its bound (record 0061), and the lease account and its table can hold a new exchange: the publication can be admitted. Only a PUBLISH that finds its slot Absent is judged by it."
+        },
+        {
+          "value": "temporary",
+          "meaning": "The publication would be admitted but for a resource that comes back: the session is at its QoS 2 exchange bound while the owner is admitting or releasing one of them, the exchange table is full, or the payload bytes of the account are busy. The PUBLISH is handed back intact, whatever the room of the effect box (record 0061; DEM-006)."
+        },
+        {
+          "value": "permanent",
+          "meaning": "The publication can never be admitted as presented: the topic, the payload or the targets exceed the recovered limits, the payload exceeds the whole account, or the session is at its QoS 2 exchange bound and every one of them awaits the client's PUBREL. The connection is closed for CapacityExceeded, which takes a place of the effect box (record 0061; V3-007)."
+        }
+      ]
     }
   ],
   "event_classes": [
@@ -161,7 +178,8 @@
       "meaning": "A validated QoS 2 PUBLISH carrying the Packet Identifier of the slot.",
       "guard_dimensions": [
         "connection",
-        "effect_capacity"
+        "effect_capacity",
+        "admission_limits"
       ]
     },
     {
