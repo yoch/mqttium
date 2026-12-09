@@ -414,6 +414,46 @@ fn names_nothing(path: &Path) -> bool {
     matches!(named(path), Ok(Named::Missing))
 }
 
+/// Whether `path` names the file whose identity is `id`, or no identity is
+/// available to check (no device and inode on this platform).
+fn still_names(path: &Path, id: Option<FileId>) -> bool {
+    id.is_none() || names(path, id)
+}
+
+/// The identity of a prepared image: that of the descriptor it was written
+/// and synced through, whatever its name holds since.
+fn image_id(image: &PreparedImage) -> Option<FileId> {
+    image.file.metadata().ok().as_ref().and_then(file_id)
+}
+
+fn image_replaced() -> OpenError {
+    OpenError::WriterLock(std::io::Error::other("checkpoint_image_replaced"))
+}
+
+/// Renames the prepared image over `path`, and only that image: its
+/// temporary name must name the file of its descriptor just before the
+/// rename, and `path` that file just after. Linux renames names, not
+/// descriptors: `linkat` from the descriptor (through `/proc/self/fd`) cannot
+/// replace an existing name, so it cannot install a checkpoint atomically.
+/// The check around the rename meets a change only from the effective user
+/// itself, since no one else may change a name in the private temporary
+/// directory (`own_temp_dir`). Either check failing is an error; the
+/// image is removed only when it was not renamed.
+fn rename_pinned(image: &PreparedImage, path: &Path) -> Result<(), OpenError> {
+    let id = image_id(image);
+    if !still_names(&image.path, id) {
+        return Err(image_replaced());
+    }
+    if let Err(error) = std::fs::rename(&image.path, path) {
+        let _ = remove_file(&image.path);
+        return Err(OpenError::WriterLock(error));
+    }
+    if !still_names(path, id) {
+        return Err(image_replaced());
+    }
+    Ok(())
+}
+
 /// A new segment's temporary name, in the temporary directory of the store.
 fn wal_temp_path(temp_dir: &Path) -> PathBuf {
     let seq = ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -449,12 +489,33 @@ fn mark_temp_dir(dir: &Path) -> Result<(), OpenError> {
         .map_err(OpenError::WriterLock)
 }
 
+/// Whether the directory `meta` describes is the effective user's own and
+/// no one else may write to it: owned by the effective user of the process
+/// and writable neither by its group nor by others. In such a directory no
+/// other user can create, rename or remove a name, so the files the store
+/// puts there keep the identity they were written with, and the identity
+/// checks of the store only meet its own renames.
+#[cfg(unix)]
+fn private_to_this_user(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o022 == 0
+}
+
+#[cfg(not(unix))]
+fn private_to_this_user(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// Takes, under the writer lease, the temporary directory of the store at
-/// `path`: created and marked when missing; adopted when it is a directory
-/// that holds the ownership record, or nothing but a part of it (a crash
-/// while it was written). Anything else at that name is someone else's:
-/// the open is refused and nothing there is touched. A file is never
-/// deleted for its name alone: only files of a directory the store owns.
+/// `path`: created and marked when missing, with mode `0o700` (the umask
+/// can only remove bits from it, so it is never more open than that);
+/// adopted when it is a directory private to the effective user
+/// (`private_to_this_user`) that holds the ownership record, or nothing
+/// but a part of it (a crash while it was written). Anything else at that
+/// name is someone else's, a directory another user made or may write to
+/// included, empty or marked: the open is refused and nothing there is
+/// touched. A file is never deleted for its name alone: only files of a
+/// directory the store owns.
 fn own_temp_dir(path: &Path) -> Result<PathBuf, OpenError> {
     let dir = temp_dir_for(path);
     match std::fs::symlink_metadata(&dir) {
@@ -471,7 +532,9 @@ fn own_temp_dir(path: &Path) -> Result<PathBuf, OpenError> {
             return Ok(dir);
         }
         Err(error) => return Err(OpenError::WriterLock(error)),
-        Ok(meta) if !meta.file_type().is_dir() => return Err(temp_dir_not_owned()),
+        Ok(meta) if !meta.file_type().is_dir() || !private_to_this_user(&meta) => {
+            return Err(temp_dir_not_owned());
+        }
         Ok(_) => {}
     }
     let mut record = None;
@@ -549,10 +612,7 @@ fn save_state_in(
         let _ = remove_file(&image.path);
         return Err(error);
     }
-    if let Err(error) = std::fs::rename(&image.path, path) {
-        let _ = remove_file(&image.path);
-        return Err(OpenError::WriterLock(error));
-    }
+    rename_pinned(&image, path)?;
     sync_parent_dir(path)
 }
 
@@ -1518,16 +1578,18 @@ impl LogStore {
         }
         let renamed = std::fs::rename(&tmp, &self.next_path)
             .and_then(|()| self.points.pass(StorePoint::NextRenamed));
-        if let Err(error) = renamed {
-            if names(&self.next_path, id) {
-                // The rename took effect.
-            } else if names_nothing(&self.next_path) && names(&tmp, id) {
+        // Reconciled by the identity of the descriptor kept, whatever the
+        // rename reported: frames appended to a file `.mlog.next` does not
+        // name would lie where no name leads, and a crash would lose them.
+        match renamed {
+            // The rename took effect.
+            _ if names(&self.next_path, id) => {}
+            Err(error) if names_nothing(&self.next_path) && names(&tmp, id) => {
                 drop(file);
                 let _ = remove_file(&tmp);
                 return Err(NextFailure::NotNamed(OpenError::WriterLock(error)));
-            } else {
-                return Err(NextFailure::Unexplained);
             }
+            _ => return Err(NextFailure::Unexplained),
         }
         let synced = self.points.pass(StorePoint::NextDirSync).is_ok()
             && sync_parent_dir(&self.next_path).is_ok();
@@ -1539,13 +1601,19 @@ impl LogStore {
         })
     }
 
-    /// Renames the synced image `tmp` over `<path>` and syncs the
-    /// directory. An error of the rename is reconciled by identity.
-    fn install_image(&mut self, tmp: &Path) -> Install {
-        let id = match named(tmp) {
-            Ok(Named::File(id)) => id,
-            _ => return Install::Unexplained,
-        };
+    /// Renames the synced image over `<path>` and syncs the directory.
+    /// The image is the file of the descriptor it was synced through
+    /// (`image_id`), never what its name holds: its name must name that
+    /// file just before the rename and `<path>` must name it after, or
+    /// nothing more is done (see `rename_pinned` for why the check is made
+    /// around the rename). An error of the rename is reconciled by that
+    /// identity.
+    fn install_image(&mut self, image: &PreparedImage) -> Install {
+        let tmp = image.path.as_path();
+        let id = image_id(image);
+        if !still_names(tmp, id) {
+            return Install::Unexplained;
+        }
         let prepared = remove_state_sidecars(&self.path, &self.lease).and_then(|()| {
             self.points
                 .pass(StorePoint::ImageWritten)
@@ -1556,17 +1624,21 @@ impl LogStore {
             return Install::NotInstalled(error);
         }
         let _ = self.points.pass(StorePoint::CheckpointRenaming);
+        if !still_names(tmp, id) {
+            // Replaced or removed since it was synced: not installed.
+            return Install::Unexplained;
+        }
         let renamed = std::fs::rename(tmp, &self.path)
             .and_then(|()| self.points.pass(StorePoint::CheckpointRenamed));
-        if let Err(error) = renamed {
-            if names(&self.path, id) {
-                // The rename took effect.
-            } else if names(tmp, id) {
+        match renamed {
+            Ok(()) if still_names(&self.path, id) => {}
+            // Reported failed, it took effect.
+            Err(_) if names(&self.path, id) => {}
+            Err(error) if names(tmp, id) => {
                 let _ = remove_file(tmp);
                 return Install::NotInstalled(OpenError::WriterLock(error));
-            } else {
-                return Install::Unexplained;
             }
+            _ => return Install::Unexplained,
         }
         let synced = self.points.pass(StorePoint::CheckpointDirSync).is_ok()
             && sync_parent_dir(&self.path).is_ok();
@@ -1613,13 +1685,12 @@ impl LogStore {
 
     /// Installs the synced image `tmp` at `<path>`, or removes it.
     fn install_prepared(&mut self, image: &PreparedImage) -> Result<(), OpenError> {
-        let tmp = image.path.as_path();
         // The names the checkpoint relies on are durable before it is.
         if let Err(error) = self.settle_directory() {
-            let _ = remove_file(tmp);
+            let _ = remove_file(&image.path);
             return Err(error);
         }
-        match self.install_image(tmp) {
+        match self.install_image(image) {
             Install::Installed { synced } => {
                 self.dir_sync_due |= !synced;
                 Ok(())
@@ -2773,17 +2844,16 @@ fn recover_rotation(
             // `save_state_atomic`, step by step: the image synced under
             // its temporary name, the sidecars removed, the rename, the
             // directory sync.
-            let tmp =
-                prepare_state_image_in(paths.temp_dir, paths.path, &state, policy, lease)?.path;
+            let image = prepare_state_image_in(paths.temp_dir, paths.path, &state, policy, lease)?;
             let installed = points
                 .pass(StorePoint::RecoveryImageWritten)
                 .map_err(OpenError::WriterLock)
-                .and_then(|()| remove_state_sidecars(paths.path, lease))
-                .and_then(|()| std::fs::rename(&tmp, paths.path).map_err(OpenError::WriterLock));
+                .and_then(|()| remove_state_sidecars(paths.path, lease));
             if let Err(error) = installed {
-                let _ = remove_file(&tmp);
+                let _ = remove_file(&image.path);
                 return Err(error);
             }
+            rename_pinned(&image, paths.path)?;
             points
                 .pass(StorePoint::RecoveryCheckpointRenamed)
                 .map_err(OpenError::WriterLock)?;

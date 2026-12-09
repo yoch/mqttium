@@ -16,6 +16,11 @@ mqttiumd-store-sqlite = { path = "../mqttiumd-store-sqlite" }
 getrandom = "=0.3.4"
 sha2 = "=0.11.1"
 
+# The effective user, to which the temporary directory of a `log` store
+# must belong (already in the lock file: the broker's).
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", features = ["user"] }
+
 [features]
 log-write-points = []
 
