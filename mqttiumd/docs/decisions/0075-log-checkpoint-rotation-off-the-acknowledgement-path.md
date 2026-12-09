@@ -72,7 +72,12 @@ depend on one sector write; this record describes the corrected form.
   `.mlog.next` is appended to only when it names the file of the
   descriptor kept, whatever the rename reported. Otherwise the step is an
   unexplained state: nothing more is installed or promoted, writes stop,
-  and both segments are kept for the next open. Linux renames names, not
+  and both segments are kept for the next open. The identity of a
+  descriptor is read with `fstat`: a failed read is an error, never taken
+  for a platform without identities (where it is absent by construction).
+  An image whose identity cannot be read is not installed: a failed
+  attempt, the image removed, both segments kept, the attempt made again
+  later; a new segment whose identity cannot be read is not named. Linux renames names, not
   descriptors; `linkat` from the descriptor (through `/proc/self/fd`)
   cannot replace an existing name, so it cannot install a checkpoint in
   one step: the check is made around the rename, and in the private
