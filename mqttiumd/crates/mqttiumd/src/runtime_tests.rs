@@ -9634,7 +9634,7 @@ fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_compl
 #[test]
 fn a_queued_refusal_survives_past_connect_deadline_until_flushed() {
     with_runtime(128, |runtime, _| {
-        let (refused, mut refused_client) = peer(runtime);
+        let (refused, mut refused_client) = accepted_peer(runtime);
         runtime.peers[&refused].io.hold_output(true);
         // Send a CONNECT with unsupported protocol level (99) so the broker
         // queues refusal CONNACK 0x84 on a still-unconnected peer.
