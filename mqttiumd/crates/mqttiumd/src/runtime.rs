@@ -1292,6 +1292,10 @@ struct Runtime<'a> {
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
     deferred_by_conn: FlatMap<ConnectionGeneration, usize>,
+    /// The PUBLISH, SUBSCRIBE and UNSUBSCRIBE packets among
+    /// `deferred_inputs`, counted where they are deferred and taken back
+    /// (`route_admission_deferred`).
+    deferred_route_packets: usize,
     /// Work pages refused for room (`Resource::PayloadBytes`) that no
     /// eviction could make fit, and the room (`Owner::work_page_room`) at
     /// the last refusal. They wait for a release, not for the next pass:
@@ -2355,22 +2359,35 @@ impl Runtime<'_> {
         }
     }
 
+    /// Whether `input` is a packet whose admission needs the session
+    /// lifecycle empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE.
+    fn is_route_packet(input: &Input) -> bool {
+        matches!(
+            input,
+            Input::Packet {
+                packet: InboundPacket::Publish { .. }
+                    | InboundPacket::Subscribe { .. }
+                    | InboundPacket::Unsubscribe { .. },
+                ..
+            }
+        )
+    }
     /// Whether a deferred packet may wait for the session lifecycle to
     /// empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE (ADR 0069, the drain
     /// barrier). One deferred for another reason raises the barrier too:
-    /// the lifecycle then forms its groups one operation at a time.
+    /// the lifecycle then forms its groups one operation at a time. Read
+    /// from the count kept where packets are deferred and taken back.
     fn route_admission_deferred(&self) -> bool {
-        self.deferred_inputs.iter().any(|input| {
-            matches!(
-                input,
-                Input::Packet {
-                    packet: InboundPacket::Publish { .. }
-                        | InboundPacket::Subscribe { .. }
-                        | InboundPacket::Unsubscribe { .. },
-                    ..
-                }
-            )
-        })
+        #[cfg(test)]
+        assert_eq!(
+            self.deferred_route_packets,
+            self.deferred_inputs
+                .iter()
+                .filter(|input| Self::is_route_packet(input))
+                .count(),
+            "deferred_route_packets_out_of_step"
+        );
+        self.deferred_route_packets != 0
     }
     /// Whether the step of `input`, unless it is an answer of the store
     /// that holds a reply permit, may emit a lifecycle or Will `Persist`.
@@ -3596,6 +3613,9 @@ impl Runtime<'_> {
         if let Some(conn) = business_connection(input) {
             *self.deferred_by_conn.get_or_insert_default(conn) += 1;
         }
+        if Self::is_route_packet(input) {
+            self.deferred_route_packets += 1;
+        }
     }
 
     fn note_deferred_pop_of(&mut self, conn: ConnectionGeneration) {
@@ -3619,6 +3639,9 @@ impl Runtime<'_> {
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
         let front = self.deferred_inputs.front()?;
+        if Self::is_route_packet(front) {
+            self.deferred_route_packets -= 1;
+        }
         if let Some(conn) = business_connection(front) {
             self.note_deferred_pop_of(conn);
         }
@@ -3718,12 +3741,16 @@ impl Runtime<'_> {
     /// place, stops the retries and waits for its own release.
     fn retain_deferred(&mut self, mut keep: impl FnMut(&Input) -> bool) {
         let counts = &mut self.deferred_by_conn;
+        let routes = &mut self.deferred_route_packets;
         let mut head = true;
         let mut head_removed = false;
         self.deferred_inputs.retain(|input| {
             let kept = keep(input);
             head_removed |= head && !kept;
             head = false;
+            if !kept && Self::is_route_packet(input) {
+                *routes -= 1;
+            }
             if !kept
                 && let Some(conn) = business_connection(input)
                 && let Some(count) = counts.get_mut(&conn)
