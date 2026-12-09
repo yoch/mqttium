@@ -956,10 +956,16 @@ remain unchanged. Full intention storage refuses a new Will CONNECT.
 Fanout or message-capacity pressure retains Pending state and emits a bounded
 `will_deferred` cause; it never truncates the target set. The inventory is read
 one row at a time, only while a read is owed: a deferred Will is read again one
-resolution delay later (record 0071), and a Will deferred for its fan-out also as
-soon as an UNSUBSCRIBE or a subscription replacement removes or replaces a route,
-so that a reconnect of its ClientID waiting behind it is answered within the
-CONNECT deadline.
+resolution delay later (record 0071), or as soon as the core observes the capacity
+it waits for released, whichever comes first: a Will deferred for its fan-out when
+an UNSUBSCRIBE or a subscription replacement removes or replaces a route; one
+refused for message references or payload bytes, of the accounts or of the retained
+inventory, when a stored delivery ends or a retained value is cleared or replaced;
+one refused for the receipt window when receipts are collected. A reconnect of its
+ClientID waiting behind it is then answered within the CONNECT deadline. A fenced
+Will keeps the delay. A retained value removed by message expiry, and a delivery
+finished by a delivery shard, are not observed: such a release waits for the retry
+deadline.
 No historical intention row remains after cancellation or admission.
 
 The original Will uses kind 8 actions 5/6 and kind 17 for the admission. The

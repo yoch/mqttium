@@ -220,6 +220,9 @@ operation was for. The rule implemented since:
   Will, the store publishes only a Pending Will and removes it in the same
   transaction, so the Will is published once, and the inventory is read
   only while a read is owed, not periodically.
+  **Amended on 9 December 2026: a Will refused for a capacity is also read
+  again as soon as the owner observes that capacity released; see the
+  amendment below.**
   A retained Will takes its place on the topic when the store atomically
   admits its live deliveries, applies its retained value or clear, and
   consumes the Pending intent; a certainly refused attempt leaves the intent
@@ -287,3 +290,53 @@ mutation `ForgetFencedEnd` is the released behaviour.
   window instead of waiting 10 s behind silent EOF; when the deadline expires
   first or an outage persists, the peer closes silently while authoritative
   reconciliation continues in background (never emitting speculative refusals).
+
+## Amendment (9 December 2026): a Will refused for a capacity is read again when it is released
+
+The project owner revised the retry of a Will refused for a capacity:
+
+> A Will refused for a capacity is read again at the retry deadline, or as
+> soon as the owner observes a release of that capacity, whichever comes
+> first. A fenced Will keeps the delay.
+
+A reconnect of the Will's ClientID waits behind it (record
+[0037](0037-retained-will.md)), and the CONNECT deadline (3 s) is shorter
+than one `resolution_delay` (10 s in production): read again only at its
+deadline, the Will kept the reconnect waiting until it was closed, although
+the capacity had come back at once.
+
+| Cause of the refusal | Decided by | Release the owner observes |
+| - | - | - |
+| Destinations beyond one admission (`Fanout`) | the owner, on the page | a subscription change that removes or replaces a route |
+| The owner's receipt window full (`ReceiptCapacity`) | the owner, on the page | a collection of receipts confirmed |
+| Receipt slots (`CapacityExceeded(ReceiptSlots)`) | the store | a collection of receipts confirmed |
+| Message references or payload bytes (`CapacityExceeded(References)`, `CapacityExceeded(PayloadBytes)`), of the store's accounts or of its retained inventory (topics, bytes): the refusal does not say which | the store | a stored delivery that ends (finished, discarded or expired, also by the expiry sweep, or a stored QoS 0 delivery consumed); a retained value cleared or replaced, at QoS 0, 1 or 2 or by a retained Will; a session that ends, which already owed a read |
+| A topic or payload beyond the run's limits (`PayloadLimit`) | the owner, on the page | none: read again after a restart, unchanged |
+| A fence (`Fenced`) | the store | none: the retry deadline, unchanged |
+| `PreconditionFailed`, `EpochClosed` | the store | none (not a capacity): the retry deadline, unchanged |
+
+- **One flag per cause.** It is set when a page defers a Will, or the store
+  refuses its admission, for that cause, and cleared when a read of the
+  inventory from its start begins. A release makes a read from the start
+  owed only while the flag of its cause is set; the retry deadline stays
+  armed. With no Will waiting for a capacity, its release reads nothing: a
+  healthy delivery tests one flag.
+- **An over-approximation, never a miss.** The owner does not know the size
+  of a retained value it replaces: every committed retained mutation counts
+  as a release of references and bytes, and a read it owes finds the Will
+  refused again at worst, one row and one admission per release.
+- **What keeps the deadline only.** A release the owner does not observe:
+  a retained value the expiry sweep removes (the sweep hands the owner the
+  deliveries it removed, not the retained values); and, with delivery
+  shards (record [0066](0066-lot10-delivery-owners-sharding.md)), a
+  delivery a shard finishes, which the coordinator owner, the owner of the
+  Wills, does not see. Such a release reads the Will again at its retry
+  deadline, or at the next release the owner observes.
+- **Verification.** The core tests of
+  `crates/mqttiumd-core/src/owner/will/capacity_wake.rs` (each cause, its
+  release, a release of another cause, no Will waiting, a fenced Will) and
+  `crates/mqttiumd-core/src/owner/will/route_wake.rs` (fan-out); the runtime
+  tests of `crates/mqttiumd/src/runtime_tests/will_retained_reconnect.rs` (a
+  reconnect behind a Will refused for the full retained inventory of the
+  SQLite store is answered once a retained topic is cleared) and
+  `crates/mqttiumd/src/runtime_tests/will_fanout_reconnect.rs`.
