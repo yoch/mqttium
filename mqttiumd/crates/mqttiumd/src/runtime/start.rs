@@ -2130,4 +2130,21 @@ mod collision_tests {
             db
         ));
     }
+
+    /// Nor may it reach that directory through a symbolic link: an
+    /// ancestor of the events path that is a link into it is resolved
+    /// before it is compared.
+    #[test]
+    fn the_events_path_may_not_reach_the_temporary_directory_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("mqttiumd-events-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("store.db.mqttiumd-tmp")).unwrap();
+        std::os::unix::fs::symlink("store.db.mqttiumd-tmp", dir.join("link")).unwrap();
+        let db = dir.join("store.db");
+        for name in ["link/events.jsonl", "link/deeper/events.jsonl", "link"] {
+            assert!(paths_collide_with_db(&dir.join(name), &db), "{name}");
+        }
+        assert!(!paths_collide_with_db(&dir.join("events.jsonl"), &db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
