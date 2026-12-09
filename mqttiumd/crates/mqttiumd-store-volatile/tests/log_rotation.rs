@@ -850,6 +850,15 @@ fn names_with(dir: &Path, infix: &str) -> Vec<String> {
     names
 }
 
+/// The checkpoint images in the temporary directory of the store at
+/// `path`, where the store writes them (`snapshot.<pid>.<seq>.tmp`).
+fn images_left(path: &Path) -> Vec<String> {
+    names_with(&suffixed(path, ".mqttiumd-tmp"), ".tmp")
+        .into_iter()
+        .filter(|n| n.starts_with("snapshot."))
+        .collect()
+}
+
 /// Temporary files a crash left (an image written and not installed, a
 /// new segment not renamed, a journal of an image), its own or another
 /// process's, are removed when the store is opened, under its lease: not
@@ -1683,11 +1692,7 @@ fn drop_joins_the_worker_and_leaves_a_recoverable_pair() {
     } = run;
     drop(world);
     opener.join().unwrap();
-    let leftovers: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains(".snapshot."))
-        .collect();
+    let leftovers = images_left(&path);
     assert!(leftovers.is_empty(), "{leftovers:?}");
     let crashed = Crashed {
         dir,
@@ -1730,10 +1735,12 @@ fn a_writer_panic_with_a_worker_running_still_joins_it() {
         dir, path, world, ..
     } = run;
     drop(world);
+    // Looked at before another open, which removes what a crash left.
+    let leftovers = images_left(&path);
     let after_drop = second_process_opens(&path);
     opener.join().unwrap();
     assert_eq!(after_drop, "opened", "the lease is released on drop");
-    assert!(names_with(&dir, ".snapshot.").is_empty());
+    assert!(leftovers.is_empty(), "{leftovers:?}");
     Crashed {
         dir,
         path,
