@@ -197,18 +197,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         depth: 0,
     },
     KnownGap {
-        rule: "inbound_qos2.absent.admission_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.absent.admission_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::StaleContradiction,
-        depth: 0,
-    },
-    KnownGap {
         rule: "inbound_qos2.absent.publish.admit",
         kind: Kind::Disposition,
         cause: Cause::AdmissionLimits,
@@ -233,30 +221,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         depth: 0,
     },
     KnownGap {
-        rule: "inbound_qos2.absent.release_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.absent.release_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::StaleContradiction,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.admission_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.admission_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::StaleContradiction,
-        depth: 0,
-    },
-    KnownGap {
         rule: "inbound_qos2.admission_pending.committed.authorize",
         kind: Kind::Disposition,
         cause: Cause::BystanderRoom,
@@ -264,20 +228,8 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
     },
     KnownGap {
         rule: "inbound_qos2.admission_pending.committed.authorize",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.committed.authorize",
         kind: Kind::NextState,
         cause: Cause::BystanderRoom,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.committed.authorize",
-        kind: Kind::NextState,
-        cause: Cause::Correlation,
         depth: 0,
     },
     KnownGap {
@@ -290,12 +242,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         rule: "inbound_qos2.admission_pending.committed.authorize",
         kind: Kind::RequiredEffectMissing,
         cause: Cause::BystanderRoom,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.committed.authorize",
-        kind: Kind::RequiredEffectMissing,
-        cause: Cause::Correlation,
         depth: 0,
     },
     KnownGap {
@@ -308,12 +254,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         rule: "inbound_qos2.admission_pending.committed.authorize",
         kind: Kind::RequiredEffectMissing,
         cause: Cause::HeldAnswer,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.committed.defer",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
         depth: 0,
     },
     KnownGap {
@@ -355,12 +295,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
     KnownGap {
         rule: "inbound_qos2.admission_pending.rejected.refuse",
         kind: Kind::NextState,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.rejected.refuse",
-        kind: Kind::NextState,
         cause: Cause::HeldAnswer,
         depth: 0,
     },
@@ -373,12 +307,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
     KnownGap {
         rule: "inbound_qos2.admission_pending.rejected.refuse",
         kind: Kind::RequiredEffectMissing,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.rejected.refuse",
-        kind: Kind::RequiredEffectMissing,
         cause: Cause::Detached,
         depth: 0,
     },
@@ -386,18 +314,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         rule: "inbound_qos2.admission_pending.rejected.refuse",
         kind: Kind::RequiredEffectMissing,
         cause: Cause::HeldAnswer,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.release_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.release_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::StaleContradiction,
         depth: 0,
     },
     KnownGap {
@@ -407,30 +323,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         depth: 0,
     },
     KnownGap {
-        rule: "inbound_qos2.await_pubrel.admission_result.contradiction",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.await_pubrel.admission_result.rejected_stale",
-        kind: Kind::Disposition,
-        cause: Cause::StaleContradiction,
-        depth: 6,
-    },
-    KnownGap {
-        rule: "inbound_qos2.await_pubrel.admission_result.repeat",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.await_pubrel.admission_result.repeat",
-        kind: Kind::Disposition,
-        cause: Cause::StaleContradiction,
-        depth: 0,
-    },
-    KnownGap {
         rule: "inbound_qos2.await_pubrel.publish.defer",
         kind: Kind::Disposition,
         cause: Cause::HeldResend,
@@ -452,90 +344,12 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         rule: "inbound_qos2.await_pubrel.publish.replay",
         kind: Kind::RequiredEffectMissing,
         cause: Cause::HeldResend,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.await_pubrel.release_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 6,
-    },
-    KnownGap {
-        rule: "inbound_qos2.await_pubrel.release_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::StaleContradiction,
-        depth: 6,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.admission_result.contradiction",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.admission_result.repeat",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.admission_result.repeat",
-        kind: Kind::Disposition,
-        cause: Cause::StaleContradiction,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.committed.complete",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.committed.complete",
-        kind: Kind::Disposition,
-        cause: Cause::KeptFencedRelease,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.committed.complete",
-        kind: Kind::NextState,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.committed.complete",
-        kind: Kind::NextState,
-        cause: Cause::KeptFencedRelease,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.committed.complete",
-        kind: Kind::RequiredEffectMissing,
-        cause: Cause::Correlation,
         depth: 0,
     },
     KnownGap {
         rule: "inbound_qos2.release_pending.committed.complete",
         kind: Kind::RequiredEffectMissing,
         cause: Cause::Detached,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.committed.complete",
-        kind: Kind::RequiredEffectMissing,
-        cause: Cause::KeptFencedRelease,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.committed.defer",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.committed.defer",
-        kind: Kind::Disposition,
-        cause: Cause::KeptFencedRelease,
         depth: 0,
     },
     KnownGap {
@@ -547,37 +361,13 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
     KnownGap {
         rule: "inbound_qos2.release_pending.rejected.definitive.stop",
         kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.rejected.definitive.stop",
-        kind: Kind::Disposition,
         cause: Cause::KeptFencedRelease,
         depth: 0,
     },
     KnownGap {
         rule: "inbound_qos2.release_pending.rejected.prepare_again",
         kind: Kind::RequiredEffectMissing,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.rejected.prepare_again",
-        kind: Kind::RequiredEffectMissing,
         cause: Cause::KeptFencedRelease,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.release_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::Correlation,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.release_result.stale",
-        kind: Kind::Disposition,
-        cause: Cause::StaleContradiction,
         depth: 0,
     },
     KnownGap {

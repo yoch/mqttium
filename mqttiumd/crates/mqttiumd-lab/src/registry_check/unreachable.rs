@@ -2,7 +2,7 @@
 //! executes, never prose alone. The set of rows here must equal the set of
 //! UNREACHABLE rows of the registry.
 
-use super::check::Derived;
+use super::check::{Class, Derived};
 use super::shadow::{OpKind, PRODUCER, pid};
 use super::world::{Profile, World};
 use mqttiumd_core::owner::RawExchangeState;
@@ -39,6 +39,40 @@ fn absent_current(derived: &Derived) -> bool {
             .iter()
             .any(|(dimension, value)| dimension == "identity" && value == "current")
 }
+
+/// A current result of `outcome` for the exchange's own operation, which
+/// answers a retained effect and agrees with what the owner retains of
+/// it, at one of `classes`.
+fn consistent_current(derived: &Derived, event: &str, classes: &[&str], outcome: &str) -> bool {
+    let facts = &derived.facts;
+    let is = |dimension: &str, value: &str| facts.get(dimension) == Some(value);
+    matches!(derived.class, Class::Modelled(name) if classes.contains(&name))
+        && derived.event == event
+        && is("identity", "current")
+        && is("outcome", outcome)
+        && is("correlation", "answered")
+        && is("history", "consistent")
+}
+
+/// A consistent refusal of an admission known committed.
+fn refusal_of_a_commit(derived: &Derived) -> bool {
+    consistent_current(
+        derived,
+        "AdmissionResult",
+        &[
+            "AwaitPubrel",
+            "ReleasePending",
+            "AnswerHeldAccept",
+            "AnswerHeldResent",
+        ],
+        "rejected_certain",
+    )
+}
+
+const CONTRADICTION: &str = "history: a result of the other terminal class that answers a \
+                             retained effect contradicts the history the owner retains of the \
+                             exchange's operation; it is never consistent";
+
 
 /// No exchange that has not been released yet has a release command: a
 /// release is created only from AwaitPubrel or AnswerHeldResent, by the
@@ -120,6 +154,20 @@ pub const BACKINGS: &[(&str, Backing)] = &[
             reason: "S0: the store retires no identity space and never answers \
                      RetiredOutcomeUnavailable",
             applies: s0,
+        },
+    ),
+    (
+        "inbound_qos2.await_pubrel.admission_result.rejected_current",
+        Backing::GuardContradiction {
+            reason: CONTRADICTION,
+            excludes: refusal_of_a_commit,
+        },
+    ),
+    (
+        "inbound_qos2.release_pending.admission_result.rejected_current",
+        Backing::GuardContradiction {
+            reason: CONTRADICTION,
+            excludes: refusal_of_a_commit,
         },
     ),
 ];
