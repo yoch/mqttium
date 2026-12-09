@@ -1529,6 +1529,9 @@
         ],
         "history": [
           "consistent"
+        ],
+        "deadline": [
+          "armed"
         ]
       },
       "disposition": "TRANSITION",
@@ -1536,6 +1539,7 @@
       "required_effects": [],
       "forbidden_effects": [
         "Persist",
+        "ArmDeadline",
         "EmitPubrec",
         "EmitPubrecRefusal",
         "EmitPubcomp",
@@ -1556,7 +1560,7 @@
         "MU-02",
         "DEM-MU-01"
       ],
-      "justification": "ARC-011: an unknown result keeps the operation and reconciles. The answer publishes nothing: the deadline armed with the resolution starts the next one (ADR 0001)."
+      "justification": "ARC-011: an unknown result keeps the operation and reconciles. A deadline is already armed for it: the answer publishes nothing and arms nothing (ADR 0001)."
     },
     {
       "id": "inbound_qos2.admission_pending.retired.unreachable",
@@ -1794,6 +1798,107 @@
         "MU-08"
       ],
       "justification": "ARC-011: a certain refusal ends the exchange without distribution. The session has no connection, so the refusing PUBREC is not emitted (ADR 0001): a client that resumes and sends its PUBLISH again finds no exchange and has it admitted afresh. The step takes no place of the box (record 0078)."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.unknown.arm",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "unknown"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "effect_capacity": [
+          "sufficient"
+        ],
+        "deadline": [
+          "unarmed"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [
+        "ArmDeadline"
+      ],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "IO-002",
+        "DEM-010"
+      ],
+      "witnesses": [
+        "P1-02b",
+        "QABS-C"
+      ],
+      "mutations": [
+        "MU-02"
+      ],
+      "justification": "Record 0078: the store adapter answers every Persist when it accepts it, so the submission armed no deadline. An unknown answer keeps the operation and arms its first resolution deadline, without which the operation would never be reconciled (IO-002)."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.unknown.arm_defer",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "AdmissionResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "unknown"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "effect_capacity": [
+          "insufficient"
+        ],
+        "deadline": [
+          "unarmed"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006",
+        "IO-002"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "DEM-006: the first resolution deadline the unknown answer must arm takes a place of the box, which has none for now. The result is handed back intact and nothing changes; dropping the deadline would leave the operation unreconciled (record 0078)."
     },
     {
       "id": "inbound_qos2.admission_pending.release_result.stale",
@@ -2570,6 +2675,9 @@
         ],
         "terminal_answer": [
           "awaited"
+        ],
+        "deadline": [
+          "armed"
         ]
       },
       "disposition": "TRANSITION",
@@ -2577,6 +2685,7 @@
       "required_effects": [],
       "forbidden_effects": [
         "Persist",
+        "ArmDeadline",
         "EmitPubrec",
         "EmitPubrecRefusal",
         "EmitPubcomp",
@@ -2595,7 +2704,7 @@
         "MU-02",
         "DEM-MU-01"
       ],
-      "justification": "An unknown result keeps the release and reconciles; nothing is published by the answer itself."
+      "justification": "An unknown result keeps the release and reconciles. A deadline is already armed for it: nothing is published or armed by the answer itself."
     },
     {
       "id": "inbound_qos2.release_pending.retired.unreachable",
@@ -2888,6 +2997,112 @@
         "MU-01"
       ],
       "justification": "ADR 0001: PUBCOMP goes to the connection current when the release completes, and the commit is reconciled when there is none. The exchange ends with nothing emitted; a client that resumes and sends its PUBREL again is answered PUBCOMP with Packet Identifier not found (inbound_qos2.absent.pubrel.not_found). The step takes no place of the box (record 0078)."
+    },
+    {
+      "id": "inbound_qos2.release_pending.unknown.arm",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "unknown"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "effect_capacity": [
+          "sufficient"
+        ],
+        "terminal_answer": [
+          "awaited"
+        ],
+        "deadline": [
+          "unarmed"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "ReleasePending",
+      "required_effects": [
+        "ArmDeadline"
+      ],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "IO-002",
+        "DEM-010",
+        "ACK-001"
+      ],
+      "witnesses": [
+        "P1-09"
+      ],
+      "mutations": [
+        "MU-02"
+      ],
+      "justification": "Record 0078: the store adapter answers every Persist when it accepts it, so the submission armed no deadline. An unknown answer keeps the operation and arms its first resolution deadline, without which the operation would never be reconciled (IO-002)."
+    },
+    {
+      "id": "inbound_qos2.release_pending.unknown.arm_defer",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ReleaseResult",
+      "guard_partition": {
+        "identity": [
+          "current"
+        ],
+        "outcome": [
+          "unknown"
+        ],
+        "correlation": [
+          "answered"
+        ],
+        "history": [
+          "consistent"
+        ],
+        "effect_capacity": [
+          "insufficient"
+        ],
+        "terminal_answer": [
+          "awaited"
+        ],
+        "deadline": [
+          "unarmed"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ArmDeadline",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006",
+        "IO-002"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "DEM-006: the first resolution deadline the unknown answer must arm takes a place of the box, which has none for now. The result is handed back intact and nothing changes; dropping the deadline would leave the operation unreconciled (record 0078)."
     },
     {
       "id": "inbound_qos2.release_pending.admission_result.repeat",

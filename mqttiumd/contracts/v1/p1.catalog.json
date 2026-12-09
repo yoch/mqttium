@@ -140,6 +140,19 @@
           "meaning": "The session of the exchange has no current connection when the result arrives: the result is reconciled in the state of the exchange all the same, no answer is emitted and none is held, and no held answer of another exchange is released; the step takes no place of the effect box (ADR 0001; record 0078)."
         }
       ]
+    },
+    {
+      "name": "deadline",
+      "values": [
+        {
+          "value": "armed",
+          "meaning": "A resolution deadline is armed for the operation the result names: an unknown answer arms none and publishes nothing (ADR 0001)."
+        },
+        {
+          "value": "unarmed",
+          "meaning": "No resolution deadline is armed yet for the operation the result names: under a store adapter that answers every Persist when it accepts it, the submission arms none, and an unknown answer arms the first one, which takes a place of the effect box (record 0078; DEM-006, IO-002)."
+        }
+      ]
     }
   ],
   "event_classes": [
@@ -167,7 +180,8 @@
         "correlation",
         "history",
         "effect_capacity",
-        "session_connection"
+        "session_connection",
+        "deadline"
       ]
     },
     {
@@ -181,7 +195,8 @@
         "effect_capacity",
         "refusal",
         "terminal_answer",
-        "session_connection"
+        "session_connection",
+        "deadline"
       ]
     },
     {

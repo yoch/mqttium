@@ -71,6 +71,13 @@ fn contradiction(stepped: &Stepped) -> bool {
     )
 }
 
+fn short_of(stepped: &Stepped, resource: Resource) -> bool {
+    matches!(
+        stepped.outcome,
+        StepOutcome::NeedCapacity { need, .. } if need.resource == resource
+    )
+}
+
 /// The row the registry selects for `probe` on `world` as it stands, its
 /// box as it is.
 fn row(world: &World, probe: Action) -> Rule {
@@ -307,17 +314,18 @@ fn kept_fenced_release() {
     assert!(contradiction(&step(&mut world, probe)));
 }
 
-/// `admission_pending.unknown.keep` says TRANSITION, whatever the box holds.
+/// Under a store that answers on acceptance, an unknown answer arms the
+/// first deadline, and waits for a box slot for it (`.unknown.arm*`).
 #[test]
 fn unknown_arms_deadline() {
+    let probe = result(0, OutcomeChoice::Unknown);
     let mut world = at(ANSWERED_ON_ACCEPT, &[publish(1)]);
     world.fill(PROFILES[ANSWERED_ON_ACCEPT].box_slots);
-    let stepped = step(&mut world, result(0, OutcomeChoice::Unknown));
-    assert!(matches!(
-        stepped.outcome,
-        StepOutcome::NeedCapacity { need, .. } if need.resource == Resource::EffectSlots
-    ));
+    expect_row(&world, probe, "admission_pending.unknown.arm_defer", "DEFER");
+    let stepped = step(&mut world, probe);
+    assert!(short_of(&stepped, Resource::EffectSlots));
     let mut world = at(ANSWERED_ON_ACCEPT, &[publish(1)]);
-    let stepped = step(&mut world, result(0, OutcomeChoice::Unknown));
+    expect_row(&world, probe, "admission_pending.unknown.arm", "TRANSITION");
+    let stepped = step(&mut world, probe);
     assert_eq!(kinds(&stepped), ["ArmDeadline"]);
 }
