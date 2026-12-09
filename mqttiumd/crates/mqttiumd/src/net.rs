@@ -3684,8 +3684,8 @@ pub fn single_owner() -> bool {
 }
 
 pub(crate) use reactor::{
-    inline_drive, inline_has_work, inline_pass_start, inline_poll_now, inline_wait, install_inline, pause,
-    read_bytes,
+    inline_drive, inline_has_work, inline_pass_start, inline_poll_now, inline_wait, install_inline,
+    pause, read_bytes,
 };
 
 /// Defers the wake-ups of the reactor threads until the guard is dropped.
