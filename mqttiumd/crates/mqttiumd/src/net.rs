@@ -2488,8 +2488,11 @@ impl ConnCore {
         Ok(false)
     }
 
-    /// Publishes pending write receipts and wire-progress notifications in
-    /// strict order under a single mutex acquisition and wake.
+    /// Publishes pending write receipts and wire-progress notifications:
+    /// a delivery shard's to its inbox, then the coordinator's in strict
+    /// order under a single mutex acquisition and wake. Each owner's
+    /// receipts keep their order; receipts of different owners are not
+    /// ordered with one another (no consumer compares them).
     pub(super) fn flush_reports(
         &self,
         fresh: &mut Vec<Report>,
