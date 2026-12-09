@@ -375,6 +375,11 @@
       "sha256": "f52ec21d6ece9cab2a109031d9ffdb9ced025f1ee9a6b1434e1e4bfdf376729a"
     },
     {
+      "decision": "0074",
+      "path": "docs/decisions/0074-requested-release-amendment.md",
+      "sha256": "947042e8fea660d5619947ff0cd104d761bc97dc2e7d95a03ac78a3fc4013984"
+    },
+    {
       "decision": "0077",
       "path": "docs/decisions/0077-ready-single-owner-and-resolve-command-kind.md",
       "sha256": "84c1c704b1555a3a2e7fa3ca372d4856f4dc42ac41923006f162149a2f1395ce"
