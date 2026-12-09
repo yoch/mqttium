@@ -1,20 +1,22 @@
-//! One plain reproducer per cause of the known disagreements between the
-//! P1 registry (`inbound_qos2`) and the owner
-//! (`registry_check::gaps::Cause`). Each test steps the real owner from
-//! the recovered state with the producer connected, through the inputs the
-//! checker found, and states what the owner does where the row selected by
-//! the guard point says otherwise. None of them uses the checker's
-//! comparison: they hold while the disagreement exists, and the one whose
-//! cause is repaired must change with it.
+//! One plain reproducer per cause of the disagreements the checker found
+//! between the P1 registry (`inbound_qos2`) and the owner
+//! (`registry_check::gaps::Cause`), each now a positive test of the
+//! amended row (record 0078). Each test steps the real owner from the
+//! recovered state with the producer connected, through the inputs the
+//! checker found, states what the owner does, and checks that the row the
+//! registry selects at that guard point says so.
 
 use mqttiumd_core::contract::capacity::Resource;
 use mqttiumd_core::contract::step::{CoreFault, StepOutcome};
 use mqttiumd_core::owner::RawExchangeState;
+use mqttiumd_lab::registry_check::check::{Class, derive};
 use mqttiumd_lab::registry_check::explore::replay;
+use mqttiumd_lab::registry_check::registry::Rule;
 use mqttiumd_lab::registry_check::shadow::{PRODUCER, pid};
 use mqttiumd_lab::registry_check::world::{
     Action, EffectChoice, OutcomeChoice, PROFILES, Stepped, World, kind_name,
 };
+use mqttiumd_lab::registry_check::{MACHINE, load};
 
 const S0: usize = 0;
 const ONE_EXCHANGE: usize = 1;
@@ -69,8 +71,35 @@ fn contradiction(stepped: &Stepped) -> bool {
     )
 }
 
-/// `absent.admission_result.stale` and `admission_pending.release_result.stale`
-/// say IGNORE_STALE: a retained ended operation contradicted stops the owner.
+/// The row the registry selects for `probe` on `world` as it stands, its
+/// box as it is.
+fn row(world: &World, probe: Action) -> Rule {
+    let registry = load(
+        &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts/v1"),
+        MACHINE,
+    )
+    .expect("the registry loads");
+    let free = world.owner.outbox().free_slots();
+    let derived = derive(&registry, world, &probe, free).expect("an event of the machine");
+    let Class::Modelled(state) = derived.class else {
+        panic!("the exchange is in a state the catalogue does not name")
+    };
+    let index = registry
+        .select(state, derived.event, &derived.point)
+        .expect("one row");
+    registry.rules[index].clone()
+}
+
+/// The row selected for `probe`, checked to be `id` with `disposition`.
+fn expect_row(world: &World, probe: Action, id: &str, disposition: &str) {
+    let rule = row(world, probe);
+    assert_eq!(rule.id, format!("inbound_qos2.{id}"));
+    assert_eq!(rule.disposition, disposition, "{id}");
+}
+
+/// A retained ended operation contradicted stops the owner, whatever the
+/// slot of its identifier holds now (`.contradiction` at Absent and at
+/// AdmissionPending).
 #[test]
 fn stale_contradiction() {
     // The refused admission of PID 1 is ended and retained; the store
@@ -80,10 +109,9 @@ fn stale_contradiction() {
         &[publish(1), result(0, OutcomeChoice::RejectedCapacity)],
     );
     assert_eq!(stored(&world, 1), None);
-    assert!(contradiction(&step(
-        &mut world,
-        result(0, OutcomeChoice::Committed)
-    )));
+    let probe = result(0, OutcomeChoice::Committed);
+    expect_row(&world, probe, "absent.admission_result.contradiction", "FAULT");
+    assert!(contradiction(&step(&mut world, probe)));
     // The committed release of PID 1, then a new exchange on PID 1; the
     // store then reports the old release fenced.
     let mut world = at(
@@ -100,38 +128,49 @@ fn stale_contradiction() {
         stored(&world, 1),
         Some(RawExchangeState::AdmissionPending { .. })
     ));
-    assert!(contradiction(&step(
-        &mut world,
-        result(1, OutcomeChoice::RejectedFenced)
-    )));
+    let probe = result(1, OutcomeChoice::RejectedFenced);
+    expect_row(
+        &world,
+        probe,
+        "admission_pending.release_result.contradiction",
+        "FAULT",
+    );
+    assert!(contradiction(&step(&mut world, probe)));
 }
 
-/// `admission_pending.committed.authorize` says TRANSITION with EmitPubrec
-/// for any current committed result.
+/// A result naming an effect the operation never answered is absorbed
+/// (`.unanswered`); a commit whose facts are not the recipe's stops the
+/// owner (`.contradiction`).
 #[test]
 fn correlation() {
-    // A commit naming the Persist of another operation is absorbed.
     let mut world = at(S0, &[publish(1), publish(2)]);
-    let stepped = step(
-        &mut world,
-        Action::Result {
-            op: 0,
-            effect: EffectChoice::Foreign,
-            outcome: OutcomeChoice::Committed,
-        },
+    let probe = Action::Result {
+        op: 0,
+        effect: EffectChoice::Foreign,
+        outcome: OutcomeChoice::Committed,
+    };
+    expect_row(
+        &world,
+        probe,
+        "admission_pending.admission_result.unanswered",
+        "IGNORE_STALE",
     );
+    let stepped = step(&mut world, probe);
     assert!(applied(&stepped) && world.owner.last_step_absorbed());
     assert!(kinds(&stepped).is_empty());
     assert!(matches!(
         stored(&world, 1),
         Some(RawExchangeState::AdmissionPending { .. })
     ));
-    // A commit whose facts are not the recipe's stops the owner.
     let mut world = at(S0, &[publish(1)]);
-    assert!(contradiction(&step(
-        &mut world,
-        result(0, OutcomeChoice::CommittedOtherFacts)
-    )));
+    let probe = result(0, OutcomeChoice::CommittedOtherFacts);
+    expect_row(
+        &world,
+        probe,
+        "admission_pending.admission_result.contradiction",
+        "FAULT",
+    );
+    assert!(contradiction(&step(&mut world, probe)));
 }
 
 /// `admission_pending.committed.authorize` requires EmitPubrec and goes to
