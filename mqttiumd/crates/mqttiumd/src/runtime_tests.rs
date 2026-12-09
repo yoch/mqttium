@@ -11533,5 +11533,7 @@ mod will_barrier_quiet;
 mod will_barrier_wake;
 #[path = "runtime_tests/will_fanout_reconnect.rs"]
 mod will_fanout_reconnect;
+#[path = "runtime_tests/will_retained_reconnect.rs"]
+mod will_retained_reconnect;
 #[path = "runtime_tests/writer_budget.rs"]
 mod writer_budget;
