@@ -1,7 +1,7 @@
 {
   "module": "MLifecycleBatch.tla",
   "status": "refinement",
-  "summary": "Session lifecycle operations of disjoint entities batched into one store group (stage 1 of the lifecycle head-of-line design; amends decision records 0069 and 0030), extending MSessionOpenBatch from opens to detachments, closes, Will ends and expiries. Design 'released' is the owner's global exclusion (a batch-safe open joins batch-safe opens only; every other operation alone); design 'batched' admits any operation whose client has no live flight and no fenced end, a fresh open only while the owner's sessions plus the fresh opens in flight leave room (an uncommitted expiry or close frees nothing), and an operation that may leave a fenced end only while the fenced ends plus the live ones fit their bound; live takeovers, destructive clean starts and expired replacements stay exclusive. The store decides a FIFO prefix of the lane in order inside one transaction; with faults members fail alone or together and answers are lost; the owner applies answers in any order, merges the route revision by its maximum and checks it against the revision held at submission. Both designs keep every safety invariant; each batched safeguard removed gives its counterexample. SpecProgress, with a held PUBLISH and a waiting open: with due expiries queued ahead of an unrelated open (the runtime's static priority), the released design and the batched design with an expiry budget equal to the lifecycle bound fail OpenServedWithin, the batched design with an expiry budget below the bound satisfies it. A held publication is admitted within MaxConcurrent group commits in the released design (the lifecycle empties after each operation and the deferred packet is retried first) and starves in the batched design (the lifecycle is refilled before it empties), whatever the expiry budget. The smallest rule found that keeps both properties is a drain barrier (while a route admission waits, nothing joins a live lifecycle) together with places reserved for opens (other operations take at most MaxConcurrent - OpenReserve); either alone fails one of the two properties, and a barrier on a waiting open instead of the reserve delays the open past the bound. An owed read of the Will inventory, which also needs an empty lifecycle, starves the same way without the barrier and is read within MaxConcurrent group commits with it, when the read is asked as soon as an answer empties the lifecycle.",
+  "summary": "Session lifecycle operations of disjoint entities batched into one store group (stage 1 of the lifecycle head-of-line design; amends decision records 0069 and 0030), extending MSessionOpenBatch from opens to detachments, closes, Will ends and expiries. Design 'released' is the owner's global exclusion (a batch-safe open joins batch-safe opens only; every other operation alone); design 'batched' admits any operation whose client has no live flight and no fenced end, a fresh open only while the owner's sessions plus the fresh opens in flight leave room (an uncommitted expiry or close frees nothing), and an operation that may leave a fenced end only while the fenced ends plus the live ones fit their bound; live takeovers, destructive clean starts and expired replacements stay exclusive. The store decides a FIFO prefix of the lane in order inside one transaction; with faults members fail alone or together and answers are lost; the owner applies answers in any order, merges the route revision by its maximum and checks it against the revision held at submission. Both designs keep every safety invariant; each batched safeguard removed gives its counterexample. SpecProgress, with a held PUBLISH and a waiting open: with due expiries queued ahead of an unrelated open (the runtime's static priority), the released design and the batched design with an expiry budget equal to the lifecycle bound fail OpenServedWithin, the batched design with an expiry budget below the bound satisfies it. A held publication is admitted within MaxConcurrent group commits in the released design (the lifecycle empties after each operation and the deferred packet is retried first) and starves in the batched design (the lifecycle is refilled before it empties), whatever the expiry budget. The smallest rule found that keeps both properties is a drain barrier (while a route admission waits, nothing joins a live lifecycle) together with places reserved for opens (other operations take at most MaxConcurrent - OpenReserve); either alone fails one of the two properties, and a barrier on a waiting open instead of the reserve delays the open past the bound. A client that reconnects while its own Will is pending waits for the read of the Will inventory, which needs an empty lifecycle: without a rule, and with the rule restricted to deferred route packets, the read and the reconnect wait for the whole expiry. The shipped rule (record 0069) also raises the barrier while a CONNECT waits for its own pending Will and then asks for the read as soon as an answer empties the lifecycle: the read starts within MaxConcurrent group commits; either half alone fails. That barrier delays an unrelated open by one drain (OpenServedWithin holds with Bound 2 in that scenario, 1 without it). The barrier is not raised for every owed read: one is owed from start-up until the first read.",
   "issues": [
     685
   ],
@@ -73,12 +73,30 @@
     },
     {
       "config": "MLifecycleBatch-progress-batched-will-starved.cfg",
-      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs",
-      "test": "lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle",
-      "scenario": "Not replayed as such: the code raises the drain barrier for deferred PUBLISH, SUBSCRIBE and UNSUBSCRIBE packets only; raised for an owed Will read it held every open alone from the start-up read on. The core test replays the barrier's effect; the Will read's progress under a continuous lifecycle stays open."
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
+      "test": "a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends",
+      "scenario": "A client with a Will (delay 0) loses its transport at the start of a mass expiry and reconnects: its Will is pending and the store refuses its open while the Will is present, so the CONNECT waits for the read of the Will inventory. Without the rule the lifecycle is refilled before it empties and the reconnect waits for the whole expiry; with it the lifecycle drains, the read starts and the reconnect is answered while expiries remain."
+    },
+    {
+      "config": "MLifecycleBatch-progress-batched-rule-without-will-connect.cfg",
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
+      "test": "a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends",
+      "scenario": "The rule as first shipped (barrier for deferred route packets and reserve only): the same reconnect waits for the whole expiry."
+    },
+    {
+      "config": "MLifecycleBatch-progress-batched-will-barrier-without-prompt.cfg",
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
+      "test": "a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends",
+      "scenario": "The barrier raised for the waiting CONNECT but the read asked only by the poll: the lifecycle empties after an answer, the next pass refills the idle lifecycle with an expiry before the poll comes, and the reconnect still waits."
+    },
+    {
+      "config": "MLifecycleBatch-progress-batched-will-prompt-without-barrier.cfg",
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
+      "test": "a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends",
+      "scenario": "The read asked after each answer that empties the lifecycle, without the barrier: the lifecycle never empties during the wave."
     }
   ],
-  "not_replayed": "Each safety mutant's counterexample is replayed by a deterministic core test (owner/sessions/lifecycle_batch.rs) on the real owner; the reachability witnesses by the same tests and by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives (an end of one session beside the resume of another). The progress counterexamples are replayed by the runtime tests of runtime_tests/lifecycle_batch.rs on the real coordinator and writer, one thread: an unrelated open joins the first group of queued expiries, and a PUBLISH held by a live lifecycle is admitted before the rest of the expiry. The starvation itself (the lifecycle refilled before it empties) is the model's adversarial schedule: whether the released runtime order reaches it was not shown, and those tests fail on the released code because it batches nothing, not because it starves. limits_wire::session_expiry_with_the_session_store_full (ignored as a finding) also needs the input lanes of stage 2. The Will read's barrier is not implemented (record 0069): the code does not raise the barrier for it, and the Will read can still wait for a continuous lifecycle. Faults inside a mixed group (a member failing alone, the whole group rolling back) are replayed for opens by the session-open-batch tests only.",
+  "not_replayed": "Each safety mutant's counterexample is replayed by a deterministic core test (owner/sessions/lifecycle_batch.rs) on the real owner; the reachability witnesses by the same tests and by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives (an end of one session beside the resume of another). The progress counterexamples are replayed by the runtime tests of runtime_tests/lifecycle_batch.rs on the real coordinator and writer, one thread: an unrelated open joins the first group of queued expiries, and a PUBLISH held by a live lifecycle is admitted before the rest of the expiry. The starvation itself (the lifecycle refilled before it empties) is the model's adversarial schedule: whether the released runtime order reaches it was not shown, and those tests fail on the released code because it batches nothing, not because it starves. limits_wire::session_expiry_with_the_session_store_full (ignored as a finding) also needs the input lanes of stage 2. An owed Will read with no CONNECT waiting for it raises no barrier (record 0069): that read can still wait for a continuous lifecycle, which delays only the Will's publication; the poll asks for it at most every 100 ms. Faults inside a mixed group (a member failing alone, the whole group rolling back) are replayed for opens by the session-open-batch tests only.",
   "configs": [
     {
       "config": "MLifecycleBatch-safety-released.cfg",
@@ -226,7 +244,43 @@
       "invariant": "WillDiscoveredWithin"
     },
     {
+      "config": "MLifecycleBatch-progress-batched-rule-without-will-connect.cfg",
+      "expect": "violation",
+      "invariant": "WillDiscoveredWithin"
+    },
+    {
+      "config": "MLifecycleBatch-progress-batched-will-barrier-without-prompt.cfg",
+      "expect": "violation",
+      "invariant": "WillDiscoveredWithin"
+    },
+    {
+      "config": "MLifecycleBatch-progress-batched-will-prompt-without-barrier.cfg",
+      "expect": "violation",
+      "invariant": "WillDiscoveredWithin"
+    },
+    {
       "config": "MLifecycleBatch-progress-batched-rule.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "CapacityRespected",
+        "AtMostOneFlightPerClient",
+        "ExclusiveAlone",
+        "NoFlightBesideItsFencedEnd",
+        "OwnerStoreConsistentWhenIdle",
+        "KnowledgeMatchesDecision",
+        "NoUnexpectedBatchRefusal",
+        "RouteRevisionMonotonic",
+        "NoContradictoryOutcome",
+        "FencedEndsBounded",
+        "RouteQuiescence",
+        "OpenServedWithin",
+        "PublicationServedWithin",
+        "WillDiscoveredWithin"
+      ]
+    },
+    {
+      "config": "MLifecycleBatch-progress-batched-rule-will-connect.cfg",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -291,6 +345,10 @@
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
       "test": "concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs",
+      "test": "a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends"
     }
   ]
 }
