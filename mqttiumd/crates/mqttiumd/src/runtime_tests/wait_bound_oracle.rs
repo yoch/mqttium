@@ -3,10 +3,10 @@
 //! one: for each source, a defect planted in the wait reads it as it was
 //! at the first wait after the plant (`wait_bound::Planted::Stale`), an
 //! act then brings it forward, and the next wait is refused as late. For
-//! the kept part, a maintenance owed while the wait kept the part as if
-//! none were (`Planted::OwedKept`); a sweep input written without
-//! discarding the part is `scalar_bound`'s case, and a Will barrier
-//! installed while the part kept is empty. The scalar part is also
+//! the kept part and the maintenance read beside it, a maintenance owed
+//! that the wait does not read (`Planted::OwedKept`); a sweep input
+//! written without discarding the part is `scalar_bound`'s case, and a
+//! Will barrier installed while the part kept is empty. The scalar part is also
 //! compared on its own: an earlier tick hides a stale scalar instant from
 //! the whole bound. An earlier bound is refused too: a removed core timer
 //! kept as their earliest.

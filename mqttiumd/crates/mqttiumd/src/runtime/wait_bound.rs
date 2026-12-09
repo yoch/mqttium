@@ -15,14 +15,18 @@
 //!   (`parked_page_due`, written only by `arm_parked_page_expiry` and
 //!   `unpark_pages`);
 //! - the part computed from several of the coordinator's fields, kept
-//!   here (`WaitBound`): the message-expiry sweep, and the receipt
-//!   maintenance and the Will barriers while none is owed (then neither
-//!   has an instant). Every write of an input of the sweep discards it
-//!   (`Runtime::scalars_moved`), and so does nothing else: an owed
-//!   maintenance or Will barrier also reads the control lane, the owner's
-//!   receipt window or the connections, so that while one is owed
-//!   (`maintenance_needed`, `will_connects`, two fields read at each
-//!   wait) the part is computed again at every wait;
+//!   here (`WaitBound`): the message-expiry sweep, and the Will barriers
+//!   while none is owed (then they have no instant). Every write of an
+//!   input of the sweep discards it (`Runtime::scalars_moved`), and so
+//!   does nothing else: an owed Will barrier also reads the connections,
+//!   so that while one is owed (`will_connects`, read at each wait) the
+//!   part is computed again at every wait;
+//! - the receipt maintenance, beside the kept part: nothing while none is
+//!   owed (`maintenance_needed`, read at each wait), else computed at each
+//!   wait, as it also reads the control lane and the owner's receipt
+//!   window. Under a steady QoS 1 load it is owed at most waits, from soon
+//!   after each flush until the next, and kept in the part it would
+//!   discard it at each of them;
 //! - read at each wait, because what brings them forward is a change
 //!   this coordinator does not make or cannot list with certainty: the
 //!   sessions' expiry and the clock checkpoint (`session_wait_until`, a
@@ -71,8 +75,8 @@ pub(crate) enum Planted {
     /// The source is read as it was at the first wait after the plant: a
     /// write that brought it forward is missed.
     Stale(Source),
-    /// The kept part is taken as it is while maintenance or a Will
-    /// barrier is owed.
+    /// The kept part is taken as it is while a Will barrier is owed, and
+    /// the maintenance owed is not read beside it.
     OwedKept,
     /// A removed core timer stays the earliest kept
     /// (`Timers::remove`): the bound is early.
@@ -121,17 +125,17 @@ thread_local! {
 /// fields, kept between waits (module documentation).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WaitBound {
-    /// The earliest of the receipt maintenance and the Will barriers
-    /// (none while none is owed, the only state in which this is kept)
-    /// and of the message-expiry sweep when its instant does not depend
-    /// on whether an empty sweep is skipped.
+    /// The earliest of the Will barriers (none while none is owed, the
+    /// only state in which this is kept) and of the message-expiry sweep
+    /// when its instant does not depend on whether an empty sweep is
+    /// skipped.
     pub(super) at: Option<Instant>,
     /// The instant of a fresh sweep, which a skipped empty sweep (read at
     /// each wait) withholds.
     pub(super) fresh_sweep: Option<Instant>,
     /// Whether the next wait may take it as it is: false once an input
-    /// changed (`Runtime::scalars_moved`), and while maintenance or a
-    /// Will barrier is owed.
+    /// changed (`Runtime::scalars_moved`), and while a Will barrier is
+    /// owed.
     pub(super) valid: bool,
 }
 
@@ -260,8 +264,8 @@ impl Runtime<'_> {
 
     /// The scalar obligations' part of the bound: the kept part, computed
     /// again when an input changed, when one of its instants is due, or
-    /// while maintenance or a Will barrier is owed; and the instants read
-    /// at each wait.
+    /// while a Will barrier is owed; and the instants read at each wait,
+    /// the receipt maintenance owed among them.
     #[inline]
     pub(super) fn scalar_bound(&self, now: Instant) -> Option<Instant> {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -274,9 +278,11 @@ impl Runtime<'_> {
         {
             return self.scalar_due_recomputed(now);
         }
-        let kept = !self.maintenance_needed && self.will_connects.is_empty();
+        let kept = self.will_connects.is_empty();
         #[cfg(test)]
-        let kept = kept || PLANTED.with(std::cell::Cell::get) == Planted::OwedKept;
+        let owed_kept = PLANTED.with(std::cell::Cell::get) == Planted::OwedKept;
+        #[cfg(test)]
+        let kept = kept || owed_kept;
         let mut stored = self.wait_bound.get();
         if !(kept
             && stored.valid
@@ -285,6 +291,17 @@ impl Runtime<'_> {
         {
             stored = self.recompute_wait_bound(now, kept);
         }
+        // Receipt maintenance is read beside the kept part, not in it: owed
+        // for most of the waits of a steady QoS 1 load (from soon after
+        // each flush until the next, a tick later), it would otherwise
+        // discard the part at almost every wait.
+        let maintenance = if self.maintenance_needed {
+            self.maintenance_due(now)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let maintenance = maintenance.filter(|_| !owed_kept);
         let sweep = stored.fresh_sweep.filter(|_| !self.empty_sweep_skipped());
         let discovery = self.will_discovery_due();
         let snapshot = self.writer.next_snapshot_due();
@@ -297,22 +314,19 @@ impl Runtime<'_> {
             planted(Source::ParkedPage, parked),
         );
         earliest(
-            earliest(stored.at, sweep),
+            earliest(earliest(stored.at, maintenance), sweep),
             earliest(earliest(discovery, snapshot), parked),
         )
     }
 
     /// Computes the kept part of the bound again, and keeps it for the
-    /// next waits when `kept` (nothing owed reads more than the
-    /// coordinator's fields).
+    /// next waits when `kept` (no Will barrier is owed, whose instant also
+    /// reads the connections).
     #[inline(never)]
     fn recompute_wait_bound(&self, now: Instant, kept: bool) -> WaitBound {
         let (sweep, fresh_sweep) = self.message_expiry_parts(now);
         let bound = WaitBound {
-            at: earliest(
-                earliest(self.maintenance_due(now), self.will_barrier_due(now)),
-                sweep,
-            ),
+            at: earliest(self.will_barrier_due(now), sweep),
             fresh_sweep,
             valid: kept,
         };

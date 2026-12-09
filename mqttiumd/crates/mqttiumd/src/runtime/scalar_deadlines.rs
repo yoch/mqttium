@@ -24,10 +24,10 @@
 //! the Will discovery (the owner's Will inventory), the direct store's
 //! snapshot (its dirty flag), the parked page's expiry (a field already),
 //! and whether an empty sweep is skipped (the owner's and the store's
-//! expiring messages). Receipt maintenance and the Will barriers are kept
-//! only while none is owed: an owed one also reads the control lane, the
-//! owner's receipt window or the connections, and is computed again. A
-//! test build (and the `test-hooks` feature) computes the whole bound
+//! expiring messages), and the receipt maintenance owed (it also reads the
+//! control lane and the owner's receipt window). The Will barriers are kept
+//! only while none is owed: an owed one also reads the connections, and is
+//! computed again. A test build (and the `test-hooks` feature) computes the whole bound
 //! again at every wait and requires the same instant
 //! (`Runtime::check_wait_bound`).
 use super::{IDLE_TICK, Input, Runtime};
