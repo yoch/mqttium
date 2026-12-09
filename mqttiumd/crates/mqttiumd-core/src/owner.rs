@@ -5330,7 +5330,7 @@ impl Owner {
             Change::Session(change) => self.apply_session(*change)?,
             Change::Receipts(change) => self.apply_receipts(*change)?,
             Change::Pubsub(change) => {
-                let input_ref = input.as_ref().ok_or(STALE)?;
+                let input_ref = input.as_mut().ok_or(STALE)?;
                 self.apply_pubsub(change, input_ref)?;
                 // What the store released may let a refused Will in
                 // (record 0071); with no Will waiting, one flag is read.

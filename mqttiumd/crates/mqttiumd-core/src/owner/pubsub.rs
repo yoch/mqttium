@@ -4402,7 +4402,11 @@ impl Owner {
         }
     }
 
-    pub(super) fn apply_pubsub(&mut self, change: Change, input: &Input) -> Result<(), CoreFault> {
+    pub(super) fn apply_pubsub(
+        &mut self,
+        change: Change,
+        input: &mut Input,
+    ) -> Result<(), CoreFault> {
         let stale = CoreFault::StalePlan;
         if matches!(input, Input::Continue { continuation, .. } if self.release_continuation == Some(*continuation))
         {
@@ -4644,22 +4648,26 @@ impl Owner {
                     let Input::WorkPage { items, .. } = input else {
                         return Err(stale);
                     };
-                    for item in items.as_slice() {
+                    let last = items.as_slice().last().map(|item| item.delivery);
+                    // The page is consumed, in its order: its bytes move
+                    // into the delivery rows.
+                    items.as_mut_slice().reverse();
+                    while let Some(item) = items.pop() {
                         if let Some(i) = self.pubsub.delivery(item.delivery) {
                             // As `plan_work_page` charged it: an expired,
                             // unclaimed item stays quarantined, without bytes.
                             if self.pubsub.deliveries.row(i).topic.is_none()
-                                && !self.expired_unclaimed_item(item)
+                                && !self.expired_unclaimed_item(&item)
                             {
                                 self.pubsub.deliveries.rewrite(i, |d| {
                                     d.cause = item.cause;
                                     d.retain = item.retain;
-                                    d.properties = item.properties.clone();
-                                    d.topic = Some(item.topic.clone());
-                                    d.payload = Some(item.payload.clone());
+                                    d.properties = item.properties;
+                                    d.topic = Some(item.topic);
+                                    d.payload = Some(item.payload);
                                 });
                             }
-                        } else if !self.expired_unclaimed_item(item) {
+                        } else if !self.expired_unclaimed_item(&item) {
                             let mut d = Delivery::metadata(
                                 item.delivery,
                                 item.target,
@@ -4668,11 +4676,11 @@ impl Owner {
                                 item.claim,
                             );
                             d.expiry = item.expiry.map(alloc::boxed::Box::new);
-                            d.properties = item.properties.clone();
+                            d.properties = item.properties;
                             d.cause = item.cause;
                             d.retain = item.retain;
-                            d.topic = Some(item.topic.clone());
-                            d.payload = Some(item.payload.clone());
+                            d.topic = Some(item.topic);
+                            d.payload = Some(item.payload);
                             self.pubsub.deliveries.push(d)?;
                         }
                     }
@@ -4684,8 +4692,7 @@ impl Owner {
                         && self.pubsub.control.is_none()
                         && self.pubsub.retained.is_none()
                         && !self.will_status().admission_pending
-                        && let Some(high) =
-                            next.or_else(|| items.as_slice().last().map(|item| item.delivery))
+                        && let Some(high) = next.or(last)
                         && self
                             .pubsub
                             .pending_non_inline_pubs
