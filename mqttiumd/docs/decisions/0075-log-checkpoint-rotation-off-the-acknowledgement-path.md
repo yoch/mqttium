@@ -44,17 +44,40 @@ depend on one sector write; this record describes the corrected form.
 - `<path>.mlog.next`: present only during a rotation. An ordinary unsealed
   v2 segment based at `R1`.
 - `<path>.mqttiumd-tmp/`: the temporary directory of the store, created
-  owner-only under the lease and marked by the file `owner`, whose content
-  is exactly `mqttiumd log store temporary directory\n`. It holds only
+  under the lease with mode `0o700` (the umask only removes bits: never
+  more open than that) and marked by the file `owner`, whose content is
+  exactly `mqttiumd log store temporary directory\n`. It holds only
   temporary files, never needed across a restart: `snapshot.<pid>.<seq>.tmp`
   (a checkpoint image; SQLite may leave its `-journal` beside it) and
   `mlog.rotate.<pid>.<seq>.tmp` (a segment before its rename). An open
-  adopts the directory only when it holds that record (or nothing but a
-  prefix of it, a crash while it was written), removes there only regular
-  files with a temporary name, and refuses to open
-  (`log_temporary_directory_not_owned`) when anything else is at that name.
-  The events journal may not lie inside it (checked at start). A file
-  beside the database is never removed for its name.
+  adopts an existing directory only when it is owned by the effective user
+  of the process and writable neither by its group nor by others
+  (`mode & 0o022 == 0`), and holds that record (or nothing but a prefix of
+  it, a crash while it was written); it removes there only regular files
+  with a temporary name, and refuses to open
+  (`log_temporary_directory_not_owned`) when anything else is at that name,
+  a directory another user made or may write to included, empty or
+  marked; such a directory is left as it is (no `chmod`). In a directory
+  private to the effective user no other user can create, rename or
+  remove a name, which is what lets the store hand its files over by name
+  below. The events journal may not lie inside it, nor reach it through a
+  symbolic link (checked at start, every existing ancestor of the path
+  resolved). A file beside the database is never removed for its name
+  alone (see "On-disk format and compatibility" for the images an earlier
+  binary left there).
+- Every file the store hands over by rename is pinned by the descriptor it
+  was written and synced through: the image of a checkpoint is installed
+  only when its temporary name names that descriptor's file (device and
+  inode) just before the rename and `<path>` names it just after, and
+  `.mlog.next` is appended to only when it names the file of the
+  descriptor kept, whatever the rename reported. Otherwise the step is an
+  unexplained state: nothing more is installed or promoted, writes stop,
+  and both segments are kept for the next open. Linux renames names, not
+  descriptors; `linkat` from the descriptor (through `/proc/self/fd`)
+  cannot replace an existing name, so it cannot install a checkpoint in
+  one step: the check is made around the rename, and in the private
+  directory only the effective user itself could change the name between
+  the check and the rename.
 
 ### Rotation, on the writer
 
@@ -288,7 +311,9 @@ comparison at `log.rs:506`, in `824f53a9`), whatever the check; the
 runtime's `database_open_error` reports it as a read failure of the open
 phase and the broker does not start. A binary older than the v2 log refuses
 any non-zero flags as `Corrupt`. So an older binary refuses to open a
-directory in rotation, and writes nothing to it.
+directory in rotation, and touches neither segment. Its open of the SQLite
+checkpoint, made before it reads `.mlog`, writes to the checkpoint as any
+SQLite open does; the checkpoint is not replaced.
 
 What an older binary does with each header the seal can leave: the header
 before the seal, it reads (that header is never beside `.mlog.next`: the
@@ -326,9 +351,9 @@ Everything this record changes in what is written, in one place:
 
 | What | Written by this record | Never released |
 |---|---|---|
-| `.mlog` header flags | `0x0001` unsealed, `0x0007` sealed (one byte written in place) | `0x0003` (the one-bit seal of the rotation line before its review): refused as `UnsupportedLogFormat` |
+| `.mlog` header flags | `0x0001` unsealed, `0x0007` sealed (one byte written in place) | `0x0003` (the one-bit seal of the rotation line before its review): refused as `UnsupportedLogFormat` when written whole with its check, as `Corrupt` when the check is that of a legal value (below) |
 | `<path>.mlog.next` | an ordinary unsealed v2 segment | |
-| `<path>.mqttiumd-tmp/` and its `owner` record | created at every open of a `log` store, kept | temporaries beside the database (`<path>.snapshot.*.tmp`, `<path>.mlog.rotate.*.tmp`), no longer created or removed |
+| `<path>.mqttiumd-tmp/` and its `owner` record | created at every open of a `log` store, mode `0o700`, kept | temporaries beside the database: `<path>.mlog.rotate.*.tmp` no longer created or removed; `<path>.snapshot.<pid>.<seq>.tmp` no longer created by the `log` store, and removed at its open under the rule below |
 | checkpoint `<path>` | unchanged SQLite format | |
 
 - A store written by the integration branch before this record (an
@@ -340,14 +365,40 @@ Everything this record changes in what is written, in one place:
   (after a clean stop, or once a rotation is promoted) it opens the store
   and ignores `<path>.mqttiumd-tmp/`; with a sealed `.mlog` (a rotation in
   progress, or a crash during one) it refuses the open
-  (`UnsupportedLogFormat`) and writes nothing. No single flipped bit of a
-  sealed header gives the one flags value it accepts.
+  (`UnsupportedLogFormat`) and touches neither segment (its SQLite open
+  of the checkpoint writes to the checkpoint, as on any open). No single
+  flipped bit of a sealed header gives the one flags value it accepts.
 - This binary on a directory left by the unreleased one-bit seal
   (`0x0003`): refused, files kept. Such a directory exists only on a test
   machine of the rotation line.
 - This binary on a directory with something else at `<path>.mqttiumd-tmp`
-  (a file, or a directory not marked by the record): refused, nothing
-  touched.
+  (a file, a directory not marked by the record, or one not private to the
+  effective user): refused, nothing touched.
+- Images the binary before this record left beside the database: at its
+  open, under the lease, the `log` store removes
+  `<name>.snapshot.<pid>.<seq>.tmp` (`<name>` the file name of the
+  database, `pid` and `seq` decimal) only when it is a regular file (not
+  followed if a link) of the effective user, its first 16 bytes are the
+  SQLite header `SQLite format 3\0`, and no name of a store is derived from
+  it (`.writer-lock`, `.mlog`, `.mlog.next`, `-wal`, `-shm`,
+  `.mqttiumd-tmp`: no store was ever opened at that name); with it, its
+  `-journal` when that is a regular file of the effective user, removed
+  first. Everything else is kept: the broker's events journal given such a
+  name (no SQLite header), the checkpoint of a store opened at such a name
+  (its `.writer-lock` stays beside it), a link, another user's file, a
+  journal without its image, an image whose header a power loss lost.
+  The earlier defect, removing a file for its name alone, is not
+  reintroduced: the name is necessary, never sufficient. The `volatile`
+  mode's periodic snapshot still writes such a temporary beside the
+  database; under the lease the two modes never run at once.
+- A v2 header whose flags are neither legal value: `Corrupt` when its
+  check matches the header with one of the two legal values (the header
+  was written in this format and its flags damaged since: the two values
+  are two bits apart, so a flipped bit is one bit away from exactly one of
+  them), `UnsupportedLogFormat` otherwise (flags written whole with their
+  own check, as a newer format would; it matches a substituted value only
+  by a collision of the check, 2^-32). Both refuse the open and change no
+  file.
 
 ## Consequences
 
@@ -371,9 +422,13 @@ Everything this record changes in what is written, in one place:
   checkpoint fails while that sync is due.
 - The names of the store must stay in one stable directory, changed by no
   one else while the store is open: identities (device, inode) detect a
-  name replaced, but the image of a checkpoint is handed over by its
-  pathname, so a replacement of that temporary name between its write and
-  its installation is not detected (see "Not yet done").
+  name replaced at every hand-over by rename (the log at a rotation's
+  start, `.mlog.next` after its rename, the image before and after its
+  installation, the promotion), and the temporary directory is private to
+  the effective user. A process of the same user, or root, that renames
+  in the window between a check and its rename is not detected; the image
+  is pinned from the moment its write is complete and synced, not while
+  SQLite writes it by name.
 
 ## Alternatives weighed
 
@@ -410,18 +465,34 @@ Everything this record changes in what is written, in one place:
 
 ## Not yet done (from the second review of the implementation)
 
-- Both names are not yet verified against pinned descriptors before each
-  transition (a hard link from `.mlog` to `.mlog.next` makes the promotion's
-  rename succeed without removing the source name: the store then finds
-  `.mlog.next` still naming its file and attempts the promotion again, it
-  does not lose a frame), and the checkpoint image is not pinned by
-  identity between its write and its installation.
+- A hard link from `.mlog` to `.mlog.next` makes the promotion's rename
+  succeed without removing the source name: the store then finds
+  `.mlog.next` still naming its file and attempts the promotion again; it
+  does not lose a frame.
 - At the cap the writer joins a running worker without a time bound: a
   stalled image write holds the sole writer (resolution and shutdown
   included). A bounded refusal path and a separate shutdown policy are not
   implemented, nor a "next attempt due" instant for the runtime writer to
   wait on, so an idle store neither retries a failed checkpoint nor
   harvests a finished image until the next write or explicit checkpoint.
+
+## Analysed and left as they are (third review)
+
+- A panic inside the installation of the image restores the rotation as
+  `Installed` although nothing was installed: `step_rotation` marks it
+  before `install_prepared` runs. A caller that caught that panic and kept
+  the store would have its next write promote `.mlog.next` over the sealed
+  `.mlog` with the checkpoint still at `R0`. The product cannot survive
+  such a panic: the runtime has no `catch_unwind` around the writer, so
+  the store is dropped, which installs nothing and leaves the pair a crash
+  leaves, and the next open recovers it. Restoring `Pending` there would
+  also change what the crash tests rely on (the image left behind).
+- The seal rewrites the first sector (or page) of `.mlog`, which also holds
+  its first acknowledged frames. A medium that tore a sector write into
+  garbage, rather than old-or-new, would damage them; recovery's check
+  that `.mlog` ends exactly at `R1` then refuses the open (no silent loss).
+  Every append makes the same assumption on its partly filled last sector:
+  the seal adds no new one.
 
 ## Tests and their limits
 
