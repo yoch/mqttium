@@ -673,10 +673,21 @@ fn the_coordinators_wait_for_a_parked_pages_expiry_ends_by_the_timers_signal() {
 }
 
 /// A session clock that stops one nanosecond before a parked page's row
-/// expires, the coordinator asleep for each wait it decides: no wait is
-/// shorter than a millisecond (the projection of the expiry onto the
-/// coordinator's clock, missed, is not taken again at once), and the page
-/// stays parked.
+/// expires, the coordinator asleep for each wait it decides: the
+/// projection of the expiry onto the coordinator's clock, missed, is not
+/// taken again at once (no two successive instants the page's wait is
+/// projected to are less than a millisecond apart, the first miss
+/// aside), and the page stays parked.
+///
+/// The measure is the page's own projected instant (`parked_page_due`),
+/// not the length of each wait: the passes also wait for other
+/// obligations of their own instants, the message-expiry sweep every
+/// 100 ms, whose grid starts at a real instant of the set-up, and the
+/// idle connections' deadlines, stamped at real instants. The frozen
+/// clock, moved by each wait, meets them at offsets from the projection
+/// that the machine's load sets: a sweep that falls within a millisecond
+/// before a projected instant makes a short wait every 100 ms, each one
+/// for a different obligation.
 #[test]
 fn a_session_clock_stopped_before_a_parked_rows_expiry_makes_no_short_waits() {
     let _uncapped = super::peer_deadlines::Uncapped::on();
@@ -686,31 +697,39 @@ fn a_session_clock_stopped_before_a_parked_rows_expiry_makes_no_short_waits() {
             tick: start.tick + 1_000_000_000 - 1,
         });
         let frozen = crate::mono::Frozen::at(Instant::now());
-        let (mut waits, mut short) = (0, 0);
+        let mut projected: Vec<Instant> = Vec::new();
         for _ in 0..200 {
             let now = frozen.now();
             let before = runtime.progress;
             runtime.turn_at(now).unwrap();
             let idle = runtime.progress == before;
             let _ = runtime.wake.take();
-            match runtime.after_pass(idle, true, now).wait_until() {
+            let end = runtime.after_pass(idle, true, now).wait_until();
+            if let Some(due) = runtime.parked_page_due
+                && projected.last() != Some(&due)
+            {
+                projected.push(due);
+            }
+            match end {
                 None => {}
                 Some(None) => break,
-                Some(Some(until)) => {
-                    let left = until.saturating_duration_since(now);
-                    waits += 1;
-                    if left < Duration::from_millis(1) {
-                        short += 1;
-                    }
-                    frozen.advance(left);
-                }
+                Some(Some(until)) => frozen.advance(until.saturating_duration_since(now)),
             }
         }
         drop(frozen);
         assert_eq!(runtime.parked_pages.len(), 1, "the page was taken up");
+        let short = projected
+            .windows(2)
+            .filter(|pair| pair[1].saturating_duration_since(pair[0]) < Duration::from_millis(1))
+            .count();
+        assert!(
+            projected.len() > 2,
+            "the projection was not taken again: {projected:?}"
+        );
         assert!(
             short <= 1,
-            "{short} of {waits} waits were shorter than a millisecond"
+            "{short} of {} projections of the expiry came less than a millisecond after the previous",
+            projected.len()
         );
     });
 }
