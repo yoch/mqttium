@@ -1,0 +1,14 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -4538,9 +4538,8 @@ impl Owner {
+         // Only the effects emitted for this operation answer it. The answer
+         // to a resolution the owner no longer retains is absorbed: the next
+         // resolution answers again (ADR 0001).
+-        if !in_flight.answers.names(effect) {
+-            return Ok(Change::Nothing);
+-        }
++        // MUTANT in-flight-answer-uncorrelated-applied: an answer to a
++        // resolution no longer retained is applied to the operation.
+         let outcome = match reply {
+             StoreReply::Violation(StoreViolation::RecipeMismatch) => {
+                 return Err(Stop::Fatal(CoreFault::RecipeMismatch { operation }));
