@@ -219,17 +219,25 @@ fn five_simultaneous_expiries_take_two_passes_without_a_wait() {
     });
 }
 
-/// Swaps the writer's control lane for one of `slots` places that the
-/// test reads: the writer never sees what the coordinator sends.
-fn held_control_lane(
+/// Runs `test` with the writer's control lane swapped for one of `slots`
+/// places that the test reads: the writer never sees what the coordinator
+/// sends. The writer's own sender is kept meanwhile and put back after,
+/// also on unwind: a writer whose control lane had lost its every sender
+/// would end at its own pace, and the coordinator's next pass, or the
+/// teardown's `Stop`, would find it gone.
+fn with_held_control_lane<R>(
     runtime: &mut Runtime<'_>,
     slots: usize,
-) -> crate::wake::LaneReceiver<ControlRequest> {
+    test: impl FnOnce(&mut Runtime<'_>, &crate::wake::LaneReceiver<ControlRequest>) -> R,
+) -> R {
     let requests = crate::wake::Wake::new();
     let (sender, receiver) =
         crate::wake::signalled_with_space(slots, &requests, &runtime.wake.clone());
-    runtime.writer.threaded_mut().control_sender = sender;
-    receiver
+    let writers = std::mem::replace(&mut runtime.writer.threaded_mut().control_sender, sender);
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(runtime, &receiver)));
+    runtime.writer.threaded_mut().control_sender = writers;
+    outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
 /// The `session_clock_degraded` rows of the event file.
@@ -253,52 +261,53 @@ fn a_checkpoint_refused_through_both_thresholds_waits_for_space() {
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
         let (_uncapped, _skips) = (Uncapped::on(), SkipEmptySweeps::on());
         detached(runtime, b"checkpoint-refused", 3600);
-        let lane = held_control_lane(runtime, 1);
-        runtime
-            .writer
-            .try_send_control(ControlRequest::Barrier)
-            .unwrap();
-        let frozen = crate::mono::Frozen::at(Instant::now());
-        let mut tick = START;
-        runtime.last_clock_checkpoint = frozen.now();
-        let base = frozen.now();
-        let degrade = base + Duration::from_secs(31) + Duration::from_nanos(1);
-        advance(&clock, &frozen, &mut tick, 30 * SECOND);
-        let now = frozen.now();
-        let until = wait_after(runtime, now);
-        assert!(runtime.clock_checkpoint.is_none(), "the lane took it");
-        assert!(
-            !ticked_for_sessions(runtime, now),
-            "the checkpoint is still a tick obligation"
-        );
-        assert!(
-            matches!(until, Some(Some(until)) if until > now && until <= degrade),
-            "a refused submission spins or loses its degradation: {until:?}"
-        );
-        advance(&clock, &frozen, &mut tick, SECOND);
-        runtime.turn_at(frozen.now()).unwrap();
-        assert!(!runtime.checkpoint_degraded, "degraded at 31 s");
-        advance(&clock, &frozen, &mut tick, 1);
-        assert_eq!(frozen.now(), degrade);
-        runtime.turn_at(frozen.now()).unwrap();
-        assert!(runtime.checkpoint_degraded, "not degraded after 31 s");
-        assert_eq!(degraded_rows(directory), 1);
-        assert!(runtime.clock_checkpoint.is_none(), "the lane took it");
-        let _ = runtime.wake.take();
-        assert!(matches!(lane.try_recv(), Ok(ControlRequest::Barrier)));
-        assert!(
-            runtime.wake.is_pending(),
-            "the place freed left the refused coordinator unsignalled"
-        );
-        runtime.turn_at(frozen.now()).unwrap();
-        assert!(
-            runtime.clock_checkpoint.is_some(),
-            "the signalled pass did not submit the checkpoint"
-        );
-        assert!(matches!(
-            lane.try_recv(),
-            Ok(ControlRequest::ClockCheckpoint { .. })
-        ));
+        with_held_control_lane(runtime, 1, |runtime, lane| {
+            runtime
+                .writer
+                .try_send_control(ControlRequest::Barrier)
+                .unwrap();
+            let frozen = crate::mono::Frozen::at(Instant::now());
+            let mut tick = START;
+            runtime.last_clock_checkpoint = frozen.now();
+            let base = frozen.now();
+            let degrade = base + Duration::from_secs(31) + Duration::from_nanos(1);
+            advance(&clock, &frozen, &mut tick, 30 * SECOND);
+            let now = frozen.now();
+            let until = wait_after(runtime, now);
+            assert!(runtime.clock_checkpoint.is_none(), "the lane took it");
+            assert!(
+                !ticked_for_sessions(runtime, now),
+                "the checkpoint is still a tick obligation"
+            );
+            assert!(
+                matches!(until, Some(Some(until)) if until > now && until <= degrade),
+                "a refused submission spins or loses its degradation: {until:?}"
+            );
+            advance(&clock, &frozen, &mut tick, SECOND);
+            runtime.turn_at(frozen.now()).unwrap();
+            assert!(!runtime.checkpoint_degraded, "degraded at 31 s");
+            advance(&clock, &frozen, &mut tick, 1);
+            assert_eq!(frozen.now(), degrade);
+            runtime.turn_at(frozen.now()).unwrap();
+            assert!(runtime.checkpoint_degraded, "not degraded after 31 s");
+            assert_eq!(degraded_rows(directory), 1);
+            assert!(runtime.clock_checkpoint.is_none(), "the lane took it");
+            let _ = runtime.wake.take();
+            assert!(matches!(lane.try_recv(), Ok(ControlRequest::Barrier)));
+            assert!(
+                runtime.wake.is_pending(),
+                "the place freed left the refused coordinator unsignalled"
+            );
+            runtime.turn_at(frozen.now()).unwrap();
+            assert!(
+                runtime.clock_checkpoint.is_some(),
+                "the signalled pass did not submit the checkpoint"
+            );
+            assert!(matches!(
+                lane.try_recv(),
+                Ok(ControlRequest::ClockCheckpoint { .. })
+            ));
+        });
     });
 }
 
@@ -311,32 +320,33 @@ fn an_accepted_checkpoint_left_unanswered_degrades_at_its_instant() {
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
         let (_uncapped, _skips) = (Uncapped::on(), SkipEmptySweeps::on());
         detached(runtime, b"checkpoint-held", 3600);
-        let lane = held_control_lane(runtime, 4);
-        let frozen = crate::mono::Frozen::at(Instant::now());
-        let mut tick = START;
-        runtime.last_clock_checkpoint = frozen.now();
-        let degrade = frozen.now() + Duration::from_secs(31) + Duration::from_nanos(1);
-        advance(&clock, &frozen, &mut tick, 30 * SECOND);
-        let now = frozen.now();
-        let until = wait_after(runtime, now);
-        assert!(runtime.clock_checkpoint.is_some(), "not submitted at 30 s");
-        assert!(matches!(
-            lane.try_recv(),
-            Ok(ControlRequest::ClockCheckpoint { .. })
-        ));
-        assert!(
-            !ticked_for_sessions(runtime, now),
-            "the checkpoint is still a tick obligation"
-        );
-        assert!(
-            matches!(until, Some(Some(until)) if until > now && until <= degrade),
-            "{until:?}"
-        );
-        advance(&clock, &frozen, &mut tick, SECOND + 1);
-        runtime.turn_at(frozen.now()).unwrap();
-        assert!(runtime.checkpoint_degraded, "not degraded after 31 s");
-        runtime.turn_at(frozen.now()).unwrap();
-        assert_eq!(degraded_rows(directory), 1, "recorded once");
+        with_held_control_lane(runtime, 4, |runtime, lane| {
+            let frozen = crate::mono::Frozen::at(Instant::now());
+            let mut tick = START;
+            runtime.last_clock_checkpoint = frozen.now();
+            let degrade = frozen.now() + Duration::from_secs(31) + Duration::from_nanos(1);
+            advance(&clock, &frozen, &mut tick, 30 * SECOND);
+            let now = frozen.now();
+            let until = wait_after(runtime, now);
+            assert!(runtime.clock_checkpoint.is_some(), "not submitted at 30 s");
+            assert!(matches!(
+                lane.try_recv(),
+                Ok(ControlRequest::ClockCheckpoint { .. })
+            ));
+            assert!(
+                !ticked_for_sessions(runtime, now),
+                "the checkpoint is still a tick obligation"
+            );
+            assert!(
+                matches!(until, Some(Some(until)) if until > now && until <= degrade),
+                "{until:?}"
+            );
+            advance(&clock, &frozen, &mut tick, SECOND + 1);
+            runtime.turn_at(frozen.now()).unwrap();
+            assert!(runtime.checkpoint_degraded, "not degraded after 31 s");
+            runtime.turn_at(frozen.now()).unwrap();
+            assert_eq!(degraded_rows(directory), 1, "recorded once");
+        });
     });
 }
 
@@ -796,45 +806,50 @@ fn the_oracle_rejects_a_missing_overdue_session_deadline() {
             let _skips = SkipEmptySweeps::on();
             plant(crate::runtime::session_deadlines::Planted::NoArm);
             let session = detached(runtime, b"oracle-overdue", 5);
-            let _lane = refused.then(|| {
-                let lane = held_control_lane(runtime, 1);
-                runtime
-                    .writer
-                    .try_send_control(ControlRequest::Barrier)
-                    .unwrap();
-                lane
-            });
-            let frozen = crate::mono::Frozen::at(Instant::now());
-            let mut tick = START;
-            advance(&clock, &frozen, &mut tick, 6 * SECOND);
-            let now = frozen.now();
-            let age = if refused { 40 } else { 5 };
-            runtime.last_clock_checkpoint = now - Duration::from_secs(age);
-            runtime.turn_at(now).unwrap();
-            assert!(!queued(runtime, session));
-            if refused {
-                assert!(runtime.checkpoint_degraded && runtime.clock_checkpoint.is_none());
-                assert_eq!(runtime.session_wait_until(now), None);
-            } else {
-                assert_eq!(
-                    runtime.session_wait_until(now),
-                    Some(now + Duration::from_secs(25))
+            let check = |runtime: &mut Runtime<'_>| {
+                let frozen = crate::mono::Frozen::at(Instant::now());
+                let mut tick = START;
+                advance(&clock, &frozen, &mut tick, 6 * SECOND);
+                let now = frozen.now();
+                let age = if refused { 40 } else { 5 };
+                runtime.last_clock_checkpoint = now - Duration::from_secs(age);
+                runtime.turn_at(now).unwrap();
+                assert!(!queued(runtime, session));
+                if refused {
+                    assert!(runtime.checkpoint_degraded && runtime.clock_checkpoint.is_none());
+                    assert_eq!(runtime.session_wait_until(now), None);
+                } else {
+                    assert_eq!(
+                        runtime.session_wait_until(now),
+                        Some(now + Duration::from_secs(25))
+                    );
+                }
+                let message = panic_of(|| {
+                    runtime.after_pass(true, true, now);
+                });
+                plant(crate::runtime::session_deadlines::Planted::None);
+                assert!(
+                    message.as_deref().is_some_and(|m| m.contains("is overdue")),
+                    "refused {refused}: the overdue missing expiry passed the oracle: {message:?}"
                 );
-            }
-            let message = panic_of(|| {
+                let due = deadline_of(runtime, session);
+                runtime
+                    .session_deadlines
+                    .arm(session, due, &runtime.expiry_timers);
+                assert_eq!(runtime.session_wait_until(now), Some(now));
                 runtime.after_pass(true, true, now);
-            });
-            plant(crate::runtime::session_deadlines::Planted::None);
-            assert!(
-                message.as_deref().is_some_and(|m| m.contains("is overdue")),
-                "refused {refused}: the overdue missing expiry passed the oracle: {message:?}"
-            );
-            let due = deadline_of(runtime, session);
-            runtime
-                .session_deadlines
-                .arm(session, due, &runtime.expiry_timers);
-            assert_eq!(runtime.session_wait_until(now), Some(now));
-            runtime.after_pass(true, true, now);
+            };
+            if refused {
+                with_held_control_lane(runtime, 1, |runtime, _| {
+                    runtime
+                        .writer
+                        .try_send_control(ControlRequest::Barrier)
+                        .unwrap();
+                    check(runtime);
+                });
+            } else {
+                check(runtime);
+            }
         });
     }
 }
