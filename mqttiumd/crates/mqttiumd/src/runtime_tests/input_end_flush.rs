@@ -539,15 +539,22 @@ fn a_pubrel_written_before_the_close_is_complete_at_its_owner() {
         runtime.peers[&subscriber].io.pause_wire_progress(true);
         runtime.packet(subscriber, 0x50, id.clone()).unwrap();
         let (kind, released) = served_frame(runtime, &mut subscribed);
-        assert_eq!((kind, &released[..2]), (0x62, &id[..]), "set-up: the PUBREL");
+        assert_eq!(
+            (kind, &released[..2]),
+            (0x62, &id[..]),
+            "set-up: the PUBREL"
+        );
         let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&subscriber].io.wire_progress_is_waiting() {
             assert!(Instant::now() < deadline, "set-up: the receipt is not held");
             thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            runtime.frames.values().any(|frame| frame.connection.generation == subscriber
-                && frame.kind == FrameKind::Pubrel),
+            runtime
+                .frames
+                .values()
+                .any(|frame| frame.connection.generation == subscriber
+                    && frame.kind == FrameKind::Pubrel),
             "set-up: the PUBREL waits for its receipt"
         );
         runtime.close(subscriber, "test_close").unwrap();
