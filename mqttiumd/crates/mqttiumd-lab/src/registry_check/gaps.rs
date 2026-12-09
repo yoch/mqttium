@@ -1,12 +1,15 @@
 //! The disagreements between the registry and the owner that are known and
 //! classified. Each entry names the row, the kind of disagreement and the
-//! causes its occurrences come from; `tests/registry_gaps.rs` reproduces
-//! each cause with plain owner steps. The checker fails on any
+//! cause its occurrences come from, which the checker assigns to every
+//! disagreement it finds ([`cause`]): a disagreement of a listed row and
+//! kind but of another cause is not listed. The checker fails on any
 //! disagreement not listed here and on any entry that no longer disagrees:
 //! the list only shrinks, and each repair of a row or of the owner removes
-//! its entries.
+//! its entries. A machine whose list is empty agrees with the owner
+//! wherever the checker explores it.
 
-use super::check::Kind;
+use super::check::{Class, Derived, Kind};
+use super::world::{Action, OutcomeChoice};
 
 /// Why the owner and a row disagree.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -58,15 +61,72 @@ pub enum Cause {
     /// The owner stores an exchange in `AnswerHeld`, which has no state
     /// class: no row describes an event on it.
     UnmodelledHeld,
+    /// None of the above: a disagreement no known cause explains, which
+    /// no entry may list.
+    Unclassified,
 }
+
+/// The cause of a disagreement found at `derived` for `probe`, from the
+/// guard values the checker derived, whether or not the catalogue has
+/// their dimensions. The first that applies, in the order of the
+/// variants' precedence below.
+pub fn cause(derived: &Derived, probe: &Action) -> Cause {
+    let facts = &derived.facts;
+    let is = |dimension: &str, value: &str| facts.get(dimension) == Some(value);
+    if let Class::Unmodelled(name) = &derived.class
+        && name.starts_with("AnswerHeld")
+    {
+        return Cause::UnmodelledHeld;
+    }
+    match *probe {
+        Action::Result { outcome, .. } => {
+            if is("terminal_answer", "retained") {
+                Cause::KeptFencedRelease
+            } else if is("correlation", "unanswered") {
+                Cause::Correlation
+            } else if is("history", "contradictory") {
+                if outcome == OutcomeChoice::CommittedOtherFacts {
+                    Cause::Correlation
+                } else {
+                    Cause::StaleContradiction
+                }
+            } else if facts.pending && is("outcome", "unknown") && is("deadline", "unarmed") {
+                Cause::UnknownArmsDeadline
+            } else if facts.pending && is("session_connection", "detached") {
+                Cause::Detached
+            } else if facts.pending && is("answer_order", "preceded") {
+                Cause::HeldAnswer
+            } else if derived.bystander.is_some() {
+                Cause::BystanderRoom
+            } else {
+                Cause::Unclassified
+            }
+        }
+        Action::Publish { .. } => {
+            if derived.class == Class::Modelled("Absent") && !is("admission_limits", "ok") {
+                Cause::AdmissionLimits
+            } else if derived.class == Class::Modelled("AwaitPubrel")
+                && is("answer_order", "preceded")
+            {
+                Cause::HeldResend
+            } else if derived.bystander.is_some() {
+                Cause::BystanderRoom
+            } else {
+                Cause::Unclassified
+            }
+        }
+        _ if derived.bystander.is_some() => Cause::BystanderRoom,
+        _ => Cause::Unclassified,
+    }
+}
+
 
 /// One known disagreement.
 #[derive(Clone, Copy, Debug)]
 pub struct KnownGap {
     pub rule: &'static str,
     pub kind: Kind,
-    /// The causes its occurrences come from.
-    pub causes: &'static [Cause],
+    pub cause: Cause,
     /// The fewest actions before the probe that show it: an exploration
     /// shallower than this cannot see it.
     pub depth: usize,
@@ -80,260 +140,450 @@ impl KnownGap {
     }
 }
 
-const fn gap(rule: &'static str, kind: Kind, causes: &'static [Cause]) -> KnownGap {
-    KnownGap {
-        rule,
-        kind,
-        causes,
-        depth: 0,
-    }
-}
-
-/// A gap only an exploration to `depth` actions or more shows.
-const fn deep_gap(
-    rule: &'static str,
-    kind: Kind,
-    causes: &'static [Cause],
-    depth: usize,
-) -> KnownGap {
-    KnownGap {
-        rule,
-        kind,
-        causes,
-        depth,
-    }
-}
-
-use Cause::{
-    AdmissionLimits, BystanderRoom, Correlation, Detached, HeldAnswer, HeldResend,
-    KeptFencedRelease, StaleContradiction, UnknownArmsDeadline, UnmodelledHeld,
-};
-use Kind::{Disposition, NextState, RequiredEffectMissing, UnmodelledState};
-
 /// The known disagreements on the integration branch.
 pub const KNOWN_GAPS: &[KnownGap] = &[
-    gap(
-        "inbound_qos2.AnswerHeld { resent: false } x AdmissionResult",
-        UnmodelledState,
-        &[UnmodelledHeld],
-    ),
-    gap(
-        "inbound_qos2.AnswerHeld { resent: false } x PublishQos2",
-        UnmodelledState,
-        &[UnmodelledHeld],
-    ),
-    gap(
-        "inbound_qos2.AnswerHeld { resent: false } x Pubrel",
-        UnmodelledState,
-        &[UnmodelledHeld],
-    ),
-    gap(
-        "inbound_qos2.AnswerHeld { resent: true } x AdmissionResult",
-        UnmodelledState,
-        &[UnmodelledHeld],
-    ),
-    gap(
-        "inbound_qos2.AnswerHeld { resent: true } x PublishQos2",
-        UnmodelledState,
-        &[UnmodelledHeld],
-    ),
-    gap(
-        "inbound_qos2.AnswerHeld { resent: true } x Pubrel",
-        UnmodelledState,
-        &[UnmodelledHeld],
-    ),
-    gap(
-        "inbound_qos2.absent.admission_result.stale",
-        Disposition,
-        &[StaleContradiction],
-    ),
-    gap(
-        "inbound_qos2.absent.publish.admit",
-        Disposition,
-        &[AdmissionLimits],
-    ),
-    gap(
-        "inbound_qos2.absent.publish.admit",
-        NextState,
-        &[AdmissionLimits],
-    ),
-    gap(
-        "inbound_qos2.absent.publish.admit",
-        RequiredEffectMissing,
-        &[AdmissionLimits],
-    ),
-    gap(
-        "inbound_qos2.absent.publish.defer",
-        Disposition,
-        &[AdmissionLimits],
-    ),
-    gap(
-        "inbound_qos2.absent.release_result.stale",
-        Disposition,
-        &[StaleContradiction],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.admission_result.stale",
-        Disposition,
-        &[StaleContradiction],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.committed.authorize",
-        Disposition,
-        &[Correlation, BystanderRoom],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.committed.authorize",
-        NextState,
-        &[Correlation, HeldAnswer, BystanderRoom],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.committed.authorize",
-        RequiredEffectMissing,
-        &[Correlation, HeldAnswer, Detached, BystanderRoom],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.committed.defer",
-        Disposition,
-        &[HeldAnswer],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.committed.defer",
-        NextState,
-        &[HeldAnswer],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.rejected.defer",
-        Disposition,
-        &[HeldAnswer],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.rejected.defer",
-        NextState,
-        &[HeldAnswer],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.rejected.refuse",
-        Disposition,
-        &[BystanderRoom],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.rejected.refuse",
-        NextState,
-        &[Correlation, HeldAnswer, BystanderRoom],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.rejected.refuse",
-        RequiredEffectMissing,
-        &[Correlation, HeldAnswer, Detached, BystanderRoom],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.release_result.stale",
-        Disposition,
-        &[StaleContradiction],
-    ),
-    gap(
-        "inbound_qos2.admission_pending.unknown.keep",
-        Disposition,
-        &[UnknownArmsDeadline],
-    ),
-    gap(
-        "inbound_qos2.await_pubrel.admission_result.contradiction",
-        Disposition,
-        &[Correlation],
-    ),
-    gap(
-        "inbound_qos2.await_pubrel.admission_result.repeat",
-        Disposition,
-        &[StaleContradiction, Correlation],
-    ),
-    // A committed release, a new exchange on the same Packet Identifier,
-    // its commit, then a contradicting result of an ended operation.
-    deep_gap(
-        "inbound_qos2.await_pubrel.admission_result.rejected_stale",
-        Disposition,
-        &[StaleContradiction],
-        6,
-    ),
-    deep_gap(
-        "inbound_qos2.await_pubrel.release_result.stale",
-        Disposition,
-        &[StaleContradiction],
-        6,
-    ),
-    gap(
-        "inbound_qos2.await_pubrel.publish.defer",
-        Disposition,
-        &[HeldResend],
-    ),
-    gap(
-        "inbound_qos2.await_pubrel.publish.defer",
-        NextState,
-        &[HeldResend],
-    ),
-    gap(
-        "inbound_qos2.await_pubrel.publish.replay",
-        NextState,
-        &[HeldResend],
-    ),
-    gap(
-        "inbound_qos2.await_pubrel.publish.replay",
-        RequiredEffectMissing,
-        &[HeldResend],
-    ),
-    gap(
-        "inbound_qos2.release_pending.admission_result.contradiction",
-        Disposition,
-        &[Correlation],
-    ),
-    gap(
-        "inbound_qos2.release_pending.admission_result.repeat",
-        Disposition,
-        &[StaleContradiction, Correlation],
-    ),
-    gap(
-        "inbound_qos2.release_pending.committed.complete",
-        Disposition,
-        &[Correlation, KeptFencedRelease],
-    ),
-    gap(
-        "inbound_qos2.release_pending.committed.complete",
-        NextState,
-        &[Correlation],
-    ),
-    gap(
-        "inbound_qos2.release_pending.committed.complete",
-        RequiredEffectMissing,
-        &[Correlation, Detached, KeptFencedRelease],
-    ),
-    gap(
-        "inbound_qos2.release_pending.committed.defer",
-        Disposition,
-        &[KeptFencedRelease],
-    ),
-    gap(
-        "inbound_qos2.release_pending.rejected.defer",
-        Disposition,
-        &[KeptFencedRelease],
-    ),
-    gap(
-        "inbound_qos2.release_pending.rejected.definitive.stop",
-        Disposition,
-        &[Correlation, KeptFencedRelease],
-    ),
-    gap(
-        "inbound_qos2.release_pending.rejected.prepare_again",
-        RequiredEffectMissing,
-        &[Correlation, KeptFencedRelease],
-    ),
-    gap(
-        "inbound_qos2.release_pending.release_result.stale",
-        Disposition,
-        &[StaleContradiction],
-    ),
-    gap(
-        "inbound_qos2.release_pending.unknown.keep",
-        Disposition,
-        &[UnknownArmsDeadline],
-    ),
+    KnownGap {
+        rule: "inbound_qos2.AnswerHeldAccept x AdmissionResult",
+        kind: Kind::UnmodelledState,
+        cause: Cause::UnmodelledHeld,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.AnswerHeldAccept x PublishQos2",
+        kind: Kind::UnmodelledState,
+        cause: Cause::UnmodelledHeld,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.AnswerHeldAccept x Pubrel",
+        kind: Kind::UnmodelledState,
+        cause: Cause::UnmodelledHeld,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.AnswerHeldRefusal x AdmissionResult",
+        kind: Kind::UnmodelledState,
+        cause: Cause::UnmodelledHeld,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.AnswerHeldRefusal x PublishQos2",
+        kind: Kind::UnmodelledState,
+        cause: Cause::UnmodelledHeld,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.AnswerHeldRefusal x Pubrel",
+        kind: Kind::UnmodelledState,
+        cause: Cause::UnmodelledHeld,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.AnswerHeldResent x AdmissionResult",
+        kind: Kind::UnmodelledState,
+        cause: Cause::UnmodelledHeld,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.AnswerHeldResent x PublishQos2",
+        kind: Kind::UnmodelledState,
+        cause: Cause::UnmodelledHeld,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.AnswerHeldResent x Pubrel",
+        kind: Kind::UnmodelledState,
+        cause: Cause::UnmodelledHeld,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.absent.admission_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.absent.admission_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::StaleContradiction,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.absent.publish.admit",
+        kind: Kind::Disposition,
+        cause: Cause::AdmissionLimits,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.absent.publish.admit",
+        kind: Kind::NextState,
+        cause: Cause::AdmissionLimits,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.absent.publish.admit",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::AdmissionLimits,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.absent.publish.defer",
+        kind: Kind::Disposition,
+        cause: Cause::AdmissionLimits,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.absent.release_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.absent.release_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::StaleContradiction,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.admission_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.admission_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::StaleContradiction,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.authorize",
+        kind: Kind::Disposition,
+        cause: Cause::BystanderRoom,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.authorize",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.authorize",
+        kind: Kind::NextState,
+        cause: Cause::BystanderRoom,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.authorize",
+        kind: Kind::NextState,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.authorize",
+        kind: Kind::NextState,
+        cause: Cause::HeldAnswer,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.authorize",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::BystanderRoom,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.authorize",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.authorize",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::Detached,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.authorize",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::HeldAnswer,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.defer",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.defer",
+        kind: Kind::Disposition,
+        cause: Cause::HeldAnswer,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.committed.defer",
+        kind: Kind::NextState,
+        cause: Cause::HeldAnswer,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.rejected.defer",
+        kind: Kind::Disposition,
+        cause: Cause::HeldAnswer,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.rejected.defer",
+        kind: Kind::NextState,
+        cause: Cause::HeldAnswer,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.rejected.refuse",
+        kind: Kind::Disposition,
+        cause: Cause::BystanderRoom,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.rejected.refuse",
+        kind: Kind::NextState,
+        cause: Cause::BystanderRoom,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.rejected.refuse",
+        kind: Kind::NextState,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.rejected.refuse",
+        kind: Kind::NextState,
+        cause: Cause::HeldAnswer,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.rejected.refuse",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::BystanderRoom,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.rejected.refuse",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.rejected.refuse",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::Detached,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.rejected.refuse",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::HeldAnswer,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.release_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.release_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::StaleContradiction,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.admission_pending.unknown.keep",
+        kind: Kind::Disposition,
+        cause: Cause::UnknownArmsDeadline,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.await_pubrel.admission_result.contradiction",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.await_pubrel.admission_result.rejected_stale",
+        kind: Kind::Disposition,
+        cause: Cause::StaleContradiction,
+        depth: 6,
+    },
+    KnownGap {
+        rule: "inbound_qos2.await_pubrel.admission_result.repeat",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.await_pubrel.admission_result.repeat",
+        kind: Kind::Disposition,
+        cause: Cause::StaleContradiction,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.await_pubrel.publish.defer",
+        kind: Kind::Disposition,
+        cause: Cause::HeldResend,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.await_pubrel.publish.defer",
+        kind: Kind::NextState,
+        cause: Cause::HeldResend,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.await_pubrel.publish.replay",
+        kind: Kind::NextState,
+        cause: Cause::HeldResend,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.await_pubrel.publish.replay",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::HeldResend,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.await_pubrel.release_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 6,
+    },
+    KnownGap {
+        rule: "inbound_qos2.await_pubrel.release_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::StaleContradiction,
+        depth: 6,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.admission_result.contradiction",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.admission_result.repeat",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.admission_result.repeat",
+        kind: Kind::Disposition,
+        cause: Cause::StaleContradiction,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.committed.complete",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.committed.complete",
+        kind: Kind::Disposition,
+        cause: Cause::KeptFencedRelease,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.committed.complete",
+        kind: Kind::NextState,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.committed.complete",
+        kind: Kind::NextState,
+        cause: Cause::KeptFencedRelease,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.committed.complete",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.committed.complete",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::Detached,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.committed.complete",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::KeptFencedRelease,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.committed.defer",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.committed.defer",
+        kind: Kind::Disposition,
+        cause: Cause::KeptFencedRelease,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.rejected.defer",
+        kind: Kind::Disposition,
+        cause: Cause::KeptFencedRelease,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.rejected.definitive.stop",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.rejected.definitive.stop",
+        kind: Kind::Disposition,
+        cause: Cause::KeptFencedRelease,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.rejected.prepare_again",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.rejected.prepare_again",
+        kind: Kind::RequiredEffectMissing,
+        cause: Cause::KeptFencedRelease,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.release_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::Correlation,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.release_result.stale",
+        kind: Kind::Disposition,
+        cause: Cause::StaleContradiction,
+        depth: 0,
+    },
+    KnownGap {
+        rule: "inbound_qos2.release_pending.unknown.keep",
+        kind: Kind::Disposition,
+        cause: Cause::UnknownArmsDeadline,
+        depth: 0,
+    },
 ];

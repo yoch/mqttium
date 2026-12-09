@@ -2,7 +2,7 @@
 //! of the producer session from the inputs it supplied and the effects the
 //! owner emitted, and nothing else. It never asks the owner what it decided.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use mqttiumd_core::contract::command::Recipe;
 use mqttiumd_core::contract::effects::{Effect, Input};
@@ -103,6 +103,23 @@ pub struct Shadow {
     pub owed_answer: Option<usize>,
     /// The store answers every `Persist` when it accepts it.
     pub answered_on_accept: bool,
+    /// The operations of ended exchanges the owner still retains, the
+    /// oldest first, at most `retained_operations` of them: when an
+    /// exchange ends its admission then the operation that ended it, and a
+    /// fenced release when it is issued again.
+    pub retained: VecDeque<usize>,
+    /// The bound of `retained` (`OwnerConfig::retained_operations`).
+    pub retained_operations: usize,
+    /// The Packet Identifiers at their index of the owner's slot table,
+    /// whose freed places are reused last freed first and which is cleared
+    /// when empty: when one step ends two exchanges, the order in which
+    /// their operations are retained follows these indices.
+    pub table: Vec<Option<u16>>,
+    /// The freed indices of `table`, the last freed last.
+    pub free: Vec<usize>,
+    /// The exchanges the step being observed ends: the one its change
+    /// ends, and the one whose held answer it releases.
+    pub(super) ending: Vec<(u16, usize, bool)>,
 }
 
 /// The packet identifier of an inbound frame of the producer, and the frame.
@@ -151,6 +168,89 @@ impl Shadow {
             Belief::AdmissionPending { op } | Belief::ReleasePending { op } => Some(op),
             Belief::ReleaseFenced { .. } | Belief::AnswerHeld { .. } | Belief::AwaitPubrel => None,
         }
+    }
+
+    /// Whether the owner still retains `op`: the operation its slot waits
+    /// for or keeps refused, the consumed admission of a live exchange,
+    /// or one of the operations of ended exchanges it retains.
+    pub fn retains(&self, op: usize) -> bool {
+        let record = &self.ops[op];
+        let live = self.slots.get(&record.pid).is_some_and(|slot| {
+            slot.exchange == record.exchange
+                && match slot.belief {
+                    Belief::AdmissionPending { op: waited } => waited == op,
+                    Belief::ReleasePending { op: waited } | Belief::ReleaseFenced { op: waited } => {
+                        waited == op || slot.admission == op
+                    }
+                    Belief::AnswerHeld { .. } | Belief::AwaitPubrel => slot.admission == op,
+                }
+        });
+        live || self.retained.contains(&op)
+    }
+
+    /// The place of the exchange of `pid` on the current connection: the
+    /// ingress order of the copy of its PUBLISH that placed it there.
+    pub fn place(&self, pid: u16) -> Option<u64> {
+        let conn = self.conn?;
+        self.slots
+            .get(&pid)?
+            .places
+            .iter()
+            .find(|(origin, _)| *origin == conn)
+            .map(|(_, order)| *order)
+    }
+
+    /// Whether the exchange of `pid` has no answer yet: its admission
+    /// pending or its own answer held.
+    pub fn unanswered(&self, pid: u16) -> bool {
+        self.slots.get(&pid).is_some_and(|slot| {
+            matches!(
+                slot.belief,
+                Belief::AdmissionPending { .. } | Belief::AnswerHeld { .. }
+            )
+        })
+    }
+
+    /// Whether an answer at `order` on the current connection would
+    /// overtake an exchange received before it there that has no answer
+    /// yet (record 0050). `seen` replaces what the shadow says of one
+    /// exchange: its place if it stays unanswered, `None` if the step
+    /// answers it.
+    pub fn preceded(&self, order: u64, seen: Option<(u16, Option<u64>)>) -> bool {
+        if self.conn.is_none() {
+            return false;
+        }
+        self.slots.keys().any(|pid| {
+            let unanswered = match seen {
+                Some((slot, place)) if slot == *pid => place,
+                _ if self.unanswered(*pid) => self.place(*pid),
+                _ => None,
+            };
+            unanswered.is_some_and(|earlier| earlier < order)
+        })
+    }
+
+    /// The exchange whose held answer a step releases beside its change,
+    /// if one is eligible: the oldest held answer of the session, when
+    /// nothing precedes it any more (record 0050). `seen` is the
+    /// exchange the step changes, with its place if it stays unanswered.
+    pub fn held_release(&self, seen: Option<(u16, Option<u64>)>) -> Option<u16> {
+        self.conn?;
+        let place = |pid: u16| match seen {
+            Some((slot, place)) if slot == pid => place,
+            _ => self.place(pid),
+        };
+        let (order, oldest) = self
+            .slots
+            .iter()
+            .filter(|(pid, _)| !seen.is_some_and(|(slot, place)| slot == **pid && place.is_none()))
+            .filter(|(_, slot)| matches!(slot.belief, Belief::AnswerHeld { .. }))
+            .map(|(pid, _)| (place(*pid), *pid))
+            .min()?;
+        if order.is_some_and(|order| self.preceded(order, seen)) {
+            return None;
+        }
+        Some(oldest)
     }
 
     /// The operation an `OperationId` names, if the shadow knows it.
@@ -213,6 +313,10 @@ impl Shadow {
                                 } => (*connection, *ingress_order),
                                 _ => (ConnectionGeneration::new(0), 0),
                             };
+                            match self.free.pop() {
+                                Some(index) => self.table[index] = Some(pid),
+                                None => self.table.push(Some(pid)),
+                            }
                             self.slots.insert(
                                 pid,
                                 Exchange {
@@ -227,9 +331,16 @@ impl Shadow {
                             );
                         }
                         OpKind::Release => {
+                            let mut reissued = None;
                             if let Some(slot) = self.slots.get_mut(&pid) {
+                                if let Belief::ReleaseFenced { op: refused } = slot.belief {
+                                    reissued = Some(refused);
+                                }
                                 slot.releases.push(op);
                                 slot.belief = Belief::ReleasePending { op };
+                            }
+                            if let Some(refused) = reissued {
+                                self.retain(refused);
                             }
                         }
                     }
@@ -306,10 +417,13 @@ impl Shadow {
                     }
                     let resent = answered.iter().any(|(p, _)| *p == pid);
                     if slot.belief == Belief::AwaitPubrel && !resent && self.conn.is_some() {
+                        // The held repetition takes the place of this copy.
                         slot.belief = Belief::AnswerHeld {
                             resent: true,
                             refusal: false,
                         };
+                        slot.places.retain(|(origin, _)| origin != connection);
+                        slot.places.push((*connection, *ingress_order));
                     }
                 }
             }
@@ -319,18 +433,22 @@ impl Shadow {
             self.observe_result(op, effect, outcome, &answered);
         }
         for (pid, success) in answered {
+            if self.ending.iter().any(|(ended, ..)| *ended == pid) {
+                continue;
+            }
             let ends = match self.slots.get_mut(&pid) {
                 Some(slot) if success => {
                     slot.belief = Belief::AwaitPubrel;
-                    false
+                    None
                 }
-                Some(_) => true,
-                None => false,
+                Some(slot) => Some(slot.admission),
+                None => None,
             };
-            if ends {
-                self.slots.remove(&pid);
+            if let Some(admission) = ends {
+                self.ending.push((pid, admission, true));
             }
         }
+        self.apply_ends();
         if let Some(closed) = closed {
             self.connection_ended(closed);
         }
@@ -352,8 +470,54 @@ impl Shadow {
             }
         }
         for pid in ended {
-            self.slots.remove(&pid);
+            let admission = self.slots[&pid].admission;
+            self.end_exchange(pid, admission);
         }
+    }
+
+    /// Ends the exchanges the observed step ended, in the owner's order: a
+    /// released held answer that ends its exchange is applied after the
+    /// change, unless the change ends an exchange whose slot comes before
+    /// it in the slot table.
+    fn apply_ends(&mut self) {
+        let mut ending = std::mem::take(&mut self.ending);
+        if let [(changed, _, false), (released, _, true)] = ending[..] {
+            let index = |pid| self.table.iter().position(|p| *p == Some(pid));
+            if index(released) >= index(changed) {
+                ending.swap(0, 1);
+            }
+        }
+        for (pid, finished, _) in ending {
+            self.end_exchange(pid, finished);
+        }
+    }
+
+    /// The exchange of `pid` ended with `finished`: its admission, then
+    /// `finished`, stay visible to a late result while retained.
+    fn end_exchange(&mut self, pid: u16, finished: usize) {
+        let Some(slot) = self.slots.remove(&pid) else {
+            return;
+        };
+        if let Some(index) = self.table.iter().position(|p| *p == Some(pid)) {
+            self.table[index] = None;
+            if self.table.iter().all(Option::is_none) {
+                self.table.clear();
+                self.free.clear();
+            } else {
+                self.free.push(index);
+            }
+        }
+        if slot.admission != finished {
+            self.retain(slot.admission);
+        }
+        self.retain(finished);
+    }
+
+    fn retain(&mut self, op: usize) {
+        if self.retained.len() == self.retained_operations {
+            self.retained.pop_front();
+        }
+        self.retained.push_back(op);
     }
 
     fn observe_result(
@@ -384,17 +548,13 @@ impl Shadow {
                             refusal: false,
                         };
                     }
-                    OpKind::Release => {
-                        self.slots.remove(&pid);
-                    }
+                    OpKind::Release => self.ending.push((pid, op, false)),
                 }
             }
             StoreOutcome::RejectedCertain(reason) => {
                 self.end(op, Terminal::Rejected);
                 match kind {
-                    OpKind::Admit if frame_left || !connected => {
-                        self.slots.remove(&pid);
-                    }
+                    OpKind::Admit if frame_left || !connected => self.ending.push((pid, op, false)),
                     OpKind::Admit => {
                         if let Some(slot) = self.slots.get_mut(&pid) {
                             slot.belief = Belief::AnswerHeld {

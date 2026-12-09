@@ -46,7 +46,15 @@ pub struct Registry {
     pub event_dimensions: BTreeMap<String, Vec<String>>,
     /// The values of each dimension, in catalogue order.
     pub dimension_values: BTreeMap<String, Vec<String>>,
+    /// `effect_capacity: sufficient` counts the room of the held answer of
+    /// another exchange that a step releases beside its own effects.
+    pub bystander_room: bool,
 }
+
+/// The clause of `effect_capacity: sufficient` that counts a released
+/// held answer of another exchange (record 0050).
+pub const BYSTANDER_CLAUSE: &str =
+    "the box can also hold the held answer of another exchange that the step releases";
 
 fn strings(value: &Value, what: &str) -> Result<Vec<String>, String> {
     value
@@ -73,10 +81,23 @@ impl Registry {
     /// `p1.transitions.json`.
     pub fn load(catalog: &Value, transitions: &Value, machine: &str) -> Result<Self, String> {
         let mut dimension_values = BTreeMap::new();
+        let mut bystander_room = false;
         for dimension in catalog["guard_dimensions"]
             .as_array()
             .ok_or("catalogue without guard_dimensions")?
         {
+            if dimension["name"] == "effect_capacity" {
+                bystander_room = dimension["values"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|value| {
+                        value["value"] == "sufficient"
+                            && value["meaning"]
+                                .as_str()
+                                .is_some_and(|meaning| meaning.contains(BYSTANDER_CLAUSE))
+                    });
+            }
             let values = dimension["values"]
                 .as_array()
                 .ok_or("dimension without values")?
@@ -142,6 +163,7 @@ impl Registry {
             event_classes,
             event_dimensions,
             dimension_values,
+            bystander_room,
         })
     }
 

@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use mqttiumd_lab::registry_check::check::Kind;
 use mqttiumd_lab::registry_check::explore::Report;
-use mqttiumd_lab::registry_check::gaps::KNOWN_GAPS;
+use mqttiumd_lab::registry_check::gaps::{Cause, KNOWN_GAPS};
 use mqttiumd_lab::registry_check::registry::Registry;
 use mqttiumd_lab::registry_check::world::{Action, EffectChoice, OutcomeChoice};
 use mqttiumd_lab::registry_check::{DEPTH, MACHINE, load, run};
@@ -97,8 +97,8 @@ fn summary(registry: &Registry, report: &Report) -> String {
         out.push_str(&format!("  [{why}] {line}\n"));
     }
     out.push_str(&format!("findings ({}):\n", report.groups.len()));
-    for ((rule, kind), group) in &report.groups {
-        out.push_str(&format!("- {rule} / {kind} x{}\n", group.count));
+    for ((rule, kind, cause), group) in &report.groups {
+        out.push_str(&format!("- {rule} / {kind} / {cause:?} x{}\n", group.count));
         for (variant, (count, example)) in &group.variants {
             out.push_str(&format!(
                 "  * x{count} {variant}\n    at {}\n    {}\n",
@@ -124,10 +124,10 @@ fn the_registry_agrees_with_the_owner_but_for_the_known_gaps() {
     println!("{}", summary(&registry, &report));
     println!("explored in {elapsed:?}");
     let found = report.keys();
-    let known: BTreeSet<(String, Kind)> = KNOWN_GAPS
+    let known: BTreeSet<(String, Kind, Cause)> = KNOWN_GAPS
         .iter()
         .filter(|gap| gap.expected_at(depth))
-        .map(|gap| (gap.rule.to_owned(), gap.kind))
+        .map(|gap| (gap.rule.to_owned(), gap.kind, gap.cause))
         .collect();
     let new: Vec<_> = found.difference(&known).collect();
     let gone: Vec<_> = known.difference(&found).collect();
@@ -251,19 +251,24 @@ fn the_checker_reports_the_reverted_repair_of_the_fenced_release() {
     rule.required = vec!["Persist".into()];
     rule.forbidden = vec!["EmitPubcomp".into(), "EmitPubcompNotFound".into()];
     let report = details(&reverted);
-    let key = (ROW.to_owned(), Kind::RequiredEffectMissing);
-    let before: BTreeSet<&String> = repaired
-        .groups
-        .get(&key)
-        .map(|group| group.variants.keys().collect())
-        .unwrap_or_default();
-    let (_, example) = report
-        .groups
-        .get(&key)
-        .expect("the reverted row is reported")
-        .variants
+    let groups = |report: &Report| -> Vec<mqttiumd_lab::registry_check::explore::Group> {
+        report
+            .groups
+            .iter()
+            .filter(|((rule, kind, _), _)| rule == ROW && *kind == Kind::RequiredEffectMissing)
+            .map(|(_, group)| group.clone())
+            .collect()
+    };
+    let before: BTreeSet<String> = groups(&repaired)
         .iter()
-        .find(|(variant, _)| variant.starts_with("Persist missing") && !before.contains(variant))
+        .flat_map(|group| group.variants.keys().cloned())
+        .collect();
+    let reported = groups(&report);
+    assert!(!reported.is_empty(), "the reverted row is reported");
+    let (_, example) = reported
+        .iter()
+        .flat_map(|group| group.variants.iter())
+        .find(|(variant, _)| variant.starts_with("Persist missing") && !before.contains(variant.as_str()))
         .map(|(_, example)| example)
         .expect("a disagreement the repaired row does not have");
     println!("{}\n{}", example.detail, example.reproducer());
@@ -298,10 +303,10 @@ fn the_gate_refuses_a_planted_required_effect() {
         .push("EmitPubcomp".into());
     let mut report = Report::default();
     explore(&planted, PROFILES[0], 2, &mut report);
-    let key = (ROW.to_owned(), Kind::RequiredEffectMissing);
-    let group = report
+    let (_, group) = report
         .groups
-        .get(&key)
+        .iter()
+        .find(|((rule, kind, _), _)| rule == ROW && *kind == Kind::RequiredEffectMissing)
         .expect("the planted effect is reported");
     println!("{}\n{}", group.example.detail, group.example.reproducer());
     assert!(group.example.detail.starts_with("EmitPubcomp missing"));

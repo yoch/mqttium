@@ -145,7 +145,10 @@ fn held_answer() {
     assert!(kinds(&stepped).is_empty());
     assert_eq!(
         stored(&world, 2),
-        Some(RawExchangeState::AnswerHeld { resent: false })
+        Some(RawExchangeState::AnswerHeld {
+            resent: false,
+            refusal: false
+        })
     );
 }
 
@@ -162,7 +165,10 @@ fn held_resend() {
     assert!(kinds(&stepped).is_empty());
     assert_eq!(
         stored(&world, 1),
-        Some(RawExchangeState::AnswerHeld { resent: true })
+        Some(RawExchangeState::AnswerHeld {
+            resent: true,
+            refusal: false
+        })
     );
 }
 
