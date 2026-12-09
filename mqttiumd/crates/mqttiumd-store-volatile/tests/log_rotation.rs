@@ -2405,6 +2405,69 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
     }
 }
 
+/// The ownership record is published by a rename from its staging name.
+/// A power loss can undo that rename (the record back under its staging
+/// name, whole): the next open publishes it again. A staging file left
+/// beside a whole record is removed. A staging file that is no torn write
+/// of the record is someone else's: the open is refused, nothing touched.
+#[test]
+fn the_ownership_record_is_published_by_a_restartable_rename() {
+    let dir = temp_dir("owner-rename");
+    let path = dir.join("store.sqlite");
+    let temps = suffixed(&path, ".mqttiumd-tmp");
+    let script = Arc::new(Mutex::new(Script {
+        crash_at: Some((StorePoint::OwnerRenamed, 0)),
+        ..Script::default()
+    }));
+    let crashed = catch_unwind(AssertUnwindSafe(|| {
+        LogStore::open_or_create_with_store_hook(
+            &path,
+            StoreIncarnation::new(9),
+            limits(),
+            None,
+            false,
+            hook(&script),
+        )
+    }));
+    assert!(matches!(&crashed, Err(payload) if is_crash(payload.as_ref())));
+    drop(crashed);
+    // The rename's directory entry is lost with the power.
+    std::fs::rename(temps.join("owner"), temps.join("owner.staging")).unwrap();
+    let store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+        .expect("the record is published again");
+    drop(store);
+    let names = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&temps), ["owner"]);
+
+    std::fs::write(temps.join("owner.staging"), b"\0\0\0").unwrap();
+    let store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("a staging leftover beside the record");
+    drop(store);
+    assert_eq!(names(&temps), ["owner"], "the staging leftover is removed");
+
+    std::fs::remove_file(temps.join("owner")).unwrap();
+    std::fs::write(temps.join("owner.staging"), b"someone else's").unwrap();
+    let error = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect_err("a staging file that is no torn record");
+    assert!(
+        matches!(&error, OpenError::WriterLock(e) if e.to_string() == "log_temporary_directory_not_owned"),
+        "{error:?}"
+    );
+    assert_eq!(
+        std::fs::read(temps.join("owner.staging")).unwrap(),
+        b"someone else's",
+        "kept"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One flipped bit of the flags of a header this binary wrote is damage,
 /// reported `Corrupt`: the header's check matches it with one of the two
 /// legal flags values. A header written whole with other flags, its check
