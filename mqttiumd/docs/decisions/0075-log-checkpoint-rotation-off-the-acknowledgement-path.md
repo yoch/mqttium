@@ -34,17 +34,27 @@ depend on one sector write; this record describes the corrected form.
 
 - `<path>`: the SQLite checkpoint, revision `C`. Unchanged format.
 - `<path>.mlog`: the log, v2 format unchanged, plus one header flag,
-  `SEALED = 0x0002` (beside `KEYED_FOOTERS = 0x0001`). The seal writes one
-  byte, the low byte of the flags (`0x01` → `0x03`); the header check is
-  left as computed with the flags before the seal. A reader accepts a v2
-  header whose check matches the header as written or the header with the
-  other of the two legal flags values, and takes the seal from the flags
-  byte.
+  `SEALED = 0x0006` (beside `KEYED_FOOTERS = 0x0001`), two bits so that the
+  sealed flags `0x0007` are two bits away from the unsealed `0x0001`. The
+  seal writes one byte, the low byte of the flags (`0x01` → `0x07`); the
+  header check is left as computed with the flags before the seal. A
+  reader accepts a v2 header whose check matches the header as written or
+  the header with the other of the two legal flags values, and takes the
+  seal from the flags byte.
 - `<path>.mlog.next`: present only during a rotation. An ordinary unsealed
   v2 segment based at `R1`.
-- Temporary names, never needed across a restart: `<path>.snapshot.<pid>.<seq>.tmp`
+- `<path>.mqttiumd-tmp/`: the temporary directory of the store, created
+  owner-only under the lease and marked by the file `owner`, whose content
+  is exactly `mqttiumd log store temporary directory\n`. It holds only
+  temporary files, never needed across a restart: `snapshot.<pid>.<seq>.tmp`
   (a checkpoint image; SQLite may leave its `-journal` beside it) and
-  `<path>.mlog.rotate.<pid>.<seq>.tmp` (a segment before its rename).
+  `mlog.rotate.<pid>.<seq>.tmp` (a segment before its rename). An open
+  adopts the directory only when it holds that record (or nothing but a
+  prefix of it, a crash while it was written), removes there only regular
+  files with a temporary name, and refuses to open
+  (`log_temporary_directory_not_owned`) when anything else is at that name.
+  The events journal may not lie inside it (checked at start). A file
+  beside the database is never removed for its name.
 
 ### Rotation, on the writer
 
@@ -309,6 +319,35 @@ at all.
 The fence no longer relies on the medium writing a sector whole: the seal
 is one byte. The log's torn-tail rules still assume `SECTOR_BYTES` for
 frames.
+
+### On-disk format and compatibility
+
+Everything this record changes in what is written, in one place:
+
+| What | Written by this record | Never released |
+|---|---|---|
+| `.mlog` header flags | `0x0001` unsealed, `0x0007` sealed (one byte written in place) | `0x0003` (the one-bit seal of the rotation line before its review): refused as `UnsupportedLogFormat` |
+| `<path>.mlog.next` | an ordinary unsealed v2 segment | |
+| `<path>.mqttiumd-tmp/` and its `owner` record | created at every open of a `log` store, kept | temporaries beside the database (`<path>.snapshot.*.tmp`, `<path>.mlog.rotate.*.tmp`), no longer created or removed |
+| checkpoint `<path>` | unchanged SQLite format | |
+
+- A store written by the integration branch before this record (an
+  unsealed `.mlog`, no `.mlog.next`, no temporary directory) opens with
+  this binary as before: the temporary directory is created at the open,
+  under the lease, and nothing else is rewritten. No released store
+  becomes unreadable.
+- An older binary on a store this binary wrote: with `.mlog` unsealed
+  (after a clean stop, or once a rotation is promoted) it opens the store
+  and ignores `<path>.mqttiumd-tmp/`; with a sealed `.mlog` (a rotation in
+  progress, or a crash during one) it refuses the open
+  (`UnsupportedLogFormat`) and writes nothing. No single flipped bit of a
+  sealed header gives the one flags value it accepts.
+- This binary on a directory left by the unreleased one-bit seal
+  (`0x0003`): refused, files kept. Such a directory exists only on a test
+  machine of the rotation line.
+- This binary on a directory with something else at `<path>.mqttiumd-tmp`
+  (a file, or a directory not marked by the record): refused, nothing
+  touched.
 
 ## Consequences
 
