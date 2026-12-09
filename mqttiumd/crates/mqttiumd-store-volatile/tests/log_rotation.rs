@@ -30,7 +30,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 const HEADER: u64 = 44;
 const FLAGS_KEYED: u16 = 0x0001;
-const FLAGS_SEALED: u16 = 0x0003;
+const FLAGS_SEALED: u16 = 0x0007;
 /// The log grows by this much before a rotation and between attempts.
 const THRESHOLD: u64 = 2048;
 
