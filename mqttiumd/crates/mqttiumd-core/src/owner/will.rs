@@ -235,11 +235,16 @@ impl Owner {
     /// replaced: a Will refused for message references or payload bytes
     /// may fit now, and owes a read from the inventory's start (record
     /// 0071). With no such Will, nothing: a delivery reads no inventory.
-    #[inline]
     pub(super) fn will_stored_released(&mut self) {
         if self.wills.stored {
             self.wills.rescan = true;
         }
+    }
+    /// Whether a Will waits for message references or payload bytes: only
+    /// then does a release of them owe a read.
+    #[inline]
+    pub(super) fn will_waits_for_stored(&self) -> bool {
+        self.wills.stored
     }
     pub(super) fn plan_will_discover(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
         if self.wills.read.is_some()
