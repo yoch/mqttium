@@ -4163,6 +4163,25 @@ impl Runtime<'_> {
         self.begin_closing_flush(generation, code)
     }
 
+    /// A take-over's closing reply, recorded on the incumbent
+    /// (`Peer::set_closing`) in the step of the CONNECT that took its
+    /// session: the session clock of the decision is latched and the
+    /// flush armed now, not at the incumbent's next visit, whose clock may
+    /// have moved. The visit retires it once the flush is done.
+    fn settle_takeover_closing(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
+        let Some(code) = self.peers.get(&old).and_then(|peer| {
+            let facts = peer.cold.as_ref()?.closing?;
+            (facts.observed_at.is_none() && peer.retire_code().is_none()).then_some(facts.code)
+        }) else {
+            return Ok(());
+        };
+        self.latch_close_facts(old, code, None)?;
+        let peer = self.peers.get_mut(&old).expect("live peer");
+        let (target, _) = peer.io.arm_flush();
+        peer.cold_mut().flush_target = Some(target);
+        Ok(())
+    }
+
     /// Whether a tracked frame of `generation`, of any kind, waits for its
     /// receipt: a publication, whose outcome is the message's, a PUBREL, an
     /// acknowledgement, a CONNACK. Its receipt may still be in the
@@ -7901,6 +7920,7 @@ impl Runtime<'_> {
                     peer.set_closing(("session_taken_over", crate::mono::now()));
                 }
                 self.pending_peers.insert(old);
+                self.settle_takeover_closing(old)?;
                 #[cfg(feature = "test-hooks")]
                 if self.hooks.directory.is_some() {
                     self.events
