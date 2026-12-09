@@ -956,13 +956,13 @@ const FINITE: u32 = 120;
 /// Finite expiry, never earlier than the interval, returns capacity: a
 /// newcomer is accepted; once every finite session has expired, the whole
 /// capacity is usable again (4,095 new sessions, then a refusal), and the
-/// witness keeps its session throughout. FINDING: once the finite
-/// sessions start expiring, a newcomer's CONNECT waits behind their expiry
-/// operations (one session lifecycle operation at a time) and is closed by
-/// its 3-second deadline (`connect_deadline`) without a CONNACK; the run
-/// stops there, before capacity returns.
+/// witness keeps its session throughout. While the 4,095 finite sessions
+/// expire together, their expiries share the store's group commits and
+/// leave places to opens (records 0069 and 0030): the newcomer's CONNECT
+/// is answered at the first expiry, within its 3-second deadline, not
+/// after the whole wave.
 #[test]
-#[ignore = "finding, and on demand (about five minutes): while 4,095 sessions expire together, a new CONNECT waits behind their expiry and its 3-second deadline closes it without a CONNACK"]
+#[ignore = "on demand: about three minutes (4,095 sessions expire together); was a finding until the expiries of distinct sessions were batched and left places to opens"]
 fn session_expiry_with_the_session_store_full() {
     let broker = Broker::start(&[]);
     let addr = broker.addr;
@@ -1481,15 +1481,14 @@ fn a_retained_will_at_the_retained_and_destination_limits() {
     retained_will_at_the_limits(false);
 }
 
-/// The same, with the Will's ClientID reconnecting while the Will is
-/// pending for its destinations. FINDING: the waiting CONNECT is not
-/// answered: after the unsubscription the Will is not admitted while the
-/// CONNECT waits; the CONNECT deadline closes it (`connect_deadline`), and
-/// only then is the Will admitted, seconds later. At the former limits
-/// (16 targets) the reconnect was answered.
+/// The same, with the Will's ClientID reconnecting while its Will is
+/// pending, first for the retained inventory, then for its destinations:
+/// each reconnect waits without a CONNACK and is answered soon after the
+/// clear or the unsubscription that releases the capacity, within the
+/// CONNECT deadline.
 #[test]
 #[ignore = "on demand: about 75 s (1 025 destinations); was a finding until a route removal made the deferred Will read again"]
-fn a_reconnect_waits_for_a_retained_will_at_the_destination_limit() {
+fn a_reconnect_waits_for_a_retained_will_at_the_retained_and_destination_limits() {
     retained_will_at_the_limits(true);
 }
 
@@ -1531,7 +1530,7 @@ fn retained_will_at_the_limits(reconnect: bool) {
     // A new topic: pending until a slot is free.
     let mark = broker.mark();
     retained_will("extra", "fill/new", b"added");
-    broker.wait_event(
+    let deferred = broker.wait_event(
         "the new-topic Will's deferral",
         Duration::from_secs(10),
         |e| seq(e) > mark && kind(e) == "will_deferred",
@@ -1561,16 +1560,25 @@ fn retained_will_at_the_limits(reconnect: bool) {
         replay(&[("fill/0001", 1), ("fill/new", 1)], 1),
         vec![("fill/0001".into(), b"changed".to_vec())]
     );
-    assert_eq!(
-        sensor.publish1("fill/0030", true, 2, None, b""),
-        0,
-        "clearing a topic"
-    );
-    broker.wait_event(
-        "the new-topic Will's admission",
-        Duration::from_secs(10),
-        |e| seq(e) > mark && kind(e) == "will_admitted",
-    );
+    let clear = |sensor: &mut Client| {
+        assert_eq!(
+            sensor.publish1("fill/0030", true, 2, None, b""),
+            0,
+            "clearing a topic"
+        );
+    };
+    if reconnect {
+        reconnect_waits_for_the_will(&broker, "extra", &mut sensor, clear, &deferred);
+    } else {
+        clear(&mut sensor);
+        // The clear releases a retained topic: the Will is read again at
+        // once (record 0071 as amended), not at its retry deadline (10 s).
+        broker.wait_event(
+            "the new-topic Will's admission",
+            Duration::from_secs(5),
+            |e| seq(e) > mark && kind(e) == "will_admitted",
+        );
+    }
     assert_eq!(
         replay(&[("fill/new", 1)], 1),
         vec![("fill/new".into(), b"added".to_vec())]
@@ -1610,7 +1618,10 @@ fn retained_will_at_the_limits(reconnect: bool) {
     );
     let (mut leaving, _) = Client::session(addr, &format!("pt-{TARGETS:04}"), false, KEEP);
     let admitted = if reconnect {
-        reconnect_waits_for_the_will(&broker, &mut sensor, &mut leaving, &deferred)
+        let unsubscribe = |_: &mut Client| {
+            assert_eq!(leaving.unsubscribe(2, &["atelier/+/status"]), vec![0]);
+        };
+        reconnect_waits_for_the_will(&broker, "presence", &mut sensor, unsubscribe, &deferred)
     } else {
         sensor.ping();
         assert_eq!(leaving.unsubscribe(2, &["atelier/+/status"]), vec![0]);
@@ -1642,20 +1653,22 @@ fn retained_will_at_the_limits(reconnect: bool) {
 }
 
 /// The reconnect of a retained Will's ClientID while the Will is pending
-/// for its destinations: it waits (`will_connect_deferred`, no CONNACK)
-/// while other connections progress, within the CONNECT deadline (3 s; a
-/// deferred CONNECT that outlives it is closed, `docs/product-tcp.md`);
-/// when one destination unsubscribes, the Will is admitted, then the
+/// for a capacity (the retained inventory or its destinations): it waits
+/// (`will_connect_deferred`, no CONNACK) while other connections progress,
+/// within the CONNECT deadline (3 s; a deferred CONNECT that outlives it is
+/// closed, `docs/product-tcp.md`); when `release` frees the capacity (a
+/// cleared topic, one destination less), the Will is admitted, then the
 /// reconnect is answered. The Will's admission record.
 fn reconnect_waits_for_the_will(
     broker: &Broker,
+    client_id: &str,
     sensor: &mut Client,
-    leaving: &mut Client,
+    release: impl FnOnce(&mut Client),
     deferred: &Value,
 ) -> Value {
     let addr = broker.addr;
-    let mut reconnect = Client::open(addr, "presence-reconnect");
-    reconnect.send(&connect("presence", true, 0, None));
+    let mut reconnect = Client::open(addr, &format!("{client_id}-reconnect"));
+    reconnect.send(&connect(client_id, true, 0, None));
     sensor.ping();
     assert_eq!(
         sensor.publish1("independent/heartbeat", false, 3, None, b"independent"),
@@ -1666,19 +1679,17 @@ fn reconnect_waits_for_the_will(
         Read1::Silent,
         "the reconnect overtook the pending Will"
     );
-    // One destination less: the Will is admitted, then the reconnect.
-    assert_eq!(leaving.unsubscribe(2, &["atelier/+/status"]), vec![0]);
-    let unsubscribed = Instant::now();
+    // The capacity released: the Will is admitted, then the reconnect.
+    release(sensor);
+    let released = Instant::now();
     let answer = reconnect.read_within(Duration::from_secs(5));
-    let answered = unsubscribed.elapsed();
+    let answered = released.elapsed();
     let barrier = broker.wait_event("the deferred CONNECT", Duration::from_secs(10), |e| {
         seq(e) > seq(deferred) && kind(e) == "will_connect_deferred"
     });
-    let admitted = broker.wait_event(
-        "the presence Will's admission",
-        Duration::from_secs(20),
-        |e| seq(e) > seq(deferred) && kind(e) == "will_admitted",
-    );
+    let admitted = broker.wait_event("the Will's admission", Duration::from_secs(20), |e| {
+        seq(e) > seq(deferred) && kind(e) == "will_admitted"
+    });
     let after = broker.events_after(seq(&barrier));
     let closed = after
         .iter()
@@ -1686,7 +1697,7 @@ fn reconnect_waits_for_the_will(
     let commit = after.iter().find(|e| kind(e) == "will_commit_observed");
     assert!(
         matches!(&answer, Read1::Packet(0x20, body) if body[..2] == [0, 0]),
-        "the reconnect waiting for the Will was answered {answer:?} {answered:?} after the UNSUBACK; \
+        "the reconnect waiting for the Will was answered {answer:?} {answered:?} after the release; \
          the Will was admitted at record {}; the waiting connection's close: {closed:?}; \
          the Will's commit: {commit:?}",
         seq(&admitted)
