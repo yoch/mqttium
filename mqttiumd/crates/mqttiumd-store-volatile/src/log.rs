@@ -571,9 +571,113 @@ fn is_store_temp(name: &str) -> bool {
     } else {
         None
     };
+    ids.is_some_and(is_pid_seq)
+}
+
+/// Whether `ids` is `<pid>.<seq>`, both decimal.
+fn is_pid_seq(ids: &str) -> bool {
     let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    ids.and_then(|ids| ids.split_once('.'))
+    ids.split_once('.')
         .is_some_and(|(pid, seq)| decimal(pid) && decimal(seq))
+}
+
+/// The names of a store derived from a database name: a file that has one
+/// of them beside it was opened as a store, by this binary or another.
+const STORE_SUFFIXES: [&str; 6] = [
+    ".writer-lock",
+    ".mlog",
+    ".mlog.next",
+    "-wal",
+    "-shm",
+    ".mqttiumd-tmp",
+];
+
+/// Whether `path` is a regular file of the effective user, read without
+/// following a link.
+fn own_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        #[cfg(unix)]
+        let own = {
+            use std::os::unix::fs::MetadataExt;
+            meta.uid() == nix::unistd::geteuid().as_raw()
+        };
+        #[cfg(not(unix))]
+        let own = true;
+        meta.file_type().is_file() && own
+    })
+}
+
+/// Whether the file at `path` is a checkpoint image an earlier binary of
+/// this store wrote beside its database and a crash left: a regular file
+/// of the effective user whose first bytes are a SQLite database header,
+/// with no name of a store derived from it (see `STORE_SUFFIXES`).
+fn is_image_left_beside(path: &Path) -> bool {
+    if !own_regular_file(path) {
+        return false;
+    }
+    for suffix in STORE_SUFFIXES {
+        let mut derived = path.as_os_str().to_os_string();
+        derived.push(suffix);
+        if !names_nothing(Path::new(&derived)) {
+            return false;
+        }
+    }
+    let id = named(path).ok().and_then(|named| match named {
+        Named::File(id) => id,
+        _ => None,
+    });
+    let mut header = [0u8; 16];
+    File::open(path)
+        .and_then(|mut file| {
+            let same = file.metadata().ok().as_ref().and_then(file_id) == id;
+            file.read_exact(&mut header).map(|()| same)
+        })
+        .is_ok_and(|same| same && &header == b"SQLite format 3\0")
+}
+
+/// Removes, under the writer lease, the checkpoint images that the
+/// binaries before the temporary directory of the store wrote beside the
+/// database at `path` and that a crash left there:
+/// `<name>.snapshot.<pid>.<seq>.tmp` (`<name>` the file name of the
+/// database, `pid` and `seq` decimal) when `is_image_left_beside` holds,
+/// and the `-journal` SQLite may have left beside such an image, when it
+/// is a regular file of the effective user. The journal is removed first:
+/// a crash between the two leaves the image, removed at the next open.
+/// Nothing else is removed: a file with that name but another content (the
+/// events journal of the broker), one a store was opened at (another
+/// store's checkpoint), a link, or a file of another user is kept. The
+/// binary that wrote them used the same names only for these images.
+fn remove_images_left_beside(path: &Path) {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{name}.snapshot.");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let is_image_name = file_name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(is_pid_seq);
+        let image = entry.path();
+        if !is_image_name || !is_image_left_beside(&image) {
+            continue;
+        }
+        let mut journal = image.as_os_str().to_os_string();
+        journal.push("-journal");
+        let journal = PathBuf::from(journal);
+        if own_regular_file(&journal) {
+            let _ = remove_file(&journal);
+        }
+        let _ = remove_file(&image);
+    }
 }
 
 /// Removes the temporary files that a crash or a panicked worker left in
@@ -1084,6 +1188,7 @@ impl LogStore {
                 }
                 let temp_dir = own_temp_dir(path)?;
                 remove_leftover_temps(&temp_dir);
+                remove_images_left_beside(path);
                 let store = VolatileStore::create(incarnation, limits);
                 let initial_state = store.snapshot().map_err(OpenError::Read)?;
                 save_state_in(&temp_dir, path, &initial_state, policy.as_ref(), &lease)?;
@@ -1136,6 +1241,7 @@ impl LogStore {
         // Under the lease, before recovery or a rotation writes any.
         let temp_dir = own_temp_dir(path)?;
         remove_leftover_temps(&temp_dir);
+        remove_images_left_beside(path);
 
         // The whole file set is checked before a missing log is created or
         // a stale one replaced: a rotation in progress is completed first.
