@@ -332,7 +332,18 @@ impl Run {
     /// than 64 steps do not get there.
     fn step_until(&mut self, until: impl Fn(&Self) -> bool) {
         for _ in 0..64 {
-            assert_eq!(self.step(), Ok(true), "step {}", self.sequence);
+            let committed = self.step();
+            assert_eq!(
+                committed,
+                Ok(true),
+                "step {}: `.mlog` {} `.mlog.next` {:?} total {} stalled {} {:?}",
+                self.sequence,
+                logical_len(&self.wal()),
+                self.next().exists().then(|| logical_len(&self.next())),
+                self.world.store.wal_len(),
+                self.world.store.is_stalled(),
+                self.world.store.checkpoint_stats()
+            );
             if until(self) {
                 return;
             }
@@ -1250,8 +1261,7 @@ fn a_failing_sync_after_the_promotion_is_reported_by_the_checkpoint_and_holds_th
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
     script.lock().unwrap().broken = true;
-    let (at_cap, opener) =
-        run.step_at_cap_then_open(open, std::time::Duration::from_millis(300));
+    let (at_cap, opener) = run.step_at_cap_then_open(open, std::time::Duration::from_millis(300));
     opener.join().unwrap();
     assert_eq!(run.world.store.checkpoint_stats().cap_waits, 1);
     assert_eq!(
@@ -1712,8 +1722,7 @@ fn a_frame_past_the_cap_waits_for_the_checkpoint() {
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
     let started = std::time::Instant::now();
-    let (at_cap, opener) =
-        run.step_at_cap_then_open(open, std::time::Duration::from_millis(400));
+    let (at_cap, opener) = run.step_at_cap_then_open(open, std::time::Duration::from_millis(400));
     opener.join().unwrap();
     assert_eq!(at_cap, Ok(true), "the frame at the cap is committed");
     assert!(started.elapsed() >= std::time::Duration::from_millis(300));
