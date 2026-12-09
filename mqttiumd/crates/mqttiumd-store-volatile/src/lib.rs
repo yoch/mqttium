@@ -152,6 +152,27 @@ impl InlineLive {
         }
     }
 
+    /// Its publication and payload rows, by value: what
+    /// `VolatileStore::materialize_inline` writes once the row is gone.
+    fn into_rows(self) -> (VPublication, VPayload) {
+        let payload = VPayload {
+            bytes: self.payload,
+            references: 1,
+        };
+        let publication = VPublication {
+            expiry: None,
+            properties: None,
+            retained_version: None,
+            operation: self.operation,
+            source: self.source,
+            topic: self.topic,
+            qos: Qos::AtLeastOnce,
+            retain: false,
+            payload: self.payload_id,
+        };
+        (publication, payload)
+    }
+
     pub(crate) fn payload_row(&self) -> VPayload {
         VPayload {
             bytes: self.payload.clone(),
@@ -557,20 +578,16 @@ impl VolatileStore {
             publication,
             index: 0,
         };
-        self.publications.insert(publication, row.publication());
+        let (obligation, outbound, payload_id) = (row.obligation(), row.outbound(), row.payload_id);
+        let (record, payload) = row.into_rows();
+        self.publications.insert(publication, record);
         *self
             .publications_by_payload
-            .get_or_insert_default(row.payload_id) += 1;
-        self.obligations.insert(delivery, row.obligation());
+            .get_or_insert_default(payload_id) += 1;
+        self.obligations.insert(delivery, obligation);
         *self.obligations_by_pub.get_or_insert_default(publication) += 1;
-        self.outbound.insert(delivery, row.outbound());
-        self.payloads.insert(
-            row.payload_id,
-            VPayload {
-                bytes: row.payload,
-                references: 1,
-            },
-        );
+        self.outbound.insert(delivery, outbound);
+        self.payloads.insert(payload_id, payload);
     }
 
     /// Moves every inline row to the general tables. Representation only:
@@ -580,9 +597,9 @@ impl VolatileStore {
             return;
         }
         let rows = core::mem::take(&mut self.inline_live);
-        for (publication, row) in rows.iter() {
+        for (publication, row) in rows.into_entries() {
             self.paths.spilled += 1;
-            self.materialize_inline(publication, row.clone());
+            self.materialize_inline(publication, row);
         }
     }
 

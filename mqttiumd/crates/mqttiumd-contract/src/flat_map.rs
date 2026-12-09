@@ -1307,6 +1307,17 @@ where
     pub fn values(&self) -> impl Iterator<Item = &V> + '_ {
         self.hot.values().chain(self.cold.values())
     }
+
+    /// The entries by value, in the order of `iter`.
+    pub fn into_entries(self) -> impl Iterator<Item = (K, V)> {
+        let hot_scope = self.hot_scope;
+        self.hot
+            .into_entries()
+            .filter_map(move |(local, value)| {
+                hot_scope.map(|scope| (K::from_parts(scope, local), value))
+            })
+            .chain(self.cold)
+    }
 }
 
 #[cfg(test)]
@@ -1658,10 +1669,12 @@ mod tests {
             }
             assert_eq!(map.len(), oracle.len());
         }
-        let mut seen: Vec<(OperationId, u64)> = map.iter().map(|(k, v)| (k, *v)).collect();
+        let in_order: Vec<(OperationId, u64)> = map.iter().map(|(k, v)| (k, *v)).collect();
+        let mut seen = in_order.clone();
         seen.sort();
         let expected: Vec<(OperationId, u64)> = oracle.into_iter().collect();
         assert_eq!(seen, expected);
+        assert_eq!(map.into_entries().collect::<Vec<_>>(), in_order);
     }
 
     #[test]
