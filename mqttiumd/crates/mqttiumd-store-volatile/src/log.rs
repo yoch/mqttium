@@ -1363,9 +1363,30 @@ impl LogStore {
                 self.advance_rotation(true)?;
             }
         }
-        // A checkpoint is reported done only once every rename it made is
-        // durable: a promotion whose directory sync failed is not.
+        // A checkpoint is reported done only once the log holds nothing
+        // past its end (a frame that was not committed and whose cut
+        // failed: a reopen would replay it over the checkpoint), also when
+        // no write moved the revision and no rotation was made, and once
+        // every rename it made is durable: a promotion whose directory sync
+        // failed is not.
+        self.settle_cut()?;
         self.settle_directory()
+    }
+
+    /// Cuts the log appended to back to its end, durably, if a failed cut
+    /// left a frame that was not committed past it.
+    fn settle_cut(&mut self) -> Result<(), OpenError> {
+        if !self.cut_pending {
+            return Ok(());
+        }
+        self.points
+            .pass(StorePoint::FrameCut)
+            .and_then(|()| self.wal.set_len(self.wal_len))
+            .and_then(|()| self.wal.sync_all())
+            .map_err(OpenError::WriterLock)?;
+        self.cut_pending = false;
+        self.wal_alloc_len = self.wal_len;
+        Ok(())
     }
 
     /// Syncs the directory of the store if a failed sync left it due.
@@ -1414,15 +1435,7 @@ impl LogStore {
         // The sealed segment must end at `R1` for recovery: a frame that was
         // not committed and that a failed cut left past the end is cut
         // first, durably, or the rotation is refused.
-        if self.cut_pending {
-            self.points
-                .pass(StorePoint::FrameCut)
-                .and_then(|()| self.wal.set_len(self.wal_len))
-                .and_then(|()| self.wal.sync_all())
-                .map_err(OpenError::WriterLock)?;
-            self.cut_pending = false;
-            self.wal_alloc_len = self.wal_len;
-        }
+        self.settle_cut()?;
         let state = self.store.snapshot().map_err(OpenError::Read)?;
         self.points
             .pass(StorePoint::Sealing)
