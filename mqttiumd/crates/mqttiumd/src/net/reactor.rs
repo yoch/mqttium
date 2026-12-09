@@ -1852,11 +1852,16 @@ pub(crate) fn inline_wait(until: Option<Instant>) -> io::Result<Instant> {
             (Some(bound), Some(own)) => Some(bound.min(own)),
             (bound, own) => bound.or(own),
         };
-        let wake = state.wake.clone();
+        let wake = &state.wake;
         let now = state
             .lp
             .wait_with(&state.shared, Some(deadline), &|| wake.is_pending());
-        let _ = wake.take();
+        // Consumed: the pass that follows takes what the signal announced.
+        // A plain load first (`take_pending`): a signal raised after the
+        // poll that the load misses stays pending, and the next blocking
+        // wait reads it (SeqCst, after `sleeping`) and polls without
+        // blocking. Nothing is lost; at most one more pass.
+        let _ = wake.take_pending();
         match now {
             Some(now) => Ok(now),
             None => {
@@ -1881,7 +1886,8 @@ pub(crate) fn inline_poll_now() -> io::Result<Instant> {
             return Err(io::Error::other("the single-owner loop is not installed"));
         };
         let now = state.lp.wait_with(&state.shared, None, &|| false);
-        let _ = state.wake.take();
+        // As after a wait (`inline_wait`).
+        let _ = state.wake.take_pending();
         match now {
             Some(now) => Ok(now),
             None => {
