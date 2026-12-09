@@ -86,10 +86,15 @@ The end of the peer's input is no end of the transport.
    closing reply the core queues, the end of the peer's input, a failure of
    the transport, a deadline, the shutdown) by one writer
    (`Runtime::latch_close_facts`; a closing reply records its code and
-   instant with `Peer::set_closing` and the same step latches its clock)
-   and never written again. The end of the peer's input is decided before
-   the inputs the core then applies: a closing reply one of them queues
-   keeps the end's code, as before. Neither the length of the flush, nor a write that fails during it (`write_timeout`,
+   instant with `Peer::set_closing` and the same step latches its clock,
+   a take-over's in the step of the CONNECT that decided it, not at the
+   incumbent's next visit) and never written again. The end of the peer's
+   input is decided before the inputs the core then applies: its facts are
+   reserved before they are applied (`PeerCold::input_end`), so a closing
+   reply or a close one of them decides takes the end's facts, even when
+   that reply was written before its flush was armed and the retirement
+   began inside the drain; the reply itself is still queued. The client's
+   DISCONNECT, read before the end, keeps its own facts. Neither the length of the flush, nor a write that fails during it (`write_timeout`,
    `tls_write_io`), nor the fallback that ends it changes them.
    `connection_closed` records the latched code; a finite session expiry
    runs from the latched clock.
@@ -119,11 +124,18 @@ The end of the peer's input is no end of the transport.
    ending its reservation, the coordinator's to its lanes, past their slots
    since nothing follows them. Before a close fails anything, the core
    reads the receipt lane to its end (`Runtime::collect_written_to_empty`),
-   and while a publication of the connection (any QoS) waits for its
-   receipt, or on TLS, it first waits for the transport to finish: a
-   publication written is never failed by the close. Another frame (an
-   acknowledgement, a CONNACK, a PINGRESP) the close still fails without
-   waiting; its Failed says the write is not known to have completed.
+   and while a tracked frame of the connection waits for its receipt (a
+   publication of any QoS, a PUBREL, an acknowledgement, a CONNACK), or on
+   TLS, it first waits for the transport to finish: a frame written is
+   never failed by the close, its receipt possibly still in the task's
+   hands when the close began. A single frame whose last byte left before
+   the write's budget was observed to have passed is reported Complete,
+   as the whole frames of a batch are. The order established is FIFO wire
+   disposition (frames leave, and the watermark advances, in their order
+   of admission) and each owner's receipts in their order; a delivery
+   shard's receipts reach its inbox before the coordinator's of the same
+   turn reach its lane, and no consumer compares receipts of different
+   owners.
 
 The bounds are the existing ones, and no timer of the transport retires an
 ended transport the core leaves idle: what bounds it is the core's state of
