@@ -27,9 +27,9 @@
 (* CoreStopRecord, Collect CoreCollect (the core's step of a receipt;      *)
 (* Drain, a stutter, is its take of receipts from the lane, the complete   *)
 (* batch the locked lane holds: `taken` counts                             *)
-(* the receipts at the head of the lane the core took and did not apply,   *)
-(* `cut` that it applied a Failed of a plain connection, after which the  *)
-(* rest of that take is dropped), Finished CoreSeeFinished, FinishClose    *)
+(* the receipts at the head of the lane the core took and did not apply;   *)
+(* each is applied, a Failed as any other, before the next take or the     *)
+(* close), Finished CoreSeeFinished, FinishClose                           *)
 (* CoreFinishClose, OpenNew CoreOpenNew, OwnerFrame OwnerFrameResult,      *)
 (* OwnerClosed OwnerClosed, OwnerOpen OwnerOpen, End TaskCancelled (its    *)
 (* code `cancelled`; CancelledMidWrite when its frame in progress was     *)
@@ -47,10 +47,9 @@ EXTENDS MTakeoverInFlight, MTakeoverInFlightTraceData
 VARIABLES
     cursor,    \* Records consumed, per actor
     witnessed, \* The model actions taken
-    taken,     \* Per generation: receipts the core took from the lane, not applied
-    cut        \* Per generation: the core applied a plain Failed of its last take
+    taken      \* Per generation: receipts the core took from the lane, not applied
 
-traceVars == << cursor, witnessed, taken, cut >>
+traceVars == << cursor, witnessed, taken >>
 
 B(x) == IF x THEN 1 ELSE 0
 
@@ -93,7 +92,7 @@ Witness(r) ==
 \* The frames a record numbers, as a set.
 Numbers(s) == {s[i] : i \in 1..Len(s)}
 
-\* What the core's reads of the lanes do to `taken` and `cut`.
+\* What the core's reads of the lanes do to `taken`.
 Lane(r) ==
     CASE r.label = "Drain" ->
              \* The take before was applied whole; this one is the complete
@@ -101,19 +100,19 @@ Lane(r) ==
              \* capacity (`drain_written(.., WRITTEN_SLOTS)`, WrittenCap),
              \* which the lane never exceeds (LanesFit): a shortened take is
              \* refused.
-             /\ taken[r.g] = 0 /\ ~cut[r.g]
+             /\ taken[r.g] = 0
              /\ written[r.g] = AsReceipts(r.receipts)
              /\ taken' = [taken EXCEPT ![r.g] = Len(r.receipts)]
-             /\ UNCHANGED cut
       [] r.label = "Collect" ->
-             \* The head of the take, applied; a plain Failed drops the rest.
-             /\ taken[r.g] > 0 /\ ~cut[r.g]
+             \* The head of the take, applied, a Failed as any other: a
+             \* close reads the lane to its end before it fails a frame
+             \* (`Runtime::collect_written_to_empty`, ADR 0076).
+             /\ taken[r.g] > 0
              /\ taken' = [taken EXCEPT ![r.g] = @ - 1]
-             /\ cut' = [cut EXCEPT ![r.g] = r.receipt[2] = "Failed" /\ ~Deferred]
-      [] OTHER -> UNCHANGED << taken, cut >>
+      [] OTHER -> UNCHANGED taken
 
-\* Each take of the core applied, or dropped after its plain Failed.
-LaneSettled(g) == taken[g] = 0 \/ cut[g]
+\* Each take of the core applied.
+LaneSettled(g) == taken[g] = 0
 
 Step(r) ==
     CASE r.label = "Submit" ->
@@ -196,7 +195,7 @@ Step(r) ==
       [] r.label = "Settled" ->
              \* The end the run read: no peer of either generation in the
              \* table, no input of either queued, the session's binding;
-             \* each take of the core applied or dropped by its close.
+             \* each take of the core applied.
              /\ Cardinality(peers) = r.peers
              /\ (inbox = {}) = (r.inputs = 0)
              /\ binding = r.bound
@@ -211,7 +210,6 @@ TraceInit ==
     /\ cursor = [a \in Actors |-> 0]
     /\ witnessed = {}
     /\ taken = [g \in Gens |-> 0]
-    /\ cut = [g \in Gens |-> FALSE]
 
 TraceNext ==
     \E a \in Actors :

@@ -198,24 +198,22 @@ def register(ct: ModuleType):
                     if name not in frames:
                         raise Malformed(f"{actor}: {row['action']} names {name}, never submitted")
         # The core applies the receipts it took from the lane in order: each
-        # Collect the next receipt of its connection's last Drain; a Drain
-        # only once the one before was applied whole; what follows an
-        # applied Failed of that Drain is dropped (a plain close), and
-        # nothing is taken after it.
+        # Collect the next receipt of its connection's last Drain, a Failed
+        # as any other (ADR 0076: a close reads the lane to its end before
+        # it fails a frame); a Drain only once the one before was applied
+        # whole.
         taken: dict[str, list] = {role: [] for role in ROLES}
-        cut = dict.fromkeys(ROLES, False)
         for row in trace.actors[CORE]:
             obs = row["obs"]
             if row["action"] == "Drain":
-                if taken[obs["conn"]] or cut[obs["conn"]]:
+                if taken[obs["conn"]]:
                     raise Malformed(f"core: Drain of {obs['conn']} before its last take was applied")
                 taken[obs["conn"]] = list(obs["receipts"])
             elif row["action"] == "Collect":
                 left = taken[obs["conn"]]
-                if cut[obs["conn"]] or not left or left[0] != obs["receipt"]:
+                if not left or left[0] != obs["receipt"]:
                     raise Malformed(f"core: Collect of {obs['receipt']}, not the next receipt taken")
                 left.pop(0)
-                cut[obs["conn"]] = obs["receipt"][1] == "Failed"
         # Each connection closed once, for the reason its run sets: the old
         # by the takeover, the new by its client's DISCONNECT.
         closes = [
