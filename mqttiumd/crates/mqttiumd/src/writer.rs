@@ -1702,6 +1702,15 @@ impl WriterLoop {
         self.stopping
     }
 
+    /// The writer's store when it is a log store, as a test instruments it.
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn log_store_for_test(&mut self) -> Option<&mut mqttiumd_store_volatile::LogStore> {
+        match &mut self.store {
+            StoreBackend::Log(log) => Some(log),
+            _ => None,
+        }
+    }
+
     /// An administrative command applied to the writer's store between two
     /// passes, as a test prepares a store's state.
     #[cfg(test)]
@@ -7619,6 +7628,87 @@ mod tests {
     /// starts the rotation; a later write installs the image (at the latest
     /// the one at the cap of the second segment, which waits for it) and
     /// the store stalls there, no caller seeing the checkpoint's error.
+    /// At the cap of the second segment the writer never waits for the
+    /// worker of the checkpoint image: held at a gate that does not open,
+    /// a write there is answered at once, unknown, and so is every later
+    /// one; the episode is reported once (`log_checkpoint_stalled`, nothing
+    /// for the operator to do); once the image is written, the next write
+    /// is committed.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_write_at_the_cap_is_answered_at_once_and_the_checkpoint_stall_reported_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-log-cap-stall-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = dir.join("events.jsonl");
+        let events = Events::open_at(&journal, crate::events::Level::Ops).unwrap();
+        let mut log = mqttiumd_store_volatile::LogStore::open_or_create(
+            &dir.join("store.sqlite"),
+            StoreIncarnation::new(1),
+            limits(),
+            None,
+            false,
+        )
+        .unwrap();
+        // Bounded, so that no run can hang on it: far past every bound
+        // below. Dropping the sender opens it for every worker.
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        log.set_image_gate(Some(Arc::new(move || {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        })));
+        log.set_checkpoint_bytes(0);
+        let mut store = StoreBackend::Log(log);
+        let create = |store: &mut StoreBackend, n: u8| {
+            let started = Instant::now();
+            let done = store
+                .admin(mqttiumd_store_api::AdminCommand::CreateSession {
+                    client_id: vec![b'c', n],
+                })
+                .is_ok();
+            (done, started.elapsed())
+        };
+        // The write that reaches the threshold starts the rotation.
+        assert!(create(&mut store, 0).0);
+        let mut refused = 0;
+        for n in 1..40u8 {
+            let (done, took) = create(&mut store, n);
+            assert!(
+                took < Duration::from_secs(1),
+                "write {n} waited {took:?} for the worker"
+            );
+            refused += u32::from(!done);
+            assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
+            if refused == 3 {
+                break;
+            }
+        }
+        assert_eq!(refused, 3, "writes at the cap are refused");
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|row: &serde_json::Value| row["kind"] == "log_checkpoint_stalled")
+            .collect();
+        assert_eq!(rows.len(), 1, "reported once: {rows:?}");
+        assert_eq!(
+            rows[0]["details"],
+            json!({"cause":"image_write_pending","recovery":"automatic"})
+        );
+        drop(open);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while matches!(&store, StoreBackend::Log(log) if log.image_in_progress()) {
+            assert!(Instant::now() < deadline, "the worker ends");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(create(&mut store, 99).0, "committed once the image is written");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(feature = "test-hooks")]
     #[test]
     fn a_stalled_log_store_is_reported_once_with_reopen_as_the_recovery() {
