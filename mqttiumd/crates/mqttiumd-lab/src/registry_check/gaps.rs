@@ -305,12 +305,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         depth: 0,
     },
     KnownGap {
-        rule: "inbound_qos2.admission_pending.unknown.keep",
-        kind: Kind::Disposition,
-        cause: Cause::UnknownArmsDeadline,
-        depth: 0,
-    },
-    KnownGap {
         rule: "inbound_qos2.await_pubrel.publish.defer",
         kind: Kind::Disposition,
         cause: Cause::HeldResend,
@@ -332,12 +326,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         rule: "inbound_qos2.await_pubrel.publish.replay",
         kind: Kind::RequiredEffectMissing,
         cause: Cause::HeldResend,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.unknown.keep",
-        kind: Kind::Disposition,
-        cause: Cause::UnknownArmsDeadline,
         depth: 0,
     },
 ];
