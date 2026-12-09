@@ -11567,6 +11567,8 @@ mod input_end_flush;
 mod lifecycle_batch;
 #[path = "runtime_tests/local_tallies.rs"]
 mod local_tallies;
+#[path = "runtime_tests/log_checkpoint_stall.rs"]
+mod log_checkpoint_stall;
 #[path = "runtime_tests/message_clock_retry.rs"]
 mod message_clock_retry;
 #[path = "runtime_tests/open_resolution.rs"]
