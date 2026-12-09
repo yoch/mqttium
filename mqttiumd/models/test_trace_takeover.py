@@ -377,15 +377,44 @@ class Takeover(unittest.TestCase):
         for text in ACCEPTED.values():
             self.malformed(edited(other, text), "not the expected close reasons")
 
-    def test_a_drain_shortened_to_its_first_failed_is_refused_by_the_model(self):
+    def test_a_take_split_in_two_is_refused_by_the_model(self):
         # The new connection's take of its three Failed receipts holds the
         # lane's lock: the drain takes all three, its limit being the
-        # lane's capacity. A take of the first alone is refused.
-        def shortened(_, records):
+        # lane's capacity. A take of the first alone, the two others taken
+        # once it is applied, orders the core's steps as the script
+        # requires and is refused by the model.
+        def split(_, records):
             drain = find(records, "Drain", "new")
+            number = int(drain["sync"][0].split(":")[1])
+            for row in records:
+                row["sync"] = [
+                    f"rn:{int(sec[3:]) + 1}" if sec.startswith("rn:") and int(sec[3:]) > number else sec
+                    for sec in row["sync"]
+                ]
+            rest = json.loads(json.dumps(drain))
+            rest["obs"]["receipts"] = drain["obs"]["receipts"][1:]
+            rest["sync"] = [f"rn:{number + 1}"]
             drain["obs"]["receipts"] = drain["obs"]["receipts"][:1]
+            records.insert(records.index(find(records, "Collect", "new", nth=1)), rest)
+            renumbered(records)
 
-        self.refused_by_model(edited(shortened, WRITING))
+        self.refused_by_model(edited(split, WRITING))
+
+    def test_a_close_that_drops_the_rest_of_a_take_is_refused_by_the_model(self):
+        # Before ADR 0076 a plain close stopped at the first Failed of a
+        # take and failed the frames of the rest itself; a close now reads
+        # the lane to its end: a take not applied whole at the close is
+        # refused.
+        def dropped(_, records):
+            drain = find(records, "Drain", "new")
+            for receipt in drain["obs"]["receipts"][1:]:
+                records.remove(next(row for row in records if row["obs"].get("receipt") == receipt))
+            close = find(records, "FinishClose", "new")
+            close["obs"]["failed"] = [receipt[0] for receipt in drain["obs"]["receipts"][1:]]
+            renumbered(records)
+
+        for text in ACCEPTED.values():
+            self.refused_by_model(edited(dropped, text))
 
     def test_a_stop_that_claims_a_reason_already_installed_is_refused_by_the_model(self):
         # The old task's End installed its reason first (its lanes section

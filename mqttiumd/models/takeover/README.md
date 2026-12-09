@@ -415,7 +415,7 @@ many of each as the scope's; every other record names a submitted frame.
 | `StopCancel`, `StopShut` | core | `ConnCore::stop`, the core's first, after each step | `CoreStopCancel`, `CoreStopShut` | whether the shutdown succeeded |
 | `StopRecord` | core | `ConnCore::record_traced`, the core's first stop, under the lanes' lock | `CoreStopRecord` | whether this call installed the terminal reason (`get_or_insert_with`) |
 | `Drain` | core | `ConnCore::drain_written`, the correlated Complete and Failed receipts taken, under the lanes' lock | a stutter: the complete content of the lane, none left taken | the receipts |
-| `Collect` | core | `Runtime::collect_written`, a receipt applied (Complete or Failed), the next one of the last `Drain`; after a Failed the rest of that take is dropped, and nothing is taken again | `CoreCollect` | the receipt |
+| `Collect` | core | `Runtime::collect_written`, a receipt applied (Complete or Failed), the next one of the last `Drain`, a Failed as any other: a close reads the lane to its end before it fails a frame (`Runtime::collect_written_to_empty`, ADR 0076), and a `Drain` follows only a take applied whole | `CoreCollect` | the receipt |
 | `Finished` | core | `Runtime::step_retiring`, its load of `finished` returned true, the first time per connection | `CoreSeeFinished` | receives `finished:<role>` |
 | `FinishClose` | core | `Runtime::queue` of the connection's `ConnectionClosed` after `finish_close` removed its peer (`Connection::terminal_observed_ns`); a ConnectionClosed without that removal records nothing | `CoreFinishClose` | the frames the close failed: those whose Failed it queued after the removal; whether the retiring pass's load of the task's `finished` returned true before |
 | `OpenNew` | core | `pump_will_connects`, the Will barrier of the new connection sent | `CoreOpenNew` | the old peer in the table |
@@ -428,7 +428,7 @@ many of each as the scope's; every other record names a submitted frame.
 | `Seal` | old, new | `ConnCore::finish_task`, under the output lock | `TaskSeal` | the frames sealed |
 | `Publish` | old, new | `ConnCore::finish_task`, under the lanes' lock | `TaskFinish` | the receipts published |
 | `Flag` | old, new | `retire`, after `finished` is set | `TaskFlag` | sends `finished:<role>` |
-| `Settled` | core | the test, last (terminal) | a stutter, then `Terminal` | peers of either connection, inputs of either queued, the binding; every take of the core applied or dropped |
+| `Settled` | core | the test, last (terminal) | a stutter, then `Terminal` | peers of either connection, inputs of either queued, the binding; every take of the core applied |
 
 **Not covered.** `start_takeover`, `finish_close` and `connections_at`
 hold certified mutant sites: nothing is emitted in them. The close's
@@ -452,8 +452,8 @@ table, a frame queued on the closing connection, a record before the
 shutdown, a close with a frame outstanding before the core's load of the
 task's flag, a drain repeated before its collect, a receipt taken and
 skipped, the lock sections cleared, an error end naming the cancellation,
-an old or a new close for another reason than the run's, a drain
-shortened to its first Failed, a stop claiming a reason the task
+an old or a new close for another reason than the run's, a take
+of several receipts split in two, a stop claiming a reason the task
 installed, the write run without its writes), the planted refusal
 repaired into an accepted run, a task ending on an error refused for
 coverage, missing, foreign and cyclic edges, identities, and one fixture
