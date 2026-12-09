@@ -120,7 +120,6 @@ pub fn cause(derived: &Derived, probe: &Action) -> Cause {
     }
 }
 
-
 /// One known disagreement.
 #[derive(Clone, Copy, Debug)]
 pub struct KnownGap {

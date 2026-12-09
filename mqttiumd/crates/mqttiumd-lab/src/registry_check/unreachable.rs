@@ -89,7 +89,6 @@ const CONTRADICTION: &str = "history: a result of the other terminal class that 
                              retained effect contradicts the history the owner retains of the \
                              exchange's operation; it is never consistent";
 
-
 /// No exchange that has not been released yet has a release command: a
 /// release is created only from AwaitPubrel or AnswerHeldResent, by the
 /// PUBREL of the exchange.

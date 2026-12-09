@@ -87,16 +87,17 @@ impl Registry {
             .ok_or("catalogue without guard_dimensions")?
         {
             if dimension["name"] == "effect_capacity" {
-                bystander_room = dimension["values"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|value| {
-                        value["value"] == "sufficient"
-                            && value["meaning"]
-                                .as_str()
-                                .is_some_and(|meaning| meaning.contains(BYSTANDER_CLAUSE))
-                    });
+                bystander_room =
+                    dimension["values"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|value| {
+                            value["value"] == "sufficient"
+                                && value["meaning"]
+                                    .as_str()
+                                    .is_some_and(|meaning| meaning.contains(BYSTANDER_CLAUSE))
+                        });
             }
             let values = dimension["values"]
                 .as_array()

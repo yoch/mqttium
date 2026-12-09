@@ -268,7 +268,9 @@ fn the_checker_reports_the_reverted_repair_of_the_fenced_release() {
     let (_, example) = reported
         .iter()
         .flat_map(|group| group.variants.iter())
-        .find(|(variant, _)| variant.starts_with("Persist missing") && !before.contains(variant.as_str()))
+        .find(|(variant, _)| {
+            variant.starts_with("Persist missing") && !before.contains(variant.as_str())
+        })
         .map(|(_, example)| example)
         .expect("a disagreement the repaired row does not have");
     println!("{}\n{}", example.detail, example.reproducer());
