@@ -40,7 +40,8 @@ newcomer while it is.
 and, the rule chosen for progress (below):
 
 - while a route admission (a PUBLISH, a SUBSCRIBE or UNSUBSCRIBE) waits
-  for the lifecycle, or a read of the Will inventory is owed, nothing joins a live lifecycle: it
+  for the lifecycle, or a read of the Will inventory is owed (the code
+  raises it for the deferred packets only, record 0069), nothing joins a live lifecycle: it
   drains (`BarrierOnRoute`, the drain barrier);
 - operations other than opens take at most `MaxConcurrent - OpenReserve`
   places (`OpenReserve`, the places reserved for opens).
