@@ -106,6 +106,10 @@ pub enum StorePoint {
     /// The checkpoint image is synced under its temporary name. An error:
     /// its rename fails and does not take effect.
     ImageWritten,
+    /// Before the identity of a synced image (its descriptor's device and
+    /// inode) is read, at an installation or a save of the whole state. An
+    /// error: that read fails.
+    ImageIdentifying,
     /// The checkpoint image is under its temporary name, just before it is
     /// renamed over `<path>`. An error is ignored: the point exists for a
     /// change of the directory meanwhile.
@@ -127,6 +131,9 @@ pub enum StorePoint {
     /// before it syncs that log and before any recovered outcome is
     /// exposed. An error: that sync fails.
     LogSync,
+    /// The ownership record of the temporary directory is written, before
+    /// its sync. An error: the write fails.
+    OwnerWritten,
     /// Before a directory sync the store owes before it writes a frame or
     /// takes a step that relies on an earlier rename (after a failed one),
     /// before an open replaces a log a checkpoint made stale, or before an
@@ -149,6 +156,11 @@ pub enum StorePoint {
     /// Recovery, after that rename and before its directory sync. An
     /// error: that sync fails.
     RecoveryPromoted,
+    /// A fresh log (at creation, replacing a stale or missing log, or in a
+    /// repair) was renamed to `.mlog`, before its directory sync. An error
+    /// is ignored: the point exists for a change of the directory
+    /// meanwhile.
+    FreshLogRenamed,
     /// The bytes of a frame are written and synced. An error: the sync is
     /// reported failed, and the bytes stay in the file.
     FrameSynced,
@@ -424,8 +436,13 @@ fn still_names(path: &Path, id: Option<FileId>) -> bool {
 
 /// The identity of a prepared image: that of the descriptor it was written
 /// and synced through, whatever its name holds since.
-fn image_id(image: &PreparedImage) -> Option<FileId> {
-    image.file.metadata().ok().as_ref().and_then(file_id)
+fn image_id(points: &mut Points, image: &PreparedImage) -> Option<FileId> {
+    points
+        .pass(StorePoint::ImageIdentifying)
+        .and_then(|()| image.file.metadata())
+        .ok()
+        .as_ref()
+        .and_then(file_id)
 }
 
 fn image_replaced() -> OpenError {
@@ -441,8 +458,12 @@ fn image_replaced() -> OpenError {
 /// itself, since no one else may change a name in the private temporary
 /// directory (`own_temp_dir`). Either check failing is an error; the
 /// image is removed only when it was not renamed.
-fn rename_pinned(image: &PreparedImage, path: &Path) -> Result<(), OpenError> {
-    let id = image_id(image);
+fn rename_pinned(
+    points: &mut Points,
+    image: &PreparedImage,
+    path: &Path,
+) -> Result<(), OpenError> {
+    let id = image_id(points, image);
     if !still_names(&image.path, id) {
         return Err(image_replaced());
     }
@@ -480,13 +501,17 @@ fn temp_dir_not_owned() -> OpenError {
 }
 
 /// Writes the ownership record of `dir` and syncs it and the directory.
-fn mark_temp_dir(dir: &Path) -> Result<(), OpenError> {
+fn mark_temp_dir(points: &mut Points, dir: &Path) -> Result<(), OpenError> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     opts.mode(0o600);
     opts.open(dir.join(TEMP_OWNER))
-        .and_then(|mut file| file.write_all(TEMP_MARKER).and_then(|()| file.sync_all()))
+        .and_then(|mut file| {
+            file.write_all(TEMP_MARKER)
+                .and_then(|()| points.pass(StorePoint::OwnerWritten))
+                .and_then(|()| file.sync_all())
+        })
         .and_then(|()| File::open(dir).and_then(|handle| handle.sync_all()))
         .map_err(OpenError::WriterLock)
 }
@@ -518,7 +543,7 @@ fn private_to_this_user(_meta: &std::fs::Metadata) -> bool {
 /// included, empty or marked: the open is refused and nothing there is
 /// touched. A file is never deleted for its name alone: only files of a
 /// directory the store owns.
-fn own_temp_dir(path: &Path) -> Result<PathBuf, OpenError> {
+fn own_temp_dir(points: &mut Points, path: &Path) -> Result<PathBuf, OpenError> {
     let dir = temp_dir_for(path);
     match std::fs::symlink_metadata(&dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -529,7 +554,7 @@ fn own_temp_dir(path: &Path) -> Result<PathBuf, OpenError> {
                 builder.mode(0o700);
             }
             builder.create(&dir).map_err(OpenError::WriterLock)?;
-            mark_temp_dir(&dir)?;
+            mark_temp_dir(points, &dir)?;
             sync_parent_dir(&dir)?;
             return Ok(dir);
         }
@@ -552,7 +577,7 @@ fn own_temp_dir(path: &Path) -> Result<PathBuf, OpenError> {
     match record {
         Some(record) if record == TEMP_MARKER => Ok(dir),
         ref record if !others && record.as_ref().is_none_or(|r| TEMP_MARKER.starts_with(r)) => {
-            mark_temp_dir(&dir)?;
+            mark_temp_dir(points, &dir)?;
             Ok(dir)
         }
         _ => Err(temp_dir_not_owned()),
@@ -707,6 +732,7 @@ fn remove_leftover_temps(temp_dir: &Path) {
 /// Saves `state` at `path` as `save_state_atomic` does, its image written
 /// in the temporary directory of the store.
 fn save_state_in(
+    points: &mut Points,
     temp_dir: &Path,
     path: &Path,
     state: &DurableState,
@@ -718,7 +744,7 @@ fn save_state_in(
         let _ = remove_file(&image.path);
         return Err(error);
     }
-    rename_pinned(&image, path)?;
+    rename_pinned(points, &image, path)?;
     sync_parent_dir(path)
 }
 
@@ -971,6 +997,7 @@ fn seal_segment(mut file: &File) -> std::io::Result<()> {
 }
 
 fn write_fresh_wal_atomic(
+    points: &mut Points,
     temp_dir: &Path,
     wal_path: &Path,
     incarnation: StoreIncarnation,
@@ -1003,6 +1030,7 @@ fn write_fresh_wal_atomic(
         let _ = remove_file(&tmp);
         return Err(OpenError::WriterLock(err));
     }
+    let _ = points.pass(StorePoint::FreshLogRenamed);
     sync_parent_dir(wal_path)?;
     let mut reopened = OpenOptions::new()
         .read(true)
@@ -1235,14 +1263,21 @@ impl LogStore {
                 if !names_nothing(&next_path) {
                     return Err(OpenError::Corrupt);
                 }
-                let temp_dir = own_temp_dir(path)?;
+                let temp_dir = own_temp_dir(&mut points, path)?;
                 remove_leftover_temps(&temp_dir);
                 remove_images_left_beside(path);
                 let store = VolatileStore::create(incarnation, limits);
                 let initial_state = store.snapshot().map_err(OpenError::Read)?;
-                save_state_in(&temp_dir, path, &initial_state, policy.as_ref(), &lease)?;
+                save_state_in(
+                    &mut points,
+                    &temp_dir,
+                    path,
+                    &initial_state,
+                    policy.as_ref(),
+                    &lease,
+                )?;
                 let (wal, footer_key) =
-                    write_fresh_wal_atomic(&temp_dir, &wal_path, incarnation, 0)?;
+                    write_fresh_wal_atomic(&mut points, &temp_dir, &wal_path, incarnation, 0)?;
                 return Ok(Self {
                     store,
                     path: path.to_path_buf(),
@@ -1288,7 +1323,7 @@ impl LogStore {
         let checkpoint_incarnation = state.ledger.incarnation();
         let mut store = VolatileStore::reopen(state);
         // Under the lease, before recovery or a rotation writes any.
-        let temp_dir = own_temp_dir(path)?;
+        let temp_dir = own_temp_dir(&mut points, path)?;
         remove_leftover_temps(&temp_dir);
         remove_images_left_beside(path);
 
@@ -1327,6 +1362,7 @@ impl LogStore {
             (segment.file, segment.key, segment.len, segment.alloc_len)
         } else if !wal_exists {
             let (wal, key) = write_fresh_wal_atomic(
+                &mut points,
                 &temp_dir,
                 &wal_path,
                 checkpoint_incarnation,
@@ -1378,6 +1414,7 @@ impl LogStore {
                 drop(file);
                 points.sync(StorePoint::DirectorySync, || sync_parent_dir(path))?;
                 let (wal, key) = write_fresh_wal_atomic(
+                    &mut points,
                     &temp_dir,
                     &wal_path,
                     checkpoint_incarnation,
@@ -1393,6 +1430,7 @@ impl LogStore {
                 }
                 drop(file);
                 let (wal, key) = write_fresh_wal_atomic(
+                    &mut points,
                     &temp_dir,
                     &wal_path,
                     checkpoint_incarnation,
@@ -1766,7 +1804,7 @@ impl LogStore {
     /// identity.
     fn install_image(&mut self, image: &PreparedImage) -> Install {
         let tmp = image.path.as_path();
-        let id = image_id(image);
+        let id = image_id(&mut self.points, image);
         if !still_names(tmp, id) {
             return Install::Unexplained;
         }
@@ -2132,7 +2170,13 @@ impl LogStore {
             let revision = self.store.revision;
             let incarnation = self.store.ledger.incarnation();
             let (wal, footer_key) =
-                write_fresh_wal_atomic(&self.temp_dir, &self.wal_path, incarnation, revision)?;
+                write_fresh_wal_atomic(
+                &mut self.points,
+                &self.temp_dir,
+                &self.wal_path,
+                incarnation,
+                revision,
+            )?;
             self.wal = wal;
             self.footer_key = footer_key;
             self.wal_len = WAL_HEADER_LEN;
@@ -3009,7 +3053,7 @@ fn recover_rotation(
                 let _ = remove_file(&image.path);
                 return Err(error);
             }
-            rename_pinned(&image, paths.path)?;
+            rename_pinned(points, &image, paths.path)?;
             points
                 .pass(StorePoint::RecoveryCheckpointRenamed)
                 .map_err(OpenError::WriterLock)?;
