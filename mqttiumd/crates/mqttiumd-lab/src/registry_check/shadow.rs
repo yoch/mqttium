@@ -386,11 +386,11 @@ impl Shadow {
                         OpKind::Release => {
                             let mut reissued = None;
                             if matches!(input, Input::Continue { .. })
-                                && let Some(index) =
-                                    self.table.iter().position(|p| *p == Some(pid))
-                                && self.slots.get(&pid).is_some_and(|slot| {
-                                    slot.belief == Belief::ReleaseRequested
-                                })
+                                && let Some(index) = self.table.iter().position(|p| *p == Some(pid))
+                                && self
+                                    .slots
+                                    .get(&pid)
+                                    .is_some_and(|slot| slot.belief == Belief::ReleaseRequested)
                             {
                                 self.release_cursor = index + 1;
                             }
@@ -407,9 +407,7 @@ impl Shadow {
                         }
                     }
                 }
-                Effect::Continue { continuation }
-                    if matches!(input, Input::MaintainReceipts) =>
-                {
+                Effect::Continue { continuation } if matches!(input, Input::MaintainReceipts) => {
                     self.continuation = Some(*continuation);
                 }
                 Effect::ResolveAndFence { operation } => {

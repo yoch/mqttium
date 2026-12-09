@@ -481,7 +481,11 @@ fn check_state(world: &World, trace: &[Action], report: &mut Report) {
     if world.owner.release_wake_owed() != world.shadow.wake_owed() {
         let detail = format!(
             "the shadow believes a wake {} owed, the owner {}",
-            if world.shadow.wake_owed() { "is" } else { "is not" },
+            if world.shadow.wake_owed() {
+                "is"
+            } else {
+                "is not"
+            },
             if world.owner.release_wake_owed() {
                 "owes one"
             } else {
@@ -539,8 +543,7 @@ pub fn run_probe(
     world.fill(fill);
     let free = world.owner.outbox().free_slots();
     let companion = registry.companion.as_deref().and_then(|companion| {
-        super::continuation::derive(companion, &world, probe, free)
-            .map(|point| (companion, point))
+        super::continuation::derive(companion, &world, probe, free).map(|point| (companion, point))
     });
     let Some(derived) = derive(registry, &world, probe, free) else {
         if let Some((companion, point)) = companion {
@@ -779,7 +782,10 @@ fn run_continuation_probe(
     if point.selected.is_none() {
         for (_, effect) in &stepped.effects {
             let kind = super::world::kind_name(effect);
-            if matches!(effect, mqttiumd_core::contract::effects::Effect::Continue { .. }) {
+            if matches!(
+                effect,
+                mqttiumd_core::contract::effects::Effect::Continue { .. }
+            ) {
                 attributed.addressed.push(kind);
             } else {
                 attributed.unattributed.push(kind.to_owned());
@@ -788,11 +794,12 @@ fn run_continuation_probe(
     } else {
         // The draw of the continuation itself belongs to the machine.
         attributed.unattributed.retain(|kind| kind != "Continue");
-        if stepped
-            .effects
-            .iter()
-            .any(|(_, effect)| matches!(effect, mqttiumd_core::contract::effects::Effect::Continue { .. }))
-        {
+        if stepped.effects.iter().any(|(_, effect)| {
+            matches!(
+                effect,
+                mqttiumd_core::contract::effects::Effect::Continue { .. }
+            )
+        }) {
             attributed.addressed.push("Continue");
         }
     }
