@@ -13,6 +13,9 @@
       "guard_partition": {
         "effect_capacity": [
           "sufficient"
+        ],
+        "admission_limits": [
+          "ok"
         ]
       },
       "disposition": "TRANSITION",
@@ -44,6 +47,9 @@
       "guard_partition": {
         "effect_capacity": [
           "insufficient"
+        ],
+        "admission_limits": [
+          "ok"
         ]
       },
       "disposition": "DEFER",
@@ -63,6 +69,130 @@
       "mutations": [
         "MU-25"
       ]
+    },
+    {
+      "id": "inbound_qos2.absent.publish.limit_defer",
+      "machine": "inbound_qos2",
+      "state_class": "Absent",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "admission_limits": [
+          "temporary"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "Absent",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006",
+        "V3-007"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0061; DEM-006: the session is at its QoS 2 exchange bound while the owner is admitting or releasing one of them, or the exchange table or the payload bytes of the account are busy. The PUBLISH is handed back intact and waits for the resource, whatever the room of the effect box. An empty effect set."
+    },
+    {
+      "id": "inbound_qos2.absent.publish.limit_close",
+      "machine": "inbound_qos2",
+      "state_class": "Absent",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "effect_capacity": [
+          "sufficient"
+        ],
+        "admission_limits": [
+          "permanent"
+        ]
+      },
+      "disposition": "CLOSE",
+      "next_state_class": "Absent",
+      "required_effects": [
+        "CloseConnection"
+      ],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "V3-007",
+        "ADM-004",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0061; V3-007: the publication can never be admitted as presented (a limit of the topic, the payload or the targets, a payload larger than the whole account, or a session at its QoS 2 exchange bound whose every exchange awaits the client's PUBREL, which a wait would leave to the client to end). The connection is closed for CapacityExceeded; nothing is persisted or acknowledged."
+    },
+    {
+      "id": "inbound_qos2.absent.publish.limit_close_defer",
+      "machine": "inbound_qos2",
+      "state_class": "Absent",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "effect_capacity": [
+          "insufficient"
+        ],
+        "admission_limits": [
+          "permanent"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "Absent",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "DEM-006: the close of the connection takes a place of the box, which has none for now. The PUBLISH is handed back intact and its retry closes once a place is returned. An empty effect set."
     },
     {
       "id": "inbound_qos2.admission_pending.publish.replay_after_reconnect",

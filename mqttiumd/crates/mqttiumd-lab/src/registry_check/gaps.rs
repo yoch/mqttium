@@ -197,30 +197,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         depth: 0,
     },
     KnownGap {
-        rule: "inbound_qos2.absent.publish.admit",
-        kind: Kind::Disposition,
-        cause: Cause::AdmissionLimits,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.absent.publish.admit",
-        kind: Kind::NextState,
-        cause: Cause::AdmissionLimits,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.absent.publish.admit",
-        kind: Kind::RequiredEffectMissing,
-        cause: Cause::AdmissionLimits,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.absent.publish.defer",
-        kind: Kind::Disposition,
-        cause: Cause::AdmissionLimits,
-        depth: 0,
-    },
-    KnownGap {
         rule: "inbound_qos2.admission_pending.committed.authorize",
         kind: Kind::Disposition,
         cause: Cause::BystanderRoom,
