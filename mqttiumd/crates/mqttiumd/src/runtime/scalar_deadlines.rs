@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 pub(super) const WILL_DISCOVERY_THROTTLE: Duration = Duration::from_millis(100);
 /// How long after the last message-expiry sweep the next is asked.
 pub(super) const MESSAGE_EXPIRY_SWEEP: Duration = Duration::from_millis(100);
+// `maintenance_due` reads an empty control lane as one with room.
+const _: () = assert!(crate::writer::CONTROL_QUEUE > 0);
 
 /// A scalar obligation of the coordinator.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -220,12 +222,15 @@ impl Runtime<'_> {
     /// one is queued, or while the control lane has no room (its untried
     /// inputs make another pass at once).
     pub(super) fn maintenance_due(&self, now: Instant) -> Option<Instant> {
+        // An empty control lane has room and holds no maintenance: the
+        // lane is read only when it holds something.
         if !self.maintenance_needed
-            || self.control_room() == 0
-            || self
-                .control_inputs
-                .iter()
-                .any(|input| matches!(input, Input::MaintainReceipts))
+            || (!self.control_inputs.is_empty()
+                && (self.control_room() == 0
+                    || self
+                        .control_inputs
+                        .iter()
+                        .any(|input| matches!(input, Input::MaintainReceipts))))
         {
             return None;
         }
