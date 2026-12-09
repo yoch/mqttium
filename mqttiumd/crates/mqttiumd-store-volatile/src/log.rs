@@ -131,9 +131,12 @@ pub enum StorePoint {
     /// before it syncs that log and before any recovered outcome is
     /// exposed. An error: that sync fails.
     LogSync,
-    /// The ownership record of the temporary directory is written, before
-    /// its sync. An error: the write fails.
+    /// The ownership record of the temporary directory is written under its
+    /// staging name, before its sync. An error: the write fails.
     OwnerWritten,
+    /// The record was renamed from its staging name, before the directory
+    /// sync. An error: that sync fails.
+    OwnerRenamed,
     /// Before a directory sync the store owes before it writes a frame or
     /// takes a step that relies on an earlier rename (after a failed one),
     /// before an open replaces a log a checkpoint made stale, or before an
@@ -512,25 +515,47 @@ fn temp_dir_for(db_path: &Path) -> PathBuf {
 /// its exact content.
 const TEMP_OWNER: &str = "owner";
 const TEMP_MARKER: &[u8] = b"mqttiumd log store temporary directory\n";
+/// The name the record is written and synced under before it is renamed
+/// to `TEMP_OWNER`: a power loss can leave it torn, never the record.
+const TEMP_OWNER_STAGING: &str = "owner.staging";
 
 fn temp_dir_not_owned() -> OpenError {
     OpenError::WriterLock(std::io::Error::other("log_temporary_directory_not_owned"))
 }
 
-/// Writes the ownership record of `dir` and syncs it and the directory.
+/// Publishes the ownership record of `dir` atomically: written and synced
+/// under `TEMP_OWNER_STAGING` (truncated first, whatever an interrupted
+/// attempt left there), renamed to `TEMP_OWNER`, the directory synced. A
+/// power loss before the rename's directory sync leaves the record whole
+/// or absent, with at most a torn staging file beside it, which the next
+/// open publishes again (`own_temp_dir`): each step can be restarted.
 fn mark_temp_dir(points: &mut Points, dir: &Path) -> Result<(), OpenError> {
+    let staging = dir.join(TEMP_OWNER_STAGING);
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     opts.mode(0o600);
-    opts.open(dir.join(TEMP_OWNER))
+    opts.open(&staging)
         .and_then(|mut file| {
             file.write_all(TEMP_MARKER)
                 .and_then(|()| points.pass(StorePoint::OwnerWritten))
                 .and_then(|()| file.sync_all())
         })
+        .and_then(|()| std::fs::rename(&staging, dir.join(TEMP_OWNER)))
+        .and_then(|()| points.pass(StorePoint::OwnerRenamed))
         .and_then(|()| File::open(dir).and_then(|handle| handle.sync_all()))
         .map_err(OpenError::WriterLock)
+}
+
+/// Whether `bytes` is what an interrupted write of the record can leave
+/// under its staging name: at most its length, each byte the record's or
+/// zero (a power loss before the sync).
+fn torn_marker(bytes: &[u8]) -> bool {
+    bytes.len() <= TEMP_MARKER.len()
+        && bytes
+            .iter()
+            .zip(TEMP_MARKER)
+            .all(|(byte, marker)| byte == marker || *byte == 0)
 }
 
 /// Whether the directory `meta` describes is the effective user's own and
@@ -554,9 +579,12 @@ fn private_to_this_user(_meta: &std::fs::Metadata) -> bool {
 /// `path`: created and marked when missing, with mode `0o700` (the umask
 /// can only remove bits from it, so it is never more open than that);
 /// adopted when it is a directory private to the effective user
-/// (`private_to_this_user`) that holds the ownership record, or nothing
-/// but a part of it (a crash while it was written). Anything else at that
-/// name is someone else's, a directory another user made or may write to
+/// (`private_to_this_user`) that holds the ownership record; or, with
+/// nothing else in it, a prefix of the record (the earlier, non-atomic
+/// write), no record, and at most a staging file a crash left torn
+/// (`torn_marker`): the record is then published again. A staging file
+/// beside a whole record is removed. Anything else at that name is
+/// someone else's, a directory another user made or may write to
 /// included, empty or marked: the open is refused and nothing there is
 /// touched. A file is never deleted for its name alone: only files of a
 /// directory the store owns.
@@ -582,18 +610,31 @@ fn own_temp_dir(points: &mut Points, path: &Path) -> Result<PathBuf, OpenError> 
         Ok(_) => {}
     }
     let mut record = None;
+    let mut staging = None;
     let mut others = false;
     for entry in std::fs::read_dir(&dir).map_err(OpenError::WriterLock)? {
         let entry = entry.map_err(OpenError::WriterLock)?;
-        if entry.file_name() == TEMP_OWNER && entry.file_type().is_ok_and(|t| t.is_file()) {
+        let file = entry.file_type().is_ok_and(|t| t.is_file());
+        if entry.file_name() == TEMP_OWNER && file {
             record = Some(std::fs::read(entry.path()).map_err(OpenError::WriterLock)?);
+        } else if entry.file_name() == TEMP_OWNER_STAGING && file {
+            staging = Some(std::fs::read(entry.path()).map_err(OpenError::WriterLock)?);
         } else {
             others = true;
         }
     }
     match record {
-        Some(record) if record == TEMP_MARKER => Ok(dir),
-        ref record if !others && record.as_ref().is_none_or(|r| TEMP_MARKER.starts_with(r)) => {
+        Some(record) if record == TEMP_MARKER => {
+            if staging.is_some() {
+                let _ = remove_file(dir.join(TEMP_OWNER_STAGING));
+            }
+            Ok(dir)
+        }
+        ref record
+            if !others
+                && record.as_ref().is_none_or(|r| TEMP_MARKER.starts_with(r))
+                && staging.as_deref().is_none_or(torn_marker) =>
+        {
             mark_temp_dir(points, &dir)?;
             Ok(dir)
         }
