@@ -437,8 +437,7 @@ impl Owner {
     }
     /// Raises or lowers the drain barrier of the lifecycle, before a step
     /// (ADR 0069): the adapter raises it while a PUBLISH, SUBSCRIBE or
-    /// UNSUBSCRIBE it deferred, or a read of the Will inventory
-    /// (`Owner::will_discovery_owed`), may wait for the lifecycle to empty. Raised,
+    /// UNSUBSCRIBE it deferred may wait for the lifecycle to empty. Raised,
     /// nothing joins a live lifecycle: it drains, and the packet is
     /// admitted before a new operation, as with one operation at a time.
     pub fn set_lifecycle_barrier(&mut self, raised: bool) {

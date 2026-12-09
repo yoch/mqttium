@@ -191,30 +191,31 @@ fn two_detached_sessions_expire_in_order_at_their_instants() {
     });
 }
 
-/// Five sessions due at once: four are queued by a pass, the fifth by the
-/// pass that follows at once, with no wait between them.
+/// One session more than a pass queues, due at once: a pass queues
+/// `SESSION_EXPIRY_PER_TURN`, the last one the pass that follows at once,
+/// with no wait between them.
 #[test]
-fn five_simultaneous_expiries_take_two_passes_without_a_wait() {
+fn simultaneous_expiries_beyond_a_pass_take_two_passes_without_a_wait() {
     let clock = Arc::new(FakeClock::new(reading(START)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         let _uncapped = Uncapped::on();
-        let sessions: Vec<SessionId> = (0..5)
+        let sessions: Vec<SessionId> = (0..=SESSION_EXPIRY_PER_TURN)
             .map(|n| detached(runtime, format!("simultaneous-{n}").as_bytes(), 1))
             .collect();
         clock.set(reading(START + SECOND));
         let now = crate::mono::now();
         runtime.turn_at(now).unwrap();
         let first = sessions.iter().filter(|s| queued(runtime, **s)).count();
-        assert_eq!(first, SESSION_EXPIRY_PER_TURN, "a pass queues four");
+        assert_eq!(first, SESSION_EXPIRY_PER_TURN, "a pass queues its turn");
         assert_eq!(
             runtime.after_pass(true, true, now),
             PassEnd::Again(Runnable::ScanLeft),
-            "the fifth waits"
+            "the last waits"
         );
         runtime.turn_at(now).unwrap();
         assert!(
             sessions.iter().all(|s| queued(runtime, *s)),
-            "the next pass leaves the fifth"
+            "the next pass leaves the last"
         );
     });
 }
@@ -650,13 +651,13 @@ fn a_boot_timer_not_armed_at_the_earliest_deadline_leaves_it_to_the_tick() {
 
 /// Deadlines recovered at start-up and already passed, some before the
 /// anchor the recovery committed: the boot-time target is the reading
-/// itself, not an underflow, and the first passes queue them four at a
-/// time, with no wait between them.
+/// itself, not an underflow, and the first passes queue them
+/// `SESSION_EXPIRY_PER_TURN` at a time, with no wait between them.
 #[test]
 fn overdue_deadlines_recovered_at_start_up_are_queued_at_once() {
     let clock = Arc::new(FakeClock::new(reading(START)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
-        let sessions: Vec<SessionId> = (0..6)
+        let sessions: Vec<SessionId> = (0..SESSION_EXPIRY_PER_TURN + 2)
             .map(|n| detached(runtime, format!("recovered-{n}").as_bytes(), 1))
             .collect();
         let latest = sessions
