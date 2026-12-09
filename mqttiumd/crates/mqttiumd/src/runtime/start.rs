@@ -37,7 +37,17 @@ fn paths_collide_with_db(events: &std::path::Path, db: &std::path::Path) -> bool
         path_with_suffix(&db_norm, ".mlog.next"),
         path_with_suffix(&db_norm, ".writer-lock"),
     ];
-    db_paths.iter().any(|p| *p == ev || *p == ev_prev)
+    if db_paths.iter().any(|p| *p == ev || *p == ev_prev) {
+        return true;
+    }
+    // The temporary directory of the log store, and anything inside it:
+    // the store owns it, refuses to open when it holds other files, and
+    // removes the files there named like its temporaries.
+    let temp_dir = path_with_suffix(&db_norm, ".mqttiumd-tmp");
+    events
+        .ancestors()
+        .filter(|a| !a.as_os_str().is_empty())
+        .any(|a| normalize_path_for_collision(a) == temp_dir)
 }
 
 pub fn run(config: Config) -> Result<(), Failure> {
