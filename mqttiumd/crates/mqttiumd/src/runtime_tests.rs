@@ -8942,16 +8942,29 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
                 && r.closing_inputs.is_empty()
                 && r.lifecycle_inflight.is_empty()
         });
-        // An exclusive open holds the lifecycle: the destructive clean
-        // start of the session that will expire (an open of another
-        // client would let the expiry join it, ADR 0069).
+        // A detached session of another client, whose destructive clean
+        // start is an exclusive open: it holds the lifecycle alone (a
+        // non-exclusive open would let the expiry join it, ADR 0069), and
+        // leaves the session that will expire to its expiry.
+        let (third, mut third_client) = peer(runtime);
+        runtime
+            .connect(third, connect_packet(b"lane-other"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        read_frame(&mut third_client);
+        runtime.close(third, "test_lost").unwrap();
+        until(runtime, |r| {
+            !r.owner.session_status().lifecycle_pending
+                && r.closing_inputs.is_empty()
+                && r.lifecycle_inflight.is_empty()
+        });
         let (opening, _other) = peer(runtime);
         runtime
             .connect(
                 opening,
                 codec::Connect {
                     clean_start: true,
-                    ..connect_packet(b"lane-finite")
+                    ..connect_packet(b"lane-other")
                 },
             )
             .unwrap();
@@ -8985,7 +8998,11 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
             "blocked_expiry_escaped_its_reserved_lane"
         );
         relay_control_reply(runtime, held);
+        // Only its expiry retires the session: the held open was of
+        // another client, whose session it replaced.
         until(runtime, |r| !r.sessions.values().any(|s| s.id == session));
+        assert!(runtime.sessions.contains_key(b"lane-other".as_slice()));
+        assert!(runtime.expiry_inputs.is_empty());
     });
 }
 
