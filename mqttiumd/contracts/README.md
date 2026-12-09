@@ -26,6 +26,7 @@ or a reception stays bound to the digest it names.
 | 7 December 2026 | The requirement register regenerated: records 0013, 0055 and 0071 as amended since, record 0072 added | `77cfd7acbd28aa2c50833855d50b4f82e41c2fedd14f4824e813170cfd727345` | `39dd25b8ab33794491c16ac5277f5dec754bbb46f12d52bf04b5ec503c2afb25` |
 | 7 December 2026 | The requirement register regenerated: record 0044 as amended (the coordinator without delivery shards makes no periodic pass) | `39dd25b8ab33794491c16ac5277f5dec754bbb46f12d52bf04b5ec503c2afb25` | `42f1725367d157bfc157c42ea95a16245fececdfe7dd6cf28f9ed9787163ea96` |
 | 8 December 2026 | Record 0077: the product-event schema admits `single_owner` in `ready` and the command kind `Resolve`, and the closed readiness record carries no second cap; the requirement register regenerated with record 0077 | `42f1725367d157bfc157c42ea95a16245fececdfe7dd6cf28f9ed9787163ea96` | `a3f397978a4d1312ea2ff7c9f4c2ae99a1b772281bb46272b2c189b89f5ef7a7` |
+| 9 December 2026 | Record 0071 amended (a Will refused for a capacity is read again as soon as the owner observes that capacity released); the requirement register regenerated | `a3f397978a4d1312ea2ff7c9f4c2ae99a1b772281bb46272b2c189b89f5ef7a7` | `49f7f01f79f058a70b384bb8475616e39d7aba4ef001e868ade45ddd5061b9f3` |
 
 Earlier digests are named by the reports and journals of the receptions that
 used them (`docs/reports/`, `docs/reception/`).
