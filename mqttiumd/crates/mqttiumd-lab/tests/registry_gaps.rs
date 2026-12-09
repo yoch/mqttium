@@ -180,13 +180,15 @@ fn correlation() {
     assert!(contradiction(&step(&mut world, probe)));
 }
 
-/// `admission_pending.committed.authorize` requires EmitPubrec and goes to
-/// AwaitPubrel; `.committed.defer` says a full box defers.
+/// The PUBREC of a commit behind an earlier unanswered PUBLISH is held,
+/// with nothing emitted and no box slot needed (`.committed.hold`).
 #[test]
 fn held_answer() {
     let mut world = at(S0, &[publish(1), publish(2)]);
     world.fill(PROFILES[S0].box_slots);
-    let stepped = step(&mut world, result(1, OutcomeChoice::Committed));
+    let probe = result(1, OutcomeChoice::Committed);
+    expect_row(&world, probe, "admission_pending.committed.hold", "TRANSITION");
+    let stepped = step(&mut world, probe);
     assert!(applied(&stepped));
     assert!(kinds(&stepped).is_empty());
     assert_eq!(
@@ -198,7 +200,8 @@ fn held_answer() {
     );
 }
 
-/// `await_pubrel.publish.replay` requires EmitPubrec.
+/// The PUBREC sent again behind an earlier unanswered PUBLISH is held
+/// likewise (`.await_pubrel.publish.replay_held`, to AnswerHeldResent).
 #[test]
 fn held_resend() {
     let mut world = at(
@@ -206,7 +209,10 @@ fn held_resend() {
         &[publish(1), publish(2), result(0, OutcomeChoice::Committed)],
     );
     assert_eq!(stored(&world, 1), Some(RawExchangeState::AwaitPubrel));
-    let stepped = step(&mut world, publish(1));
+    world.fill(PROFILES[S0].box_slots);
+    let probe = publish(1);
+    expect_row(&world, probe, "await_pubrel.publish.replay_held", "TRANSITION");
+    let stepped = step(&mut world, probe);
     assert!(applied(&stepped));
     assert!(kinds(&stepped).is_empty());
     assert_eq!(
