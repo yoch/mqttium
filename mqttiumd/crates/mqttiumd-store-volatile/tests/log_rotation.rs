@@ -136,6 +136,10 @@ struct Script {
     /// `(point, path)`: replaces the file named `path` by a copy of it, a
     /// file of its own, when `point` passes.
     replace_at: Vec<(StorePoint, PathBuf)>,
+    /// `(point, path)`: replaces the segment named `path` by a file of its
+    /// own whose header has another secret of its footers (a log someone
+    /// else made), when `point` passes.
+    forge_at: Vec<(StorePoint, PathBuf)>,
     /// `(point, path)`: when `point` passes, replaces every checkpoint
     /// image in the temporary directory of the store at `path` by a file of
     /// someone else's, a copy of the checkpoint at `path` as it is then;
@@ -180,6 +184,12 @@ fn hook(script: &Arc<Mutex<Script>>) -> StoreHook {
             let copy = suffixed(path, ".replacement");
             std::fs::copy(path, &copy).expect("copy at a point");
             std::fs::rename(&copy, path).expect("replace at a point");
+        }
+        for (_, path) in s.forge_at.iter().filter(|(p, _)| *p == point) {
+            let forged = suffixed(path, ".forged");
+            std::fs::copy(path, &forged).expect("copy at a point");
+            rewrite_header(&forged, |header| header[24] ^= 0xff);
+            std::fs::rename(&forged, path).expect("forge at a point");
         }
         let swaps: Vec<PathBuf> = s
             .swap_images_at
@@ -1134,6 +1144,128 @@ fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
         expected,
     }
     .recovers("a promotion whose name was replaced");
+}
+
+/// Recovery hands over `.mlog.next` by its synced descriptor: a file put at
+/// `.mlog.next` before the promotion's rename, or at `.mlog` just after
+/// it, is not what recovery replayed and synced. The open either refuses,
+/// or every write it acknowledges afterwards is in the file `.mlog` names
+/// and a reopen gives it back; a refused open leaves a set the next open
+/// recovers.
+#[test]
+fn recovery_promotes_the_segment_it_replayed_and_appends_only_to_it() {
+    for (point, replaced) in [
+        (StorePoint::RecoveryPromoting, ".mlog.next"),
+        (StorePoint::RecoveryPromoted, ".mlog"),
+    ] {
+        let crashed = crash_at(StorePoint::Promoting, |_| Vec::new());
+        let script = Arc::new(Mutex::new(Script {
+            replace_at: vec![(point, suffixed(&crashed.path, replaced))],
+            ..Script::default()
+        }));
+        match open_scripted(&crashed.path, &script) {
+            Ok(mut store) => {
+                script.lock().unwrap().replace_at.clear();
+                store
+                    .admin(AdminCommand::CreateSession {
+                        client_id: b"after-promotion".to_vec(),
+                    })
+                    .expect("acknowledged");
+                let after = store.snapshot().unwrap();
+                drop(store);
+                let again = crashed
+                    .open()
+                    .unwrap_or_else(|e| panic!("{point:?}: {e:?}"));
+                assert_eq!(
+                    again.snapshot().unwrap(),
+                    after,
+                    "{point:?}: a write acknowledged after recovery is lost"
+                );
+            }
+            Err(None) => panic!("{point:?}: no crash scripted"),
+            Err(Some(_)) => crashed.recovers(&format!("refused at {point:?}")),
+        }
+    }
+}
+
+/// A fresh log is handed over by its synced descriptor, never reopened by
+/// name: a log someone else put at `.mlog` just after its rename (another
+/// secret of its footers) does not receive the store's frames. The open
+/// refuses, or every write it acknowledges is given back by a reopen.
+#[test]
+fn a_fresh_log_replaced_after_its_rename_takes_no_frame() {
+    let dir = temp_dir("fresh-swap");
+    let path = dir.join("store.sqlite");
+    let script = Arc::new(Mutex::new(Script {
+        forge_at: vec![(StorePoint::FreshLogRenamed, suffixed(&path, ".mlog"))],
+        ..Script::default()
+    }));
+    let opened = catch_unwind(AssertUnwindSafe(|| {
+        LogStore::open_or_create_with_store_hook(
+            &path,
+            StoreIncarnation::new(9),
+            limits(),
+            None,
+            false,
+            hook(&script),
+        )
+    }))
+    .expect("no crash scripted");
+    if let Ok(mut store) = opened {
+        script.lock().unwrap().forge_at.clear();
+        store
+            .admin(AdminCommand::CreateSession {
+                client_id: b"first".to_vec(),
+            })
+            .expect("acknowledged");
+        let after = store.snapshot().unwrap();
+        drop(store);
+        let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+            .unwrap_or_else(|e| panic!("the reopen: {e:?}"));
+        assert_eq!(
+            again.snapshot().unwrap(),
+            after,
+            "an acknowledged write is lost"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The identity of a synced image is what the checks around its rename
+/// compare: a failed read of it is not the absence of identities on a
+/// platform without them, and proves nothing. The installation stops: the
+/// checkpoint is not replaced, nothing is promoted, both segments are kept,
+/// and a reopen recovers every acknowledged write.
+#[test]
+fn a_failed_identity_read_of_the_image_stops_its_installation() {
+    let script = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![StorePoint::ImageIdentifying],
+        broken: true,
+        ..Script::default()
+    }));
+    let mut run = Run::new("image-identity", &script);
+    let checkpoint = identity(&run.path);
+    run.step_until_reached(|_| {
+        script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&StorePoint::ImageIdentifying)
+    });
+    assert_eq!(identity(&run.path), checkpoint, "the image is installed");
+    assert!(run.next().exists(), "`.mlog.next` is promoted");
+    assert_eq!(header_of(&run.wal()).0, FLAGS_SEALED);
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a failed identity read of the image");
 }
 
 /// The log no longer named by `.mlog` when a rotation starts: the file
@@ -2148,6 +2280,123 @@ fn images_the_previous_binary_left_beside_the_database_are_removed_and_nothing_e
     );
     assert_eq!(std::fs::read(&target).unwrap(), image);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An operator's standalone SQLite backup may be named exactly as an image
+/// the previous binary left beside the database: a regular file of the
+/// same user, with the SQLite header, and no name of a store derived from
+/// it. It is not the store's to remove, nor is a `-journal` beside it,
+/// whatever that holds: opening the store keeps both, byte for byte.
+#[test]
+fn a_standalone_backup_named_like_an_earlier_image_and_its_journal_survive_an_open() {
+    let dir = temp_dir("backup");
+    let path = dir.join("store.sqlite");
+    let mut store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
+    store
+        .admin(AdminCommand::CreateSession {
+            client_id: b"backed-up".to_vec(),
+        })
+        .unwrap();
+    store.compact().unwrap();
+    drop(store);
+    let backup = std::fs::read(&path).unwrap();
+    assert!(backup.starts_with(b"SQLite format 3\0"));
+    let named = suffixed(&path, ".snapshot.41.7.tmp");
+    let journal = suffixed(&named, "-journal");
+    std::fs::write(&named, &backup).unwrap();
+    std::fs::write(&journal, b"the operator's own bytes").unwrap();
+    for require_existing in [true, false] {
+        let store = LogStore::open_or_create(
+            &path,
+            StoreIncarnation::new(9),
+            limits(),
+            None,
+            require_existing,
+        )
+        .expect("the store opens");
+        drop(store);
+        assert_eq!(
+            std::fs::read(&named).ok().as_ref(),
+            Some(&backup),
+            "the backup is kept"
+        );
+        assert_eq!(
+            std::fs::read(&journal).ok().as_deref(),
+            Some(&b"the operator's own bytes"[..]),
+            "the journal beside it is kept"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open stopped while it writes the ownership record of the temporary
+/// directory, before its sync, and the power lost: what was written may
+/// read back as zeros of its full length. The database and the log are
+/// intact, and the next open recovers, for a new store and for one opened
+/// before the directory existed.
+#[test]
+fn a_second_open_after_an_interrupted_ownership_record_recovers() {
+    for existing in [false, true] {
+        let dir = temp_dir("owner-torn");
+        let path = dir.join("store.sqlite");
+        let temps = suffixed(&path, ".mqttiumd-tmp");
+        let expected = existing.then(|| {
+            let mut store =
+                LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+                    .unwrap();
+            store
+                .admin(AdminCommand::CreateSession {
+                    client_id: b"before".to_vec(),
+                })
+                .unwrap();
+            let state = store.snapshot().unwrap();
+            drop(store);
+            std::fs::remove_dir_all(&temps).unwrap();
+            state
+        });
+        let script = Arc::new(Mutex::new(Script {
+            crash_at: Some((StorePoint::OwnerWritten, 0)),
+            ..Script::default()
+        }));
+        let crashed = catch_unwind(AssertUnwindSafe(|| {
+            LogStore::open_or_create_with_store_hook(
+                &path,
+                StoreIncarnation::new(9),
+                limits(),
+                None,
+                false,
+                hook(&script),
+            )
+        }));
+        assert!(
+            matches!(&crashed, Err(payload) if is_crash(payload.as_ref())),
+            "existing {existing}: the open stops in the record's write"
+        );
+        drop(crashed);
+        // The power is lost before the sync: the bytes written read back as
+        // zeros.
+        for entry in std::fs::read_dir(&temps).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                let len = entry.metadata().unwrap().len();
+                std::fs::write(entry.path(), vec![0u8; usize::try_from(len).unwrap()]).unwrap();
+            }
+        }
+        let mut store =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+                .unwrap_or_else(|e| panic!("existing {existing}: the second open: {e:?}"));
+        if let Some(expected) = expected {
+            assert_eq!(store.snapshot().unwrap(), expected);
+        }
+        store
+            .admin(AdminCommand::CreateSession {
+                client_id: b"after".to_vec(),
+            })
+            .expect("a write after the second open");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// One flipped bit of the flags of a header this binary wrote is damage,
