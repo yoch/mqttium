@@ -11405,6 +11405,8 @@ mod idle_shrink_wake;
 mod immediate_reply;
 #[path = "runtime_tests/inflight_release.rs"]
 mod inflight_release;
+#[path = "runtime_tests/log_checkpoint_stall.rs"]
+mod log_checkpoint_stall;
 #[path = "runtime_tests/message_clock_retry.rs"]
 mod message_clock_retry;
 #[path = "runtime_tests/open_resolution.rs"]

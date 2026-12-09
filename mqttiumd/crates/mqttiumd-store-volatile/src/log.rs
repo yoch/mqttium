@@ -1629,6 +1629,16 @@ impl LogStore {
         Some(self.left_beside.len())
     }
 
+    /// Whether the worker of the checkpoint image is running and has not
+    /// finished. A look, never a wait.
+    #[must_use]
+    pub fn image_in_progress(&self) -> bool {
+        matches!(
+            self.rotation.as_ref().map(|r| &r.checkpoint),
+            Some(Checkpoint::Writing { worker, .. }) if !worker.is_finished()
+        )
+    }
+
     /// The cause of a write answered unknown before its frame was written.
     fn unwritten_cause(&self) -> UnknownCause {
         if self.stalled {
