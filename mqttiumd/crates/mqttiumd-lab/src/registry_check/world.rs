@@ -127,6 +127,16 @@ pub enum Action {
     Pubrel {
         pid: u16,
     },
+    /// A PUBREL stepped with the effect box full: the history that reaches
+    /// a requested release (record 0074).
+    PubrelShort {
+        pid: u16,
+    },
+    /// The adapter asks for the wake of the deferred releases
+    /// (`Input::MaintainReceipts`), as it does only while one is owed.
+    Wake,
+    /// The outstanding release continuation is stepped.
+    Continue,
     Result {
         op: usize,
         effect: EffectChoice,
@@ -148,6 +158,9 @@ impl fmt::Display for Action {
             Self::Publish { pid, big: false } => write!(f, "PUBLISH({pid})"),
             Self::Publish { pid, big: true } => write!(f, "PUBLISH({pid}, oversized)"),
             Self::Pubrel { pid } => write!(f, "PUBREL({pid})"),
+            Self::PubrelShort { pid } => write!(f, "PUBREL({pid}), the box full"),
+            Self::Wake => write!(f, "MaintainReceipts (release wake)"),
+            Self::Continue => write!(f, "Continue(release continuation)"),
             Self::Result {
                 op,
                 effect,
@@ -382,7 +395,7 @@ impl World {
                     },
                 })
             }
-            Action::Pubrel { pid: raw } => Some(Input::Packet {
+            Action::Pubrel { pid: raw } | Action::PubrelShort { pid: raw } => Some(Input::Packet {
                 connection: shadow.conn?,
                 ingress_order: self.order,
                 packet: InboundPacket::Pubrel {
@@ -443,6 +456,11 @@ impl World {
                     reply: StoreReply::Outcome(outcome),
                 })
             }
+            Action::Wake => Some(Input::MaintainReceipts),
+            Action::Continue => Some(Input::Continue {
+                continuation: shadow.continuation?,
+                budget: WorkUnits::new(65536),
+            }),
             Action::Deadline { op } => Some(Input::Deadline {
                 token: shadow.ops.get(op)?.deadline?,
                 now: LogicalTime::new(100),
@@ -457,8 +475,14 @@ impl World {
     /// Applies `action`; the ingress order moves on for a packet.
     pub fn act(&mut self, action: &Action) -> Option<Stepped> {
         let input = self.input(action)?;
+        if let Action::PubrelShort { .. } = action {
+            let free = self.owner.outbox().free_slots();
+            self.fill(free);
+        }
         match action {
-            Action::Publish { .. } | Action::Pubrel { .. } => self.order += 1,
+            Action::Publish { .. } | Action::Pubrel { .. } | Action::PubrelShort { .. } => {
+                self.order += 1;
+            }
             Action::Reconnect => self.order = 1,
             _ => {}
         }
@@ -520,6 +544,14 @@ impl World {
             },
             Input::ConnectionClosed { connection } => Input::ConnectionClosed {
                 connection: *connection,
+            },
+            Input::MaintainReceipts => Input::MaintainReceipts,
+            Input::Continue {
+                continuation,
+                budget,
+            } => Input::Continue {
+                continuation: *continuation,
+                budget: *budget,
             },
             Input::Recovery { .. } => return None,
             _ => return None,

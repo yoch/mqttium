@@ -22,6 +22,27 @@ fn registry() -> Registry {
 
 /// A readable summary of a report.
 fn summary(registry: &Registry, report: &Report) -> String {
+    let mut out = machine_summary(registry, report);
+    if let Some(companion) = registry.companion.as_deref() {
+        out.push_str(&format!("machine {}:\n", companion.machine));
+        out.push_str(&machine_summary(companion, report));
+    }
+    out.push_str(&format!("findings ({}):\n", report.groups.len()));
+    for ((rule, kind, cause), group) in &report.groups {
+        out.push_str(&format!("- {rule} / {kind} / {cause:?} x{}\n", group.count));
+        for (variant, (count, example)) in &group.variants {
+            out.push_str(&format!(
+                "  * x{count} {variant}\n    at {}\n    {}\n",
+                example.point,
+                example.reproducer().replace('\n', "\n    ")
+            ));
+        }
+    }
+    out
+}
+
+/// The coverage of one machine's guard points.
+fn machine_summary(registry: &Registry, report: &Report) -> String {
     let points = registry.points().expect("structurally complete");
     let unreachable = points
         .iter()
@@ -95,17 +116,6 @@ fn summary(registry: &Registry, report: &Report) -> String {
     out.push_str(&format!("never reached ({}):\n", never.len()));
     for (why, line) in never {
         out.push_str(&format!("  [{why}] {line}\n"));
-    }
-    out.push_str(&format!("findings ({}):\n", report.groups.len()));
-    for ((rule, kind, cause), group) in &report.groups {
-        out.push_str(&format!("- {rule} / {kind} / {cause:?} x{}\n", group.count));
-        for (variant, (count, example)) in &group.variants {
-            out.push_str(&format!(
-                "  * x{count} {variant}\n    at {}\n    {}\n",
-                example.point,
-                example.reproducer().replace('\n', "\n    ")
-            ));
-        }
     }
     out
 }
@@ -316,5 +326,73 @@ fn the_gate_refuses_a_planted_required_effect() {
         !KNOWN_GAPS
             .iter()
             .any(|gap| gap.rule == ROW && gap.kind == Kind::RequiredEffectMissing)
+    );
+}
+
+#[test]
+fn the_requested_release_and_its_continuation_are_checked_on_both_sides_of_their_capacity() {
+    // Record 0074 joins the checked perimeter: the PUBREL consumed into a
+    // requested release, the wake asked, and the attempt of the shared
+    // continuation, each stepped with room and one place short of it.
+    use mqttiumd_lab::registry_check::explore::{Report, explore};
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    let registry = registry();
+    let mut report = Report::default();
+    explore(&registry, PROFILES[0], DEPTH, &mut report);
+    let exercised: BTreeSet<&str> = report
+        .coverage
+        .values()
+        .map(|coverage| coverage.rule.as_str())
+        .collect();
+    for rule in [
+        "inbound_qos2.await_pubrel.pubrel.release",
+        "inbound_qos2.await_pubrel.pubrel.request",
+        "inbound_qos2.answer_held_resent.pubrel.release",
+        "inbound_qos2.answer_held_resent.pubrel.request",
+        "inbound_qos2.release_requested.pubrel.repeat",
+        "inbound_qos2.release_requested.publish.close",
+        "inbound_qos2.release_requested.publish.defer",
+        "inbound_qos2.release_requested.wake.submit",
+        "inbound_qos2.release_requested.wake.defer",
+        "release_continuation.idle.asked.draw",
+        "release_continuation.idle.asked.draw_defer",
+        "release_continuation.outstanding.continuation.requested",
+        "release_continuation.outstanding.continuation.defer",
+    ] {
+        assert!(exercised.contains(rule), "{rule} is never stepped");
+    }
+    assert!(report.groups.is_empty(), "{:?}", report.keys());
+}
+
+#[test]
+fn the_checker_reports_a_pubrel_short_of_capacity_handed_back() {
+    // The row record 0074 replaced, planted back in a copy of the registry
+    // held in memory: a PUBREL short of room handed back with nothing
+    // changed. The owner consumes it into a requested release: the
+    // checker must report the row.
+    use mqttiumd_lab::registry_check::explore::{Report, explore};
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    const ROW: &str = "inbound_qos2.await_pubrel.pubrel.request";
+    let mut planted = registry();
+    let rule = planted
+        .rules
+        .iter_mut()
+        .find(|rule| rule.id == ROW)
+        .expect("the row");
+    rule.disposition = "DEFER".into();
+    rule.next_state_class = "AwaitPubrel".into();
+    let mut report = Report::default();
+    explore(&planted, PROFILES[0], 3, &mut report);
+    let (_, group) = report
+        .groups
+        .iter()
+        .find(|((rule, kind, _), _)| rule == ROW && *kind == Kind::Disposition)
+        .expect("the planted deferral is reported");
+    println!("{}\n{}", group.example.detail, group.example.reproducer());
+    assert!(
+        group
+            .example
+            .detail
+            .starts_with("row says DEFER, the owner did Applied")
     );
 }
