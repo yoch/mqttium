@@ -9,7 +9,6 @@ use super::*;
 /// answer. The coordinator's budget of five seconds bounds the stop, which
 /// is reported incomplete (`writer_deadline`, outcome unknown), never
 /// `stopped`; the store stays leased until the worker ends.
-#[cfg(feature = "test-hooks")]
 #[test]
 fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
     let directory = Directory::new();
