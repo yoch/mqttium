@@ -4083,9 +4083,9 @@ impl Runtime<'_> {
     /// Begins the retirement of a connection under the facts of the first
     /// decision to close it (`code` when there was none). Every receipt its
     /// transport published is read first, to the lane's end. While a
-    /// tracked frame of the connection remains, or for TLS, the transport
-    /// must finish before the close: its last receipts then follow, and
-    /// the close fails only what none of them answered.
+    /// tracked frame of the connection remains, of any kind, or for TLS,
+    /// the transport must finish before the close: its last receipts then
+    /// follow, and the close fails only what none of them answered.
     fn close(
         &mut self,
         generation: ConnectionGeneration,
@@ -4163,16 +4163,16 @@ impl Runtime<'_> {
         self.begin_closing_flush(generation, code)
     }
 
-    /// Whether a publication of `generation`, of any QoS, waits for its
-    /// receipt: its outcome is the message's, which a close must not
-    /// decide in place of the transport. Another frame (an acknowledgement,
-    /// a CONNACK, a PINGRESP) a close fails without waiting, as before:
-    /// Failed says that its write is not known to have completed.
+    /// Whether a tracked frame of `generation`, of any kind, waits for its
+    /// receipt: a publication, whose outcome is the message's, a PUBREL, an
+    /// acknowledgement, a CONNACK. Its receipt may still be in the
+    /// transport's hands when the close begins (written, not yet
+    /// published): the close waits for the transport to finish rather than
+    /// fail a frame the peer may have received.
     fn frames_of(&self, generation: ConnectionGeneration) -> bool {
-        self.frames.values().any(|frame| {
-            frame.connection.generation == generation
-                && matches!(frame.kind, FrameKind::Publish | FrameKind::Publish0)
-        })
+        self.frames
+            .values()
+            .any(|frame| frame.connection.generation == generation)
     }
 
     /// Whether a frame result of `generation` waits in the terminal lane.
