@@ -44,8 +44,8 @@ and, the rule chosen for progress (below):
   pending Will (`BarrierOnWillConnect`), nothing joins a live lifecycle:
   it drains (the drain barrier);
 - while a CONNECT waits for its own pending Will, the read of the Will
-  inventory is asked for as soon as an answer empties the lifecycle
-  (`PromptWillRead`), before the next pass can refill it;
+  inventory starts as soon as an answer empties the lifecycle, before
+  any operation joins it again (`PromptWillRead`);
 - operations other than opens take at most `MaxConcurrent - OpenReserve`
   places (`OpenReserve`, the places reserved for opens).
 
@@ -62,7 +62,7 @@ the Will's publication, not a client.
 | - | - | - |
 | `BarrierOnRoute` | `Runtime::route_admission_deferred`, passed to `Owner::set_lifecycle_barrier` before each lifecycle step | yes |
 | `BarrierOnWillConnect` | `Runtime::will_connect_waits` (a CONNECT in `will_connects` whose Will check answered pending), passed to `Owner::set_lifecycle_barrier` with the above | yes |
-| `PromptWillRead` | `Runtime::ask_will_read_for_connect`, after a lifecycle answer applied | yes |
+| `PromptWillRead` | `Owner::set_will_read_first` (set with the barrier): no operation joins the idle lifecycle while the owed read could start; `Runtime::ask_will_read_for_connect` asks for it after the answer that emptied the lifecycle | yes |
 | `OpenReserve` | `LIFECYCLE_OPEN_RESERVE` (4 of 16) in `Owner::lifecycle_joins` | yes |
 | `ExpiryPerPass` | `SESSION_EXPIRY_PER_TURN` (16) | yes |
 | `BarrierOnOpen` | none: a waiting open raising the barrier, explored and not kept | no |
@@ -137,7 +137,7 @@ no flight live.
 | `progress-batched-reserve-without-barrier` | reserve only, both | `PublicationServedWithin` violated | the reserve leaves the lifecycle refilled: the PUBLISH starves | `lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle` |
 | `progress-batched-will-starved` | batched, no rule, a reconnect waiting for its pending Will | `WillDiscoveredWithin` violated | as the PUBLISH: the lifecycle never empties, the read and the reconnect wait for the whole expiry | `a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends` (runtime) |
 | `progress-batched-rule-without-will-connect` | the rule as first shipped: route barrier and reserve only | `WillDiscoveredWithin` violated | the same: no deferred packet, no barrier | the same runtime test (fails on that code) |
-| `progress-batched-will-barrier-without-prompt` | the barrier for the waiting CONNECT, the read asked by the poll only | `WillDiscoveredWithin` violated | the lifecycle empties after an answer and the next pass refills it (an idle lifecycle admits anything) before the poll comes | the same runtime test (fails without `Runtime::ask_will_read_for_connect`) |
+| `progress-batched-will-barrier-without-prompt` | the barrier for the waiting CONNECT, the read asked by the poll only | `WillDiscoveredWithin` violated | the lifecycle empties after an answer and the next pass refills it (an idle lifecycle admits anything) before the poll comes | the same runtime test (fails without `Owner::set_will_read_first` and the ask) |
 | `progress-batched-will-prompt-without-barrier` | the prompt read without the barrier | `WillDiscoveredWithin` violated | the lifecycle never empties | the same runtime test (fails without `Runtime::will_connect_waits` in the barrier) |
 | `progress-batched-rule` | the shipped rule (`BarrierOnRoute`, `BarrierOnWillConnect`, `PromptWillRead`, reserve 1), open, PUBLISH, an owed Will read and no reconnect, `Bound = 1` | pass, with every safety invariant | | the tests above |
 | `progress-batched-rule-will-connect` | the shipped rule, open, PUBLISH, owed Will read and a reconnect waiting for it, `Bound = 2` | pass, with every safety invariant | | the tests above |
@@ -221,5 +221,5 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `WillOwed` | an end stores a pending Will: `Owner::will_discovery_owed` | see the sidecar's `replays` |
 | `ReconnectArrives` | a CONNECT whose Will check answers pending waits in the runtime's `will_connects` (`Runtime::will_connect_waits`) | see the sidecar's `replays` |
 | `WillPoll` | `Runtime::discover_work_at` queues the read when `Owner::will_discovery_startable` | see the sidecar's `replays` |
-| `ProgressApply` | `Owner::apply_session`, then the deferred packets retried first, and the read asked when a CONNECT waits for its Will (`Runtime::ask_will_read_for_connect`) | see the sidecar's `replays` |
+| `ProgressApply` | `Owner::apply_session`, then the deferred packets retried first, and, when a CONNECT waits for its Will, the read started before any operation joins the emptied lifecycle (`Owner::set_will_read_first`, `Runtime::ask_will_read_for_connect`) | see the sidecar's `replays` |
 | `ProgressDone` | quiescence | see the sidecar's `replays` |

@@ -1255,6 +1255,9 @@ struct Runtime<'a> {
     session_revisions: FlatMap<SessionId, Revision>,
     session_requests: BTreeMap<u64, PendingSession>,
     will_connects: BTreeMap<ConnectionGeneration, PendingWillConnect>,
+    /// The CONNECTs of `will_connects` whose last Will check answered that
+    /// their client's Will is still stored (`will_connect_waits`).
+    will_pending_connects: BTreeSet<ConnectionGeneration>,
     will_reads: Option<EffectId>,
     last_will_deferred: Option<(OperationId, mqttiumd_core::owner::WillDeferredReason)>,
     next_session_request: u64,
@@ -4050,6 +4053,7 @@ impl Runtime<'_> {
                 .or_else(crate::events::monotonic_ns);
             self.session_cardinality_dirty = true;
             self.will_connects.remove(&generation);
+            self.will_pending_connects.remove(&generation);
             #[cfg(feature = "test-hooks")]
             if let Some(session) = peer.session
                 && self
@@ -5011,8 +5015,10 @@ impl Runtime<'_> {
                 if answer_effect.is_some() || Self::may_persist_lifecycle(input) {
                     self.owner
                         .set_persist_room(self.persist_room(answer_effect));
+                    let will_connect = self.will_connect_waits();
                     self.owner
-                        .set_lifecycle_barrier(self.route_admission_deferred());
+                        .set_lifecycle_barrier(self.route_admission_deferred() || will_connect);
+                    self.owner.set_will_read_first(will_connect);
                 }
                 // A page of stored work, whose permit returns at its
                 // disposition (K = 0).
@@ -5829,6 +5835,9 @@ impl Runtime<'_> {
                 }
                 if applied && let Some(operation) = lifecycle_result {
                     self.lifecycle_result_applied(operation, lifecycle_settled, control_refusal)?;
+                    if self.will_connect_waits() {
+                        self.ask_will_read_for_connect();
+                    }
                 }
                 // Only a transition the owner applied moves the Wills on.
                 if will_progress && applied && !absorbed {
@@ -6785,6 +6794,11 @@ impl Runtime<'_> {
                         return Err(Failure::plain("will_barrier_correlation"));
                     }
                     waiting.awaiting = false;
+                    if pending {
+                        self.will_pending_connects.insert(connection);
+                    } else {
+                        self.will_pending_connects.remove(&connection);
+                    }
                     if pending || earlier_open || attached {
                         if !waiting.reported_pending {
                             self.events
@@ -7415,6 +7429,40 @@ impl Runtime<'_> {
     /// throttle's instant due again.
     fn will_discovery_startable(&self) -> bool {
         self.owner.will_discovery_startable()
+    }
+    /// Whether a CONNECT waits for its own Will, still stored: the store
+    /// refuses its open until the Will is published, which needs a read of
+    /// the Will inventory, which needs an empty lifecycle. The drain
+    /// barrier is raised meanwhile (ADR 0069): a continuous lifecycle
+    /// would otherwise hold the CONNECT until its deadline.
+    fn will_connect_waits(&self) -> bool {
+        #[cfg(test)]
+        assert!(
+            self.will_pending_connects
+                .iter()
+                .all(|connection| self.will_connects.contains_key(connection)),
+            "will_pending_connects_out_of_step"
+        );
+        !self.will_pending_connects.is_empty()
+    }
+    /// While a CONNECT waits for its Will, an answer that empties the
+    /// lifecycle asks for the read of the Will inventory at once, without
+    /// the poll's throttle (`discover_work_at`); the owner admits no
+    /// operation to the idle lifecycle until the read has started
+    /// (`Owner::set_will_read_first`).
+    #[cold]
+    #[inline(never)]
+    fn ask_will_read_for_connect(&mut self) {
+        if self.will_discovery_startable()
+            && self.control_room() != 0
+            && !self
+                .control_inputs
+                .iter()
+                .chain(self.inputs.all())
+                .any(|input| matches!(input, Input::DiscoverWills))
+        {
+            self.control_inputs.push_back(Input::DiscoverWills);
+        }
     }
     fn discover_work_at(&mut self, now: Instant) {
         // A read of the Will inventory is asked for only while one is owed

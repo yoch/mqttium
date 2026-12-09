@@ -1391,6 +1391,10 @@ pub struct Owner {
     /// The drain barrier (ADR 0069): a route admission waits for the
     /// lifecycle to empty, so nothing joins a live lifecycle.
     lifecycle_barrier: bool,
+    /// A CONNECT waits for its own Will, still stored (ADR 0069): an owed
+    /// read of the Will inventory that could start goes before any
+    /// operation joins an idle lifecycle.
+    will_read_first: bool,
     lifecycle_enabled: bool,
     inline_claim_enabled: bool,
     delegated_deliveries: bool,
@@ -1638,6 +1642,7 @@ impl Owner {
             lifecycle: alloc::vec::Vec::new(),
             fenced_ends: alloc::vec::Vec::new(),
             lifecycle_barrier: false,
+            will_read_first: false,
             lifecycle_enabled: false,
             inline_claim_enabled: false,
             delegated_deliveries: false,
