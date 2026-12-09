@@ -223,14 +223,16 @@ fn a_reopen_keeps_the_old_log_until_the_checkpoint_directory_is_synced() {
 }
 
 /// A hook that removes the prepared checkpoint image of the store in `dir`
-/// before its rename.
+/// before its rename: the image is written in the store's temporary
+/// directory, `store.sqlite.mqttiumd-tmp`.
 fn image_vanishes(dir: PathBuf) -> StoreHook {
+    let temp = dir.join("store.sqlite.mqttiumd-tmp");
     Box::new(move |point| {
         if point == StorePoint::CheckpointRenaming {
-            for entry in std::fs::read_dir(&dir)? {
+            for entry in std::fs::read_dir(&temp)? {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.contains(".snapshot.") && name.ends_with(".tmp") {
+                if name.starts_with("snapshot.") && name.ends_with(".tmp") {
                     std::fs::remove_file(entry.path())?;
                 }
             }
