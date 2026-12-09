@@ -267,9 +267,8 @@ fn bystander_room() {
     assert_eq!(kinds(&stepped), ["EmitPubrecRefusal", "EmitPubrec"]);
 }
 
-/// `release_pending.rejected.prepare_again` requires ArmDeadline at a
-/// fenced refusal of the release the slot holds; `.committed.complete`
-/// requires EmitPubcomp at its commit.
+/// A release refused as fenced is kept: a later result of its operation is
+/// judged as an ended one (`terminal_answer: retained`).
 #[test]
 fn kept_fenced_release() {
     let trace = [
@@ -283,14 +282,25 @@ fn kept_fenced_release() {
         stored(&world, 1),
         Some(RawExchangeState::ReleasePending { .. })
     ));
-    let stepped = step(&mut world, result(1, OutcomeChoice::RejectedFenced));
+    let probe = result(1, OutcomeChoice::RejectedFenced);
+    expect_row(
+        &world,
+        probe,
+        "release_pending.release_result.retained",
+        "IGNORE_STALE",
+    );
+    let stepped = step(&mut world, probe);
     assert!(applied(&stepped) && world.owner.last_step_absorbed());
     assert!(kinds(&stepped).is_empty());
     let mut world = at(S0, &trace);
-    assert!(contradiction(&step(
-        &mut world,
-        result(1, OutcomeChoice::Committed)
-    )));
+    let probe = result(1, OutcomeChoice::Committed);
+    expect_row(
+        &world,
+        probe,
+        "release_pending.release_result.contradiction",
+        "FAULT",
+    );
+    assert!(contradiction(&step(&mut world, probe)));
 }
 
 /// `admission_pending.unknown.keep` says TRANSITION, whatever the box holds.

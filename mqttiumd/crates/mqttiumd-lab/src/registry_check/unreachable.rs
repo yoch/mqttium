@@ -69,6 +69,12 @@ fn refusal_of_a_commit(derived: &Derived) -> bool {
     )
 }
 
+/// A consistent commit of a release that retains its fenced refusal.
+fn commit_of_a_fenced_release(derived: &Derived) -> bool {
+    consistent_current(derived, "ReleaseResult", &["ReleasePending"], "committed")
+        && derived.facts.get("terminal_answer") == Some("retained")
+}
+
 const CONTRADICTION: &str = "history: a result of the other terminal class that answers a \
                              retained effect contradicts the history the owner retains of the \
                              exchange's operation; it is never consistent";
@@ -168,6 +174,13 @@ pub const BACKINGS: &[(&str, Backing)] = &[
         Backing::GuardContradiction {
             reason: CONTRADICTION,
             excludes: refusal_of_a_commit,
+        },
+    ),
+    (
+        "inbound_qos2.release_pending.committed.retained",
+        Backing::GuardContradiction {
+            reason: CONTRADICTION,
+            excludes: commit_of_a_fenced_release,
         },
     ),
 ];
