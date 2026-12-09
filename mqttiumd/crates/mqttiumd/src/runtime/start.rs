@@ -19,6 +19,34 @@ fn normalize_path_for_collision(path: &std::path::Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// `path` with its longest existing ancestor resolved, every symbolic link
+/// in it followed, and the rest of `path` appended: where the file would
+/// be opened. Unchanged when no ancestor resolves or a component is `..`.
+fn resolve_for_collision(path: &std::path::Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut current = path;
+    loop {
+        let probe = if current.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            current
+        };
+        if let Ok(mut resolved) = std::fs::canonicalize(probe) {
+            for name in rest.iter().rev() {
+                resolved.push(name);
+            }
+            return resolved;
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 fn path_with_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
@@ -28,6 +56,8 @@ fn path_with_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
 fn paths_collide_with_db(events: &std::path::Path, db: &std::path::Path) -> bool {
     let ev = normalize_path_for_collision(events);
     let ev_prev = path_with_suffix(&ev, ".previous");
+    let resolved = resolve_for_collision(events);
+    let resolved_prev = path_with_suffix(&resolved, ".previous");
     let db_norm = normalize_path_for_collision(db);
     let db_paths = [
         db_norm.clone(),
@@ -37,17 +67,22 @@ fn paths_collide_with_db(events: &std::path::Path, db: &std::path::Path) -> bool
         path_with_suffix(&db_norm, ".mlog.next"),
         path_with_suffix(&db_norm, ".writer-lock"),
     ];
-    if db_paths.iter().any(|p| *p == ev || *p == ev_prev) {
+    if db_paths
+        .iter()
+        .any(|p| *p == ev || *p == ev_prev || *p == resolved || *p == resolved_prev)
+    {
         return true;
     }
     // The temporary directory of the log store, and anything inside it:
     // the store owns it, refuses to open when it holds other files, and
-    // removes the files there named like its temporaries.
+    // removes the files there named like its temporaries. Reached through
+    // a symbolic link as well: an ancestor of the path is resolved.
     let temp_dir = path_with_suffix(&db_norm, ".mqttiumd-tmp");
     events
         .ancestors()
         .filter(|a| !a.as_os_str().is_empty())
         .any(|a| normalize_path_for_collision(a) == temp_dir)
+        || resolved.ancestors().any(|a| a == temp_dir)
 }
 
 pub fn run(config: Config) -> Result<(), Failure> {
