@@ -209,8 +209,10 @@ pub enum RawExchangeState {
         refused: OperationId,
     },
     AckPending,
+    /// `refusal`: the held answer is a PUBREC that refuses the publication.
     AnswerHeld {
         resent: bool,
+        refusal: bool,
     },
 }
 
@@ -2455,9 +2457,13 @@ impl Owner {
                 refused: refused.operation,
             },
             SlotState::AckPending { .. } => RawExchangeState::AckPending,
-            SlotState::AnswerHeld { resent, .. } => {
-                RawExchangeState::AnswerHeld { resent: *resent }
-            }
+            SlotState::AnswerHeld { frame, resent } => RawExchangeState::AnswerHeld {
+                resent: *resent,
+                refusal: matches!(
+                    frame,
+                    OutboundFrame::Pubrec { reason, .. } if *reason != AckReason::Success
+                ),
+            },
         };
         Some(RawExchange {
             exchange: slot.exchange,

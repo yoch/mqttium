@@ -41,13 +41,18 @@ fn absent_current(derived: &Derived) -> bool {
 }
 
 /// No exchange that has not been released yet has a release command: a
-/// release is created only from AwaitPubrel, by the PUBREL of the exchange.
+/// release is created only from AwaitPubrel or AnswerHeldResent, by the
+/// PUBREL of the exchange.
 pub fn no_release_before_pubrel(world: &World) -> Result<(), String> {
     for (raw_pid, slot) in &world.shadow.slots {
         let stored = world.owner.raw_exchange(PRODUCER, pid(*raw_pid));
         let before_release = matches!(
             stored.map(|raw| raw.state),
-            Some(RawExchangeState::AdmissionPending { .. } | RawExchangeState::AwaitPubrel)
+            Some(
+                RawExchangeState::AdmissionPending { .. }
+                    | RawExchangeState::AwaitPubrel
+                    | RawExchangeState::AnswerHeld { .. }
+            )
         );
         let released = world
             .shadow
@@ -70,7 +75,7 @@ fn s0(profile: &Profile) -> bool {
 }
 
 /// The backing of each UNREACHABLE row of `inbound_qos2`.
-pub const BACKINGS: [(&str, Backing); 6] = [
+pub const BACKINGS: &[(&str, Backing)] = &[
     (
         "inbound_qos2.absent.admission_result.current",
         Backing::GuardContradiction {

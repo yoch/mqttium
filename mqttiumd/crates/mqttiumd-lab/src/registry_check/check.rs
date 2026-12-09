@@ -12,8 +12,11 @@ use mqttiumd_core::contract::step::{CoreFault, StepOutcome};
 use mqttiumd_core::owner::{RawExchange, RawExchangeState};
 
 use super::registry::{GuardPoint, Registry, Rule};
-use super::shadow::{Belief, OpKind, PRODUCER, Shadow, recipe_target};
-use super::world::{Action, OutcomeChoice, Stepped, World, kind_name};
+use super::shadow::{Belief, OpKind, PRODUCER, Shadow, Terminal, recipe_target};
+use super::world::{
+    ACCOUNT_BYTES, Action, MAX_EXCHANGES, MAX_PAYLOAD, OVERSIZED, OutcomeChoice, PAYLOAD,
+    Profile, Stepped, World, kind_name,
+};
 
 /// The kinds of disagreement the checker reports.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -70,11 +73,30 @@ pub fn class_of(raw: Option<&RawExchange>) -> Class {
         Some(RawExchangeState::AdmissionPending { .. }) => Class::Modelled("AdmissionPending"),
         Some(RawExchangeState::AwaitPubrel) => Class::Modelled("AwaitPubrel"),
         Some(RawExchangeState::ReleasePending { .. }) => Class::Modelled("ReleasePending"),
+        Some(RawExchangeState::AnswerHeld { resent: true, .. }) => {
+            Class::Modelled("AnswerHeldResent")
+        }
+        Some(RawExchangeState::AnswerHeld {
+            resent: false,
+            refusal: false,
+        }) => Class::Modelled("AnswerHeldAccept"),
+        Some(RawExchangeState::AnswerHeld {
+            resent: false,
+            refusal: true,
+        }) => Class::Modelled("AnswerHeldRefusal"),
         Some(RawExchangeState::ReleaseRetry { .. }) => Class::Unmodelled("ReleaseRetry".into()),
         Some(RawExchangeState::AckPending) => Class::Unmodelled("AckPending".into()),
-        Some(RawExchangeState::AnswerHeld { resent }) => {
-            Class::Unmodelled(format!("AnswerHeld {{ resent: {resent} }}"))
+    }
+}
+
+/// Whether the registry has `class` among the state classes of its
+/// machine: a stored state it does not name is unmodelled.
+pub fn modelled(registry: &Registry, class: Class) -> Class {
+    match class {
+        Class::Modelled(name) if !registry.state_classes.iter().any(|known| known == name) => {
+            Class::Unmodelled(name.to_owned())
         }
+        other => other,
     }
 }
 
@@ -120,53 +142,329 @@ pub fn identity(shadow: &Shadow, op: usize) -> &'static str {
     }
 }
 
-/// The slots of the effect box the transition the catalogue describes
-/// publishes, from the protocol alone: a command and its deadline, or a
-/// frame (only while the session has a connection to carry it), or a
-/// deadline. Held answers of other exchanges are not counted: the
-/// catalogue of this registry does not name them.
-pub fn demand(
-    shadow: &Shadow,
-    answered_on_accept: bool,
-    class: &str,
-    event: &str,
-    action: &Action,
-) -> usize {
-    let frame = usize::from(shadow.conn.is_some());
-    let command = 1 + usize::from(!answered_on_accept);
-    let outcome = match action {
-        Action::Result { outcome, .. } => Some(*outcome),
-        _ => None,
+/// The value of every guard the checker derives for a probe, whether or
+/// not the catalogue attaches its dimension to the event, from the
+/// shadow, the profile and the input alone. `effect_capacity` is not
+/// among them: it compares the free slots with [`demand`].
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    values: Vec<(&'static str, &'static str)>,
+    /// The exchange whose held answer the step releases beside its own
+    /// change, the addressed one included when its own held answer
+    /// leaves (`Owner::plan_held_release`).
+    pub release: Option<u16>,
+    /// The operation a result names is the one its slot waits for.
+    pub pending: bool,
+}
+
+impl Facts {
+    /// The value of `dimension`, if the event has it.
+    pub fn get(&self, dimension: &str) -> Option<&'static str> {
+        self.values
+            .iter()
+            .find(|(name, _)| *name == dimension)
+            .map(|(_, value)| *value)
+    }
+
+    fn set(&mut self, dimension: &'static str, value: &'static str) {
+        self.values.push((dimension, value));
+    }
+
+    fn is(&self, dimension: &str, value: &str) -> bool {
+        self.get(dimension) == Some(value)
+    }
+}
+
+/// `admission_limits`, in the order `Owner::plan_admission` checks them:
+/// the recovered limits, the session's QoS 2 exchange bound, then the
+/// lease account and its table.
+fn admission_limits(shadow: &Shadow, profile: &Profile, big: bool) -> &'static str {
+    let payload = if big { OVERSIZED } else { PAYLOAD };
+    let length = payload.len() as u64;
+    if length > MAX_PAYLOAD {
+        return "permanent";
+    }
+    let held = shadow.slots.len();
+    if held >= profile.session_qos2_exchanges as usize {
+        let owed = shadow.slots.values().all(|slot| {
+            matches!(
+                slot.belief,
+                Belief::AwaitPubrel | Belief::AnswerHeld { resent: true, .. }
+            )
+        });
+        return if owed { "permanent" } else { "temporary" };
+    }
+    if length > ACCOUNT_BYTES {
+        return "permanent";
+    }
+    // A lease keeps the payload until the exchange awaits its PUBREL.
+    let busy: u64 = shadow
+        .slots
+        .values()
+        .filter(|slot| {
+            matches!(
+                slot.belief,
+                Belief::AdmissionPending { .. } | Belief::AnswerHeld { resent: false, .. }
+            )
+        })
+        .map(|_| PAYLOAD.len() as u64)
+        .sum();
+    if held >= MAX_EXCHANGES || busy + length > ACCOUNT_BYTES {
+        return "temporary";
+    }
+    "ok"
+}
+
+/// `history` of a result of `op` reporting `outcome`: whether it
+/// contradicts what the owner retains of the operation (DEM-010).
+fn history(shadow: &Shadow, op: usize, pending: bool, outcome: OutcomeChoice) -> &'static str {
+    use OutcomeChoice::{
+        Committed, CommittedOtherFacts, RejectedCapacity, RejectedFenced, RejectedPrecondition,
     };
-    let current = match action {
-        Action::Result { op, .. } => identity(shadow, *op) == "current",
+    if !shadow.retains(op) {
+        return "consistent";
+    }
+    let contradicts = match (pending, shadow.ops[op].terminal, outcome) {
+        (true, _, CommittedOtherFacts) => true,
+        (true, ..) => false,
+        (false, Some(Terminal::Committed), CommittedOtherFacts) => true,
+        (
+            false,
+            Some(Terminal::Committed),
+            RejectedCapacity | RejectedFenced | RejectedPrecondition,
+        ) => true,
+        (false, Some(Terminal::Rejected), Committed | CommittedOtherFacts) => true,
         _ => false,
     };
-    let undecided_deadline = |op: usize| usize::from(shadow.ops[op].deadline.is_none());
+    if contradicts {
+        "contradictory"
+    } else {
+        "consistent"
+    }
+}
+
+/// Derives every guard value of `action` addressed to the exchange of
+/// `pid` in `class`.
+pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
+    let shadow = &world.shadow;
+    let mut out = Facts::default();
+    let attached = shadow.conn.is_some();
+    let held = matches!(
+        class,
+        "AnswerHeldAccept" | "AnswerHeldRefusal" | "AnswerHeldResent"
+    );
+    // The order of the newest packet: it follows every place.
+    let newest = u64::MAX;
+    let preceded_at = |order: Option<u64>| {
+        order.is_some_and(|order| {
+            shadow.preceded(order, Some((pid, None)))
+        })
+    };
+    match *action {
+        Action::Publish { big, .. } => {
+            let carried = shadow.slots.get(&pid).is_none_or(|slot| {
+                shadow
+                    .conn
+                    .is_some_and(|conn| slot.publish_conns.contains(&conn))
+            });
+            out.set("connection", if carried { "same" } else { "resumed" });
+            out.set(
+                "admission_limits",
+                admission_limits(shadow, &world.profile, big),
+            );
+            let place = shadow.place(pid).unwrap_or(newest);
+            let order = match class {
+                "AdmissionPending" => place,
+                _ if held => place,
+                _ => newest,
+            };
+            out.set(
+                "answer_order",
+                if preceded_at(Some(order)) {
+                    "preceded"
+                } else {
+                    "first"
+                },
+            );
+            if class == "AdmissionPending" || held {
+                // The copy keeps the place of the first reception on
+                // this connection (`Change::Replay`).
+                out.release = shadow.held_release(Some((pid, Some(place))));
+            }
+        }
+        Action::Pubrel { .. } => {
+            out.set("answer_order", "first");
+            if class == "AnswerHeldResent" {
+                out.release = shadow.held_release(Some((pid, None)));
+            }
+        }
+        Action::Result { op, outcome, .. } => {
+            let effect = match world.input(action) {
+                Some(mqttiumd_core::contract::effects::Input::StoreResult { effect, .. }) => {
+                    Some(effect)
+                }
+                _ => None,
+            };
+            let identity = identity(shadow, op);
+            out.set("identity", identity);
+            out.set(
+                "outcome",
+                match outcome {
+                    OutcomeChoice::Committed | OutcomeChoice::CommittedOtherFacts => "committed",
+                    OutcomeChoice::RejectedCapacity
+                    | OutcomeChoice::RejectedFenced
+                    | OutcomeChoice::RejectedPrecondition => "rejected_certain",
+                    OutcomeChoice::Unknown => "unknown",
+                    OutcomeChoice::Retired => "retired",
+                },
+            );
+            out.set(
+                "refusal",
+                if outcome == OutcomeChoice::RejectedFenced {
+                    "fenced"
+                } else {
+                    "definitive"
+                },
+            );
+            // The release the slot keeps with its fenced refusal is the
+            // operation the result names.
+            let fenced = shadow.slots.get(&pid).is_some_and(
+                |slot| matches!(slot.belief, Belief::ReleaseFenced { op: kept } if kept == op),
+            );
+            out.pending = shadow.waiting(pid) == Some(op);
+            let answered =
+                shadow.retains(op) && effect.is_some_and(|effect| shadow.names(op, effect));
+            out.set(
+                "correlation",
+                if answered { "answered" } else { "unanswered" },
+            );
+            out.set("history", history(shadow, op, out.pending, outcome));
+            out.set(
+                "session_connection",
+                if attached { "attached" } else { "detached" },
+            );
+            let preceded = preceded_at(shadow.place(pid));
+            out.set(
+                "answer_order",
+                if preceded { "preceded" } else { "first" },
+            );
+            out.set(
+                "terminal_answer",
+                if fenced { "retained" } else { "awaited" },
+            );
+            out.set(
+                "deadline",
+                if shadow.ops[op].deadline.is_none() {
+                    "unarmed"
+                } else {
+                    "armed"
+                },
+            );
+            // The results whose change answers or holds the exchange let
+            // a held answer of the session leave (`Owner::plan_result`).
+            let settles = out.pending
+                && answered
+                && out.is("history", "consistent")
+                && match (shadow.ops[op].kind, outcome) {
+                    (_, OutcomeChoice::Committed) => true,
+                    (OpKind::Admit, OutcomeChoice::RejectedCapacity) => true,
+                    _ => false,
+                };
+            if settles && !fenced {
+                out.release = if preceded {
+                    shadow.held_release(None)
+                } else {
+                    shadow.held_release(Some((pid, None)))
+                };
+            }
+        }
+        Action::Deadline { .. } | Action::Close | Action::Reconnect => {}
+    }
+    out
+}
+
+/// The value a guard takes in the demand: the guard point's, when the
+/// catalogue attaches the dimension to the event; else what the
+/// catalogue's silence implies (no earlier unanswered publication, a
+/// result that answers a retained effect and agrees with its history, a
+/// release awaiting its first answer, an admission within its limits),
+/// or, for what the catalogue never chose (a connection to carry a frame,
+/// a deadline already armed), the fact.
+fn resolved(point: &GuardPoint, facts: &Facts, dimension: &str) -> &'static str {
+    if point.iter().any(|(name, _)| name == dimension) {
+        return facts.get(dimension).unwrap_or_default();
+    }
+    match dimension {
+        "answer_order" => "first",
+        "correlation" => "answered",
+        "history" => "consistent",
+        "terminal_answer" => "awaited",
+        "admission_limits" => "ok",
+        _ => facts.get(dimension).unwrap_or_default(),
+    }
+}
+
+/// The slots of the effect box the transition of the guard point
+/// publishes, from the resolved non-capacity guards, the profile and the
+/// eligible bystander alone, never from what the owner did. A command
+/// takes its `Persist` and, unless the store answers on acceptance, its
+/// deadline; an answer takes one slot; `bystander` is the room of the
+/// held answer of another exchange the step releases, counted when the
+/// catalogue's `effect_capacity` names it.
+pub fn demand(
+    class: &str,
+    event: &str,
+    value: &dyn Fn(&str) -> &'static str,
+    answered_on_accept: bool,
+    bystander: usize,
+) -> usize {
+    let command = 1 + usize::from(!answered_on_accept);
+    let first = value("answer_order") == "first";
+    let attached = value("session_connection") == "attached";
+    let settled = value("identity") == "current"
+        && value("correlation") == "answered"
+        && value("history") == "consistent";
+    let held = matches!(
+        class,
+        "AnswerHeldAccept" | "AnswerHeldRefusal" | "AnswerHeldResent"
+    );
     match (class, event) {
-        ("Absent", "PublishQos2") => command,
-        ("AwaitPubrel", "PublishQos2") => 1,
+        ("Absent", "PublishQos2") => match value("admission_limits") {
+            "ok" => command,
+            "permanent" => 1,
+            _ => 0,
+        },
+        ("AdmissionPending", "PublishQos2") => bystander,
+        (_, "PublishQos2") if held => {
+            if first {
+                1
+            } else {
+                bystander
+            }
+        }
+        ("AwaitPubrel", "PublishQos2") => usize::from(first),
         ("ReleasePending", "PublishQos2") => 1,
-        ("Absent", "Pubrel") => 1,
-        ("AdmissionPending", "Pubrel") => 1,
         ("AwaitPubrel", "Pubrel") => command,
-        ("AdmissionPending", "AdmissionResult") if current => match outcome {
-            Some(OutcomeChoice::Committed | OutcomeChoice::RejectedCapacity) => frame,
-            Some(OutcomeChoice::Unknown) => match action {
-                Action::Result { op, .. } => undecided_deadline(*op),
-                _ => 0,
-            },
+        ("AnswerHeldResent", "Pubrel") => command + bystander,
+        ("ReleasePending", "Pubrel") => 0,
+        (_, "Pubrel") => 1,
+        ("AdmissionPending", "AdmissionResult") if settled => match value("outcome") {
+            "committed" | "rejected_certain" if !attached => 0,
+            "committed" | "rejected_certain" if first => 1 + bystander,
+            "committed" | "rejected_certain" => bystander,
+            "unknown" => usize::from(value("deadline") == "unarmed"),
             _ => 0,
         },
-        ("ReleasePending", "ReleaseResult") if current => match outcome {
-            Some(OutcomeChoice::Committed) => frame,
-            Some(OutcomeChoice::RejectedFenced) => 1,
-            Some(OutcomeChoice::Unknown) => match action {
-                Action::Result { op, .. } => undecided_deadline(*op),
+        ("ReleasePending", "ReleaseResult")
+            if settled && value("terminal_answer") == "awaited" =>
+        {
+            match (value("outcome"), value("refusal")) {
+                ("committed", _) if attached => 1 + bystander,
+                ("rejected_certain", "fenced") => 1,
+                ("unknown", _) => usize::from(value("deadline") == "unarmed"),
                 _ => 0,
-            },
-            _ => 0,
-        },
+            }
+        }
         _ => 0,
     }
 }
@@ -179,6 +477,9 @@ pub struct Derived {
     pub event: &'static str,
     pub point: GuardPoint,
     pub demand: usize,
+    pub facts: Facts,
+    /// The other exchange whose held answer the step may release.
+    pub bystander: Option<u16>,
 }
 
 /// Derives the guard point of `action` on the current pre-state of
@@ -187,60 +488,44 @@ pub fn derive(registry: &Registry, world: &World, action: &Action, free: usize) 
     let shadow = &world.shadow;
     let (pid, event) = target(shadow, action)?;
     let raw = world.owner.raw_exchange(PRODUCER, super::shadow::pid(pid));
-    let class = class_of(raw.as_ref());
+    let stored = class_of(raw.as_ref());
+    let name = match stored {
+        Class::Modelled(name) => name,
+        Class::Unmodelled(_) => "",
+    };
+    let class = modelled(registry, stored);
+    let facts = facts(world, name, pid, action);
+    let bystander = facts.release.filter(|other| *other != pid);
+    let mut point = GuardPoint::new();
+    for dimension in registry.event_dimensions.get(event)? {
+        if dimension == "effect_capacity" {
+            continue;
+        }
+        let value = facts
+            .get(dimension)
+            .unwrap_or_else(|| panic!("the checker derives no value of {dimension} for {event}"));
+        point.push((dimension.clone(), value.to_owned()));
+    }
     let demand = match &class {
         Class::Modelled(name) => demand(
-            shadow,
-            world.profile.answered_on_accept,
             name,
             event,
-            action,
+            &|dimension| resolved(&point, &facts, dimension),
+            world.profile.answered_on_accept,
+            usize::from(registry.bystander_room && bystander.is_some()),
         ),
         Class::Unmodelled(_) => 0,
     };
-    let mut point = GuardPoint::new();
-    for dimension in registry.event_dimensions.get(event)? {
-        let value: &str = match dimension.as_str() {
-            "identity" => match action {
-                Action::Result { op, .. } => identity(shadow, *op),
-                _ => return None,
-            },
-            "outcome" => match action {
-                Action::Result { outcome, .. } => match outcome {
-                    OutcomeChoice::Committed | OutcomeChoice::CommittedOtherFacts => "committed",
-                    OutcomeChoice::RejectedCapacity
-                    | OutcomeChoice::RejectedFenced
-                    | OutcomeChoice::RejectedPrecondition => "rejected_certain",
-                    OutcomeChoice::Unknown => "unknown",
-                    OutcomeChoice::Retired => "retired",
-                },
-                _ => return None,
-            },
-            "refusal" => match action {
-                Action::Result {
-                    outcome: OutcomeChoice::RejectedFenced,
-                    ..
-                } => "fenced",
-                _ => "definitive",
-            },
-            "connection" => {
-                let carried = shadow.slots.get(&pid).is_none_or(|slot| {
-                    shadow
-                        .conn
-                        .is_some_and(|conn| slot.publish_conns.contains(&conn))
-                });
-                if carried { "same" } else { "resumed" }
-            }
-            "effect_capacity" => {
-                if free >= demand {
-                    "sufficient"
-                } else {
-                    "insufficient"
-                }
-            }
-            _ => return None,
+    if let Some(at) = registry.event_dimensions[event]
+        .iter()
+        .position(|dimension| dimension == "effect_capacity")
+    {
+        let value = if free >= demand {
+            "sufficient"
+        } else {
+            "insufficient"
         };
-        point.push((dimension.clone(), value.to_owned()));
+        point.insert(at, ("effect_capacity".to_owned(), value.to_owned()));
     }
     Some(Derived {
         pid,
@@ -248,6 +533,8 @@ pub fn derive(registry: &Registry, world: &World, action: &Action, free: usize) 
         event,
         point,
         demand,
+        facts,
+        bystander,
     })
 }
 
@@ -295,14 +582,15 @@ pub struct Attributed {
     pub unattributed: Vec<String>,
 }
 
-/// Splits `effects` between the addressed exchange `pid`, the held answers
-/// of other exchanges (which must have been held before the step), and
-/// the rest. A `CloseConnection` of the producer's connection belongs to
-/// the addressed exchange; an `ArmDeadline` belongs to the command or
-/// resolution it follows, else to the addressed exchange.
+/// Splits `effects` between the addressed exchange `pid`, the held answer
+/// of the one other exchange the shadow predicts the step may release
+/// (`bystander`, record 0050), and the rest. A `CloseConnection` of the
+/// producer's connection belongs to the addressed exchange; an
+/// `ArmDeadline` belongs to the command or resolution it follows, else to
+/// the addressed exchange.
 pub fn attribute(
     shadow: &Shadow,
-    held_before: &dyn Fn(u16) -> bool,
+    bystander: Option<u16>,
     pid: u16,
     effects: &[(EffectId, Effect)],
 ) -> Attributed {
@@ -328,7 +616,7 @@ pub fn attribute(
                 ) {
                     last_command = Some(owner);
                 }
-                if frame && held_before(owner) {
+                if frame && bystander == Some(owner) && out.bystanders.is_empty() {
                     out.bystanders.push((owner, kind));
                 } else {
                     out.unattributed.push(format!("{kind} of exchange {owner}"));
@@ -472,6 +760,9 @@ fn leak(name: &str) -> &'static str {
     match name {
         "Absent" => "Absent",
         "AdmissionPending" => "AdmissionPending",
+        "AnswerHeldAccept" => "AnswerHeldAccept",
+        "AnswerHeldRefusal" => "AnswerHeldRefusal",
+        "AnswerHeldResent" => "AnswerHeldResent",
         "AwaitPubrel" => "AwaitPubrel",
         "ReleasePending" => "ReleasePending",
         _ => "?",
@@ -513,9 +804,12 @@ pub fn divergence(shadow: &Shadow, pid: u16, raw: Option<&RawExchange>) -> Optio
                         shadow.ops[op].operation == refused
                     }
                     (
-                        Belief::AnswerHeld { resent, .. },
-                        RawExchangeState::AnswerHeld { resent: r },
-                    ) => resent == r,
+                        Belief::AnswerHeld { resent, refusal },
+                        RawExchangeState::AnswerHeld {
+                            resent: r,
+                            refusal: f,
+                        },
+                    ) => resent == r && refusal == f,
                     _ => false,
                 }
         }

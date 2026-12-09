@@ -10,6 +10,7 @@ use mqttiumd_core::owner::RawExchangeState;
 use super::check::{
     Attributed, Class, Kind, Observation, attribute, class_of, compare, derive, divergence,
 };
+use super::gaps::{Cause, cause};
 use super::registry::{Registry, point_key};
 use super::shadow::{Belief, OpKind, PRODUCER, pid};
 use super::unreachable::{BACKINGS, Backing};
@@ -23,6 +24,7 @@ pub const PIDS: [u16; 2] = [1, 2];
 pub struct Finding {
     pub rule: String,
     pub kind: Kind,
+    pub cause: Cause,
     pub profile: &'static str,
     /// The actions from the recovered, connected owner to the pre-state.
     pub trace: Vec<Action>,
@@ -60,7 +62,7 @@ impl Finding {
     }
 }
 
-/// All findings of one (rule, kind).
+/// All findings of one (rule, kind, cause).
 #[derive(Clone, Debug)]
 pub struct Group {
     pub count: u64,
@@ -85,7 +87,7 @@ pub struct PointCoverage {
 /// The result of an exploration.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
-    pub groups: BTreeMap<(String, Kind), Group>,
+    pub groups: BTreeMap<(String, Kind, Cause), Group>,
     pub coverage: BTreeMap<String, PointCoverage>,
     /// Distinct pre-states explored, per profile.
     pub states: BTreeMap<&'static str, usize>,
@@ -99,7 +101,7 @@ pub struct Report {
 
 impl Report {
     fn record(&mut self, finding: Finding) {
-        let key = (finding.rule.clone(), finding.kind);
+        let key = (finding.rule.clone(), finding.kind, finding.cause);
         let shorter = |new: &Finding, old: &Finding| {
             (new.trace.len(), new.fill) < (old.trace.len(), old.fill)
         };
@@ -122,8 +124,8 @@ impl Report {
         }
     }
 
-    /// The (rule, kind) keys of every finding.
-    pub fn keys(&self) -> BTreeSet<(String, Kind)> {
+    /// The (rule, kind, cause) keys of every finding.
+    pub fn keys(&self) -> BTreeSet<(String, Kind, Cause)> {
         self.groups.keys().cloned().collect()
     }
 }
@@ -193,7 +195,10 @@ pub fn signature(world: &World) -> String {
             op.deadline.is_some()
         ));
     }
-    out.push_str(&format!("ended:{:?}", shadow.ended));
+    out.push_str(&format!(
+        "ended:{:?} retained:{:?} table:{:?}",
+        shadow.ended, shadow.retained, shadow.table
+    ));
     out
 }
 
@@ -429,6 +434,7 @@ fn check_state(world: &World, trace: &[Action], report: &mut Report) {
             report.record(Finding {
                 rule: "shadow".into(),
                 kind: Kind::ShadowDivergence,
+                cause: Cause::Unclassified,
                 profile: world.profile.name,
                 trace: trace.to_vec(),
                 probe: None,
@@ -439,13 +445,14 @@ fn check_state(world: &World, trace: &[Action], report: &mut Report) {
             });
         }
     }
-    for (rule, backing) in &BACKINGS {
+    for (rule, backing) in BACKINGS {
         if let Backing::StateInvariant { check, .. } = backing
             && let Err(detail) = check(world)
         {
             report.record(Finding {
                 rule: (*rule).into(),
                 kind: Kind::BackingViolated,
+                cause: Cause::Unclassified,
                 profile: world.profile.name,
                 trace: trace.to_vec(),
                 probe: None,
@@ -479,9 +486,11 @@ pub fn run_probe(
         return;
     };
     let context = variant_context(&world, probe, fill);
+    let cause = cause(&derived, probe);
     let finding = |rule: &str, kind: Kind, point: String, detail: String| Finding {
         rule: rule.into(),
         kind,
+        cause,
         profile: profile.name,
         trace: trace.to_vec(),
         probe: Some(*probe),
@@ -503,7 +512,7 @@ pub fn run_probe(
             return;
         }
     };
-    for (rule, backing) in &BACKINGS {
+    for (rule, backing) in BACKINGS {
         if let Backing::GuardContradiction { excludes, .. } = backing
             && excludes(&derived)
         {
@@ -541,19 +550,6 @@ pub fn run_probe(
     }
     let shadow_before = world.shadow.clone();
     let pre_raw = world.owner.raw_exchange(PRODUCER, pid(derived.pid));
-    let held: Vec<u16> = PIDS
-        .iter()
-        .copied()
-        .filter(|other| {
-            matches!(
-                world
-                    .owner
-                    .raw_exchange(PRODUCER, pid(*other))
-                    .map(|r| r.state),
-                Some(RawExchangeState::AnswerHeld { .. })
-            )
-        })
-        .collect();
     let revision = world.owner.revision();
     let expected = world.input(probe);
     let Some(stepped) = world.act(probe) else {
@@ -569,7 +565,7 @@ pub fn run_probe(
     let post_raw = world.owner.raw_exchange(PRODUCER, pid(derived.pid));
     let attributed: Attributed = attribute(
         &shadow_before,
-        &|other| held.contains(&other),
+        derived.bystander,
         derived.pid,
         &stepped.effects,
     );

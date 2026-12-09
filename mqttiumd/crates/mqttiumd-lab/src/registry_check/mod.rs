@@ -14,12 +14,15 @@
 //! shadow model (what the checker supplied and what the owner emitted),
 //! the stored data of the exchange read through a data-only probe, the
 //! input and the free slots of the box. The shadow is checked against the
-//! stored data on every reached state.
+//! stored data on every reached state. The demand on the box that decides
+//! `effect_capacity` is a function of the other guards, the profile and
+//! the held answer the shadow predicts the step releases, never of what
+//! the owner did, and each probe runs on both sides of it.
 //!
 //! Each UNREACHABLE row is backed by something the checker executes
 //! ([`unreachable::BACKINGS`]). Known disagreements are pinned in
-//! [`gaps::KNOWN_GAPS`]: a listed gap that disappears and an unlisted
-//! disagreement both fail.
+//! [`gaps::KNOWN_GAPS`] by row, kind and cause: a listed gap that
+//! disappears and an unlisted disagreement both fail.
 
 pub mod check;
 pub mod explore;

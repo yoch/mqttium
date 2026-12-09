@@ -33,7 +33,14 @@ const FILLER_CONN: u64 = 90;
 /// The first connection of the producer; each reconnection takes the next.
 const FIRST_CONN: u64 = 11;
 /// The largest payload the recovered limits admit.
-const MAX_PAYLOAD: u64 = 8;
+pub const MAX_PAYLOAD: u64 = 8;
+/// The payload bytes of the owner's account (`OwnerConfig::payload_bytes`).
+pub const ACCOUNT_BYTES: u64 = 16;
+/// The exchange table of the owner (`OwnerConfig::max_exchanges`).
+pub const MAX_EXCHANGES: usize = 4;
+/// The payload of a PUBLISH of the alphabet, and of an oversized one.
+pub const PAYLOAD: &[u8] = b"pay";
+pub const OVERSIZED: &[u8] = b"oversized";
 pub const GRANT: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(64),
 };
@@ -246,10 +253,10 @@ impl World {
         let config = OwnerConfig {
             max_sessions: bound(3),
             max_routes: bound(2),
-            max_exchanges: bound(4),
+            max_exchanges: bound(MAX_EXCHANGES as u32),
             session_qos2_exchanges: bound(profile.session_qos2_exchanges),
             account: AccountId::new(9),
-            payload_bytes: PayloadBytes::new(16),
+            payload_bytes: PayloadBytes::new(ACCOUNT_BYTES),
             resolution_delay: LogicalDuration::new(5),
             retained_operations: bound(profile.retained_operations),
             remembered_connections: bound(4),
@@ -277,6 +284,7 @@ impl World {
             owner,
             shadow: Shadow {
                 answered_on_accept: profile.answered_on_accept,
+                retained_operations: profile.retained_operations as usize,
                 ..Shadow::default()
             },
             profile,
@@ -358,7 +366,7 @@ impl World {
         let shadow = &self.shadow;
         match *action {
             Action::Publish { pid: raw, big } => {
-                let payload: &[u8] = if big { b"oversized" } else { b"pay" };
+                let payload: &[u8] = if big { OVERSIZED } else { PAYLOAD };
                 Some(Input::Packet {
                     connection: shadow.conn?,
                     ingress_order: self.order,
