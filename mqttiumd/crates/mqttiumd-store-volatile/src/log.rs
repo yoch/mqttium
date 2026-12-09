@@ -402,6 +402,12 @@ fn file_id(_meta: &std::fs::Metadata) -> Option<FileId> {
     None
 }
 
+/// The identity of the file of a descriptor. `Ok(None)` only on a platform
+/// without identities; a failed read is an error, never taken for that.
+fn descriptor_id(file: &File) -> std::io::Result<Option<FileId>> {
+    file.metadata().map(|meta| file_id(&meta))
+}
+
 /// What a name of the store refers to, read without following a link.
 enum Named {
     Missing,
@@ -429,20 +435,20 @@ fn names_nothing(path: &Path) -> bool {
 }
 
 /// Whether `path` names the file whose identity is `id`, or no identity is
-/// available to check (no device and inode on this platform).
+/// available to check (no device and inode on this platform: `id` is
+/// `None` only there, see `descriptor_id`).
 fn still_names(path: &Path, id: Option<FileId>) -> bool {
     id.is_none() || names(path, id)
 }
 
 /// The identity of a prepared image: that of the descriptor it was written
-/// and synced through, whatever its name holds since.
-fn image_id(points: &mut Points, image: &PreparedImage) -> Option<FileId> {
+/// and synced through, whatever its name holds since. A failed read is an
+/// error: the checks around the rename cannot be made, so the image is not
+/// installed.
+fn image_id(points: &mut Points, image: &PreparedImage) -> std::io::Result<Option<FileId>> {
     points
         .pass(StorePoint::ImageIdentifying)
-        .and_then(|()| image.file.metadata())
-        .ok()
-        .as_ref()
-        .and_then(file_id)
+        .and_then(|()| descriptor_id(&image.file))
 }
 
 fn image_replaced() -> OpenError {
@@ -456,14 +462,21 @@ fn image_replaced() -> OpenError {
 /// replace an existing name, so it cannot install a checkpoint atomically.
 /// The check around the rename meets a change only from the effective user
 /// itself, since no one else may change a name in the private temporary
-/// directory (`own_temp_dir`). Either check failing is an error; the
-/// image is removed only when it was not renamed.
+/// directory (`own_temp_dir`). Either check failing, or the identity of the
+/// image unreadable, is an error; the image is removed only when it was not
+/// renamed.
 fn rename_pinned(
     points: &mut Points,
     image: &PreparedImage,
     path: &Path,
 ) -> Result<(), OpenError> {
-    let id = image_id(points, image);
+    let id = match image_id(points, image) {
+        Ok(id) => id,
+        Err(error) => {
+            let _ = remove_file(&image.path);
+            return Err(OpenError::WriterLock(error));
+        }
+    };
     if !still_names(&image.path, id) {
         return Err(image_replaced());
     }
@@ -1789,7 +1802,10 @@ impl LogStore {
                 .and_then(|()| file.sync_all())
         }
         .and_then(|()| self.points.pass(StorePoint::NextWritten));
-        let id = file.metadata().ok().as_ref().and_then(file_id);
+        let (written, id) = match written.and_then(|()| descriptor_id(&file)) {
+            Ok(id) => (Ok(()), id),
+            Err(error) => (Err(error), None),
+        };
         if let Err(error) = written {
             drop(file);
             let _ = remove_file(&tmp);
@@ -1829,7 +1845,15 @@ impl LogStore {
     /// identity.
     fn install_image(&mut self, image: &PreparedImage) -> Install {
         let tmp = image.path.as_path();
-        let id = image_id(&mut self.points, image);
+        // Without the identity nothing below can be checked: not installed,
+        // a failed attempt, both segments kept.
+        let id = match image_id(&mut self.points, image) {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = remove_file(tmp);
+                return Install::NotInstalled(OpenError::WriterLock(error));
+            }
+        };
         if !still_names(tmp, id) {
             return Install::Unexplained;
         }
