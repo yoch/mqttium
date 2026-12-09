@@ -5812,6 +5812,9 @@ impl Runtime<'_> {
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
+                        if self.owner.release_wake_owed() {
+                            self.release_requested();
+                        }
                         if let Some(effect) = page_effect {
                             self.dispose_page(effect);
                         }
@@ -6021,7 +6024,7 @@ impl Runtime<'_> {
                     if inline_accepted != 0 {
                         self.progress = self.progress.wrapping_add(1);
                         if std::mem::take(&mut self.effects_awaited) {
-                            self.deferred_retries = self.deferred_inputs.len();
+                            self.retry_deferred();
                         }
                     }
                     if let Some(error) = inline_error {
@@ -6750,6 +6753,49 @@ impl Runtime<'_> {
             self.last_maintenance_flush = now;
         }
     }
+    /// What deferred packets wait for may be there: they are tried again
+    /// from the oldest. So may the effect slot or the receipt a requested
+    /// release waits for: its wake is asked for.
+    fn retry_deferred(&mut self) {
+        self.deferred_retries = self.deferred_inputs.len();
+        if self.owner.release_wake_owed() {
+            self.wake_requested_releases();
+        }
+    }
+
+    /// Asks the owner for the one wake of its requested releases, unless
+    /// one is queued: the receipt maintenance plans it first
+    /// (`Owner::plan_release_wake`). With the control lane full, the
+    /// maintenance owed asks for it in its turn.
+    #[cold]
+    fn wake_requested_releases(&mut self) {
+        if self
+            .control_inputs
+            .iter()
+            .any(|input| matches!(input, Input::MaintainReceipts))
+        {
+            return;
+        }
+        if self.control_room() > 0 {
+            self.control_inputs.push_back(Input::MaintainReceipts);
+        } else {
+            self.maintenance_needed = true;
+        }
+    }
+
+    /// A step recorded a release it could not submit, for want of effect
+    /// slots or of receipts (the runtime states no reply room): whichever
+    /// comes back asks for its wake (`retry_deferred`): a dispatch that
+    /// hands effects on (`effects_awaited`), a receipt collection, which a
+    /// full window asks for.
+    #[cold]
+    fn release_requested(&mut self) {
+        self.effects_awaited = true;
+        if self.owner.control_receipts_full() && self.owner.receipt_status().is_some() {
+            self.maintenance_needed = true;
+        }
+    }
+
     fn due_deadlines(&mut self) -> Result<(), Failure> {
         self.due_deadlines_at(crate::mono::now())
     }
@@ -6952,7 +6998,7 @@ impl Runtime<'_> {
             if std::mem::take(&mut self.effects_awaited) {
                 // The packets that found the box full are tried again, the
                 // oldest first.
-                self.deferred_retries = self.deferred_inputs.len();
+                self.retry_deferred();
             }
         }
         if let Some(error) = error {
