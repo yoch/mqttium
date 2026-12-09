@@ -45,6 +45,23 @@ EXTENDS Integers, FiniteSets
  * runtime pass offers up to ExpiryPerPass of them first (the static input
  * priority), then the open of an unrelated fresh client. OpenServedWithin:
  * the open's group commit comes within Bound group commits.
+ *
+ * The rule constants and the code that implements each (record 0069):
+ * - BarrierOnRoute       : the drain barrier while a PUBLISH, SUBSCRIBE or
+ *                          UNSUBSCRIBE is deferred
+ *                          (Runtime::route_admission_deferred);
+ * - BarrierOnWillConnect : the drain barrier while a CONNECT waits for its
+ *                          own pending Will (Runtime::will_connect_waits);
+ * - PromptWillRead       : while a CONNECT waits for its Will, the read of
+ *                          the Will inventory is asked for as soon as an
+ *                          answer empties the lifecycle
+ *                          (Runtime::ask_will_read_for_connect);
+ * - OpenReserve          : the places kept for opens
+ *                          (LIFECYCLE_OPEN_RESERVE);
+ * - ExpiryPerPass        : expiries offered per pass
+ *                          (SESSION_EXPIRY_PER_TURN).
+ * Not shipped, kept as a named alternative: BarrierOnOpen (a waiting open
+ * raises the barrier).
  *)
 
 CONSTANTS
@@ -62,7 +79,10 @@ CONSTANTS
     WithPublication,
     PubBound,
     WithWill,
+    WithWillConnect,
     BarrierOnRoute,
+    BarrierOnWillConnect,
+    PromptWillRead,
     BarrierOnOpen,
     OpenReserve
 
@@ -77,6 +97,7 @@ VARIABLES
     queue, open_state, waits, \* SpecProgress only
     pub_state, pub_waits,   \* SpecProgress: one held PUBLISH
     will_state, will_waits, \* SpecProgress: one owed Will discovery
+    will_connect,           \* SpecProgress: its client's CONNECT waiting for it
     open_waiting,           \* an open refused and waiting
     mixed_group, followup_grouped, revs_out_of_order,
     unexpected_refusal, contradiction, rev_regressed
@@ -84,12 +105,12 @@ VARIABLES
 store_vars == << sstat, sod, srev >>
 owner_vars == << ostat, ood, orev, due >>
 progress_vars == << queue, open_state, waits, pub_state, pub_waits,
-                   will_state, will_waits, open_waiting >>
+                   will_state, will_waits, will_connect, open_waiting >>
 witnesses == << mixed_group, followup_grouped, revs_out_of_order,
                 unexpected_refusal, contradiction, rev_regressed >>
 vars == << sstat, sod, srev, ostat, ood, orev, due, flights, fenced, next_op,
            sub_pending, sub_done, queue, open_state, waits,
-           pub_state, pub_waits, will_state, will_waits, open_waiting,
+           pub_state, pub_waits, will_state, will_waits, will_connect, open_waiting,
            mixed_group, followup_grouped, revs_out_of_order,
            unexpected_refusal, contradiction, rev_regressed >>
 
@@ -150,6 +171,7 @@ Init ==
     /\ pub_waits = 0
     /\ will_state = "read"
     /\ will_waits = 0
+    /\ will_connect = "none"
     /\ open_waiting = FALSE
 
 \* SpecProgress: every client but the last holds a detached session whose
@@ -168,6 +190,7 @@ InitProgress ==
     /\ pub_waits = 0
     /\ will_state = IF WithWill THEN "absent" ELSE "read"
     /\ will_waits = 0
+    /\ will_connect = IF WithWill /\ WithWillConnect THEN "absent" ELSE "none"
     /\ open_waiting = FALSE
 
 TypeOK ==
@@ -188,6 +211,7 @@ TypeOK ==
     /\ pub_waits \in Nat
     /\ will_state \in {"absent", "owed", "read"}
     /\ will_waits \in Nat
+    /\ will_connect \in {"none", "absent", "waiting", "answered"}
     /\ open_waiting \in BOOLEAN
 
 (* ---------------------------- admission ---------------------------- *)
@@ -202,9 +226,16 @@ BatchSafe(kind, od) == kind = "Open" /\ ~od
 
 Removes(f) == f.kind \in {"Close", "Expire", "EndWill"}
 
-\* A route admission waits for the lifecycle: the held PUBLISH, or the owed
-\* read of the Will inventory.
-RouteWaiting == pub_state = "waiting" \/ will_state = "owed"
+\* The drain barrier is raised (Owner::set_lifecycle_barrier, set by the
+\* runtime before each lifecycle step): while a route admission waits for
+\* the lifecycle (the held PUBLISH: Runtime::route_admission_deferred),
+\* while a CONNECT waits for its own pending Will
+\* (Runtime::will_connect_waits). Not for every owed read of the Will
+\* inventory: one is owed from start-up until the first read, and the
+\* barrier would then hold every open alone.
+BarrierRaised ==
+    \/ BarrierOnRoute /\ pub_state = "waiting"
+    \/ BarrierOnWillConnect /\ will_connect = "waiting"
 
 \* Whether an operation of client c joins the live flights fl.
 CanJoin(fl, c, kind, creates, od) ==
@@ -238,11 +269,10 @@ CanJoin(fl, c, kind, creates, od) ==
              /\ Cardinality(fl) < MaxConcurrent
              /\ (Mutation = "NoDisjointness" \/ \A f \in fl : f.client # c)
              /\ (~creates \/ fits)
-             \* The drain barrier: while a route admission (PUBLISH,
-             \* SUBSCRIBE, Will discovery) waits, and with BarrierOnOpen
-             \* while an open waits, nothing but that open joins a live
+             \* The drain barrier (BarrierRaised), and with BarrierOnOpen
+             \* while an open waits: nothing but that open joins a live
              \* lifecycle: it empties.
-             /\ ~(BarrierOnRoute /\ RouteWaiting)
+             /\ ~BarrierRaised
              /\ (kind = "Open" \/ ~(BarrierOnOpen /\ open_waiting))
              \* The places reserved for opens: operations other than opens
              \* take at most MaxConcurrent - OpenReserve of them.
@@ -392,9 +422,12 @@ CommitGroup(k, failed, answered) ==
     /\ waits' = IF open_state # "served" /\ ~(\E f \in batch : f.client = MaxClients)
                 THEN waits + 1 ELSE waits
     /\ pub_waits' = IF pub_state = "waiting" THEN pub_waits + 1 ELSE pub_waits
-    /\ will_waits' = IF will_state = "owed" THEN will_waits + 1 ELSE will_waits
+    \* What WillDiscoveredWithin bounds: the group commits a CONNECT waits
+    \* for its own Will while the read is owed.
+    /\ will_waits' = IF will_state = "owed" /\ will_connect = "waiting"
+                     THEN will_waits + 1 ELSE will_waits
     /\ UNCHANGED << owner_vars, fenced, next_op, sub_pending, sub_done, queue >>
-    /\ UNCHANGED << pub_state, will_state, open_waiting >>
+    /\ UNCHANGED << pub_state, will_state, will_connect, open_waiting >>
     /\ UNCHANGED << revs_out_of_order, contradiction, rev_regressed >>
 
 GroupCommit ==
@@ -576,7 +609,7 @@ Pass ==
     /\ open_state' = IF admit THEN "admitted" ELSE open_state
     /\ open_waiting' = (offered /\ ~admit)
     /\ UNCHANGED << store_vars, owner_vars, fenced, sub_pending, sub_done, waits >>
-    /\ UNCHANGED << pub_state, pub_waits, will_state, will_waits >>
+    /\ UNCHANGED << pub_state, pub_waits, will_state, will_waits, will_connect >>
     /\ UNCHANGED witnesses
 
 \* The held PUBLISH is tried when it arrives and again after each store
@@ -587,20 +620,52 @@ TryPublication(fl) ==
     pub_state' = IF fl = {} /\ ~sub_pending THEN "served" ELSE "waiting"
 
 \* An owed read of the Will inventory starts only with no lifecycle flight
-\* live (Owner::will_discovery_startable); it is asked for when it becomes
-\* owed and again right after each answer that empties the lifecycle.
+\* live (Owner::will_discovery_startable). The runtime asks for it from its
+\* poll (Runtime::discover_work_at, at most every 100 ms), which may come at
+\* any time (WillPoll), and, with PromptWillRead while a CONNECT waits for
+\* the Will, right after an answer that empties the lifecycle. The read
+\* started, the Will is published and the waiting CONNECT is answered
+\* (not modelled further: will_connect "answered").
 TryWill(fl) ==
-    will_state' = IF fl = {} /\ ~sub_pending THEN "read" ELSE "owed"
+    /\ will_state' = IF fl = {} /\ ~sub_pending THEN "read" ELSE "owed"
+    /\ will_connect' = IF will_state' = "read" /\ will_connect = "waiting"
+                       THEN "answered" ELSE will_connect
 
 PublicationArrives ==
     /\ pub_state = "absent"
     /\ TryPublication(flights)
     /\ UNCHANGED << store_vars, owner_vars, flights, fenced, next_op, sub_pending, sub_done >>
-    /\ UNCHANGED << queue, open_state, waits, pub_waits, will_state, will_waits, open_waiting >>
+    /\ UNCHANGED << queue, open_state, waits, pub_waits, will_state, will_waits,
+                    will_connect, open_waiting >>
     /\ UNCHANGED witnesses
 
+\* A client's transport is lost and its Will (delay 0) is stored pending: a
+\* read of the inventory is owed (Owner::will_discovery_owed).
 WillOwed ==
     /\ will_state = "absent"
+    /\ will_state' = "owed"
+    /\ UNCHANGED << store_vars, owner_vars, flights, fenced, next_op, sub_pending, sub_done >>
+    /\ UNCHANGED << queue, open_state, waits, pub_state, pub_waits, will_waits,
+                    will_connect, open_waiting >>
+    /\ UNCHANGED witnesses
+
+\* The client reconnects while its Will is pending: the store refuses its
+\* open while the Will is present, so the CONNECT waits (the runtime's
+\* will_connects, its Will check answered pending).
+ReconnectArrives ==
+    /\ will_connect = "absent"
+    /\ will_state = "owed"
+    /\ will_connect' = "waiting"
+    /\ UNCHANGED << store_vars, owner_vars, flights, fenced, next_op, sub_pending, sub_done >>
+    /\ UNCHANGED << queue, open_state, waits, pub_state, pub_waits, will_state,
+                    will_waits, open_waiting >>
+    /\ UNCHANGED witnesses
+
+\* The runtime's poll asks for the owed read at any time; it starts only on
+\* an empty lifecycle.
+WillPoll ==
+    /\ will_state = "owed"
+    /\ flights = {} /\ ~sub_pending
     /\ TryWill(flights)
     /\ UNCHANGED << store_vars, owner_vars, flights, fenced, next_op, sub_pending, sub_done >>
     /\ UNCHANGED << queue, open_state, waits, pub_state, pub_waits, will_waits, open_waiting >>
@@ -611,8 +676,9 @@ ProgressApply ==
         /\ ApplyCore(f)
         /\ IF pub_state = "waiting" THEN TryPublication(flights')
            ELSE UNCHANGED pub_state
-        /\ IF will_state = "owed" THEN TryWill(flights')
-           ELSE UNCHANGED will_state
+        /\ IF PromptWillRead /\ will_state = "owed" /\ will_connect = "waiting"
+           THEN TryWill(flights')
+           ELSE UNCHANGED << will_state, will_connect >>
         /\ UNCHANGED << queue, open_state, waits, pub_waits, will_waits, open_waiting >>
 
 ProgressDone ==
@@ -624,6 +690,8 @@ ProgressNext ==
     \/ Pass
     \/ PublicationArrives
     \/ WillOwed
+    \/ ReconnectArrives
+    \/ WillPoll
     \/ GroupCommit
     \/ ProgressApply
     \/ ProgressDone
@@ -675,8 +743,9 @@ OpenServedWithin == waits <= Bound
 \* commits.
 PublicationServedWithin == pub_waits <= PubBound
 
-\* Bounded progress: the owed Will discovery starts within PubBound group
-\* commits.
+\* Bounded progress: a CONNECT waiting for its own pending Will during an
+\* expiry wave sees the read of the Will inventory start (and so is
+\* answered) within PubBound group commits.
 WillDiscoveredWithin == will_waits <= PubBound
 
 \* Reachability witnesses (violated where they must be reachable).
