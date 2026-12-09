@@ -1325,6 +1325,27 @@ mod tests {
         server: TcpStream,
         clock: Arc<dyn SessionClock>,
     ) -> Connection {
+        spawn_with_handshake_budget(pool, pki, server, clock, HANDSHAKE_TIMEOUT)
+    }
+
+    /// The patience of a case's set-up: the bound of `within` and of the
+    /// client's reads.
+    const SET_UP: Duration = Duration::from_secs(5);
+
+    /// As `spawn_on_with_clock`, its handshake deadline `budget` from now:
+    /// the handshake's start is stamped that much less `HANDSHAKE_TIMEOUT`
+    /// from now, the only use the transport makes of it. A case whose
+    /// subject is not the handshake makes it part of its set-up, bounded by
+    /// the set-up's patience (`SET_UP`), not by the product's two seconds
+    /// of real time, which a busy machine can take from an unoptimised
+    /// handshake.
+    fn spawn_with_handshake_budget(
+        pool: &Reactors,
+        pki: &Pki,
+        server: TcpStream,
+        clock: Arc<dyn SessionClock>,
+        budget: Duration,
+    ) -> Connection {
         let security = Security::load(&TlsFiles {
             cert: pki.0.join("server.crt"),
             key: pki.0.join("server.key"),
@@ -1339,7 +1360,13 @@ mod tests {
             clock,
             policy: security.policy,
             stalled: None,
-            machine: Machine::new(),
+            machine: Machine {
+                phase: Phase::Handshake {
+                    start: Instant::now() + budget.saturating_sub(HANDSHAKE_TIMEOUT),
+                    received: 0,
+                },
+                ..Machine::new()
+            },
             #[cfg(feature = "test-hooks")]
             trace: (
                 crate::writer::Hooks::default(),
@@ -1379,10 +1406,8 @@ mod tests {
         rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     ) {
         let (server, socket) = socket_pair();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let connection = spawn_on_with_clock(pool, pki, server, clock);
+        socket.set_read_timeout(Some(SET_UP)).unwrap();
+        let connection = spawn_with_handshake_budget(pool, pki, server, clock, SET_UP);
         let mut client = rustls::StreamOwned::new(client(pki), socket);
         while client.conn.is_handshaking() {
             client.conn.complete_io(&mut client.sock).unwrap();
@@ -1431,15 +1456,18 @@ mod tests {
     }
 
     /// What the interruption hook of a transport whose every socket write
-    /// a signal interrupts saw: the instants of its first and last
-    /// interrupted writes, and how many it made while a frame queued for
-    /// another transport of the same reactor waited for that reactor.
+    /// a signal interrupts saw: the instant of its first interrupted write,
+    /// how many it made while a frame queued for another transport of the
+    /// same reactor waited for that reactor, and how many it made once the
+    /// hook had held its write until a budget after the first (`expire`).
     #[derive(Default)]
     struct Interruptions {
         first: Mutex<Option<Instant>>,
-        last: Mutex<Option<Instant>>,
         waiting: Mutex<Option<Weak<ConnCore>>>,
         while_waiting: AtomicUsize,
+        expire: AtomicBool,
+        expired: AtomicBool,
+        after_budget: AtomicUsize,
     }
 
     impl Interruptions {
@@ -1454,8 +1482,7 @@ mod tests {
 
         fn saw(&self) {
             let now = Instant::now();
-            self.first.lock().unwrap().get_or_insert(now);
-            *self.last.lock().unwrap() = Some(now);
+            let first = *self.first.lock().unwrap().get_or_insert(now);
             if self
                 .waiting
                 .lock()
@@ -1465,6 +1492,15 @@ mod tests {
                 .is_some_and(|other| !other.outgoing.lock().unwrap().queue.is_empty())
             {
                 self.while_waiting.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.expired.load(Ordering::SeqCst) {
+                self.after_budget.fetch_add(1, Ordering::SeqCst);
+            } else if self.expire.load(Ordering::SeqCst) {
+                // The transport's budget began at or before its first
+                // attempt, so before `first`: held here until a budget
+                // after `first`, every later attempt is past it.
+                std::thread::sleep((first + WRITE_TIMEOUT).saturating_duration_since(now));
+                self.expired.store(true, Ordering::SeqCst);
             }
         }
 
@@ -1484,11 +1520,16 @@ mod tests {
             self.while_waiting.load(Ordering::SeqCst)
         }
 
-        /// The time from the first interrupted write to the last.
-        fn span(&self) -> Duration {
-            let first = self.first.lock().unwrap().expect("an interrupted write");
-            let last = self.last.lock().unwrap().expect("an interrupted write");
-            last - first
+        /// Holds the next interrupted write until one write budget after
+        /// the first has passed, and counts the interrupted writes made
+        /// after it (`after_budget`).
+        fn expire(&self) {
+            self.expire.store(true, Ordering::SeqCst);
+        }
+
+        /// The interrupted writes made after a budget from the first.
+        fn after_budget(&self) -> usize {
+            self.after_budget.load(Ordering::SeqCst)
         }
     }
 
@@ -1795,7 +1836,11 @@ mod tests {
     /// The answer to a key update, whose every write a signal interrupts:
     /// its transport does not keep its reactor from another transport's
     /// frame for more than two bounded bursts, and it ends at one control
-    /// write budget counted from its first attempt, not at a second one.
+    /// write budget counted from its first attempt, not at a second one:
+    /// once a write is held until a budget after the first interrupted
+    /// one, no write follows. The budget is counted on the transport's own
+    /// readings, which precede the hook's, so the count holds whatever the
+    /// scheduler does between them.
     #[test]
     fn a_control_write_interrupted_at_every_attempt_shares_its_reactor_within_one_budget() {
         let pki = pki();
@@ -1808,12 +1853,16 @@ mod tests {
             client.conn.write_tls(&mut client.sock).unwrap();
         }
         let behind = seen.behind(&other);
+        seen.expire();
         let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
-        let span = seen.span();
         assert!(
-            behind <= TWO_BURSTS && span < WRITE_TIMEOUT,
-            "{behind} interrupted writes while the other frame waited; \
-             interrupted writes over {span:?}"
+            behind <= TWO_BURSTS,
+            "{behind} interrupted writes while the other frame waited"
+        );
+        assert_eq!(
+            seen.after_budget(),
+            0,
+            "interrupted writes after a budget from the first"
         );
         assert_eq!(reason, Some("tls_control_write_timeout"));
         assert!(!other.is_finished(), "{:?}", other.terminal_reason());
