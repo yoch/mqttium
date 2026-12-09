@@ -660,3 +660,171 @@ fn a_closing_flush_falls_back_two_seconds_after_its_decision() {
         pause.hold_output(false);
     });
 }
+
+/// A session clock that reads `now` once more, then `later` for good: the
+/// next sample is the one before the clock moves on.
+struct MovesAfterNextRead {
+    readings: std::sync::Mutex<(SessionClockReading, Option<SessionClockReading>)>,
+}
+
+impl MovesAfterNextRead {
+    fn new(now: SessionClockReading) -> Self {
+        Self {
+            readings: std::sync::Mutex::new((now, None)),
+        }
+    }
+
+    fn move_after_next_read(&self, later: SessionClockReading) {
+        self.readings.lock().unwrap().1 = Some(later);
+    }
+}
+
+impl crate::session_time::SessionClock for MovesAfterNextRead {
+    fn read(&self) -> Result<SessionClockReading, crate::session_time::TimeError> {
+        let mut readings = self.readings.lock().unwrap();
+        let now = readings.0;
+        if let Some(later) = readings.1.take() {
+            readings.0 = later;
+        }
+        Ok(now)
+    }
+}
+
+/// The durable deadline of the session `session`, once the store has
+/// detached it.
+fn detached_deadline(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    session: SessionId,
+) -> Option<u64> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let durable =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        if let Some(detached) = durable.sessions[&session].detached {
+            return detached.deadline;
+        }
+        assert!(Instant::now() < deadline, "the session was never detached");
+        pump(runtime);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A session with a finite expiry whose publication waits for a credit;
+/// the peer ends its input, and the waiting publication is applied while
+/// the core applies what was queued before the end: the last credit wait
+/// is cleared during the end's drain. The session clock moves on after
+/// the end is decided and before its flush is armed. The end's reserved
+/// facts survive the collection of the connection's cold part: the
+/// session's expiry counts from the end, not from the later sample.
+#[test]
+fn a_credit_wait_cleared_during_the_ends_drain_keeps_the_ends_session_clock() {
+    let sample = |tick| SessionClockReading {
+        domain: [78; 32],
+        tick,
+    };
+    let clock = Arc::new(MovesAfterNextRead::new(sample(100)));
+    with_runtime_clock(128, clock.clone(), |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        let mut connect = connect_packet(b"credit-wait-then-end");
+        connect.expiry = SessionExpiry::After(60);
+        runtime.connect(generation, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        until(runtime, |r| r.inputs.is_empty() && r.deferred_inputs.is_empty());
+        let session = runtime.sessions[b"credit-wait-then-end".as_slice()].id;
+        // The publication that waits for a credit: its connection's wait,
+        // the only state of its cold part, and the packet, queued.
+        let peer = runtime.peers.get_mut(&generation).unwrap();
+        assert!(peer.cold.is_none(), "set-up: nothing else in the cold part");
+        peer.cold_mut().capacity_wait = Some(crate::mono::now());
+        runtime.capacity_waiters += 1;
+        runtime
+            .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
+            .unwrap();
+        let decided = runtime.session_now().unwrap();
+        // The end's sample is the next read; every later one is ten
+        // seconds on.
+        clock.move_after_next_read(sample(100 + 10_000_000_000));
+        runtime.on_input_ended(generation, "eof").unwrap();
+        assert_eq!(
+            runtime.capacity_waiters, 0,
+            "set-up: the wait was not cleared during the drain"
+        );
+        closed(runtime, generation);
+        assert_eq!(close_code(directory, generation).as_deref(), Some("eof"));
+        assert_eq!(
+            Some(detached_deadline(runtime, directory, session)),
+            SessionExpiry::After(60).deadline(decided),
+            "the session's expiry counts from a sample after the end"
+        );
+    });
+}
+
+/// Model transport-credit, mutation ReplyClockAtNextVisit, the refused
+/// header's path. A session with a finite expiry; its connection sends a
+/// header the broker refuses, framed by its transport and not yet read by
+/// the core, when a CONNECT of the same client on another connection
+/// takes the session over. The take-over applies the refused header
+/// first: its DISCONNECT is queued and decides the incumbent's close. The
+/// session clock moves on before the incumbent's next visit. The close's
+/// session clock is that of the decision.
+#[test]
+fn a_header_refused_during_a_takeover_latches_the_session_clock_of_the_decision() {
+    use crate::session_time::testing::FakeClock;
+    let sample = |tick| SessionClockReading {
+        domain: [79; 32],
+        tick,
+    };
+    let clock = Arc::new(FakeClock::new(sample(100)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (old, mut client) = peer(runtime);
+        let mut connect = connect_packet(b"refused-in-takeover");
+        connect.expiry = SessionExpiry::After(60);
+        runtime.connect(old, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        until(runtime, |r| !r.peers[&old].io.has_pending_written());
+        let (new, _new_client) = peer(runtime);
+        // The incumbent's DISCONNECT stays queued: its flush lasts.
+        let pause = runtime.peers[&old].io.wire_pause();
+        pause.hold_output(true);
+        client
+            .write_all(&[0xc0, 0xff, 0xff, 0xff, 0xff, 0xff])
+            .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.peers[&old].io.framed_waiting() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "set-up: the refused header was never framed"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut again = connect_packet(b"refused-in-takeover");
+        again.clean_start = false;
+        again.expiry = SessionExpiry::After(60);
+        runtime.connect(new, again).unwrap();
+        assert_eq!(
+            runtime.peers[&old].closing().map(|(code, _)| code),
+            Some("malformed_header"),
+            "set-up: the take-over applied the refused header"
+        );
+        let decided = runtime.session_now().unwrap();
+        clock.set(sample(100 + 10_000_000_000));
+        until(runtime, |r| {
+            r.peers[&old]
+                .cold
+                .as_ref()
+                .and_then(|cold| cold.closing)
+                .is_some_and(|facts| facts.observed_at.is_some())
+        });
+        let facts = runtime.peers[&old].cold.as_ref().unwrap().closing.unwrap();
+        pause.hold_output(false);
+        assert_eq!(
+            facts.observed_at,
+            Some(decided),
+            "the close's session clock is the incumbent's next visit"
+        );
+        until(runtime, |r| !r.peers.contains_key(&old));
+    });
+}
