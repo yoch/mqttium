@@ -77,7 +77,17 @@ depend on one sector write; this record describes the corrected form.
   for a platform without identities (where it is absent by construction).
   An image whose identity cannot be read is not installed: a failed
   attempt, the image removed, both segments kept, the attempt made again
-  later; a new segment whose identity cannot be read is not named. Linux renames names, not
+  later; a new segment whose identity cannot be read is not named.
+- The same holds for the two hand-overs outside a rotation: a fresh log
+  (at creation, replacing a stale, missing or v1 log, and in a repair) is
+  the descriptor its header was synced through, never reopened by name;
+  its temporary name must name that file before the rename and `.mlog`
+  after it, or the call fails (`log_segment_replaced`: the open is
+  refused, a repair stays due and writes are refused until it succeeds).
+  Recovery promotes the `.mlog.next` descriptor it replayed and synced:
+  `.mlog.next` must name that file before the rename, and `.mlog` (with
+  `.mlog.next` gone) after it, or the open is refused and the next one
+  reads what the names hold. Linux renames names, not
   descriptors; `linkat` from the descriptor (through `/proc/self/fd`)
   cannot replace an existing name, so it cannot install a checkpoint in
   one step: the check is made around the rename, and in the private

@@ -408,6 +408,10 @@ fn descriptor_id(file: &File) -> std::io::Result<Option<FileId>> {
     file.metadata().map(|meta| file_id(&meta))
 }
 
+fn segment_replaced() -> OpenError {
+    OpenError::WriterLock(std::io::Error::other("log_segment_replaced"))
+}
+
 /// What a name of the store refers to, read without following a link.
 enum Named {
     Missing,
@@ -1027,27 +1031,36 @@ fn write_fresh_wal_atomic(
         return Err(OpenError::WriterLock(err));
     }
     let header = encode_wal_header(incarnation, base_revision, &key);
-    if let Err(err) = file.write_all(&header).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = remove_file(&tmp);
-        return Err(OpenError::WriterLock(err));
+    let id = match file
+        .write_all(&header)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| descriptor_id(&file))
+    {
+        Ok(id) => id,
+        Err(err) => {
+            drop(file);
+            let _ = remove_file(&tmp);
+            return Err(OpenError::WriterLock(err));
+        }
+    };
+    // The synced descriptor is the log: never reopened by name. Its
+    // temporary name must name its file just before the rename, and
+    // `.mlog` just after, or frames could go to a file `.mlog` does not
+    // name (see `rename_pinned`).
+    if !still_names(&tmp, id) {
+        return Err(segment_replaced());
     }
-    drop(file);
     if let Err(err) = std::fs::rename(&tmp, wal_path) {
         let _ = remove_file(&tmp);
         return Err(OpenError::WriterLock(err));
     }
     let _ = points.pass(StorePoint::FreshLogRenamed);
+    if !still_names(wal_path, id) {
+        return Err(segment_replaced());
+    }
     sync_parent_dir(wal_path)?;
-    let mut reopened = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(wal_path)
-        .map_err(OpenError::WriterLock)?;
-    reopened
-        .seek(SeekFrom::End(0))
-        .map_err(OpenError::WriterLock)?;
-    Ok((reopened, FooterKey::new(&key)))
+    file.seek(SeekFrom::End(0)).map_err(OpenError::WriterLock)?;
+    Ok((file, FooterKey::new(&key)))
 }
 
 /// A rotation in progress: `.mlog` is sealed at its base `R0` and ends at
@@ -3041,7 +3054,12 @@ fn recover_rotation(
         .write(true)
         .open(paths.next_path)
         .map_err(OpenError::WriterLock)?;
-    let next_len = next.metadata().map_err(OpenError::WriterLock)?.len();
+    let next_meta = next.metadata().map_err(OpenError::WriterLock)?;
+    let next_len = next_meta.len();
+    // The segment handed over is the descriptor replayed and synced here:
+    // `.mlog.next` must name its file before the promotion's rename, and
+    // `.mlog` after it.
+    let next_id = file_id(&next_meta);
     let new = read_v2_header(&mut next, next_len)?;
     if !old.sealed
         || new.sealed
@@ -3118,10 +3136,19 @@ fn recover_rotation(
     points
         .pass(StorePoint::RecoveryPromoting)
         .map_err(OpenError::WriterLock)?;
+    if !still_names(paths.next_path, next_id) {
+        return Err(segment_replaced());
+    }
     std::fs::rename(paths.next_path, paths.wal_path).map_err(OpenError::WriterLock)?;
     points
         .pass(StorePoint::RecoveryPromoted)
         .map_err(OpenError::WriterLock)?;
+    // A file put at `.mlog` meanwhile would be the log by name while the
+    // writes went to this descriptor: the open is refused, and the next
+    // one reads what the names hold.
+    if !still_names(paths.wal_path, next_id) || !names_nothing(paths.next_path) {
+        return Err(segment_replaced());
+    }
     sync_parent_dir(paths.wal_path)?;
     let alloc_len = if cut { valid_len } else { next_len };
     Ok(Some(RecoveredSegment {
