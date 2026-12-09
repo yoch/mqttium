@@ -56,9 +56,8 @@ use mqttiumd_store_api::{
     Resolved, SessionClockAnchor, SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    GroupRefused, OpenError, Settings, SqliteStore, StoragePolicy, WriterLease,
-    acquire_writer_lock, prepare_state_image, remove_state_sidecars, save_state_atomic,
-    sync_parent_dir,
+    GroupRefused, OpenError, PreparedImage, Settings, SqliteStore, StoragePolicy, WriterLease,
+    acquire_writer_lock, prepare_state_image_in, remove_state_sidecars, sync_parent_dir,
 };
 
 use sha2::{Digest, Sha256};
@@ -411,29 +410,96 @@ fn names_nothing(path: &Path) -> bool {
     matches!(named(path), Ok(Named::Missing))
 }
 
-fn wal_temp_path(wal_path: &Path) -> PathBuf {
+/// A new segment's temporary name, in the temporary directory of the store.
+fn wal_temp_path(temp_dir: &Path) -> PathBuf {
     let seq = ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut name = wal_path.as_os_str().to_os_string();
-    name.push(format!(".rotate.{}.{seq}.tmp", std::process::id()));
+    temp_dir.join(format!("mlog.rotate.{}.{seq}.tmp", std::process::id()))
+}
+
+/// The directory of the temporary files of the store at `db_path`:
+/// `<path>.mqttiumd-tmp`, beside it, on its file system.
+fn temp_dir_for(db_path: &Path) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(".mqttiumd-tmp");
     PathBuf::from(name)
 }
 
-/// Whether `name` is a temporary name of the store whose file name is
-/// `base`: `<base>.snapshot.<pid>.<seq>.tmp` (a checkpoint image,
-/// `prepare_state_image`), the `-journal` of such an image (SQLite's,
-/// left by a crash while it is written), or `<base>.mlog.rotate.<pid>.<seq>.tmp`
-/// (a new segment before its rename, `wal_temp_path`), with `pid` and `seq`
-/// decimal. No name the protocol keeps across a restart has this form:
-/// `<base>`, its `-wal`, `-shm` and `-journal`, `<base>.mlog`,
-/// `<base>.mlog.next` and `<base>.writer-lock`.
-fn is_store_temp(base: &str, name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(base) else {
-        return false;
-    };
-    let ids = if let Some(rest) = rest.strip_prefix(".snapshot.") {
+/// The file that records that the store owns its temporary directory, and
+/// its exact content.
+const TEMP_OWNER: &str = "owner";
+const TEMP_MARKER: &[u8] = b"mqttiumd log store temporary directory\n";
+
+fn temp_dir_not_owned() -> OpenError {
+    OpenError::WriterLock(std::io::Error::other("log_temporary_directory_not_owned"))
+}
+
+/// Writes the ownership record of `dir` and syncs it and the directory.
+fn mark_temp_dir(dir: &Path) -> Result<(), OpenError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(dir.join(TEMP_OWNER))
+        .and_then(|mut file| file.write_all(TEMP_MARKER).and_then(|()| file.sync_all()))
+        .and_then(|()| File::open(dir).and_then(|handle| handle.sync_all()))
+        .map_err(OpenError::WriterLock)
+}
+
+/// Takes, under the writer lease, the temporary directory of the store at
+/// `path`: created and marked when missing; adopted when it is a directory
+/// that holds the ownership record, or nothing but a part of it (a crash
+/// while it was written). Anything else at that name is someone else's:
+/// the open is refused and nothing there is touched. A file is never
+/// deleted for its name alone: only files of a directory the store owns.
+fn own_temp_dir(path: &Path) -> Result<PathBuf, OpenError> {
+    let dir = temp_dir_for(path);
+    match std::fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&dir).map_err(OpenError::WriterLock)?;
+            mark_temp_dir(&dir)?;
+            sync_parent_dir(&dir)?;
+            return Ok(dir);
+        }
+        Err(error) => return Err(OpenError::WriterLock(error)),
+        Ok(meta) if !meta.file_type().is_dir() => return Err(temp_dir_not_owned()),
+        Ok(_) => {}
+    }
+    let mut record = None;
+    let mut others = false;
+    for entry in std::fs::read_dir(&dir).map_err(OpenError::WriterLock)? {
+        let entry = entry.map_err(OpenError::WriterLock)?;
+        if entry.file_name() == TEMP_OWNER && entry.file_type().is_ok_and(|t| t.is_file()) {
+            record = Some(std::fs::read(entry.path()).map_err(OpenError::WriterLock)?);
+        } else {
+            others = true;
+        }
+    }
+    match record {
+        Some(record) if record == TEMP_MARKER => Ok(dir),
+        ref record if !others && record.as_ref().is_none_or(|r| TEMP_MARKER.starts_with(r)) => {
+            mark_temp_dir(&dir)?;
+            Ok(dir)
+        }
+        _ => Err(temp_dir_not_owned()),
+    }
+}
+
+/// Whether `name` is a temporary name the store gives in its directory:
+/// `snapshot.<pid>.<seq>.tmp` (a checkpoint image), the `-journal` of
+/// such an image (SQLite's, left by a crash while it is written), or
+/// `mlog.rotate.<pid>.<seq>.tmp` (a new segment before its rename), with
+/// `pid` and `seq` decimal.
+fn is_store_temp(name: &str) -> bool {
+    let ids = if let Some(rest) = name.strip_prefix("snapshot.") {
         rest.strip_suffix(".tmp")
             .or_else(|| rest.strip_suffix(".tmp-journal"))
-    } else if let Some(rest) = rest.strip_prefix(".mlog.rotate.") {
+    } else if let Some(rest) = name.strip_prefix("mlog.rotate.") {
         rest.strip_suffix(".tmp")
     } else {
         None
@@ -443,34 +509,47 @@ fn is_store_temp(base: &str, name: &str) -> bool {
         .is_some_and(|(pid, seq)| decimal(pid) && decimal(seq))
 }
 
-/// Removes the temporary files of the store at `path` that a crash or a
-/// panicked worker left. Called under the writer lease, when no image or
-/// segment of this store is being written: at open before anything
-/// creates one, and after a panicked worker was joined. None of them is
-/// needed: an image is installed only by the writer that had it written,
-/// in the same process, and a new segment is renamed by the call that
-/// wrote it or abandoned. Only regular files are removed, and only on a
-/// best-effort basis: a directory that cannot be listed does not stop the
-/// store, and a removal a power loss undoes is made again at the next open.
-fn remove_leftover_temps(path: &Path) {
-    let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
-        return;
-    };
-    let dir = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// Removes the temporary files that a crash or a panicked worker left in
+/// the temporary directory of the store, which it owns (`own_temp_dir`).
+/// Called under the writer lease, when no image or segment of this store
+/// is being written: at open before anything creates one, and after a
+/// panicked worker was joined. None of them is needed: an image is
+/// installed only by the writer that had it written, in the same process,
+/// and a new segment is renamed by the call that wrote it or abandoned.
+/// Only regular files with a temporary name are removed, on a best-effort
+/// basis: a removal a power loss undoes is made again at the next open.
+fn remove_leftover_temps(temp_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_str().is_some_and(|n| is_store_temp(base, n))
-            && entry.file_type().is_ok_and(|t| t.is_file())
+        if name.to_str().is_some_and(is_store_temp) && entry.file_type().is_ok_and(|t| t.is_file())
         {
             let _ = remove_file(entry.path());
         }
     }
+}
+
+/// Saves `state` at `path` as `save_state_atomic` does, its image written
+/// in the temporary directory of the store.
+fn save_state_in(
+    temp_dir: &Path,
+    path: &Path,
+    state: &DurableState,
+    policy: Option<&StoragePolicy>,
+    lease: &WriterLease,
+) -> Result<(), OpenError> {
+    let image = prepare_state_image_in(temp_dir, path, state, policy, lease)?;
+    if let Err(error) = remove_state_sidecars(path, lease) {
+        let _ = remove_file(&image.path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&image.path, path) {
+        let _ = remove_file(&image.path);
+        return Err(OpenError::WriterLock(error));
+    }
+    sync_parent_dir(path)
 }
 
 /// The keyed check of the footers of one log: HMAC-SHA-256 (RFC 2104)
@@ -677,12 +756,13 @@ fn seal_segment(mut file: &File) -> std::io::Result<()> {
 }
 
 fn write_fresh_wal_atomic(
+    temp_dir: &Path,
     wal_path: &Path,
     incarnation: StoreIncarnation,
     base_revision: u64,
 ) -> Result<(File, FooterKey), OpenError> {
     let key = fresh_footer_key()?;
-    let tmp = wal_temp_path(wal_path);
+    let tmp = wal_temp_path(temp_dir);
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
     // The log holds the secret of its footers: owner-only whatever the
@@ -743,7 +823,7 @@ enum Checkpoint {
     /// a temporary name. Its result is the path of the synced image.
     Writing {
         state: Arc<DurableState>,
-        worker: JoinHandle<Result<PathBuf, OpenError>>,
+        worker: JoinHandle<Result<PreparedImage, OpenError>>,
     },
     /// `<path>` names the checkpoint at `R1`.
     Installed,
@@ -792,6 +872,8 @@ enum NextFailure {
 pub struct LogStore {
     store: VolatileStore,
     path: PathBuf,
+    /// The temporary directory the store owns (`own_temp_dir`).
+    temp_dir: PathBuf,
     wal_path: PathBuf,
     wal: File,
     /// The keyed check of the footers of the current `.mlog`.
@@ -938,14 +1020,17 @@ impl LogStore {
                 if !names_nothing(&next_path) {
                     return Err(OpenError::Corrupt);
                 }
-                remove_leftover_temps(path);
+                let temp_dir = own_temp_dir(path)?;
+                remove_leftover_temps(&temp_dir);
                 let store = VolatileStore::create(incarnation, limits);
                 let initial_state = store.snapshot().map_err(OpenError::Read)?;
-                save_state_atomic(path, &initial_state, policy.as_ref(), &lease)?;
-                let (wal, footer_key) = write_fresh_wal_atomic(&wal_path, incarnation, 0)?;
+                save_state_in(&temp_dir, path, &initial_state, policy.as_ref(), &lease)?;
+                let (wal, footer_key) =
+                    write_fresh_wal_atomic(&temp_dir, &wal_path, incarnation, 0)?;
                 return Ok(Self {
                     store,
                     path: path.to_path_buf(),
+                    temp_dir,
                     wal_path,
                     wal,
                     footer_key,
@@ -987,13 +1072,15 @@ impl LogStore {
         let checkpoint_incarnation = state.ledger.incarnation();
         let mut store = VolatileStore::reopen(state);
         // Under the lease, before recovery or a rotation writes any.
-        remove_leftover_temps(path);
+        let temp_dir = own_temp_dir(path)?;
+        remove_leftover_temps(&temp_dir);
 
         // The whole file set is checked before a missing log is created or
         // a stale one replaced: a rotation in progress is completed first.
         let recovered = recover_rotation(
             RecoveryPaths {
                 path,
+                temp_dir: &temp_dir,
                 wal_path: &wal_path,
                 next_path: &next_path,
             },
@@ -1022,8 +1109,12 @@ impl LogStore {
             wal_base_rev = segment.base_revision;
             (segment.file, segment.key, segment.len, segment.alloc_len)
         } else if !wal_exists {
-            let (wal, key) =
-                write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
+            let (wal, key) = write_fresh_wal_atomic(
+                &temp_dir,
+                &wal_path,
+                checkpoint_incarnation,
+                checkpoint_rev,
+            )?;
             (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
         } else {
             let mut file = OpenOptions::new()
@@ -1068,8 +1159,12 @@ impl LogStore {
                 // power loss after its replacement could restore that one.
                 drop(file);
                 points.sync(StorePoint::DirectorySync, || sync_parent_dir(path))?;
-                let (wal, key) =
-                    write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
+                let (wal, key) = write_fresh_wal_atomic(
+                    &temp_dir,
+                    &wal_path,
+                    checkpoint_incarnation,
+                    checkpoint_rev,
+                )?;
                 (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
             } else if wal_version == WAL_VERSION_V1 {
                 // ADR 0068: a cleanly compacted header-only v1 WAL (no frames
@@ -1079,8 +1174,12 @@ impl LogStore {
                     return Err(OpenError::Corrupt);
                 }
                 drop(file);
-                let (wal, key) =
-                    write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
+                let (wal, key) = write_fresh_wal_atomic(
+                    &temp_dir,
+                    &wal_path,
+                    checkpoint_incarnation,
+                    checkpoint_rev,
+                )?;
                 (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
             } else {
                 let key = key.ok_or(OpenError::Corrupt)?;
@@ -1121,6 +1220,7 @@ impl LogStore {
         Ok(Self {
             store,
             path: path.to_path_buf(),
+            temp_dir,
             wal_path,
             wal,
             footer_key,
@@ -1370,7 +1470,7 @@ impl LogStore {
         base_revision: u64,
     ) -> Result<NextSegment, NextFailure> {
         let key = fresh_footer_key().map_err(NextFailure::NotNamed)?;
-        let tmp = wal_temp_path(&self.wal_path);
+        let tmp = wal_temp_path(&self.temp_dir);
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
@@ -1455,8 +1555,14 @@ impl LogStore {
     /// Writes and installs a checkpoint of `state` at `<path>`, on this
     /// thread.
     fn write_checkpoint(&mut self, state: &DurableState) -> Result<(), OpenError> {
-        let tmp = prepare_state_image(&self.path, state, self.policy.as_ref(), &self.lease)?;
-        self.install_prepared(&tmp)
+        let image = prepare_state_image_in(
+            &self.temp_dir,
+            &self.path,
+            state,
+            self.policy.as_ref(),
+            &self.lease,
+        )?;
+        self.install_prepared(&image)
     }
 
     /// Starts the worker that writes the image of `state`. It holds a
@@ -1464,8 +1570,9 @@ impl LogStore {
     fn spawn_image(
         &self,
         state: &Arc<DurableState>,
-    ) -> Result<JoinHandle<Result<PathBuf, OpenError>>, OpenError> {
+    ) -> Result<JoinHandle<Result<PreparedImage, OpenError>>, OpenError> {
         let path = self.path.clone();
+        let temp_dir = self.temp_dir.clone();
         let policy = self.policy.clone();
         let lease = Arc::clone(&self.lease);
         let state = Arc::clone(state);
@@ -1478,13 +1585,14 @@ impl LogStore {
                 if let Some(gate) = gate {
                     gate();
                 }
-                prepare_state_image(&path, &state, policy.as_ref(), &lease)
+                prepare_state_image_in(&temp_dir, &path, &state, policy.as_ref(), &lease)
             })
             .map_err(OpenError::WriterLock)
     }
 
     /// Installs the synced image `tmp` at `<path>`, or removes it.
-    fn install_prepared(&mut self, tmp: &Path) -> Result<(), OpenError> {
+    fn install_prepared(&mut self, image: &PreparedImage) -> Result<(), OpenError> {
+        let tmp = image.path.as_path();
         // The names the checkpoint relies on are durable before it is.
         if let Err(error) = self.settle_directory() {
             let _ = remove_file(tmp);
@@ -1573,11 +1681,11 @@ impl LogStore {
                     };
                     // The worker never waits on the writer: this join ends.
                     let installed = match worker.join() {
-                        Ok(Ok(tmp)) => self.install_prepared(&tmp),
+                        Ok(Ok(image)) => self.install_prepared(&image),
                         Ok(Err(error)) => Err(error),
                         Err(_) => {
                             // Its image, if it made one, is left behind.
-                            remove_leftover_temps(&self.path);
+                            remove_leftover_temps(&self.temp_dir);
                             Err(OpenError::WriterLock(std::io::Error::other(
                                 "checkpoint_worker_panicked",
                             )))
@@ -1683,11 +1791,11 @@ impl LogStore {
             unreachable!("matched above");
         };
         match worker.join() {
-            Ok(Ok(tmp)) => {
-                let _ = remove_file(&tmp);
+            Ok(Ok(image)) => {
+                let _ = remove_file(&image.path);
             }
             Ok(Err(_)) => {}
-            Err(_) => remove_leftover_temps(&self.path),
+            Err(_) => remove_leftover_temps(&self.temp_dir),
         }
         rotation.checkpoint = Checkpoint::Pending { state, retry_at: 0 };
     }
@@ -1775,7 +1883,8 @@ impl LogStore {
         if self.repair == Some(Repair::Log) {
             let revision = self.store.revision;
             let incarnation = self.store.ledger.incarnation();
-            let (wal, footer_key) = write_fresh_wal_atomic(&self.wal_path, incarnation, revision)?;
+            let (wal, footer_key) =
+                write_fresh_wal_atomic(&self.temp_dir, &self.wal_path, incarnation, revision)?;
             self.wal = wal;
             self.footer_key = footer_key;
             self.wal_len = WAL_HEADER_LEN;
@@ -2531,6 +2640,7 @@ fn encode_admin_record(buf: &mut Vec<u8>, command: &AdminCommand) {
 /// The three names recovery reads.
 struct RecoveryPaths<'a> {
     path: &'a Path,
+    temp_dir: &'a Path,
     wal_path: &'a Path,
     next_path: &'a Path,
 }
@@ -2642,7 +2752,8 @@ fn recover_rotation(
             // `save_state_atomic`, step by step: the image synced under
             // its temporary name, the sidecars removed, the rename, the
             // directory sync.
-            let tmp = prepare_state_image(paths.path, &state, policy, lease)?;
+            let tmp =
+                prepare_state_image_in(paths.temp_dir, paths.path, &state, policy, lease)?.path;
             let installed = points
                 .pass(StorePoint::RecoveryImageWritten)
                 .map_err(OpenError::WriterLock)
