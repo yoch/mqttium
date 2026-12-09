@@ -1024,14 +1024,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The single-owner loop's wait (`owner_wait`) and its `epoll_wait`;
-/// returns the clock read after the poll.
+/// The single-owner loop's wait (`owner_wait`) and its `epoll_wait`, or,
+/// after a pass that left work, a poll that does not block
+/// (`net::inline_poll_now`); returns the clock read after the poll.
 pub(super) fn owner_poll(
     runtime: &mut Runtime<'_>,
     leftover: bool,
     deferred: bool,
 ) -> Result<Instant, Failure> {
-    let until = owner_wait(runtime, leftover, deferred);
+    if leftover {
+        // A pass that left work polls without blocking: no bound to
+        // compute, no clock reading before the poll, no sleep advertised.
+        return crate::net::inline_poll_now().map_err(|_| Failure::plain("reactor_poll"));
+    }
+    let until = owner_wait(runtime, false, deferred);
     #[cfg(test)]
     BEFORE_OWNER_POLL.with(|seam| {
         if let Some(seam) = seam.borrow_mut().as_mut() {
@@ -1039,14 +1045,10 @@ pub(super) fn owner_poll(
         }
     });
     #[cfg(test)]
-    if !leftover {
-        census_bound(runtime, until);
-    }
+    census_bound(runtime, until);
     let now = crate::net::inline_wait(until).map_err(|_| Failure::plain("reactor_poll"))?;
     #[cfg(test)]
-    if !leftover {
-        census_woke(None, false, until, now);
-    }
+    census_woke(None, false, until, now);
     Ok(now)
 }
 
