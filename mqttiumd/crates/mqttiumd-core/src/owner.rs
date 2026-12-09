@@ -5187,6 +5187,11 @@ impl Owner {
             Change::Pubsub(change) => {
                 let input_ref = input.as_ref().ok_or(STALE)?;
                 self.apply_pubsub(change, input_ref)?;
+                // What the store released may let a refused Will in
+                // (record 0071); with no Will waiting, one flag is read.
+                if self.will_waits_for_stored() && Self::returns_stored(input_ref) {
+                    self.will_stored_released();
+                }
             }
             Change::Will(change) => self.apply_will(*change)?,
             Change::Nothing => {
@@ -5561,7 +5566,8 @@ impl Owner {
     /// cleared or replaced a retained value, which a Will refused for
     /// message references or payload bytes may wait for (record 0071).
     fn retained_admitted(&mut self, slot: usize, admission: &Finished) {
-        if self.slots[slot].retain
+        if self.will_waits_for_stored()
+            && self.slots[slot].retain
             && admission.phase == CommandPhase::Consumed
             && matches!(
                 admission.facts,

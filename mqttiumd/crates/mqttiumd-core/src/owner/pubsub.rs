@@ -4387,6 +4387,28 @@ impl Owner {
         Ok(())
     }
 
+    /// Whether the input a change of the deliveries or of the retained
+    /// values applied is a release of message references or payload bytes
+    /// by the store: a stored delivery finished, expired or consumed, a
+    /// retained value cleared or replaced at QoS 0, or the deliveries the
+    /// expiry sweep removed.
+    pub(super) fn returns_stored(input: &Input) -> bool {
+        match input {
+            Input::StoreResult {
+                reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+                ..
+            } => matches!(
+                facts,
+                CommitFacts::DeliveryFinished { .. }
+                    | CommitFacts::DeliveryExpired { .. }
+                    | CommitFacts::DeliveryConsumed { .. }
+                    | CommitFacts::RetainedQos0Stored { .. }
+            ),
+            Input::MessagesExpired { .. } => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn apply_pubsub(&mut self, change: Change, input: &Input) -> Result<(), CoreFault> {
         let stale = CoreFault::StalePlan;
         if matches!(input, Input::Continue { continuation, .. } if self.release_continuation == Some(*continuation))
@@ -4404,8 +4426,6 @@ impl Owner {
                 let flight = self.pubsub.retained.take().ok_or(stale)?;
                 if finished.facts.is_some() {
                     self.stored_targets_committed(flight.publication, &flight.targets);
-                    // A retained value cleared or replaced.
-                    self.will_stored_released();
                 }
                 self.remember_finished(finished)?;
             }
@@ -4539,8 +4559,6 @@ impl Owner {
                 self.pubsub
                     .connections
                     .invalidate_reads_for(target, delivery_id);
-                // The store returned the reference of the delivery.
-                self.will_stored_released();
             }
             Change::Settings { index, value } => {
                 match index {
@@ -4825,8 +4843,6 @@ impl Owner {
                 }
                 self.remember_finished(finished)?;
                 self.pubsub.deliveries.remove(slot);
-                // The store returned the reference of the delivery.
-                self.will_stored_released();
                 self.last_finished_delivery = Some((target, finished_pi));
                 self.pubsub
                     .connections
@@ -5112,8 +5128,6 @@ impl Owner {
                         self.push_ready_target_once(target);
                     }
                 }
-                // The expiry sweep of the store returned their references.
-                self.will_stored_released();
             }
             Change::Written { slot, complete } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
