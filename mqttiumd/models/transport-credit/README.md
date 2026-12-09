@@ -71,14 +71,17 @@ python ../tools/formal/run_tlc.py --models-dir models/transport-credit --list
 python ../tools/formal/run_tlc.py --models-dir models/transport-credit
 ```
 
-34 configurations, the whole directory in about fifteen minutes on the
-four-core ARM board; the largest, `safety-shard-flush` (three frames, a
-shard and the flush together), explores 2,414,496 distinct states in
-under three minutes, and the three liveness configurations with a shard
-and the flush (two frames) 152,356 states each. With three frames the
-liveness configurations exceed the board's budget: their constants stop at
-two, which covers one frame of each producer, not two frames of the same
-one behind the target.
+38 configurations, the whole directory in about twenty-five minutes on
+the four-core ARM board shared with other work, one worker; the largest,
+`safety-shard-flush` (three frames, a shard and the flush together),
+explores 3,506,416 distinct states, and the three liveness configurations
+with a shard and the flush (two frames) 222,150 states each. With three
+frames the liveness configurations exceed the board's budget: their
+constants stop at two, which covers one frame of each producer, not two
+frames of the same one behind the target. The four mutations of the
+deadline after the last byte, the end in two steps, the close that waits
+for publications only and the reply's clock read at the next visit run
+with one or two frames: each is found within a few hundred states.
 
 ## What is modelled
 
@@ -94,7 +97,11 @@ untracked one. Its receipts wait in `reports`; `stalledN` counts those the
 lane has refused. A turn's flush routes the receipts of the shard's frames
 to its inbox and offers the coordinator's to the lane. The task ends on
 cancellation, on one of its deadlines, on frames it took and cannot start,
-or on a transport error at any time.
+or on a transport error at any time. The plain task may also observe
+the write's budget once the last byte of a write left
+(`TaskDeadlineAfterLastByte`): every frame of that write, a single one
+included, is on the wire and none has its receipt yet; `FinishRetire`
+reports each Complete.
 
 `ConnCore::finish_task` is two steps. `FinishSeal`, under the output lock:
 the queue stops accepting (`OutgoingState::accepting_frames`) and its
@@ -112,10 +119,17 @@ every frame up to the watermark was written, or expired before its first
 byte, and its receipt, if it asked for one, is in its owner's lane. A
 failure never advances it.
 
-The closing flush (`CoreBeginFlush`). The core latches the close facts
-(the cause and the session clock), sets `closing`, which refuses the
-shard's frames from now on, and takes as target the frames admitted so
-far. The retirement begins when the watermark reaches the target
+The closing flush (`CoreBeginFlush`). For a closing reply the core
+queued, the core latches the close facts (the cause and the session clock,
+both at the decision), sets `closing`, which refuses the shard's frames
+from now on, and takes as target the frames admitted so far. The end of
+the peer's input is two steps, as `Runtime::on_input_ended` is: the end is
+decided and its facts latched (`CoreInputEndRead`), the inputs already
+queued are applied while the task keeps writing (any step of the core or
+the task may come between: a refusal's reply, a write that completes, a
+protocol error that closes), then the flush is armed
+(`CoreInputEndLatch`), unless the retirement began meanwhile; a decision
+taken during the drain keeps the end's facts. The retirement begins when the watermark reaches the target
 (`CoreFlushComplete`, at once when it already has), when the clock reaches
 the fallback (`CoreFlushFallback`), when a receipt reports a failure
 (`CoreCollect`), or when the task ends (`CoreObserveEnd`); none of them
@@ -168,15 +182,30 @@ read (a poisoned lock), which is not modelled.
   PUBLISH; the model lets it sweep at any instant after the retirement
   began, a superset that contains the one chunk. The witness pins the
   chunk: a completion at `WRITTEN_SLOTS + 1`.
-- `finish_close` waits for the task while a tracked frame remains; the
-  runtime waits only while a publication (QoS 0 or above) of the
-  connection waits for its receipt, or on TLS. A tracked acknowledgement,
-  CONNACK or PINGRESP the close fails without waiting, as the released
-  code did: its Failed says the write is not known to have completed, and
-  no message's outcome depends on it. The model's frames stand for the
-  publications.
+- `finish_close` waits for the task while a tracked frame of the
+  coordinator remains, a publication or not (a PUBREL, an
+  acknowledgement, a CONNACK). The kind of a frame (`kind`) is chosen
+  only in `mut-close-waits-for-publications-only`, the released close that
+  waited for publications alone: elsewhere the close treats both kinds
+  alike and the choice would only duplicate states. Only a publication
+  carries an expiry (Started, NotStarted).
 - The session clock has two instants: the flush either ends before it
-  moves or after; the fallback fires once it has moved.
+  moves or after; the fallback fires once it has moved. It moves while the
+  connection is closing, which includes the instants between a closing
+  reply's decision and the visit that armed its flush in the released
+  code (`mut-reply-clock-at-next-visit`).
+- Order between owners. A turn's receipts reach both owners in one step
+  (`Emit`); the code pushes the shard's to its inbox first, then the
+  coordinator's to its lane, so a shard can read the receipt of a later
+  frame before the coordinator reads that of an earlier one. No guard of
+  the model reads the relative order of the lane and the inbox (the shard
+  reads only its inbox; the close reads the inbox only once the task has
+  finished), and no consumer of the code compares receipts of different
+  owners: each owner applies its receipts to its own frame table and its
+  own sessions, and the closing flush reads the watermark, which the task
+  publishes only once it holds no receipt. What the model and the code
+  establish is FIFO wire disposition (frames leave, and the watermark
+  advances, in their order of admission) and per-owner receipt order.
 - The three steps of `ConnCore::stop` are in `MTakeoverInFlight`; the
   seal a DISCONNECT puts on the queue is in `MDisconnectQueue`.
 
@@ -237,6 +266,10 @@ with another frame waiting, and one frame written while another failed.
 | `mut-coord-only-cutoff` | The flush is done once the coordinator's table holds nothing up to the target: untracked frames and the shard's are not seen. | `FlushCoversAdmitted` |
 | `mut-unlatched-refusal-observed-at` | A closing reply latches its code and leaves the clock to the retirement. | `CloseFactsImmutable` |
 | `mut-timeout-overwrites-cause` | The failure of a write during the flush replaces the latched code. | `CloseFactsImmutable` |
+| `mut-single-frame-failed-at-deadline` | `Task::finish` retires only the frames of a coalesced write: a single frame whose last byte left before the budget was observed (`write_timeout`) is failed. | `WireOutcomeExact` |
+| `mut-end-facts-after-drain` | `on_input_ended` keeps the end's facts in a local variable while it applies the queued inputs and writes them only if the peer did not begin its retirement meanwhile: a refusal whose reply was written before its flush was armed retires under its own code. | `CloseFactsImmutable` |
+| `mut-close-waits-for-publications-only` | The close waits for the transport only while a publication remains: a PUBLISH's peer, a PUBREL or an acknowledgement whose receipt the task still holds is failed by the sweep, its Complete published after the peer is removed. | `WireOutcomeExact` |
+| `mut-reply-clock-at-next-visit` | A closing reply (`Peer::set_closing`) records its code and instant; the session clock is read at the connection's next visit, after the clock moved. | `CloseFactsImmutable` |
 
 Witnesses of the mutations of the closing flush and of the routing at the
 end of a task, each a deterministic test that fails on the released code:
@@ -377,7 +410,10 @@ the runtime's frame table and close.
 | `CoreFinishClose` | `finish_close`, from `Runtime::close` and from the retiring pass of `connections_at`. A second sweep at the end of `connections_at` (`stale_frames_dirty`) fails any frame whose peer left the table | `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`), without `Preserve`. No test pins the path with a QoS 1 PUBLISH pending |
 | `ShardSubmit` | `OutgoingHandle::try_send_outgoing`, which is `ConnCore::try_send` for the shard: refused while `closing`, a tracked frame reserving its receipt (`ShardIoRoute::reserve_write`) under the output lock | `a_retired_shard_frame_reaches_its_shard_complete_and_the_rest_fails_once` (`net.rs`) |
 | `ShardCollect` | `ShardInbox::drain_into`, the shard's reading of its inbox | `a_retired_shard_frame_reaches_its_shard_complete_and_the_rest_fails_once` (`net.rs`), the test reading the inbox |
-| `CoreBeginFlush` | `Runtime::begin_closing_flush`, from `Runtime::on_input_ended` and from every closing reply the core queues (a refusal, its DISCONNECT, a take-over): `Runtime::latch_close_facts`, then `ConnCore::arm_flush` under the output lock; done at once, `Runtime::close` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`, `a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush` (`runtime_tests/input_end_flush.rs`) |
+| `CoreBeginFlush` | `Runtime::begin_closing_flush`, from every closing reply the core queues (a refusal, its DISCONNECT, a take-over) in the step that queued it: `Runtime::latch_close_facts`, then `ConnCore::arm_flush` under the output lock; done at once, `Runtime::close` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`, `a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush` (`runtime_tests/input_end_flush.rs`) |
+| `CoreSettleReply` | None: only the mutation `ReplyClockAtNextVisit` reaches it (`Runtime::settle_closing` at the visit after the decision) | No deterministic replay |
+| `CoreInputEndRead` | `Runtime::on_input_ended`: the end's facts latched before `drain_inputs` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |
+| `CoreInputEndLatch` | `Runtime::on_input_ended` after `drain_inputs`: `Runtime::begin_closing_flush`, unless the retirement began | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |
 | `CoreFlushComplete` | `Connection::flush_complete` against `PeerCold::flush_target` in `connections_at`, then `Runtime::close` under the latched facts; the task's `ConnCore::advance_published_seq` wakes the core | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`, `a_shard_pubrel_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |
 | `ClockAdvances` | The session clock moves | `a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush` (`runtime_tests/input_end_flush.rs`), with a fake clock |
 | `CoreFlushFallback` | `CLOSE_FLUSH_FALLBACK` in `peer_deadline_check`, from `CloseFacts::decided` | No deterministic replay: the fallback is a wait of two seconds |
@@ -390,8 +426,9 @@ the runtime's frame table and close.
 | `TaskCancelled` | `is_cancelled()` at the start of `turn` of both tasks, and before a write of the plain task (`output_turn`, `write_attempt`) | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more`, `cancellation_reports_every_accepted_output_frame` (`net.rs`) |
 | `TaskDeadline` | `Active::deadline` in `write_attempt` and `Encoded::deadline` in the TLS task; `StalledState::stalled_since` against `RESULT_WAIT` in `flush_reports` | `nonreading_peer_expires_one_absolute_write_budget` (`net.rs`) for the write; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane` (`net.rs`) for the receipt, with the start of the wait set by the test |
 | `TaskTransportError` | Any other `Err` of `turn` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) |
+| `TaskDeadlineAfterLastByte` | `write_attempt`'s check of the budget after the socket took the last byte of a write (`write_timeout`), plain task only | `a_coalesced_write_whose_last_byte_meets_its_deadline_retires_every_frame` (`net.rs`) |
 | `TaskSealFails` | `WriteFailure::Failed` of `prepare_expiry` in `write_attempt`, the frame staying in `Task::active`; `next_write` in `net/tls.rs`, which keeps the frames in `Machine::unsealed` when `prepare_expiry` or `frame_ciphertext` fails | `a_frame_that_cannot_start_fails_once_and_the_frame_before_it_keeps_its_completion` (`net.rs`) for the plain task; no test makes a TLS frame fail to seal |
-| `FinishRetire` | `Task::finish`, `Active::retire_written`: the whole frames of a write the socket took in part, or of every frame when `write_attempt`'s check of the budget after the last byte ended the task, before `finish_task`; the TLS task retires none | `a_failed_write_after_a_partial_batch_reports_its_whole_frames_written` (`net.rs`); `a_coalesced_write_whose_last_byte_meets_its_deadline_retires_every_frame` (`net.rs`) for every frame; the trace check (`trace/`) |
+| `FinishRetire` | `Task::finish`, `Active::retire_written`: the whole frames of a write the socket took in part, or every frame of a write, one or several, when `write_attempt`'s check of the budget after the last byte ended the task, before `finish_task`; the TLS task retires none (it reports a record's frames at the attempt that wrote its last byte) | `a_failed_write_after_a_partial_batch_reports_its_whole_frames_written` (`net.rs`); `a_coalesced_write_whose_last_byte_meets_its_deadline_retires_every_frame` (`net.rs`) for every frame; the trace check (`trace/`) |
 | `FinishSeal`, `FinishPublish` | `ConnCore::finish_task`, called by `Driven::finish` of both tasks | `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once`, `cancellation_reports_every_accepted_output_frame`; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane` for a lane with no room (`mut-drop-at-finish`); `a_retired_shard_frame_reaches_its_shard_complete_and_the_rest_fails_once` for the routing of a shard's receipts |
 | `FinishFlag` | `retire` in `net/reactor.rs`: `finished.store(true)` after `task.finish(code)` | `a_link_does_not_read_finished_while_its_task_publishes_its_terminal_facts` (`net/reactor.rs`) |
 | `SocketChanges` | The peer reads or does not | `nonreading_peer_expires_one_absolute_write_budget` |

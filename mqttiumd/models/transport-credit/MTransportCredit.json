@@ -40,6 +40,10 @@
     {"config": "MTransportCredit-mut-single-chunk-before-sweep.cfg", "expect": "violation", "invariant": "FactsPreserved"},
     {"config": "MTransportCredit-mut-coord-only-cutoff.cfg", "expect": "violation", "invariant": "FlushCoversAdmitted"},
     {"config": "MTransportCredit-mut-unlatched-refusal-observed-at.cfg", "expect": "violation", "invariant": "CloseFactsImmutable"},
-    {"config": "MTransportCredit-mut-timeout-overwrites-cause.cfg", "expect": "violation", "invariant": "CloseFactsImmutable"}
+    {"config": "MTransportCredit-mut-timeout-overwrites-cause.cfg", "expect": "violation", "invariant": "CloseFactsImmutable"},
+    {"config": "MTransportCredit-mut-single-frame-failed-at-deadline.cfg", "expect": "violation", "invariant": "WireOutcomeExact"},
+    {"config": "MTransportCredit-mut-end-facts-after-drain.cfg", "expect": "violation", "invariant": "CloseFactsImmutable"},
+    {"config": "MTransportCredit-mut-close-waits-for-publications-only.cfg", "expect": "violation", "invariant": "WireOutcomeExact"},
+    {"config": "MTransportCredit-mut-reply-clock-at-next-visit.cfg", "expect": "violation", "invariant": "CloseFactsImmutable"}
   ]
 }
