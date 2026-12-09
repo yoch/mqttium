@@ -1,0 +1,14 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -4181,6 +4181,11 @@
+             }
+             // A requested release is submitted as a PUBREL with room would
+             // have been. Refused, this wake waits for what it lacks.
++            // MUTANT wake-submits-nothing: the wake is consumed and the
++            // requested release is never submitted.
++            if self.requested_release().is_some() {
++                return Ok(Change::ReleaseYield);
++            }
+             if let Some(slot) = self.requested_release() {
+                 let change = self.plan_release(slot, None, draft)?;
+                 self.plan_held_release(self.slots[slot].session, None, draft)?;

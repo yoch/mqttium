@@ -1,0 +1,24 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -4527,6 +4527,21 @@
+         // of it is judged as such, by the phase and the answers its slot
+         // holds, whether or not the finished history still holds it.
+         if in_flight.phase == CommandPhase::RejectedCertain {
++            // MUTANT fenced-refusal-rearmed: a repeated fenced refusal of the
++            // retained release arms a second deadline.
++            if in_flight.answers.names(effect)
++                && matches!(
++                    reply,
++                    StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced))
++                )
++            {
++                return Ok(Change::Await {
++                    slot: index,
++                    phase: CommandPhase::RejectedCertain,
++                    resolution: None,
++                    armed: Some(self.arm_deadline(draft)?),
++                });
++            }
+             let kept = Finished::new(
+                 operation,
+                 in_flight.answers.clone(),

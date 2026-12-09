@@ -1,0 +1,24 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -3341,9 +3341,8 @@
+             session: session.id,
+             generation: connection,
+         };
+-        if self.control_collision(connection, packet) {
+-            return protocol_error(draft);
+-        }
++        // MUTANT collision-behind-gate: the guard every PUBLISH meets is
++        // examined before the identifier collision, which it hides.
+         if matches!(packet, InboundPacket::Publish { .. })
+             && (self.pubsub.control_pending() || !self.lifecycle.is_empty())
+         {
+@@ -3353,6 +3352,9 @@
+                 wake: WakeCondition::ResultDelivered,
+             }));
+         }
++        if self.control_collision(connection, packet) {
++            return protocol_error(draft);
++        }
+         match packet {
+             InboundPacket::Subscribe { .. }
+             | InboundPacket::Unsubscribe { .. }

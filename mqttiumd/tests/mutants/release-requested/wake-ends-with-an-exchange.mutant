@@ -1,0 +1,14 @@
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -2065,6 +2065,11 @@ impl Owner {
+     }
+ 
+     fn remove_session_at(&mut self, index: usize) -> Result<Session, CoreFault> {
++        // MUTANT wake-ends-with-an-exchange: the wake is taken as addressed
++        // to a requested exchange, and ends with the session that held it.
++        if !self.release_requested_slots.is_empty() {
++            self.release_continuation = None;
++        }
+         let last = self
+             .sessions
+             .len()
