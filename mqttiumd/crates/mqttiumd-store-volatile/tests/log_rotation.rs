@@ -296,6 +296,38 @@ impl Run {
         committed
     }
 
+    /// With the image worker held at a closed gate, steps below the cap of
+    /// `.mlog.next` (every one committed, none waiting for the worker)
+    /// until the next frame is one that waits at the cap; then has `open`
+    /// sent from another thread `delay` later, and takes that step, whose
+    /// answer it returns with the thread. The gate opens while the writer
+    /// waits at the cap however long the steps before took.
+    fn step_at_cap_then_open(
+        &mut self,
+        open: std::sync::mpsc::Sender<()>,
+        delay: std::time::Duration,
+    ) -> (Result<bool, ()>, std::thread::JoinHandle<()>) {
+        let cap = 2 * self.checkpoint_bytes;
+        let mut frame = 0;
+        for _ in 0..64 {
+            let before = logical_len(&self.next());
+            if before >= cap {
+                break;
+            }
+            assert_eq!(self.step(), Ok(true), "below the cap: {before} of {cap}");
+            frame = logical_len(&self.next()).saturating_sub(before);
+        }
+        assert!(
+            logical_len(&self.next()) >= cap,
+            "the cap {cap} is reached, frames of {frame}"
+        );
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            open.send(()).unwrap();
+        });
+        (self.step(), opener)
+    }
+
     /// Steps until `until` holds after a committed step; panics if more
     /// than 64 steps do not get there.
     fn step_until(&mut self, until: impl Fn(&Self) -> bool) {
@@ -477,6 +509,14 @@ fn crash_at(
     }
     if late {
         run.step_until(|r| r.next().exists());
+        // The first attempt fails at its installation: collected now, by
+        // the explicit checkpoint, which joins the worker. Left to a later
+        // write, a worker slower than the log would have it collected at
+        // the cap, which refuses that frame.
+        assert!(
+            run.world.store.compact().is_err(),
+            "the first attempt fails"
+        );
         let in_next = |r: &Run| logical_len(&r.next()) > HEADER + 3 * 200;
         run.step_until(in_next);
         assert_eq!(
@@ -1210,23 +1250,13 @@ fn a_failing_sync_after_the_promotion_is_reported_by_the_checkpoint_and_holds_th
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
     script.lock().unwrap().broken = true;
-    let opener = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        open.send(()).unwrap();
-    });
-    let mut at_cap = None;
-    for _ in 0..64 {
-        let committed = run.step();
-        if run.world.store.checkpoint_stats().cap_waits > 0 {
-            at_cap = Some(committed);
-            break;
-        }
-        assert_eq!(committed, Ok(true), "below the cap");
-    }
+    let (at_cap, opener) =
+        run.step_at_cap_then_open(open, std::time::Duration::from_millis(300));
     opener.join().unwrap();
+    assert_eq!(run.world.store.checkpoint_stats().cap_waits, 1);
     assert_eq!(
         at_cap,
-        Some(Ok(false)),
+        Ok(false),
         "the frame that completed the rotation waits for its sync"
     );
     assert!(!run.next().exists());
@@ -1681,13 +1711,11 @@ fn a_frame_past_the_cap_waits_for_the_checkpoint() {
     let (gate, open) = closed_gate();
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
-    let opener = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        open.send(()).unwrap();
-    });
     let started = std::time::Instant::now();
-    run.step_until(|r| r.world.store.checkpoint_stats().cap_waits > 0);
+    let (at_cap, opener) =
+        run.step_at_cap_then_open(open, std::time::Duration::from_millis(400));
     opener.join().unwrap();
+    assert_eq!(at_cap, Ok(true), "the frame at the cap is committed");
     assert!(started.elapsed() >= std::time::Duration::from_millis(300));
     let stats = run.world.store.checkpoint_stats();
     assert_eq!((stats.cap_waits, stats.cap_refusals), (1, 0), "{stats:?}");
