@@ -560,3 +560,19 @@ fn the_watermark_covers_a_written_frame_that_asks_for_no_receipt() {
         "a receipt for a frame that asked for none: {written:?}"
     );
 }
+
+/// The test schedule `write_before_arm` is a set-up: when the task cannot
+/// write what was admitted before the flush is armed (its output held
+/// here), the set-up fails at its deadline instead of arming the flush
+/// as if the frames had left.
+#[test]
+#[should_panic(expected = "set-up: the watermark never reached")]
+fn a_write_before_arm_that_misses_its_deadline_fails_the_set_up() {
+    let (connection, _peer) = pair();
+    connection.hold_output(true);
+    connection
+        .try_send_outgoing(disconnect(0x81, correlation(1)))
+        .unwrap();
+    connection.write_before_arm(true);
+    connection.arm_flush();
+}
