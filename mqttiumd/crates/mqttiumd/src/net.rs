@@ -2352,7 +2352,8 @@ impl ConnCore {
 
     /// A test's schedule (`Connection::write_before_arm`): the task writes
     /// every frame admitted so far, and publishes its watermark, before the
-    /// flush is armed. Bounded by five seconds.
+    /// flush is armed. A set-up: it fails the test if the watermark misses
+    /// its five-second deadline.
     #[cfg(test)]
     fn await_written_before_arm(&self) {
         if !self.written_before_arm.load(Ordering::Acquire) {
@@ -2361,9 +2362,15 @@ impl ConnCore {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let admitted = self.outgoing.lock().map_or(0, |state| state.admitted);
-            if self.published_seq.load(Ordering::SeqCst) >= admitted || Instant::now() >= deadline {
+            let published = self.published_seq.load(Ordering::SeqCst);
+            if published >= admitted {
                 return;
             }
+            assert!(
+                Instant::now() < deadline,
+                "set-up: the watermark never reached what was admitted before the arm \
+                 ({published} of {admitted})"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
