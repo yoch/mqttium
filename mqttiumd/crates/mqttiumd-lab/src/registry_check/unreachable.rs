@@ -64,6 +64,7 @@ fn refusal_of_a_commit(derived: &Derived) -> bool {
             "ReleasePending",
             "AnswerHeldAccept",
             "AnswerHeldResent",
+            "ReleaseRequested",
         ],
         "rejected_certain",
     )
@@ -85,13 +86,34 @@ fn commit_of_a_refusal(derived: &Derived) -> bool {
     )
 }
 
+/// An identifier collision at a slot that holds an exchange.
+fn collision_at_an_exchange(derived: &Derived) -> bool {
+    derived.event == "PublishQos2"
+        && derived.class != Class::Modelled("Absent")
+        && derived.facts.get("publish_gate") == Some("collision")
+}
+
+/// The attempt of the release continuation for an exchange that is not
+/// in ReleaseRequested.
+fn wake_outside_a_request(derived: &Derived) -> bool {
+    derived.event == "ReleaseWake" && derived.class != Class::Modelled("ReleaseRequested")
+}
+
+const COLLISION: &str = "publish_gate: the collision is met only at an Absent slot (catalogue, \
+                         record 0074 as amended); the deriver yields it nowhere else";
+
+const WAKE: &str = "the continuation's attempt addresses only the exchange it selects, the \
+                    requested release the shadow predicts (`Shadow::requested_release`), whose \
+                    stored state the shadow check holds to ReleaseRequested";
+
 const CONTRADICTION: &str = "history: a result of the other terminal class that answers a \
                              retained effect contradicts the history the owner retains of the \
                              exchange's operation; it is never consistent";
 
 /// No exchange that has not been released yet has a release command: a
 /// release is created only from AwaitPubrel or AnswerHeldResent, by the
-/// PUBREL of the exchange.
+/// PUBREL of the exchange, or from ReleaseRequested, by the wake that
+/// submits it (record 0074): a requested release has issued none.
 pub fn no_release_before_pubrel(world: &World) -> Result<(), String> {
     for (raw_pid, slot) in &world.shadow.slots {
         let stored = world.owner.raw_exchange(PRODUCER, pid(*raw_pid));
@@ -100,6 +122,7 @@ pub fn no_release_before_pubrel(world: &World) -> Result<(), String> {
             Some(
                 RawExchangeState::AdmissionPending { .. }
                     | RawExchangeState::AwaitPubrel
+                    | RawExchangeState::ReleaseRequested
                     | RawExchangeState::AnswerHeld { .. }
             )
         );
@@ -235,6 +258,119 @@ pub const BACKINGS: &[(&str, Backing)] = &[
             reason: "an exchange whose answer is held has no release command, so a \
                      release result cannot belong to it",
             check: no_release_before_pubrel,
+        },
+    ),
+    (
+        "inbound_qos2.release_requested.admission_result.rejected_current",
+        Backing::GuardContradiction {
+            reason: CONTRADICTION,
+            excludes: refusal_of_a_commit,
+        },
+    ),
+    (
+        "inbound_qos2.release_requested.release_result.current",
+        Backing::StateInvariant {
+            reason: "a requested release has issued no release command, so a release result \
+                     cannot belong to it",
+            check: no_release_before_pubrel,
+        },
+    ),
+    (
+        "inbound_qos2.admission_pending.publish.collision",
+        Backing::GuardContradiction {
+            reason: COLLISION,
+            excludes: collision_at_an_exchange,
+        },
+    ),
+    (
+        "inbound_qos2.await_pubrel.publish.collision",
+        Backing::GuardContradiction {
+            reason: COLLISION,
+            excludes: collision_at_an_exchange,
+        },
+    ),
+    (
+        "inbound_qos2.release_requested.publish.collision",
+        Backing::GuardContradiction {
+            reason: COLLISION,
+            excludes: collision_at_an_exchange,
+        },
+    ),
+    (
+        "inbound_qos2.release_pending.publish.collision",
+        Backing::GuardContradiction {
+            reason: COLLISION,
+            excludes: collision_at_an_exchange,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_accept.publish.collision",
+        Backing::GuardContradiction {
+            reason: COLLISION,
+            excludes: collision_at_an_exchange,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_refusal.publish.collision",
+        Backing::GuardContradiction {
+            reason: COLLISION,
+            excludes: collision_at_an_exchange,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_resent.publish.collision",
+        Backing::GuardContradiction {
+            reason: COLLISION,
+            excludes: collision_at_an_exchange,
+        },
+    ),
+    (
+        "inbound_qos2.absent.wake.unreachable",
+        Backing::GuardContradiction {
+            reason: WAKE,
+            excludes: wake_outside_a_request,
+        },
+    ),
+    (
+        "inbound_qos2.admission_pending.wake.unreachable",
+        Backing::GuardContradiction {
+            reason: WAKE,
+            excludes: wake_outside_a_request,
+        },
+    ),
+    (
+        "inbound_qos2.await_pubrel.wake.unreachable",
+        Backing::GuardContradiction {
+            reason: WAKE,
+            excludes: wake_outside_a_request,
+        },
+    ),
+    (
+        "inbound_qos2.release_pending.wake.unreachable",
+        Backing::GuardContradiction {
+            reason: WAKE,
+            excludes: wake_outside_a_request,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_accept.wake.unreachable",
+        Backing::GuardContradiction {
+            reason: WAKE,
+            excludes: wake_outside_a_request,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_refusal.wake.unreachable",
+        Backing::GuardContradiction {
+            reason: WAKE,
+            excludes: wake_outside_a_request,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_resent.wake.unreachable",
+        Backing::GuardContradiction {
+            reason: WAKE,
+            excludes: wake_outside_a_request,
         },
     ),
 ];

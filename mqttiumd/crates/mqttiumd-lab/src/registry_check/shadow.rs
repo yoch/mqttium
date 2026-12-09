@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, VecDeque};
 use mqttiumd_core::contract::command::Recipe;
 use mqttiumd_core::contract::effects::{Effect, Input};
 use mqttiumd_core::contract::ids::{
-    ConnectionGeneration, DeadlineToken, EffectId, ExchangeId, InboundPacketId, OperationId,
-    SessionId,
+    ConnectionGeneration, ContinuationId, DeadlineToken, EffectId, ExchangeId, InboundPacketId,
+    OperationId, SessionId,
 };
 use mqttiumd_core::contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
 use mqttiumd_core::contract::packet::{AckReason, InboundPacket, OutboundFrame};
@@ -64,6 +64,9 @@ pub enum Belief {
     AnswerHeld { resent: bool, refusal: bool },
     /// Its PUBREC left, or the admission committed without a connection.
     AwaitPubrel,
+    /// Its PUBREL was applied and no release command came of it: the
+    /// release is requested and waits for the owner's wake (record 0074).
+    ReleaseRequested,
     /// Its release `op` was submitted and has no terminal result.
     ReleasePending { op: usize },
     /// Its release `op` was refused as fenced: the release is kept for a
@@ -120,6 +123,17 @@ pub struct Shadow {
     /// The exchanges the step being observed ends: the one its change
     /// ends, and the one whose held answer it releases.
     pub(super) ending: Vec<(u16, usize, bool)>,
+    /// The release continuation the owner drew when the adapter asked for
+    /// the wake of its deferred releases, until a step of it is applied
+    /// (record 0074, machine `release_continuation`).
+    pub continuation: Option<ContinuationId>,
+    /// The slot index after the last requested release a continuation
+    /// submitted: the next one serves the first requested release from
+    /// there, in turn.
+    pub release_cursor: usize,
+    /// A lifecycle `Persist` of the producer was emitted and is not
+    /// answered: every PUBLISH is held back (`publish_gate`).
+    pub lifecycle_pending: bool,
 }
 
 /// The packet identifier of an inbound frame of the producer, and the frame.
@@ -166,8 +180,43 @@ impl Shadow {
     pub fn waiting(&self, pid: u16) -> Option<usize> {
         match self.slots.get(&pid)?.belief {
             Belief::AdmissionPending { op } | Belief::ReleasePending { op } => Some(op),
-            Belief::ReleaseFenced { .. } | Belief::AnswerHeld { .. } | Belief::AwaitPubrel => None,
+            Belief::ReleaseFenced { .. }
+            | Belief::AnswerHeld { .. }
+            | Belief::AwaitPubrel
+            | Belief::ReleaseRequested => None,
         }
+    }
+
+    /// The requested release a continuation step serves: the first in slot
+    /// order from the slot after the last one served, else the first.
+    pub fn requested_release(&self) -> Option<u16> {
+        let requested: Vec<(usize, u16)> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.belief == Belief::ReleaseRequested)
+            .filter_map(|(pid, _)| {
+                self.table
+                    .iter()
+                    .position(|p| *p == Some(*pid))
+                    .map(|index| (index, *pid))
+            })
+            .collect();
+        requested
+            .iter()
+            .filter(|(index, _)| *index >= self.release_cursor)
+            .min()
+            .or_else(|| requested.iter().min())
+            .map(|(_, pid)| *pid)
+    }
+
+    /// Whether the adapter asks for the wake: a release is requested and
+    /// no continuation is outstanding (`Owner::release_wake_owed`).
+    pub fn wake_owed(&self) -> bool {
+        self.continuation.is_none()
+            && self
+                .slots
+                .values()
+                .any(|slot| slot.belief == Belief::ReleaseRequested)
     }
 
     /// Whether the owner still retains `op`: the operation its slot waits
@@ -181,7 +230,9 @@ impl Shadow {
                     Belief::AdmissionPending { op: waited } => waited == op,
                     Belief::ReleasePending { op: waited }
                     | Belief::ReleaseFenced { op: waited } => waited == op || slot.admission == op,
-                    Belief::AnswerHeld { .. } | Belief::AwaitPubrel => slot.admission == op,
+                    Belief::AnswerHeld { .. } | Belief::AwaitPubrel | Belief::ReleaseRequested => {
+                        slot.admission == op
+                    }
                 }
         });
         live || self.retained.contains(&op)
@@ -281,6 +332,9 @@ impl Shadow {
         for (id, effect) in effects {
             match effect {
                 Effect::Persist { command } => {
+                    if matches!(command.recipe.get(), Recipe::SessionLifecycle(_)) {
+                        self.lifecycle_pending = true;
+                    }
                     let Some((kind, pid, exchange, facts)) = recipe_target(command.recipe.get())
                     else {
                         continue;
@@ -331,6 +385,15 @@ impl Shadow {
                         }
                         OpKind::Release => {
                             let mut reissued = None;
+                            if matches!(input, Input::Continue { .. })
+                                && let Some(index) =
+                                    self.table.iter().position(|p| *p == Some(pid))
+                                && self.slots.get(&pid).is_some_and(|slot| {
+                                    slot.belief == Belief::ReleaseRequested
+                                })
+                            {
+                                self.release_cursor = index + 1;
+                            }
                             if let Some(slot) = self.slots.get_mut(&pid) {
                                 if let Belief::ReleaseFenced { op: refused } = slot.belief {
                                     reissued = Some(refused);
@@ -343,6 +406,11 @@ impl Shadow {
                             }
                         }
                     }
+                }
+                Effect::Continue { continuation }
+                    if matches!(input, Input::MaintainReceipts) =>
+                {
+                    self.continuation = Some(*continuation);
                 }
                 Effect::ResolveAndFence { operation } => {
                     if let Some(op) = self.op_of(*operation) {
@@ -391,6 +459,30 @@ impl Shadow {
         }
         // The input, judged by what it reported and what was emitted.
         match input {
+            // An applied step of the outstanding continuation consumes it.
+            Input::Continue { continuation, .. } if self.continuation == Some(*continuation) => {
+                self.continuation = None;
+            }
+            // A PUBREL served with no release command of its exchange is
+            // consumed into a requested release (record 0074).
+            Input::Packet {
+                packet: InboundPacket::Pubrel { packet_id },
+                ..
+            } => {
+                let pid = packet_id.get();
+                let released = touched.is_some_and(|op| {
+                    self.ops[op].kind == OpKind::Release && self.ops[op].pid == pid
+                });
+                if !released
+                    && let Some(slot) = self.slots.get_mut(&pid)
+                    && matches!(
+                        slot.belief,
+                        Belief::AwaitPubrel | Belief::AnswerHeld { resent: true, .. }
+                    )
+                {
+                    slot.belief = Belief::ReleaseRequested;
+                }
+            }
             Input::ConnectionClosed { connection } if self.conn == Some(*connection) => {
                 self.conn = None;
                 closed = Some(*connection);

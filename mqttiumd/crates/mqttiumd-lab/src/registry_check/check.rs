@@ -72,6 +72,7 @@ pub fn class_of(raw: Option<&RawExchange>) -> Class {
         None => Class::Modelled("Absent"),
         Some(RawExchangeState::AdmissionPending { .. }) => Class::Modelled("AdmissionPending"),
         Some(RawExchangeState::AwaitPubrel) => Class::Modelled("AwaitPubrel"),
+        Some(RawExchangeState::ReleaseRequested) => Class::Modelled("ReleaseRequested"),
         Some(RawExchangeState::ReleasePending { .. }) => Class::Modelled("ReleasePending"),
         Some(RawExchangeState::AnswerHeld { resent: true, .. }) => {
             Class::Modelled("AnswerHeldResent")
@@ -116,7 +117,19 @@ pub fn target(shadow: &Shadow, action: &Action) -> Option<(u16, &'static str)> {
                 },
             ))
         }
-        Action::Deadline { .. } | Action::Close | Action::Reconnect => None,
+        // The attempt the continuation makes for the exchange it selects.
+        Action::Continue => {
+            shadow.continuation?;
+            if super::continuation::selection(shadow) != "requested" {
+                return None;
+            }
+            Some((shadow.requested_release()?, "ReleaseWake"))
+        }
+        Action::Deadline { .. }
+        | Action::Close
+        | Action::Reconnect
+        | Action::PubrelShort { .. }
+        | Action::Wake => None,
     }
 }
 
@@ -134,7 +147,7 @@ pub fn identity(shadow: &Shadow, op: usize) -> &'static str {
     let waited = match slot.belief {
         Belief::AdmissionPending { op } => Some((OpKind::Admit, op)),
         Belief::ReleasePending { op } | Belief::ReleaseFenced { op } => Some((OpKind::Release, op)),
-        Belief::AnswerHeld { .. } | Belief::AwaitPubrel => None,
+        Belief::AnswerHeld { .. } | Belief::AwaitPubrel | Belief::ReleaseRequested => None,
     };
     match waited {
         Some((kind, waited)) if kind == record.kind && waited != op => "stale",
@@ -166,7 +179,7 @@ impl Facts {
             .map(|(_, value)| *value)
     }
 
-    fn set(&mut self, dimension: &'static str, value: &'static str) {
+    pub(super) fn set(&mut self, dimension: &'static str, value: &'static str) {
         self.values.push((dimension, value));
     }
 
@@ -259,6 +272,17 @@ pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
         |order: Option<u64>| order.is_some_and(|order| shadow.preceded(order, Some((pid, None))));
     match *action {
         Action::Publish { big, .. } => {
+            // The stage 1 alphabet has no SUBSCRIBE or UNSUBSCRIBE: no
+            // identifier collision; a lifecycle transition under way holds
+            // every PUBLISH back.
+            out.set(
+                "publish_gate",
+                if shadow.lifecycle_pending {
+                    "held"
+                } else {
+                    "open"
+                },
+            );
             let carried = shadow.slots.get(&pid).is_none_or(|slot| {
                 shadow
                     .conn
@@ -372,7 +396,14 @@ pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
                 };
             }
         }
-        Action::Deadline { .. } | Action::Close | Action::Reconnect => {}
+        Action::Continue => {
+            out.release = shadow.held_release(None);
+        }
+        Action::Deadline { .. }
+        | Action::Close
+        | Action::Reconnect
+        | Action::PubrelShort { .. }
+        | Action::Wake => {}
     }
     out
 }
@@ -437,10 +468,11 @@ pub fn demand(
             }
         }
         ("AwaitPubrel", "PublishQos2") => usize::from(first),
-        ("ReleasePending", "PublishQos2") => 1,
+        ("ReleasePending" | "ReleaseRequested", "PublishQos2") => 1,
         ("AwaitPubrel", "Pubrel") => command,
         ("AnswerHeldResent", "Pubrel") => command + bystander,
-        ("ReleasePending", "Pubrel") => 0,
+        ("ReleasePending" | "ReleaseRequested", "Pubrel") => 0,
+        ("ReleaseRequested", "ReleaseWake") => command + bystander,
         (_, "Pubrel") => 1,
         ("AdmissionPending", "AdmissionResult") if settled => match value("outcome") {
             "committed" | "rejected_certain" if !attached => 0,
@@ -658,6 +690,9 @@ pub struct Observation<'a> {
     pub returned_input_matches: Option<bool>,
     pub pre_raw: Option<RawExchange>,
     pub post_raw: Option<RawExchange>,
+    /// The state class after the step of a machine whose state is not the
+    /// stored exchange (`release_continuation`), as the shadow derives it.
+    pub post_class: Option<&'static str>,
     pub attributed: &'a Attributed,
 }
 
@@ -703,7 +738,9 @@ pub fn compare(rule: &Rule, seen: &Observation<'_>) -> Vec<(Kind, String)> {
         ));
     }
     if !matches!(seen.stepped.outcome, StepOutcome::Fatal(_)) {
-        let after = class_of(seen.post_raw.as_ref());
+        let after = seen
+            .post_class
+            .map_or_else(|| class_of(seen.post_raw.as_ref()), Class::Modelled);
         if after != Class::Modelled(leak(&rule.next_state_class)) {
             out.push((
                 Kind::NextState,
@@ -756,7 +793,10 @@ fn leak(name: &str) -> &'static str {
         "AnswerHeldRefusal" => "AnswerHeldRefusal",
         "AnswerHeldResent" => "AnswerHeldResent",
         "AwaitPubrel" => "AwaitPubrel",
+        "ReleaseRequested" => "ReleaseRequested",
         "ReleasePending" => "ReleasePending",
+        "WakeIdle" => "WakeIdle",
+        "WakeOutstanding" => "WakeOutstanding",
         _ => "?",
     }
 }
@@ -773,7 +813,8 @@ pub fn divergence(shadow: &Shadow, pid: u16, raw: Option<&RawExchange>) -> Optio
                         Belief::AdmissionPending { op },
                         RawExchangeState::AdmissionPending { operation, .. },
                     ) => shadow.ops[op].operation == operation,
-                    (Belief::AwaitPubrel, RawExchangeState::AwaitPubrel) => true,
+                    (Belief::AwaitPubrel, RawExchangeState::AwaitPubrel)
+                    | (Belief::ReleaseRequested, RawExchangeState::ReleaseRequested) => true,
                     (
                         Belief::ReleasePending { op },
                         RawExchangeState::ReleasePending {
