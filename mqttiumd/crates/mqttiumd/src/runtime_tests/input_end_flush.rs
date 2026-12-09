@@ -731,7 +731,9 @@ fn a_credit_wait_cleared_during_the_ends_drain_keeps_the_ends_session_clock() {
         runtime.connect(generation, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
-        until(runtime, |r| r.inputs.is_empty() && r.deferred_inputs.is_empty());
+        until(runtime, |r| {
+            r.inputs.is_empty() && r.deferred_inputs.is_empty()
+        });
         let session = runtime.sessions[b"credit-wait-then-end".as_slice()].id;
         // The publication that waits for a credit: its connection's wait,
         // the only state of its cold part, and the packet, queued.
