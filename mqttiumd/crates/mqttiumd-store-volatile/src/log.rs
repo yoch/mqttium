@@ -662,49 +662,43 @@ fn is_image_left_beside(path: &Path) -> bool {
         .is_ok_and(|same| same && &header == b"SQLite format 3\0")
 }
 
-/// Removes, under the writer lease, the checkpoint images that the
-/// binaries before the temporary directory of the store wrote beside the
-/// database at `path` and that a crash left there:
-/// `<name>.snapshot.<pid>.<seq>.tmp` (`<name>` the file name of the
-/// database, `pid` and `seq` decimal) when `is_image_left_beside` holds,
-/// and the `-journal` SQLite may have left beside such an image, when it
-/// is a regular file of the effective user. The journal is removed first:
-/// a crash between the two leaves the image, removed at the next open.
-/// Nothing else is removed: a file with that name but another content (the
-/// events journal of the broker), one a store was opened at (another
-/// store's checkpoint), a link, or a file of another user is kept. The
-/// binary that wrote them used the same names only for these images.
-fn remove_images_left_beside(path: &Path) {
+/// The files beside the database at `path` that look like checkpoint
+/// images the binaries before the temporary directory of the store wrote
+/// there and a crash left: `<name>.snapshot.<pid>.<seq>.tmp` (`<name>` the
+/// file name of the database, `pid` and `seq` decimal) for which
+/// `is_image_left_beside` holds. Nothing is removed: an operator's own
+/// standalone SQLite backup can have that name, that header and no name
+/// of a store beside it, so the predicate cannot tell the two apart. They
+/// are reported (`LogStore::take_leftover_notice`), for the operator to
+/// remove. Read under the writer lease; a directory that cannot be listed
+/// gives none.
+fn images_left_beside(path: &Path) -> Vec<PathBuf> {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return;
+        return Vec::new();
     };
     let dir = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
     let prefix = format!("{name}.snapshot.");
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let is_image_name = file_name
-            .to_str()
-            .and_then(|n| n.strip_prefix(&prefix))
-            .and_then(|rest| rest.strip_suffix(".tmp"))
-            .is_some_and(is_pid_seq);
-        let image = entry.path();
-        if !is_image_name || !is_image_left_beside(&image) {
-            continue;
-        }
-        let mut journal = image.as_os_str().to_os_string();
-        journal.push("-journal");
-        let journal = PathBuf::from(journal);
-        if own_regular_file(&journal) {
-            let _ = remove_file(&journal);
-        }
-        let _ = remove_file(&image);
-    }
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix(&prefix))
+                .and_then(|rest| rest.strip_suffix(".tmp"))
+                .is_some_and(is_pid_seq)
+        })
+        .map(|entry| entry.path())
+        .filter(|image| is_image_left_beside(image))
+        .collect();
+    found.sort();
+    found
 }
 
 /// Removes the temporary files that a crash or a panicked worker left in
@@ -1153,6 +1147,11 @@ pub struct LogStore {
     stalled: bool,
     /// Whether the stall was reported ([`LogStore::take_stall_notice`]).
     stall_reported: bool,
+    /// What looks like checkpoint images an earlier binary left beside the
+    /// database, found at the open and kept (`images_left_beside`).
+    left_beside: Vec<PathBuf>,
+    /// Whether they were reported ([`LogStore::take_leftover_notice`]).
+    left_beside_reported: bool,
     points: Points,
     /// A failed checkpoint is not attempted again before this instant,
     /// unless the log grew by the threshold.
@@ -1265,7 +1264,7 @@ impl LogStore {
                 }
                 let temp_dir = own_temp_dir(&mut points, path)?;
                 remove_leftover_temps(&temp_dir);
-                remove_images_left_beside(path);
+                let left_beside = images_left_beside(path);
                 let store = VolatileStore::create(incarnation, limits);
                 let initial_state = store.snapshot().map_err(OpenError::Read)?;
                 save_state_in(
@@ -1302,6 +1301,8 @@ impl LogStore {
                     dir_sync_due: false,
                     stalled: false,
                     stall_reported: false,
+                    left_beside,
+                    left_beside_reported: false,
                     points,
                     retry_after: None,
                     stats: CheckpointStats::default(),
@@ -1325,7 +1326,7 @@ impl LogStore {
         // Under the lease, before recovery or a rotation writes any.
         let temp_dir = own_temp_dir(&mut points, path)?;
         remove_leftover_temps(&temp_dir);
-        remove_images_left_beside(path);
+        let left_beside = images_left_beside(path);
 
         // The whole file set is checked before a missing log is created or
         // a stale one replaced: a rotation in progress is completed first.
@@ -1497,6 +1498,8 @@ impl LogStore {
             dir_sync_due: false,
             stalled: false,
             stall_reported: false,
+            left_beside,
+            left_beside_reported: false,
             points,
             retry_after: None,
             stats: CheckpointStats::default(),
@@ -1535,6 +1538,28 @@ impl LogStore {
         let notice = self.stalled && !self.stall_reported;
         self.stall_reported |= notice;
         notice
+    }
+
+    /// The files beside the database that the open found looking like
+    /// checkpoint images an earlier binary left there after a crash
+    /// (`<name>.snapshot.<pid>.<seq>.tmp`, a regular file of the effective
+    /// user with a SQLite header and no name of a store derived from it).
+    /// They are kept, as any `-journal` beside them: such a file may be an
+    /// operator's own backup. Removing them is the operator's decision.
+    #[must_use]
+    pub fn images_left_beside(&self) -> &[PathBuf] {
+        &self.left_beside
+    }
+
+    /// Their count, once, the first time it is asked after an open that
+    /// found any: the notice to report to the operator. `None` afterwards
+    /// and when there are none.
+    pub fn take_leftover_notice(&mut self) -> Option<usize> {
+        if self.left_beside_reported || self.left_beside.is_empty() {
+            return None;
+        }
+        self.left_beside_reported = true;
+        Some(self.left_beside.len())
     }
 
     /// The cause of a write answered unknown before its frame was written.
