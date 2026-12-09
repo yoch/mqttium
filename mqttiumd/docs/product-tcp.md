@@ -652,6 +652,16 @@ the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in
 the receipt reception use the normal build and its normal autocheckpoint.
 
+In `--storage-mode log` three events report the state of the store's
+files, each at the `ops` level and once per occurrence
+([record 0075](decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md)):
+
+| Event | Details | Meaning and recovery |
+| - | - | - |
+| `log_store_stalled` | `cause: checkpoint_rename_undetermined`, `recovery: reopen` | a rename's effect could not be told: nothing more is written (writes answered unknown) until the broker is restarted, which reads which checkpoint holds |
+| `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint image was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until the image is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one image write (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
+| `log_store_leftovers` | `images: <count>`, `cleanup: operator` | at start, files `<db>.snapshot.<pid>.<seq>.tmp` beside the database look like checkpoint images an earlier binary left after a crash. They are kept, as is any `-journal` beside them, since a backup can look the same: remove them yourself once you know they are not yours |
+
 ## System reception
 
 ```bash
