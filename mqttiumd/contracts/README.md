@@ -26,6 +26,7 @@ or a reception stays bound to the digest it names.
 | 7 December 2026 | The requirement register regenerated: records 0013, 0055 and 0071 as amended since, record 0072 added | `77cfd7acbd28aa2c50833855d50b4f82e41c2fedd14f4824e813170cfd727345` | `39dd25b8ab33794491c16ac5277f5dec754bbb46f12d52bf04b5ec503c2afb25` |
 | 7 December 2026 | The requirement register regenerated: record 0044 as amended (the coordinator without delivery shards makes no periodic pass) | `39dd25b8ab33794491c16ac5277f5dec754bbb46f12d52bf04b5ec503c2afb25` | `42f1725367d157bfc157c42ea95a16245fececdfe7dd6cf28f9ed9787163ea96` |
 | 8 December 2026 | Record 0077: the product-event schema admits `single_owner` in `ready` and the command kind `Resolve`, and the closed readiness record carries no second cap; the requirement register regenerated with record 0077 | `42f1725367d157bfc157c42ea95a16245fececdfe7dd6cf28f9ed9787163ea96` | `a3f397978a4d1312ea2ff7c9f4c2ae99a1b772281bb46272b2c189b89f5ef7a7` |
+| 8 December 2026 | Record 0078: one named amendment of P1 for `inbound_qos2` (guards `correlation`, `history`, `terminal_answer`, `session_connection`, `deadline`, `admission_limits`, `answer_order`, the bystander clause of `effect_capacity`, three held state classes), applied by a series of commits integrated as a whole, and the requirement register regenerated with record 0078; one row for the series | `a3f397978a4d1312ea2ff7c9f4c2ae99a1b772281bb46272b2c189b89f5ef7a7` | `1cf4f9d706f0aa1b399f5534e361e72fb8584effb6d6f49f445c7b44b1014d4c` |
 
 Earlier digests are named by the reports and journals of the receptions that
 used them (`docs/reports/`, `docs/reception/`).
@@ -45,7 +46,7 @@ used them (`docs/reports/`, `docs/reception/`).
 | `v1/assertions.json` | Assertion names, their meaning and the requirements they serve |
 | `v1/requirements.json` | Every identifier the specification defines, each with its source: a chapter or an accepted decision record |
 | `v1/p1.catalog.json` | Vocabulary of the transition registry: machines, state classes, event classes, guard dimensions, effects |
-| `v1/p1.transitions.json` | Transition registry of P1. Status `complete`: every guard point of every cell has exactly one rule |
+| `v1/p1.transitions.json` | Transition registry of P1. Status `complete`: every guard point of every cell has exactly one rule, and for the machine `inbound_qos2` the rules are checked against the owner (record 0078; see Registry coverage) |
 | `examples/v1/index.json` | Every example, and for each invalid one the code and pointer it must be refused with |
 
 ## Rules every v1 document follows
@@ -408,6 +409,40 @@ enumerated. A cell may have at most 4 096 guard points and a registry
 262 144 over all its cells; the sizes are computed with checked arithmetic
 and a wider registry is refused (`coverage-budget-exceeded`) before any
 point exists. The catalogue schema bounds its lists as well.
+
+For the machine `inbound_qos2`, `complete` also means checked fidelity
+(record 0078). The registry checker of `mqttiumd-lab`
+(`src/registry_check/`, gated by `tests/registry_check.rs`) steps the real
+owner from its recovered state through the histories of one producer
+session over two Packet Identifiers and successive connections, to five
+actions (six on demand, `MQTTIUMD_REGISTRY_DEPTH=6`), in three profiles of
+stage 1, and compares each step with the rule its guard point selects:
+disposition, next state, required and forbidden effects. The guard point is
+derived from a shadow model of what the checker supplied and what the owner
+emitted, never from the owner's decision. The machine is `complete` only
+while all of these hold:
+
+- the list of known disagreements (`registry_check::gaps::KNOWN_GAPS`, keyed
+  by rule, kind and cause) is empty;
+- the shadow and the owner's stored data never diverge;
+- no reachable pre-state selects an UNREACHABLE rule, and each UNREACHABLE
+  rule is backed by a check the checker executes (a guard contradiction on
+  every derived point, a state invariant on every reached state, or a
+  profile exclusion that names its profile);
+- every effect of a step belongs to the exchange its event addresses, or is
+  the held answer of the one other exchange the shadow predicts the step
+  releases (record 0050);
+- the demand on the effect box is derived from the other guards, the profile
+  and that predicted held answer only, and each probe runs one place short
+  of it and with exactly enough.
+
+The perimeter is stage 1: the events PublishQos2, Pubrel, AdmissionResult
+and ReleaseResult in the seven states of the machine. The deadlines of an
+operation and the reissue of a fenced release as events of the registry,
+SUBSCRIBE and UNSUBSCRIBE and what they hold back, the release continuation
+and requested releases of record 0074, the end of a session, a store that
+collects receipts or retires identities, and the machine `command` are not
+checked yet.
 
 ### Results
 
