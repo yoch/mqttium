@@ -5366,10 +5366,21 @@ impl Active {
         }
     }
 
-    /// Moves into `reports`, in order, the receipts of the frames of a
-    /// coalesced batch whose every byte left: they were written, whatever
-    /// happens to the rest (SO3). The frames left are the unwritten ones.
-    fn retire_written(&mut self, reports: &mut Vec<Report>) {
+    /// Moves into `reports`, in order, the receipts of the frames of this
+    /// write whose every byte left: they were written, whatever happens to
+    /// the rest (SO3). For a coalesced batch the frames left are the
+    /// unwritten ones; a single frame is retired when its last byte left
+    /// (the deadline `write_attempt` checks after the write). Returns
+    /// whether a frame of the write is left unwritten.
+    fn retire_written(&mut self, reports: &mut Vec<Report>) -> bool {
+        if self.batch.is_empty() {
+            let total = self.frame.total_len();
+            if self.offset < total {
+                return true;
+            }
+            Task::push_completion(reports, self.frame.correlation, self.frame.report, total);
+            return false;
+        }
         let mut end = 0usize;
         let whole = self
             .batch
@@ -5382,6 +5393,7 @@ impl Active {
         for (correlation, report, bytes) in self.batch.drain(..whole) {
             Task::push_completion(reports, correlation, report, bytes);
         }
+        !self.batch.is_empty()
     }
 
     /// `model-trace`: the frames of this write.
@@ -6246,12 +6258,14 @@ impl Driven for Task {
         let mut retired: Vec<String> = Vec::new();
         #[cfg(feature = "model-trace")]
         let offset = task.active.as_ref().map_or(0, |act| act.offset);
-        // The whole frames of a batch the socket took in part are reported
-        // written, before the failures of the rest, each to its owner.
+        // The whole frames of the write in progress are reported written,
+        // before the failures of the rest, each to its owner: those of a
+        // batch the socket took in part, or a single frame whose last byte
+        // left before the deadline ended the task.
         let mut written = Vec::new();
         let active = match task.active.take() {
-            Some(mut act) if !act.batch.is_empty() => {
-                act.retire_written(&mut written);
+            Some(mut act) => {
+                let unwritten = act.retire_written(&mut written);
                 #[cfg(feature = "model-trace")]
                 retired.extend(written.iter().filter_map(|report| match report {
                     Report::Written(Written::Complete { correlation, .. }) => {
@@ -6259,13 +6273,12 @@ impl Driven for Task {
                     }
                     _ => None,
                 }));
-                if act.batch.is_empty() {
-                    Vec::new()
-                } else {
+                if unwritten {
                     act.correlations()
+                } else {
+                    Vec::new()
                 }
             }
-            Some(act) => act.correlations(),
             None => Vec::new(),
         };
         #[cfg(feature = "model-trace")]
