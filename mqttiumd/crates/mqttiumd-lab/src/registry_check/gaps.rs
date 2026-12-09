@@ -247,12 +247,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
     KnownGap {
         rule: "inbound_qos2.admission_pending.committed.authorize",
         kind: Kind::RequiredEffectMissing,
-        cause: Cause::Detached,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.committed.authorize",
-        kind: Kind::RequiredEffectMissing,
         cause: Cause::HeldAnswer,
         depth: 0,
     },
@@ -302,12 +296,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         rule: "inbound_qos2.admission_pending.rejected.refuse",
         kind: Kind::RequiredEffectMissing,
         cause: Cause::BystanderRoom,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.rejected.refuse",
-        kind: Kind::RequiredEffectMissing,
-        cause: Cause::Detached,
         depth: 0,
     },
     KnownGap {
@@ -344,12 +332,6 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
         rule: "inbound_qos2.await_pubrel.publish.replay",
         kind: Kind::RequiredEffectMissing,
         cause: Cause::HeldResend,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.release_pending.committed.complete",
-        kind: Kind::RequiredEffectMissing,
-        cause: Cause::Detached,
         depth: 0,
     },
     KnownGap {
