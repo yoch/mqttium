@@ -172,7 +172,7 @@
     {
       "decision": "0030",
       "path": "docs/decisions/0030-finite-session-expiry.md",
-      "sha256": "3c3bba6118f212f8c197f84e4bf90ec44462561051413a0e2747b98a4581f5d4"
+      "sha256": "1b65695b0fc229d52b3d029bc802cb2b5328e6a010ea4ff651f0c054a6f0839b"
     },
     {
       "decision": "0031",
@@ -352,7 +352,7 @@
     {
       "decision": "0069",
       "path": "docs/decisions/0069-concurrent-distinct-session-open-batching.md",
-      "sha256": "f9acbe3a2060788130dd154d871ecd4a430d3aedcb2109212424d54d52f2145d"
+      "sha256": "6240336136014606466c184078b6c84f0a43b042693cfbcb0db932d741451a1b"
     },
     {
       "decision": "0070",
