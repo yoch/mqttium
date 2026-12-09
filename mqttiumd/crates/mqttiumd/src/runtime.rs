@@ -563,9 +563,14 @@ impl PeerCold {
         self.behind.len() < BEHIND_PACKETS && bytes <= BEHIND_BYTES - self.behind_bytes
     }
 
+    /// Nothing of the cold part is owed: the end's reserved facts
+    /// (`input_end`) included, which a collection during the end's drain
+    /// (the last credit wait cleared there) would otherwise free before
+    /// they are latched.
     #[inline]
     fn is_empty(&self) -> bool {
         self.opened_by_foreign.is_none()
+            && self.input_end.is_none()
             && self.closing.is_none()
             && self.held_packet.is_none()
             && self.capacity_wait.is_none()
