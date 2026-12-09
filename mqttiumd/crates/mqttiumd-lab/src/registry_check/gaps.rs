@@ -198,26 +198,8 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
     },
     KnownGap {
         rule: "inbound_qos2.admission_pending.committed.authorize",
-        kind: Kind::Disposition,
-        cause: Cause::BystanderRoom,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.committed.authorize",
-        kind: Kind::NextState,
-        cause: Cause::BystanderRoom,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.committed.authorize",
         kind: Kind::NextState,
         cause: Cause::HeldAnswer,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.committed.authorize",
-        kind: Kind::RequiredEffectMissing,
-        cause: Cause::BystanderRoom,
         depth: 0,
     },
     KnownGap {
@@ -252,26 +234,8 @@ pub const KNOWN_GAPS: &[KnownGap] = &[
     },
     KnownGap {
         rule: "inbound_qos2.admission_pending.rejected.refuse",
-        kind: Kind::Disposition,
-        cause: Cause::BystanderRoom,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.rejected.refuse",
-        kind: Kind::NextState,
-        cause: Cause::BystanderRoom,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.rejected.refuse",
         kind: Kind::NextState,
         cause: Cause::HeldAnswer,
-        depth: 0,
-    },
-    KnownGap {
-        rule: "inbound_qos2.admission_pending.rejected.refuse",
-        kind: Kind::RequiredEffectMissing,
-        cause: Cause::BystanderRoom,
         depth: 0,
     },
     KnownGap {

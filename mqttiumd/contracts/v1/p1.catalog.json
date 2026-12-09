@@ -68,7 +68,7 @@
       "values": [
         {
           "value": "sufficient",
-          "meaning": "The effect box and the result reserve can hold what the transition publishes."
+          "meaning": "The effect box and the result reserve can hold what the transition publishes, and the box can also hold the held answer of another exchange that the step releases beside its own effects (record 0050; record 0074, as amended)."
         },
         {
           "value": "insufficient",

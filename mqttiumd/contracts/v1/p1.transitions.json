@@ -200,6 +200,9 @@
       "state_class": "AdmissionPending",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "effect_capacity": [
+          "sufficient"
+        ],
         "connection": [
           "resumed"
         ]
@@ -233,6 +236,9 @@
       "state_class": "AdmissionPending",
       "event_class": "PublishQos2",
       "guard_partition": {
+        "effect_capacity": [
+          "sufficient"
+        ],
         "connection": [
           "same"
         ]
@@ -259,6 +265,45 @@
         "MU-01"
       ],
       "justification": "ADR 0001: a client may not resend on a live connection (MQTT 5, section 4.4), and nothing it sends can restart a stalled admission. The packet is absorbed like a replay: the exchange already owns its admission, and the only answer owed is the PUBREC of its resolution."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.publish.defer",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "PublishQos2",
+      "guard_partition": {
+        "effect_capacity": [
+          "insufficient"
+        ]
+      },
+      "disposition": "DEFER",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006",
+        "DEM-015"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0050; record 0074, as amended; record 0078: the repeat releases the held answer of another exchange that nothing precedes any more, and the box lacks the room for it for now. The PUBLISH is handed back intact and nothing changes: the held answer stays held. With no held answer to release the repeat consumes nothing and its capacity is sufficient. An empty effect set."
     },
     {
       "id": "inbound_qos2.admission_pending.committed.authorize",
