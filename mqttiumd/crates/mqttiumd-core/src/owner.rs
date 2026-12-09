@@ -3020,6 +3020,47 @@ impl Owner {
         Ok(())
     }
 
+    /// Gives the admission's command the PUBLISH's payload, which
+    /// `plan_admission` left to the committed step: moved when `last`
+    /// (nothing reads the input after it), shared otherwise.
+    fn lend_admitted_payload(
+        draft: &mut Draft,
+        persist: EffectId,
+        input: &mut Option<Input>,
+        last: bool,
+    ) -> Result<(), CoreFault> {
+        let payload = if last {
+            let Some(Input::Packet {
+                packet: InboundPacket::Publish { payload, .. },
+                ..
+            }) = input.take()
+            else {
+                return Err(CoreFault::StalePlan);
+            };
+            payload
+        } else {
+            let Some(Input::Packet {
+                packet: InboundPacket::Publish { payload, .. },
+                ..
+            }) = input.as_ref()
+            else {
+                return Err(CoreFault::StalePlan);
+            };
+            payload.clone()
+        };
+        let place = draft.effects.items[..draft.effects.count]
+            .iter_mut()
+            .find(|place| place.as_ref().is_some_and(|effect| effect.id() == persist))
+            .ok_or(CoreFault::StalePlan)?;
+        let Some((id, Effect::Persist { mut command })) = place.take().map(OwnedEffect::into_parts)
+        else {
+            return Err(CoreFault::StalePlan);
+        };
+        command.payload = Some(payload);
+        *place = Some(OwnedEffect::new(id, Effect::Persist { command }));
+        Ok(())
+    }
+
     fn rollback_delegated_change<'o>(
         change: &Change,
         oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
@@ -4019,8 +4060,9 @@ impl Owner {
         } else {
             recipe
         };
-        let in_flight = match self.plan_submission(operation, recipe, Some(payload.clone()), draft)
-        {
+        // The command's payload is the PUBLISH's own, moved in once the step
+        // is committed (`Owner::lend_admitted_payload`).
+        let in_flight = match self.plan_submission(operation, recipe, None, draft) {
             Ok(in_flight) => in_flight,
             Err(stop) => {
                 Self::roll_back_claims(oracle, &inline_claims);
@@ -5146,9 +5188,25 @@ impl Owner {
             }) => Some((*effect, inflight.connection, inflight.origin)),
             _ => None,
         };
+        // An inline claim takes the PUBLISH's bytes when it is applied: the
+        // command then shares them.
+        let admitted = match &*change {
+            Change::Admit {
+                in_flight,
+                inline_claims,
+                ..
+            } => Some((in_flight.answers.persist, inline_claims.is_empty())),
+            _ => None,
+        };
+        if let Some((persist, false)) = admitted {
+            Self::lend_admitted_payload(draft, persist, input, false)?;
+        }
         self.apply_change(change, input, oracle)?;
         if let Some((effect, connection, origin)) = lent {
             Self::emit_lent_qos0(draft, effect, connection, origin, input)?;
+        }
+        if let Some((persist, true)) = admitted {
+            Self::lend_admitted_payload(draft, persist, input, true)?;
         }
         // `Change::Nothing` absorbed the input only if the plan recorded
         // nothing else in the draft either: a close (a generation closed
