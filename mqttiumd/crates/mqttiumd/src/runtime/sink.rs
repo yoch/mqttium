@@ -3,6 +3,7 @@
 //! or refuses it with the reason the owner reads.
 
 use super::*;
+use crate::emission::Lent;
 
 impl Sink<'_, '_> {
     fn push_terminal(&mut self, input: Input) {
@@ -274,171 +275,7 @@ impl EffectSink for Sink<'_, '_> {
             return offer.refuse(SubmitBlock::QueueFull);
         }
         match offer.effect().effect() {
-            Effect::EmitQos0 {
-                expiry,
-                properties,
-                connection,
-                origin,
-                cause,
-                retain,
-                topic,
-                payload,
-            } => {
-                let (connection, origin) = (*connection, *origin);
-                if self
-                    .terminal_inputs
-                    .len()
-                    .checked_add(2 * self.frames.len())
-                    .is_none_or(|used| used >= self.limits.terminal_inputs)
-                    || self.frames.len() >= self.limits.frames
-                {
-                    return offer.refuse(SubmitBlock::QueueFull);
-                }
-                #[cfg(feature = "test-hooks")]
-                if let Qos0Origin::Consumed {
-                    operation: id_op, ..
-                } = origin
-                    && self.hooks.pause.iter().any(|p| p == "consume.emission")
-                    && !self.releasing_qos0
-                {
-                    if self.emission_barriers.len() >= IN_FLIGHT {
-                        return offer.refuse(SubmitBlock::QueueFull);
-                    }
-                    if self
-                        .events
-                        .emit(
-                            "barrier_hit",
-                            json!({
-                                "point": "consume.emission",
-                                "command_kind": "Consume",
-                                "operation": operation(id_op),
-                            }),
-                        )
-                        .is_err()
-                    {
-                        self.error = Some(Failure::plain("events_unavailable"));
-                        return offer.refuse(SubmitBlock::Closed);
-                    }
-                    let (effect, accepted) = offer.accept();
-                    self.emission_barriers.push_back(HeldEmission {
-                        point: "consume.emission",
-                        effect,
-                        since: crate::mono::now(),
-                        released: false,
-                    });
-                    return accepted.into();
-                }
-                let generation = connection.generation;
-                let result = if let Some(peer) = self.peers.get_mut(&generation).filter(|p| {
-                    p.closing().is_none()
-                        && self.bindings.get(&connection.session) == Some(&generation)
-                }) {
-                    let version = peer.version.unwrap_or_default();
-                    let expiry_val = expiry.as_deref().copied();
-                    match codec::encode_qos0_segments(
-                        version,
-                        topic,
-                        payload,
-                        *retain
-                            && (version == Version::V5
-                                || *cause == DeliveryCause::RetainedReplay
-                                || codec::legacy_live_retain_kept()),
-                        expiry_val.map(|value| value.interval),
-                        properties.as_deref(),
-                    ) {
-                        Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => {
-                            let write_expiry = expiry_val.map(|expiry| {
-                                Box::new(net::WriteExpiry {
-                                    expiry,
-                                    value_offset: encoded.expiry_value_offset,
-                                    started: false,
-                                })
-                            });
-                            #[cfg(feature = "test-hooks")]
-                            let duplicate = if MUTANT_REPLAY_QOS0
-                                && matches!(origin, Qos0Origin::Consumed { .. })
-                            {
-                                Some((encoded.header.clone(), encoded.payload.clone()))
-                            } else {
-                                None
-                            };
-                            let result = peer.io.try_send_outgoing(net::Write {
-                                expiry: write_expiry,
-                                correlation: Some((id, connection)),
-                                bytes: encoded.header,
-                                payload: encoded.payload,
-                                report: net::WriteReport::Complete,
-                            });
-                            #[cfg(feature = "test-hooks")]
-                            if result.is_ok()
-                                && let Some((bytes, payload)) = duplicate
-                            {
-                                let _ = peer.io.try_send_outgoing(net::Write {
-                                    expiry: None,
-                                    correlation: None,
-                                    bytes,
-                                    payload,
-                                    report: net::WriteReport::None,
-                                });
-                            }
-                            match result {
-                                Ok(()) => Ok(()),
-                                Err(TrySendError::Full(_))
-                                    if *cause == DeliveryCause::RetainedReplay =>
-                                {
-                                    return offer.refuse(SubmitBlock::TransportBackpressure);
-                                }
-                                Err(TrySendError::Full(_)) => Err(Qos0DropReason::OutputSaturated),
-                                Err(TrySendError::Disconnected(_)) => {
-                                    Err(Qos0DropReason::ConnectionClosed)
-                                }
-                            }
-                        }
-                        _ => Err(Qos0DropReason::PacketTooLarge),
-                    }
-                } else {
-                    Err(Qos0DropReason::ConnectionClosed)
-                };
-                match result {
-                    Ok(()) => {
-                        self.frames.insert(
-                            id,
-                            PendingFrame {
-                                connection,
-                                kind: FrameKind::Publish0,
-                                packet_id: None,
-                                receive_serial: None,
-                                terminal: None,
-                                wire_released: false,
-                                was_retained: false,
-                            },
-                        );
-                        if self
-                            .events
-                            .emit_with("frame_queued", || {
-                                json!({
-                                    "connection": generation.get().to_string(),
-                                    "details": {
-                                        "packet_kind": "PUBLISH",
-                                        "qos": 0,
-                                        "origin": qos0_origin(origin),
-                                        "effect": effect_text(id),
-                                    },
-                                })
-                            })
-                            .is_err()
-                        {
-                            self.error = Some(Failure::plain("events_unavailable"));
-                        }
-                    }
-                    Err(reason) => self.push_terminal(Input::Qos0EmitRefused {
-                        effect: id,
-                        connection,
-                        reason,
-                    }),
-                }
-                offer.accept_mut(|_| {})
-            }
+            Effect::EmitQos0 { .. } => offer.submit_with(|effect| self.emit_qos0(id, effect)),
             Effect::Persist { command }
                 if matches!(
                     command.recipe.get(),
@@ -918,221 +755,411 @@ impl EffectSink for Sink<'_, '_> {
                 self.timers.insert(*token, due);
                 offer.accept_mut(|_| {})
             }
-            Effect::EmitPublish {
-                expiry,
-                properties,
-                started,
-                connection,
-                delivery,
-                cause,
-                qos,
-                packet_id,
-                claim,
+            Effect::EmitPublish { .. } => offer.submit_with(|effect| self.emit_publish(id, effect)),
+            _ => offer.submit_with(|effect| self.submit_cold(effect)),
+        }
+    }
+}
+
+impl Sink<'_, '_> {
+    /// `EmitQos0`, by value: its payload moves into the frame (`Lent`).
+    fn emit_qos0(&mut self, id: EffectId, effect: OwnedEffect) -> SubmitResult {
+        let refused = |effect, reason| SubmitResult::NotSubmitted { effect, reason };
+        let Effect::EmitQos0 {
+            expiry,
+            properties,
+            connection,
+            origin,
+            cause,
+            retain,
+            topic,
+            payload,
+        } = effect.effect()
+        else {
+            unreachable!("matched Effect::EmitQos0");
+        };
+        let (connection, origin) = (*connection, *origin);
+        if self
+            .terminal_inputs
+            .len()
+            .checked_add(2 * self.frames.len())
+            .is_none_or(|used| used >= self.limits.terminal_inputs)
+            || self.frames.len() >= self.limits.frames
+        {
+            return refused(effect, SubmitBlock::QueueFull);
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Qos0Origin::Consumed {
+            operation: id_op, ..
+        } = origin
+            && self.hooks.pause.iter().any(|p| p == "consume.emission")
+            && !self.releasing_qos0
+        {
+            if self.emission_barriers.len() >= IN_FLIGHT {
+                return refused(effect, SubmitBlock::QueueFull);
+            }
+            if self
+                .events
+                .emit(
+                    "barrier_hit",
+                    json!({
+                        "point": "consume.emission",
+                        "command_kind": "Consume",
+                        "operation": operation(id_op),
+                    }),
+                )
+                .is_err()
+            {
+                self.error = Some(Failure::plain("events_unavailable"));
+                return refused(effect, SubmitBlock::Closed);
+            }
+            self.emission_barriers.push_back(HeldEmission {
+                point: "consume.emission",
+                effect,
+                since: crate::mono::now(),
+                released: false,
+            });
+            return SubmitResult::Accepted;
+        }
+        let generation = connection.generation;
+        let result = if let Some(peer) = self.peers.get_mut(&generation).filter(|p| {
+            p.closing().is_none() && self.bindings.get(&connection.session) == Some(&generation)
+        }) {
+            let version = peer.version.unwrap_or_default();
+            let expiry_val = expiry.as_deref().copied();
+            let cause = *cause;
+            match codec::encode_qos0_segments(
+                version,
                 topic,
                 payload,
-                dup,
-                retain,
-            } => {
-                let (connection, delivery, packet_id, claim, dup, retain) =
-                    (*connection, *delivery, *packet_id, *claim, *dup, *retain);
-                #[cfg(feature = "test-hooks")]
-                if self
-                    .hooks
-                    .pause
-                    .iter()
-                    .any(|point| point == "publish.emission")
-                    && !self.releasing_qos0
-                {
-                    if self.emission_barriers.len() >= IN_FLIGHT {
-                        return offer.refuse(SubmitBlock::QueueFull);
-                    }
-                    if self
-                        .events
-                        .emit(
-                            "barrier_hit",
-                            json!({
-                                "point": "publish.emission",
-                                "command_kind": "Claim",
-                                "operation": operation(claim),
-                                "details": {"delivery": delivery_text(delivery)},
-                            }),
-                        )
-                        .is_err()
-                    {
-                        self.error = Some(Failure::plain("events_unavailable"));
-                        return offer.refuse(SubmitBlock::Closed);
-                    }
-                    let (effect, accepted) = offer.accept();
-                    self.emission_barriers.push_back(HeldEmission {
-                        point: "publish.emission",
-                        effect,
-                        since: crate::mono::now(),
-                        released: false,
+                *retain
+                    && (version == Version::V5
+                        || cause == DeliveryCause::RetainedReplay
+                        || codec::legacy_live_retain_kept()),
+                expiry_val.map(|value| value.interval),
+                properties.as_deref(),
+            ) {
+                Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => {
+                    let write_expiry = expiry_val.map(|expiry| {
+                        Box::new(net::WriteExpiry {
+                            expiry,
+                            value_offset: encoded.expiry_value_offset,
+                            started: false,
+                        })
                     });
-                    return accepted.into();
+                    let (lent, payload) = match Lent::take(effect) {
+                        Ok(taken) => taken,
+                        Err(_) => unreachable!("matched Effect::EmitQos0"),
+                    };
+                    #[cfg(feature = "test-hooks")]
+                    let duplicate =
+                        if MUTANT_REPLAY_QOS0 && matches!(origin, Qos0Origin::Consumed { .. }) {
+                            Some((encoded.header.clone(), payload.clone()))
+                        } else {
+                            None
+                        };
+                    let result = peer.io.try_send_outgoing(net::Write {
+                        expiry: write_expiry,
+                        correlation: Some((id, connection)),
+                        bytes: encoded.header,
+                        payload,
+                        report: net::WriteReport::Complete,
+                    });
+                    #[cfg(feature = "test-hooks")]
+                    if result.is_ok()
+                        && let Some((bytes, payload)) = duplicate
+                    {
+                        let _ = peer.io.try_send_outgoing(net::Write {
+                            expiry: None,
+                            correlation: None,
+                            bytes,
+                            payload,
+                            report: net::WriteReport::None,
+                        });
+                    }
+                    match result {
+                        Ok(()) => Ok(()),
+                        Err(TrySendError::Full(frame))
+                            if cause == DeliveryCause::RetainedReplay =>
+                        {
+                            return refused(
+                                lent.restore(frame.payload),
+                                SubmitBlock::TransportBackpressure,
+                            );
+                        }
+                        Err(TrySendError::Full(_)) => Err(Qos0DropReason::OutputSaturated),
+                        Err(TrySendError::Disconnected(_)) => Err(Qos0DropReason::ConnectionClosed),
+                    }
+                }
+                _ => Err(Qos0DropReason::PacketTooLarge),
+            }
+        } else {
+            Err(Qos0DropReason::ConnectionClosed)
+        };
+        match result {
+            Ok(()) => {
+                self.frames.insert(
+                    id,
+                    PendingFrame {
+                        connection,
+                        kind: FrameKind::Publish0,
+                        packet_id: None,
+                        receive_serial: None,
+                        terminal: None,
+                        wire_released: false,
+                        was_retained: false,
+                    },
+                );
+                if self
+                    .events
+                    .emit_with("frame_queued", || {
+                        json!({
+                            "connection": generation.get().to_string(),
+                            "details": {
+                                "packet_kind": "PUBLISH",
+                                "qos": 0,
+                                "origin": qos0_origin(origin),
+                                "effect": effect_text(id),
+                            },
+                        })
+                    })
+                    .is_err()
+                {
+                    self.error = Some(Failure::plain("events_unavailable"));
+                }
+            }
+            Err(reason) => self.push_terminal(Input::Qos0EmitRefused {
+                effect: id,
+                connection,
+                reason,
+            }),
+        }
+        SubmitResult::Accepted
+    }
+
+    /// `EmitPublish`, by value: its payload moves into the frame (`Lent`).
+    fn emit_publish(&mut self, id: EffectId, effect: OwnedEffect) -> SubmitResult {
+        let refused = |effect, reason| SubmitResult::NotSubmitted { effect, reason };
+        let Effect::EmitPublish {
+            expiry,
+            properties,
+            started,
+            connection,
+            delivery,
+            cause,
+            qos,
+            packet_id,
+            claim,
+            topic,
+            payload,
+            dup,
+            retain,
+        } = effect.effect()
+        else {
+            unreachable!("matched Effect::EmitPublish");
+        };
+        let (connection, delivery, packet_id, claim, dup, retain) =
+            (*connection, *delivery, *packet_id, *claim, *dup, *retain);
+        #[cfg(feature = "test-hooks")]
+        if self
+            .hooks
+            .pause
+            .iter()
+            .any(|point| point == "publish.emission")
+            && !self.releasing_qos0
+        {
+            if self.emission_barriers.len() >= IN_FLIGHT {
+                return refused(effect, SubmitBlock::QueueFull);
+            }
+            if self
+                .events
+                .emit(
+                    "barrier_hit",
+                    json!({
+                        "point": "publish.emission",
+                        "command_kind": "Claim",
+                        "operation": operation(claim),
+                        "details": {"delivery": delivery_text(delivery)},
+                    }),
+                )
+                .is_err()
+            {
+                self.error = Some(Failure::plain("events_unavailable"));
+                return refused(effect, SubmitBlock::Closed);
+            }
+            self.emission_barriers.push_back(HeldEmission {
+                point: "publish.emission",
+                effect,
+                since: crate::mono::now(),
+                released: false,
+            });
+            return SubmitResult::Accepted;
+        }
+        if self
+            .terminal_inputs
+            .len()
+            .checked_add(2 * self.frames.len())
+            .is_none_or(|used| used >= self.limits.terminal_inputs)
+            || self.frames.len() >= self.limits.frames
+        {
+            return refused(effect, SubmitBlock::QueueFull);
+        }
+        let generation = connection.generation;
+        let Some(peer) = self.peers.get_mut(&generation).filter(|p| {
+            p.closing().is_none() && self.bindings.get(&connection.session) == Some(&generation)
+        }) else {
+            if self
+                .events
+                .emit_with("frame_failed", || {
+                    json!({
+                        "connection": generation.get().to_string(),
+                        "details": {"effect": effect_text(id), "packet_kind": "PUBLISH",
+                                    "code": "unusable_generation"}
+                    })
+                })
+                .is_err()
+            {
+                self.error = Some(Failure::plain("events_unavailable"));
+            }
+            self.push_terminal(Input::FrameResult {
+                effect: id,
+                connection,
+                progress: FrameProgress::Failed,
+            });
+            return SubmitResult::Accepted;
+        };
+        let version = peer.version.unwrap_or_default();
+        let retain = retain
+            && (version == Version::V5
+                || *cause == DeliveryCause::RetainedReplay
+                || codec::legacy_live_retain_kept());
+        let expiry_val = expiry.as_deref().copied();
+        let encoded = match codec::encode_delivery_segments(
+            version,
+            (packet_id, *qos),
+            topic,
+            payload,
+            dup,
+            retain,
+            expiry_val.map(|value| value.interval),
+            properties.as_deref(),
+        ) {
+            Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => encoded,
+            _ => {
+                self.close.push((generation, "outgoing_packet_limit"));
+                return refused(effect, SubmitBlock::Closed);
+            }
+        };
+        let write_expiry = expiry_val.map(|expiry| {
+            Box::new(net::WriteExpiry {
+                expiry,
+                value_offset: encoded.expiry_value_offset,
+                started: *started,
+            })
+        });
+        let binding_key = (connection, packet_id);
+        let binding = PubackTarget {
+            delivery,
+            claim,
+            frame: id,
+        };
+        if self.outgoing_bindings.contains_key(&binding_key) {
+            self.error = Some(Failure::plain("outgoing_binding_conflict"));
+            return refused(effect, SubmitBlock::InFlightLimit);
+        }
+        if self.outgoing_bindings.len() >= self.limits.outgoing_bindings {
+            return refused(effect, SubmitBlock::InFlightLimit);
+        }
+        // Register before the network task can observe this frame.
+        // A rejected queue submission rolls this precise entry back.
+        self.outgoing_bindings.insert(binding_key, binding);
+        let track_written = write_expiry.is_some()
+            || peer.blocked_output() == Some(id)
+            || self.events.records("frame_written");
+        let (lent, payload) = match Lent::take(effect) {
+            Ok(taken) => taken,
+            Err(_) => unreachable!("matched Effect::EmitPublish"),
+        };
+        match peer.io.try_send_outgoing(net::Write {
+            expiry: write_expiry,
+            correlation: track_written.then_some((id, connection)),
+            bytes: encoded.header,
+            payload,
+            report: if track_written {
+                net::WriteReport::Complete
+            } else {
+                net::WriteReport::None
+            },
+        }) {
+            Ok(()) => {
+                let was_retained = peer.submitted_output(id);
+                if track_written {
+                    self.frames.insert(
+                        id,
+                        PendingFrame {
+                            connection,
+                            kind: FrameKind::Publish,
+                            packet_id: Some(packet_id.get()),
+                            receive_serial: None,
+                            terminal: None,
+                            wire_released: false,
+                            was_retained,
+                        },
+                    );
                 }
                 if self
-                    .terminal_inputs
-                    .len()
-                    .checked_add(2 * self.frames.len())
-                    .is_none_or(|used| used >= self.limits.terminal_inputs)
-                    || self.frames.len() >= self.limits.frames
+                    .events
+                    .emit_with("frame_queued", || {
+                        json!({
+                            "connection": generation.get().to_string(),
+                            "details": {
+                                "packet_kind": "PUBLISH",
+                                "effect": effect_text(id),
+                                "delivery": delivery_text(delivery),
+                                "target": connection.session.get().to_string(),
+                                "packet_id": packet_id.get(),
+                                "claim": operation_text(claim),
+                                "dup": dup,
+                                "retain": retain,
+                            },
+                        })
+                    })
+                    .is_err()
                 {
-                    return offer.refuse(SubmitBlock::QueueFull);
+                    self.error = Some(Failure::plain("events_unavailable"));
                 }
-                let generation = connection.generation;
-                let Some(peer) = self.peers.get_mut(&generation).filter(|p| {
-                    p.closing().is_none()
-                        && self.bindings.get(&connection.session) == Some(&generation)
-                }) else {
-                    if self
+                SubmitResult::Accepted
+            }
+            Err(TrySendError::Full(frame)) => {
+                self.outgoing_bindings.remove(&binding_key);
+                self.mark_pending_peers.push(generation);
+                if peer.cold_mut().blocked_output.replace(id) != Some(id)
+                    && self
                         .events
-                        .emit_with("frame_failed", || {
+                        .emit_with("effect_retained", || {
                             json!({
                                 "connection": generation.get().to_string(),
-                                "details": {"effect": effect_text(id), "packet_kind": "PUBLISH",
-                                            "code": "unusable_generation"}
+                                "details": {
+                                    "code": "output_queue_full",
+                                    "effect": effect_text(id),
+                                    "packet_kind": "PUBLISH",
+                                },
                             })
                         })
                         .is_err()
-                    {
-                        self.error = Some(Failure::plain("events_unavailable"));
-                    }
-                    self.push_terminal(Input::FrameResult {
-                        effect: id,
-                        connection,
-                        progress: FrameProgress::Failed,
-                    });
-                    return offer.accept_mut(|_| {});
-                };
-                let version = peer.version.unwrap_or_default();
-                let retain = retain
-                    && (version == Version::V5
-                        || *cause == DeliveryCause::RetainedReplay
-                        || codec::legacy_live_retain_kept());
-                let expiry_val = expiry.as_deref().copied();
-                let encoded = match codec::encode_delivery_segments(
-                    version,
-                    (packet_id, *qos),
-                    topic,
-                    payload,
-                    dup,
-                    retain,
-                    expiry_val.map(|value| value.interval),
-                    properties.as_deref(),
-                ) {
-                    Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => encoded,
-                    _ => {
-                        self.close.push((generation, "outgoing_packet_limit"));
-                        return offer.refuse(SubmitBlock::Closed);
-                    }
-                };
-                let write_expiry = expiry_val.map(|expiry| {
-                    Box::new(net::WriteExpiry {
-                        expiry,
-                        value_offset: encoded.expiry_value_offset,
-                        started: *started,
-                    })
-                });
-                let binding_key = (connection, packet_id);
-                let binding = PubackTarget {
-                    delivery,
-                    claim,
-                    frame: id,
-                };
-                if self.outgoing_bindings.contains_key(&binding_key) {
-                    self.error = Some(Failure::plain("outgoing_binding_conflict"));
-                    return offer.refuse(SubmitBlock::InFlightLimit);
+                {
+                    self.error = Some(Failure::plain("events_unavailable"));
                 }
-                if self.outgoing_bindings.len() >= self.limits.outgoing_bindings {
-                    return offer.refuse(SubmitBlock::InFlightLimit);
-                }
-                // Register before the network task can observe this frame.
-                // A rejected queue submission rolls this precise entry back.
-                self.outgoing_bindings.insert(binding_key, binding);
-                let track_written = write_expiry.is_some()
-                    || peer.blocked_output() == Some(id)
-                    || self.events.records("frame_written");
-                match peer.io.try_send_outgoing(net::Write {
-                    expiry: write_expiry,
-                    correlation: track_written.then_some((id, connection)),
-                    bytes: encoded.header,
-                    payload: encoded.payload,
-                    report: if track_written {
-                        net::WriteReport::Complete
-                    } else {
-                        net::WriteReport::None
-                    },
-                }) {
-                    Ok(()) => {
-                        let was_retained = peer.submitted_output(id);
-                        if track_written {
-                            self.frames.insert(
-                                id,
-                                PendingFrame {
-                                    connection,
-                                    kind: FrameKind::Publish,
-                                    packet_id: Some(packet_id.get()),
-                                    receive_serial: None,
-                                    terminal: None,
-                                    wire_released: false,
-                                    was_retained,
-                                },
-                            );
-                        }
-                        if self
-                            .events
-                            .emit_with("frame_queued", || {
-                                json!({
-                                    "connection": generation.get().to_string(),
-                                    "details": {
-                                        "packet_kind": "PUBLISH",
-                                        "effect": effect_text(id),
-                                        "delivery": delivery_text(delivery),
-                                        "target": connection.session.get().to_string(),
-                                        "packet_id": packet_id.get(),
-                                        "claim": operation_text(claim),
-                                        "dup": dup,
-                                        "retain": retain,
-                                    },
-                                })
-                            })
-                            .is_err()
-                        {
-                            self.error = Some(Failure::plain("events_unavailable"));
-                        }
-                        offer.accept_mut(|_| {})
-                    }
-                    Err(TrySendError::Full(_)) => {
-                        self.outgoing_bindings.remove(&binding_key);
-                        self.mark_pending_peers.push(generation);
-                        if peer.cold_mut().blocked_output.replace(id) != Some(id)
-                            && self
-                                .events
-                                .emit_with("effect_retained", || {
-                                    json!({
-                                        "connection": generation.get().to_string(),
-                                        "details": {
-                                            "code": "output_queue_full",
-                                            "effect": effect_text(id),
-                                            "packet_kind": "PUBLISH",
-                                        },
-                                    })
-                                })
-                                .is_err()
-                        {
-                            self.error = Some(Failure::plain("events_unavailable"));
-                        }
-                        offer.refuse(SubmitBlock::TransportBackpressure)
-                    }
-                    Err(TrySendError::Disconnected(_)) => {
-                        self.outgoing_bindings.remove(&binding_key);
-                        self.close.push((generation, "outgoing_queue_full"));
-                        offer.refuse(SubmitBlock::Closed)
-                    }
-                }
+                refused(
+                    lent.restore(frame.payload),
+                    SubmitBlock::TransportBackpressure,
+                )
             }
-            _ => offer.submit_with(|effect| self.submit_cold(effect)),
+            Err(TrySendError::Disconnected(frame)) => {
+                self.outgoing_bindings.remove(&binding_key);
+                self.close.push((generation, "outgoing_queue_full"));
+                refused(lent.restore(frame.payload), SubmitBlock::Closed)
+            }
         }
     }
 }

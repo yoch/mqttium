@@ -49,6 +49,7 @@ use mqttiumd_store_api::ReadPhase;
 use serde_json::json;
 
 use crate::codec::{self, Bounds, Packet, Version};
+use crate::emission::Lent;
 use crate::events::Events;
 use crate::net::{
     self, OutgoingHandle, ShardInbox, ShardIoEvent, ShardIoRoute, Write, WriteExpiry, WriteReport,
@@ -4230,11 +4231,15 @@ impl EffectSink for ShardSink<'_> {
                 let track_written = write_expiry.is_some()
                     || sess.blocked_output == Some(id)
                     || self.events.records("frame_written");
+                let (lent, payload) = match Lent::take(effect) {
+                    Ok(taken) => taken,
+                    Err(_) => unreachable!("matched Effect::EmitPublish"),
+                };
                 match sess.outgoing.try_send_outgoing(Write {
                     expiry: write_expiry,
                     correlation: track_written.then_some((id, connection)),
                     bytes: encoded.header,
-                    payload: encoded.payload,
+                    payload,
                     report: if track_written {
                         WriteReport::Complete
                     } else {
@@ -4265,7 +4270,7 @@ impl EffectSink for ShardSink<'_> {
                                 },
                             );
                         }
-                        let _ = effect.into_parts();
+                        drop(lent);
                         if self
                             .events
                             .emit_with("frame_queued", || {
@@ -4295,14 +4300,14 @@ impl EffectSink for ShardSink<'_> {
                         }
                         SubmitResult::Accepted
                     }
-                    Err(TrySendError::Full(_)) => {
+                    Err(TrySendError::Full(frame)) => {
                         self.outgoing_bindings.remove(&binding_key);
                         if sess.blocked_output.replace(id) != Some(id) {
                             self.emit_effect_retained(connection.generation, id, "PUBLISH");
                         }
-                        refused(effect, SubmitBlock::TransportBackpressure)
+                        refused(lent.restore(frame.payload), SubmitBlock::TransportBackpressure)
                     }
-                    Err(TrySendError::Disconnected(_)) => {
+                    Err(TrySendError::Disconnected(frame)) => {
                         self.outgoing_bindings.remove(&binding_key);
                         sess.outgoing.mark_closing();
                         self.close_notices.push(ShardToCoord::CloseConnection {
@@ -4310,7 +4315,7 @@ impl EffectSink for ShardSink<'_> {
                             code: "outgoing_queue_full",
                             disconnect_reason: None,
                         });
-                        refused(effect, SubmitBlock::Closed)
+                        refused(lent.restore(frame.payload), SubmitBlock::Closed)
                     }
                 }
             }
@@ -4483,13 +4488,14 @@ impl EffectSink for ShardSink<'_> {
                     }
                     let version = sess.version;
                     let expiry_val = expiry.as_deref().copied();
+                    let cause = *cause;
                     match codec::encode_qos0_segments(
                         version,
                         topic,
                         payload,
                         *retain
                             && (version == Version::V5
-                                || *cause == DeliveryCause::RetainedReplay
+                                || cause == DeliveryCause::RetainedReplay
                                 || codec::legacy_live_retain_kept()),
                         expiry_val.map(|v| v.interval),
                         properties.as_deref(),
@@ -4502,18 +4508,25 @@ impl EffectSink for ShardSink<'_> {
                                     started: false,
                                 })
                             });
+                            let (lent, payload) = match Lent::take(effect) {
+                                Ok(taken) => taken,
+                                Err(_) => unreachable!("matched Effect::EmitQos0"),
+                            };
                             match sess.outgoing.try_send_outgoing(Write {
                                 expiry: write_expiry,
                                 correlation: Some((id, connection)),
                                 bytes: encoded.header,
-                                payload: encoded.payload,
+                                payload,
                                 report: WriteReport::Complete,
                             }) {
                                 Ok(()) => Ok(()),
-                                Err(TrySendError::Full(_))
-                                    if *cause == DeliveryCause::RetainedReplay =>
+                                Err(TrySendError::Full(frame))
+                                    if cause == DeliveryCause::RetainedReplay =>
                                 {
-                                    return refused(effect, SubmitBlock::TransportBackpressure);
+                                    return refused(
+                                        lent.restore(frame.payload),
+                                        SubmitBlock::TransportBackpressure,
+                                    );
                                 }
                                 Err(TrySendError::Full(_)) => Err(Qos0DropReason::OutputSaturated),
                                 Err(TrySendError::Disconnected(_)) => {
@@ -4564,7 +4577,6 @@ impl EffectSink for ShardSink<'_> {
                         });
                     }
                 }
-                let _ = effect.into_parts();
                 SubmitResult::Accepted
             }
             Effect::CloseConnection { connection, reason } => {
