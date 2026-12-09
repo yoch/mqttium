@@ -655,7 +655,7 @@ pub fn insert_property(mutants: &[Mutant], frame: &mut Vec<u8>, properties: usiz
 // -- The product's mutation points that need more than one line ---------
 
 use crate::codec::{EncodedSegments, Version};
-use mqttiumd_contract::packet::{OutboundFrame, SharedBytes};
+use mqttiumd_contract::packet::OutboundFrame;
 
 /// The CONNACK the selected mutant writes instead of the product's, for
 /// [`crate::codec::encode_frame_bytes`]: Response Information, which needs
@@ -1296,7 +1296,7 @@ pub fn with_alias(
     alias: u16,
     topic_len: usize,
     has_packet_id: bool,
-    payload: &SharedBytes,
+    payload_len: usize,
     expiry_value_offset: Option<usize>,
 ) -> EncodedSegments {
     let old = header.as_slice();
@@ -1316,9 +1316,8 @@ pub fn with_alias(
     out.extend_from_slice(&old[fixed + props_len..]);
     let grown = out.len() - old.len();
     EncodedSegments {
-        total_len: out.len() + payload.len(),
+        total_len: out.len() + payload_len,
         header: crate::net::FrameBytes::from(out),
-        payload: (!payload.is_empty()).then(|| payload.clone()),
         expiry_value_offset: expiry_value_offset.map(|at| at + grown),
     }
 }

@@ -4,6 +4,7 @@
 pub mod codec;
 pub mod config;
 pub mod delivery_shard;
+pub(crate) mod emission;
 
 pub mod events;
 pub(crate) mod model_trace;

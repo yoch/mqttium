@@ -2326,11 +2326,13 @@ pub struct EncodedPublish {
 }
 
 /// Segmented MQTT publication keeping the immutable payload shared across
-/// fan-out recipients without copying it into each subscriber's frame buffer.
+/// fan-out recipients without copying it into each subscriber's frame buffer:
+/// the encoded header, which the payload follows on the wire. The caller
+/// owns the payload and moves it into the frame as its own segment (none
+/// for an empty payload).
 #[derive(Debug, PartialEq, Eq)]
 pub struct EncodedSegments {
     pub header: crate::net::FrameBytes,
-    pub payload: Option<SharedBytes>,
     pub total_len: usize,
     pub expiry_value_offset: Option<usize>,
 }
@@ -2705,13 +2707,12 @@ fn encode_publication_segments(
             alias,
             topic_name.len(),
             packet.is_some(),
-            payload,
+            payload.len(),
             expiry_value_offset,
         ));
     }
     Ok(EncodedSegments {
         header,
-        payload: (!payload.is_empty()).then(|| payload.clone()),
         total_len: total,
         expiry_value_offset,
     })
@@ -2766,9 +2767,7 @@ fn encode_publication(
         .try_reserve_exact(seg.total_len)
         .map_err(|_| protocol("OutgoingAllocationFailed"))?;
     bytes.extend_from_slice(&seg.header);
-    if let Some(p) = seg.payload {
-        bytes.extend_from_slice(p.as_slice());
-    }
+    bytes.extend_from_slice(payload.as_slice());
     debug_assert_eq!(bytes.len(), seg.total_len);
     Ok(EncodedPublish {
         bytes,
