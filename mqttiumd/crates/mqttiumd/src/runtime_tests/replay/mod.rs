@@ -287,35 +287,67 @@ struct Executed {
     wakes: String,
 }
 
-/// The real-time guard of a replay: past `PATIENCE * 2` it prints the
-/// schedule executed so far and ends the process.
+/// The real-time guard of a replay against a step that never ends: a wait
+/// of the test thread with no bound of its own, a lost wake-up. Every wait
+/// a step makes on a writer's answer, a transport's fact or a socket is
+/// bounded by `PATIENCE` and fails the replay with its schedule, and the
+/// longest step, the run's stop, holds two such budgets in sequence (the
+/// shards', then the writer's). A replay that records no executed line for
+/// three budgets is stuck beyond any of them, whatever the load of the
+/// machine: the bound runs from the last line, not from the start of a
+/// replay of any length. It then writes the
+/// schedule executed so far to the process's standard error, which the
+/// test harness's capture does not hold (the capture would be lost with
+/// the process), and ends the process.
 struct Watchdog {
     log: Arc<Mutex<String>>,
-    done: Option<mpsc::Sender<()>>,
+    beat: Option<mpsc::Sender<()>>,
 }
 
 impl Watchdog {
+    /// The time without an executed line after which a replay is stuck.
+    const STUCK: Duration = Duration::from_secs(3 * PATIENCE.as_secs());
+
     fn arm() -> Self {
         let log = Arc::new(Mutex::new(String::new()));
-        let (done, armed) = mpsc::channel::<()>();
+        let (beat, beats) = mpsc::channel::<()>();
         let seen = Arc::clone(&log);
         thread::spawn(move || {
-            if let Err(mpsc::RecvTimeoutError::Timeout) = armed.recv_timeout(PATIENCE * 2) {
-                let log = seen.lock().map(|log| log.clone()).unwrap_or_default();
-                eprintln!("replay watchdog: stuck after\n{log}");
-                std::process::abort();
+            loop {
+                match beats.recv_timeout(Self::STUCK) {
+                    Ok(()) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let log = seen.lock().map(|log| log.clone()).unwrap_or_default();
+                        let _ = std::io::stderr().write_all(
+                            format!(
+                                "replay watchdog: no line executed for {:?}, stuck after\n{log}\n",
+                                Self::STUCK
+                            )
+                            .as_bytes(),
+                        );
+                        std::process::abort();
+                    }
+                }
             }
         });
         Self {
             log,
-            done: Some(done),
+            beat: Some(beat),
+        }
+    }
+
+    /// A line was executed: the replay is not stuck.
+    fn beat(&self) {
+        if let Some(beat) = &self.beat {
+            let _ = beat.send(());
         }
     }
 }
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        drop(self.done.take());
+        drop(self.beat.take());
     }
 }
 
@@ -780,6 +812,7 @@ impl World {
         if let Ok(mut log) = self.watchdog.log.lock() {
             *log = self.executed_text();
         }
+        self.watchdog.beat();
         outcome.map(|_| ())
     }
 
