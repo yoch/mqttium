@@ -2096,4 +2096,28 @@ mod collision_tests {
             db
         ));
     }
+
+    /// Nor may it lie inside the temporary directory of the log store,
+    /// `<db>.mqttiumd-tmp`: the store owns that directory, refuses to open
+    /// when it holds anything but its own files, and removes the files
+    /// there whose names are its temporary names.
+    #[test]
+    fn the_events_path_may_not_lie_in_the_temporary_directory_of_the_store() {
+        let db = std::path::Path::new("store.db");
+        for name in [
+            "store.db.mqttiumd-tmp",
+            "store.db.mqttiumd-tmp/events.jsonl",
+            "store.db.mqttiumd-tmp/snapshot.1.2.tmp",
+            "store.db.mqttiumd-tmp/deeper/events.jsonl",
+        ] {
+            assert!(
+                paths_collide_with_db(std::path::Path::new(name), db),
+                "{name}"
+            );
+        }
+        assert!(!paths_collide_with_db(
+            std::path::Path::new("store.db.mqttiumd-tmp-other/events.jsonl"),
+            db
+        ));
+    }
 }
