@@ -285,6 +285,11 @@ impl Run {
     /// by the administration, which is not idempotent. `Err(())` when it
     /// crashed; its frame is then synced and applied.
     fn step(&mut self) -> Result<bool, ()> {
+        self.step_once()
+    }
+
+    /// One more operation, as `step`, answered by the store as it is.
+    fn step_once(&mut self) -> Result<bool, ()> {
         self.sequence += 1;
         let sequence = self.sequence;
         let world = &mut self.world;
@@ -337,16 +342,9 @@ impl Run {
     }
 
     /// With the image worker held at a closed gate, steps below the cap of
-    /// `.mlog.next` (every one committed, none waiting for the worker)
-    /// until the next frame is one that waits at the cap; then has `open`
-    /// sent from another thread `delay` later, and takes that step, whose
-    /// answer it returns with the thread. The gate opens while the writer
-    /// waits at the cap however long the steps before took.
-    fn step_at_cap_then_open(
-        &mut self,
-        open: std::sync::mpsc::Sender<()>,
-        delay: std::time::Duration,
-    ) -> (Result<bool, ()>, std::thread::JoinHandle<()>) {
+    /// `.mlog.next`, every one committed, until the next frame is one at
+    /// the cap.
+    fn step_to_the_cap(&mut self) {
         let cap = 2 * self.checkpoint_bytes;
         let mut frame = 0;
         for _ in 0..64 {
@@ -354,18 +352,17 @@ impl Run {
             if before >= cap {
                 break;
             }
-            assert_eq!(self.step(), Ok(true), "below the cap: {before} of {cap}");
+            assert_eq!(
+                self.step_once(),
+                Ok(true),
+                "below the cap: {before} of {cap}"
+            );
             frame = logical_len(&self.next()).saturating_sub(before);
         }
         assert!(
             logical_len(&self.next()) >= cap,
             "the cap {cap} is reached, frames of {frame}"
         );
-        let opener = std::thread::spawn(move || {
-            std::thread::sleep(delay);
-            open.send(()).unwrap();
-        });
-        (self.step(), opener)
     }
 
     /// Steps until `until` holds after a committed step; panics if more
@@ -1590,8 +1587,10 @@ fn a_failing_sync_after_the_promotion_is_reported_by_the_checkpoint_and_holds_th
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
     script.lock().unwrap().broken = true;
-    let (at_cap, opener) = run.step_at_cap_then_open(open, std::time::Duration::from_millis(300));
-    opener.join().unwrap();
+    run.step_to_the_cap();
+    open.send(()).unwrap();
+    await_image(&run.world.store);
+    let at_cap = run.step_once();
     assert_eq!(run.world.store.checkpoint_stats().cap_waits, 1);
     assert_eq!(
         at_cap,
@@ -1842,14 +1841,31 @@ fn second_process_opens(path: &Path) -> String {
         .to_owned()
 }
 
+/// How long a closed gate holds the worker at most: no test can hang on
+/// it, whatever the store does meanwhile.
+const GATE_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A gate that holds the checkpoint worker until it is opened, and lets
 /// every later worker through: once the first rotation completes, the
 /// promoted segment can already be past the threshold and the next write
-/// starts another rotation at once (a promotion made while a frame waited
-/// at the cap is followed by a new rotation in the same write). A gate that
-/// opened once only would hold that worker for ever, and the writer would
-/// join it at the cap. Dropping the sender opens it as well.
+/// starts another rotation at once. Dropping the sender opens it as well,
+/// and so does `GATE_BOUND`.
 fn closed_gate() -> (ImageGate, std::sync::mpsc::Sender<()>) {
+    closed_gate_within(GATE_BOUND)
+}
+
+/// Waits, at most `GATE_BOUND`, until the worker of the image is not
+/// writing any more: a look at the store, never a join.
+fn await_image(store: &LogStore) {
+    let deadline = std::time::Instant::now() + GATE_BOUND;
+    while store.image_in_progress() {
+        assert!(std::time::Instant::now() < deadline, "the worker ends");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// `closed_gate`, opened by itself after `bound` at the latest.
+fn closed_gate_within(bound: std::time::Duration) -> (ImageGate, std::sync::mpsc::Sender<()>) {
     let (open, wait) = std::sync::mpsc::channel::<()>();
     let wait = Mutex::new(wait);
     let opened = AtomicBool::new(false);
@@ -1857,7 +1873,7 @@ fn closed_gate() -> (ImageGate, std::sync::mpsc::Sender<()>) {
         Arc::new(move || {
             let wait = wait.lock().unwrap();
             if !opened.load(Ordering::Acquire) {
-                let _ = wait.recv();
+                let _ = wait.recv_timeout(bound);
                 opened.store(true, Ordering::Release);
             }
         }),
@@ -2044,27 +2060,47 @@ fn a_writer_panic_with_a_worker_running_still_joins_it() {
 }
 
 /// `.mlog.next` grows to `2 × checkpoint_bytes` at most while the image is
-/// written: the frame past the cap waits for the worker (the backpressure
-/// of a checkpoint slower than the log), then the rotation completes and
-/// the frame is committed.
+/// written, and the writer never waits for the worker there: with the
+/// image held at a gate that does not open, a frame at the cap is refused
+/// at once (nothing written, nothing applied), and so is every later one,
+/// while the pair of segments is kept and the lease held. Once the worker
+/// finished, the next write takes the remaining steps of the rotation and
+/// is committed.
 #[test]
-fn a_frame_past_the_cap_waits_for_the_checkpoint() {
+fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
     let script = Arc::new(Mutex::new(Script::default()));
-    let mut run = Run::new("cap-wait", &script);
-    let (gate, open) = closed_gate();
+    let mut run = Run::new("cap-stall", &script);
+    // Opened by the test below; by itself only long after any bound here.
+    let (gate, open) = closed_gate_within(std::time::Duration::from_secs(10));
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
-    let started = std::time::Instant::now();
-    let (at_cap, opener) = run.step_at_cap_then_open(open, std::time::Duration::from_millis(400));
-    opener.join().unwrap();
-    assert_eq!(at_cap, Ok(true), "the frame at the cap is committed");
-    assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+    run.step_to_the_cap();
+    let held = run.world.store.snapshot().unwrap();
+    let segments = (std::fs::read(run.wal()).unwrap(), std::fs::read(run.next()).unwrap());
+    for attempt in 0..3 {
+        let started = std::time::Instant::now();
+        let answer = run.step_once();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "attempt {attempt}: the frame at the cap waited {:?} for the worker",
+            started.elapsed()
+        );
+        assert_eq!(answer, Ok(false), "attempt {attempt}: refused");
+    }
+    assert_eq!(run.world.store.snapshot().unwrap(), held, "nothing applied");
+    assert_eq!(
+        (std::fs::read(run.wal()).unwrap(), std::fs::read(run.next()).unwrap()),
+        segments,
+        "nothing written, both segments kept"
+    );
     let stats = run.world.store.checkpoint_stats();
-    assert_eq!((stats.cap_waits, stats.cap_refusals), (1, 0), "{stats:?}");
-    assert!(stats.cap_wait_us_max >= 100_000, "{stats:?}");
-    // The rotation completed at the cap; the promoted segment is past the
-    // threshold, so the write that followed started the next one.
-    assert_eq!(stats.rotations, 2, "{stats:?}");
+    assert_eq!((stats.cap_waits, stats.cap_refusals), (0, 3), "{stats:?}");
+    assert_eq!(second_process_opens(&run.path), "WriterAlive");
+    open.send(()).unwrap();
+    await_image(&run.world.store);
+    assert_eq!(run.step_once(), Ok(true), "the rotation completes, then the frame");
+    let stats = run.world.store.checkpoint_stats();
+    assert_eq!(stats.cap_waits, 1, "{stats:?}");
     let expected = run.world.store.snapshot().unwrap();
     let Run {
         dir, path, world, ..
