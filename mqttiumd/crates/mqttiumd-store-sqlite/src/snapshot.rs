@@ -119,6 +119,40 @@ pub fn prepare_state_image(
     policy: Option<&StoragePolicy>,
     lease: &WriterLease,
 ) -> Result<PathBuf, OpenError> {
+    prepare_image_at(sibling_temp_path(path), path, state, policy, lease).map(|image| image.path)
+}
+
+/// A database image written and synced under a temporary name, with the
+/// descriptor it was synced through: the identity of that descriptor is
+/// the file written, whatever the name holds later.
+#[derive(Debug)]
+pub struct PreparedImage {
+    pub path: PathBuf,
+    pub file: File,
+}
+
+/// [`prepare_state_image`] with the image created in `dir`, a directory of
+/// the caller on the file system of `path` (`snapshot.<pid>.<seq>.tmp`),
+/// and its synced descriptor kept open.
+pub fn prepare_state_image_in(
+    dir: &Path,
+    path: &Path,
+    state: &DurableState,
+    policy: Option<&StoragePolicy>,
+    lease: &WriterLease,
+) -> Result<PreparedImage, OpenError> {
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("snapshot.{}.{seq}.tmp", std::process::id()));
+    prepare_image_at(tmp, path, state, policy, lease)
+}
+
+fn prepare_image_at(
+    tmp: PathBuf,
+    path: &Path,
+    state: &DurableState,
+    policy: Option<&StoragePolicy>,
+    lease: &WriterLease,
+) -> Result<PreparedImage, OpenError> {
     if !lease.holds(path) {
         return Err(OpenError::WriterAlive);
     }
@@ -136,18 +170,19 @@ pub fn prepare_state_image(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(OpenError::WriterLock(error)),
     };
-    let tmp = sibling_temp_path(path);
     create_temp_with_permissions(&tmp, existing_perms.as_ref(), policy.is_some())?;
     let write_result = write_snapshot_file(&tmp, state, policy, expected);
     if let Err(error) = write_result {
         let _ = remove_file(&tmp);
         return Err(error);
     }
-    if let Err(error) = File::open(&tmp).and_then(|file| file.sync_all()) {
-        let _ = remove_file(&tmp);
-        return Err(OpenError::WriterLock(error));
+    match File::open(&tmp).and_then(|file| file.sync_all().map(|()| file)) {
+        Ok(file) => Ok(PreparedImage { path: tmp, file }),
+        Err(error) => {
+            let _ = remove_file(&tmp);
+            Err(OpenError::WriterLock(error))
+        }
     }
-    Ok(tmp)
 }
 
 /// Removes any stale WAL/SHM sidecars of `path` before an image replaces
