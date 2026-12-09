@@ -422,30 +422,74 @@ fn a_nearer_instant_shortens_the_re_check() {
 }
 
 /// With a live boot-time timer armed at a detached session's expiry and
-/// no fallback, the coordinator's own wait is ended by the timer's signal
-/// at the expiry: the timer fired, every wait was for a signal or the
-/// projected expiry, none a re-check, and the expiry was served at once
-/// after the fire. A timer whose task reads the expiration and signals
-/// nobody (`silence_boot_timer`) leaves that wait to its bound.
+/// no fallback, the coordinator's pass decides a wait for a signal or the
+/// projected expiry, not a re-check; the timer fires at the expiry and
+/// signals the coordinator's `Wake`, and the pass after the signal serves
+/// the expiry.
+///
+/// Two real-time races are taken out by hand-shakes. The session is
+/// detached for an hour, and its expiry then brought to one second after
+/// the set-up ended: a set-up whose durable commits a busy machine slows
+/// past a short expiry would find it already due, and no timer is armed
+/// for a deadline served at once. And the coordinator's own wait is bounded
+/// by the expiry projected onto its clock, the instant the timer is armed
+/// at, so which of the two ends a served wait is the scheduler's choice (a
+/// pass that serves the expiry first disarms the timer, which then never
+/// fires): after the pass that arms it, the case waits on the `Wake` for
+/// the fire alone, then runs the pass after it.
 #[test]
 fn a_healthy_timer_fires_and_wakes_the_coordinator() {
     with_runtime(128, |runtime, _| {
         let _untick = Untick::on(Planted::None);
-        let session = detached(runtime, b"healthy-fire", 1);
-        runtime.turn_at(Instant::now()).unwrap();
+        let session = detached(runtime, b"healthy-fire", 3600);
+        let due = runtime.session_now().unwrap() + SECOND;
+        runtime
+            .expiry_timers
+            .get_mut(&session)
+            .unwrap()
+            .detached
+            .deadline = Some(due);
+        runtime
+            .session_deadlines
+            .arm(session, due, &runtime.expiry_timers);
+        let fired = |runtime: &Runtime<'_>| runtime.session_deadlines.boot_timer_fired() >= 1;
+        let now = Instant::now();
+        let before = runtime.progress;
+        runtime.turn_at(now).unwrap();
+        let idle = runtime.progress == before;
+        let until = runtime.after_pass(idle, true, now).wait_until();
         assert_eq!(runtime.session_deadlines.fallback(&*runtime.clock), None);
-        let (served, waits) = serve(
-            runtime,
-            &Mode::Threaded,
-            Duration::from_secs(5),
-            |runtime| queued(runtime, session),
-        );
-        assert!(served.is_some(), "not expired: {waits:?}");
         assert!(
-            runtime.session_deadlines.boot_timer_fired() >= 1,
-            "the timer did not fire"
+            runtime.tick_obligations(now).is_empty(),
+            "the wait is a re-check: {:?}",
+            runtime.tick_obligations(now)
         );
-        assert!(waits.iter().all(|wait| !wait.rechecked), "{waits:?}");
+        assert!(
+            matches!(until, Some(Some(until)) if until <= now + Duration::from_secs(1)),
+            "the wait does not end at the projected expiry: {until:?}"
+        );
+        assert!(!queued(runtime, session), "served before its expiry");
+        let left = runtime.session_deadlines.boot_timer_left().flatten();
+        assert!(
+            left.is_some_and(|left| left <= Duration::from_secs(1)),
+            "the timer is not armed at the expiry: {left:?}"
+        );
+        let guard = Instant::now() + PATIENCE;
+        let signalled = loop {
+            let signal = runtime.wake.wait_until(Some(guard));
+            if fired(runtime) {
+                // The fire is counted before its signal: one counted
+                // after a wait that ended without it is still to come.
+                break signal || runtime.wake.wait_until(Some(guard));
+            }
+            assert!(Instant::now() < guard, "the timer did not fire");
+        };
+        assert!(signalled, "the fire did not signal the coordinator");
+        runtime.turn_at(Instant::now()).unwrap();
+        assert!(
+            queued(runtime, session),
+            "the pass after the fire left the expiry"
+        );
         assert_eq!(runtime.session_deadlines.fallback(&*runtime.clock), None);
         runtime.expiry_inputs.clear();
     });
