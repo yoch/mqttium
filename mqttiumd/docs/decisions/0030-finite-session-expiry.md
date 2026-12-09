@@ -65,7 +65,11 @@ most 16 due expiries per pass, and at most 12 ends share the 16 live flights
 (the others are kept for opens), so `N` sessions expiring together are
 discarded in about `ceil(N / 12)` group commits, beside the opens and route
 admissions that arrive meanwhile. A fresh CONNECT on a store full with nothing
-due is refused at once with 0x97.
+due is admitted only alone: on an idle lifecycle it is refused at once with
+0x97; while operations of other clients are live it waits for them to end
+(it raises no drain barrier), so under a continuous flow of such operations it
+can wait until its CONNECT deadline closes it, as it already could beside
+resumes before.
 
 ## Time outside the pure core
 

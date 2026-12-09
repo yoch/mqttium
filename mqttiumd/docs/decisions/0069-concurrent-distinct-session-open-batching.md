@@ -89,22 +89,43 @@ opening throughput was capped at one client per `fsync` round-trip.
      against the revision it held when the operation was submitted
      (`Flight::submitted_revision`): one open beside one close in a group
      is enough for the open's answer, carrying the revision before the
-     close, to be applied after the close's.
-   - **Progress** (the rule chosen from the model). The drain barrier: while
-     a PUBLISH, SUBSCRIBE or UNSUBSCRIBE deferred by the adapter may wait for
-     the lifecycle to empty (`Owner::set_lifecycle_barrier`, raised by the
-     runtime for any such deferred packet), nothing joins a live lifecycle.
-     An owed read of the Will inventory, which also needs an empty
-     lifecycle, does not raise it: raised for it, it held every open alone
-     from the start-up read on and its prompt request reordered the
-     deterministic replays; its progress under a continuous lifecycle stays
-     open (the model's `progress-batched-will-starved`). With one operation
-     at a time the lifecycle emptied between two flights, so a Will read
-     could start between two expiries; section 3 can delay it to the end of
-     an expiry wave (about two seconds for 4 095 sessions on the reference
-     disk), a regression knowingly taken. The narrower rule (the barrier
-     raised for a Will read owed after the first read has run) belongs to
-     the change of the runtime's input scheduling that follows. The places kept for opens:
+     close, to be applied after the close's. Between two answers of one
+     group the owner may hold a revision equal to the store's while it
+     still holds a session whose close the store committed and whose answer
+     it has not applied (an answer lost and awaiting its resolution): it
+     only ever holds extra sessions, never misses one. A page of the Will
+     inventory read then carries that revision, which the store accepts; a
+     stale target is refused by the store's check of each target session
+     (`PreconditionFailed`, the Will retried at its deadline), no longer by
+     the revision. Any future reader of the route table during a live
+     lifecycle must likewise check each target; PUBLISH and SUBSCRIBE
+     admissions need an empty lifecycle, when every answer is applied.
+   - **Progress** (the rule chosen from the model). The drain barrier
+     (`Owner::set_lifecycle_barrier`, set by the runtime before each
+     lifecycle step): nothing joins a live lifecycle while a PUBLISH,
+     SUBSCRIBE or UNSUBSCRIBE deferred by the adapter may wait for it to
+     empty (`Runtime::route_admission_deferred`, a count of the deferred
+     route packets kept where they are deferred and taken back), or while a
+     CONNECT waits for its own pending Will (`Runtime::will_connect_waits`:
+     its Will check answered that the Will is still stored, and the store
+     refuses its open until the Will is published). While such a CONNECT
+     waits, the read of the Will inventory, which needs an empty lifecycle,
+     goes first once an answer empties it: no operation joins the idle
+     lifecycle while that read could start (`Owner::set_will_read_first`),
+     and the runtime asks for it at once
+     (`Runtime::ask_will_read_for_connect`). Without both, a client reconnecting while its Will is pending
+     waited for the whole expiry wave and could be closed by its CONNECT
+     deadline (3 s); with them it waits for one drain of at most 16 live
+     operations, the read and the Will's publication. The cost: while it
+     waits, an unrelated open waits for that drain too (the model's
+     `progress-batched-rule-will-connect`, 2 group commits instead of 1).
+     An owed read of the Will inventory that no CONNECT waits for does not
+     raise the barrier: one is owed from start-up until the first read, and
+     raised for it the barrier held every open alone from the start-up read
+     on and reordered the deterministic replays. Such a read can still be
+     delayed to the end of an expiry wave (about two seconds for 4 095
+     sessions on the reference disk), which delays the Will's publication,
+     not a client: a regression knowingly taken. The places kept for opens:
      detachments, closes, Will ends and expiries take at most
      `MAX_CONCURRENT_SESSION_OPENS - LIFECYCLE_OPEN_RESERVE` = 12 of the 16
      places. The runtime queues and takes 16 due expiries per pass
@@ -117,9 +138,12 @@ opening throughput was capped at one client per `fsync` round-trip.
      model; it was not measured. The barrier's floor is that behaviour:
      while a packet waits, the lifecycle forms groups of one operation.
    - **Cost**. At most 12 expiries per group commit: 4 095 simultaneous
-     expiries take 342 group commits (256 at 16, 4 095 one at a time). A
-     packet deferred for another reason than the lifecycle also raises the
-     barrier.
+     expiries take 342 group commits (256 at 16, 4 095 one at a time).
+     These figures assume no route admission during the wave: every PUBLISH
+     that meets a live lifecycle is deferred and raises the barrier, so
+     with steady publishers the barrier is up for most of the wave, which
+     then takes about one group commit per expiry, as before section 3,
+     never worse.
    - **Where the code differed from the design note** (the code decided):
      (a) the plain overwrite of the route revision could not regress
      silently: the answer's check against the owner's current revision made
@@ -149,8 +173,12 @@ opening throughput was capped at one client per `fsync` round-trip.
   count, the maximum merge, the check against the submitted revision, the
   bound of the fenced ends) gives a counterexample replayed by a test of
   `mqttiumd-core/src/owner/sessions/lifecycle_batch.rs`; a waiting open, a
-  held PUBLISH and an owed Will read are served within their bounds under
-  the progress rule, and each part of the rule removed starves one.
+  held PUBLISH and a CONNECT waiting for its pending Will are served within
+  their bounds under the progress rule, and each part of the rule removed
+  starves one; the model's README maps each rule constant to the code that
+  implements it. Runtime replay of the Will case:
+  `a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends`
+  in `mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
 - Deterministic core replay test:
   `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives`
   in `mqttiumd-core/src/owner/sessions.rs`.
@@ -165,8 +193,8 @@ opening throughput was capped at one client per `fsync` round-trip.
   batched commits.
 - Section 3: a mass expiry or a burst of disconnections is committed in
   groups of up to 12 ends beside up to 16 opens, instead of one operation
-  per commit; a PUBLISH, a subscription change or a Will read waiting for
-  the lifecycle drains it first.
+  per commit; a PUBLISH, a subscription change or a CONNECT waiting for its
+  own pending Will drains it first.
 - Before section 3: takeovers, clean starts, closures, detachments, expiries, Will handling,
   per-client ordering, and route-mutation serialization (`lifecycle_mutates_routes`
   remains `false` for non-destructive batch-safe opens and `true` for exclusive
