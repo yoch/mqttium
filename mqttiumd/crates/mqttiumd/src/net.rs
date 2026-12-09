@@ -8624,7 +8624,11 @@ mod tests {
             ))
         });
         connection.close();
-        closed(&connection, "cancelled");
+        // A close the owner decided: the task still reports it.
+        match incoming(&connection) {
+            Incoming::Closed { code } => assert_eq!(code, "cancelled"),
+            other => panic!("expected the close, got {other:?}"),
+        }
         // The reactor retired the task: every report it published is in.
         finish(&mut connection);
         let finished = connection.is_finished();
