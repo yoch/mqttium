@@ -2361,8 +2361,7 @@ impl ConnCore {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let admitted = self.outgoing.lock().map_or(0, |state| state.admitted);
-            if self.published_seq.load(Ordering::SeqCst) >= admitted || Instant::now() >= deadline
-            {
+            if self.published_seq.load(Ordering::SeqCst) >= admitted || Instant::now() >= deadline {
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
