@@ -136,6 +136,12 @@ struct Script {
     /// `(point, path)`: replaces the file named `path` by a copy of it, a
     /// file of its own, when `point` passes.
     replace_at: Vec<(StorePoint, PathBuf)>,
+    /// `(point, path)`: when `point` passes, replaces every checkpoint
+    /// image in the temporary directory of the store at `path` by a file of
+    /// someone else's, a copy of the checkpoint at `path` as it is then;
+    /// the identity of each replacement is pushed to `swapped`.
+    swap_images_at: Vec<(StorePoint, PathBuf)>,
+    swapped: Vec<(u64, u64)>,
     /// `(point, path)`: a second process opens the store at `path` when
     /// `point` passes; what it gets is pushed to `probes`.
     probe_at: Vec<(StorePoint, PathBuf)>,
@@ -175,6 +181,21 @@ fn hook(script: &Arc<Mutex<Script>>) -> StoreHook {
             std::fs::copy(path, &copy).expect("copy at a point");
             std::fs::rename(&copy, path).expect("replace at a point");
         }
+        let swaps: Vec<PathBuf> = s
+            .swap_images_at
+            .iter()
+            .filter(|(p, _)| *p == point)
+            .map(|(_, path)| path.clone())
+            .collect();
+        for path in swaps {
+            let temps = suffixed(&path, ".mqttiumd-tmp");
+            for image in images_left(&path) {
+                let forged = temps.join("forged");
+                std::fs::copy(&path, &forged).expect("a forged image");
+                std::fs::rename(&forged, temps.join(&image)).expect("swap at a point");
+                s.swapped.push(identity(&temps.join(&image)));
+            }
+        }
         if let Some((at, skip)) = s.crash_at.as_mut()
             && *at == point
         {
@@ -196,6 +217,13 @@ fn hook(script: &Arc<Mutex<Script>>) -> StoreHook {
         }
         Ok(())
     })
+}
+
+/// The device and inode of the file named `path`.
+fn identity(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).expect("a file");
+    (meta.dev(), meta.ino())
 }
 
 fn is_crash(payload: &(dyn std::any::Any + Send)) -> bool {
@@ -945,6 +973,131 @@ fn a_temporary_directory_the_store_does_not_own_is_refused_and_kept() {
         assert_eq!(std::fs::read(&kept).unwrap(), b"someone else's", "{case}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// An existing temporary directory is the store's only when the effective
+/// user of the process owns it and no one else may write to it: another
+/// local user who made it first, empty or with an ownership record, in a
+/// shared directory, could later rename a file of theirs over an image
+/// or a new segment of the store. Such a directory is refused and left as
+/// it was. The one the store creates is private.
+#[test]
+fn a_temporary_directory_others_may_write_to_is_refused_and_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    for (mode, marked) in [
+        (0o777, false),
+        (0o770, false),
+        (0o703, false),
+        (0o1777, true),
+        (0o720, true),
+    ] {
+        let case = format!("{mode:o}, marked {marked}");
+        let dir = temp_dir("temp-writable");
+        let path = dir.join("store.sqlite");
+        let temps = suffixed(&path, ".mqttiumd-tmp");
+        std::fs::create_dir(&temps).unwrap();
+        if marked {
+            std::fs::write(
+                temps.join("owner"),
+                b"mqttiumd log store temporary directory\n",
+            )
+            .unwrap();
+        }
+        std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(mode)).unwrap();
+        let before = names_with(&temps, "");
+        let error =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+                .expect_err(&case);
+        assert!(
+            matches!(&error, OpenError::WriterLock(e) if e.to_string() == "log_temporary_directory_not_owned"),
+            "{case}: {error:?}"
+        );
+        let meta = std::fs::symlink_metadata(&temps).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, mode, "{case}");
+        assert_eq!(names_with(&temps, ""), before, "{case}: nothing touched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let dir = temp_dir("temp-private");
+    let path = dir.join("store.sqlite");
+    drop(LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap());
+    let meta = std::fs::symlink_metadata(suffixed(&path, ".mqttiumd-tmp")).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
+    drop(LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The image of a checkpoint is installed through the identity of the
+/// descriptor it was written and synced through, not through what its
+/// temporary name holds at installation: a file renamed over that name
+/// meanwhile (here a copy of the checkpoint before the rotation) is not
+/// installed, nothing is promoted, and a reopen recovers every
+/// acknowledged write from the two segments.
+#[test]
+fn a_checkpoint_image_replaced_before_its_installation_is_not_installed() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("image-swap", &script);
+    script.lock().unwrap().swap_images_at =
+        vec![(StorePoint::CheckpointRenaming, run.path.clone())];
+    run.step_until_reached(|_| !script.lock().unwrap().swapped.is_empty());
+    let forged = script.lock().unwrap().swapped.clone();
+    assert!(
+        !forged.contains(&identity(&run.path)),
+        "the replaced image is installed"
+    );
+    assert!(run.next().exists(), "nothing is promoted");
+    assert_eq!(header_of(&run.wal()).0, FLAGS_SEALED);
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after an image replaced before its installation");
+}
+
+/// A rename of the new segment reported done is verified by the identity
+/// of the descriptor the store keeps: when `.mlog.next` names another file
+/// at that moment, no frame may be appended to a file no name leads to,
+/// where a crash would lose it. The store stops writing; a reopen
+/// recovers every acknowledged write.
+#[test]
+fn a_new_segment_replaced_after_its_rename_takes_no_frame() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("next-swap", &script);
+    script.lock().unwrap().replace_at = vec![(StorePoint::NextRenamed, run.next())];
+    // The image is held: nothing completes the rotation meanwhile.
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until_reached(|_| {
+        script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&StorePoint::NextRenamed)
+    });
+    assert!(
+        run.world.store.is_stalled(),
+        "a segment replaced after its rename is appended to"
+    );
+    for _ in 0..3 {
+        let _ = run.step();
+    }
+    let expected = run.world.store.snapshot().unwrap();
+    drop(open);
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a new segment replaced after its rename");
 }
 
 /// A promotion reported done is verified: when `.mlog` does not name the
