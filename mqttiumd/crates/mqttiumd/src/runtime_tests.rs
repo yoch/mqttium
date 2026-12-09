@@ -8942,9 +8942,18 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
                 && r.closing_inputs.is_empty()
                 && r.lifecycle_inflight.is_empty()
         });
+        // An exclusive open holds the lifecycle: the destructive clean
+        // start of the session that will expire (an open of another
+        // client would let the expiry join it, ADR 0069).
         let (opening, _other) = peer(runtime);
         runtime
-            .connect(opening, connect_packet(b"held-real-open"))
+            .connect(
+                opening,
+                codec::Connect {
+                    clean_start: true,
+                    ..connect_packet(b"lane-finite")
+                },
+            )
             .unwrap();
         runtime.drain_inputs().unwrap();
         // A real committed result exists; retain it outside the owner.
