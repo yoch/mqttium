@@ -468,7 +468,7 @@
                     "$ref": "primitives.schema.json#/$defs/name"
                   },
                   "uniqueItems": true,
-                  "maxItems": 8
+                  "maxItems": 12
                 }
               }
             },
