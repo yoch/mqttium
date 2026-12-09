@@ -372,6 +372,82 @@ fn a_reopen_syncs_a_replayed_frame_before_exposing_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same for a frame of `.mlog.next`: a writer stopped during a
+/// rotation (its image not installed) with a complete frame written to the
+/// second segment and not synced. Recovery replays it: it must not open if
+/// the sync of that segment fails, and the sync comes before the recovered
+/// outcome is visible and before any name changes.
+#[test]
+fn a_recovery_syncs_a_replayed_frame_of_the_second_segment_before_exposing_it() {
+    let dir = temp_dir("replayed-next-frame");
+    let path = dir.join("store.sqlite");
+    let mut next_path = path.clone().into_os_string();
+    next_path.push(".mlog.next");
+    let next_path = PathBuf::from(next_path);
+    let mut store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+            .expect("created");
+    store.admin(session("before")).expect("acknowledged");
+    let broken = Arc::new(Mutex::new(true));
+    store.set_store_hook(Some(failing(StorePoint::ImageWritten, &broken)));
+    assert!(store.compact().is_err(), "the image is not installed");
+    assert!(next_path.exists(), "a rotation in progress");
+    store.admin(session("synced")).expect("acknowledged");
+    let held = store.snapshot().unwrap();
+    store.set_write_hook(Some(Box::new(|point| {
+        if matches!(point, LogWritePoint::BeforeSync) {
+            panic!("the writer stops before the frame's sync");
+        }
+    })));
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = store.admin(session("unsynced"));
+    }));
+    assert!(stopped.is_err(), "the writer stopped at BeforeSync");
+    assert!(next_path.exists(), "still in rotation");
+
+    let refused = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        true,
+        failing(StorePoint::LogSync, &broken),
+    );
+    assert!(
+        refused.is_err(),
+        "no open exposes a replayed frame whose sync failed"
+    );
+    drop(refused);
+    assert!(next_path.exists(), "no name changed");
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let store = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        true,
+        Box::new(move |point| {
+            match point {
+                StorePoint::LogSync => seen.lock().unwrap().push("log sync"),
+                StorePoint::RecoveryCheckpointing => seen.lock().unwrap().push("names change"),
+                _ => {}
+            }
+            Ok(())
+        }),
+    )
+    .expect("reopen");
+    events.lock().unwrap().push("recovered state visible");
+    assert_ne!(store.snapshot().unwrap(), held, "the frame is replayed");
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["log sync", "names change", "recovered state visible"]
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The name of a log an open keeps may not be durable: a writer before the
 /// directory sync at open could have reopened a fresh log whose directory
 /// sync failed, then written and confirmed a frame there. An open that
