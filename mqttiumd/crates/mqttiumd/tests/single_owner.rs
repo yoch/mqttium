@@ -215,20 +215,74 @@ fn single_owner_refuses_tls_and_delivery_shards_at_startup() {
     assert!(tls.contains("--io-threads 0"), "{tls}");
 }
 
+/// The time a thread spent runnable but not running, waiting for a CPU,
+/// as the kernel accounts it (the second field of its `schedstat`); zero
+/// where the kernel does not account it: the bounds are then on the wall
+/// clock alone.
+fn waited_for_cpu(schedstat: &std::path::Path) -> Duration {
+    Duration::from_nanos(
+        std::fs::read_to_string(schedstat)
+            .ok()
+            .and_then(|text| text.split_whitespace().nth(1)?.parse().ok())
+            .unwrap_or(0),
+    )
+}
+
+/// What the scheduler withheld so far from the path of a PINGREQ and of a
+/// Keep Alive close: the time the broker's coordinator (its main thread),
+/// the most delayed of its transport reactors (`mqttiumd-io-*`, none in the
+/// single-owner mode) and the measuring thread waited for a CPU. The other
+/// threads, the writer and the flood's own reactor work included, are not
+/// on that path and are not counted.
+fn withheld(broker: &Broker) -> Duration {
+    let pid = broker.child.id();
+    let tasks = PathBuf::from(format!("/proc/{pid}/task"));
+    let reactors = std::fs::read_dir(&tasks)
+        .map(|tasks| {
+            tasks
+                .filter_map(Result::ok)
+                .filter(|task| {
+                    std::fs::read_to_string(task.path().join("comm"))
+                        .is_ok_and(|name| name.starts_with("mqttiumd-io-"))
+                })
+                .map(|task| waited_for_cpu(&task.path().join("schedstat")))
+                .max()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    waited_for_cpu(&tasks.join(pid.to_string()).join("schedstat"))
+        + reactors
+        + waited_for_cpu(std::path::Path::new("/proc/thread-self/schedstat"))
+}
+
 /// A quiet client's PINGREQ is answered promptly beside a peer that floods
 /// the broker, and a silent client's Keep Alive expires on time under the
 /// same load: the inline pass is bounded by bytes and time, and the
 /// coordinator's timers run between passes.
+///
+/// The upper bounds are on the broker's own time: each round trip, and the
+/// lateness of the close past the Keep Alive deadline, is counted without
+/// the time the scheduler withheld meanwhile from the threads on its path
+/// (`withheld`), which a machine busy with other work lengthens and the
+/// broker does not decide. The lower bound of the close is on the wall
+/// clock. The wall-clock figures are reported beside them.
 fn quiet_peer_and_timer_under_load(extra: &[&str], name: &str, payload: usize) {
     let broker = start(name, extra);
     let stop = Arc::new(AtomicBool::new(false));
     let workers = flood(broker.addr, stop.clone(), payload);
     thread::sleep(Duration::from_millis(200));
-    // Keep Alive 1 s: the broker closes it after one and a half.
-    let silent = connect(broker.addr, b"silent", 1);
+    // Keep Alive 1 s: the broker closes it after one and a half, counted
+    // from its CONNECT, which leaves after these readings.
     let silent_since = Instant::now();
+    let silent = connect(broker.addr, b"silent", 1);
+    // The Keep Alive deadline, 1.5 s after the CONNECT, which left after
+    // `silent_since`: what the scheduler withheld is counted from the
+    // first reading at or after it.
+    let keep_alive = Duration::from_millis(1500);
+    let mut withheld_at_deadline = None;
     let quiet = connect(broker.addr, b"quiet", 0);
     let mut worst = Duration::ZERO;
+    let mut worst_wall = Duration::ZERO;
     let mut rtts = Vec::new();
     let mut silent_closed = None;
     silent
@@ -236,24 +290,42 @@ fn quiet_peer_and_timer_under_load(extra: &[&str], name: &str, payload: usize) {
         .unwrap();
     while silent_since.elapsed() < Duration::from_secs(4) {
         let at = Instant::now();
+        let withheld_at = withheld(&broker);
         (&quiet).write_all(&[0xc0, 0]).unwrap();
         let mut answer = [0u8; 2];
         (&quiet).read_exact(&mut answer).unwrap();
         assert_eq!(answer, [0xd0, 0]);
-        let rtt = at.elapsed();
+        let wall = at.elapsed();
+        let rtt = wall.saturating_sub(withheld(&broker).saturating_sub(withheld_at));
         worst = worst.max(rtt);
+        worst_wall = worst_wall.max(wall);
         rtts.push(rtt);
+        if silent_closed.is_none() && silent_since.elapsed() >= keep_alive {
+            withheld_at_deadline.get_or_insert_with(|| (silent_since.elapsed(), withheld(&broker)));
+        }
         if silent_closed.is_none() {
             let mut byte = [0u8; 1];
-            match (&silent).read(&mut byte) {
-                Ok(0) => silent_closed = Some(silent_since.elapsed()),
-                Ok(_) => {}
+            let closed = match (&silent).read(&mut byte) {
+                Ok(0) => true,
+                Ok(_) => false,
                 Err(error)
                     if matches!(
                         error.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(_) => silent_closed = Some(silent_since.elapsed()),
+                    ) =>
+                {
+                    false
+                }
+                Err(_) => true,
+            };
+            if closed {
+                let wall = silent_since.elapsed();
+                // Late past the deadline by the broker's own time.
+                let (from, withheld_then) =
+                    withheld_at_deadline.unwrap_or((wall, withheld(&broker)));
+                let late = (wall - from.min(wall))
+                    .saturating_sub(withheld(&broker).saturating_sub(withheld_then));
+                silent_closed = Some((wall, from.min(wall) + late));
             }
         }
         thread::sleep(Duration::from_millis(10));
@@ -264,7 +336,8 @@ fn quiet_peer_and_timer_under_load(extra: &[&str], name: &str, payload: usize) {
     let p99 = rtts[rtts.len() * 99 / 100];
     eprintln!(
         "{name}: flood {} MiB written, {} MiB read; PINGREQ p99 {p99:?}, worst {worst:?} \
-         over {} round trips; Keep Alive closed after {silent_closed:?}",
+         ({worst_wall:?} on the wall clock) over {} round trips; Keep Alive closed after \
+         {silent_closed:?} (wall clock, broker's time)",
         moved[1] >> 20,
         moved[0] >> 20,
         rtts.len()
@@ -280,10 +353,11 @@ fn quiet_peer_and_timer_under_load(extra: &[&str], name: &str, payload: usize) {
         "{name}: PINGREQ beside a flood: p99 {p99:?}, worst {worst:?} over {} round trips",
         rtts.len()
     );
-    let closed = silent_closed.expect("the silent client was never closed");
+    let (wall, closed) = silent_closed.expect("the silent client was never closed");
     assert!(
-        closed >= Duration::from_millis(1400) && closed <= Duration::from_millis(2500),
-        "{name}: Keep Alive 1 s expired after {closed:?} under load"
+        wall >= Duration::from_millis(1500) && closed <= Duration::from_millis(2500),
+        "{name}: Keep Alive 1 s expired after {wall:?}, {closed:?} of the broker's time, \
+         under load"
     );
 }
 
