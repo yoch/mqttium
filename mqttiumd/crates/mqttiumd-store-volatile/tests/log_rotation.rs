@@ -2067,6 +2067,144 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The binaries before the temporary directory wrote a checkpoint image
+/// beside the database, `<name>.snapshot.<pid>.<seq>.tmp`, and SQLite its
+/// `-journal`; a crash left them there. The open removes, under the lease,
+/// such a file only when it is a regular file of the effective user that
+/// holds a SQLite database header and no name of a store is derived from
+/// it (no store was ever opened at that name), and its journal with it.
+/// Anything else beside the database is kept: the broker's events journal
+/// or another store's checkpoint may have such a name.
+#[test]
+fn images_the_previous_binary_left_beside_the_database_are_removed_and_nothing_else() {
+    let dir = temp_dir("old-images");
+    let path = dir.join("store.sqlite");
+    let mut store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
+    store
+        .admin(AdminCommand::CreateSession {
+            client_id: b"before".to_vec(),
+        })
+        .unwrap();
+    store.compact().unwrap();
+    let expected = store.snapshot().unwrap();
+    drop(store);
+    let image = std::fs::read(&path).unwrap();
+    assert!(image.starts_with(b"SQLite format 3\0"));
+    let mut journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    journal.resize(512, 0);
+    let removed = [
+        (suffixed(&path, ".snapshot.41.7.tmp"), image.clone()),
+        (
+            suffixed(&path, ".snapshot.41.7.tmp-journal"),
+            journal.clone(),
+        ),
+        (suffixed(&path, ".snapshot.41.8.tmp"), image.clone()),
+    ];
+    let a_store = suffixed(&path, ".snapshot.41.12.tmp");
+    let kept = [
+        (
+            suffixed(&path, ".snapshot.41.9.tmp"),
+            b"events of the broker".to_vec(),
+        ),
+        (suffixed(&path, ".snapshot.x.9.tmp"), image.clone()),
+        (suffixed(&path, ".snapshot.41.10.tmp.keep"), image.clone()),
+        (
+            suffixed(&path, ".snapshot.41.11.tmp-journal"),
+            journal.clone(),
+        ),
+        (a_store.clone(), image.clone()),
+        (suffixed(&a_store, ".writer-lock"), Vec::new()),
+        (dir.join("other.sqlite.snapshot.41.13.tmp"), image.clone()),
+    ];
+    for (name, bytes) in removed.iter().chain(&kept) {
+        std::fs::write(name, bytes).unwrap();
+    }
+    let linked = suffixed(&path, ".snapshot.41.14.tmp");
+    let target = dir.join("target-of-a-link");
+    std::fs::write(&target, &image).unwrap();
+    std::os::unix::fs::symlink(&target, &linked).unwrap();
+
+    let store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true).unwrap();
+    assert_eq!(store.snapshot().unwrap(), expected);
+    drop(store);
+    for (name, _) in &removed {
+        assert!(!name.exists(), "{} is removed", name.display());
+    }
+    for (name, bytes) in &kept {
+        assert_eq!(
+            std::fs::read(name).ok().as_ref(),
+            Some(bytes),
+            "{} is kept",
+            name.display()
+        );
+    }
+    assert!(
+        std::fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), image);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One flipped bit of the flags of a header this binary wrote is damage,
+/// reported `Corrupt`: the header's check matches it with one of the two
+/// legal flags values. A header written whole with other flags, its check
+/// computed over them, is a format this binary does not know
+/// (`UnsupportedLogFormat`). Neither file is changed.
+#[test]
+fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
+    for case in [
+        "a flipped bit",
+        "unknown flags",
+        "a flipped bit beside .mlog.next",
+    ] {
+        let dir;
+        let path;
+        let wal;
+        let crashed;
+        if case.ends_with(".mlog.next") {
+            let rotation = crash_at(StorePoint::Promoting, |_| Vec::new());
+            dir = rotation.dir.clone();
+            path = rotation.path.clone();
+            wal = rotation.wal();
+            crashed = Some(rotation);
+        } else {
+            dir = temp_dir("flags");
+            path = dir.join("store.sqlite");
+            wal = suffixed(&path, ".mlog");
+            drop(
+                LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+                    .unwrap(),
+            );
+            crashed = None;
+        }
+        if case == "unknown flags" {
+            rewrite_header(&wal, |h| h[6..8].copy_from_slice(&0x0009u16.to_be_bytes()));
+        } else {
+            flip_bit(&wal, 7, 1);
+        }
+        let before = std::fs::read(&wal).unwrap();
+        let error = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+            .expect_err(case);
+        if case == "unknown flags" {
+            assert!(
+                matches!(error, OpenError::UnsupportedLogFormat),
+                "{case}: {error:?}"
+            );
+        } else {
+            assert!(matches!(error, OpenError::Corrupt), "{case}: {error:?}");
+        }
+        assert_eq!(std::fs::read(&wal).unwrap(), before, "{case}");
+        if crashed.is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 /// The name of a single log found at open may not be durable: a fresh log
 /// renamed over a stale one whose directory sync failed, then a restart.
 /// No frame is acknowledged in it before the directory is synced under
