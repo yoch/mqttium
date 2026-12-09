@@ -530,17 +530,46 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
         },
         limits,
     );
+    // The writes of the setup may have started rotations: completed first.
+    world.store.compact().expect("the setup's checkpoint");
+    let before = world.store.checkpoint_stats().rotations;
     let a1 = world.admission(1, 7, &[b'x'; 512], &[world.b]);
     assert!(world.store.apply(&a1).committed_now());
-    // The writes started the automatic checkpoint: its image is written off
-    // the writer, and a later write may already have completed it. The
-    // explicit checkpoint joins a running worker and completes the
-    // rotation, leaving the log header-only.
-    assert!(world.store.checkpoint_stats().rotations >= 1);
-    world
-        .store
-        .compact()
-        .expect("the automatic checkpoint completes");
+    // The write started the automatic checkpoint: its image is written off
+    // the writer, then installed and `.mlog.next` promoted by a later
+    // write, with no explicit checkpoint. No other rotation starts
+    // meanwhile.
+    assert_eq!(world.store.checkpoint_stats().rotations, before + 1);
+    let r1 = world.store.snapshot().expect("snapshot").revision;
+    world.store.set_checkpoint_bytes(1 << 40);
+    let next_path = dir.join("secured.sqlite.mlog.next");
+    let mut writes = 1u16;
+    while next_path.exists() {
+        assert!(writes < 500, "the automatic checkpoint completes");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        writes += 1;
+        let more = world.admission(u64::from(writes), 7 + writes, b"y", &[world.b]);
+        assert!(world.store.apply(&more).committed_now());
+    }
+    let promoted = std::fs::read(&wal_path).unwrap();
+    assert_eq!(
+        u16::from_be_bytes([promoted[6], promoted[7]]),
+        0x0001,
+        "the promoted log is unsealed"
+    );
+    assert_eq!(
+        u64::from_be_bytes(promoted[16..24].try_into().unwrap()),
+        r1,
+        "the promoted log is based at the checkpoint of the rotation"
+    );
+    let stats = world.store.checkpoint_stats();
+    assert_eq!(
+        (stats.rotations, stats.failures),
+        (before + 1, 0),
+        "{stats:?}"
+    );
+    // The writes since are checkpointed too, leaving the log header-only.
+    world.store.compact().expect("the explicit checkpoint");
     assert_eq!(world.store.wal_len(), V2_HEADER);
     let expected = world.store.snapshot().expect("snapshot");
     let target_b = world.b;
