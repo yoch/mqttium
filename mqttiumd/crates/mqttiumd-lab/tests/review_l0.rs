@@ -213,7 +213,7 @@ fn a_guard_domain_at_the_coverage_budget_is_checked() {
 
 #[test]
 fn a_catalogue_wider_than_the_schema_admits_is_refused_by_the_schema() {
-    let registry = wide_registry("coverage-schema-bound", 9, 2);
+    let registry = wide_registry("coverage-schema-bound", 13, 2);
     assert_eq!(codes(&registry), vec!["reference-invalid"]);
 }
 
