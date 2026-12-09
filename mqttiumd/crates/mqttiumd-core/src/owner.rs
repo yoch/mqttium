@@ -1166,6 +1166,23 @@ impl Draft {
         Ok(id)
     }
 
+    /// Draws the next effect identity and keeps its place for an effect
+    /// the apply writes once the step is committed (`Owner::apply_draft`):
+    /// one whose bytes move out of the input, which a refused step hands
+    /// back whole.
+    fn reserve(&mut self) -> Result<EffectId, Stop> {
+        if self.effects.count >= self.effects.items.len() {
+            return Err(Stop::Fatal(CoreFault::ReservationOverrun));
+        }
+        let id = EffectId {
+            epoch: self.epoch,
+            owner: self.owner,
+            sequence: draw(&mut self.counters.effect, EffectSeq::checked_next)?,
+        };
+        self.effects.count += 1;
+        Ok(id)
+    }
+
     fn frame(&mut self, connection: ConnectionKey, frame: OutboundFrame) -> Result<(), Stop> {
         self.emit(|| Effect::EmitFrame {
             connection,
@@ -2958,6 +2975,49 @@ impl Owner {
             },
             accepted,
         )
+    }
+
+    /// Writes the QoS 0 emission a committed plan reserved
+    /// (`plan_qos0_packet`): the bytes of the PUBLISH move into it.
+    fn emit_lent_qos0(
+        draft: &mut Draft,
+        effect: EffectId,
+        connection: ConnectionKey,
+        origin: crate::contract::pubsub::Qos0Origin,
+        input: &mut Option<Input>,
+    ) -> Result<(), CoreFault> {
+        let Some(Input::Packet {
+            packet:
+                InboundPacket::Publish {
+                    topic,
+                    payload,
+                    expiry,
+                    properties,
+                    ..
+                },
+            ..
+        }) = input.take()
+        else {
+            return Err(CoreFault::StalePlan);
+        };
+        let place = draft.effects.items[..draft.effects.count]
+            .iter_mut()
+            .find(|place| place.is_none())
+            .ok_or(CoreFault::StalePlan)?;
+        *place = Some(OwnedEffect::new(
+            effect,
+            Effect::EmitQos0 {
+                connection,
+                origin,
+                cause: DeliveryCause::LiveExact,
+                retain: false,
+                topic,
+                payload,
+                expiry: expiry.map(alloc::boxed::Box::new),
+                properties,
+            },
+        ));
+        Ok(())
     }
 
     fn rollback_delegated_change<'o>(
@@ -5080,7 +5140,16 @@ impl Owner {
         if !after && let Some(released) = draft.released {
             self.apply_release(released)?;
         }
+        let lent = match &*change {
+            Change::Pubsub(pubsub::Change::Qos0Direct {
+                effect, inflight, ..
+            }) => Some((*effect, inflight.connection, inflight.origin)),
+            _ => None,
+        };
         self.apply_change(change, input, oracle)?;
+        if let Some((effect, connection, origin)) = lent {
+            Self::emit_lent_qos0(draft, effect, connection, origin, input)?;
+        }
         // `Change::Nothing` absorbed the input only if the plan recorded
         // nothing else in the draft either: a close (a generation closed
         // before it was bound is remembered), a release, a receipt, a

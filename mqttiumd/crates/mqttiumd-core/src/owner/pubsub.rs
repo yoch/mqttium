@@ -1518,16 +1518,9 @@ impl Owner {
                 generation: target_gen,
             };
             if self.qos0_fits(target_conn, topic, payload, *expiry, properties.as_deref()) {
-                let effect = draft.emit(|| Effect::EmitQos0 {
-                    connection: target_conn,
-                    origin,
-                    cause: DeliveryCause::LiveExact,
-                    retain: false,
-                    topic: topic.clone(),
-                    payload: payload.clone(),
-                    expiry: expiry.map(alloc::boxed::Box::new),
-                    properties: properties.clone(),
-                })?;
+                // The emission is written once the step is committed, with
+                // the PUBLISH's own bytes (`Owner::emit_lent_qos0`).
+                let effect = draft.reserve()?;
                 return Ok(changed(Change::Qos0Direct {
                     connection,
                     ingress_order,
