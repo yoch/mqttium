@@ -1,6 +1,8 @@
 //! The end of a peer's input on a transport that stays open for output:
 //! what the core queued for the connection before it took the end, an
-//! ordinary reply or a closing one, is written before the close.
+//! ordinary reply or a closing one, is written before the close. And the
+//! facts of a close: its code and its session clock are those of its
+//! decision, and a frame the transport wrote is not failed by it.
 use super::*;
 use mqttiumd_contract::outcome::RejectReason;
 use std::net::Shutdown;
@@ -155,6 +157,59 @@ fn a_refusal_applied_with_the_peers_end_is_written_before_the_close() {
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty(), "{rest:02x?}");
+    });
+}
+
+/// Model transport-credit, mutation EndFactsAfterDrain. The same refusal,
+/// applied while the core takes the peer's end, and the transport writes
+/// its CONNACK before the refusal's flush is armed: that flush is done at
+/// once and the retirement begins inside the drain. The refusal is
+/// written, and the close records the end, the decision taken first.
+#[test]
+fn a_refusal_written_before_its_flush_is_armed_keeps_the_ends_close_code() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"refused-written-then-end"))
+            .unwrap();
+        let ControlResponse::Lifecycle {
+            effect,
+            operation,
+            permit,
+            ..
+        } = next_control_reply(runtime)
+        else {
+            panic!("set-up: the store's answer to the Open")
+        };
+        client.shutdown(Shutdown::Write).unwrap();
+        end_queued(runtime, generation);
+        runtime
+            .apply_control_response(ControlResponse::Lifecycle {
+                effect,
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                    RejectReason::SessionCapacityExceeded,
+                )),
+                permit,
+            })
+            .unwrap();
+        runtime.peers[&generation].io.write_before_arm(true);
+        runtime.connections().unwrap();
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        let reply = try_read_frame(&mut client);
+        assert!(
+            matches!(reply, Ok((0x20, ref body)) if body.get(1) == Some(&0x97)),
+            "the refusal applied with the end was lost: {reply:?}"
+        );
+        closed(runtime, generation);
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "{rest:02x?}");
+        assert_eq!(
+            close_code(directory, generation).as_deref(),
+            Some("eof"),
+            "the refusal's flush replaced the end's decision"
+        );
     });
 }
 
@@ -441,5 +496,160 @@ fn a_write_timeout_during_the_flush_keeps_the_latched_close_code() {
             Some("malformed_header"),
             "the write's failure replaced the latched close code"
         );
+    });
+}
+
+/// Whether the journal records a `frame_written` of `kind` on `generation`.
+fn frame_written(directory: &Path, generation: ConnectionGeneration, kind: &str) -> bool {
+    let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+    events.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|event| {
+            event["kind"] == "frame_written"
+                && event["connection"].as_str() == Some(&generation.get().to_string())
+                && event["details"]["packet_kind"] == kind
+        })
+    })
+}
+
+/// Model transport-credit, mutation CloseWaitsForPublicationsOnly. A
+/// PUBREL the broker sends on plain TCP, without a delivery shard: the
+/// socket takes it whole and the task still holds its receipt when the
+/// core closes the connection. No publication of the connection is
+/// pending; the close waits for the transport all the same, and the owner
+/// learns that the PUBREL was written, not that it failed.
+#[test]
+fn a_pubrel_written_before_the_close_is_complete_at_its_owner() {
+    with_runtime(128, |runtime, directory| {
+        let (subscriber, mut subscribed) = connected(runtime, b"pubrel-subscriber");
+        let (publisher, mut publishing) = connected(runtime, b"pubrel-publisher");
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 2])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut subscribed).0, 0x90);
+        runtime
+            .packet(publisher, 0x34, vec![0, 1, b't', 0, 7, 0, b'A'])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x50);
+        runtime.packet(publisher, 0x62, vec![0, 7]).unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x70);
+        let (kind, body) = served_frame(runtime, &mut subscribed);
+        assert_eq!(kind & 0xf6, 0x34, "set-up: a QoS 2 PUBLISH");
+        let id = body[3..5].to_vec();
+        // The task writes the PUBREL whole and keeps its receipt.
+        runtime.peers[&subscriber].io.pause_wire_progress(true);
+        runtime.packet(subscriber, 0x50, id.clone()).unwrap();
+        let (kind, released) = served_frame(runtime, &mut subscribed);
+        assert_eq!((kind, &released[..2]), (0x62, &id[..]), "set-up: the PUBREL");
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.peers[&subscriber].io.wire_progress_is_waiting() {
+            assert!(Instant::now() < deadline, "set-up: the receipt is not held");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            runtime.frames.values().any(|frame| frame.connection.generation == subscriber
+                && frame.kind == FrameKind::Pubrel),
+            "set-up: the PUBREL waits for its receipt"
+        );
+        runtime.close(subscriber, "test_close").unwrap();
+        closed(runtime, subscriber);
+        assert!(
+            frame_written(directory, subscriber, "PUBREL"),
+            "the PUBREL the peer received was failed by the close"
+        );
+    });
+}
+
+/// Model transport-credit, mutation ReplyClockAtNextVisit. A session with
+/// a finite expiry is taken over: the CONNECT of its client on another
+/// connection queues the incumbent's DISCONNECT and decides its close.
+/// The session clock moves on before the incumbent's next visit. The
+/// close's session clock is that of the decision.
+#[test]
+fn a_takeovers_session_clock_is_the_decision_not_the_incumbents_next_visit() {
+    use crate::session_time::testing::FakeClock;
+    let sample = |tick| SessionClockReading {
+        domain: [77; 32],
+        tick,
+    };
+    let clock = Arc::new(FakeClock::new(sample(100)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (old, mut client) = peer(runtime);
+        let mut connect = connect_packet(b"taken-over-expiry");
+        connect.expiry = SessionExpiry::After(60);
+        runtime.connect(old, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        until(runtime, |r| !r.peers[&old].io.has_pending_written());
+        // The incumbent's DISCONNECT stays queued: its flush lasts.
+        let pause = runtime.peers[&old].io.wire_pause();
+        pause.hold_output(true);
+        let (new, _new_client) = peer(runtime);
+        let mut again = connect_packet(b"taken-over-expiry");
+        again.clean_start = false;
+        again.expiry = SessionExpiry::After(60);
+        runtime.connect(new, again).unwrap();
+        assert!(
+            runtime.peers[&old].closing().is_some(),
+            "set-up: the CONNECT decided the incumbent's close"
+        );
+        let decided = runtime.session_now().unwrap();
+        clock.set(sample(100 + 10_000_000_000));
+        until(runtime, |r| {
+            r.peers[&old]
+                .cold
+                .as_ref()
+                .and_then(|cold| cold.closing)
+                .is_some_and(|facts| facts.observed_at.is_some())
+        });
+        let facts = runtime.peers[&old].cold.as_ref().unwrap().closing.unwrap();
+        pause.hold_output(false);
+        assert_eq!(
+            facts.observed_at,
+            Some(decided),
+            "the close's session clock is the incumbent's next visit"
+        );
+        until(runtime, |r| !r.peers.contains_key(&old));
+    });
+}
+
+/// The fallback of a closing flush (`CLOSE_FLUSH_FALLBACK`), on this
+/// thread's frozen clock: the broker refuses a header and queues its
+/// DISCONNECT, which the peer's transport never writes. Two seconds after
+/// the decision the connection still waits for its flush; one nanosecond
+/// later the retirement begins, under the refusal's code.
+#[test]
+fn a_closing_flush_falls_back_two_seconds_after_its_decision() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = connected(runtime, b"flush-fallback-frozen");
+        let pause = runtime.peers[&generation].io.wire_pause();
+        pause.hold_output(true);
+        let clock = crate::mono::Frozen::at(Instant::now());
+        client
+            .write_all(&[0xc0, 0xff, 0xff, 0xff, 0xff, 0xff])
+            .unwrap();
+        until(runtime, |r| r.peers[&generation].closing().is_some());
+        let (_, decided) = runtime.peers[&generation].closing().unwrap();
+        clock.advance(decided + CLOSE_FLUSH_FALLBACK - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(
+            runtime.peers.contains_key(&generation),
+            "retired at two seconds, before its fallback"
+        );
+        clock.advance(Duration::from_nanos(1));
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(
+            runtime
+                .peers
+                .get(&generation)
+                .is_none_or(|peer| peer.retire_code().is_some()),
+            "a flush past its fallback still waits"
+        );
+        until(runtime, |r| !r.peers.contains_key(&generation));
+        assert_eq!(
+            close_code(directory, generation).as_deref(),
+            Some("malformed_header")
+        );
+        drop(clock);
+        pause.hold_output(false);
     });
 }
