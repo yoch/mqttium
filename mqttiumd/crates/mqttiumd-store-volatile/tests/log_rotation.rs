@@ -50,6 +50,8 @@ fn limits() -> Limits {
         references: References::new(256),
         exchange_slots: ExchangeSlots::new(128),
         receipt_slots: ReceiptSlots::new(256),
+        // Every seventh step creates a session: room for the longest run.
+        max_sessions: 1024,
         ..fixture_limits()
     }
 }
@@ -347,6 +349,30 @@ impl Run {
             if until(self) {
                 return;
             }
+        }
+        panic!("not reached");
+    }
+
+    /// Steps until `until` holds after a step; every step before is
+    /// committed, the one after which it holds may be refused: a step of
+    /// the image's installation or promotion is taken after a committed
+    /// write, or, when the worker is slower than the log, by the write that
+    /// reaches the cap of `.mlog.next`, before its frame, and a failure
+    /// there refuses that frame.
+    fn step_until_reached(&mut self, until: impl Fn(&Self) -> bool) {
+        for _ in 0..64 {
+            let committed = self.step();
+            if until(self) {
+                assert!(committed.is_ok(), "step {}: no crash", self.sequence);
+                return;
+            }
+            assert_eq!(
+                committed,
+                Ok(true),
+                "step {}: {:?}",
+                self.sequence,
+                self.world.store.checkpoint_stats()
+            );
         }
         panic!("not reached");
     }
@@ -1368,8 +1394,10 @@ fn a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_suc
         let mut run = Run::new("dir-sync", &script);
         run.step_until(|r| !r.next().exists() && r.world.store.wal_len() > THRESHOLD / 2);
         script.lock().unwrap().broken = true;
-        // The step after which the sync fails is committed before it.
-        run.step_until(|_| script.lock().unwrap().seen.contains(&point));
+        // The step after which the sync fails is committed before it,
+        // unless the worker is slower than the log: then the step that
+        // reaches the cap installs the image first, and is held itself.
+        run.step_until_reached(|_| script.lock().unwrap().seen.contains(&point));
         let held = run.world.store.snapshot().unwrap();
         for _ in 0..3 {
             assert_eq!(run.step(), Ok(false), "{point:?}: held");
@@ -1413,7 +1441,7 @@ fn a_rename_reported_failed_is_reconciled_by_the_identity_of_the_file() {
             ..Script::default()
         }));
         let mut run = Run::new("rename", &script);
-        run.step_until(|_| script.lock().unwrap().fail.is_empty());
+        run.step_until_reached(|_| script.lock().unwrap().fail.is_empty());
         let after = run.world.store.snapshot().unwrap();
         // The steps that follow are committed and the rotation completes.
         run.step_until(|r| r.world.store.wal_len() > THRESHOLD / 4);
@@ -1570,7 +1598,11 @@ fn writes_commit_while_the_checkpoint_image_is_held() {
     );
     assert_eq!(second_process_opens(&run.path), "WriterAlive");
     open.send(()).unwrap();
-    run.step_until(|r| !r.next().exists());
+    // The rotation completes: `.mlog.next` promoted, seen gone after a
+    // write, or promoted while a frame waited at the cap, which starts the
+    // next rotation in the same write (the promoted segment is past the
+    // threshold) so that `.mlog.next` is never seen gone.
+    run.step_until(|r| !r.next().exists() || r.world.store.checkpoint_stats().rotations > 1);
     assert_eq!(second_process_opens(&run.path), "WriterAlive");
     let expected = run.world.store.snapshot().unwrap();
     let Run {
@@ -1799,7 +1831,7 @@ fn a_failed_checkpoint_is_retried_after_a_time_without_the_log_growing() {
         ..Script::default()
     }));
     let mut run = Run::new("retry-time", &script);
-    run.step_until(|_| script.lock().unwrap().fail.is_empty());
+    run.step_until_reached(|_| script.lock().unwrap().fail.is_empty());
     assert!(run.next().exists());
     std::thread::sleep(std::time::Duration::from_millis(1100));
     for _ in 0..4 {
@@ -2053,13 +2085,8 @@ fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
     let next = suffixed(&path, ".mlog.next");
     let hook: StoreHook = Box::new(move |point| {
         if point == StorePoint::Creating && first.lock().unwrap().is_none() {
-            // Room for the sessions that fill the log up to a rotation.
-            let room = Limits {
-                max_sessions: 1024,
-                ..limits()
-            };
             let mut store =
-                LogStore::open_or_create(&other, StoreIncarnation::new(9), room, None, false)
+                LogStore::open_or_create(&other, StoreIncarnation::new(9), limits(), None, false)
                     .expect("the other process creates the store");
             store.set_checkpoint_bytes(store.wal_len() + THRESHOLD);
             for n in 0..512 {
