@@ -75,6 +75,16 @@ fn commit_of_a_fenced_release(derived: &Derived) -> bool {
         && derived.facts.get("terminal_answer") == Some("retained")
 }
 
+/// A consistent commit of an admission known refused.
+fn commit_of_a_refusal(derived: &Derived) -> bool {
+    consistent_current(
+        derived,
+        "AdmissionResult",
+        &["AnswerHeldRefusal"],
+        "committed",
+    )
+}
+
 const CONTRADICTION: &str = "history: a result of the other terminal class that answers a \
                              retained effect contradicts the history the owner retains of the \
                              exchange's operation; it is never consistent";
@@ -181,6 +191,51 @@ pub const BACKINGS: &[(&str, Backing)] = &[
         Backing::GuardContradiction {
             reason: CONTRADICTION,
             excludes: commit_of_a_fenced_release,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_accept.admission_result.rejected_current",
+        Backing::GuardContradiction {
+            reason: CONTRADICTION,
+            excludes: refusal_of_a_commit,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_resent.admission_result.rejected_current",
+        Backing::GuardContradiction {
+            reason: CONTRADICTION,
+            excludes: refusal_of_a_commit,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_refusal.admission_result.committed_current",
+        Backing::GuardContradiction {
+            reason: CONTRADICTION,
+            excludes: commit_of_a_refusal,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_accept.release_result.current",
+        Backing::StateInvariant {
+            reason: "an exchange whose answer is held has no release command, so a \
+                     release result cannot belong to it",
+            check: no_release_before_pubrel,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_refusal.release_result.current",
+        Backing::StateInvariant {
+            reason: "an exchange whose answer is held has no release command, so a \
+                     release result cannot belong to it",
+            check: no_release_before_pubrel,
+        },
+    ),
+    (
+        "inbound_qos2.answer_held_resent.release_result.current",
+        Backing::StateInvariant {
+            reason: "an exchange whose answer is held has no release command, so a \
+                     release result cannot belong to it",
+            check: no_release_before_pubrel,
         },
     ),
 ];

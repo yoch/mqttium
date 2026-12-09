@@ -2729,6 +2729,9 @@ mod tests {
             ("Absent", "ReleaseResult"),
             ("AdmissionPending", "ReleaseResult"),
             ("AwaitPubrel", "ReleaseResult"),
+            ("AnswerHeldAccept", "ReleaseResult"),
+            ("AnswerHeldRefusal", "ReleaseResult"),
+            ("AnswerHeldResent", "ReleaseResult"),
         ] {
             for outcome in [COMMITTED, REJECTED, UNKNOWN, RETIRED] {
                 for capacity in [SUFFICIENT, INSUFFICIENT] {
