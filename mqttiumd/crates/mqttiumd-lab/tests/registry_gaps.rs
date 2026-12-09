@@ -264,22 +264,22 @@ fn admission_limits() {
     assert!(short_of(&stepped, Resource::EffectSlots));
 }
 
-/// `admission_pending.rejected.refuse` says TRANSITION when the box holds
-/// the refusal.
+/// The step also releases the held answer of another exchange, which
+/// needs one more box slot (`effect_capacity`, record 0050).
 #[test]
 fn bystander_room() {
     // PID 2's PUBREC waits behind PID 1; PID 1's refusal releases it.
     let trace = [publish(1), publish(2), result(1, OutcomeChoice::Committed)];
+    let probe = result(0, OutcomeChoice::RejectedCapacity);
     let mut world = at(S0, &trace);
     world.fill(PROFILES[S0].box_slots - 1);
-    let stepped = step(&mut world, result(0, OutcomeChoice::RejectedCapacity));
-    assert!(matches!(
-        stepped.outcome,
-        StepOutcome::NeedCapacity { need, .. } if need.resource == Resource::EffectSlots
-    ));
+    expect_row(&world, probe, "admission_pending.rejected.defer", "DEFER");
+    let stepped = step(&mut world, probe);
+    assert!(short_of(&stepped, Resource::EffectSlots));
     let mut world = at(S0, &trace);
     world.fill(PROFILES[S0].box_slots - 2);
-    let stepped = step(&mut world, result(0, OutcomeChoice::RejectedCapacity));
+    expect_row(&world, probe, "admission_pending.rejected.refuse", "TRANSITION");
+    let stepped = step(&mut world, probe);
     assert_eq!(kinds(&stepped), ["EmitPubrecRefusal", "EmitPubrec"]);
 }
 
