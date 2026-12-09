@@ -150,9 +150,12 @@ pub fn replay(profile: Profile, trace: &[Action]) -> Option<World> {
 pub fn signature(world: &World) -> String {
     let shadow = &world.shadow;
     let mut out = format!(
-        "conn:{} owed:{:?}|",
+        "conn:{} owed:{:?} wake:{} cursor:{} lifecycle:{}|",
         shadow.conn.is_some(),
-        shadow.owed_answer
+        shadow.owed_answer,
+        shadow.continuation.is_some(),
+        shadow.release_cursor,
+        shadow.lifecycle_pending
     );
     for raw_pid in PIDS {
         let stored = world.owner.raw_exchange(PRODUCER, pid(raw_pid));
@@ -225,8 +228,24 @@ fn successors(world: &World) -> Vec<Action> {
             out.push(Action::Pubrel { pid: raw_pid });
         }
         out.push(Action::Close);
+        // A PUBREL short of the room of its release is consumed into a
+        // requested release (record 0074).
+        for (raw_pid, slot) in &shadow.slots {
+            if matches!(
+                slot.belief,
+                Belief::AwaitPubrel | Belief::AnswerHeld { resent: true, .. }
+            ) {
+                out.push(Action::PubrelShort { pid: *raw_pid });
+            }
+        }
     }
     out.push(Action::Reconnect);
+    if shadow.wake_owed() {
+        out.push(Action::Wake);
+    }
+    if shadow.continuation.is_some() {
+        out.push(Action::Continue);
+    }
     for raw_pid in PIDS {
         let Some(slot) = shadow.slots.get(&raw_pid) else {
             continue;
@@ -237,7 +256,7 @@ fn successors(world: &World) -> Vec<Action> {
                 out.push(Action::Deadline { op });
                 None
             }
-            Belief::AnswerHeld { .. } | Belief::AwaitPubrel => None,
+            Belief::AnswerHeld { .. } | Belief::AwaitPubrel | Belief::ReleaseRequested => None,
         };
         if let Some(op) = live {
             for outcome in answers(shadow.ops[op].kind, false) {
@@ -320,6 +339,14 @@ fn probes(world: &World) -> Vec<(Action, bool)> {
             out.push((Action::Pubrel { pid: raw_pid }, true));
         }
     }
+    // The adapter asks for the wake only while one is owed; the
+    // continuation it draws is stepped whatever it then selects.
+    if shadow.wake_owed() {
+        out.push((Action::Wake, true));
+    }
+    if shadow.continuation.is_some() {
+        out.push((Action::Continue, true));
+    }
     for (op, record) in shadow.ops.iter().enumerate() {
         let mut effects = vec![EffectChoice::Persist];
         if !record.resolutions.is_empty() {
@@ -391,12 +418,17 @@ pub fn explore(registry: &Registry, profile: Profile, depth: usize, report: &mut
                     continue;
                 }
                 let free = profile.box_slots;
-                let Some(derived) = derive(registry, &world, &probe, free) else {
+                let inbound = derive(registry, &world, &probe, free).map(|derived| derived.demand);
+                let companion = registry.companion.as_deref().and_then(|companion| {
+                    super::continuation::derive(companion, &world, &probe, free)
+                        .map(|point| point.demand)
+                });
+                let Some(demand) = inbound.into_iter().chain(companion).max() else {
                     continue;
                 };
                 let mut fills = vec![0];
                 if fanned {
-                    for room in [0, derived.demand.saturating_sub(1), derived.demand] {
+                    for room in [0, demand.saturating_sub(1), demand] {
                         let fill = free.saturating_sub(room);
                         if !fills.contains(&fill) {
                             fills.push(fill);
@@ -445,6 +477,30 @@ fn check_state(world: &World, trace: &[Action], report: &mut Report) {
             });
         }
     }
+    // The shadow's release continuation agrees with what the owner owes.
+    if world.owner.release_wake_owed() != world.shadow.wake_owed() {
+        let detail = format!(
+            "the shadow believes a wake {} owed, the owner {}",
+            if world.shadow.wake_owed() { "is" } else { "is not" },
+            if world.owner.release_wake_owed() {
+                "owes one"
+            } else {
+                "owes none"
+            }
+        );
+        report.record(Finding {
+            rule: "shadow".into(),
+            kind: Kind::ShadowDivergence,
+            cause: Cause::Unclassified,
+            profile: world.profile.name,
+            trace: trace.to_vec(),
+            probe: None,
+            fill: 0,
+            point: String::new(),
+            variant: detail.clone(),
+            detail,
+        });
+    }
     for (rule, backing) in BACKINGS {
         if let Backing::StateInvariant { check, .. } = backing
             && let Err(detail) = check(world)
@@ -482,9 +538,28 @@ pub fn run_probe(
     };
     world.fill(fill);
     let free = world.owner.outbox().free_slots();
+    let companion = registry.companion.as_deref().and_then(|companion| {
+        super::continuation::derive(companion, &world, probe, free)
+            .map(|point| (companion, point))
+    });
     let Some(derived) = derive(registry, &world, probe, free) else {
+        if let Some((companion, point)) = companion {
+            run_continuation_probe(
+                companion, profile, trace, sig, probe, fill, &mut world, &point, report,
+            );
+        }
         return;
     };
+    if let Some((companion, point)) = companion {
+        // The same step is an event of both machines: check the
+        // continuation's row on a world of its own.
+        if let Some(mut twin) = replay(profile, trace) {
+            twin.fill(fill);
+            run_continuation_probe(
+                companion, profile, trace, sig, probe, fill, &mut twin, &point, report,
+            );
+        }
+    }
     let context = variant_context(&world, probe, fill);
     let cause = cause(&derived, probe);
     let finding = |rule: &str, kind: Kind, point: String, detail: String| Finding {
@@ -576,6 +651,7 @@ pub fn run_probe(
         returned_input_matches,
         pre_raw,
         post_raw,
+        post_class: None,
         attributed: &attributed,
     };
     if rule.disposition == "UNREACHABLE" {
@@ -627,4 +703,121 @@ fn variant_context(world: &World, probe: &Action, fill: usize) -> String {
         held,
         fill > 0
     )
+}
+
+/// Steps `probe` on `world` (its box filled) and compares the owner with
+/// the row of the machine `release_continuation` at `point`.
+#[allow(clippy::too_many_arguments)]
+fn run_continuation_probe(
+    registry: &Registry,
+    profile: Profile,
+    trace: &[Action],
+    sig: &str,
+    probe: &Action,
+    fill: usize,
+    world: &mut World,
+    point: &super::continuation::Point,
+    report: &mut Report,
+) {
+    let context = variant_context(world, probe, fill);
+    let key = point_key(point.state, point.event, &point.point);
+    let finding = |rule: &str, kind: Kind, detail: String| Finding {
+        rule: rule.into(),
+        kind,
+        cause: Cause::Unclassified,
+        profile: profile.name,
+        trace: trace.to_vec(),
+        probe: Some(*probe),
+        fill,
+        point: key.clone(),
+        variant: format!("{detail} | {context}"),
+        detail,
+    };
+    let index = match registry.select(point.state, point.event, &point.point) {
+        Ok(index) => index,
+        Err(detail) => {
+            report.record(finding("selection", Kind::Disposition, detail));
+            return;
+        }
+    };
+    let rule = &registry.rules[index];
+    report.transitions += 1;
+    let coverage = report.coverage.entry(key.clone()).or_default();
+    coverage.rule.clone_from(&rule.id);
+    coverage.disposition.clone_from(&rule.disposition);
+    coverage.steps += 1;
+    coverage.max_demand = coverage.max_demand.max(point.demand);
+    coverage.states.insert(sig.to_owned());
+    let witness = finding(&rule.id, Kind::Disposition, String::new());
+    if coverage
+        .witness
+        .as_ref()
+        .is_none_or(|old| (witness.trace.len(), witness.fill) < (old.trace.len(), old.fill))
+    {
+        coverage.witness = Some(witness);
+    }
+    let shadow_before = world.shadow.clone();
+    let revision = world.owner.revision();
+    let expected = world.input(probe);
+    let Some(stepped) = world.act(probe) else {
+        return;
+    };
+    let absorbed = world.owner.last_step_absorbed();
+    let returned_input_matches = match &stepped.outcome {
+        StepOutcome::NeedCapacity { input, .. } | StepOutcome::Exhausted { input, .. } => {
+            Some(expected.as_ref() == Some(input))
+        }
+        _ => None,
+    };
+    // The effects of the continuation: its draw, and the release of the
+    // exchange it selected with what follows it; the held answer of the
+    // one other exchange the step may release is a bystander's.
+    let mut attributed = match point.selected {
+        Some(selected) => attribute(&shadow_before, point.bystander, selected, &stepped.effects),
+        None => Attributed::default(),
+    };
+    if point.selected.is_none() {
+        for (_, effect) in &stepped.effects {
+            let kind = super::world::kind_name(effect);
+            if matches!(effect, mqttiumd_core::contract::effects::Effect::Continue { .. }) {
+                attributed.addressed.push(kind);
+            } else {
+                attributed.unattributed.push(kind.to_owned());
+            }
+        }
+    } else {
+        // The draw of the continuation itself belongs to the machine.
+        attributed.unattributed.retain(|kind| kind != "Continue");
+        if stepped
+            .effects
+            .iter()
+            .any(|(_, effect)| matches!(effect, mqttiumd_core::contract::effects::Effect::Continue { .. }))
+        {
+            attributed.addressed.push("Continue");
+        }
+    }
+    let observation = Observation {
+        stepped: &stepped,
+        absorbed,
+        revision_moved: world.owner.revision() != revision,
+        returned_input_matches,
+        pre_raw: None,
+        post_raw: None,
+        post_class: Some(super::continuation::state(&world.shadow)),
+        attributed: &attributed,
+    };
+    if rule.disposition == "UNREACHABLE" {
+        report.record(finding(
+            &rule.id,
+            Kind::UnreachableReached,
+            format!(
+                "the owner did {}",
+                super::check::observed(&stepped, absorbed, false)
+            ),
+        ));
+        return;
+    }
+    for (kind, detail) in compare(rule, &observation) {
+        report.record(finding(&rule.id, kind, detail));
+    }
 }

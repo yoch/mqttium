@@ -19,12 +19,19 @@
 //! the held answer the shadow predicts the step releases, never of what
 //! the owner did, and each probe runs on both sides of it.
 //!
+//! The machine `release_continuation` of record 0074 is checked beside it
+//! ([`continuation`]): the adapter's request for the wake of the deferred
+//! releases and the steps of the one continuation the owner draws, whose
+//! attempt for the requested release it selects is also the event
+//! ReleaseWake of `inbound_qos2`.
+//!
 //! Each UNREACHABLE row is backed by something the checker executes
 //! ([`unreachable::BACKINGS`]). Known disagreements are pinned in
 //! [`gaps::KNOWN_GAPS`] by row, kind and cause: a listed gap that
 //! disappears and an unlisted disagreement both fail.
 
 pub mod check;
+pub mod continuation;
 pub mod explore;
 pub mod gaps;
 pub mod registry;
@@ -49,11 +56,19 @@ pub fn load(contracts: &Path, machine: &str) -> Result<registry::Registry, Strin
             .map_err(|error| format!("{name}: {error}"))?;
         serde_json::from_str(&text).map_err(|error| format!("{name}: {error}"))
     };
-    registry::Registry::load(
-        &read("p1.catalog.json")?,
-        &read("p1.transitions.json")?,
-        machine,
-    )
+    let catalog = read("p1.catalog.json")?;
+    let transitions = read("p1.transitions.json")?;
+    let mut registry = registry::Registry::load(&catalog, &transitions, machine)?;
+    // The release continuation's events are inputs of the same world: its
+    // machine is checked beside `inbound_qos2` (record 0074).
+    if machine == MACHINE {
+        registry.companion = Some(Box::new(registry::Registry::load(
+            &catalog,
+            &transitions,
+            continuation::MACHINE,
+        )?));
+    }
+    Ok(registry)
 }
 
 /// Explores every stage 1 profile to `depth`.

@@ -49,6 +49,9 @@ pub struct Registry {
     /// `effect_capacity: sufficient` counts the room of the held answer of
     /// another exchange that a step releases beside its own effects.
     pub bystander_room: bool,
+    /// The machine whose events the same inputs are (`release_continuation`
+    /// beside `inbound_qos2`), checked in the same exploration.
+    pub companion: Option<Box<Registry>>,
 }
 
 /// The clause of `effect_capacity: sufficient` that counts a released
@@ -165,6 +168,7 @@ impl Registry {
             event_dimensions,
             dimension_values,
             bystander_room,
+            companion: None,
         })
     }
 
