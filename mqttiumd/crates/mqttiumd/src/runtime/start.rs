@@ -1006,13 +1006,23 @@ pub(super) fn owner_wait(
     if leftover {
         return Some(now);
     }
-    runtime.settle_wait(now);
-    let idle = runtime.idle_until(now);
     if deferred {
         let bound = now + DEFERRED_WAIT;
+        // The earliest connection deadline is settled only when it may end
+        // the wait: an unsettled entry is never later than its deadline,
+        // so one beyond the deferred instant leaves the bound as it is.
+        if runtime
+            .peer_deadlines
+            .earliest()
+            .is_some_and(|earliest| earliest <= bound)
+        {
+            runtime.settle_wait(now);
+        }
+        let idle = runtime.idle_until(now);
         Some(idle.map_or(bound, |idle| idle.min(bound)))
     } else {
-        idle
+        runtime.settle_wait(now);
+        runtime.idle_until(now)
     }
 }
 
