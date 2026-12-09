@@ -491,12 +491,33 @@ fn with_runtime_at(
     }
 }
 
+/// A connection the test made, whose CONNECT, sent by the test, is part of
+/// a case's set-up: its CONNECT deadline is the test's `PATIENCE`, as every
+/// other wait of a set-up, not the product's `CONNECT_DEADLINE`. The
+/// product's three seconds run in real time from the acceptance to the
+/// CONNACK, the store's commit of the Open included, which a machine busy
+/// with other work can stall past them: the connection would be closed for
+/// `connect_deadline` before the set-up's CONNACK. The cases whose subject
+/// is that deadline make their connections with `accepted_peer`.
 fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
+    let (client, socket) = test_connection();
+    peer_on(runtime, client, socket)
+}
+
+/// A connection the test made, accepted at the instant the product stamps
+/// an acceptance: its CONNECT deadline is the product's.
+fn accepted_peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
+    let (client, socket) = test_connection();
+    peer_with_budget(runtime, client, socket, CONNECT_DEADLINE)
+}
+
+/// The client's end and the broker's end of a TCP connection.
+fn test_connection() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     client.set_read_timeout(Some(PATIENCE)).unwrap();
     let (socket, _) = listener.accept().unwrap();
-    peer_on(runtime, client, socket)
+    (client, socket)
 }
 
 /// `peer` on the two ends of a connection the test made.
@@ -505,11 +526,26 @@ fn peer_on(
     client: TcpStream,
     socket: TcpStream,
 ) -> (ConnectionGeneration, TcpStream) {
+    peer_with_budget(runtime, client, socket, PATIENCE)
+}
+
+/// A connection on the two ends the test made whose CONNECT deadline
+/// comes `connect_budget` after now: its acceptance is stamped that much
+/// less the product's `CONNECT_DEADLINE` from now, the only use the
+/// runtime makes of that stamp.
+fn peer_with_budget(
+    runtime: &mut Runtime<'_>,
+    client: TcpStream,
+    socket: TcpStream,
+    connect_budget: Duration,
+) -> (ConnectionGeneration, TcpStream) {
     runtime.generation = runtime.generation.checked_next().unwrap();
     let generation = runtime.generation;
     let ready = (runtime.ready_peers.clone(), generation.get());
     runtime.pending_peers.insert(generation);
     let now_ns = runtime.elapsed_ns(crate::mono::now());
+    let created_ns =
+        now_ns + u64::try_from(connect_budget.saturating_sub(CONNECT_DEADLINE).as_nanos()).unwrap();
     runtime.peers.insert(
         generation,
         Peer {
@@ -521,7 +557,7 @@ fn peer_on(
                 runtime.system_clock,
             )
             .unwrap(),
-            created_ns: now_ns,
+            created_ns,
             last_packet_ns: now_ns,
             ingress: 0,
             opened_by_seq: 0,
@@ -11429,6 +11465,8 @@ mod scalar_will_discovery;
 mod session_deadlines;
 #[path = "runtime_tests/session_debt.rs"]
 mod session_debt;
+#[path = "runtime_tests/set_up_connect.rs"]
+mod set_up_connect;
 #[path = "runtime_tests/settle_gate.rs"]
 mod settle_gate;
 #[path = "runtime_tests/settled_wait.rs"]
