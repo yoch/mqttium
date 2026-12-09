@@ -165,10 +165,12 @@ frame is never undone by a failed checkpoint.
   (`prepare_state_image`). It holds an `Arc` of the writer lease until it
   exits and renames nothing: installation, promotion and every directory
   sync stay on the writer.
-- The writer never blocks on the worker after a write: it looks at
-  `JoinHandle::is_finished` and joins only a finished worker. The worker
-  never waits on the writer, so a join always ends when the image write
-  does. A worker that panics is a failed attempt; the state at `R1`
+- The writer never blocks on the worker on the request path: after a
+  write it looks at `JoinHandle::is_finished` and joins only a finished
+  worker; at the cap it waits at most `CAP_WORKER_WAIT` (zero) for the
+  worker to signal its end, then joins it only if it ended (see
+  Backpressure). The worker never waits on the writer, so a join always
+  ends when the image write does. A worker that panics is a failed attempt; the state at `R1`
   (shared, `Arc<DurableState>`) is kept for the next one, and the
   temporary files of the store are removed after the join (the image the
   worker may have left among them).
@@ -182,25 +184,69 @@ frame is never undone by a failed checkpoint.
   panicked worker, or by a writer panic between the join and the
   installation is removed at the next open, under the lease.
 - A worker whose image write hangs (a medium that does not answer) holds
-  `compact`, `Drop` and a frame waiting at the cap for as long as it hangs:
-  there is no time limit on the join. The writer's own frames would hang on
-  the same medium.
+  `compact` and `Drop` for as long as it hangs, and with them the stop of
+  the broker's writer; never a request. The broker's stop stays bounded by
+  the coordinator's existing budget of five seconds for its writer
+  (`finish_threaded`): it is reported incomplete (`shutdown_incomplete`,
+  `writer_deadline`, outcome unknown), the worker still holding the lease
+  until it ends or the process exits; the next open recovers the pair
+  (`C = R0`).
 
 ### Backpressure and failure policy
 
 - `.mlog.next` may hold at most `2 × checkpoint_bytes`, checked before a
   frame is appended (a frame that starts below the cap may cross it). At
-  the cap the writer completes the rotation first: it waits for a running
-  worker (the backpressure of a checkpoint slower than the log; that wait
-  can be as long as the former pause and is counted apart), or attempts a
-  failed checkpoint at once. While the cap holds and the last attempt
-  failed less than `CHECKPOINT_RETRY_AFTER` (1 s) ago, the frame is refused
-  as a failed write (`Commit` unknown for a command): nothing is
-  acknowledged that the store could not hold. The frame was provably not
+  the cap the writer takes the remaining steps of the rotation first, and
+  never waits for the worker longer than `CAP_WORKER_WAIT`, which is zero:
+  a worker that has ended is joined and its image installed, `.mlog.next`
+  promoted, then the frame written; a failed checkpoint is attempted again
+  at once (its worker started, not waited for); a worker still writing
+  leaves the frame refused at once, nothing written and nothing applied,
+  the segment pair and the lease kept. That episode is reported once
+  (`LogStore::take_checkpoint_stall_notice`; the broker's event
+  `log_checkpoint_stalled` `{"cause": "image_write_pending", "recovery":
+  "automatic"}`, at the `ops` level) and ends when the worker is joined,
+  which the first write after the image is written does; nothing is for
+  the operator to do. While the cap holds and the last attempt failed
+  less than `CHECKPOINT_RETRY_AFTER` (1 s) ago, the frame is refused too.
+  In every case the refusal is a failed write (`Commit` unknown for a
+  command): nothing is acknowledged that the store could not hold. A
+  constant above zero would let the frame wait that long for a worker that
+  is about to end; the value is zero by decision (below). The frame was provably not
   written, but the store contract has no answer for that: the only cause
   that says "nothing was written", `FailingMedium`, means a medium declared
   failing, and every unknown cause is handled alike by the runtime (the
   operation stays undecided until resolved). The refusal keeps `Commit`.
+- What a write refused at the cap means for a client: the store's answer
+  is unknown, the operation stays undecided and is resolved by the
+  runtime with `ResolveAndFence` (record 0071), whose own frame is refused
+  as well while the episode lasts and is attempted again every
+  `resolution_delay` (10 s). Once the image is written, the resolution
+  fences the operation (`RejectedCertain(Fenced)`: certainly not
+  executed). Per operation: a QoS 1 or 2 PUBLISH admission, a SUBSCRIBE or
+  an UNSUBSCRIBE gets no acknowledgement while undecided and is refused to
+  its client once fenced (the connection stays open; the client may send
+  it again); a session open at CONNECT gets no CONNACK while undecided and
+  is closed silently at the 3 s CONNECT deadline, or answered `0x88` /
+  `0x03` if the fence lands first; the broker's own commands (session
+  ends, delivery finish, PUBREL readiness, claims, retained QoS 0
+  mutations, inbound QoS 2 releases) and a Will publication are issued
+  again under a fresh operation one `resolution_delay` later; a receipt
+  collection collects nothing in that pass and is attempted again. None
+  of these stops the broker.
+- When it happens: at the default threshold (128 MiB) the cap is reached
+  only when 256 MiB of frames, each synced, were acknowledged into
+  `.mlog.next` during the write of one image of the state (one SQLite
+  file, a few syncs): an overloaded or hung medium, or a state as large as
+  the log, not a slow disk's ordinary load. A small configured threshold
+  makes it ordinary: the cap is then a few frames, and every image write
+  longer than those frames refuses writes; the operator sees
+  `log_checkpoint_stalled` and delayed or refused operations as above.
+- The wait at the cap is zero by decision: a refusal there degrades
+  cleanly (operations undecided, resolved, fenced, issued again; no stop),
+  where a wait for a hung worker blocks every request of the single
+  writer. Its value is the named constant `CAP_WORKER_WAIT`; the
+  mechanism and its tests hold for a positive value too.
 - A failed checkpoint is attempted again once the log grew by the
   threshold or one second passed, whichever comes first, at the next write.
 - A repair whose checkpoint failed is attempted again at the next write
@@ -219,7 +265,9 @@ frame is never undone by a failed checkpoint.
   start.
 - `LogStore::checkpoint_stats` counts and times, on the writer, rotations,
   harvests (install and promotion), failures (of checkpoints and repairs),
-  waits and refusals at the cap; the runtime's `bench-stats` build reports
+  the steps taken at the cap (`cap_waits`, now never a wait for the
+  worker), refusals at the cap, and among them those made while the
+  worker was writing (`cap_stalls`); the runtime's `bench-stats` build reports
   them in `BENCH_WRITER_STATS` under `log_checkpoint`.
 
 ### Recovery (`open_or_create`, under the lease)
@@ -486,7 +534,8 @@ Everything this record changes in what is written, in one place:
   write: the store has no timer of its own and the runtime writer does not
   poll it. Nothing acknowledged is at risk meanwhile; `.mlog.next` is
   durable.
-- No time limit on joining a worker whose image write hangs.
+- No time limit on joining a worker whose image write hangs in `compact`
+  (the broker's stop, bounded by its writer budget instead) and `Drop`.
 
 ## Not yet done (from the second review of the implementation)
 
@@ -494,12 +543,10 @@ Everything this record changes in what is written, in one place:
   succeed without removing the source name: the store then finds
   `.mlog.next` still naming its file and attempts the promotion again; it
   does not lose a frame.
-- At the cap the writer joins a running worker without a time bound: a
-  stalled image write holds the sole writer (resolution and shutdown
-  included). A bounded refusal path and a separate shutdown policy are not
-  implemented, nor a "next attempt due" instant for the runtime writer to
-  wait on, so an idle store neither retries a failed checkpoint nor
-  harvests a finished image until the next write or explicit checkpoint.
+- No "next attempt due" instant for the runtime writer to wait on, so an
+  idle store neither retries a failed checkpoint nor harvests a finished
+  image until the next write or explicit checkpoint. (The unbounded join
+  at the cap of the earlier form is replaced by the refusal above.)
 
 ## Analysed and left as they are (third review)
 

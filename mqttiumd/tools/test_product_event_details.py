@@ -60,6 +60,10 @@ class OperationalEventDetailsTests(unittest.TestCase):
             ("counters", {"counts": dict.fromkeys(names[:113], "1")}, "PASS"),
             ("counters", {"counts": dict.fromkeys(names, "1")}, "FAIL"),
             ("counters", {"counts": {}}, "FAIL"),
+            # The two reports of a `log` store (record 0075), as emitted.
+            ("log_checkpoint_stalled", {"cause": "image_write_pending", "recovery": "automatic"},
+             "PASS"),
+            ("log_store_leftovers", {"images": 2, "cleanup": "operator"}, "PASS"),
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "events.jsonl"
@@ -247,8 +251,10 @@ MODES = {
 }
 
 
-def started_events(executable: Path, directory: Path, extra: list[str]) -> Path:
-    """Start the broker until it is ready, stop it, return its event stream."""
+def started_events(executable: Path, directory: Path, extra: list[str],
+                   also: str | None = None) -> Path:
+    """Start the broker until it is ready (and has written an `also` event),
+    stop it, return its event stream."""
     events = directory / "events.jsonl"
     child = subprocess.Popen(
         [str(executable), "--db", str(directory / "store.sqlite"), "--listen", "127.0.0.1:0",
@@ -260,8 +266,9 @@ def started_events(executable: Path, directory: Path, extra: list[str]) -> Path:
             child.kill()
             raise AssertionError(f"not ready: {line!r} {child.stderr.read()[:2000]!r}")
         deadline = time.monotonic() + 10
-        while not any(json.loads(record).get("kind") == "ready"
-                      for record in events.read_text().splitlines() if record.strip()):
+        wanted = {"ready"} | ({also} if also else set())
+        while not wanted <= {json.loads(record).get("kind")
+                             for record in events.read_text().splitlines() if record.strip()}:
             if time.monotonic() > deadline:
                 raise AssertionError("no ready event")
             time.sleep(0.05)
@@ -289,6 +296,30 @@ class LiveReadyEventTests(unittest.TestCase):
                 self.assertEqual(len(ready), 1)
                 result = check_streams([events], validators=validators)
                 self.assertEqual(result["status"], "PASS", (result.get("failure"), sorted(ready[0]["details"])))
+
+
+class LiveLogStoreEventTests(unittest.TestCase):
+    def test_a_log_store_reports_once_the_files_it_keeps_beside_its_database(self):
+        """A file beside the database that looks like an image an earlier
+        binary left is kept and counted once, never removed (record 0075)."""
+        import sqlite3
+        executable = binary()
+        self.assertIsNotNone(executable, "build the broker (cargo build -p mqttiumd) or set MQTTIUMD_BINARY")
+        with tempfile.TemporaryDirectory() as directory:
+            backup = Path(directory) / "store.sqlite.snapshot.41.7.tmp"
+            connection = sqlite3.connect(backup)
+            connection.execute("create table kept (x)")
+            connection.commit()
+            connection.close()
+            content = backup.read_bytes()
+            events = started_events(executable, Path(directory), ["--storage-mode", "log"],
+                                    also="log_store_leftovers")
+            records = [json.loads(line) for line in events.read_text().splitlines()]
+            reports = [r for r in records if r.get("kind") == "log_store_leftovers"]
+            self.assertEqual([r["details"] for r in reports], [{"images": 1, "cleanup": "operator"}])
+            self.assertEqual(backup.read_bytes(), content, "kept")
+            result = check_streams([events], validators=load_validators())
+            self.assertEqual(result["status"], "PASS", result.get("failure"))
 
 
 if __name__ == "__main__":
