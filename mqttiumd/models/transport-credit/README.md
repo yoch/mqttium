@@ -194,6 +194,21 @@ read (a poisoned lock), which is not modelled.
   connection is closing, which includes the instants between a closing
   reply's decision and the visit that armed its flush in the released
   code (`mut-reply-clock-at-next-visit`).
+- The connection's cold part (`PeerCold`) and its collection
+  (`Peer::gc_cold`, when `PeerCold::is_empty` holds). The end of the
+  peer's input is latched at its read (`CoreInputEndRead`), atomically,
+  whereas the code reserves it in the cold part (`PeerCold::input_end`)
+  and latches it after the drain. The model therefore cannot lose the
+  reservation to a collection during the drain (the last credit wait of a
+  publication cleared there, before the emptiness predicate counted the
+  reservation): expressing it needs the credit wait and the collection
+  modelled. Its witness is
+  `a_credit_wait_cleared_during_the_ends_drain_keeps_the_ends_session_clock`
+  (`runtime_tests/input_end_flush.rs`). Nor does the model distinguish the
+  paths that record a closing reply: a take-over that applies the
+  incumbent's framed refused header (`apply_framed_before_takeover`) is
+  one more instance of `CoreBeginFlush`, and its released form, settled
+  at the incumbent's next visit, is `mut-reply-clock-at-next-visit`.
 - Order between owners. A turn's receipts reach both owners in one step
   (`Emit`); the code pushes the shard's to its inbox first, then the
   coordinator's to its lane, so a shard can read the receipt of a later
@@ -285,7 +300,7 @@ end of a task, each a deterministic test that fails on the released code:
 | `SingleFrameFailedAtDeadline` | `a_single_frame_whose_last_byte_meets_its_deadline_is_reported_complete` (`net.rs`): `write_attempt` with a socket stand-in, then `Task::finish` |
 | `EndFactsAfterDrain` | `a_refusal_written_before_its_flush_is_armed_keeps_the_ends_close_code` (`runtime_tests/input_end_flush.rs`): the transport writes the refusal before the flush is armed (`Connection::write_before_arm`, tests) |
 | `CloseWaitsForPublicationsOnly` | `a_pubrel_written_before_the_close_is_complete_at_its_owner` (`runtime_tests/input_end_flush.rs`): the PUBREL's receipt held by the task (`Connection::pause_wire_progress`) across the close |
-| `ReplyClockAtNextVisit` | `a_takeovers_session_clock_is_the_decision_not_the_incumbents_next_visit` (`runtime_tests/input_end_flush.rs`), with a fake session clock |
+| `ReplyClockAtNextVisit` | `a_takeovers_session_clock_is_the_decision_not_the_incumbents_next_visit`, `a_header_refused_during_a_takeover_latches_the_session_clock_of_the_decision` (`runtime_tests/input_end_flush.rs`), with a fake session clock |
 
 ## Trace check
 
