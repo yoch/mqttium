@@ -62,9 +62,9 @@ depend on one sector write; this record describes the corrected form.
   remove a name, which is what lets the store hand its files over by name
   below. The events journal may not lie inside it, nor reach it through a
   symbolic link (checked at start, every existing ancestor of the path
-  resolved). A file beside the database is never removed for its name
-  alone (see "On-disk format and compatibility" for the images an earlier
-  binary left there).
+  resolved). A file beside the database is never removed by the store
+  (see "On-disk format and compatibility" for the images an earlier
+  binary left there: counted and reported, never removed).
 - Every file the store hands over by rename is pinned by the descriptor it
   was written and synced through: the image of a checkpoint is installed
   only when its temporary name names that descriptor's file (device and
@@ -353,7 +353,7 @@ Everything this record changes in what is written, in one place:
 |---|---|---|
 | `.mlog` header flags | `0x0001` unsealed, `0x0007` sealed (one byte written in place) | `0x0003` (the one-bit seal of the rotation line before its review): refused as `UnsupportedLogFormat` when written whole with its check, as `Corrupt` when the check is that of a legal value (below) |
 | `<path>.mlog.next` | an ordinary unsealed v2 segment | |
-| `<path>.mqttiumd-tmp/` and its `owner` record | created at every open of a `log` store, mode `0o700`, kept | temporaries beside the database: `<path>.mlog.rotate.*.tmp` no longer created or removed; `<path>.snapshot.<pid>.<seq>.tmp` no longer created by the `log` store, and removed at its open under the rule below |
+| `<path>.mqttiumd-tmp/` and its `owner` record | created at every open of a `log` store, mode `0o700`, kept | temporaries beside the database: `<path>.mlog.rotate.*.tmp` no longer created or removed; `<path>.snapshot.<pid>.<seq>.tmp` no longer created by the `log` store, never removed by it, and counted and reported at its open under the rule below |
 | checkpoint `<path>` | unchanged SQLite format | |
 
 - A store written by the integration branch before this record (an
@@ -374,23 +374,26 @@ Everything this record changes in what is written, in one place:
 - This binary on a directory with something else at `<path>.mqttiumd-tmp`
   (a file, a directory not marked by the record, or one not private to the
   effective user): refused, nothing touched.
-- Images the binary before this record left beside the database: at its
-  open, under the lease, the `log` store removes
-  `<name>.snapshot.<pid>.<seq>.tmp` (`<name>` the file name of the
-  database, `pid` and `seq` decimal) only when it is a regular file (not
-  followed if a link) of the effective user, its first 16 bytes are the
-  SQLite header `SQLite format 3\0`, and no name of a store is derived from
-  it (`.writer-lock`, `.mlog`, `.mlog.next`, `-wal`, `-shm`,
-  `.mqttiumd-tmp`: no store was ever opened at that name); with it, its
-  `-journal` when that is a regular file of the effective user, removed
-  first. Everything else is kept: the broker's events journal given such a
-  name (no SQLite header), the checkpoint of a store opened at such a name
-  (its `.writer-lock` stays beside it), a link, another user's file, a
-  journal without its image, an image whose header a power loss lost.
-  The earlier defect, removing a file for its name alone, is not
-  reintroduced: the name is necessary, never sufficient. The `volatile`
-  mode's periodic snapshot still writes such a temporary beside the
-  database; under the lease the two modes never run at once.
+- Images the binary before this record left beside the database: the
+  `log` store removes none. An operator's standalone SQLite backup named
+  `<name>.snapshot.<pid>.<seq>.tmp` is a regular file of the same user,
+  has the SQLite header and normally has no name of a store derived from
+  it: no predicate on the file tells it from a leftover image, and a
+  `-journal` beside it can be the operator's too. At its open, under the
+  lease, the store lists the files `<name>.snapshot.<pid>.<seq>.tmp`
+  (`<name>` the file name of the database, `pid` and `seq` decimal) that
+  are a regular file (not followed if a link) of the effective user, whose
+  first 16 bytes are the SQLite header `SQLite format 3\0`, and from which
+  no name of a store is derived (`.writer-lock`, `.mlog`, `.mlog.next`,
+  `-wal`, `-shm`, `.mqttiumd-tmp`), and keeps them
+  (`LogStore::images_left_beside`). The broker reports their count once,
+  at the open: the event `log_store_leftovers`
+  `{"images": <count>, "cleanup": "operator"}` (the paths are in no event:
+  events name no file of the store). Removing them is the operator's
+  decision. An earlier form of this change removed such a file and the
+  `-journal` beside it, which deleted the operator's backup. The
+  `volatile` mode's periodic snapshot still writes such a temporary beside
+  the database; under the lease the two modes never run at once.
 - A v2 header whose flags are neither legal value: `Corrupt` when its
   check matches the header with one of the two legal values (the header
   was written in this format and its flags damaged since: the two values
