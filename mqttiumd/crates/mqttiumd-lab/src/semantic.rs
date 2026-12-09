@@ -2316,10 +2316,26 @@ mod tests {
             BTreeSet::from(["resumed", "same"]),
             "one row after a reconnect and one on a live connection"
         );
-        // The repeat is absorbed; it is handed back only when the box lacks
-        // room for the held answer of another exchange it releases beside it
-        // (record 0050).
+        // Past the identifier collision, which no exchange in this state
+        // meets, and the guard every PUBLISH meets first (record 0074, as
+        // amended): while it holds the PUBLISH back, it is handed back.
+        let (gated, rules): (Vec<_>, Vec<_>) = rules
+            .into_iter()
+            .partition(|(guard, ..)| names(guard, "publish_gate") != ["open"]);
+        let gates: Vec<(Vec<&str>, &str)> = gated
+            .iter()
+            .map(|(guard, disposition, ..)| (names(guard, "publish_gate"), *disposition))
+            .collect();
+        assert_eq!(
+            gates,
+            [(vec!["held"], "DEFER"), (vec!["collision"], "UNREACHABLE")],
+            "one row for a held PUBLISH, one for a collision"
+        );
+        // Past the gate the repeat is absorbed; it is handed back only
+        // when the box lacks room for the held answer of another exchange
+        // it releases beside it (record 0050).
         for (guard, disposition, required, forbidden) in rules {
+            assert_eq!(names(guard, "publish_gate"), ["open"], "{guard}");
             let absorbed = if names(guard, "effect_capacity") == ["insufficient"] {
                 "DEFER"
             } else {
@@ -2412,6 +2428,7 @@ mod tests {
     const REJECTED: (&str, &str) = ("outcome", "rejected_certain");
     const UNKNOWN: (&str, &str) = ("outcome", "unknown");
     const RETIRED: (&str, &str) = ("outcome", "retired");
+    const OPEN: (&str, &str) = ("publish_gate", "open");
     const ANSWERED: (&str, &str) = ("correlation", "answered");
     const CONSISTENT: (&str, &str) = ("history", "consistent");
     const CONTRADICTORY: (&str, &str) = ("history", "contradictory");
@@ -2551,6 +2568,174 @@ mod tests {
                 required: &[],
                 forbidden: &["Persist", "EmitPubcomp"],
             },
+            // A PUBREL whose release lacks capacity is consumed into a
+            // requested release, with no effect (record 0074); a repeated
+            // one adds nothing, and a PUBLISH of the identifier is the
+            // protocol error it is at ReleasePending.
+            Expected {
+                state: "AwaitPubrel",
+                event: "Pubrel",
+                point: &[INSUFFICIENT],
+                disposition: "TRANSITION",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "Pubrel",
+                point: &[SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "Pubrel",
+                point: &[INSUFFICIENT],
+                disposition: "TRANSITION",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "PublishQos2",
+                point: &[OPEN, ("connection", "same"), SUFFICIENT],
+                disposition: "CLOSE",
+                next: "ReleaseRequested",
+                required: &["CloseConnection"],
+                forbidden: &["Persist", "EmitPubrec"],
+            },
+            // The attempt the shared continuation makes for the exchange it
+            // selected submits the release once capacity is back, and hands
+            // the continuation back while it is not.
+            Expected {
+                state: "ReleaseRequested",
+                event: "ReleaseWake",
+                point: &[SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "ReleasePending",
+                required: &["Persist"],
+                forbidden: &["EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "ReleaseWake",
+                point: &[INSUFFICIENT],
+                disposition: "DEFER",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "EmitPubcomp"],
+            },
+            // A late admission result meets the terminal history it names
+            // first, whatever its identity (DEM-010, record 0074 as
+            // amended).
+            Expected {
+                state: "ReleaseRequested",
+                event: "AdmissionResult",
+                point: &[
+                    STALE,
+                    COMMITTED,
+                    ANSWERED,
+                    ("history", "contradictory"),
+                    SUFFICIENT,
+                ],
+                disposition: "FAULT",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "AdmissionResult",
+                point: &[
+                    STALE,
+                    COMMITTED,
+                    ANSWERED,
+                    ("history", "consistent"),
+                    SUFFICIENT,
+                ],
+                disposition: "IGNORE_STALE",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            Expected {
+                state: "ReleaseRequested",
+                event: "AdmissionResult",
+                point: &[
+                    CURRENT,
+                    COMMITTED,
+                    ANSWERED,
+                    ("history", "contradictory"),
+                    SUFFICIENT,
+                ],
+                disposition: "FAULT",
+                next: "ReleaseRequested",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            // Only a requested exchange is ever selected (record 0074, as
+            // amended).
+            Expected {
+                state: "Absent",
+                event: "ReleaseWake",
+                point: &[SUFFICIENT],
+                disposition: "UNREACHABLE",
+                next: "Absent",
+                required: &[],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            // The continuation is the owner's, shared by every deferred
+            // release: one outstanding at most, a fenced retry served
+            // before a requested release, handed back whole when short.
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseWakeAsked",
+                point: &[("selection", "requested")],
+                disposition: "TRANSITION",
+                next: "WakeOutstanding",
+                required: &[],
+                forbidden: &["Continue"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "fenced_retry"), SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "WakeIdle",
+                required: &["Persist"],
+                forbidden: &["EmitPubcomp"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "requested"), SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "WakeIdle",
+                required: &["Persist"],
+                forbidden: &["EmitPubcomp"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "requested"), INSUFFICIENT],
+                disposition: "DEFER",
+                next: "WakeOutstanding",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline", "Continue"],
+            },
+            Expected {
+                state: "WakeOutstanding",
+                event: "ReleaseContinuation",
+                point: &[("selection", "none"), SUFFICIENT],
+                disposition: "TRANSITION",
+                next: "WakeIdle",
+                required: &[],
+                forbidden: &["Persist", "ArmDeadline"],
+            },
             // A replayed PUBREL asks for no second release (ADM-005).
             Expected {
                 state: "ReleasePending",
@@ -2565,7 +2750,7 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "PublishQos2",
-                point: &[("connection", "same"), SUFFICIENT],
+                point: &[OPEN, ("connection", "same"), SUFFICIENT],
                 disposition: "CLOSE",
                 next: "ReleasePending",
                 required: &["CloseConnection"],
@@ -2766,6 +2951,7 @@ mod tests {
             ("AnswerHeldAccept", "ReleaseResult"),
             ("AnswerHeldRefusal", "ReleaseResult"),
             ("AnswerHeldResent", "ReleaseResult"),
+            ("ReleaseRequested", "ReleaseResult"),
         ] {
             for outcome in [COMMITTED, REJECTED, UNKNOWN, RETIRED] {
                 for capacity in [SUFFICIENT, INSUFFICIENT] {
