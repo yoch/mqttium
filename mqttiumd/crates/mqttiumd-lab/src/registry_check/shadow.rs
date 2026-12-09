@@ -179,9 +179,8 @@ impl Shadow {
             slot.exchange == record.exchange
                 && match slot.belief {
                     Belief::AdmissionPending { op: waited } => waited == op,
-                    Belief::ReleasePending { op: waited } | Belief::ReleaseFenced { op: waited } => {
-                        waited == op || slot.admission == op
-                    }
+                    Belief::ReleasePending { op: waited }
+                    | Belief::ReleaseFenced { op: waited } => waited == op || slot.admission == op,
                     Belief::AnswerHeld { .. } | Belief::AwaitPubrel => slot.admission == op,
                 }
         });

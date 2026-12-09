@@ -117,7 +117,12 @@ fn stale_contradiction() {
     );
     assert_eq!(stored(&world, 1), None);
     let probe = result(0, OutcomeChoice::Committed);
-    expect_row(&world, probe, "absent.admission_result.contradiction", "FAULT");
+    expect_row(
+        &world,
+        probe,
+        "absent.admission_result.contradiction",
+        "FAULT",
+    );
     assert!(contradiction(&step(&mut world, probe)));
     // The committed release of PID 1, then a new exchange on PID 1; the
     // store then reports the old release fenced.
@@ -187,7 +192,12 @@ fn held_answer() {
     let mut world = at(S0, &[publish(1), publish(2)]);
     world.fill(PROFILES[S0].box_slots);
     let probe = result(1, OutcomeChoice::Committed);
-    expect_row(&world, probe, "admission_pending.committed.hold", "TRANSITION");
+    expect_row(
+        &world,
+        probe,
+        "admission_pending.committed.hold",
+        "TRANSITION",
+    );
     let stepped = step(&mut world, probe);
     assert!(applied(&stepped));
     assert!(kinds(&stepped).is_empty());
@@ -211,7 +221,12 @@ fn held_resend() {
     assert_eq!(stored(&world, 1), Some(RawExchangeState::AwaitPubrel));
     world.fill(PROFILES[S0].box_slots);
     let probe = publish(1);
-    expect_row(&world, probe, "await_pubrel.publish.replay_held", "TRANSITION");
+    expect_row(
+        &world,
+        probe,
+        "await_pubrel.publish.replay_held",
+        "TRANSITION",
+    );
     let stepped = step(&mut world, probe);
     assert!(applied(&stepped));
     assert!(kinds(&stepped).is_empty());
@@ -231,7 +246,12 @@ fn detached() {
     let mut world = at(S0, &[publish(1), Action::Close]);
     world.fill(PROFILES[S0].box_slots);
     let probe = result(0, OutcomeChoice::Committed);
-    expect_row(&world, probe, "admission_pending.committed.detached", "TRANSITION");
+    expect_row(
+        &world,
+        probe,
+        "admission_pending.committed.detached",
+        "TRANSITION",
+    );
     let stepped = step(&mut world, probe);
     assert!(applied(&stepped));
     assert!(kinds(&stepped).is_empty());
@@ -265,7 +285,12 @@ fn admission_limits() {
     assert_eq!(kinds(&stepped), ["CloseConnection"]);
     let mut world = at(ONE_EXCHANGE, &trace);
     world.fill(PROFILES[ONE_EXCHANGE].box_slots);
-    expect_row(&world, publish(2), "absent.publish.limit_close_defer", "DEFER");
+    expect_row(
+        &world,
+        publish(2),
+        "absent.publish.limit_close_defer",
+        "DEFER",
+    );
     let stepped = step(&mut world, publish(2));
     assert!(short_of(&stepped, Resource::EffectSlots));
 }
@@ -284,7 +309,12 @@ fn bystander_room() {
     assert!(short_of(&stepped, Resource::EffectSlots));
     let mut world = at(S0, &trace);
     world.fill(PROFILES[S0].box_slots - 2);
-    expect_row(&world, probe, "admission_pending.rejected.refuse", "TRANSITION");
+    expect_row(
+        &world,
+        probe,
+        "admission_pending.rejected.refuse",
+        "TRANSITION",
+    );
     let stepped = step(&mut world, probe);
     assert_eq!(kinds(&stepped), ["EmitPubrecRefusal", "EmitPubrec"]);
 }
@@ -332,7 +362,12 @@ fn unknown_arms_deadline() {
     let probe = result(0, OutcomeChoice::Unknown);
     let mut world = at(ANSWERED_ON_ACCEPT, &[publish(1)]);
     world.fill(PROFILES[ANSWERED_ON_ACCEPT].box_slots);
-    expect_row(&world, probe, "admission_pending.unknown.arm_defer", "DEFER");
+    expect_row(
+        &world,
+        probe,
+        "admission_pending.unknown.arm_defer",
+        "DEFER",
+    );
     let stepped = step(&mut world, probe);
     assert!(short_of(&stepped, Resource::EffectSlots));
     let mut world = at(ANSWERED_ON_ACCEPT, &[publish(1)]);

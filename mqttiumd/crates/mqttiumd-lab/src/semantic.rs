@@ -2468,7 +2468,9 @@ mod tests {
             Expected {
                 state: "AdmissionPending",
                 event: "AdmissionResult",
-                point: &[CURRENT, REJECTED, ANSWERED, CONSISTENT, ATTACHED, FIRST, SUFFICIENT],
+                point: &[
+                    CURRENT, REJECTED, ANSWERED, CONSISTENT, ATTACHED, FIRST, SUFFICIENT,
+                ],
                 disposition: "TRANSITION",
                 next: "Absent",
                 required: &["EmitPubrecRefusal"],
@@ -2477,7 +2479,15 @@ mod tests {
             Expected {
                 state: "AdmissionPending",
                 event: "AdmissionResult",
-                point: &[CURRENT, REJECTED, ANSWERED, CONSISTENT, ATTACHED, FIRST, INSUFFICIENT],
+                point: &[
+                    CURRENT,
+                    REJECTED,
+                    ANSWERED,
+                    CONSISTENT,
+                    ATTACHED,
+                    FIRST,
+                    INSUFFICIENT,
+                ],
                 disposition: "DEFER",
                 next: "AdmissionPending",
                 required: &[],
@@ -2569,7 +2579,15 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, REJECTED, ANSWERED, CONSISTENT, ("refusal", "fenced"), AWAITED, SUFFICIENT],
+                point: &[
+                    CURRENT,
+                    REJECTED,
+                    ANSWERED,
+                    CONSISTENT,
+                    ("refusal", "fenced"),
+                    AWAITED,
+                    SUFFICIENT,
+                ],
                 disposition: "TRANSITION",
                 next: "ReleasePending",
                 required: &["ArmDeadline"],
@@ -2580,7 +2598,15 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, REJECTED, ANSWERED, CONSISTENT, ("refusal", "definitive"), AWAITED, INSUFFICIENT],
+                point: &[
+                    CURRENT,
+                    REJECTED,
+                    ANSWERED,
+                    CONSISTENT,
+                    ("refusal", "definitive"),
+                    AWAITED,
+                    INSUFFICIENT,
+                ],
                 disposition: "FAULT",
                 next: "ReleasePending",
                 required: &[],
@@ -2589,7 +2615,15 @@ mod tests {
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
-                point: &[CURRENT, UNKNOWN, ANSWERED, CONSISTENT, AWAITED, ARMED, INSUFFICIENT],
+                point: &[
+                    CURRENT,
+                    UNKNOWN,
+                    ANSWERED,
+                    CONSISTENT,
+                    AWAITED,
+                    ARMED,
+                    INSUFFICIENT,
+                ],
                 disposition: "TRANSITION",
                 next: "ReleasePending",
                 required: &[],

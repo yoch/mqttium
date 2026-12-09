@@ -14,8 +14,8 @@ use mqttiumd_core::owner::{RawExchange, RawExchangeState};
 use super::registry::{GuardPoint, Registry, Rule};
 use super::shadow::{Belief, OpKind, PRODUCER, Shadow, Terminal, recipe_target};
 use super::world::{
-    ACCOUNT_BYTES, Action, MAX_EXCHANGES, MAX_PAYLOAD, OVERSIZED, OutcomeChoice, PAYLOAD,
-    Profile, Stepped, World, kind_name,
+    ACCOUNT_BYTES, Action, MAX_EXCHANGES, MAX_PAYLOAD, OVERSIZED, OutcomeChoice, PAYLOAD, Profile,
+    Stepped, World, kind_name,
 };
 
 /// The kinds of disagreement the checker reports.
@@ -255,11 +255,8 @@ pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
     );
     // The order of the newest packet: it follows every place.
     let newest = u64::MAX;
-    let preceded_at = |order: Option<u64>| {
-        order.is_some_and(|order| {
-            shadow.preceded(order, Some((pid, None)))
-        })
-    };
+    let preceded_at =
+        |order: Option<u64>| order.is_some_and(|order| shadow.preceded(order, Some((pid, None))));
     match *action {
         Action::Publish { big, .. } => {
             let carried = shadow.slots.get(&pid).is_none_or(|slot| {
@@ -344,10 +341,7 @@ pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
                 if attached { "attached" } else { "detached" },
             );
             let preceded = preceded_at(shadow.place(pid));
-            out.set(
-                "answer_order",
-                if preceded { "preceded" } else { "first" },
-            );
+            out.set("answer_order", if preceded { "preceded" } else { "first" });
             out.set(
                 "terminal_answer",
                 if fenced { "retained" } else { "awaited" },
@@ -365,11 +359,11 @@ pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
             let settles = out.pending
                 && answered
                 && out.is("history", "consistent")
-                && match (shadow.ops[op].kind, outcome) {
-                    (_, OutcomeChoice::Committed) => true,
-                    (OpKind::Admit, OutcomeChoice::RejectedCapacity) => true,
-                    _ => false,
-                };
+                && matches!(
+                    (shadow.ops[op].kind, outcome),
+                    (_, OutcomeChoice::Committed)
+                        | (OpKind::Admit, OutcomeChoice::RejectedCapacity)
+                );
             if settles && !fenced {
                 out.release = if preceded {
                     shadow.held_release(None)
@@ -455,9 +449,7 @@ pub fn demand(
             "unknown" => usize::from(value("deadline") == "unarmed"),
             _ => 0,
         },
-        ("ReleasePending", "ReleaseResult")
-            if settled && value("terminal_answer") == "awaited" =>
-        {
+        ("ReleasePending", "ReleaseResult") if settled && value("terminal_answer") == "awaited" => {
             match (value("outcome"), value("refusal")) {
                 ("committed", _) if attached => 1 + bystander,
                 ("rejected_certain", "fenced") => 1,
