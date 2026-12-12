@@ -2333,6 +2333,10 @@ pub struct EncodedPublish {
 #[derive(Debug, PartialEq, Eq)]
 pub struct EncodedSegments {
     pub header: crate::net::FrameBytes,
+    /// Written only by the alias mutant (`mutant::with_alias`), whose code
+    /// keeps the form its claims were reviewed in; nothing reads it.
+    #[cfg(feature = "mutants")]
+    pub payload: Option<SharedBytes>,
     pub total_len: usize,
     pub expiry_value_offset: Option<usize>,
 }
@@ -2707,12 +2711,14 @@ fn encode_publication_segments(
             alias,
             topic_name.len(),
             packet.is_some(),
-            payload.len(),
+            payload,
             expiry_value_offset,
         ));
     }
     Ok(EncodedSegments {
         header,
+        #[cfg(feature = "mutants")]
+        payload: None,
         total_len: total,
         expiry_value_offset,
     })
