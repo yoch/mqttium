@@ -293,7 +293,7 @@ impl Runtime<'_> {
             return None;
         }
         if self.message_expiry_request.is_some() {
-            return self.message_expiry_retry.then_some(now);
+            return self.message_expiry_retry.then(|| self.message_expiry_retry_at(now));
         }
         if self.message_expiry_input.is_some() {
             return None;
@@ -307,6 +307,13 @@ impl Runtime<'_> {
         self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP)
     }
 
+    /// When a page to send again is due: at once, or once the pause after
+    /// the store deferred it ends.
+    fn message_expiry_retry_at(&self, now: Instant) -> Instant {
+        self.message_expiry_deferred
+            .map_or(now, |deferred| deferred.max(now))
+    }
+
     /// `message_expiry_due` in two parts: the instant that only the
     /// coordinator's fields set, and the instant of a fresh sweep, owed
     /// unless an empty sweep is skipped (`empty_sweep_skipped`, which
@@ -316,7 +323,11 @@ impl Runtime<'_> {
             return (None, None);
         }
         if self.message_expiry_request.is_some() {
-            return (self.message_expiry_retry.then_some(now), None);
+            return (
+                self.message_expiry_retry
+                    .then(|| self.message_expiry_retry_at(now)),
+                None,
+            );
         }
         if self.message_expiry_input.is_some() {
             return (None, None);
@@ -493,7 +504,10 @@ impl Runtime<'_> {
             ) {
                 (Some(_), _, _) => {
                     if self.message_expiry_retry {
-                        owed.push((Scalar::MessageExpiry, now));
+                        let at = self
+                            .message_expiry_deferred
+                            .map_or(now, |deferred| deferred.max(now));
+                        owed.push((Scalar::MessageExpiry, at));
                     }
                 }
                 (None, Some(_), _) => {}

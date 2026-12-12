@@ -83,19 +83,25 @@ fn maintenance_refused_at_the_log_cap_is_completed_by_the_same_broker() {
                 .packet(generation, 0x31, EXPIRING_RETAINED.to_vec())
                 .unwrap();
             until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
-            // From here every image worker is held: the clock checkpoints
-            // fill the second segment to its cap, and the next is refused.
+            // From here every image worker that starts is held: the clock
+            // checkpoints fill the second segment to its cap, and the next
+            // is refused. A worker started before the hold may be the one
+            // refused for (slow, not held): after a pause that ends it and
+            // lets the retained value expire, the cap is reached again,
+            // with a held worker this time.
             std::fs::write(&hold, b"").unwrap();
-            let mut refused = false;
-            for _ in 0..8 {
-                if !clock_checkpoint(runtime) {
-                    refused = true;
-                    break;
+            let reach_the_cap = |runtime: &mut Runtime<'_>| {
+                for _ in 0..8 {
+                    if !clock_checkpoint(runtime) {
+                        return;
+                    }
                 }
-            }
-            assert!(refused, "a clock checkpoint reaches the cap");
-            // The retained value expires; its sweep needs a frame.
+                panic!("a clock checkpoint reaches the cap");
+            };
+            reach_the_cap(runtime);
             std::thread::sleep(Duration::from_millis(1200));
+            reach_the_cap(runtime);
+            // The retained value expired; its sweep needs a frame.
             assert!(!sweep(runtime), "the sweep at the cap is refused");
             std::fs::remove_file(&hold).unwrap();
             let deadline = Instant::now() + RELEASED;

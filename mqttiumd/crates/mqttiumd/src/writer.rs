@@ -195,6 +195,12 @@ impl StoreBackend {
         }
     }
 
+    /// Whether the last write of a `log` store was refused at the cap of its
+    /// second segment: a temporary refusal (`LogStore::refused_at_cap`).
+    fn refused_at_cap(&self) -> bool {
+        matches!(self, Self::Log(store) if store.refused_at_cap())
+    }
+
     /// Reports once that a log store stalled: it writes nothing more until
     /// it is reopened. The stall can happen in a checkpoint the store
     /// started by itself, whose error no caller sees. Reports as well,
@@ -806,6 +812,19 @@ pub enum ControlResponse {
     MessageExpiryUnknown {
         now: MessageTime,
         after: Option<mqttiumd_contract::ids::PublicationId>,
+    },
+    /// The store refused the page for now: a `log` store at the cap of its
+    /// second segment while its checkpoint image is written. Nothing was
+    /// written; the same page is sent again later.
+    MessageExpiryDeferred {
+        now: MessageTime,
+        after: Option<mqttiumd_contract::ids::PublicationId>,
+    },
+    /// The same for a clock checkpoint: nothing was written, it is
+    /// submitted again later.
+    ClockCheckpointDeferred {
+        expected: SessionClockAnchor,
+        reading: SessionClockReading,
     },
     MessageExpiry {
         now: MessageTime,
@@ -5075,14 +5094,17 @@ fn control_response(
                     cancel.store(true, Ordering::Relaxed);
                 }
             }
-            let result = store
-                .expire_messages(now, after, limit)
-                .map(Arc::new)
-                .map_err(|error| Failure::read(error, ReadPhase::Maintenance));
+            let result = store.expire_messages(now, after, limit);
             #[cfg(feature = "test-hooks")]
             {
                 let _ = store.set_kill_hook(None);
             }
+            if matches!(result, Err(ReadError::Io)) && store.refused_at_cap() {
+                return ControlResponse::MessageExpiryDeferred { now, after };
+            }
+            let result = result
+                .map(Arc::new)
+                .map_err(|error| Failure::read(error, ReadPhase::Maintenance));
             if let Ok(sweep) = &result {
                 #[cfg(feature = "test-hooks")]
                 if (!sweep.removed.is_empty() || sweep.retained_removed > 0)
@@ -5150,9 +5172,11 @@ fn control_response(
             ControlResponse::MessageExpiry { now, after, result }
         }
         ControlRequest::ClockCheckpoint { expected, reading } => {
-            let result = store
-                .checkpoint_session_clock(Some(expected), reading)
-                .map_err(|error| Failure::read(error, ReadPhase::Maintenance));
+            let result = store.checkpoint_session_clock(Some(expected), reading);
+            if matches!(result, Err(ReadError::Io)) && store.refused_at_cap() {
+                return ControlResponse::ClockCheckpointDeferred { expected, reading };
+            }
+            let result = result.map_err(|error| Failure::read(error, ReadPhase::Maintenance));
             if let Ok(anchor) = result {
                 let _ = events.emit("session_clock_checkpoint", json!({"details": {
                     "logical": anchor.logical.to_string(), "tick": anchor.reading.tick.to_string(),

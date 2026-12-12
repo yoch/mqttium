@@ -1257,6 +1257,8 @@ pub struct LogStore {
     rotation: Option<Rotation>,
     /// Set while the log must be repaired before anything is appended.
     repair: Option<Repair>,
+    /// The last frame was refused at the cap of `.mlog.next`.
+    cap_refused: bool,
     /// A failed repair is not attempted again before a frame until then.
     repair_after: Option<Instant>,
     /// A rename in the directory of the store whose directory sync failed:
@@ -1425,6 +1427,7 @@ impl LogStore {
                     wal_base_rev: 0,
                     rotation: None,
                     repair: None,
+                    cap_refused: false,
                     repair_after: None,
                     dir_sync_due: false,
                     stalled: false,
@@ -1626,6 +1629,7 @@ impl LogStore {
             wal_base_rev,
             rotation: None,
             repair: None,
+            cap_refused: false,
             repair_after: None,
             dir_sync_due: false,
             stalled: false,
@@ -1696,6 +1700,16 @@ impl LogStore {
         }
         self.left_beside_reported = true;
         Some(self.left_beside.len())
+    }
+
+    /// Whether the last frame was refused at the cap of `.mlog.next` (the
+    /// image still being written, or a failed checkpoint attempted again
+    /// too recently): nothing was written, and the same write can succeed
+    /// later with nothing else done. A failing medium, a stall or a repair
+    /// is not this. Read after a write answered as failed.
+    #[must_use]
+    pub fn refused_at_cap(&self) -> bool {
+        self.cap_refused
     }
 
     /// Whether the worker of the checkpoint image is running and has not
@@ -2561,6 +2575,7 @@ impl LogStore {
     /// never written, nothing is written to a log under repair, and no
     /// frame is acknowledged before every rename it relies on is durable.
     fn flush_prepared_frame(&mut self) -> Result<u64, ()> {
+        self.cap_refused = false;
         if self.durability == Durability::Failing
             || !self.prepared_frame_is_readable()
             || self.stalled
@@ -2580,13 +2595,13 @@ impl LogStore {
         // Completing the rotation at the cap can leave a repair due (the
         // frame, prepared for the file before it, is not written) or the
         // directory sync of the promotion due (settled first, as above).
-        if self.rotation.is_some()
-            && (!self.within_cap(needed_end)
-                || self.repair.is_some()
-                || self.settle_directory().is_err())
-        {
-            self.encode_buf.clear();
-            return Err(());
+        if self.rotation.is_some() {
+            let within = self.within_cap(needed_end);
+            if !within || self.repair.is_some() || self.settle_directory().is_err() {
+                self.cap_refused = !within;
+                self.encode_buf.clear();
+                return Err(());
+            }
         }
         #[cfg(feature = "log-write-points")]
         if let Some(hook) = self.write_hook.as_mut() {
