@@ -374,3 +374,14 @@ requested exchange that ends with its session are not reached by the stage
 1 world; the room for the answers of the store's business lane is not
 bounded in its profiles. The digests are in the ledger of
 `contracts/README.md`.
+
+## Note of 12 December 2026: where the excess of business requests waits
+
+With the runtime half of the port, the runtime states the reply room
+before each step (`Owner::set_reply_room`, from `Runtime::reply_room`): a
+business request beyond the room is never emitted, and the input that would
+emit it waits before the core, deferred in its order, until the disposition
+of an answer returns a place; the writer's budget at the sink
+(`Sink::writer_reply_room`) is the second bound behind that reservation, and
+a box holding a business request beyond the room is the undercharge the
+runtime's reservation check catches.
