@@ -70,7 +70,10 @@ depend on one sector write; this record describes the corrected form.
   effective user of the process, writable neither by its group nor by
   others (`mode & 0o022 == 0`), and holds `owner` as a regular file whose
   content is exactly the record (at most its length and one byte are
-  read). Anything else is refused and left as it is (no `chmod`, nothing
+  read), read only once the parent directory and the directory itself are
+  synced: a directory seen after an interrupted open may not be durable
+  yet, and a later power loss could undo its rename. A failed sync stops
+  the open before it creates any file. Anything else is refused and left as it is (no `chmod`, nothing
   written or removed there): a file, a link, a directory another user made
   or may write to (`log_temporary_directory_not_owned`), or a private
   directory without the whole record (`log_temporary_directory_unmarked`:
