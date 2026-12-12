@@ -587,7 +587,9 @@ class Takeover(unittest.TestCase):
 # Exchanges the model accepts: the owner's inbox is a set, so its steps of
 # queued inputs are not ordered against each other nor against the core's
 # reads and closes that queue other inputs, and the core's reads of the
-# tasks' end are stutters.
+# tasks' end are stutters. `Runtime::close` loads a task's `finished`
+# right before it takes the lane again: that load and the take read what
+# the task published before its flag, in either order.
 UNORDERED = frozenset(
     {
         ("OwnerFrame", "FinishClose"),
@@ -596,6 +598,7 @@ UNORDERED = frozenset(
         ("OwnerClosed", "OwnerFrame"),
         ("OwnerFrame", "Finished"),
         ("Finished", "Finished"),
+        ("Finished", "Drain"),
         ("OwnerFrame", "OwnerFrame"),
         ("OwnerFrame", "Submit"),
     }
