@@ -674,6 +674,108 @@ impl Client {
 /// outlived the 3-second CONNECT deadline on the reference machine.
 const MAKERS: usize = 8;
 
+/// The phases that drive a broker to a limit with thousands of sessions or
+/// retained values take this turn: they run one at a time across the
+/// file's tests, which otherwise share the machine's cores and disk with
+/// three other fills. Each fill then runs at the pace it has alone.
+static FILL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn fill_turn() -> std::sync::MutexGuard<'static, ()> {
+    FILL.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A phase of connections that only brings the broker to a state (the
+/// sessions a test needs, or each one's single delivery), in the fill's
+/// turn. A CONNECT the broker closes without a CONNACK is made again:
+/// session lifecycle operations run one at a time, each with a durable
+/// commit, and a CONNECT queued behind them on a loaded machine outlives
+/// its 3-second deadline (`connect_deadline`, the product's documented
+/// close), which says nothing about the limit under test. `end` requires
+/// that every CONNECT made again answers exactly one `connect_deadline`
+/// close of this phase: any other close still fails the test.
+struct Setup<'a> {
+    broker: &'a Broker,
+    /// CONNECTs closed without a CONNACK, and made again.
+    again: std::sync::atomic::AtomicUsize,
+    /// `connect_deadline` closes before the phase.
+    deadlines: usize,
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+fn connect_deadline(event: &Value) -> bool {
+    kind(event) == "connection_closed" && detail(event, "code") == "connect_deadline"
+}
+
+impl<'a> Setup<'a> {
+    fn begin(broker: &'a Broker) -> Self {
+        let turn = fill_turn();
+        Self {
+            broker,
+            again: std::sync::atomic::AtomicUsize::new(0),
+            deadlines: broker.count(connect_deadline),
+            _turn: turn,
+        }
+    }
+
+    /// `Client::session`: the CONNACK must be a success.
+    fn session(&self, client_id: &str, clean_start: bool, expiry: u32) -> (Client, bool) {
+        let packet = connect(client_id, clean_start, expiry, None);
+        loop {
+            let mut client = Client::open(self.broker.addr, client_id);
+            client.send(&packet);
+            match client.read_within(Duration::from_secs(30)) {
+                Read1::Packet(first, body) if first >> 4 == 2 => {
+                    assert_eq!(body[1], 0, "{client_id}: CONNACK reason");
+                    return (client, body[0] & 1 == 1);
+                }
+                Read1::Closed => self.made_again(),
+                other => panic!("{client_id}: expected a CONNACK, read {other:?}"),
+            }
+        }
+    }
+
+    /// A CONNECT closed without a CONNACK, made again.
+    fn made_again(&self) {
+        self.again.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Stores a session `client_id` that holds `filters` (QoS 1) and is
+    /// left offline with an infinite expiry.
+    fn offline_subscriber(&self, client_id: &str, filters: &[(&str, u8)]) {
+        let (mut client, present) = self.session(client_id, true, KEEP);
+        assert!(!present);
+        if !filters.is_empty() {
+            let codes = client.subscribe(1, filters);
+            assert!(
+                codes.iter().all(|&c| c < 0x80),
+                "{client_id}: SUBACK {codes:02x?}"
+            );
+        }
+        client.disconnect();
+    }
+
+    /// Every CONNECT made again answers one `connect_deadline` close.
+    fn end(self) {
+        let again = self.again.load(Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let closed = self.broker.count(connect_deadline) - self.deadlines;
+            if closed == again {
+                if again > 0 {
+                    eprintln!("set-up: {again} CONNECTs closed at their deadline, made again");
+                }
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "{again} set-up CONNECTs closed without a CONNACK, {closed} closed at the CONNECT deadline"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// Runs `make(index)` for each index of `range` on `makers` threads.
 fn parallel(range: std::ops::Range<usize>, makers: usize, make: impl Fn(usize) + Sync) {
     std::thread::scope(|scope| {
@@ -687,21 +789,6 @@ fn parallel(range: std::ops::Range<usize>, makers: usize, make: impl Fn(usize) +
             });
         }
     });
-}
-
-/// Stores a session `client_id` that holds `filters` (QoS 1) and is left
-/// offline with an infinite expiry.
-fn offline_subscriber(addr: SocketAddr, client_id: &str, filters: &[(&str, u8)]) {
-    let (mut client, present) = Client::session(addr, client_id, true, KEEP);
-    assert!(!present);
-    if !filters.is_empty() {
-        let codes = client.subscribe(1, filters);
-        assert!(
-            codes.iter().all(|&c| c < 0x80),
-            "{client_id}: SUBACK {codes:02x?}"
-        );
-    }
-    client.disconnect();
 }
 
 fn payloads(prefix: &str, count: usize) -> Vec<Vec<u8>> {
@@ -754,14 +841,16 @@ fn references_at_their_limit() {
     let start = Instant::now();
     // 1,023 held sessions on `held/most`; session 0 also on `held/one`.
     const HELD: usize = TARGETS - 1;
+    let setup = Setup::begin(&broker);
     parallel(0..HELD, MAKERS, |index| {
         let name = format!("held-{index:04}");
         if index == 0 {
-            offline_subscriber(addr, &name, &[("held/most", 1), ("held/one", 1)]);
+            setup.offline_subscriber(&name, &[("held/most", 1), ("held/one", 1)]);
         } else {
-            offline_subscriber(addr, &name, &[("held/most", 1)]);
+            setup.offline_subscriber(&name, &[("held/most", 1)]);
         }
     });
+    setup.end();
     elapsed(start, "held sessions");
     let (mut zero, _) = Client::session(addr, "mixed-zero", true, 0);
     assert_eq!(zero.subscribe(1, &[("mixed", 0)]), vec![0]);
@@ -873,10 +962,9 @@ fn wait_for_release(control: &mut Client, broker: &Broker) {
 
 /// Stores `count` sessions `{prefix}-{index}` with Session Expiry Interval
 /// `expiry`, each closed by a normal DISCONNECT, `MAKERS` at once.
-fn fill_sessions(addr: SocketAddr, prefix: &str, range: std::ops::Range<usize>, expiry: u32) {
+fn fill_sessions(setup: &Setup<'_>, prefix: &str, range: std::ops::Range<usize>, expiry: u32) {
     parallel(range, MAKERS, |index| {
-        let (client, present) =
-            Client::session(addr, &format!("{prefix}-{index:04}"), true, expiry);
+        let (client, present) = setup.session(&format!("{prefix}-{index:04}"), true, expiry);
         assert!(!present);
         client.disconnect();
     });
@@ -983,9 +1071,11 @@ const FINITE: u32 = 120;
 fn session_expiry_with_the_session_store_full() {
     let broker = Broker::start(&[]);
     let addr = broker.addr;
-    offline_subscriber(addr, "expiry-witness", &[("expiry/capacity", 1)]);
+    let setup = Setup::begin(&broker);
+    setup.offline_subscriber("expiry-witness", &[("expiry/capacity", 1)]);
     let start = Instant::now();
-    fill_sessions(addr, "expiring", 0..SESSIONS - 1, FINITE);
+    fill_sessions(&setup, "expiring", 0..SESSIONS - 1, FINITE);
+    setup.end();
     elapsed(start, "4,095 finite sessions");
     let lag = settle(&broker);
     let filled = start.elapsed();
@@ -1047,7 +1137,9 @@ fn session_expiry_with_the_session_store_full() {
         assert!(tries < 60, "finite sessions never all expired");
         std::thread::sleep(Duration::from_millis(500));
     }
-    fill_sessions(addr, "refill", 0..SESSIONS - 1, KEEP);
+    let setup = Setup::begin(&broker);
+    fill_sessions(&setup, "refill", 0..SESSIONS - 1, KEEP);
+    setup.end();
     settle(&broker);
     refused(addr, "refill-over", None, QUOTA_EXCEEDED);
     let (witness, present) = Client::session(addr, "expiry-witness", false, KEEP);
@@ -1092,12 +1184,14 @@ fn retained_under_message_expiry(every_slot: bool) {
     let broker = Broker::start(&[]);
     let addr = broker.addr;
     let (mut source, _) = Client::session(addr, "retained-source", true, 0);
+    let turn = fill_turn();
     let start = Instant::now();
     let fill = source.publish1_each(
         &retained_items("me/cap", 0..RETAINED_TOPICS),
         true,
         Some(RETAINED_TTL),
     );
+    drop(turn);
     assert!(
         fill.iter().all(|&r| r == 0),
         "fill: {:02x?}",
@@ -1250,8 +1344,10 @@ fn a_will_with_the_session_store_full() {
         source.connect(&connect("full-source", true, 0, Some(&old))),
         (false, 0)
     );
-    offline_subscriber(addr, "full-witness", &[("will/full/#", 1)]);
-    fill_sessions(addr, "full", 0..SESSIONS - 2, KEEP);
+    let setup = Setup::begin(&broker);
+    setup.offline_subscriber("full-witness", &[("will/full/#", 1)]);
+    fill_sessions(&setup, "full", 0..SESSIONS - 2, KEEP);
+    setup.end();
     elapsed(start, "4,096 sessions");
     settle(&broker);
     let unaccepted = Will {
@@ -1306,25 +1402,27 @@ fn a_will_with_the_session_store_full() {
 /// more, `{prefix}-{count}`, holds `extra`: `count + 1` sessions match a
 /// topic both filters match, through two distinct route literals (each
 /// literal holds at most 1,024 destinations).
-fn matching_sessions(addr: SocketAddr, prefix: &str, count: usize, filter: &str, extra: &str) {
+fn matching_sessions(broker: &Broker, prefix: &str, count: usize, filter: &str, extra: &str) {
+    let setup = Setup::begin(broker);
     parallel(0..count, MAKERS, |index| {
-        offline_subscriber(addr, &format!("{prefix}-{index:04}"), &[(filter, 1)]);
+        setup.offline_subscriber(&format!("{prefix}-{index:04}"), &[(filter, 1)]);
     });
-    offline_subscriber(addr, &format!("{prefix}-{count:04}"), &[(extra, 1)]);
+    setup.offline_subscriber(&format!("{prefix}-{count:04}"), &[(extra, 1)]);
+    setup.end();
 }
 
 /// Resumes each session `{prefix}-{index}` of `range`, which must have
 /// exactly one message, `payload` on `topic` at QoS 1, and acknowledges it.
 fn drain_one_each(
-    addr: SocketAddr,
+    broker: &Broker,
     prefix: &str,
     range: std::ops::Range<usize>,
     topic: &str,
     payload: &[u8],
 ) {
+    let setup = Setup::begin(broker);
     parallel(range, MAKERS, |index| {
-        let (mut client, present) =
-            Client::session(addr, &format!("{prefix}-{index:04}"), false, KEEP);
+        let (mut client, present) = setup.session(&format!("{prefix}-{index:04}"), false, KEEP);
         assert!(present);
         let m = client.next_message();
         assert_eq!(
@@ -1335,6 +1433,7 @@ fn drain_one_each(
         client.silent_for(Duration::from_millis(50));
         client.disconnect();
     });
+    setup.end();
 }
 
 /// A Will whose topic 1,025 sessions match is never truncated: it stays
@@ -1347,7 +1446,7 @@ fn a_will_at_the_destination_limit() {
     let broker = Broker::start(&[]);
     let addr = broker.addr;
     let start = Instant::now();
-    matching_sessions(addr, "wt", TARGETS, "will/p/#", "will/p/+");
+    matching_sessions(&broker, "wt", TARGETS, "will/p/#", "will/p/+");
     elapsed(start, "1,025 destinations");
     let will = Will {
         topic: "will/p/x".into(),
@@ -1390,7 +1489,7 @@ fn a_will_at_the_destination_limit() {
     );
     last.silent_for(Duration::from_millis(300));
     last.disconnect();
-    drain_one_each(addr, "wt", 0..TARGETS, "will/p/x", &will.payload);
+    drain_one_each(&broker, "wt", 0..TARGETS, "will/p/x", &will.payload);
     assert_eq!(broker.count(|e| kind(e) == "will_admitted"), 1);
     elapsed(start, "will at 1,024 destinations");
 }
@@ -1437,7 +1536,7 @@ fn wildcard_fanout_at_the_destination_limit() {
     let broker = Broker::start(&[]);
     let addr = broker.addr;
     let start = Instant::now();
-    matching_sessions(addr, "ft", TARGETS, "fan/#", "fan/+/value");
+    matching_sessions(&broker, "ft", TARGETS, "fan/#", "fan/+/value");
     elapsed(start, "1,025 destinations");
     let (mut first, _) = Client::session(addr, "ft-0000", false, KEEP);
     let (mut last, _) = Client::session(addr, &format!("ft-{TARGETS:04}"), false, KEEP);
@@ -1478,7 +1577,13 @@ fn wildcard_fanout_at_the_destination_limit() {
     first.disconnect();
     last.silent_for(Duration::from_millis(200));
     last.disconnect();
-    drain_one_each(addr, "ft", 1..TARGETS, topic, b"exactly-1024-destinations");
+    drain_one_each(
+        &broker,
+        "ft",
+        1..TARGETS,
+        topic,
+        b"exactly-1024-destinations",
+    );
     elapsed(start, "wildcard fanout");
 }
 
@@ -1514,7 +1619,9 @@ fn retained_will_at_the_limits(reconnect: bool) {
     let addr = broker.addr;
     let start = Instant::now();
     let (mut sensor, _) = Client::session(addr, "sensor", true, 0);
+    let turn = fill_turn();
     let fill = sensor.publish1_each(&retained_items("fill", 0..RETAINED_TOPICS - 1), true, None);
+    drop(turn);
     assert!(fill.iter().all(|&r| r == 0));
     assert_eq!(sensor.publish1(PRESENCE, true, 1, None, b"online"), 0);
     assert_eq!(
@@ -1602,6 +1709,7 @@ fn retained_will_at_the_limits(reconnect: bool) {
     );
     // 1,025 destinations of the presence topic, through three literals.
     let filters = [PRESENCE, "atelier/+/status", "atelier/#"];
+    let setup = Setup::begin(&broker);
     parallel(0..TARGETS + 1, MAKERS, |index| {
         let filter = if index == TARGETS {
             "atelier/+/status"
@@ -1609,8 +1717,9 @@ fn retained_will_at_the_limits(reconnect: bool) {
             filters[index % 3]
         };
         // Retain Handling 2: no replay at subscription.
-        offline_subscriber(addr, &format!("pt-{index:04}"), &[(filter, 0x21)]);
+        setup.offline_subscriber(&format!("pt-{index:04}"), &[(filter, 0x21)]);
     });
+    setup.end();
     elapsed(start, "1,025 destinations");
     let mark = broker.mark();
     let presence = Will {
@@ -2056,10 +2165,16 @@ mod tls {
 
         /// CONNECT (Clean Start, expiry 0): the CONNACK reason code.
         pub fn connect(&mut self, client_id: &str) -> u8 {
+            self.try_connect(client_id).expect("CONNACK")
+        }
+
+        /// `connect`, or `None` when the broker ends the connection
+        /// without a CONNACK.
+        pub fn try_connect(&mut self, client_id: &str) -> Option<u8> {
             self.send(&connect(client_id, true, 0, None));
-            let (first, body) = self.read().expect("CONNACK");
+            let (first, body) = self.read()?;
             assert_eq!(first, 0x20);
-            body[1]
+            Some(body[1])
         }
 
         pub fn ping(&mut self) {
@@ -2225,10 +2340,11 @@ fn the_tls_connection_limit() {
     let broker = Broker::start(&args);
     let addr = broker.addr;
     let start = Instant::now();
+    let setup = Setup::begin(&broker);
     let held: Vec<tls::TlsClient> = std::thread::scope(|scope| {
         let makers: Vec<_> = (0..8)
             .map(|maker| {
-                let (pki, ids) = (&pki, &ids);
+                let (pki, ids, setup) = (&pki, &ids, &setup);
                 scope.spawn(move || {
                     (maker..CONNECTIONS)
                         .step_by(8)
@@ -2238,10 +2354,19 @@ fn the_tls_connection_limit() {
                             } else {
                                 &pki.config
                             };
-                            let mut client =
-                                tls::TlsClient::open_as(addr, config).expect("handshake");
-                            assert_eq!(client.connect(&ids[index]), 0, "{}", ids[index]);
-                            (index, client)
+                            // A CONNECT closed at its deadline is made
+                            // again on a new connection (`Setup`).
+                            loop {
+                                let mut client =
+                                    tls::TlsClient::open_as(addr, config).expect("handshake");
+                                match client.try_connect(&ids[index]) {
+                                    Some(code) => {
+                                        assert_eq!(code, 0, "{}", ids[index]);
+                                        break (index, client);
+                                    }
+                                    None => setup.made_again(),
+                                }
+                            }
                         })
                         .collect::<Vec<_>>()
                 })
@@ -2251,6 +2376,7 @@ fn the_tls_connection_limit() {
         all.sort_by_key(|(index, _)| *index);
         all.into_iter().map(|(_, client)| client).collect()
     });
+    setup.end();
     elapsed(start, "4,096 mTLS connections");
     let mut held = held;
     let refused = |broker: &Broker| {
