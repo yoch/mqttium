@@ -198,19 +198,22 @@ fn direct_answers_behind_a_full_box_respect_the_writer_budget() {
     answers_behind_a_full_box(Writers::Direct);
 }
 
-/// The admission boundary of an ordinary request (`Sink::writer_reply_room`)
-/// at equality. The in-flight limit is `WRITER_INPUTS - 1`, so the page
-/// share reserved whole (`page_quota`) is `WRITER_INPUTS - 1` places and
-/// the ordinary answers have one. The coordinator's business lane, built
-/// by the writer's own constructor, is read by the test. A publisher's
-/// three QoS 1 publications are received: the first `Persist` is admitted
-/// and held in the lane, unanswered, which fills the budget exactly (no
-/// answer queued, one owed, the page share); the real sink must refuse the
-/// other two. The first is then answered: once its answer is read, still
-/// queued, the sink must refuse them again; once it is disposed of,
-/// exactly one more is admitted.
+/// The admission boundary of an ordinary request at equality, held by the
+/// core: a business answer's room is reserved before its request is
+/// emitted (`Owner::set_reply_room`, record 0074), so the excess waits as
+/// inputs before the core, and the sink's budget (`Sink::writer_reply_room`)
+/// is the second bound behind that reservation. The in-flight limit is
+/// `WRITER_INPUTS - 1`, so the page share reserved whole (`page_quota`) is
+/// `WRITER_INPUTS - 1` places and the ordinary answers have one. The
+/// coordinator's business lane, built by the writer's own constructor, is
+/// read by the test. A publisher's three QoS 1 publications are received:
+/// the first `Persist` is emitted and held in the lane, unanswered, which
+/// fills the budget exactly; the other two publications wait, deferred, in
+/// their order, and no `Persist` of theirs is in the box. Each answer
+/// disposed of, and only its disposition, lets exactly the next one
+/// through, to the end of the three: each acknowledged, in order.
 #[test]
-fn the_sink_refuses_an_ordinary_request_at_the_budget_and_admits_one_per_answer_disposed() {
+fn the_excess_waits_before_the_core_at_the_budget_and_one_goes_per_answer_disposed() {
     with_runtime(128, |runtime, _| {
         let (publisher, mut client) =
             super::external_release::connected(runtime, b"edge-publisher", SessionExpiry::Never);
@@ -233,6 +236,25 @@ fn the_sink_refuses_an_ordinary_request_at_the_budget_and_admits_one_per_answer_
                 .filter(|effect| matches!(effect.effect(), Effect::Persist { .. }))
                 .count()
         };
+        // The identifiers of the publisher's publications waiting, deferred,
+        // in their order; and those waiting anywhere else as inputs.
+        let waiting = |r: &Runtime<'_>| {
+            let id = |input: &Input| match input {
+                Input::Packet {
+                    connection,
+                    packet:
+                        InboundPacket::Publish {
+                            packet_id: Some(id),
+                            ..
+                        },
+                    ..
+                } if *connection == publisher => Some(id.get()),
+                _ => None,
+            };
+            let deferred: Vec<u16> = r.deferred_inputs.iter().filter_map(id).collect();
+            let elsewhere = r.inputs.all().filter_map(id).count();
+            (deferred, elsewhere)
+        };
         let forward = |request| {
             let mut request = Some(request);
             while let Some(sent) = request.take() {
@@ -245,8 +267,7 @@ fn the_sink_refuses_an_ordinary_request_at_the_budget_and_admits_one_per_answer_
         // Business publications stay in the lane's place of the test; any
         // other request (a Will read, say) goes to the writer.
         let mut held_persists = std::collections::VecDeque::new();
-        let mut pass_others = |runtime: &mut Runtime<'_>| {
-            super::external_release::round(runtime, Instant::now());
+        let collect = |held_persists: &mut std::collections::VecDeque<_>| {
             while let Ok(request) = lane.try_recv() {
                 match &request {
                     crate::writer::Request::Effect(effect)
@@ -259,22 +280,30 @@ fn the_sink_refuses_an_ordinary_request_at_the_budget_and_admits_one_per_answer_
             }
         };
         let deadline = Instant::now() + PATIENCE;
-        while !(!runtime.inflight.is_empty()
-            && runtime.inflight.len() + persists(runtime) == 3
+        while !(runtime.inflight.len() == 1
+            && waiting(runtime).0.len() == 2
             && runtime.will_reads.is_none()
             && runtime.work_reads.is_empty())
         {
             assert!(Instant::now() < deadline, "{}", runtime.rest_report());
-            pass_others(runtime);
+            super::external_release::round(runtime, Instant::now());
+            collect(&mut held_persists);
             thread::sleep(Duration::from_millis(1));
         }
         for _ in 0..4 {
-            pass_others(runtime);
+            super::external_release::round(runtime, Instant::now());
+            collect(&mut held_persists);
         }
         assert_eq!(
-            (runtime.inflight.len(), persists(runtime)),
-            (1, 2),
-            "at equality the sink admitted another request; {}",
+            (runtime.inflight.len(), persists(runtime), held_persists.len()),
+            (1, 0, 1),
+            "at equality the core emitted another request; {}",
+            runtime.rest_report()
+        );
+        assert_eq!(
+            waiting(runtime),
+            (vec![2, 3], 0),
+            "the excess does not wait deferred in its order; {}",
             runtime.rest_report()
         );
         assert!(runtime.will_reads.is_none() && runtime.work_reads.is_empty());
@@ -283,49 +312,76 @@ fn the_sink_refuses_an_ordinary_request_at_the_budget_and_admits_one_per_answer_
             WRITER_INPUTS,
             "the budget is not filled exactly"
         );
-        // The first request alone goes to the writer; its answer is read.
-        forward(held_persists.pop_front().expect("the request in flight"));
-        let deadline = Instant::now() + PATIENCE;
-        while runtime.writer_input_count() == 0 {
-            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
-            runtime.writer_results().unwrap();
-            thread::sleep(Duration::from_millis(1));
+        // Each request alone goes to the writer; its answer is read, then
+        // disposed of.
+        for next in [Some(3u16), None] {
+            forward(held_persists.pop_front().expect("the request in flight"));
+            let deadline = Instant::now() + PATIENCE;
+            while runtime.writer_input_count() == 0 {
+                assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+                runtime.writer_results().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                (runtime.writer_input_count(), runtime.inflight.len()),
+                (1, 0)
+            );
+            runtime.dispatch().unwrap();
+            collect(&mut held_persists);
+            assert_eq!(
+                (runtime.inflight.len(), persists(runtime), held_persists.len()),
+                (0, 0, 0),
+                "a request was emitted while the answer was queued; {}",
+                runtime.rest_report()
+            );
+            let before = waiting(runtime).0;
+            // The disposition returns the place; the deferred packets are
+            // tried again from the oldest in the passes that follow.
+            for _ in 0..4 {
+                runtime.drain_inputs().unwrap();
+                runtime.dispatch().unwrap();
+                collect(&mut held_persists);
+            }
+            assert_eq!(
+                (
+                    runtime.writer_input_count(),
+                    runtime.inflight.len(),
+                    persists(runtime),
+                    held_persists.len()
+                ),
+                (0, 1, 0, 1),
+                "one answer disposed of lets exactly one request through; {}",
+                runtime.rest_report()
+            );
+            assert_eq!(
+                waiting(runtime),
+                (next.into_iter().collect::<Vec<_>>(), 0),
+                "the request let through is not the oldest waiting ({before:?}); {}",
+                runtime.rest_report()
+            );
         }
-        assert_eq!(
-            (runtime.writer_input_count(), runtime.inflight.len()),
-            (1, 0)
-        );
-        runtime.dispatch().unwrap();
-        assert_eq!(
-            (runtime.inflight.len(), persists(runtime)),
-            (0, 2),
-            "the sink admitted a request while the answer was queued; {}",
-            runtime.rest_report()
-        );
-        runtime.drain_inputs().unwrap();
-        runtime.dispatch().unwrap();
-        assert_eq!(
-            (
-                runtime.writer_input_count(),
-                runtime.inflight.len(),
-                persists(runtime)
-            ),
-            (0, 1, 1),
-            "one answer disposed of admits exactly one request; {}",
-            runtime.rest_report()
-        );
-        // The rest goes to the writer as it comes.
+        // The last goes to the writer as it comes; the three are
+        // acknowledged, in their order.
         runtime.writer.threaded_mut().sender = original.clone();
         while let Some(request) = held_persists.pop_front() {
             forward(request);
         }
-        while let Ok(request) = lane.try_recv() {
-            forward(request);
+        collect(&mut held_persists);
+        let mut acks = Vec::new();
+        let deadline = Instant::now() + PATIENCE;
+        while acks.len() < 3 && Instant::now() < deadline {
+            super::external_release::round(runtime, Instant::now());
+            while let Ok(request) = lane.try_recv() {
+                forward(request);
+            }
+            acks.extend(
+                received(&mut client)
+                    .into_iter()
+                    .filter(|(first, _)| *first == 0x40)
+                    .map(|(_, body)| u16::from_be_bytes([body[0], body[1]])),
+            );
+            thread::sleep(Duration::from_millis(1));
         }
-        let mut frames = Vec::new();
-        let (all, end) = super::page_admission::served(runtime, PATIENCE, |_| {
-            super::external_release::arrived(&mut client, &mut frames, 0x40, 3)
-        });
-        assert!(all, "{end:?}; {}", runtime.rest_report());
+        assert_eq!(acks, vec![1, 2, 3], "{}", runtime.rest_report());
     });
 }
