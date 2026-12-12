@@ -3022,8 +3022,7 @@ fn a_deadline_starts_a_resolution_and_arms_the_next_deadline() {
 }
 
 // command.prepared.submit.defer: a submission whose slots are missing
-// is handed back before the command exists. A PUBREL short of them
-// submits nothing: it is recorded (`rule_inbound_qos2_await_pubrel_pubrel_request`).
+// is handed back before the command exists.
 #[test]
 fn rule_command_prepared_submit_defer() {
     handed_back(World::connected, &|_| publish(7), 2);
