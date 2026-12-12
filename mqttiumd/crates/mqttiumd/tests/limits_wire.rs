@@ -53,8 +53,9 @@ struct Broker {
     events: PathBuf,
     extra: Vec<String>,
     keep_dir: bool,
-    /// The records read so far, and the bytes of the file they came from.
-    read: std::sync::Mutex<(usize, Vec<Value>)>,
+    /// The records read so far, the bytes of the file they came from, and
+    /// that file's inode.
+    read: std::sync::Mutex<(usize, Vec<Value>, u64)>,
 }
 
 impl Broker {
@@ -126,7 +127,7 @@ impl Broker {
             events,
             extra,
             keep_dir: false,
-            read: std::sync::Mutex::new((0, Vec::new())),
+            read: std::sync::Mutex::new((0, Vec::new(), 0)),
         }
     }
 
@@ -138,9 +139,25 @@ impl Broker {
 
     /// Parses the records written since the last read.
     fn events_refresh(&self) {
+        use std::os::unix::fs::MetadataExt;
         let mut read = self.read.lock().unwrap();
-        let bytes = std::fs::read(&self.events).unwrap_or_default();
-        if bytes.len() < read.0 {
+        let (bytes, inode) = std::fs::File::open(&self.events)
+            .and_then(|mut file| {
+                let inode = file.metadata()?.ino();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok((bytes, inode))
+            })
+            .unwrap_or_default();
+        // A rotation renames the file and starts a new one: told by the
+        // inode, as the new file may already be longer than the part of
+        // the previous one read (a fill of thousands of sessions writes
+        // the 16 MiB between two reads).
+        // An absent file (between the rename and the creation) reads as
+        // empty with no inode: the next read takes the new file whole.
+        let rotated = bytes.len() < read.0 || (inode != 0 && read.2 != 0 && inode != read.2);
+        read.2 = inode;
+        if rotated {
             // Rotated (16 MiB): the rest of the previous file, then the new.
             let mut previous = self.events.clone().into_os_string();
             previous.push(".previous");
