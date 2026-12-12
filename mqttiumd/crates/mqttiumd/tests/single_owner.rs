@@ -382,7 +382,9 @@ fn quiet_peer_and_timer_under_load(extra: &[&str], name: &str, payload: usize) {
                 let wall = silent_since.elapsed();
                 // Late past the deadline by the broker's own time.
                 let now = waits(&broker);
-                let (from, then) = withheld_at_deadline.take().unwrap_or((wall, waits(&broker)));
+                let (from, then) = withheld_at_deadline
+                    .take()
+                    .unwrap_or((wall, waits(&broker)));
                 let late = (wall - from.min(wall)).saturating_sub(then.withheld_until(&now, pid));
                 silent_closed = Some((wall, from.min(wall) + late));
             }

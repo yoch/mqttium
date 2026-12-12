@@ -205,7 +205,8 @@ fn a_due_will_barrier_refused_by_a_full_lane_waits_for_its_place() {
         let own = |sets: Vec<crate::wake::WakeSet>| -> (Vec<String>, Vec<String>) {
             let (own, other): (Vec<_>, Vec<_>) =
                 sets.into_iter().partition(|set| set.thread == coordinator);
-            let text = |sets: Vec<crate::wake::WakeSet>| sets.iter().map(ToString::to_string).collect();
+            let text =
+                |sets: Vec<crate::wake::WakeSet>| sets.iter().map(ToString::to_string).collect();
             (text(own), text(other))
         };
         let (signalled, other) = own(runtime.wake.take_sets_for_test());
