@@ -820,6 +820,25 @@ impl Reactors {
         })
     }
 
+    /// Whether this pool is the single-owner loop the calling thread owns
+    /// (`install_inline`, `inline_for_test`): a task registered on it runs
+    /// on this thread only, which may then keep the task's queues without
+    /// their mutexes (`owner_queues`). Inside a pass of that loop (`OWNED`
+    /// borrowed) the answer is no: the shared form serves anywhere.
+    pub(crate) fn owned_here(&self) -> bool {
+        let [(shared, None)] = self.threads.as_slice() else {
+            return false;
+        };
+        shared.inline
+            && OWNED.with(|owned| {
+                owned.try_borrow().is_ok_and(|owned| {
+                    owned
+                        .as_ref()
+                        .is_some_and(|owned| Arc::ptr_eq(&owned.shared, shared))
+                })
+            })
+    }
+
     /// Creates the link of a task before the task itself exists, so that
     /// the task's lanes can carry it.
     pub(crate) fn link(&self, wake: Wake) -> Arc<Link> {

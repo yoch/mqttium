@@ -31,6 +31,7 @@ use crate::wake::Wake;
 
 #[cfg(test)]
 mod half_close_tests;
+mod owner_queues;
 pub(crate) mod reactor;
 mod tls;
 
