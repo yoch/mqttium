@@ -11593,8 +11593,6 @@ mod reply_permits;
 mod requested_release_wake;
 #[path = "runtime_tests/scalar_bound.rs"]
 mod scalar_bound;
-#[path = "runtime_tests/closing_record.rs"]
-mod closing_record;
 #[path = "runtime_tests/release_close.rs"]
 mod release_close;
 #[path = "runtime_tests/release_held.rs"]
@@ -11603,8 +11601,6 @@ mod release_held;
 mod release_path;
 #[path = "runtime_tests/release_requested.rs"]
 mod release_requested;
-#[path = "runtime_tests/reply_permits.rs"]
-mod reply_permits;
 #[path = "runtime_tests/scalar_maintenance.rs"]
 mod scalar_maintenance;
 #[path = "runtime_tests/scalar_message_expiry.rs"]
