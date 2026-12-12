@@ -1065,12 +1065,21 @@ fn a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window() {
             until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
             assert_eq!(served_frame(runtime, &mut writer).0, 0x40);
         }
+        // Each frame of the window is emitted once the store has consumed
+        // its delivery, after the PUBACK: the window is waited for, then
+        // the passes go on and the delivery beyond it must not follow.
+        let held_frames = std::cell::Cell::new(0);
+        let count_held = || {
+            held_frames.set(held_frames.get() + held.try_iter().count());
+            held_frames.get()
+        };
+        until(runtime, |_| count_held() >= QOS0_CONSUMED_WINDOW);
         for _ in 0..40 {
             pump(runtime);
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
-            held.try_iter().count(),
+            count_held(),
             QOS0_CONSUMED_WINDOW,
             "one window of frames is held, the next delivery waits"
         );
