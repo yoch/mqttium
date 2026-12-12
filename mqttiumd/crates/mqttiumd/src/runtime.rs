@@ -8649,7 +8649,11 @@ impl Runtime<'_> {
     fn discover_work_at(&mut self, now: Instant) {
         // A read of the Will inventory is asked for only while one is owed
         // (`will_discovery_owed`): an idle broker reads none.
-        if now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
+        // While a CONNECT waits for its Will, the read is asked for as soon
+        // as the owner would start it, whatever answer emptied the
+        // lifecycle (record 0069): not after the throttle.
+        if (now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
+            || self.will_connect_waits())
             && self.will_discovery_startable()
             && self.control_room() != 0
             && !self
