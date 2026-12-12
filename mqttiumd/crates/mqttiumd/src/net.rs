@@ -3540,26 +3540,54 @@ impl From<SyncSender<Write>> for Outbound {
 /// Bounded-cardinality active-peer notification list shared between I/O
 /// reactors and the core thread. Each peer pushes its generation at most once
 /// per `activity: false -> true` transition, turning core polling from
-/// O(total connections) into O(active connections).
-#[derive(Default)]
+/// O(total connections) into O(active connections). The single owner's
+/// (`ReadyQueue::owned`) lives in its slab, without a mutex
+/// (`owner_queues`).
 pub(crate) struct ReadyQueue {
-    has_pending: AtomicBool,
-    queue: Mutex<Vec<u64>>,
+    inner: ReadyInner,
+}
+
+enum ReadyInner {
+    Shared {
+        has_pending: AtomicBool,
+        queue: Mutex<Vec<u64>>,
+    },
+    Owned(owner_queues::Slot),
 }
 
 impl ReadyQueue {
+    /// A list any thread may push to.
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            has_pending: AtomicBool::new(false),
-            queue: Mutex::new(Vec::new()),
+            inner: ReadyInner::Shared {
+                has_pending: AtomicBool::new(false),
+                queue: Mutex::new(Vec::new()),
+            },
+        })
+    }
+
+    /// The list of the single owner, in the calling thread's slab: only
+    /// this thread may push to it or drain it; any other panics. The
+    /// runtime is built before its thread becomes the owner
+    /// (`runtime_on_boot`, then `install_owner`): the owner replaces the
+    /// runtime's list by this one once it owns the loop, before any
+    /// connection is accepted.
+    pub(crate) fn owned() -> Arc<Self> {
+        Arc::new(Self {
+            inner: ReadyInner::Owned(owner_queues::own_ready()),
         })
     }
 
     #[inline]
     fn push(&self, id: u64) {
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.push(id);
-            self.has_pending.store(true, Ordering::Release);
+        match &self.inner {
+            ReadyInner::Shared { has_pending, queue } => {
+                if let Ok(mut queue) = queue.lock() {
+                    queue.push(id);
+                    has_pending.store(true, Ordering::Release);
+                }
+            }
+            ReadyInner::Owned(slot) => owner_queues::with_ready(*slot, |ready| ready.ids.push(id)),
         }
     }
 
@@ -3568,31 +3596,62 @@ impl ReadyQueue {
         if ids.is_empty() {
             return;
         }
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.extend(ids.drain(..));
-            self.has_pending.store(true, Ordering::Release);
-        } else {
-            ids.clear();
+        match &self.inner {
+            ReadyInner::Shared { has_pending, queue } => {
+                if let Ok(mut queue) = queue.lock() {
+                    queue.extend(ids.drain(..));
+                    has_pending.store(true, Ordering::Release);
+                } else {
+                    ids.clear();
+                }
+            }
+            ReadyInner::Owned(slot) => {
+                owner_queues::with_ready(*slot, |ready| ready.ids.extend(ids.drain(..)));
+            }
         }
     }
 
     /// Whether the connection `id` is queued as ready, without taking it.
     #[cfg(test)]
     pub(crate) fn holds(&self, id: u64) -> bool {
-        self.queue.lock().is_ok_and(|queue| queue.contains(&id))
+        match &self.inner {
+            ReadyInner::Shared { queue, .. } => queue.lock().is_ok_and(|queue| queue.contains(&id)),
+            ReadyInner::Owned(slot) => {
+                owner_queues::with_ready(*slot, |ready| ready.ids.contains(&id))
+            }
+        }
     }
 
     pub(crate) fn drain_into(&self, out: &mut Vec<u64>) {
-        if !self.has_pending.load(Ordering::Acquire) {
-            return;
-        }
-        if let Ok(mut queue) = self.queue.lock() {
-            if out.is_empty() {
-                std::mem::swap(&mut *queue, out);
-            } else if !queue.is_empty() {
-                out.append(&mut queue);
+        match &self.inner {
+            ReadyInner::Shared { has_pending, queue } => {
+                if !has_pending.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Ok(mut queue) = queue.lock() {
+                    if out.is_empty() {
+                        std::mem::swap(&mut *queue, out);
+                    } else if !queue.is_empty() {
+                        out.append(&mut queue);
+                    }
+                    has_pending.store(false, Ordering::Release);
+                }
             }
-            self.has_pending.store(false, Ordering::Release);
+            ReadyInner::Owned(slot) => owner_queues::with_ready(*slot, |ready| {
+                if out.is_empty() {
+                    std::mem::swap(&mut ready.ids, out);
+                } else if !ready.ids.is_empty() {
+                    out.append(&mut ready.ids);
+                }
+            }),
+        }
+    }
+}
+
+impl Drop for ReadyQueue {
+    fn drop(&mut self) {
+        if let ReadyInner::Owned(slot) = self.inner {
+            owner_queues::release_ready(slot);
         }
     }
 }

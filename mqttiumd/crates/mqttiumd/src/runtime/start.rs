@@ -1604,6 +1604,10 @@ pub(super) fn run_inner_with(
         let inline = inline || INSTALL_INLINE_FAILS.with(std::cell::Cell::get);
         if inline {
             install_owner(&runtime.wake)?;
+            // The ready list becomes the owner's, without its mutex: no
+            // connection exists yet, and every one accepted from now on
+            // runs its task on this thread (`ReadyQueue::owned`).
+            runtime.ready_peers = net::ReadyQueue::owned();
         }
         events.emit("ready", readiness).map_err(event_failure)?;
         // The sharded mode has no model of its own protocol yet and known
