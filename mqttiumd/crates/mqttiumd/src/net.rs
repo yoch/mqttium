@@ -1062,6 +1062,11 @@ pub(super) struct ConnCore {
     /// the frames taken report their write.
     coordinator_waiter: AtomicBool,
     activity: AtomicBool,
+    /// The queues are in the owner's slab (`owner_queues`): one thread
+    /// reads and writes `activity`, the pending flags, `incoming_borrowed`,
+    /// `published_seq` and `flush_target`, without ordering or
+    /// read-modify-write (`ConnCore::ord`).
+    owned: bool,
     /// A queue's backing array is above `IDLE_QUEUE_CAPACITY`: set by
     /// the producer that grew it, cleared by the shrink that releases it.
     grown: AtomicBool,
@@ -1444,12 +1449,18 @@ impl IncomingBatch {
             while let Some(packet) = remaining.pop_back() {
                 state.incoming.push_front(packet);
             }
-            self.core.in_pending.store(true, Ordering::Release);
+            self.core
+                .in_pending
+                .store(true, self.core.ord(Ordering::Release));
             // Restored packets and their reservation change together under the
             // producer's queue lock. A fully consumed batch needs no lock here.
-            self.core.incoming_borrowed.store(0, Ordering::SeqCst);
+            self.core
+                .incoming_borrowed
+                .store(0, self.core.ord(Ordering::SeqCst));
         } else if self.taken != 0 {
-            self.core.incoming_borrowed.store(0, Ordering::SeqCst);
+            self.core
+                .incoming_borrowed
+                .store(0, self.core.ord(Ordering::SeqCst));
         }
         // Publishing the new room and testing the wake debt must be ordered
         // against the producer registering debt and rechecking room.
@@ -1464,7 +1475,9 @@ impl Drop for IncomingBatch {
     fn drop(&mut self) {
         // An early error ends this coordinator turn and drops its local packets.
         if self.taken != 0 {
-            self.core.incoming_borrowed.store(0, Ordering::SeqCst);
+            self.core
+                .incoming_borrowed
+                .store(0, self.core.ord(Ordering::SeqCst));
             self.core.input_consumed();
         }
     }
@@ -1560,6 +1573,7 @@ impl ConnCore {
             outgoing_waiter: AtomicBool::new(false),
             coordinator_waiter: AtomicBool::new(false),
             activity: AtomicBool::new(initial_activity),
+            owned,
             grown: AtomicBool::new(false),
             in_pending: AtomicBool::new(false),
             input_ended: AtomicBool::new(false),
@@ -1644,12 +1658,45 @@ impl ConnCore {
         }
     }
 
+    /// The order of an access to a flag the queues' users share: `order`
+    /// behind the mutexes; in the owned form none, its one thread orders
+    /// every access (`ConnCore::owned`).
+    #[inline(always)]
+    fn ord(&self, order: Ordering) -> Ordering {
+        if self.owned { Ordering::Relaxed } else { order }
+    }
+
+    /// Raises `activity`; whether this call raised it. The owned form
+    /// loads and stores, the shared one swaps.
+    #[inline]
+    fn raise_activity(&self) -> bool {
+        if self.owned {
+            !self.activity.load(Ordering::Relaxed) && {
+                self.activity.store(true, Ordering::Relaxed);
+                true
+            }
+        } else {
+            !self.activity.load(Ordering::SeqCst) && !self.activity.swap(true, Ordering::SeqCst)
+        }
+    }
+
+    /// Lowers `activity`; whether it was raised.
+    #[inline]
+    fn lower_activity(&self) -> bool {
+        if self.owned {
+            self.activity.load(Ordering::Relaxed) && {
+                self.activity.store(false, Ordering::Relaxed);
+                true
+            }
+        } else {
+            self.activity.load(Ordering::SeqCst) && self.activity.swap(false, Ordering::SeqCst)
+        }
+    }
+
     #[inline]
     #[cfg_attr(test, track_caller)]
     pub(super) fn mark_active(&self) {
-        let push_ready = if !self.activity.load(Ordering::SeqCst)
-            && !self.activity.swap(true, Ordering::SeqCst)
-        {
+        let push_ready = if self.raise_activity() {
             self.ready.as_ref()
         } else {
             None
@@ -1822,23 +1869,24 @@ impl ConnCore {
 
     #[inline]
     pub(super) fn has_pending_incoming(&self) -> bool {
-        self.in_pending.load(Ordering::Acquire)
+        self.in_pending.load(self.ord(Ordering::Acquire))
     }
 
     #[inline]
     pub(super) fn has_pending_written(&self) -> bool {
-        self.written_pending.load(Ordering::Acquire)
+        self.written_pending.load(self.ord(Ordering::Acquire))
     }
 
     #[inline]
     pub(super) fn has_pending_wire_progress(&self) -> bool {
-        self.progress_pending.load(Ordering::Acquire)
+        self.progress_pending.load(self.ord(Ordering::Acquire))
     }
 
     #[inline]
     pub(super) fn incoming_free_slots(&self) -> usize {
-        if !self.in_pending.load(Ordering::Acquire) {
-            return INPUT_SLOTS - usize::from(self.incoming_borrowed.load(Ordering::Acquire));
+        if !self.in_pending.load(self.ord(Ordering::Acquire)) {
+            return INPUT_SLOTS
+                - usize::from(self.incoming_borrowed.load(self.ord(Ordering::Acquire)));
         }
         self.to_core
             .hold()
@@ -1850,7 +1898,7 @@ impl ConnCore {
     fn incoming_room(&self, state: &ToCoreState) -> usize {
         INPUT_SLOTS
             - state.incoming.len()
-            - usize::from(self.incoming_borrowed.load(Ordering::SeqCst))
+            - usize::from(self.incoming_borrowed.load(self.ord(Ordering::SeqCst)))
     }
 
     #[expect(
@@ -1990,7 +2038,8 @@ impl ConnCore {
             )
             .sync(state.section())
         });
-        self.outgoing_pending.store(true, Ordering::Release);
+        self.outgoing_pending
+            .store(true, self.ord(Ordering::Release));
         let mut wake_shard = false;
         if producer == Producer::CoordinatorSuback {
             // Queued under the lock a shard takes before it reads the
@@ -2032,7 +2081,8 @@ impl ConnCore {
         }
         state.enqueue(frame);
         self.note_capacity(state.queue.capacity());
-        self.outgoing_pending.store(true, Ordering::Release);
+        self.outgoing_pending
+            .store(true, self.ord(Ordering::Release));
         drop(state);
         self.changed.notify_all();
         self.link.notify();
@@ -2051,7 +2101,7 @@ impl ConnCore {
         max_frames: usize,
     ) -> Result<(), ()> {
         out.clear();
-        if !self.outgoing_pending.load(Ordering::Acquire) {
+        if !self.outgoing_pending.load(self.ord(Ordering::Acquire)) {
             return Ok(());
         }
         self.pop_outgoing_batch_locked(out, allow_coalesce, max_bytes, max_frames)
@@ -2078,7 +2128,8 @@ impl ConnCore {
             if !state.tx_alive {
                 return Err(());
             }
-            self.outgoing_pending.store(false, Ordering::Release);
+            self.outgoing_pending
+                .store(false, self.ord(Ordering::Release));
             return Ok(());
         };
         let coalesce = allow_coalesce && first.can_coalesce(max_bytes);
@@ -2138,7 +2189,7 @@ impl ConnCore {
         }
         self.outgoing_pending.store(
             !state.queue.is_empty() || !state.tx_alive,
-            Ordering::Release,
+            self.ord(Ordering::Release),
         );
         let wake_shard = state.subacks_owed == 0
             && state.queue.len() < OUTPUT_SLOTS
@@ -2172,7 +2223,7 @@ impl ConnCore {
             if self.incoming_room(&state) > 0 {
                 push_kept(&mut state.incoming, value);
                 self.note_capacity(state.incoming.capacity());
-                self.in_pending.store(true, Ordering::Release);
+                self.in_pending.store(true, self.ord(Ordering::Release));
                 drop(state);
                 #[cfg(test)]
                 self.changed.notify_one();
@@ -2333,7 +2384,7 @@ impl ConnCore {
                 }
                 self.note_capacity(state.incoming.capacity());
                 reactor::note_read(take);
-                self.in_pending.store(true, Ordering::Release);
+                self.in_pending.store(true, self.ord(Ordering::Release));
                 drop(state);
                 #[cfg(test)]
                 self.changed.notify_one();
@@ -2384,8 +2435,8 @@ impl ConnCore {
         if target == 0 {
             return (0, 0);
         }
-        self.flush_target.store(target, Ordering::SeqCst);
-        (target, self.published_seq.load(Ordering::SeqCst))
+        self.flush_target.store(target, self.ord(Ordering::SeqCst));
+        (target, self.published_seq.load(self.ord(Ordering::SeqCst)))
     }
 
     /// A test's schedule (`Connection::write_before_arm`): the task writes
@@ -2401,7 +2452,7 @@ impl ConnCore {
         loop {
             let output = self.outgoing.hold();
             let admitted = output.lock().map_or(0, |state| state.admitted);
-            let published = self.published_seq.load(Ordering::SeqCst);
+            let published = self.published_seq.load(self.ord(Ordering::SeqCst));
             if published >= admitted {
                 return;
             }
@@ -2421,8 +2472,8 @@ impl ConnCore {
     /// wakes the core.
     #[inline]
     pub(super) fn advance_published_seq(&self, seq: u64) {
-        self.published_seq.store(seq, Ordering::SeqCst);
-        let target = self.flush_target.load(Ordering::SeqCst);
+        self.published_seq.store(seq, self.ord(Ordering::SeqCst));
+        let target = self.flush_target.load(self.ord(Ordering::SeqCst));
         if target != 0 && seq >= target {
             #[cfg(test)]
             self.changed.notify_one();
@@ -2518,7 +2569,7 @@ impl ConnCore {
             state.incoming.extend(st.held.drain(..take));
             let pushed = take != 0;
             if pushed {
-                self.in_pending.store(true, Ordering::Release);
+                self.in_pending.store(true, self.ord(Ordering::Release));
                 reactor::note_read(take);
             }
             drop(state);
@@ -2679,10 +2730,12 @@ impl ConnCore {
                 .sync(state.section())
             });
             if pushed_written {
-                self.written_pending.store(true, Ordering::Release);
+                self.written_pending
+                    .store(true, self.ord(Ordering::Release));
             }
             if pushed_progress {
-                self.progress_pending.store(true, Ordering::Release);
+                self.progress_pending
+                    .store(true, self.ord(Ordering::Release));
             }
             drop(state);
             if pushed_written || pushed_progress {
@@ -2720,7 +2773,7 @@ impl ConnCore {
         limit: usize,
         borrow: bool,
     ) -> DrainStatus {
-        if !self.in_pending.load(Ordering::Acquire) {
+        if !self.in_pending.load(self.ord(Ordering::Acquire)) {
             return DrainStatus::Empty;
         }
         let lanes = self.to_core.hold();
@@ -2760,11 +2813,12 @@ impl ConnCore {
             debug_assert_eq!(self.incoming_borrowed.load(Ordering::Relaxed), 0);
             self.incoming_borrowed.store(
                 u8::try_from(taken).expect("bounded input batch"),
-                Ordering::Release,
+                self.ord(Ordering::Release),
             );
         }
         let more = !state.incoming.is_empty();
-        self.in_pending.store(more || !tx_alive, Ordering::Release);
+        self.in_pending
+            .store(more || !tx_alive, self.ord(Ordering::Release));
         drop(state);
         if taken > 0 {
             if !borrow {
@@ -2789,7 +2843,7 @@ impl ConnCore {
     }
 
     pub(super) fn drain_written(&self, out: &mut Vec<Written>, limit: usize) -> DrainStatus {
-        if !self.written_pending.load(Ordering::Acquire) {
+        if !self.written_pending.load(self.ord(Ordering::Acquire)) {
             return DrainStatus::Empty;
         }
         let lanes = self.to_core.hold();
@@ -2876,7 +2930,7 @@ impl ConnCore {
     }
 
     pub(super) fn drain_wire_progress(&self, out: &mut Vec<WireProgress>, limit: usize) {
-        if !self.progress_pending.load(Ordering::Acquire) {
+        if !self.progress_pending.load(self.ord(Ordering::Acquire)) {
             return;
         }
         let lanes = self.to_core.hold();
@@ -2935,9 +2989,9 @@ impl ConnCore {
         let mut released = 0;
         let mut left = false;
         let lanes = self.to_core.hold();
-        if !self.in_pending.load(Ordering::Acquire)
-            && !self.written_pending.load(Ordering::Acquire)
-            && !self.progress_pending.load(Ordering::Acquire)
+        if !self.in_pending.load(self.ord(Ordering::Acquire))
+            && !self.written_pending.load(self.ord(Ordering::Acquire))
+            && !self.progress_pending.load(self.ord(Ordering::Acquire))
             && let Ok(mut state) = lanes.try_lock()
         {
             if above(&state.incoming) {
@@ -3002,10 +3056,10 @@ impl ConnCore {
             return Ok(item);
         }
         if state.alive & ALIVE_IN_TX == 0 {
-            self.in_pending.store(true, Ordering::Release);
+            self.in_pending.store(true, self.ord(Ordering::Release));
             Err(TryRecvError::Disconnected)
         } else {
-            self.in_pending.store(false, Ordering::Release);
+            self.in_pending.store(false, self.ord(Ordering::Release));
             Err(TryRecvError::Empty)
         }
     }
@@ -3027,10 +3081,12 @@ impl ConnCore {
             return Ok(item);
         }
         if state.alive & ALIVE_WRITTEN_TX == 0 {
-            self.written_pending.store(true, Ordering::Release);
+            self.written_pending
+                .store(true, self.ord(Ordering::Release));
             Err(TryRecvError::Disconnected)
         } else {
-            self.written_pending.store(false, Ordering::Release);
+            self.written_pending
+                .store(false, self.ord(Ordering::Release));
             Err(TryRecvError::Empty)
         }
     }
@@ -3058,10 +3114,12 @@ impl ConnCore {
             return Ok(item);
         }
         if state.alive & ALIVE_PROG_TX == 0 {
-            self.progress_pending.store(true, Ordering::Release);
+            self.progress_pending
+                .store(true, self.ord(Ordering::Release));
             Err(TryRecvError::Disconnected)
         } else {
-            self.progress_pending.store(false, Ordering::Release);
+            self.progress_pending
+                .store(false, self.ord(Ordering::Release));
             Err(TryRecvError::Empty)
         }
     }
@@ -3085,10 +3143,10 @@ impl ConnCore {
                 return Ok(item);
             }
             if state.alive & ALIVE_IN_TX == 0 {
-                self.in_pending.store(true, Ordering::Release);
+                self.in_pending.store(true, self.ord(Ordering::Release));
                 return Err(RecvTimeoutError::Disconnected);
             }
-            self.in_pending.store(false, Ordering::Release);
+            self.in_pending.store(false, self.ord(Ordering::Release));
             let remaining =
                 deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
             if remaining.is_zero() {
@@ -3120,10 +3178,12 @@ impl ConnCore {
                 return Ok(item);
             }
             if state.alive & ALIVE_WRITTEN_TX == 0 {
-                self.written_pending.store(true, Ordering::Release);
+                self.written_pending
+                    .store(true, self.ord(Ordering::Release));
                 return Err(RecvTimeoutError::Disconnected);
             }
-            self.written_pending.store(false, Ordering::Release);
+            self.written_pending
+                .store(false, self.ord(Ordering::Release));
             let remaining =
                 deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
             if remaining.is_zero() {
@@ -3161,10 +3221,12 @@ impl ConnCore {
                 return Ok(item);
             }
             if state.alive & ALIVE_PROG_TX == 0 {
-                self.progress_pending.store(true, Ordering::Release);
+                self.progress_pending
+                    .store(true, self.ord(Ordering::Release));
                 return Err(RecvTimeoutError::Disconnected);
             }
-            self.progress_pending.store(false, Ordering::Release);
+            self.progress_pending
+                .store(false, self.ord(Ordering::Release));
             let remaining =
                 deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
             if remaining.is_zero() {
@@ -3325,9 +3387,11 @@ impl ConnCore {
                 state.incoming.push_back(Incoming::Closed { code });
             }
             state.alive &= !(ALIVE_IN_TX | ALIVE_WRITTEN_TX | ALIVE_PROG_TX);
-            self.in_pending.store(true, Ordering::Release);
-            self.written_pending.store(true, Ordering::Release);
-            self.progress_pending.store(true, Ordering::Release);
+            self.in_pending.store(true, self.ord(Ordering::Release));
+            self.written_pending
+                .store(true, self.ord(Ordering::Release));
+            self.progress_pending
+                .store(true, self.ord(Ordering::Release));
             #[cfg(feature = "model-trace")]
             self.trace_family("takeover", self.role(), || {
                 let receipts: Vec<&serde_json::Value> = published
@@ -3499,7 +3563,8 @@ impl Drop for Outbound {
         if let OutboundTx::Shared(core) = &self.sender {
             if let Ok(mut out) = core.outgoing.hold().lock() {
                 out.tx_alive = false;
-                core.outgoing_pending.store(true, Ordering::Release);
+                core.outgoing_pending
+                    .store(true, core.ord(Ordering::Release));
             }
             core.changed.notify_all();
             core.link.notify();
@@ -3794,7 +3859,9 @@ impl WirePause {
     pub fn hold_output(&self, hold: bool) {
         self.0.outgoing.hold().lock().unwrap().held = hold.then(HeldOutput::default);
         if !hold {
-            self.0.outgoing_pending.store(true, Ordering::Release);
+            self.0
+                .outgoing_pending
+                .store(true, self.0.ord(Ordering::Release));
         }
         self.0.link.notify();
     }
@@ -4173,7 +4240,9 @@ impl Connection {
             .unwrap()
             .written
             .push_back(written);
-        self.core.written_pending.store(true, Ordering::Release);
+        self.core
+            .written_pending
+            .store(true, self.core.ord(Ordering::Release));
         self.core.mark_active();
     }
 
@@ -4223,8 +4292,7 @@ impl Connection {
     /// the last check.
     #[inline]
     pub fn take_activity(&self) -> bool {
-        let active = self.core.activity.load(Ordering::SeqCst)
-            && self.core.activity.swap(false, Ordering::SeqCst);
+        let active = self.core.lower_activity();
         active || self.has_pending()
     }
 
@@ -4342,7 +4410,10 @@ impl Connection {
     /// receipt is in its owner's lane (the watermark).
     #[inline]
     pub fn flush_complete(&self, target: u64) -> bool {
-        self.core.published_seq.load(Ordering::Acquire) >= target
+        self.core
+            .published_seq
+            .load(self.core.ord(Ordering::Acquire))
+            >= target
     }
 
     /// Records a SUBSCRIBE read on this connection: frames of a delivery
@@ -4480,8 +4551,7 @@ impl Connection {
     /// (for example due to ordinary-input backpressure).
     #[inline]
     pub fn mark_activity(&self) {
-        if !self.core.activity.load(Ordering::SeqCst)
-            && !self.core.activity.swap(true, Ordering::SeqCst)
+        if self.core.raise_activity()
             && let Some((ready, id)) = &self.core.ready
         {
             ready.push(*id);
@@ -4494,7 +4564,9 @@ impl Connection {
     pub fn hold_output(&self, hold: bool) {
         self.core.outgoing.hold().lock().unwrap().held = hold.then(HeldOutput::default);
         if !hold {
-            self.core.outgoing_pending.store(true, Ordering::Release);
+            self.core
+                .outgoing_pending
+                .store(true, self.core.ord(Ordering::Release));
         }
         self.core.link.notify();
     }
@@ -4705,7 +4777,9 @@ impl Drop for Connection {
             }
             if let Ok(mut out) = self.core.outgoing.hold().lock() {
                 out.tx_alive = false;
-                self.core.outgoing_pending.store(true, Ordering::Release);
+                self.core
+                    .outgoing_pending
+                    .store(true, self.core.ord(Ordering::Release));
             }
             self.core.link.notify();
         }
@@ -6386,7 +6460,10 @@ impl Driven for Task {
             && self.active.is_none()
             && self.stalled.is_none()
             && self.parser.is_idle()
-            && !self.core.outgoing_pending.load(Ordering::Acquire);
+            && !self
+                .core
+                .outgoing_pending
+                .load(self.core.ord(Ordering::Acquire));
         Ok(Turn {
             progress,
             deadline: self.deadline(input_held),
