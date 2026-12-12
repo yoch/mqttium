@@ -1507,7 +1507,7 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .and_then(Weak::upgrade)
-                .is_some_and(|other| !other.outgoing.lock().unwrap().queue.is_empty())
+                .is_some_and(|other| !other.outgoing.hold().lock().unwrap().queue.is_empty())
             {
                 self.while_waiting.fetch_add(1, Ordering::SeqCst);
             }
@@ -1532,7 +1532,7 @@ mod tests {
             *self.waiting.lock().unwrap() = Some(Arc::downgrade(&other.core));
             other.try_send_outgoing(pingresp()).unwrap();
             within("the other transport's frame was never taken", || {
-                other.core.outgoing.lock().unwrap().queue.is_empty()
+                other.core.outgoing.hold().lock().unwrap().queue.is_empty()
             });
             *self.waiting.lock().unwrap() = None;
             self.while_waiting.load(Ordering::SeqCst)
@@ -3251,7 +3251,7 @@ mod tests {
         // The first read takes the PINGREQ record alone, without being
         // short: the same turn reads the forged record next.
         connection.script_reads(&[super::ScriptedRead::AtMost(record(2))]);
-        connection.core.to_core.lock().unwrap().alive &= !super::ALIVE_IN_RX;
+        connection.core.to_core.hold().lock().unwrap().alive &= !super::ALIVE_IN_RX;
         let (release, _other) = hold_reactor(&pool);
         client.sock.write_all(&bytes).unwrap();
         release.send(()).unwrap();

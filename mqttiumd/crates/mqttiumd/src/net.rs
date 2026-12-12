@@ -35,6 +35,7 @@ mod owner_queues;
 pub(crate) mod reactor;
 mod tls;
 
+use owner_queues::Queue;
 use reactor::{Driven, Link, Reactors, Turn};
 
 pub const INPUT_SLOTS: usize = 32;
@@ -1077,8 +1078,12 @@ pub(super) struct ConnCore {
     /// Boxed: a connection without shards pays a pointer, not the route.
     shard_route: OnceLock<Box<ShardIoRoute>>,
     pub(super) principal: Option<Box<OnceLock<Principal>>>,
-    to_core: Mutex<ToCoreState>,
-    outgoing: Mutex<OutgoingState>,
+    /// The lanes towards the core and the output queue: in this thread's
+    /// slab when the connection's task runs in the loop of the thread that
+    /// built it (the single-owner mode), else behind a mutex
+    /// (`owner_queues`).
+    to_core: Queue<ToCoreState>,
+    outgoing: Queue<OutgoingState>,
     #[cfg(test)]
     changed: Condvar,
     #[cfg(test)]
@@ -1393,6 +1398,16 @@ impl ConnCore {
     }
 }
 
+/// A connection's queues in its owner's slab are freed with it, and only
+/// then: a slot outlives every reader of the connection.
+impl Drop for ConnCore {
+    fn drop(&mut self) {
+        if let Some(slot) = self.to_core.owned() {
+            owner_queues::release_conn(slot);
+        }
+    }
+}
+
 /// One scripted socket `recv` (`ConnCore::scripted_reads`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
@@ -1424,7 +1439,8 @@ impl IncomingBatch {
     pub(super) fn finish(&mut self, remaining: &mut VecDeque<Incoming>) {
         let restored = remaining.len();
         if restored != 0 {
-            let mut state = self.core.to_core.lock().expect("input queue lock");
+            let lanes = self.core.to_core.hold();
+            let mut state = lanes.lock().expect("input queue lock");
             while let Some(packet) = remaining.pop_back() {
                 state.incoming.push_front(packet);
             }
@@ -1493,8 +1509,43 @@ impl ConnCore {
         wake: Wake,
         ready: Option<(Arc<ReadyQueue>, u64)>,
         is_tls: bool,
+        owned: bool,
     ) -> Arc<Self> {
         let initial_activity = ready.is_none();
+        let to_core = ToCoreState {
+            incoming: VecDeque::new(),
+            written: VecDeque::new(),
+            wire_progress: None,
+            terminal: None,
+            alive: ALIVE_ALL,
+            incoming_seen: 0,
+            written_seen: 0,
+            #[cfg(test)]
+            written_published: 0,
+            #[cfg(feature = "model-trace")]
+            sections: 0,
+        };
+        let outgoing = OutgoingState {
+            #[cfg(test)]
+            held: None,
+            queue: VecDeque::new(),
+            admitted: 0,
+            tx_alive: true,
+            accepting_frames: true,
+            sent_seen: 0,
+            subacks_owed: 0,
+            #[cfg(feature = "model-trace")]
+            sections: 0,
+        };
+        let (to_core, outgoing) = if owned {
+            let slot = owner_queues::own_conn(to_core, outgoing);
+            (Queue::Owned(slot), Queue::Owned(slot))
+        } else {
+            (
+                Queue::Shared(Mutex::new(to_core)),
+                Queue::Shared(Mutex::new(outgoing)),
+            )
+        };
         Arc::new(Self {
             stream,
             send_buffer,
@@ -1519,31 +1570,8 @@ impl ConnCore {
             shard_route_active: AtomicBool::new(false),
             shard_route: OnceLock::new(),
             principal: is_tls.then(|| Box::new(OnceLock::new())),
-            to_core: Mutex::new(ToCoreState {
-                incoming: VecDeque::new(),
-                written: VecDeque::new(),
-                wire_progress: None,
-                terminal: None,
-                alive: ALIVE_ALL,
-                incoming_seen: 0,
-                written_seen: 0,
-                #[cfg(test)]
-                written_published: 0,
-                #[cfg(feature = "model-trace")]
-                sections: 0,
-            }),
-            outgoing: Mutex::new(OutgoingState {
-                #[cfg(test)]
-                held: None,
-                queue: VecDeque::new(),
-                admitted: 0,
-                tx_alive: true,
-                accepting_frames: true,
-                sent_seen: 0,
-                subacks_owed: 0,
-                #[cfg(feature = "model-trace")]
-                sections: 0,
-            }),
+            to_core,
+            outgoing,
             #[cfg(test)]
             changed: Condvar::new(),
             #[cfg(test)]
@@ -1673,7 +1701,7 @@ impl ConnCore {
     /// With `model-trace`, `record_traced`.
     #[cfg(not(feature = "model-trace"))]
     fn record(&self, code: &'static str) {
-        if let Ok(mut state) = self.to_core.lock() {
+        if let Ok(mut state) = self.to_core.hold().lock() {
             state.terminal.get_or_insert_with(|| Terminal {
                 code,
                 observed_ns: crate::events::monotonic_ns(),
@@ -1686,7 +1714,7 @@ impl ConnCore {
     /// call installed the terminal reason and that lock's section counter.
     #[cfg(feature = "model-trace")]
     fn record_traced(&self, code: &'static str, trace: impl FnOnce(bool, &mut u64)) {
-        if let Ok(mut state) = self.to_core.lock() {
+        if let Ok(mut state) = self.to_core.hold().lock() {
             let inserted = state.terminal.is_none();
             state.terminal.get_or_insert_with(|| Terminal {
                 code,
@@ -1812,7 +1840,10 @@ impl ConnCore {
         if !self.in_pending.load(Ordering::Acquire) {
             return INPUT_SLOTS - usize::from(self.incoming_borrowed.load(Ordering::Acquire));
         }
-        self.to_core.lock().map_or(0, |s| self.incoming_room(&s))
+        self.to_core
+            .hold()
+            .lock()
+            .map_or(0, |s| self.incoming_room(&s))
     }
 
     #[inline]
@@ -1833,7 +1864,7 @@ impl ConnCore {
     /// Records a SUBSCRIBE read by the coordinator, whose SUBACK frames of
     /// a delivery shard will wait for.
     pub(super) fn owe_suback(&self) {
-        if let Ok(mut state) = self.outgoing.lock() {
+        if let Ok(mut state) = self.outgoing.hold().lock() {
             state.subacks_owed = state.subacks_owed.saturating_add(1);
         }
     }
@@ -1845,7 +1876,8 @@ impl ConnCore {
     fn try_send(&self, frame: Write, producer: Producer) -> Result<(), TrySendError<Write>> {
         #[cfg(test)]
         let frame = misplace_qos1_publish(lose_qos1_publish(frame));
-        let mut state = match self.outgoing.lock() {
+        let output = self.outgoing.hold();
+        let mut state = match output.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(TrySendError::Disconnected(frame)),
         };
@@ -1984,12 +2016,13 @@ impl ConnCore {
 
     #[cfg(test)]
     fn send_outgoing(&self, frame: Write) -> Result<(), SendError<Write>> {
-        let mut state = match self.outgoing.lock() {
+        let output = self.outgoing.hold();
+        let mut state = match output.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(SendError(frame)),
         };
         while state.accepting_frames && state.queue.len() >= OUTPUT_SLOTS {
-            state = match self.changed.wait(state) {
+            state = match output.wait_timeout(&self.changed, state, Duration::from_secs(1)) {
                 Ok(guard) => guard,
                 Err(_) => return Err(SendError(frame)),
             };
@@ -2032,7 +2065,8 @@ impl ConnCore {
         max_bytes: usize,
         max_frames: usize,
     ) -> Result<(), ()> {
-        let mut state = match self.outgoing.lock() {
+        let output = self.outgoing.hold();
+        let mut state = match output.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(()),
         };
@@ -2130,7 +2164,8 @@ impl ConnCore {
         value: Incoming,
     ) -> Result<Option<Incoming>, &'static str> {
         for attempt in 0..2 {
-            let mut state = self.to_core.lock().map_err(|_| "input_consumer_closed")?;
+            let lanes = self.to_core.hold();
+            let mut state = lanes.lock().map_err(|_| "input_consumer_closed")?;
             if state.alive & ALIVE_IN_RX == 0 {
                 return Err("input_consumer_closed");
             }
@@ -2269,7 +2304,8 @@ impl ConnCore {
         }
         let mut cursor = 0usize;
         for attempt in 0..2 {
-            let mut state = self.to_core.lock().map_err(|_| "input_consumer_closed")?;
+            let lanes = self.to_core.hold();
+            let mut state = lanes.lock().map_err(|_| "input_consumer_closed")?;
             if state.alive & ALIVE_IN_RX == 0 {
                 return Err("input_consumer_closed");
             }
@@ -2334,7 +2370,8 @@ impl ConnCore {
     pub(super) fn arm_flush(&self) -> (u64, u64) {
         #[cfg(test)]
         self.await_written_before_arm();
-        let target = match self.outgoing.lock() {
+        let output = self.outgoing.hold();
+        let target = match output.lock() {
             Ok(state) => {
                 self.mark_closing();
                 state.admitted
@@ -2362,7 +2399,8 @@ impl ConnCore {
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let admitted = self.outgoing.lock().map_or(0, |state| state.admitted);
+            let output = self.outgoing.hold();
+            let admitted = output.lock().map_or(0, |state| state.admitted);
             let published = self.published_seq.load(Ordering::SeqCst);
             if published >= admitted {
                 return;
@@ -2460,7 +2498,10 @@ impl ConnCore {
     /// Whether the outgoing lane holds no frame. A poisoned lane holds
     /// frames nobody can account for: not empty.
     pub(super) fn outgoing_is_empty(&self) -> bool {
-        self.outgoing.lock().is_ok_and(|out| out.queue.is_empty())
+        self.outgoing
+            .hold()
+            .lock()
+            .is_ok_and(|out| out.queue.is_empty())
     }
 
     pub(super) fn flush_held_incoming(&self, st: &mut StalledState) -> Result<bool, &'static str> {
@@ -2468,7 +2509,8 @@ impl ConnCore {
             return Ok(true);
         }
         for attempt in 0..2 {
-            let mut state = self.to_core.lock().map_err(|_| "input_consumer_closed")?;
+            let lanes = self.to_core.hold();
+            let mut state = lanes.lock().map_err(|_| "input_consumer_closed")?;
             if state.alive & ALIVE_IN_RX == 0 {
                 return Err("input_consumer_closed");
             }
@@ -2544,7 +2586,8 @@ impl ConnCore {
         let mut moved = false;
         let mut full_code: Option<&'static str> = None;
         for attempt in 0..2 {
-            let mut state = match self.to_core.lock() {
+            let lanes = self.to_core.hold();
+            let mut state = match lanes.lock() {
                 Ok(guard) => guard,
                 Err(_) => return Err("write_result_queue_full"),
             };
@@ -2680,7 +2723,8 @@ impl ConnCore {
         if !self.in_pending.load(Ordering::Acquire) {
             return DrainStatus::Empty;
         }
-        let mut state = match self.to_core.lock() {
+        let lanes = self.to_core.hold();
+        let mut state = match lanes.lock() {
             Ok(guard) => guard,
             Err(_) => return DrainStatus::Disconnected,
         };
@@ -2748,7 +2792,8 @@ impl ConnCore {
         if !self.written_pending.load(Ordering::Acquire) {
             return DrainStatus::Empty;
         }
-        let mut state = match self.to_core.lock() {
+        let lanes = self.to_core.hold();
+        let mut state = match lanes.lock() {
             Ok(guard) => guard,
             Err(_) => return DrainStatus::Disconnected,
         };
@@ -2834,7 +2879,8 @@ impl ConnCore {
         if !self.progress_pending.load(Ordering::Acquire) {
             return;
         }
-        let mut state = match self.to_core.lock() {
+        let lanes = self.to_core.hold();
+        let mut state = match lanes.lock() {
             Ok(guard) => guard,
             Err(_) => return,
         };
@@ -2888,10 +2934,11 @@ impl ConnCore {
         self.grown.store(false, Ordering::Release);
         let mut released = 0;
         let mut left = false;
+        let lanes = self.to_core.hold();
         if !self.in_pending.load(Ordering::Acquire)
             && !self.written_pending.load(Ordering::Acquire)
             && !self.progress_pending.load(Ordering::Acquire)
-            && let Ok(mut state) = self.to_core.try_lock()
+            && let Ok(mut state) = lanes.try_lock()
         {
             if above(&state.incoming) {
                 if state.incoming.is_empty() {
@@ -2920,7 +2967,7 @@ impl ConnCore {
         } else {
             left = true;
         }
-        match self.outgoing.try_lock() {
+        match self.outgoing.hold().try_lock() {
             Ok(mut out) if above(&out.queue) => {
                 if out.queue.is_empty() {
                     released += bytes(&out.queue);
@@ -2940,7 +2987,8 @@ impl ConnCore {
 
     #[cfg(test)]
     fn try_recv_incoming_one(&self) -> Result<Incoming, TryRecvError> {
-        let mut state = match self.to_core.lock() {
+        let lanes = self.to_core.hold();
+        let mut state = match lanes.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(TryRecvError::Disconnected),
         };
@@ -2964,7 +3012,8 @@ impl ConnCore {
 
     #[cfg(test)]
     fn try_recv_written_one(&self) -> Result<Written, TryRecvError> {
-        let mut state = match self.to_core.lock() {
+        let lanes = self.to_core.hold();
+        let mut state = match lanes.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(TryRecvError::Disconnected),
         };
@@ -2988,7 +3037,8 @@ impl ConnCore {
 
     #[cfg(test)]
     fn try_recv_progress_one(&self) -> Result<WireProgress, TryRecvError> {
-        let mut state = match self.to_core.lock() {
+        let lanes = self.to_core.hold();
+        let mut state = match lanes.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(TryRecvError::Disconnected),
         };
@@ -3019,7 +3069,8 @@ impl ConnCore {
     #[cfg(test)]
     fn recv_timeout_incoming(&self, timeout: Duration) -> Result<Incoming, RecvTimeoutError> {
         let deadline = Instant::now().checked_add(timeout);
-        let mut state = match self.to_core.lock() {
+        let lanes = self.to_core.hold();
+        let mut state = match lanes.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(RecvTimeoutError::Disconnected),
         };
@@ -3043,8 +3094,8 @@ impl ConnCore {
             if remaining.is_zero() {
                 return Err(RecvTimeoutError::Timeout);
             }
-            state = match self.changed.wait_timeout(state, remaining) {
-                Ok((guard, _)) => guard,
+            state = match lanes.wait_timeout(&self.changed, state, remaining) {
+                Ok(guard) => guard,
                 Err(_) => return Err(RecvTimeoutError::Disconnected),
             };
         }
@@ -3053,7 +3104,8 @@ impl ConnCore {
     #[cfg(test)]
     fn recv_timeout_written(&self, timeout: Duration) -> Result<Written, RecvTimeoutError> {
         let deadline = Instant::now().checked_add(timeout);
-        let mut state = match self.to_core.lock() {
+        let lanes = self.to_core.hold();
+        let mut state = match lanes.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(RecvTimeoutError::Disconnected),
         };
@@ -3077,8 +3129,8 @@ impl ConnCore {
             if remaining.is_zero() {
                 return Err(RecvTimeoutError::Timeout);
             }
-            state = match self.changed.wait_timeout(state, remaining) {
-                Ok((guard, _)) => guard,
+            state = match lanes.wait_timeout(&self.changed, state, remaining) {
+                Ok(guard) => guard,
                 Err(_) => return Err(RecvTimeoutError::Disconnected),
             };
         }
@@ -3087,7 +3139,8 @@ impl ConnCore {
     #[cfg(test)]
     fn recv_timeout_progress(&self, timeout: Duration) -> Result<WireProgress, RecvTimeoutError> {
         let deadline = Instant::now().checked_add(timeout);
-        let mut state = match self.to_core.lock() {
+        let lanes = self.to_core.hold();
+        let mut state = match lanes.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(RecvTimeoutError::Disconnected),
         };
@@ -3117,8 +3170,8 @@ impl ConnCore {
             if remaining.is_zero() {
                 return Err(RecvTimeoutError::Timeout);
             }
-            state = match self.changed.wait_timeout(state, remaining) {
-                Ok((guard, _)) => guard,
+            state = match lanes.wait_timeout(&self.changed, state, remaining) {
+                Ok(guard) => guard,
                 Err(_) => return Err(RecvTimeoutError::Disconnected),
             };
         }
@@ -3156,7 +3209,8 @@ impl ConnCore {
         code: &'static str,
         active: impl IntoIterator<Item = Option<(EffectId, ConnectionKey)>>,
     ) {
-        let queued: Vec<Option<(EffectId, ConnectionKey)>> = match self.outgoing.lock() {
+        let output = self.outgoing.hold();
+        let queued: Vec<Option<(EffectId, ConnectionKey)>> = match output.lock() {
             Ok(mut out) => {
                 out.accepting_frames = false;
                 let queued: Vec<_> = out.queue.drain(..).map(|f| f.correlation).collect();
@@ -3232,7 +3286,7 @@ impl ConnCore {
                 self.trace_family("detach", "io", || record);
             }
         }
-        if let Ok(mut state) = self.to_core.lock() {
+        if let Ok(mut state) = self.to_core.hold().lock() {
             #[cfg(feature = "model-trace")]
             let mut published: Vec<serde_json::Value> = Vec::new();
             #[cfg(feature = "model-trace")]
@@ -3327,7 +3381,7 @@ enum InboundRx<T> {
 impl<T> Drop for Inbound<T> {
     fn drop(&mut self) {
         if let InboundRx::Shared(core, kind) = &self.receiver {
-            if let Ok(mut state) = core.to_core.lock() {
+            if let Ok(mut state) = core.to_core.hold().lock() {
                 let bit = match kind {
                     LaneKind::Incoming => ALIVE_IN_RX,
                     LaneKind::Written => ALIVE_WRITTEN_RX,
@@ -3443,7 +3497,7 @@ enum OutboundTx {
 impl Drop for Outbound {
     fn drop(&mut self) {
         if let OutboundTx::Shared(core) = &self.sender {
-            if let Ok(mut out) = core.outgoing.lock() {
+            if let Ok(mut out) = core.outgoing.hold().lock() {
                 out.tx_alive = false;
                 core.outgoing_pending.store(true, Ordering::Release);
             }
@@ -3679,7 +3733,7 @@ impl WirePause {
     /// Holds the transport's output, or lets it go
     /// (`Connection::hold_output`).
     pub fn hold_output(&self, hold: bool) {
-        self.0.outgoing.lock().unwrap().held = hold.then(HeldOutput::default);
+        self.0.outgoing.hold().lock().unwrap().held = hold.then(HeldOutput::default);
         if !hold {
             self.0.outgoing_pending.store(true, Ordering::Release);
         }
@@ -3694,7 +3748,8 @@ impl WirePause {
         let (held, is_held) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
-            let _guard = core.to_core.lock().unwrap();
+            let lanes = core.to_core.hold();
+            let _guard = lanes.lock().unwrap();
             held.send(()).unwrap();
             let _ = released.recv();
         });
@@ -3788,7 +3843,8 @@ fn open_on(
     let socket = socket2::SockRef::from(&stream);
     let send_buffer = u32::try_from(socket.send_buffer_size()?).unwrap_or(u32::MAX);
     let link = pool.link(wake.clone());
-    let core = ConnCore::new(stream, send_buffer, link, wake, ready, is_tls);
+    let owned = pool.owned_here();
+    let core = ConnCore::new(stream, send_buffer, link, wake, ready, is_tls, owned);
     let connection = Connection {
         #[cfg(test)]
         incoming: Inbound {
@@ -3943,14 +3999,15 @@ impl Connection {
     /// frame queued and none taken by the reactor.
     #[cfg(test)]
     pub(crate) fn outgoing_untouched(&self) -> bool {
-        let outgoing = self.core.outgoing.lock().unwrap();
+        let output = self.core.outgoing.hold();
+        let outgoing = output.lock().unwrap();
         outgoing.queue.is_empty() && outgoing.sent_seen == 0
     }
 
     /// Packets the transport has queued for the coordinator.
     #[cfg(test)]
     pub(crate) fn queued_incoming(&self) -> usize {
-        self.core.to_core.lock().unwrap().incoming.len()
+        self.core.to_core.hold().lock().unwrap().incoming.len()
     }
 
     /// What the transport has queued for the coordinator, read under one
@@ -3964,7 +4021,8 @@ impl Connection {
     /// absent beside that end.
     #[cfg(test)]
     pub(crate) fn queued_for_core(&self) -> (Vec<u8>, Vec<usize>, bool) {
-        let state = self.core.to_core.lock().unwrap();
+        let lanes = self.core.to_core.hold();
+        let state = lanes.lock().unwrap();
         let packets = state
             .incoming
             .iter()
@@ -4016,13 +4074,15 @@ impl Connection {
                 return Ok(());
             }
             if self.core.link.rests() {
-                let outgoing = self.core.outgoing.lock().unwrap();
+                let output = self.core.outgoing.hold();
+                let outgoing = output.lock().unwrap();
                 if outgoing.queue.is_empty() || outgoing.held.is_some() {
                     return Ok(());
                 }
             }
             if started.elapsed() > patience {
-                let queued = self.core.outgoing.lock().unwrap().queue.len();
+                let output = self.core.outgoing.hold();
+                let queued = output.lock().unwrap().queue.len();
                 return Err(format!(
                     "the transport did not rest within {patience:?} ({queued} frames queued)"
                 ));
@@ -4047,7 +4107,13 @@ impl Connection {
     /// marked ready and the coordinator signalled.
     #[cfg(test)]
     pub(crate) fn publish_written_for_test(&self, written: Written) {
-        self.core.to_core.lock().unwrap().written.push_back(written);
+        self.core
+            .to_core
+            .hold()
+            .lock()
+            .unwrap()
+            .written
+            .push_back(written);
         self.core.written_pending.store(true, Ordering::Release);
         self.core.mark_active();
     }
@@ -4114,8 +4180,10 @@ impl Connection {
     /// (tests).
     #[cfg(test)]
     pub(crate) fn queue_capacities(&self) -> [usize; 3] {
-        let state = self.core.to_core.lock().unwrap();
-        let out = self.core.outgoing.lock().unwrap();
+        let lanes = self.core.to_core.hold();
+        let state = lanes.lock().unwrap();
+        let output = self.core.outgoing.hold();
+        let out = output.lock().unwrap();
         [
             state.incoming.capacity(),
             state.written.capacity(),
@@ -4126,7 +4194,7 @@ impl Connection {
     /// The write receipts its task published so far.
     #[cfg(test)]
     pub(crate) fn written_published(&self) -> usize {
-        self.core.to_core.lock().unwrap().written_published
+        self.core.to_core.hold().lock().unwrap().written_published
     }
 
     /// The packets its task framed that wait for the coordinator.
@@ -4134,6 +4202,7 @@ impl Connection {
     pub(crate) fn framed_waiting(&self) -> usize {
         self.core
             .to_core
+            .hold()
             .lock()
             .map_or(0, |state| state.incoming.len())
     }
@@ -4364,7 +4433,7 @@ impl Connection {
     /// releases them. A blocked reader then does not depend on TCP buffers.
     #[cfg(test)]
     pub fn hold_output(&self, hold: bool) {
-        self.core.outgoing.lock().unwrap().held = hold.then(HeldOutput::default);
+        self.core.outgoing.hold().lock().unwrap().held = hold.then(HeldOutput::default);
         if !hold {
             self.core.outgoing_pending.store(true, Ordering::Release);
         }
@@ -4373,13 +4442,21 @@ impl Connection {
 
     #[cfg(test)]
     pub fn held_output_refusal(&self) -> Option<(u8, LogicalOwnerId)> {
-        self.core.outgoing.lock().unwrap().held.as_ref()?.refused
+        self.core
+            .outgoing
+            .hold()
+            .lock()
+            .unwrap()
+            .held
+            .as_ref()?
+            .refused
     }
 
     /// The first byte of each frame waiting in the output queue, in order.
     #[cfg(test)]
     pub fn queued_first_bytes(&self) -> Vec<u8> {
-        let state = self.core.outgoing.lock().unwrap();
+        let output = self.core.outgoing.hold();
+        let state = output.lock().unwrap();
         state
             .queue
             .iter()
@@ -4390,7 +4467,8 @@ impl Connection {
     /// The payload of each frame waiting in the output queue, in order.
     #[cfg(test)]
     pub fn queued_payloads(&self) -> Vec<Vec<u8>> {
-        let state = self.core.outgoing.lock().unwrap();
+        let output = self.core.outgoing.hold();
+        let state = output.lock().unwrap();
         state
             .queue
             .iter()
@@ -4493,6 +4571,7 @@ impl Connection {
     pub fn terminal_reason(&self) -> Option<&'static str> {
         self.core
             .to_core
+            .hold()
             .lock()
             .ok()
             .and_then(|state| state.terminal)
@@ -4504,6 +4583,7 @@ impl Connection {
         self.core.trace_removed();
         self.core
             .to_core
+            .hold()
             .lock()
             .ok()
             .and_then(|state| state.terminal)?
@@ -4561,10 +4641,10 @@ impl Drop for Connection {
         self.close();
         #[cfg(not(test))]
         {
-            if let Ok(mut state) = self.core.to_core.lock() {
+            if let Ok(mut state) = self.core.to_core.hold().lock() {
                 state.alive &= !(ALIVE_IN_RX | ALIVE_WRITTEN_RX | ALIVE_PROG_RX);
             }
-            if let Ok(mut out) = self.core.outgoing.lock() {
+            if let Ok(mut out) = self.core.outgoing.hold().lock() {
                 out.tx_alive = false;
                 self.core.outgoing_pending.store(true, Ordering::Release);
             }
@@ -7383,7 +7463,10 @@ mod tests {
         task.stalled.as_mut().unwrap().stalled_since = None;
         let turn = task.turn(&mut ReactorScratch::new()).unwrap();
         assert!(!turn.progress && turn.deadline.is_some());
-        assert_eq!(connection.core.outgoing.lock().unwrap().queue.len(), 1);
+        assert_eq!(
+            connection.core.outgoing.hold().lock().unwrap().queue.len(),
+            1
+        );
         assert_eq!(task.stalled.as_ref().map(|s| s.reports.len()), Some(4));
         // The core collects: the receipts leave in order, then the frame.
         let mut written = Vec::new();
@@ -8637,7 +8720,8 @@ mod tests {
             report_read(report);
         }
         let (accepting, queued) = {
-            let state = connection.core.outgoing.lock().unwrap();
+            let output = connection.core.outgoing.hold();
+            let state = output.lock().unwrap();
             (state.accepting_frames, state.queue.len())
         };
         let mut rest = Vec::new();
