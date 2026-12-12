@@ -298,6 +298,29 @@ impl StoreBackend {
     }
 }
 
+/// Tests: a `log` store's checkpoint size read from
+/// `<hooks>/log-checkpoint-bytes`, and its image worker held while
+/// `<hooks>/hold-log-image` exists (a minute at most).
+#[cfg(feature = "test-hooks")]
+fn log_test_controls(store: &mut StoreBackend, hooks: &Hooks) {
+    let (StoreBackend::Log(log), Some(dir)) = (store, hooks.directory.as_ref()) else {
+        return;
+    };
+    if let Some(bytes) = std::fs::read_to_string(dir.join("log-checkpoint-bytes"))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+    {
+        log.set_checkpoint_bytes(bytes);
+    }
+    let hold = dir.join("hold-log-image");
+    log.set_image_gate(Some(Arc::new(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while hold.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    })));
+}
+
 /// Reports once that `store` stalled, with a reopen as the recovery; once
 /// per episode that writes at the cap are refused while the worker writes
 /// the checkpoint image, which ends by itself when the image is written;
@@ -1508,6 +1531,10 @@ impl WriterStart {
                 return None;
             }
         };
+        #[cfg(feature = "test-hooks")]
+        let mut store = store;
+        #[cfg(feature = "test-hooks")]
+        log_test_controls(&mut store, &hooks);
         worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
         if btx.send(Ok(boot)).is_err() {
             return None;
@@ -7730,6 +7757,91 @@ mod tests {
             create(&mut store, 99).0,
             "committed once the image is written"
         );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two episodes of writes refused at the cap, each ended by the join of
+    /// its worker, with no pass of the writer's report in between: each is
+    /// reported, once. The first episode's notice is not lost when its
+    /// worker is joined before the report is read.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn two_episodes_at_the_cap_are_reported_twice_even_when_joined_before_the_report() {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-log-cap-episodes-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = dir.join("events.jsonl");
+        let events = Events::open_at(&journal, crate::events::Level::Ops).unwrap();
+        let mut log = mqttiumd_store_volatile::LogStore::open_or_create(
+            &dir.join("store.sqlite"),
+            StoreIncarnation::new(1),
+            limits(),
+            None,
+            false,
+        )
+        .unwrap();
+        // One permit per worker; bounded, so that no run can hang on it.
+        let (permit, permits) = std::sync::mpsc::channel::<()>();
+        let permits = std::sync::Mutex::new(permits);
+        log.set_image_gate(Some(Arc::new(move || {
+            let _ = permits
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+        })));
+        log.set_checkpoint_bytes(0);
+        let mut store = StoreBackend::Log(log);
+        let mut n = 0u8;
+        let mut create = |store: &mut StoreBackend| {
+            n += 1;
+            store
+                .admin(mqttiumd_store_api::AdminCommand::CreateSession {
+                    client_id: vec![b'e', n],
+                })
+                .is_ok()
+        };
+        let in_progress =
+            |store: &StoreBackend| matches!(store, StoreBackend::Log(log) if log.image_in_progress());
+        let refuse_once = |store: &mut StoreBackend, create: &mut dyn FnMut(&mut StoreBackend) -> bool| {
+            for _ in 0..40 {
+                if !create(store) {
+                    return;
+                }
+            }
+            panic!("no write was refused at the cap");
+        };
+        // The write that reaches the threshold starts the first rotation.
+        assert!(create(&mut store));
+        refuse_once(&mut store, &mut create);
+        // The worker is released and joined by the next write, which ends
+        // the episode; the promoted segment starts the second rotation.
+        permit.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while in_progress(&store) {
+            assert!(Instant::now() < deadline, "the worker ends");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(create(&mut store), "committed once the first image is written");
+        refuse_once(&mut store, &mut create);
+        for _ in 0..3 {
+            assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
+        }
+        let rows = std::fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["kind"] == "log_checkpoint_stalled")
+            .count();
+        assert_eq!(rows, 2, "one report per episode");
+        drop(permit);
+        while in_progress(&store) {
+            assert!(Instant::now() < deadline + Duration::from_secs(30), "the worker ends");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

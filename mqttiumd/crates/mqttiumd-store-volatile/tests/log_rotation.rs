@@ -1193,8 +1193,18 @@ fn recovery_promotes_the_segment_it_replayed_and_appends_only_to_it() {
                 );
             }
             Err(None) => panic!("{point:?}: no crash scripted"),
-            Err(Some(_)) => crashed.recovers(&format!("refused at {point:?}")),
+            Err(Some(error)) => {
+                assert!(
+                    matches!(&error, OpenError::WriterLock(e) if e.to_string() == "log_segment_replaced"),
+                    "{point:?}: {error:?}"
+                );
+                crashed.recovers(&format!("refused at {point:?}"));
+            }
         }
+        assert!(
+            script.lock().unwrap().seen.contains(&point),
+            "{point:?}: the replacement is made"
+        );
     }
 }
 
@@ -1221,6 +1231,20 @@ fn a_fresh_log_replaced_after_its_rename_takes_no_frame() {
         )
     }))
     .expect("no crash scripted");
+    assert!(
+        script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&StorePoint::FreshLogRenamed),
+        "the replacement is made"
+    );
+    if let Err(error) = &opened {
+        assert!(
+            matches!(error, OpenError::WriterLock(e) if e.to_string() == "log_segment_replaced"),
+            "{error:?}"
+        );
+    }
     if let Ok(mut store) = opened {
         script.lock().unwrap().forge_at.clear();
         store
@@ -2202,6 +2226,59 @@ fn a_worker_that_ends_within_the_wait_at_the_cap_holds_no_frame() {
     .recovers("after a worker that ended within the wait");
 }
 
+/// A worker whose image is written and whose end is announced, but whose
+/// thread is still tearing down, does not hold the writer: a frame at the
+/// cap is answered within `CAP_WORKER_WAIT` and a margin, whatever the
+/// teardown does.
+#[test]
+fn a_worker_still_tearing_down_never_holds_a_write_at_the_cap() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("cap-teardown", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    let tearing = Arc::new(AtomicBool::new(false));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let seen = Arc::clone(&tearing);
+    run.world
+        .store
+        .set_image_teardown_gate(Some(Arc::new(move || {
+            seen.store(true, Ordering::Release);
+            let _ = held
+                .lock()
+                .unwrap()
+                .recv_timeout(CAP_WORKER_WAIT * 4 + std::time::Duration::from_secs(10));
+        })));
+    run.step_until(|r| r.next().exists());
+    run.step_to_the_cap();
+    open.send(()).unwrap();
+    let deadline = std::time::Instant::now() + GATE_BOUND;
+    while !tearing.load(Ordering::Acquire) {
+        assert!(std::time::Instant::now() < deadline, "the worker ends its image");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let started = std::time::Instant::now();
+    let _ = run.step_once();
+    assert!(
+        started.elapsed() < CAP_WORKER_WAIT + std::time::Duration::from_secs(1),
+        "the frame at the cap waited {:?} for the worker's teardown",
+        started.elapsed()
+    );
+    drop(release);
+    run.step_until(|r| !r.next().exists() || r.world.store.checkpoint_stats().rotations > 1);
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a worker held in its teardown");
+}
+
 /// A checkpoint that keeps failing does not let `.mlog.next` grow without
 /// bound: past the cap frames are refused, and the checkpoint is attempted
 /// again after a time, with no need for the log to grow. Once it succeeds
@@ -2589,6 +2666,72 @@ fn the_ownership_record_is_published_by_a_restartable_rename() {
         b"someone else's",
         "kept"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A directory at the store's temporary name, private to the user but
+/// without a whole ownership record, is not the store's to write into: an
+/// empty `owner.staging` there can be a hard link to an operator's file.
+/// The open refuses it and writes nothing: both names keep their bytes.
+#[test]
+fn an_unmarked_temporary_directory_is_refused_and_no_linked_file_is_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("owner-linked");
+    let path = dir.join("store.sqlite");
+    let temps = suffixed(&path, ".mqttiumd-tmp");
+    std::fs::create_dir(&temps).unwrap();
+    std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let operators = dir.join("operators-file");
+    std::fs::write(&operators, b"").unwrap();
+    std::fs::hard_link(&operators, temps.join("owner.staging")).unwrap();
+    let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
+    assert_eq!(std::fs::read(&operators).unwrap(), b"", "the operator's file is written");
+    if let Ok(staged) = std::fs::read(temps.join("owner.staging")) {
+        assert_eq!(staged, b"", "the linked name is written");
+    }
+    assert!(
+        matches!(&opened, Err(OpenError::WriterLock(e)) if e.to_string().starts_with("log_temporary_directory")),
+        "{opened:?}"
+    );
+    drop(opened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open that finds the temporary directory makes it, and its record,
+/// durable before it trusts the record: a failed directory sync there
+/// stops the open before it creates any temporary file (here the fresh log
+/// a missing `.mlog` would need).
+#[test]
+fn an_open_syncs_the_temporary_directory_before_it_trusts_its_record() {
+    let dir = temp_dir("temp-dir-sync");
+    let path = dir.join("store.sqlite");
+    let temps = suffixed(&path, ".mqttiumd-tmp");
+    let store =
+        LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false).unwrap();
+    drop(store);
+    std::fs::remove_file(suffixed(&path, ".mlog")).unwrap();
+    let listing = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing(&temps);
+    let script = Arc::new(Mutex::new(Script {
+        fail: vec![StorePoint::TempDirSync],
+        ..Script::default()
+    }));
+    let opened = open_scripted(&path, &script);
+    assert!(
+        script.lock().unwrap().seen.contains(&StorePoint::TempDirSync),
+        "the point is reached"
+    );
+    assert!(opened.is_err(), "the open goes on after a failed directory sync");
+    drop(opened);
+    assert_eq!(listing(&temps), before, "a temporary file is created");
+    assert!(!suffixed(&path, ".mlog").exists(), "a fresh log is created");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
