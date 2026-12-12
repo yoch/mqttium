@@ -11571,6 +11571,8 @@ mod ping_wakes;
 mod ready_turns;
 #[path = "runtime_tests/reply_permits.rs"]
 mod reply_permits;
+#[path = "runtime_tests/requested_release_wake.rs"]
+mod requested_release_wake;
 #[path = "runtime_tests/scalar_bound.rs"]
 mod scalar_bound;
 #[path = "runtime_tests/scalar_maintenance.rs"]
