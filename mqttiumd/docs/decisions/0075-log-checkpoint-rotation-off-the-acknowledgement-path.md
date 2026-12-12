@@ -246,8 +246,15 @@ frame is never undone by a failed checkpoint.
   ends, delivery finish, PUBREL readiness, claims, retained QoS 0
   mutations, inbound QoS 2 releases) and a Will publication are issued
   again under a fresh operation one `resolution_delay` later; a receipt
-  collection collects nothing in that pass and is attempted again. None
-  of these stops the broker.
+  collection collects nothing in that pass and is attempted again. The
+  coordinator's maintenance writes are deferred, not failed: a
+  session-clock checkpoint or a message-expiry page refused at the cap
+  (`LogStore::refused_at_cap`) is answered `ClockCheckpointDeferred` /
+  `MessageExpiryDeferred`, nothing written, and sent again 100 ms later
+  (`MAINTENANCE_DEFERRED`) as often as needed, never counted as a failed
+  attempt; a clock checkpoint deferred long enough is reported late
+  (`session_clock_degraded`) as any late one. None of these stops the
+  broker.
 - When it happens: at the default threshold (128 MiB) the cap is reached
   only when 256 MiB of frames, each synced, were acknowledged into
   `.mlog.next` during the write of one image of the state (one SQLite
