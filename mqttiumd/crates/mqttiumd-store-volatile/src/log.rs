@@ -663,7 +663,12 @@ fn own_temp_dir(points: &mut Points, path: &Path) -> Result<PathBuf, OpenError> 
         }
         Ok(_) => {}
     }
-    let _ = points.pass(StorePoint::TempDirSync);
+    points.sync(StorePoint::TempDirSync, || {
+        sync_parent_dir(&dir)?;
+        File::open(&dir)
+            .and_then(|handle| handle.sync_all())
+            .map_err(OpenError::WriterLock)
+    })?;
     if holds_marker(&dir.join(TEMP_OWNER)).map_err(OpenError::WriterLock)? {
         Ok(dir)
     } else {
