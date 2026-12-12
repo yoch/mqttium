@@ -2533,7 +2533,7 @@ impl LogStore {
     /// log here is synchronised and stays valid whatever happens here.
     fn maybe_compact(&mut self) {
         self.reap_workers();
-        if let Some(rotation) = self.rotation.as_ref() {
+        if self.rotation.is_some() {
             let before = self.rotation_phase();
             let started = Instant::now();
             let _ = self.advance_rotation(Advance::Background);
