@@ -287,12 +287,15 @@ fn a_successor_behind_a_withheld_open_is_closed_at_its_connect_deadline() {
         let (a, _a_client) = peer(runtime);
         let (b, mut b_client) = peer(runtime);
         runtime.hold_barrier_of = Some(a);
-        runtime
-            .connect(a, connect_packet(b"withheld-open"))
-            .unwrap();
-        runtime
-            .connect(b, connect_packet(b"withheld-open"))
-            .unwrap();
+        // No Keep Alive: the peers are made without a packet, and the
+        // Keep Alive runs from the last packet received (or, with none,
+        // from the runtime's start), which this test does not set.
+        let connect = || codec::Connect {
+            keep_alive: 0,
+            ..connect_packet(b"withheld-open")
+        };
+        runtime.connect(a, connect()).unwrap();
+        runtime.connect(b, connect()).unwrap();
         let patience = Instant::now() + PATIENCE;
         while runtime.held_barrier.is_none() {
             assert!(Instant::now() < patience, "A's barrier was never answered");
