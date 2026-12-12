@@ -2537,11 +2537,32 @@ fn a_standalone_backup_named_like_an_earlier_image_and_its_journal_survive_an_op
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An open stopped while it writes the ownership record of the temporary
-/// directory, before its sync, and the power lost: what was written may
-/// read back as zeros of its full length. The database and the log are
-/// intact, and the next open recovers, for a new store and for one opened
-/// before the directory existed.
+/// The names in `dir`, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The directories an interrupted publication of the temporary directory
+/// left beside the database: `<db>.mqttiumd-tmp.<pid>.<seq>.new`.
+fn built_left(path: &Path) -> Vec<String> {
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    listing(path.parent().unwrap())
+        .into_iter()
+        .filter(|n| n.starts_with(&format!("{name}.mqttiumd-tmp.")) && n.ends_with(".new"))
+        .collect()
+}
+
+/// An open stopped while it writes the ownership record, before its sync,
+/// and the power lost: what was written may read back as zeros. The record
+/// was written in a directory built under a fresh name, so the store's
+/// temporary name holds nothing; the next open publishes the directory
+/// again and recovers, for a new store and for one opened before the
+/// directory existed. The interrupted build is left for the operator.
 #[test]
 fn a_second_open_after_an_interrupted_ownership_record_recovers() {
     for existing in [false, true] {
@@ -2581,14 +2602,16 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
             "existing {existing}: the open stops in the record's write"
         );
         drop(crashed);
+        assert!(!temps.exists(), "existing {existing}: nothing at the name");
+        let left = built_left(&path);
+        assert_eq!(left.len(), 1, "existing {existing}: {left:?}");
         // The power is lost before the sync: the bytes written read back as
         // zeros.
-        for entry in std::fs::read_dir(&temps).unwrap() {
+        let built = dir.join(&left[0]);
+        for entry in std::fs::read_dir(&built).unwrap() {
             let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_file() {
-                let len = entry.metadata().unwrap().len();
-                std::fs::write(entry.path(), vec![0u8; usize::try_from(len).unwrap()]).unwrap();
-            }
+            let len = entry.metadata().unwrap().len();
+            std::fs::write(entry.path(), vec![0u8; usize::try_from(len).unwrap()]).unwrap();
         }
         let mut store =
             LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
@@ -2602,17 +2625,22 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
             })
             .expect("a write after the second open");
         drop(store);
+        assert_eq!(
+            std::fs::read(temps.join("owner")).unwrap(),
+            b"mqttiumd log store temporary directory\n"
+        );
+        assert_eq!(built_left(&path), left, "the interrupted build is left as it is");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
-/// The ownership record is published by a rename from its staging name.
-/// A power loss can undo that rename (the record back under its staging
-/// name, whole): the next open publishes it again. A staging file left
-/// beside a whole record is removed. A staging file that is no torn write
-/// of the record is someone else's: the open is refused, nothing touched.
+/// The directory is renamed into place whole. A power loss can undo that
+/// rename (the built directory back under its fresh name): the next open
+/// publishes another. A private directory at the name without the whole
+/// record is refused and left exactly as it is: the store never writes
+/// into it, never removes from it.
 #[test]
-fn the_ownership_record_is_published_by_a_restartable_rename() {
+fn the_temporary_directory_is_published_whole_and_an_unmarked_one_is_refused() {
     let dir = temp_dir("owner-rename");
     let path = dir.join("store.sqlite");
     let temps = suffixed(&path, ".mqttiumd-tmp");
@@ -2632,40 +2660,45 @@ fn the_ownership_record_is_published_by_a_restartable_rename() {
     }));
     assert!(matches!(&crashed, Err(payload) if is_crash(payload.as_ref())));
     drop(crashed);
+    assert_eq!(listing(&temps), ["owner"], "published whole");
     // The rename's directory entry is lost with the power.
-    std::fs::rename(temps.join("owner"), temps.join("owner.staging")).unwrap();
+    std::fs::rename(&temps, dir.join("store.sqlite.mqttiumd-tmp.1.1.new")).unwrap();
     let store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
-        .expect("the record is published again");
+        .expect("published again");
     drop(store);
-    let names = |dir: &Path| {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    };
-    assert_eq!(names(&temps), ["owner"]);
+    assert_eq!(listing(&temps), ["owner"]);
 
-    std::fs::write(temps.join("owner.staging"), b"\0\0\0").unwrap();
-    let store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-        .expect("a staging leftover beside the record");
-    drop(store);
-    assert_eq!(names(&temps), ["owner"], "the staging leftover is removed");
-
-    std::fs::remove_file(temps.join("owner")).unwrap();
-    std::fs::write(temps.join("owner.staging"), b"someone else's").unwrap();
-    let error = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
-        .expect_err("a staging file that is no torn record");
-    assert!(
-        matches!(&error, OpenError::WriterLock(e) if e.to_string() == "log_temporary_directory_not_owned"),
-        "{error:?}"
-    );
-    assert_eq!(
-        std::fs::read(temps.join("owner.staging")).unwrap(),
-        b"someone else's",
-        "kept"
-    );
+    for (case, record) in [
+        ("no record", None),
+        ("a prefix of the record", Some(&b"mqttiumd log"[..])),
+        ("zeros", Some(&[0u8; 39][..])),
+        ("the record and more", Some(&b"mqttiumd log store temporary directory\nX"[..])),
+    ] {
+        std::fs::remove_dir_all(&temps).unwrap();
+        std::fs::create_dir(&temps).unwrap();
+        std::fs::set_permissions(
+            &temps,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        if let Some(record) = record {
+            std::fs::write(temps.join("owner"), record).unwrap();
+        }
+        std::fs::write(temps.join("snapshot.1.2.tmp"), b"kept").unwrap();
+        let before = listing(&temps);
+        let error = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+            .expect_err(case);
+        assert!(
+            matches!(&error, OpenError::WriterLock(e) if e.to_string() == "log_temporary_directory_unmarked"),
+            "{case}: {error:?}"
+        );
+        assert_eq!(listing(&temps), before, "{case}: untouched");
+        assert_eq!(
+            std::fs::read(temps.join("owner")).ok().as_deref(),
+            record,
+            "{case}: the record is not written"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
