@@ -209,3 +209,86 @@ fn connect_packet_expiring(client: &[u8], seconds: u32) -> codec::Connect {
     connect.expiry = SessionExpiry::After(seconds);
     connect
 }
+
+/// As the reconnect above, with the coordinator's clock frozen once the
+/// reconnect waits for its Will and the throttle of the Will discovery
+/// just restarted: only the rule that asks for the read when an answer
+/// empties the lifecycle can start the read. The expiries' answers are
+/// committed ones: the read must be asked for at their commit, not after
+/// the throttle.
+#[test]
+fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
+        let (holder, mut first) = peer(runtime);
+        runtime
+            .connect(
+                holder,
+                will_connect(b"will-holder", SessionExpiry::After(600)),
+            )
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut first).0, 0x20);
+        queue_due_expiries(runtime, &clock, 2 * places);
+        runtime.close(holder, "test_lost").unwrap();
+        drop(first);
+        runtime.drain_inputs().unwrap();
+        until(runtime, |r| {
+            r.sessions
+                .get(b"will-holder".as_slice())
+                .is_some_and(|session| r.owner.connection_of(session.id).is_none())
+                && r.owner.will_discovery_owed()
+        });
+        let (reconnect, mut client) = peer(runtime);
+        runtime
+            .connect(reconnect, connect_packet_expiring(b"will-holder", 600))
+            .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.will_pending_connects.contains(&reconnect) {
+            assert!(
+                Instant::now() < deadline,
+                "the reconnect never learnt that its Will is pending; {}",
+                runtime.rest_report()
+            );
+            runtime.writer_results().unwrap();
+            runtime.connections().unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            runtime.owner.lifecycle_count() != 0,
+            "the lifecycle emptied before the reconnect waited"
+        );
+        let frozen = crate::mono::Frozen::at(Instant::now());
+        runtime.last_will_scan = frozen_now();
+        let deadline = Instant::now() + PATIENCE;
+        let read =
+            |r: &Runtime<'_>| r.owner.will_status().reading || !r.owner.will_discovery_owed();
+        while !read(runtime) && Instant::now() < deadline {
+            pump(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            read(runtime),
+            "the read of the Will inventory waited for the discovery's throttle: lifecycle {} startable {} waits {} control room {} owed {} status {:?}; {}",
+            runtime.owner.lifecycle_count(),
+            runtime.will_discovery_startable(),
+            runtime.will_connect_waits(),
+            runtime.control_room(),
+            runtime.owner.will_discovery_owed(),
+            runtime.owner.will_status(),
+            runtime.rest_report()
+        );
+        // The reconnect's barrier is retried after its own delay, which
+        // the frozen clock does not reach: the clock runs again.
+        drop(frozen);
+        assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+    });
+}
+
+/// The frozen clock's reading.
+fn frozen_now() -> Instant {
+    crate::mono::now()
+}
