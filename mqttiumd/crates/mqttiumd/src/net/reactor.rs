@@ -1343,7 +1343,9 @@ impl Loop {
         // Coalesce reactor -> coordinator ReadyQueue pushes and Wake signals
         // lazily starting on the first task that may hold wakes when another
         // task follows in the pass; pure-TLS and single-task passes never
-        // activate the hold.
+        // activate the hold. The single owner's budgeted pass holds them as
+        // a reactor thread's does: the coordinator reads them only after the
+        // pass, which flushes them when it ends or yields.
         let mut core_hold: Option<super::CoreWakeHold> = None;
         #[cfg(test)]
         let mut deferred_runs: Vec<(Arc<Link>, bool, bool)> = Vec::new();
@@ -1412,7 +1414,7 @@ impl Loop {
             };
             tasks += 1;
             ran = true;
-            let may_hold = if start.is_none() && entry_may_hold {
+            let may_hold = if entry_may_hold {
                 if core_hold.is_none()
                     && (!self.due.is_empty() || !self.ready.is_empty())
                     && self.has_runnable()
