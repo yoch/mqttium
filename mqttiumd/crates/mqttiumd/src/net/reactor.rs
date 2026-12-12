@@ -3111,42 +3111,56 @@ mod tests {
     }
 
     /// Single-owner mode: the owner's wait is bounded by an instant, not by
-    /// the time it had left when it computed the wait. The reactor's queue,
-    /// held by another thread before the owner rechecks it, takes part of
-    /// that time; the poll gets only what is left after it.
+    /// the time it had left when it computed the wait. A message announced
+    /// (`queued`) makes the owner take the reactor's queue, which another
+    /// thread holds meanwhile; its final recheck (`also`) is held until the
+    /// instant has passed and finds nothing: the poll gets what is left
+    /// after both, nothing, and does not block. A timeout computed before
+    /// the recheck would block for the bound.
     #[test]
     fn the_single_owner_wait_ends_at_its_instant_across_the_queue_lock() {
-        let poll = Poll::new().unwrap();
+        let mut poll = Poll::new().unwrap();
+        let mut events = Events::with_capacity(8);
         let shared = Arc::new(Shared::new(
             Waker::new(poll.registry(), WAKER).unwrap(),
             POOLS.fetch_add(1, Ordering::Relaxed),
         ));
-        let wake = Wake::new();
-        OWNED.with(|owned| {
-            *owned.borrow_mut() = Some(Owned {
-                lp: Loop::new(poll),
-                shared: shared.clone(),
-                wake,
-            });
-        });
-        const HELD: Duration = Duration::from_millis(60);
+        const HELD: Duration = Duration::from_millis(10);
         const BOUND: Duration = Duration::from_millis(30);
+        // Announced and empty: the owner must take the lock to see it empty.
+        shared.queued.store(true, Ordering::SeqCst);
         let (locked, is_locked) = mpsc::channel();
-        let holder = thread::spawn(move || {
-            let queue = shared.queue.lock().unwrap();
-            locked.send(()).unwrap();
-            thread::sleep(HELD);
-            drop(queue);
-        });
+        let holder = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let queue = shared.queue.lock().unwrap();
+                locked.send(()).unwrap();
+                thread::sleep(HELD);
+                drop(queue);
+            })
+        };
         is_locked.recv().unwrap();
-        let started = Instant::now();
-        let waited = inline_wait(started.checked_add(BOUND)).map(|_| started.elapsed());
+        let deadline = Instant::now() + BOUND;
+        let rechecked = AtomicBool::new(false);
+        let recheck = || {
+            // The barrier: the recheck ends once the instant has passed.
+            while Instant::now() <= deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            rechecked.store(true, Ordering::SeqCst);
+            false
+        };
+        let blocking_before = shared.waits.lock().unwrap().len();
+        shared
+            .sleep(&mut poll, &mut events, Some(deadline), &recheck)
+            .unwrap();
         holder.join().unwrap();
-        OWNED.with(|owned| owned.borrow_mut().take());
-        let waited = waited.unwrap();
+        assert!(rechecked.load(Ordering::SeqCst), "the recheck never ran");
+        let blocking = shared.waits.lock().unwrap()[blocking_before..].to_vec();
         assert!(
-            waited < HELD + BOUND / 2,
-            "the owner waited {waited:?}: its bound counted from after the lock"
+            blocking.is_empty(),
+            "the poll blocked ({:?}): its timeout was computed before the recheck",
+            blocking.iter().map(|wait| wait.bound).collect::<Vec<_>>()
         );
     }
 
