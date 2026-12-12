@@ -1638,17 +1638,24 @@ impl ConnCore {
     #[inline(never)]
     fn buffer_core_wake(&self, push_ready: Option<&(Arc<ReadyQueue>, u64)>) {
         HAS_HELD_WAKES.set(true);
+        // The single owner signalling itself only raises a flag of its own
+        // thread, which it reads after the pass: nothing to hold.
+        let own = self.wake.signals_its_owner();
         CORE_WAKES.with(|cell| {
             let mut batch = cell.borrow_mut();
+            let batch = &mut *batch;
             if let Some((ready, id)) = push_ready {
                 match &mut batch.ready {
-                    Some((existing, ids)) if Arc::ptr_eq(existing, ready) => {
+                    Some((kept, ids)) if Arc::ptr_eq(kept, ready) => {
+                        ids.push(*id);
+                    }
+                    // The list kept from an earlier pass holds nothing.
+                    Some((kept, ids)) if ids.is_empty() => {
+                        *kept = Arc::clone(ready);
                         ids.push(*id);
                     }
                     None => {
-                        let mut ids = std::mem::take(&mut batch.spare_ids);
-                        ids.push(*id);
-                        batch.ready = Some((Arc::clone(ready), ids));
+                        batch.ready = Some((Arc::clone(ready), vec![*id]));
                     }
                     Some(_) => {
                         if let Some((_, ids)) = batch
@@ -1663,10 +1670,13 @@ impl ConnCore {
                     }
                 }
             }
-            if !batch.wakes.iter().any(|w| w.same_as(&self.wake)) {
+            if !own && !batch.wakes.iter().any(|w| w.same_as(&self.wake)) {
                 batch.wakes.push(self.wake.clone());
             }
         });
+        if own {
+            self.wake.wake();
+        }
     }
 
     /// With `model-trace`, `record_traced`.
@@ -3560,12 +3570,13 @@ impl ReadyQueue {
 /// Per-reactor-thread buffer holding coordinator ready-queue publications and
 /// wake signals across a multi-task `Loop::run_ready` pass so multiple
 /// connections in the same pass pay one `ReadyQueue` lock and one `Wake::wake`.
+/// `ready` is the thread's list, kept with its array across passes; the IDs
+/// it holds are those of the pass.
 #[derive(Default)]
 struct CoreWakeBatch {
     ready: Option<(Arc<ReadyQueue>, Vec<u64>)>,
     extra_ready: Vec<(Arc<ReadyQueue>, Vec<u64>)>,
     wakes: Vec<Wake>,
-    spare_ids: Vec<u64>,
 }
 
 thread_local! {
@@ -3592,24 +3603,18 @@ pub(super) fn flush_core_wakes() {
 
 #[inline(never)]
 fn flush_core_wakes_slow() {
-    let (primary, extra, wakes) = CORE_WAKES.with(|cell| {
+    let (extra, wakes) = CORE_WAKES.with(|cell| {
         let mut batch = cell.borrow_mut();
+        // The thread's ready list and its array stay for the next pass:
+        // no reference count to take and drop per pass.
+        if let Some((ready, ids)) = batch.ready.as_mut() {
+            ready.push_batch(ids);
+        }
         (
-            batch.ready.take(),
             std::mem::take(&mut batch.extra_ready),
             std::mem::take(&mut batch.wakes),
         )
     });
-    if let Some((ready, mut ids)) = primary {
-        ready.push_batch(&mut ids);
-        ids.clear();
-        CORE_WAKES.with(|cell| {
-            let mut batch = cell.borrow_mut();
-            if batch.spare_ids.capacity() < ids.capacity() {
-                batch.spare_ids = ids;
-            }
-        });
-    }
     for (ready, mut ids) in extra {
         ready.push_batch(&mut ids);
     }
@@ -3659,7 +3664,9 @@ pub(super) fn has_held_core_wakes() -> bool {
         || HAS_HELD_WAKES.get()
         || CORE_WAKES.with(|cell| {
             let batch = cell.borrow();
-            batch.ready.is_some() || !batch.extra_ready.is_empty() || !batch.wakes.is_empty()
+            batch.ready.as_ref().is_some_and(|(_, ids)| !ids.is_empty())
+                || !batch.extra_ready.is_empty()
+                || !batch.wakes.is_empty()
         })
 }
 
