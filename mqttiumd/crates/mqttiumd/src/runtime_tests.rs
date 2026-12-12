@@ -11488,6 +11488,9 @@ mod input_end_flush;
 #[path = "runtime_tests/lifecycle_batch.rs"]
 mod lifecycle_batch;
 #[cfg(feature = "test-hooks")]
+#[path = "runtime_tests/log_cap_maintenance.rs"]
+mod log_cap_maintenance;
+#[cfg(feature = "test-hooks")]
 #[path = "runtime_tests/log_checkpoint_stall.rs"]
 mod log_checkpoint_stall;
 #[path = "runtime_tests/message_clock_retry.rs"]

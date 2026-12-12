@@ -131,6 +131,10 @@ pub enum StorePoint {
     /// before it syncs that log and before any recovered outcome is
     /// exposed. An error: that sync fails.
     LogSync,
+    /// An open found the temporary directory of the store, before the
+    /// directory sync that makes it and its record durable. An error: that
+    /// sync fails.
+    TempDirSync,
     /// The ownership record of the temporary directory is written under its
     /// staging name, before its sync. An error: the write fails.
     OwnerWritten,
@@ -617,6 +621,7 @@ fn own_temp_dir(points: &mut Points, path: &Path) -> Result<PathBuf, OpenError> 
         }
         Ok(_) => {}
     }
+    let _ = points.pass(StorePoint::TempDirSync);
     let mut record = None;
     let mut staging = None;
     let mut others = false;
@@ -1265,6 +1270,8 @@ pub struct LogStore {
     #[cfg(feature = "log-write-points")]
     image_gate: Option<ImageGate>,
     #[cfg(feature = "log-write-points")]
+    teardown_gate: Option<ImageGate>,
+    #[cfg(feature = "log-write-points")]
     write_hook: Option<Box<dyn FnMut(LogWritePoint) + Send>>,
     encode_buf: Vec<u8>,
 }
@@ -1415,6 +1422,8 @@ impl LogStore {
                     stats: CheckpointStats::default(),
                     #[cfg(feature = "log-write-points")]
                     image_gate: None,
+                    #[cfg(feature = "log-write-points")]
+                    teardown_gate: None,
                     #[cfg(feature = "log-write-points")]
                     write_hook: None,
                     encode_buf: Vec::new(),
@@ -1615,6 +1624,8 @@ impl LogStore {
             #[cfg(feature = "log-write-points")]
             image_gate: None,
             #[cfg(feature = "log-write-points")]
+            teardown_gate: None,
+            #[cfg(feature = "log-write-points")]
             write_hook: None,
             encode_buf: Vec::new(),
         })
@@ -1720,6 +1731,14 @@ impl LogStore {
     #[cfg(feature = "log-write-points")]
     pub fn set_image_gate(&mut self, gate: Option<ImageGate>) {
         self.image_gate = gate;
+    }
+
+    /// Installs the gate the checkpoint worker passes once its image is
+    /// written and its end announced, before its thread ends: a test holds
+    /// the thread's teardown there.
+    #[cfg(feature = "log-write-points")]
+    pub fn set_image_teardown_gate(&mut self, gate: Option<ImageGate>) {
+        self.teardown_gate = gate;
     }
 
     /// Configures the automatic checkpoint compaction threshold in bytes.
@@ -2043,18 +2062,27 @@ impl LogStore {
         let state = Arc::clone(state);
         #[cfg(feature = "log-write-points")]
         let gate = self.image_gate.clone();
+        #[cfg(feature = "log-write-points")]
+        let teardown = self.teardown_gate.clone();
         // Dropped when the body ends, normally or by a panic: the receiver
         // then reads the end without joining.
         let (ended, done) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new()
             .name("mqttiumd-log-checkpoint".to_owned())
             .spawn(move || {
-                let _ended = ended;
+                let ended = ended;
                 #[cfg(feature = "log-write-points")]
                 if let Some(gate) = gate {
                     gate();
                 }
-                prepare_state_image_in(&temp_dir, &path, &state, policy.as_ref(), &lease)
+                let image =
+                    prepare_state_image_in(&temp_dir, &path, &state, policy.as_ref(), &lease);
+                drop(ended);
+                #[cfg(feature = "log-write-points")]
+                if let Some(teardown) = teardown {
+                    teardown();
+                }
+                image
             })
             .map(|worker| (worker, done))
             .map_err(OpenError::WriterLock)
