@@ -1,19 +1,15 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 8ddb40ca..c7699fde 100644
+index b317c96a..811782ec 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -3387,6 +3387,10 @@ impl Owner {
-         let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
-             return Err(IMPOSSIBLE);
-         };
+@@ -3850,13 +3850,36 @@ impl Owner {
+             return Err(sessions::no_reply_room());
+         }
+         let answered = self.persist_answered_on_accept && business;
 +        let recipe_source = recipe
 +            .get()
 +            .admission()
 +            .map(|admit| (admit.source.session, admit.source.packet_id));
-         let answered = self.persist_answered_on_accept
-             && !matches!(
-                 recipe.get(),
-@@ -3395,10 +3399,29 @@ impl Owner {
          let persist = draft.emit(|| Effect::Persist {
              command: Command { recipe, payload },
          })?;
