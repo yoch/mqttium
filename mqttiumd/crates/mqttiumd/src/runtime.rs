@@ -103,6 +103,11 @@ const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
 /// How long the owner waits for the answer to a session open before its
 /// one prompt resolution (ADR 0071): a third of [`CONNECT_DEADLINE`], so a
 /// resolution answered at once still reaches the client in time.
+/// How long a maintenance request a `log` store deferred (its log at the
+/// cap of its second segment while the checkpoint image is written) waits
+/// before it is sent again.
+pub(crate) const MAINTENANCE_DEFERRED: Duration = Duration::from_millis(100);
+
 pub(crate) const OPEN_RESOLUTION_DELAY: Duration =
     Duration::from_millis(CONNECT_DEADLINE.as_millis() as u64 / 3);
 
@@ -1175,6 +1180,9 @@ struct Runtime<'a> {
     message_expiry_request: Option<(MessageTime, Option<PublicationId>)>,
     message_expiry_retry: bool,
     message_expiry_retry_attempts: u8,
+    /// The page the store deferred (`ControlResponse::MessageExpiryDeferred`)
+    /// is sent again from this instant, not counted as an attempt.
+    message_expiry_deferred: Option<Instant>,
     message_expiry_observation: Option<MessageTime>,
     message_expiry_after: Option<PublicationId>,
     message_expiry_scan: Instant,
@@ -1223,6 +1231,10 @@ struct Runtime<'a> {
     clock_anchor: SessionClockAnchor,
     clock_checkpoint: Option<(SessionClockReading, Instant)>,
     last_clock_checkpoint: Instant,
+    /// The clock checkpoint the store deferred
+    /// (`ControlResponse::ClockCheckpointDeferred`) is submitted again from
+    /// this instant.
+    clock_checkpoint_deferred: Option<Instant>,
     checkpoint_degraded: bool,
     expiry_timers: BTreeMap<SessionId, ExpiryTimer>,
     /// The deadlines of `expiry_timers`, earliest first, and the
@@ -1540,7 +1552,11 @@ impl Runtime<'_> {
         }
         if let Some((now, after)) = self.message_expiry_request {
             if self.message_expiry_retry {
-                if self.message_expiry_retry_attempts >= MESSAGE_EXPIRY_RETRIES {
+                let deferred = self.message_expiry_deferred;
+                if deferred.is_some_and(|at| now_instant < at) {
+                    return Ok(());
+                }
+                if deferred.is_none() && self.message_expiry_retry_attempts >= MESSAGE_EXPIRY_RETRIES {
                     self.events
                         .emit(
                             "message_expiry_retry_exhausted",
@@ -1561,6 +1577,11 @@ impl Runtime<'_> {
                         self.progress = self.progress.wrapping_add(1);
                         self.message_expiry_retry = false;
                         self.scalars_moved();
+                        if deferred.is_some() {
+                            // A deferral is no failed attempt.
+                            self.message_expiry_deferred = None;
+                            return Ok(());
+                        }
                         self.message_expiry_retry_attempts = self
                             .message_expiry_retry_attempts
                             .checked_add(1)
@@ -1747,7 +1768,11 @@ impl Runtime<'_> {
                 .saturating_duration_since(self.last_clock_checkpoint)
                 >= CHECKPOINT_PERIOD
         {
-            if self.clock_checkpoint.is_none() {
+            if self.clock_checkpoint.is_none()
+                && self
+                    .clock_checkpoint_deferred
+                    .is_none_or(|at| self.clock_now() >= at)
+            {
                 let reading = self.clock.read().map_err(|e| Failure::plain(e.code()))?;
                 match self
                     .writer
@@ -2883,7 +2908,8 @@ impl Runtime<'_> {
             .then(|| {
                 peer_deadlines::fire_instant(self.last_clock_checkpoint, CHECKPOINT_PERIOD, false)
             })
-            .flatten();
+            .flatten()
+            .map(|at| self.clock_checkpoint_deferred.map_or(at, |deferred| at.max(deferred)));
         let degrade = (!self.checkpoint_degraded)
             .then(|| {
                 peer_deadlines::fire_instant(self.last_clock_checkpoint, CHECKPOINT_LATE, true)
@@ -3016,13 +3042,14 @@ impl Runtime<'_> {
         if !self.expiry_timers.is_empty() {
             let age = now.saturating_duration_since(self.last_clock_checkpoint);
             if self.clock_checkpoint.is_none() && !self.session_deadlines.checkpoint_refused {
-                if age >= Duration::from_secs(30) {
+                let at = self.last_clock_checkpoint + Duration::from_secs(30);
+                let at = self
+                    .clock_checkpoint_deferred
+                    .map_or(at, |deferred| at.max(deferred));
+                if age >= Duration::from_secs(30) && now >= at {
                     due = true;
                 } else {
-                    owed.push((
-                        "the checkpoint".to_owned(),
-                        self.last_clock_checkpoint + Duration::from_secs(30),
-                    ));
+                    owed.push(("the checkpoint".to_owned(), at));
                 }
             }
             if !self.checkpoint_degraded {
@@ -6861,6 +6888,27 @@ impl Runtime<'_> {
                 self.message_scan_left = true;
                 self.scalars_moved();
             }
+            ControlResponse::MessageExpiryDeferred { now, after } => {
+                if self.message_expiry_request != Some((now, after)) {
+                    return self.ignore_message_expiry_result(now, after, "stale_deferred");
+                }
+                // Nothing was written: the same page is sent again after a
+                // pause, as often as the store defers it.
+                self.message_expiry_retry = true;
+                self.message_expiry_deferred = Some(self.clock_now() + MAINTENANCE_DEFERRED);
+                self.scalars_moved();
+            }
+            ControlResponse::ClockCheckpointDeferred { expected, reading } => {
+                if self.clock_checkpoint.map(|(r, _)| r) != Some(reading)
+                    || expected != self.clock_anchor
+                {
+                    return Err(Failure::plain("clock_checkpoint_correlation"));
+                }
+                // Nothing was written: submitted again after a pause.
+                self.clock_checkpoint = None;
+                self.clock_checkpoint_deferred = Some(self.clock_now() + MAINTENANCE_DEFERRED);
+                self.scalars_moved();
+            }
             ControlResponse::MessageExpiry { now, after, result } => {
                 if self.message_expiry_request != Some((now, after))
                     || self.message_expiry_input.is_some()
@@ -6912,6 +6960,7 @@ impl Runtime<'_> {
                 }
                 self.clock_anchor = result?;
                 self.clock_checkpoint = None;
+                self.clock_checkpoint_deferred = None;
                 if self.clock_anchor.reading.domain == reading.domain
                     && self.clock_anchor.reading.tick >= reading.tick
                 {
