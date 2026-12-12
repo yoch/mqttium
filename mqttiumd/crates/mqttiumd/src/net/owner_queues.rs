@@ -412,6 +412,8 @@ mod tests {
         let owner = Reactors::inline_for_test();
         let before = live_conns();
         let (connection, _owned_peer) = spawn(&owner.0);
+        // The loop takes the task in (until then its registration holds it).
+        owner.pass(std::time::Duration::ZERO);
         let slot = connection
             .core
             .to_core
@@ -479,6 +481,7 @@ mod tests {
     fn a_slot_of_a_dropped_connection_panics() {
         let owner = Reactors::inline_for_test();
         let (connection, _peer) = spawn(&owner.0);
+        owner.pass(std::time::Duration::ZERO);
         let slot = connection.core.to_core.owned().unwrap();
         drop(connection);
         drop(owner);
@@ -534,6 +537,7 @@ mod tests {
         std::thread::spawn(|| {
             let owner = Reactors::inline_for_test();
             let (connection, peer) = spawn(&owner.0);
+            owner.pass(std::time::Duration::ZERO);
             KEPT.with(|kept| *kept.borrow_mut() = Some(Arc::clone(&connection.core)));
             // The task stays in the loop, the loop in its thread-local.
             std::mem::forget(owner);
