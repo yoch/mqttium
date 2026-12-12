@@ -4179,6 +4179,9 @@ impl Runtime<'_> {
             if !self.peers[&generation].io.is_finished() {
                 return Ok(());
             }
+            // `takeover`: the load above returned true.
+            #[cfg(feature = "model-trace")]
+            self.trace_seen_finished(generation);
             self.collect_written_to_empty(generation)?;
             self.drain_inputs()?;
             if self.terminal_inputs_of(generation) {

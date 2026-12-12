@@ -179,7 +179,7 @@ while another failed.
 | `NewConnect` | `connect`, `start_takeover` | `stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections` (`runtime_tests.rs`): the old peer is `closing` and the new one is not bound |
 | `CoreCloseDue`, `CoreCloseOther` | `Runtime::close`, up to the call of `Connection::close` | `stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections` for the close a takeover makes due; `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`) for another reason |
 | `CoreStopCancel`, `CoreStopShut`, `CoreStopRecord` | `cancelled.store(true)`, `stream.shutdown` and `ConnCore::record` in `ConnCore::stop` | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more` (`net.rs`), the three steps with no task step between them; no test places a write between two of them |
-| `CoreSeeFinished` | `Runtime::step_retiring` (and, with `Deferred`, `Runtime::close`): its load of `is_finished` returned true | `takeover_records_a_trace_of_the_takeover_family` (`runtime_tests/takeover_trace.rs`, trace check) |
+| `CoreSeeFinished` | `Runtime::step_retiring` or `Runtime::close`: its load of `is_finished` returned true | `takeover_records_a_trace_of_the_takeover_family` (`runtime_tests/takeover_trace.rs`, trace check) |
 | `CoreFinishClose` | `finish_close`; with `Deferred`, after the `is_tls() && !is_finished()` return of `Runtime::close` and the retiring pass of `connections_at` | `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`); `a_tls_client_reads_close_notify_after_its_disconnect` (`runtime_tests.rs`) for `Deferred` |
 | `CoreOpenNew` | `pump_will_connects`: a pending connect is ready only when its `previous` peer is no longer in `peers` | `stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections`; `takeover_waits_for_old_will_admission_and_old_close_cannot_publish_new_will` (`runtime_tests.rs`) |
 | `OwnerFrameResult` | `plan_frame_result` (`owner.rs`) | `a_failed_frame_leaves_the_end_of_its_connection_to_the_close`: a Failed of another generation or session, or of the bound one, is absorbed; `qos1_complete_write_releases_once_partial_or_wrong_receipt_never_does` |
@@ -328,8 +328,9 @@ the due close of the old connection (its reason `session_taken_over`) and
 the other close of the new one, the three steps of the core's stop of
 each, the tasks' ends on `cancelled`, their seals, their terminal
 receipts and their flags, the core's take and application of them, the
-core's load of the new task's `finished` before the close that fails its
-frames left, both closes finished, the new connection's open started once
+core's load of a task's `finished` when it occurs (not mandatory: a close
+whose lane held every receipt of its connection has no frame left and
+finishes without it, ADR 0076), both closes finished, the new connection's open started once
 the old peer left the table, and the owner's steps of the results, the
 closes and the open, with the session's binding after each. The run
 `takeover-write-in-progress` also witnesses the old task taking a frame,
@@ -416,7 +417,7 @@ many of each as the scope's; every other record names a submitted frame.
 | `StopRecord` | core | `ConnCore::record_traced`, the core's first stop, under the lanes' lock | `CoreStopRecord` | whether this call installed the terminal reason (`get_or_insert_with`) |
 | `Drain` | core | `ConnCore::drain_written`, the correlated Complete and Failed receipts taken, under the lanes' lock | a stutter: the complete content of the lane, none left taken | the receipts |
 | `Collect` | core | `Runtime::collect_written`, a receipt applied (Complete or Failed), the next one of the last `Drain`, a Failed as any other: a close reads the lane to its end before it fails a frame (`Runtime::collect_written_to_empty`, ADR 0076), and a `Drain` follows only a take applied whole | `CoreCollect` | the receipt |
-| `Finished` | core | `Runtime::step_retiring`, its load of `finished` returned true, the first time per connection | `CoreSeeFinished` | receives `finished:<role>` |
+| `Finished` | core | `Runtime::step_retiring` or `Runtime::close`, its load of `finished` returned true, the first time per connection | `CoreSeeFinished` | receives `finished:<role>` |
 | `FinishClose` | core | `Runtime::queue` of the connection's `ConnectionClosed` after `finish_close` removed its peer (`Connection::terminal_observed_ns`); a ConnectionClosed without that removal records nothing | `CoreFinishClose` | the frames the close failed: those whose Failed it queued after the removal; whether the retiring pass's load of the task's `finished` returned true before |
 | `OpenNew` | core | `pump_will_connects`, the Will barrier of the new connection sent | `CoreOpenNew` | the old peer in the table |
 | `OwnerFrame`, `OwnerClosed`, `OwnerOpen` | core | `Runtime::drain_inputs`, the owner's step applied (the open: the binding became the new connection) | `OwnerFrameResult`, `OwnerClosed`, `OwnerOpen` | the frame and result, the binding after (`Owner::connection_of`) |
@@ -435,8 +436,9 @@ hold certified mutant sites: nothing is emitted in them. The close's
 own guards in `finish_close` are not observed; the load it relies on is
 the retiring pass's (`step_retiring`, its caller), and the removal is
 observed in its callee `Connection::terminal_observed_ns`. A close that
-`Runtime::close` finishes at once (its frames already collected) records
-no `Finished`, which the model allows only with no frame left.
+`Runtime::close` finishes at once (its frames already collected, so it
+does not load `finished`) records no `Finished`, which the model allows
+only with no frame left.
 
 **Fixtures and selftests.** Not the same text each time: `--record` runs
 `takeover_trace` and requires each fresh recording, by its file name, to

@@ -48,6 +48,11 @@ _CLOSES = {"old": "session_taken_over", "new": "client_disconnect"}
 # The locks of each role: output, lanes towards the core.
 _LOCKS = {"old": ("ol", "rl"), "new": ("on", "rn")}
 
+# The core's load of a task's `finished` (CoreSeeFinished) is not among
+# them: a close whose lane already held every receipt of its connection
+# has no frame left and finishes without it (ADR 0076; CoreFinishClose
+# with Preserve), which a run on real threads may or may not reach. When
+# the core loads it, its record is checked as any other.
 MANDATORY = frozenset(
     {
         "CoreSubmit",
@@ -63,7 +68,6 @@ MANDATORY = frozenset(
         "OwnerFrameResult",
         "OwnerClosed",
         "OwnerOpen",
-        "CoreSeeFinished",
         "TaskCancelled",
         "TaskSeal",
         "TaskFinish",
