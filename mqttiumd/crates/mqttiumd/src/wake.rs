@@ -262,6 +262,13 @@ impl Wake {
         sets.push(set);
     }
 
+    /// Whether this is the single owner's signal and the calling thread
+    /// that owner: `wake` then only raises a flag of this thread.
+    #[inline]
+    pub(crate) fn signals_its_owner(&self) -> bool {
+        self.0.alert.0.get().is_some() && OWNER.with(std::cell::Cell::get)
+    }
+
     /// Signals the waiter. Idempotent until the waiter consumes the signal.
     #[inline]
     #[cfg_attr(test, track_caller)]
