@@ -1199,7 +1199,6 @@ fn retained_under_message_expiry(every_slot: bool) {
     );
     let filled = start.elapsed();
     elapsed(start, "4,096 retained topics");
-    assert!(filled < Duration::from_secs(u64::from(RETAINED_TTL) - 10));
     assert_eq!(
         source.publish1("me/cap/0001", true, 1, Some(RETAINED_TTL), b"replaced"),
         0,
@@ -1209,6 +1208,14 @@ fn retained_under_message_expiry(every_slot: bool) {
         source.publish1("me/over", true, 1, Some(RETAINED_TTL), b"no-room"),
         QUOTA_EXCEEDED,
         "the 4,097th retained topic"
+    );
+    // At the limit, not past an expiry: the refusal was answered before
+    // the first value of the fill could expire, `RETAINED_TTL` after its
+    // PUBLISH, which left after `start`.
+    assert!(
+        start.elapsed() < Duration::from_secs(u64::from(RETAINED_TTL)),
+        "the fill and the refusal took {:?}, past the first value's expiry",
+        start.elapsed()
     );
     // The last admitted topic is served; the refused one holds nothing.
     let (mut reader, _) = Client::session(addr, "retained-reader", true, 0);
