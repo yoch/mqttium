@@ -4,9 +4,9 @@
 //! store's lease.
 use super::*;
 
-/// The writer's Stop runs the explicit checkpoint, which joins the worker
-/// of the image: held at a gate that does not open, the writer does not
-/// answer. The coordinator's budget of five seconds bounds the stop, which
+/// With a write already refused at the cap, the writer's Stop runs the
+/// explicit checkpoint, which joins the worker of the image: held at a
+/// gate that does not open, the writer does not answer. The coordinator's budget of five seconds bounds the stop, which
 /// is reported incomplete (`writer_deadline`, outcome unknown), never
 /// `stopped`; the store stays leased until the worker ends.
 #[test]
@@ -51,6 +51,25 @@ fn a_stop_with_the_image_held_returns_within_the_writer_budget_incomplete() {
             .log_store_for_test()
             .unwrap()
             .image_in_progress()
+    );
+    // A write at the cap is refused while the worker is held: the stop
+    // below starts from that state.
+    let mut refused = false;
+    for n in 0..40u8 {
+        let created = writer_loop.admin_for_test(mqttiumd_store_api::AdminCommand::CreateSession {
+            client_id: vec![b'c', n],
+        });
+        if created.is_err() {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "a write at the cap is refused");
+    assert!(
+        writer_loop
+            .log_store_for_test()
+            .unwrap()
+            .is_checkpoint_stalled()
     );
     let exit = writer.stepped_exit_cell();
     let driver = std::thread::spawn(move || {

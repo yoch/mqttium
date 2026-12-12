@@ -11406,6 +11406,9 @@ mod immediate_reply;
 #[path = "runtime_tests/inflight_release.rs"]
 mod inflight_release;
 #[cfg(feature = "test-hooks")]
+#[path = "runtime_tests/log_cap_maintenance.rs"]
+mod log_cap_maintenance;
+#[cfg(feature = "test-hooks")]
 #[path = "runtime_tests/log_checkpoint_stall.rs"]
 mod log_checkpoint_stall;
 #[path = "runtime_tests/message_clock_retry.rs"]
