@@ -1555,8 +1555,8 @@ impl ConnCore {
             (Queue::Owned(slot), Queue::Owned(slot))
         } else {
             (
-                Queue::Shared(Mutex::new(to_core)),
-                Queue::Shared(Mutex::new(outgoing)),
+                Queue::Shared(Box::new(Mutex::new(to_core))),
+                Queue::Shared(Box::new(Mutex::new(outgoing))),
             )
         };
         Arc::new(Self {

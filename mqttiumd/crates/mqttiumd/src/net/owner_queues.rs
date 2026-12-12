@@ -231,8 +231,9 @@ pub(super) fn live_conns() -> usize {
 }
 
 /// One of a connection's queues: behind a mutex, or in its owner's slab.
+/// The mutex is boxed: an owned connection does not carry its room.
 pub(super) enum Queue<T> {
-    Shared(Mutex<T>),
+    Shared(Box<Mutex<T>>),
     Owned(Slot),
 }
 
@@ -241,7 +242,7 @@ impl<T: OwnedField> Queue<T> {
     #[inline]
     pub(super) fn hold(&self) -> Hold<'_, T> {
         match self {
-            Self::Shared(mutex) => Hold::Shared(mutex),
+            Self::Shared(mutex) => Hold::Shared(mutex.as_ref()),
             Self::Owned(slot) => Hold::Owned(owned_conn(*slot), PhantomData),
         }
     }
