@@ -3490,6 +3490,9 @@ impl From<SyncSender<Write>> for Outbound {
 pub(crate) struct ReadyQueue {
     has_pending: AtomicBool,
     queue: Mutex<Vec<u64>>,
+    /// Tests: the publications that took `queue`'s lock.
+    #[cfg(test)]
+    publications: AtomicUsize,
 }
 
 impl ReadyQueue {
@@ -3497,12 +3500,16 @@ impl ReadyQueue {
         Arc::new(Self {
             has_pending: AtomicBool::new(false),
             queue: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            publications: AtomicUsize::new(0),
         })
     }
 
     #[inline]
     fn push(&self, id: u64) {
         if let Ok(mut queue) = self.queue.lock() {
+            #[cfg(test)]
+            self.publications.fetch_add(1, Ordering::Relaxed);
             queue.push(id);
             self.has_pending.store(true, Ordering::Release);
         }
@@ -3514,11 +3521,19 @@ impl ReadyQueue {
             return;
         }
         if let Ok(mut queue) = self.queue.lock() {
+            #[cfg(test)]
+            self.publications.fetch_add(1, Ordering::Relaxed);
             queue.extend(ids.drain(..));
             self.has_pending.store(true, Ordering::Release);
         } else {
             ids.clear();
         }
+    }
+
+    /// Tests: the publications that took the lock since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_publications_for_test(&self) -> usize {
+        self.publications.swap(0, Ordering::Relaxed)
     }
 
     /// Whether the connection `id` is queued as ready, without taking it.
@@ -9809,6 +9824,65 @@ mod tests {
         conn2.close();
         finish(&mut conn1);
         finish(&mut conn2);
+    }
+
+    /// The single-owner pass holds the coordinator's publications as a
+    /// reactor thread's pass does: two connections that become active in
+    /// one pass take the ready list's lock once and signal the coordinator
+    /// once.
+    #[test]
+    fn core_wake_single_owner_pass_coalesces_two_connections_into_one_lock_and_wake() {
+        let owner = Reactors::inline_for_test();
+        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let ready = ReadyQueue::new();
+        let wake = Wake::new();
+        let (s1, mut peer1) = socket_pair();
+        let (s2, mut peer2) = socket_pair();
+        let mut conn1 = spawn_plain_ready_on(
+            &owner.0,
+            s1,
+            Arc::clone(&clock),
+            wake.clone(),
+            (Arc::clone(&ready), 1),
+        );
+        let mut conn2 =
+            spawn_plain_ready_on(&owner.0, s2, clock, wake.clone(), (Arc::clone(&ready), 2));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(conn1.core.link.rests() && conn2.core.link.rests()) {
+            assert!(Instant::now() < deadline, "the tasks did not rest");
+            owner.pass(Duration::from_millis(10));
+        }
+        let mut drained = Vec::new();
+        ready.drain_into(&mut drained);
+        let _ = conn1.take_activity();
+        let _ = conn2.take_activity();
+        let _ = wake.take();
+        let _ = wake.take_sets_for_test();
+        let _ = ready.take_publications_for_test();
+
+        // Both packets are in their sockets before the pass polls: one pass
+        // runs both tasks.
+        peer1.write_all(&[0xc0, 0]).unwrap();
+        peer2.write_all(&[0xc0, 0]).unwrap();
+        owner.pass(Duration::from_secs(5));
+
+        let mut ids = Vec::new();
+        ready.drain_into(&mut ids);
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2], "both connections of the pass are listed ready");
+        assert_eq!(
+            ready.take_publications_for_test(),
+            1,
+            "two connections active in one single-owner pass take the ready list's lock once"
+        );
+        let sets = wake.take_sets_for_test();
+        assert_eq!(
+            sets.len(),
+            1,
+            "two connections active in one single-owner pass signal one wake: {sets:?}"
+        );
+        conn1.close();
+        conn2.close();
     }
 
     /// `BURST_TIME` yield witness: a task that publishes to `ReadyQueue` and
