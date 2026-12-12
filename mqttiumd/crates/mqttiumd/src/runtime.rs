@@ -4443,6 +4443,9 @@ impl Runtime<'_> {
                 if deferral_connection(&input).is_some() {
                     self.note_deferred_pop_of(generation);
                 }
+                if Self::is_route_packet(&input) {
+                    self.deferred_route_packets -= 1;
+                }
                 match &input {
                     Input::Packet {
                         packet:
