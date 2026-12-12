@@ -2084,13 +2084,15 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
     let script = Arc::new(Mutex::new(Script::default()));
     let mut run = Run::new("cap-stall", &script);
     // Opened by the test below; by itself only long after any bound here.
-    let (gate, open) =
-        closed_gate_within(CAP_WORKER_WAIT * 4 + std::time::Duration::from_secs(10));
+    let (gate, open) = closed_gate_within(CAP_WORKER_WAIT * 4 + std::time::Duration::from_secs(10));
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
     run.step_to_the_cap();
     let held = run.world.store.snapshot().unwrap();
-    let segments = (std::fs::read(run.wal()).unwrap(), std::fs::read(run.next()).unwrap());
+    let segments = (
+        std::fs::read(run.wal()).unwrap(),
+        std::fs::read(run.next()).unwrap(),
+    );
     for attempt in 0..3 {
         let started = std::time::Instant::now();
         let answer = run.step_once();
@@ -2103,7 +2105,10 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
     }
     assert_eq!(run.world.store.snapshot().unwrap(), held, "nothing applied");
     assert_eq!(
-        (std::fs::read(run.wal()).unwrap(), std::fs::read(run.next()).unwrap()),
+        (
+            std::fs::read(run.wal()).unwrap(),
+            std::fs::read(run.next()).unwrap()
+        ),
         segments,
         "nothing written, both segments kept"
     );
@@ -2124,7 +2129,11 @@ fn a_frame_at_the_cap_is_refused_at_once_while_the_image_is_written() {
     assert_eq!(second_process_opens(&run.path), "WriterAlive");
     open.send(()).unwrap();
     await_image(&run.world.store);
-    assert_eq!(run.step_once(), Ok(true), "the rotation completes, then the frame");
+    assert_eq!(
+        run.step_once(),
+        Ok(true),
+        "the rotation completes, then the frame"
+    );
     assert!(!run.world.store.is_checkpoint_stalled(), "the episode ends");
     let stats = run.world.store.checkpoint_stats();
     assert_eq!(stats.cap_waits, 1, "{stats:?}");
@@ -2166,13 +2175,20 @@ fn a_worker_that_ends_within_the_wait_at_the_cap_holds_no_frame() {
             open.send(()).unwrap();
         }))
     };
-    assert_eq!(run.step_once(), Ok(true), "the frame at the cap is committed");
+    assert_eq!(
+        run.step_once(),
+        Ok(true),
+        "the frame at the cap is committed"
+    );
     if let Some(opener) = opener {
         opener.join().unwrap();
     }
     let stats = run.world.store.checkpoint_stats();
     assert_eq!((stats.cap_waits, stats.cap_stalls), (1, 0), "{stats:?}");
-    assert!(!run.world.store.take_checkpoint_stall_notice(), "nothing reported");
+    assert!(
+        !run.world.store.take_checkpoint_stall_notice(),
+        "nothing reported"
+    );
     let expected = run.world.store.snapshot().unwrap();
     let Run {
         dir, path, world, ..

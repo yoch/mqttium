@@ -7678,10 +7678,9 @@ mod tests {
         let (open, gate) = std::sync::mpsc::channel::<()>();
         let gate = std::sync::Mutex::new(gate);
         log.set_image_gate(Some(Arc::new(move || {
-            let _ = gate
-                .lock()
-                .unwrap()
-                .recv_timeout(mqttiumd_store_volatile::log::CAP_WORKER_WAIT * 4 + Duration::from_secs(10));
+            let _ = gate.lock().unwrap().recv_timeout(
+                mqttiumd_store_volatile::log::CAP_WORKER_WAIT * 4 + Duration::from_secs(10),
+            );
         })));
         log.set_checkpoint_bytes(0);
         let mut store = StoreBackend::Log(log);
@@ -7727,7 +7726,10 @@ mod tests {
             assert!(Instant::now() < deadline, "the worker ends");
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(create(&mut store, 99).0, "committed once the image is written");
+        assert!(
+            create(&mut store, 99).0,
+            "committed once the image is written"
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7783,9 +7785,7 @@ mod tests {
             |store: &StoreBackend| matches!(store, StoreBackend::Log(log) if log.is_stalled());
         // A write at the cap is refused at once while the worker writes the
         // image; the first one after it ended installs the image.
-        let busy = |store: &StoreBackend| {
-            matches!(store, StoreBackend::Log(log) if log.image_in_progress())
-        };
+        let busy = |store: &StoreBackend| matches!(store, StoreBackend::Log(log) if log.image_in_progress());
         let deadline = Instant::now() + Duration::from_secs(60);
         for n in 0..4u8 {
             if stalled(&store) {

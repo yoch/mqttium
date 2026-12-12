@@ -484,11 +484,7 @@ fn image_replaced() -> OpenError {
 /// directory (`own_temp_dir`). Either check failing, or the identity of the
 /// image unreadable, is an error; the image is removed only when it was not
 /// renamed.
-fn rename_pinned(
-    points: &mut Points,
-    image: &PreparedImage,
-    path: &Path,
-) -> Result<(), OpenError> {
+fn rename_pinned(points: &mut Points, image: &PreparedImage, path: &Path) -> Result<(), OpenError> {
     let id = match image_id(points, image) {
         Ok(id) => id,
         Err(error) => {
@@ -1156,6 +1152,12 @@ enum Repair {
     Checkpoint,
     Log,
 }
+
+/// A started image worker, and the channel its end disconnects.
+type ImageWorker = (
+    JoinHandle<Result<PreparedImage, OpenError>>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 /// How far a rotation may be advanced, and whether it may wait.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2033,16 +2035,7 @@ impl LogStore {
 
     /// Starts the worker that writes the image of `state`. It holds a
     /// share of the lease until it exits; it renames nothing.
-    fn spawn_image(
-        &self,
-        state: &Arc<DurableState>,
-    ) -> Result<
-        (
-            JoinHandle<Result<PreparedImage, OpenError>>,
-            std::sync::mpsc::Receiver<()>,
-        ),
-        OpenError,
-    > {
+    fn spawn_image(&self, state: &Arc<DurableState>) -> Result<ImageWorker, OpenError> {
         let path = self.path.clone();
         let temp_dir = self.temp_dir.clone();
         let policy = self.policy.clone();
@@ -2394,8 +2387,7 @@ impl LogStore {
         if self.repair == Some(Repair::Log) {
             let revision = self.store.revision;
             let incarnation = self.store.ledger.incarnation();
-            let (wal, footer_key) =
-                write_fresh_wal_atomic(
+            let (wal, footer_key) = write_fresh_wal_atomic(
                 &mut self.points,
                 &self.temp_dir,
                 &self.wal_path,
