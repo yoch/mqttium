@@ -697,7 +697,11 @@ fn a_session_clock_stopped_before_a_parked_rows_expiry_makes_no_short_waits() {
             tick: start.tick + 1_000_000_000 - 1,
         });
         let frozen = crate::mono::Frozen::at(Instant::now());
+        let origin = frozen.now();
         let mut projected: Vec<Instant> = Vec::new();
+        // Each pass, for the report of a failure: its instant, the wait
+        // it decided, the projection and the tick's obligations then.
+        let mut passes: Vec<String> = Vec::new();
         for _ in 0..200 {
             let now = frozen.now();
             let before = runtime.progress;
@@ -705,6 +709,19 @@ fn a_session_clock_stopped_before_a_parked_rows_expiry_makes_no_short_waits() {
             let idle = runtime.progress == before;
             let _ = runtime.wake.take();
             let end = runtime.after_pass(idle, true, now).wait_until();
+            let since = |at: Instant| at.saturating_duration_since(origin);
+            passes.push(format!(
+                "at {:?}: idle {idle}, wait until {:?}, projection {:?}, parked {}, obligations {:?}",
+                since(now),
+                end.map(|until| until.map(since)),
+                runtime.parked_page_due.map(since),
+                runtime.parked_pages.len(),
+                runtime
+                    .tick_obligations(now)
+                    .into_iter()
+                    .map(|(name, at)| (name, since(at)))
+                    .collect::<Vec<_>>()
+            ));
             if let Some(due) = runtime.parked_page_due
                 && projected.last() != Some(&due)
             {
@@ -728,8 +745,10 @@ fn a_session_clock_stopped_before_a_parked_rows_expiry_makes_no_short_waits() {
         );
         assert!(
             short <= 1,
-            "{short} of {} projections of the expiry came less than a millisecond after the previous",
-            projected.len()
+            "{short} of {} projections of the expiry came less than a millisecond after the previous; \
+             the passes:\n{}",
+            projected.len(),
+            passes.join("\n")
         );
     });
 }
