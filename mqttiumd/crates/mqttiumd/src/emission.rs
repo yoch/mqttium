@@ -53,6 +53,10 @@ impl Lent {
     /// Takes the payload out of an emission: the frame's payload segment,
     /// `None` for an empty payload (the encoder's convention). Any other
     /// effect comes back unchanged.
+    #[expect(
+        clippy::result_large_err,
+        reason = "an effect that is not an emission is handed back by value"
+    )]
     pub(crate) fn take(effect: OwnedEffect) -> Result<(Self, Option<SharedBytes>), OwnedEffect> {
         let (id, effect) = effect.into_parts();
         let (rest, payload) = match effect {
@@ -229,7 +233,9 @@ mod tests {
     #[test]
     fn a_refused_frame_gives_the_emission_back_as_it_was_offered() {
         for payload in [&b"payload"[..], &b""[..]] {
-            let (lent, segment) = Lent::take(qos0(payload)).ok().expect("an emission");
+            let Ok((lent, segment)) = Lent::take(qos0(payload)) else {
+                panic!("an emission");
+            };
             assert_eq!(segment.is_some(), !payload.is_empty());
             assert_eq!(lent.restore(segment), qos0(payload));
         }
@@ -243,7 +249,9 @@ mod tests {
                 continuation: ContinuationId::new(9),
             },
         );
-        let back = Lent::take(other).err().expect("not an emission");
+        let Err(back) = Lent::take(other) else {
+            panic!("not an emission");
+        };
         assert!(matches!(back.effect(), Effect::Continue { .. }));
     }
 }
