@@ -43,28 +43,42 @@ depend on one sector write; this record describes the corrected form.
   seal from the flags byte.
 - `<path>.mlog.next`: present only during a rotation. An ordinary unsealed
   v2 segment based at `R1`.
-- `<path>.mqttiumd-tmp/`: the temporary directory of the store, created
-  under the lease with mode `0o700` (the umask only removes bits: never
-  more open than that) and marked by the file `owner`, whose content is
-  exactly `mqttiumd log store temporary directory\n`. It holds only
-  temporary files, never needed across a restart: `snapshot.<pid>.<seq>.tmp`
-  (a checkpoint image; SQLite may leave its `-journal` beside it) and
-  `mlog.rotate.<pid>.<seq>.tmp` (a segment before its rename). The record
-  is published atomically: written and synced as `owner.staging`, renamed
-  to `owner`, the directory synced; a power loss leaves the record whole
-  or absent, with at most a torn staging file. An open
-  adopts an existing directory only when it is owned by the effective user
-  of the process and writable neither by its group nor by others
-  (`mode & 0o022 == 0`), and holds that record; or holds nothing else than
-  a prefix of the record (written in place by an earlier form of this
-  change) or no record, and at most a staging file that is a torn write of
-  the record (no longer than it, each byte the record's or zero): the
-  record is then published again. A staging file beside a whole record is
-  removed; one with any other content refuses the open. It removes there
-  only regular files with a temporary name, and refuses to open
-  (`log_temporary_directory_not_owned`) when anything else is at that name,
-  a directory another user made or may write to included, empty or
-  marked; such a directory is left as it is (no `chmod`). In a directory
+- `<path>.mqttiumd-tmp/`: the temporary directory of the store, mode
+  `0o700` (the umask only removes bits: never more open than that), marked
+  by the file `owner`, whose content is exactly
+  `mqttiumd log store temporary directory\n`. It holds only temporary
+  files, never needed across a restart: `snapshot.<pid>.<seq>.tmp` (a
+  checkpoint image; SQLite may leave its `-journal` beside it) and
+  `mlog.rotate.<pid>.<seq>.tmp` (a segment before its rename).
+- It is published whole, under the lease, when it is missing: a new
+  directory is built under a fresh name beside it,
+  `<path>.mqttiumd-tmp.<pid>.<seq>.new`; `owner` is created there as a new
+  file (never an existing one: a name there could be a link to someone's
+  file), written and synced; the built directory is synced, renamed to
+  `<path>.mqttiumd-tmp` only if that name does not exist
+  (`renameat2(RENAME_NOREPLACE)` on Linux; elsewhere a check just before
+  the rename), and the parent directory synced. So the name holds a whole
+  marked directory or nothing. A failure before the rename removes what
+  was built. An interrupted first open (a crash or a power loss before the
+  rename) leaves only `<path>.mqttiumd-tmp.<pid>.<seq>.new`, which no open
+  adopts or removes and the next open does not need (it builds another):
+  the operator removes it at leisure. A power loss after the rename and
+  before the parent's sync leaves the name or the built directory, both
+  handled. A name created meanwhile by anyone refuses the open and is not
+  touched.
+- An open adopts an existing directory only when it is owned by the
+  effective user of the process, writable neither by its group nor by
+  others (`mode & 0o022 == 0`), and holds `owner` as a regular file whose
+  content is exactly the record (at most its length and one byte are
+  read). Anything else is refused and left as it is (no `chmod`, nothing
+  written or removed there): a file, a link, a directory another user made
+  or may write to (`log_temporary_directory_not_owned`), or a private
+  directory without the whole record (`log_temporary_directory_unmarked`:
+  written by an earlier form of this change, interrupted, or someone
+  else's). The operator then checks that directory and removes it; the
+  next open publishes a new one. The store writes into no file of a
+  directory it has not adopted. In an adopted directory it removes only
+  regular files with a temporary name. In a directory
   private to the effective user no other user can create, rename or
   remove a name, which is what lets the store hand its files over by name
   below. The events journal may not lie inside it, nor reach it through a
@@ -423,7 +437,7 @@ Everything this record changes in what is written, in one place:
 |---|---|---|
 | `.mlog` header flags | `0x0001` unsealed, `0x0007` sealed (one byte written in place) | `0x0003` (the one-bit seal of the rotation line before its review): refused as `UnsupportedLogFormat` when written whole with its check, as `Corrupt` when the check is that of a legal value (below) |
 | `<path>.mlog.next` | an ordinary unsealed v2 segment | |
-| `<path>.mqttiumd-tmp/` and its `owner` record | created at every open of a `log` store, mode `0o700`, kept; the record published by a rename from `owner.staging` | temporaries beside the database: `<path>.mlog.rotate.*.tmp` no longer created or removed; `<path>.snapshot.<pid>.<seq>.tmp` no longer created by the `log` store, never removed by it, and counted and reported at its open under the rule below |
+| `<path>.mqttiumd-tmp/` and its `owner` record | published whole at the first open of a `log` store (built as `<path>.mqttiumd-tmp.<pid>.<seq>.new`, renamed without replacement), mode `0o700`, kept | temporaries beside the database: `<path>.mlog.rotate.*.tmp` no longer created or removed; `<path>.snapshot.<pid>.<seq>.tmp` no longer created by the `log` store, never removed by it, and counted and reported at its open under the rule below |
 | checkpoint `<path>` | unchanged SQLite format | |
 
 - A store written by the integration branch before this record (an
