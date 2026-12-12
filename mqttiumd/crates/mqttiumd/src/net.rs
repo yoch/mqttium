@@ -3671,7 +3671,7 @@ impl ReadyQueue {
                 }
             }
             ReadyInner::Owned(slot) => {
-                owner_queues::with_ready(*slot, |ready| ready.ids.extend(ids.drain(..)));
+                owner_queues::with_ready(*slot, |ready| ready.ids.append(ids));
             }
         }
     }
