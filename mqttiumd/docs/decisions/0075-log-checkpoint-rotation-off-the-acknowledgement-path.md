@@ -176,15 +176,19 @@ frame is never undone by a failed checkpoint.
 ### The worker and its lifetime
 
 - One worker thread per attempt writes the image of the state at `R1`
-  (`prepare_state_image`). It holds an `Arc` of the writer lease until it
-  exits and renames nothing: installation, promotion and every directory
-  sync stay on the writer.
-- The writer never blocks on the worker on the request path: after a
-  write it looks at `JoinHandle::is_finished` and joins only a finished
-  worker; at the cap it waits at most `CAP_WORKER_WAIT` (zero) for the
-  worker to signal its end, then joins it only if it ended (see
-  Backpressure). The worker never waits on the writer, so a join always
-  ends when the image write does. A worker that panics is a failed attempt; the state at `R1`
+  (`prepare_state_image`). It holds an `Arc` of the writer lease until its
+  image is written and renames nothing: installation, promotion and every
+  directory sync stay on the writer.
+- The worker publishes its result (the synced image, or the error) on a
+  channel before its thread ends; a panic disconnects the channel with no
+  result. The writer reads that channel, never the thread: after a write
+  without waiting, at the cap waiting at most `CAP_WORKER_WAIT` (zero)
+  (see Backpressure), in `compact` as long as it takes. The thread is
+  joined off the request path: a finished one is forgotten after a
+  commit, `Drop` joins the others. So a thread still tearing down after
+  its result was sent holds no request. The worker never waits on the
+  writer, so a read of its result ends when the image write does; a
+  result sent after the store is gone has its image removed. A worker that panics is a failed attempt; the state at `R1`
   (shared, `Arc<DurableState>`) is kept for the next one, and the
   temporary files of the store are removed after the join (the image the
   worker may have left among them).

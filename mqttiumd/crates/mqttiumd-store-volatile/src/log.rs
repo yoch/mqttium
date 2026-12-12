@@ -1156,10 +1156,11 @@ enum Checkpoint {
     /// a temporary name. Its result is the path of the synced image.
     Writing {
         state: Arc<DurableState>,
-        worker: JoinHandle<Result<PreparedImage, OpenError>>,
-        /// Disconnected when the worker's body ends (a panic included):
-        /// what a bounded wait at the cap waits on.
-        done: std::sync::mpsc::Receiver<()>,
+        worker: JoinHandle<()>,
+        /// The worker's result, sent before its thread ends; disconnected
+        /// without a result if it panicked. The writer reads the result
+        /// here and never joins the thread on the request path.
+        done: std::sync::mpsc::Receiver<ImageResult>,
     },
     /// `<path>` names the checkpoint at `R1`.
     Installed,
@@ -1175,10 +1176,10 @@ enum Repair {
 }
 
 /// A started image worker, and the channel its end disconnects.
-type ImageWorker = (
-    JoinHandle<Result<PreparedImage, OpenError>>,
-    std::sync::mpsc::Receiver<()>,
-);
+type ImageWorker = (JoinHandle<()>, std::sync::mpsc::Receiver<ImageResult>);
+
+/// What the worker publishes once its image is written, or failed.
+type ImageResult = Result<PreparedImage, OpenError>;
 
 /// How far a rotation may be advanced, and whether it may wait.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1259,6 +1260,8 @@ pub struct LogStore {
     repair: Option<Repair>,
     /// The last frame was refused at the cap of `.mlog.next`.
     cap_refused: bool,
+    /// Workers whose result was read and whose threads may still be ending.
+    ended_workers: Vec<JoinHandle<()>>,
     /// A failed repair is not attempted again before a frame until then.
     repair_after: Option<Instant>,
     /// A rename in the directory of the store whose directory sync failed:
@@ -1428,6 +1431,7 @@ impl LogStore {
                     rotation: None,
                     repair: None,
                     cap_refused: false,
+                    ended_workers: Vec::new(),
                     repair_after: None,
                     dir_sync_due: false,
                     stalled: false,
@@ -1630,6 +1634,7 @@ impl LogStore {
             rotation: None,
             repair: None,
             cap_refused: false,
+            ended_workers: Vec::new(),
             repair_after: None,
             dir_sync_due: false,
             stalled: false,
@@ -2094,25 +2099,31 @@ impl LogStore {
         let gate = self.image_gate.clone();
         #[cfg(feature = "log-write-points")]
         let teardown = self.teardown_gate.clone();
-        // Dropped when the body ends, normally or by a panic: the receiver
-        // then reads the end without joining.
-        let (ended, done) = std::sync::mpsc::channel::<()>();
+        // The result is sent before the thread ends; a panic drops the
+        // sender (declared first, dropped last) with no result.
+        let (result, done) = std::sync::mpsc::channel::<ImageResult>();
         std::thread::Builder::new()
             .name("mqttiumd-log-checkpoint".to_owned())
             .spawn(move || {
-                let ended = ended;
+                let result = result;
                 #[cfg(feature = "log-write-points")]
                 if let Some(gate) = gate {
                     gate();
                 }
                 let image =
                     prepare_state_image_in(&temp_dir, &path, &state, policy.as_ref(), &lease);
-                drop(ended);
+                // The share of the lease ends with the image: the thread's
+                // teardown holds nothing of the store.
+                drop(lease);
+                if let Err(std::sync::mpsc::SendError(Ok(image))) = result.send(image) {
+                    // The store is gone: its image is not installed.
+                    let _ = remove_file(&image.path);
+                }
+                drop(result);
                 #[cfg(feature = "log-write-points")]
                 if let Some(teardown) = teardown {
                     teardown();
                 }
-                image
             })
             .map(|worker| (worker, done))
             .map_err(OpenError::WriterLock)
@@ -2201,34 +2212,41 @@ impl LogStore {
                         }
                     }
                 }
-                Checkpoint::Writing { worker, done, .. } => {
-                    // At the cap the writer waits at most `CAP_WORKER_WAIT`
-                    // for the worker to end (its end signals `done`, by a
-                    // send or by the sender dropped, a panic included);
-                    // after a commit it does not wait at all.
-                    let ended = worker.is_finished()
-                        || (mode == Advance::AtCap
-                            && !matches!(
-                                done.recv_timeout(CAP_WORKER_WAIT),
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                            ));
-                    if mode != Advance::Join && !ended {
+                Checkpoint::Writing { done, .. } => {
+                    // The worker's result, read where it is published: at
+                    // once after a commit, at most `CAP_WORKER_WAIT` at the
+                    // cap, as long as it takes for the explicit checkpoint.
+                    // The thread itself is never joined here: it may still
+                    // be tearing down after its result was sent.
+                    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+                    let published = match mode {
+                        Advance::Background => match done.try_recv() {
+                            Ok(result) => Some(Ok(result)),
+                            Err(TryRecvError::Empty) => None,
+                            Err(TryRecvError::Disconnected) => Some(Err(())),
+                        },
+                        Advance::AtCap => match done.recv_timeout(CAP_WORKER_WAIT) {
+                            Ok(result) => Some(Ok(result)),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => Some(Err(())),
+                        },
+                        Advance::Join => Some(done.recv().map_err(|_| ())),
+                    };
+                    let Some(published) = published else {
                         return Ok(false);
-                    }
+                    };
                     let Checkpoint::Writing { state, worker, .. } =
                         std::mem::replace(&mut rotation.checkpoint, Checkpoint::Installed)
                     else {
                         unreachable!("matched above");
                     };
-                    // Finished, or the explicit checkpoint: the worker never
-                    // waits on the writer, so this join ends when its image
-                    // write does.
-                    let joined = worker.join();
+                    // Joined later, off the request path (`reap_workers`).
+                    self.ended_workers.push(worker);
                     self.image_joined();
-                    let installed = match joined {
+                    let installed = match published {
                         Ok(Ok(image)) => self.install_prepared(&image),
                         Ok(Err(error)) => Err(error),
-                        Err(_) => {
+                        Err(()) => {
                             // Its image, if it made one, is left behind.
                             remove_leftover_temps(&self.temp_dir);
                             Err(OpenError::WriterLock(std::io::Error::other(
@@ -2346,12 +2364,15 @@ impl LogStore {
         if !matches!(rotation.checkpoint, Checkpoint::Writing { .. }) {
             return;
         }
-        let Checkpoint::Writing { state, worker, .. } =
-            std::mem::replace(&mut rotation.checkpoint, Checkpoint::Installed)
+        let Checkpoint::Writing {
+            state,
+            worker,
+            done,
+        } = std::mem::replace(&mut rotation.checkpoint, Checkpoint::Installed)
         else {
             unreachable!("matched above");
         };
-        match worker.join() {
+        match done.recv() {
             Ok(Ok(image)) => {
                 let _ = remove_file(&image.path);
             }
@@ -2360,6 +2381,13 @@ impl LogStore {
         }
         rotation.checkpoint = Checkpoint::Pending { state, retry_at: 0 };
         self.image_joined();
+        self.ended_workers.push(worker);
+    }
+
+    /// Forgets the threads of ended workers that have finished; never
+    /// waits. `Drop` joins the others.
+    fn reap_workers(&mut self) {
+        self.ended_workers.retain(|worker| !worker.is_finished());
     }
 
     /// Renames `.mlog.next` over `.mlog`, once the checkpoint that
@@ -2496,14 +2524,8 @@ impl LogStore {
     /// one when the log reached its threshold. The commit that brought the
     /// log here is synchronised and stays valid whatever happens here.
     fn maybe_compact(&mut self) {
+        self.reap_workers();
         if let Some(rotation) = self.rotation.as_ref() {
-            let idle = match &rotation.checkpoint {
-                Checkpoint::Writing { worker, .. } => !worker.is_finished(),
-                _ => false,
-            };
-            if idle {
-                return;
-            }
             let before = self.rotation_phase();
             let started = Instant::now();
             let _ = self.advance_rotation(Advance::Background);
@@ -2770,6 +2792,9 @@ impl LogStore {
 impl Drop for LogStore {
     fn drop(&mut self) {
         self.join_worker();
+        for worker in self.ended_workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 
