@@ -1278,11 +1278,12 @@ pub struct LogStore {
     /// Whether the stall was reported ([`LogStore::take_stall_notice`]).
     stall_reported: bool,
     /// A frame was refused at the cap while the worker was still writing
-    /// the image: cleared when that worker is joined.
+    /// the image: cleared when that worker's result is read.
     image_stall: bool,
-    /// Whether this episode was reported
-    /// ([`LogStore::take_checkpoint_stall_notice`]).
-    image_stall_reported: bool,
+    /// Episodes of `image_stall` not yet reported
+    /// ([`LogStore::take_checkpoint_stall_notice`]): an episode that ended
+    /// before the report was read is still reported.
+    image_stalls_unreported: u32,
     /// What looks like checkpoint images an earlier binary left beside the
     /// database, found at the open and kept (`images_left_beside`).
     left_beside: Vec<PathBuf>,
@@ -1442,7 +1443,7 @@ impl LogStore {
                     stalled: false,
                     stall_reported: false,
                     image_stall: false,
-                    image_stall_reported: false,
+                    image_stalls_unreported: 0,
                     left_beside,
                     left_beside_reported: false,
                     points,
@@ -1645,7 +1646,7 @@ impl LogStore {
             stalled: false,
             stall_reported: false,
             image_stall: false,
-            image_stall_reported: false,
+            image_stalls_unreported: 0,
             left_beside,
             left_beside_reported: false,
             points,
@@ -1746,8 +1747,8 @@ impl LogStore {
     /// be done by the operator: writes resume once the image is written. A
     /// worker that never finishes holds the episode, and the store's lease.
     pub fn take_checkpoint_stall_notice(&mut self) -> bool {
-        let notice = self.image_stall && !self.image_stall_reported;
-        self.image_stall_reported |= notice;
+        let notice = self.image_stalls_unreported > 0;
+        self.image_stalls_unreported = self.image_stalls_unreported.saturating_sub(1);
         notice
     }
 
@@ -1755,7 +1756,6 @@ impl LogStore {
     /// cap, if any, is over.
     fn image_joined(&mut self) {
         self.image_stall = false;
-        self.image_stall_reported = false;
     }
 
     /// The cause of a write answered unknown before its frame was written.
@@ -2340,7 +2340,10 @@ impl LogStore {
             Some(Checkpoint::Writing { .. })
         ) {
             // Still writing when it was looked at: not waited for.
-            self.image_stall = true;
+            if !self.image_stall {
+                self.image_stall = true;
+                self.image_stalls_unreported = self.image_stalls_unreported.saturating_add(1);
+            }
             self.stats.cap_stalls += 1;
             self.stats.cap_refusals += 1;
             return false;

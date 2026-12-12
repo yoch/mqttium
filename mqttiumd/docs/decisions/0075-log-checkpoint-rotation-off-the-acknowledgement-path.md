@@ -228,7 +228,8 @@ frame is never undone by a failed checkpoint.
   `log_checkpoint_stalled` `{"cause": "image_write_pending", "recovery":
   "automatic"}`, at the `ops` level) and ends when the worker is joined,
   which the first write after the image is written does; nothing is for
-  the operator to do. While the cap holds and the last attempt failed
+  the operator to do. An episode that ended before the report was read is
+  still reported: each episode is reported exactly once. While the cap holds and the last attempt failed
   less than `CHECKPOINT_RETRY_AFTER` (1 s) ago, the frame is refused too.
   In every case the refusal is a failed write (`Commit` unknown for a
   command): nothing is acknowledged that the store could not hold. A
