@@ -230,14 +230,79 @@ mod tests {
         )
     }
 
+    /// A QoS 2 emission whose every field differs from its default: DUP,
+    /// RETAIN and `started` set, an expiry and properties present.
+    fn publish(payload: &[u8]) -> OwnedEffect {
+        let (incarnation, epoch, owner) = (
+            mqttiumd_contract::ids::StoreIncarnation::new(2),
+            RunEpoch::new(3),
+            LogicalOwnerId::new(4),
+        );
+        OwnedEffect::new(
+            id(11),
+            Effect::EmitPublish {
+                connection: ConnectionKey {
+                    session: SessionId::new(5),
+                    generation: ConnectionGeneration::new(6),
+                },
+                delivery: DeliveryId {
+                    publication: mqttiumd_contract::ids::PublicationId::new(
+                        incarnation,
+                        epoch,
+                        owner,
+                        mqttiumd_contract::ids::PublicationSeq::new(7),
+                    ),
+                    index: 8,
+                },
+                cause: DeliveryCause::RetainedReplay,
+                qos: Qos::ExactlyOnce,
+                packet_id: OutboundPacketId::new(9).expect("non-zero"),
+                claim: OperationId::new(
+                    incarnation,
+                    epoch,
+                    owner,
+                    mqttiumd_contract::ids::OperationSeq::new(10),
+                ),
+                topic: bytes(b"t/2"),
+                payload: bytes(payload),
+                dup: true,
+                retain: true,
+                expiry: Some(Box::new(MessageExpiry {
+                    observed: mqttiumd_contract::message_expiry::MessageTime {
+                        domain: [12; 32],
+                        tick: 13,
+                    },
+                    interval: 14,
+                })),
+                properties: Some(Arc::new(PublishProperties {
+                    payload_format_indicator: Some(1),
+                    content_type: Some(bytes(b"text/plain")),
+                    response_topic: Some(bytes(b"r/1")),
+                    correlation_data: Some(bytes(b"c")),
+                    user_properties: Arc::from([(bytes(b"k"), bytes(b"v"))]),
+                })),
+                started: true,
+            },
+        )
+    }
+
+    /// The whole effect, its identity included, comes back from the
+    /// segment of its refused frame, with an empty payload (no segment) and
+    /// with a non-empty one.
     #[test]
     fn a_refused_frame_gives_the_emission_back_as_it_was_offered() {
-        for payload in [&b"payload"[..], &b""[..]] {
-            let Ok((lent, segment)) = Lent::take(qos0(payload)) else {
-                panic!("an emission");
-            };
-            assert_eq!(segment.is_some(), !payload.is_empty());
-            assert_eq!(lent.restore(segment), qos0(payload));
+        for make in [qos0 as fn(&[u8]) -> OwnedEffect, publish] {
+            for payload in [&b"payload"[..], &b""[..]] {
+                let Ok((lent, segment)) = Lent::take(make(payload)) else {
+                    panic!("an emission");
+                };
+                assert_eq!(segment.is_some(), !payload.is_empty());
+                assert_eq!(
+                    segment.as_ref().map(SharedBytes::as_slice),
+                    (!payload.is_empty()).then_some(payload)
+                );
+                assert_eq!(lent.restore(segment), make(payload));
+            }
         }
     }
 
