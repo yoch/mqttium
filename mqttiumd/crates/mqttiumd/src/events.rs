@@ -458,7 +458,8 @@ impl Counted<'_> {
         self.events.records(kind)
     }
 
-    #[inline]
+    /// Tests: `Events::tally`, counted here when it is a fast kind.
+    #[cfg(test)]
     pub(crate) fn tally(&self, kind: &str) {
         if !self.local.count(kind) {
             self.events.tally(kind);
