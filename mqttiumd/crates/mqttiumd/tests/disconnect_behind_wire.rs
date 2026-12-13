@@ -1,6 +1,6 @@
 //! A client with a Will fills its receive window with QoS 2 publications,
 //! sends one more, which waits for a slot, then a normal DISCONNECT, and
-//! ends its stream in the same burst (a FIN, or a reset): the DISCONNECT
+//! ends its stream in the same burst with a FIN: the DISCONNECT
 //! was read before the end, the close is the client's, and the Will is not
 //! published. In both serving modes, against the executable.
 #![cfg(target_os = "linux")]
@@ -204,7 +204,12 @@ fn publish_qos2(id: u16) -> Vec<u8> {
     packet(0x34, &body)
 }
 
-fn disconnect_behind_a_waiting_publication(reset: bool) {
+/// The reset form of this case is witnessed at the runtime level
+/// (`runtime_tests/disconnect_behind_deferred.rs`), where the transport is
+/// observed to have decoded the burst before the reset: on the wire a
+/// reset may legitimately discard bytes the broker has not read yet.
+#[test]
+fn a_disconnect_behind_a_waiting_publication_then_a_fin_discards_the_will() {
     for mode in MODES {
         let broker = Broker::start(mode);
         let mut watcher = broker.connected(b"behind-watcher");
@@ -229,19 +234,11 @@ fn disconnect_behind_a_waiting_publication(reset: bool) {
         }
         burst.extend_from_slice(&[0xe0, 0]);
         client.write_all(&burst).unwrap();
-        if reset {
-            // The broker reads the burst before the reset.
-            std::thread::sleep(Duration::from_millis(300));
-            let socket = socket2::Socket::from(client);
-            socket.set_linger(Some(Duration::ZERO)).unwrap();
-            drop(socket);
-        } else {
-            client.shutdown(Shutdown::Write).unwrap();
-            let mut rest = Vec::new();
-            let _ = client.read_to_end(&mut rest);
-        }
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest);
         let code = broker.close_of(&connection, Duration::from_secs(5));
-        assert_eq!(code, "client_disconnect", "{mode:?}, reset {reset}");
+        assert_eq!(code, "client_disconnect", "{mode:?}");
         watcher
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
@@ -249,20 +246,10 @@ fn disconnect_behind_a_waiting_publication(reset: bool) {
         match watcher.read(&mut byte) {
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             other => {
-                panic!("{mode:?}, reset {reset}: the Will was published: {other:?} {byte:02x?}")
+                panic!("{mode:?}: the Will was published: {other:?} {byte:02x?}")
             }
         }
     }
-}
-
-#[test]
-fn a_disconnect_behind_a_waiting_publication_then_a_fin_discards_the_will() {
-    disconnect_behind_a_waiting_publication(false);
-}
-
-#[test]
-fn a_disconnect_behind_a_waiting_publication_then_a_reset_discards_the_will() {
-    disconnect_behind_a_waiting_publication(true);
 }
 
 fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
