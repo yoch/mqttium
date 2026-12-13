@@ -64,6 +64,12 @@ class OperationalEventDetailsTests(unittest.TestCase):
             ("log_checkpoint_stalled", {"cause": "image_write_pending", "recovery": "automatic"},
              "PASS"),
             ("log_store_leftovers", {"images": 2, "cleanup": "operator"}, "PASS"),
+            ("log_checkpoint_failed", {"cause": "Io", "forced": False}, "PASS"),
+            ("log_checkpoint_failed", {"cause": "Io", "forced": False, "refusing_since_ms": 0},
+             "PASS"),
+            ("log_checkpoint_failed",
+             {"cause": "Io", "forced": False, "refusing_since_ms": 30000}, "PASS"),
+            ("log_checkpoint_saved", {"forced": False}, "PASS"),
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "events.jsonl"
