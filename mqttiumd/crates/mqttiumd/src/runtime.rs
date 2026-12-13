@@ -5095,13 +5095,12 @@ impl Runtime<'_> {
             // waits for.
             let _ = window.admit(id.get(), *qos);
         }
-        // The authorization policy, as `Runtime::packet_at` applies it once
-        // the session is open: a judgement of the packet and the
-        // transport's principal, no store state.
+        // The authorization policy, as `Runtime::packet_at` applies it,
+        // whether the session is open or its Open pending: a judgement of
+        // the packet and the transport's principal, no store state.
         let policy = self
             .security
             .as_ref()
-            .filter(|_| peer.connected)
             .map(|security| (&security.policy, peer.io.principal()));
         for (index, (first, body)) in packets.into_iter().enumerate() {
             let refused = |code| Some((index, PrefixDecision::Refused(code)));
