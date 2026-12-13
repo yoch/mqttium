@@ -554,8 +554,11 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         .map_err(std::io::Error::from)
 }
 
-/// Elsewhere the absence is checked just before the rename: the window
-/// between the two is open to the effective user only.
+/// Elsewhere (musl and other C libraries, other systems: the `nix` crate
+/// exposes `renameat2` with the GNU C library only) the absence is checked
+/// just before the rename. In the window between the two, a directory
+/// another process created at `to` (empty) would be replaced: the
+/// stable-directory assumption of record 0075 excludes it.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(to) {
@@ -622,7 +625,9 @@ fn publish_temp_dir(points: &mut Points, dir: &Path) -> Result<(), OpenError> {
         return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
             temp_dir_not_owned()
         } else {
-            OpenError::WriterLock(error)
+            // A file system without the rename that replaces nothing
+            // (`EINVAL`), among others: the path and the cause are named.
+            naming(&built, error)
         });
     }
     points.sync(StorePoint::OwnerRenamed, || sync_parent_dir(dir))
