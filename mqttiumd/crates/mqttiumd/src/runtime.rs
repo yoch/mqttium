@@ -1556,7 +1556,9 @@ impl Runtime<'_> {
                 if deferred.is_some_and(|at| now_instant < at) {
                     return Ok(());
                 }
-                if deferred.is_none() && self.message_expiry_retry_attempts >= MESSAGE_EXPIRY_RETRIES {
+                if deferred.is_none()
+                    && self.message_expiry_retry_attempts >= MESSAGE_EXPIRY_RETRIES
+                {
                     self.events
                         .emit(
                             "message_expiry_retry_exhausted",
@@ -2909,7 +2911,10 @@ impl Runtime<'_> {
                 peer_deadlines::fire_instant(self.last_clock_checkpoint, CHECKPOINT_PERIOD, false)
             })
             .flatten()
-            .map(|at| self.clock_checkpoint_deferred.map_or(at, |deferred| at.max(deferred)));
+            .map(|at| {
+                self.clock_checkpoint_deferred
+                    .map_or(at, |deferred| at.max(deferred))
+            });
         let degrade = (!self.checkpoint_degraded)
             .then(|| {
                 peer_deadlines::fire_instant(self.last_clock_checkpoint, CHECKPOINT_LATE, true)

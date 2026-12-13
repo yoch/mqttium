@@ -288,7 +288,9 @@ impl Runtime<'_> {
             return None;
         }
         if self.message_expiry_request.is_some() {
-            return self.message_expiry_retry.then(|| self.message_expiry_retry_at(now));
+            return self
+                .message_expiry_retry
+                .then(|| self.message_expiry_retry_at(now));
         }
         if self.message_expiry_input.is_some() {
             return None;
