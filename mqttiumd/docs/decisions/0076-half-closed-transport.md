@@ -1,6 +1,7 @@
 # 0076 — A transport whose peer ended its input stays open for output until the core closes it
 
-Status: **Proposed** (8 December 2026). Amends the first rule of
+Status: **Accepted** (13 December 2026, by the project owner; proposed
+8 December 2026). Amends the first rule of
 [ADR 0058](0058-client-disconnect-reasons-and-tls-close-notify.md), section
 "close_notify on an orderly TLS close". Applies to `mqttiumd` (`net.rs`:
 `Incoming::InputEnded`, `Parser::end`, `ConnCore::ended_input_turn`,
