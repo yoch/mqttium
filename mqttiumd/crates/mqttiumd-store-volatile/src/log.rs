@@ -2654,7 +2654,9 @@ impl LogStore {
         if self.rotation.is_some() {
             let within = self.within_cap(needed_end);
             if !within || self.repair.is_some() || self.settle_directory().is_err() {
-                self.cap_refused = !within;
+                // Temporary only when the cap was the cause: a stall or a
+                // repair met on the way is not.
+                self.cap_refused = !within && !self.stalled && self.repair.is_none();
                 self.encode_buf.clear();
                 return Err(());
             }
