@@ -42,6 +42,7 @@ impl ReceiveStep {
 /// Inline compact receive-window table (`MAXIMUM = 8`), laid out as a
 /// structure of arrays so `ids` packs into 16 bytes (one SIMD register) and
 /// the entire window fits in 96 bytes instead of 200 bytes.
+#[derive(Clone)]
 pub struct Window {
     serials: [u64; MAXIMUM],
     ids: [u16; MAXIMUM],
