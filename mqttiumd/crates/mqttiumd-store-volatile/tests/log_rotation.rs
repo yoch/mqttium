@@ -2937,6 +2937,40 @@ fn a_stall_met_at_the_cap_is_not_reported_as_a_cap_refusal() {
     );
 }
 
+/// A restarted process can have the process id of the one an interrupted
+/// first open left a built directory for (process 1 of a container), and
+/// the same counter: its names collide with the leftovers. The open takes
+/// the next free name, and leaves every leftover as it is.
+#[test]
+fn a_built_directory_left_under_the_next_name_does_not_stop_the_open() {
+    let dir = temp_dir("built-collision");
+    let path = dir.join("store.sqlite");
+    let seq = (1u64 << 40) + u64::from(std::process::id());
+    mqttiumd_store_volatile::log::advance_temporary_names_to(seq);
+    let mut left = Vec::new();
+    for n in seq..seq + 16 {
+        let name = dir.join(format!(
+            "store.sqlite.mqttiumd-tmp.{}.{n}.new",
+            std::process::id()
+        ));
+        std::fs::create_dir(&name).unwrap();
+        std::fs::write(name.join("owner"), b"left by an interrupted open").unwrap();
+        left.push(name);
+    }
+    let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
+    assert!(opened.is_ok(), "the open stops on a leftover's name: {opened:?}");
+    drop(opened);
+    for name in &left {
+        assert_eq!(
+            std::fs::read(name.join("owner")).unwrap(),
+            b"left by an interrupted open",
+            "{} is kept",
+            name.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One flipped bit of the flags of a header this binary wrote is damage,
 /// reported `Corrupt`: the header's check matches it with one of the two
 /// legal flags values. A header written whole with other flags, its check
