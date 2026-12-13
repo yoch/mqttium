@@ -2752,6 +2752,24 @@ impl Runtime<'_> {
         !lane.is_empty() && lane.parked_front().is_none_or(|park| self.released(park))
     }
 
+    /// Puts the opens released from aside back among the ordinary inputs
+    /// in the order their CONNECTs arrived (the number of their pending
+    /// request, `session_requests`): each goes ahead of the queued opens
+    /// that arrived after it, not to the back behind them.
+    #[cold]
+    #[inline(never)]
+    fn put_back_opens(&mut self, opens: &mut Vec<Input>) {
+        if opens.is_empty() {
+            return;
+        }
+        let mut arrival: BTreeMap<ConnectionGeneration, u64> = BTreeMap::new();
+        for (request, pending) in &self.session_requests {
+            arrival.entry(pending.connection).or_insert(*request);
+        }
+        self.inputs.insert_opens(opens, |input| {
+            lane::open_connection(input).and_then(|connection| arrival.get(&connection).copied())
+        });
+    }
     /// The ordinary inputs waiting aside whose release came.
     fn inputs_released_aside(&self) -> usize {
         if self.inputs.aside().is_empty() {
@@ -5094,9 +5112,11 @@ impl Runtime<'_> {
             if !self.inputs.aside().is_empty() {
                 let free = self.owner.outbox().free_slots();
                 let releases = &self.releases;
+                let mut opens = Vec::new();
                 let back = self
                     .inputs
-                    .release_aside(|park| park_released(releases, free, park));
+                    .release_aside(|park| park_released(releases, free, park), &mut opens);
+                self.put_back_opens(&mut opens);
                 // The inputs back from aside are this round's work too.
                 step_budget = step_budget
                     .saturating_add(back)
@@ -6118,9 +6138,12 @@ impl Runtime<'_> {
                 if applied && lifecycle_answered && !self.inputs.aside().is_empty() {
                     let free = self.owner.outbox().free_slots();
                     let releases = &self.releases;
-                    let back = self
-                        .inputs
-                        .release_aside_opens(|park| park_released(releases, free, park));
+                    let mut opens = Vec::new();
+                    let back = self.inputs.release_aside_opens(
+                        |park| park_released(releases, free, park),
+                        &mut opens,
+                    );
+                    self.put_back_opens(&mut opens);
                     step_budget = step_budget
                         .saturating_add(back)
                         .min(self.limits.drain_steps);
