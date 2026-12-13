@@ -103,14 +103,13 @@ pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 /// stalled socket; healthy sockets retire immediately upon that frame's own
 /// `Written::Complete` receipt.
 const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
-/// How long the owner waits for the answer to a session open before its
-/// one prompt resolution (ADR 0071): a third of [`CONNECT_DEADLINE`], so a
-/// resolution answered at once still reaches the client in time.
 /// How long a maintenance request a `log` store deferred (its log at the
 /// cap of its second segment while the checkpoint image is written) waits
 /// before it is sent again.
 pub(crate) const MAINTENANCE_DEFERRED: Duration = Duration::from_millis(100);
-
+/// How long the owner waits for the answer to a session open before its
+/// one prompt resolution (ADR 0071): a third of [`CONNECT_DEADLINE`], so a
+/// resolution answered at once still reaches the client in time.
 pub(crate) const OPEN_RESOLUTION_DELAY: Duration =
     Duration::from_millis(CONNECT_DEADLINE.as_millis() as u64 / 3);
 
