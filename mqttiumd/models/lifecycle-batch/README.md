@@ -223,3 +223,13 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `WillPoll` | `Runtime::discover_work_at` queues the read when `Owner::will_discovery_startable` | see the sidecar's `replays` |
 | `ProgressApply` | `Owner::apply_session`, then the deferred packets retried first, and, when a CONNECT waits for its Will, the read started before any operation joins the emptied lifecycle (`Owner::set_will_read_first`, `Runtime::ask_will_read_for_connect`) | see the sidecar's `replays` |
 | `ProgressDone` | quiescence | see the sidecar's `replays` |
+| `ApplyAnswers` (MParkedOpen) | the store answers of the control lane applied first in `Runtime::drain_inputs` (`Runtime::retain_answer`, `Owner::apply_session`) | not replayed: specification |
+| `ObserveRelease` (MParkedOpen) | `Ordered::release_aside` with `park_released` at the top of a drain (present), the release re-check after the answers (amended rule), and the deferred PUBLISH retried (`Runtime::retain_deferred`) | not replayed: specification |
+| `Select` (MParkedOpen) | `Runtime::pop_selected_input`: the closing lane, the expiry lane, the ordinary inputs (present); parked opens in CONNECT order, the ends turn, ends in one arrival order, fresh opens (amended rule); each offer judged by `Owner::lifecycle_joins` | not replayed: specification |
+| `GroupCommit`, `CommitAll` (MParkedOpen) | the writer's group (`SqliteStore::apply_group`), any set of the live flights; `CommitAll` is the instance weak fairness is stated for | not replayed: specification |
+| `OpensArrive` (MParkedOpen) | CONNECTs of other clients read, their opens queued among the ordinary inputs (`Runtime::connect`) | not replayed: specification |
+| `CloseArrives` (MParkedOpen) | a close queued in `Runtime::closing_inputs` | not replayed: specification |
+| `ExclusiveArrives` (MParkedOpen) | a younger exclusive open parked, eligible | not replayed: specification |
+| `PublicationArrives` (MParkedOpen) | a PUBLISH meeting a live lifecycle, deferred (`Runtime::route_admission_deferred`) | not replayed: specification |
+| `WillConnectClears` (MParkedOpen) | the waiting CONNECT's Will published and its check answered: `Runtime::will_connect_waits` false again | not replayed: specification |
+| `DisconnectWaiter` (MParkedOpen) | `Runtime::close` of a waiter's transport: its open discarded when offered (present), removed at once (amended rule) | not replayed: specification |
