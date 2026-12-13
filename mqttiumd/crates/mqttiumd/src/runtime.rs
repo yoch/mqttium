@@ -914,7 +914,10 @@ impl Peer {
     /// Whether this packet goes ahead of the publication that waits for a
     /// slot: only a PUBREL, which completes another exchange and frees its
     /// slot, and commutes with every packet but the PUBLISH of its own
-    /// identifier. Everything else keeps its place in the stream.
+    /// identifier. Everything else keeps its place in the stream. Nothing
+    /// passes a packet kept behind that ends the connection, which came
+    /// first: a DISCONNECT, a second CONNECT, a packet that does not decode
+    /// or exceeds the MQTT 5 maximum size.
     fn overtakes_deferred(&self, first: u8, body: &[u8]) -> bool {
         if first >> 4 != 6 || body.len() < 2 {
             return false;
@@ -930,11 +933,15 @@ impl Peer {
                 InboundPacket::Publish { packet_id, .. } => packet_id.map(|id| id.get()),
                 _ => None,
             });
+        let version = self.version.unwrap_or_default();
         waiting != Some(id)
-            && cold
-                .behind
-                .iter()
-                .all(|(first, body, _)| raw_publish_id(*first, body) != Some(id))
+            && cold.behind.iter().all(|(first, body, _)| {
+                raw_publish_id(*first, body) != Some(id)
+                    && !matches!(first >> 4, 1 | 14)
+                    && !(version == codec::Version::V5
+                        && codec::wire_size(body.len()) > codec::ANNOUNCED_PACKET_BYTES as usize)
+                    && codec::well_formed(version, *first, body, BOUNDS)
+            })
     }
 
     /// The retained head cannot be examined again until a receive credit

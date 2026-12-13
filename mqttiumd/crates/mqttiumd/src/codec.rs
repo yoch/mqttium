@@ -1659,6 +1659,17 @@ fn frame_admitted(first: u8, len: usize, bounds: Bounds) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether a complete packet decodes, without taking or copying the
+/// payload of a PUBLISH.
+pub fn well_formed(version: Version, first: u8, body: &[u8], bounds: Bounds) -> bool {
+    if first >> 4 != 3 {
+        return decode_for(version, first, body, bounds).is_ok();
+    }
+    frame_admitted(first, body.len(), bounds).is_ok()
+        && valid_publish(version, first, body, bounds, None)
+            .is_ok_and(|valid| body.len() - valid.payload_start <= bounds.max_payload)
+}
+
 /// Decode a complete packet body. No application-owned bytes are copied
 /// until field and profile validation have completed.
 pub fn decode(first: u8, body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
