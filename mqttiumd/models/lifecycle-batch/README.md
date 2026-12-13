@@ -8,6 +8,9 @@ head-of-line design, which amends decision records 0069 (concurrent flights
 extended from batch-safe opens to operations of disjoint entities) and 0030
 (per-session serialisation in place of a singleton flight).
 
+`MParkedOpen` (section "Parked opens" below) is the progress question of
+an open parked behind an operation of its own session.
+
 `MSessionOpenBatch` stays as it is: its trace check (`check_trace.py`,
 replay R1) refines the open-only model, and its exclusive transitions are
 the `released` design here.
@@ -191,6 +194,171 @@ the runtime tests in `crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
   product runs 4096 sessions, 16 flights and 16 fenced ends.
 - Progress has no faults and one unrelated open; the runtime pass is
   abstracted to "expiries first, up to a budget, then the open".
+
+## Parked opens (`MParkedOpen`)
+
+`MParkedOpen.tla` asks how long an open waits once it is parked behind an
+operation of its own session. Typical case: a client loses its transport,
+reconnects, and its open collides with its own detachment, so the open is
+handed back and parked aside. The question is how many admission rounds
+pass before the open is admitted, under the present runtime and under the
+rule of record 0069 section 3 as amended ("Parked opens"; not yet
+implemented in the runtime). It has its own sidecar, `MParkedOpen.json`,
+with status `specification`. `MLifecycleBatch` and its configurations are
+unchanged.
+
+### What is modelled
+
+- The admission predicate of `Owner::lifecycle_joins`, as in
+  `MLifecycleBatch`:
+  - an idle lifecycle admits anything, except while the read of the Will
+    inventory for a waiting CONNECT could start
+    (`Owner::set_will_read_first`);
+  - a live lifecycle admits no exclusive operation and nothing beside one;
+  - it admits nothing past `MaxConcurrent` places and nothing while a
+    barrier is raised;
+  - operations other than opens take at most
+    `MaxConcurrent - OpenReserve` places.
+
+  The barriers are the external ones (`Runtime::route_admission_deferred`,
+  `Runtime::will_connect_waits`) and, under the amended rule, the drain
+  barrier for a waiter that needs an empty lifecycle.
+- A drain (`Runtime::drain_inputs`) is three actions. `ApplyAnswers`
+  applies the store answers, which wait in the control lane and are taken
+  first. `ObserveRelease` covers the release check (`Ordered::release_aside`)
+  and the retry of the deferred PUBLISH. `Select` offers the inputs in lane
+  order (`Runtime::pop_selected_input`). The three steps run in the
+  runtime's order:
+  - present: release at the top of the drain, before the answers, so a
+    parked open sees the answer it waited for only at the next drain; the
+    deferred packets are retried before the answers; then the closing
+    lane, the expiry lane, and the ordinary inputs, where a released open
+    sits behind the opens queued meanwhile and is parked again when
+    refused;
+  - amended rule: answers, then the release re-check and the deferred
+    retry, then parked opens before ends.
+- The subject `s` is an open parked behind its own detachment, which is
+  either in flight or still queued among the closes. It may need an empty
+  lifecycle (`SNeedsEmpty`): an exclusive open, or a fresh open at session
+  capacity, which the model treats as exclusive. An optional second
+  waiter `w` is older or younger and has its own prerequisite.
+- Competitors:
+  - anonymous: due expiries, closes queued before the detachment, younger
+    closes (replenished up to a cap), fresh opens (with a budget, or
+    without end), younger exclusive parked opens (replenished), a steady
+    publisher;
+  - another client's CONNECT waiting for its pending Will. The start of
+    the Will read and that CONNECT's answer (`WillConnectClears`) are two
+    actions;
+  - one tracked due expiry `x`.
+- The store (`GroupCommit`) commits any set of the live flights. That is a
+  superset of the lane prefixes the writer takes. Weak fairness is stated
+  for `CommitAll`, an instance of `GroupCommit` that takes every live
+  flight.
+- `DisconnectWaiter` closes the second waiter's transport.
+- Counters, each capped at its bound plus one:
+  - `rounds`: cohorts admitted without the subject after the answer of its
+    prerequisite was applied (one round = one group of the deterministic
+    test). A drain that only waits for live flights to empty is not a
+    round;
+  - `ends_waited`: parked-open admissions while an eligible end waits;
+  - `pre_waits`: end cohorts admitted while the subject's queued
+    prerequisite waits.
+
+The rule's toggles, one sentence of the text each: `ReleaseInDrain`,
+`ArrivalOrder`, `ParkedFirst`, `DrainForEmpty`, `EndsTurn`,
+`SharedEndOrder`, `BorrowStamp`, `RemoveClosedWaiter`. The module header
+gives the meaning of each. The present runtime is every toggle `FALSE`.
+
+### Assumptions and limits
+
+- 3 places, 1 reserved for opens: ends take 2, against 12 of 16 in the
+  product. Expiry waves of 4 or 5 are enough to exceed one round.
+- No faults: no member fails alone, no group rolls back, no answer is lost.
+  Record 0069 states no bound under failing store outcomes.
+- A subscription change and a pending Will of the subject's own session
+  are not modelled. Record 0069 states no bound under them either.
+- Present lanes are simplified. Offers in a lane stop at the first refusal,
+  and the closing lane does not rotate refused closes to its back
+  (`Lane::refuse_back`). The ordinary inputs are modelled for the subject
+  only, and refused fresh opens keep their place. A second waiter and the
+  younger exclusive opens are used under the amended rule only.
+- One rule detail is left open. An ends turn owed when no eligible end
+  remains would keep the drain barrier down until an end is admitted. The
+  model cannot reach that state, because ends leave a queue only by being
+  admitted. In the runtime an expiry can be cancelled.
+- Not modelled: "no younger same-client operation starts a conflicting
+  flight", and the four open places during an ends turn when a compatible
+  waiter is younger than an exclusive one. The offers stop at the first
+  waiter that needs an empty lifecycle.
+- The present-behaviour configurations are not replays of the runtime. Their
+  traces were compared by hand with the measured sequences of the
+  deterministic test of parked-open fairness
+  (`runtime_tests/parked_open_fairness.rs`, not on the integration branch
+  when this was written). See the table.
+
+### Configurations
+
+Bounded configurations check `TypeOK` and the invariants named below;
+liveness configurations use `SpecFair` (weak fairness of `ApplyAnswers`,
+`ObserveRelease`, `Select` and `CommitAll`; none for arrivals, a candidate
+or a disconnection). Distinct states are from `run_tlc.py`; times are the
+wall-clock time of one TLC run, one worker, on the shared development
+machine. For the liveness runs this includes time suspended behind
+exclusive runs, so it is an upper bound.
+
+| Configuration | Setting | Expected and observed | Distinct states | Time |
+| - | - | - | - | - |
+| `present-exclusive-behind-expiries` | present; exclusive subject behind its in-flight detachment, 1 expiry beside it, 5 queued | violation `ParkedOpenRoundsWithin` (bound 1) | 68 | 3 s |
+| `present-resume-steady-publications` | present; resume, 1 beside, 4 queued, steady publisher | violation `ParkedOpenRoundsWithin` (1) | 205 | 3 s |
+| `present-resume-pending-will` | present; resume, 1 beside, 4 queued, another client's CONNECT waiting for its Will | violation `ParkedOpenRoundsWithin` (1) | 52 | 2 s |
+| `present-resume-arrivals` | present; resume behind its detachment alone, 3 fresh opens per arrival, 9 in all | violation `ParkedOpenRoundsWithin` (1) | 207 | 3 s |
+| `mut-one-sided-priority` | amended rule without `EndsTurn`; younger exclusive opens replenished, 2 expiries queued | violation `EndsServedWithin` (1) | 119 | 3 s |
+| `rule-exclusive-behind-expiries` | amended rule; the first sequence | pass, `ParkedOpenRoundsWithin` at bound 0, `EndsServedWithin` (1) | 275 | 3 s |
+| `rule-resume-steady-publications` | amended rule; the second | pass, bound 0 | 661 | 3 s |
+| `rule-resume-pending-will` | amended rule; the pending Will | pass, bound 0 | 236 | 2 s |
+| `rule-resume-arrivals` | amended rule; fresh opens without end | pass, bound 0 | 744 | 2 s |
+| `mut-no-drain-barrier` | amended rule without `DrainForEmpty`; the first sequence | violation `ParkedOpenRoundsWithin` (0) | 23 | 3 s |
+| `mut-no-release-in-drain` | amended rule without `ReleaseInDrain`; fresh opens without end | violation `ParkedOpenRoundsWithin` (0) | 24 | 4 s |
+| `rule-two-waiters-older` | amended rule; an older eligible exclusive waiter that may disconnect, the exclusive subject behind its detachment, 3 expiries | pass, `ParkedOpenRoundsWithin` at bound 2 (bound 1 is violated: 2 is tight), `EndsServedWithin` (1) | 206 | 2 s |
+| `rule-two-waiters-younger` | the same, the second waiter younger | pass, bound 2, `EndsServedWithin` (1) | 208 | 2 s |
+| `rule-prerequisite-borrowed-stamp` | amended rule; the exclusive subject behind its queued detachment, the tracked expiry and 2 older closes queued | pass, `PrerequisiteServedWithin` (0): the detachment is in the first end cohort | 292 | 3 s |
+| `mut-prerequisite-own-stamp` | the same without `BorrowStamp` | violation `PrerequisiteServedWithin` (0) | 6 | 2 s |
+| `rule-liveness` | amended rule; an older exclusive parked reconnect behind its queued detachment, the tracked due expiry, 1 older close, younger exclusive opens (up to 1 queued) and younger closes (up to 2) replenished without end | pass, `EventualService` under `SpecFair` | 710 | 466 s |
+| `rule-liveness-own-stamp` | the same without `BorrowStamp` | pass, `EventualService` | 812 | 568 s |
+| `mut-liveness-no-ends-turn` | the same without `EndsTurn` | liveness counterexample: younger exclusive opens take every empty lifecycle in turn; the detachment and the expiry are never admitted | 670 | 578 s |
+| `mut-liveness-lane-order` | the same with the closing lane before the expiry lane | liveness counterexample: replenished closes fill every ends turn; the expiry is never admitted | 960 | 482 s |
+
+The four sequences against the measured test:
+
+| Configuration | Model trace | Measured sequence | Same sequence |
+| - | - | - | - |
+| `present-exclusive-behind-expiries` | the drain that applies the detachment's answer admits expiries beside the remaining one; the next drain releases the open, expiries refill the lifecycle again, and the open, which joins only an empty lifecycle, is parked again | each group refills with expiries (11 beside the detachment, then 12) before the open is tried: `ceil((K - 11) / 12)` groups, `[0, 0, 1, 5]` for K in `[1, 4, 16, 64]` | yes |
+| `present-resume-steady-publications` | a PUBLISH meets the live lifecycle and is deferred; at the next drain the lifecycle empties, the empty lifecycle admits one expiry first under the barrier, and the open is refused and parked | each deferred PUBLISH raises the drain barrier and the empty lifecycle admits only the first operation offered, an expiry: `[0, 0, 2, 7]` | yes |
+| `present-resume-pending-will` | the Will read starts on the empty lifecycle, then one expiry joins under the barrier the waiting CONNECT keeps raised until its answer, and the open is refused | not measured: no test | no test to compare |
+| `present-resume-arrivals` | the drain that applies the answer admits the arrivals queued before it, and the open is not yet released; at the next drain the open goes behind the newly arrived opens, they fill the lifecycle, and the open is parked again | the open is released to the back of the ordinary inputs at the next drain, behind the opens that arrived meanwhile: `ceil(K / 16)` groups, `[1, 1, 1, 4]` | yes |
+
+### Each sentence of the amended text
+
+| Sentence of record 0069 section 3 as amended | Configurations |
+| - | - |
+| An open refused for capacity parks by its `CONNECT`'s global stamp | `Order` (CONNECT order of the waiters): `rule-two-waiters-older`, `rule-two-waiters-younger`; `ArrivalOrder` is on in every passing configuration but is not removed alone (under `ParkedFirst` the position among fresh opens no longer matters) |
+| releases re-check in the same drain after lifecycle answers | `rule-resume-arrivals` passes, `mut-no-release-in-drain` violates |
+| a closed transport's waiter is removed at once | `RemoveClosedWaiter` with `DisconnectWaiter` in both two-waiter configurations (pass); the variant without removal is modelled and not checked |
+| a waiter is eligible with no live flight, fenced end, or queued close/detachment of its session ahead of it; ineligible waiters hold no place, block no younger waiter, and raise no barrier | `rule-liveness` (the reconnect waiting for its queued detachment lets younger exclusive opens pass and raises no barrier); fenced ends not modelled |
+| no younger same-client op starts a conflicting flight | not modelled |
+| after lifecycle answers, deferred route retries, and any startable Will read for a waiting `CONNECT`, eligible parked opens run in `CONNECT` order before ends and fresh opens, admitting compatible ones up to the first needing an empty lifecycle | `rule-resume-steady-publications`, `rule-resume-pending-will`, `rule-resume-arrivals`, the two-waiter configurations; `present-*` without it |
+| while the oldest eligible waiter needs an empty lifecycle and no ends turn is owed, the drain barrier holds until empty (dropping on close) | `rule-exclusive-behind-expiries` passes, `mut-no-drain-barrier` violates; dropping on close: `rule-two-waiters-older` (the older exclusive waiter may disconnect while it holds the barrier) |
+| an actual parked-open admission before eligible ends owes ends the next cohort, cleared on actual end admission | `EndsServedWithin` at 1 in every passing bounded configuration; `mut-one-sided-priority`, `mut-liveness-no-ends-turn` |
+| up to 12, or 1 under an external barrier | as places (2, or 1 under the barrier) in the same configurations |
+| the 4 open places apply only with no external barrier and no older empty-lifecycle waiter bypassed | partly: after an ends turn, compatible waiters are offered only up to the first one needing an empty lifecycle; not checked separately |
+| closes and expiries share one arrival-stamp order | `rule-liveness` passes, `mut-liveness-lane-order` violates |
+| a queued prerequisite borrowing its oldest waiting `CONNECT`'s stamp (causal order preserved; dropped on cancellation) | `rule-prerequisite-borrowed-stamp` passes, `mut-prerequisite-own-stamp` violates; for eventual progress it is not needed: `rule-liveness-own-stamp` passes (every replenished close is younger than the detachment, so only finitely many ends overtake it); cancellation not modelled |
+| a round is a finite cohort drained with no replenishment ahead of its waiter | the counter `rounds` |
+| an oldest eligible waiter takes 0 rounds if its predecessor's round empties the lifecycle, plus at most 1 residual drain and 1 owed ends round | the four `rule-*` sequences at bound 0 (a residual drain admits nothing and is not counted); an ends round owed when the subject becomes eligible: the two-waiter configurations only |
+| older empty-lifecycle waiters add both | `rule-two-waiters-older`: 2 rounds (the older waiter's cohort and its owed ends round), bound 1 violated |
+| compatible runs batch | not checked separately |
+| no round or wall-clock bound holds under unresolved/failing store outcomes, unavailable prerequisites or capacity, or an active `SUBSCRIBE`, `UNSUBSCRIBE`, or pending Will | outside the model: no faults, no subscription change, no Will of the subject's own session |
 
 ## Running
 
