@@ -2997,7 +2997,10 @@ fn a_failure_run_ends_with_a_rotation_ended_by_its_repair() {
             .seen
             .contains(&StorePoint::PromotedRenamed)
     });
-    assert!(script.lock().unwrap().fail.is_empty(), "the first image failed");
+    assert!(
+        script.lock().unwrap().fail.is_empty(),
+        "the first image failed"
+    );
     script.lock().unwrap().replace_at.clear();
     // The repair is made by the next writes.
     for _ in 0..3 {
@@ -3038,8 +3041,15 @@ fn a_promotion_whose_directory_sync_keeps_failing_is_reported_once() {
         let _ = run.step_once();
     }
     let first = run.world.store.take_checkpoint_failure_notice();
-    assert!(first.is_some(), "a promotion that is not durable is not reported");
-    assert_eq!(run.world.store.take_checkpoint_failure_notice(), None, "once");
+    assert!(
+        first.is_some(),
+        "a promotion that is not durable is not reported"
+    );
+    assert_eq!(
+        run.world.store.take_checkpoint_failure_notice(),
+        None,
+        "once"
+    );
 }
 
 /// A store left at the cap of its second segment, its checkpoint not yet
