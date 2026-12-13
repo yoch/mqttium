@@ -1819,7 +1819,8 @@ impl LogStore {
     /// run's first failure; `None` between, and when no such refusal is in
     /// progress.
     pub fn take_refusal_notice(&mut self, now: Instant) -> Option<(u64, &'static str)> {
-        if !self.refusing {
+        // A stall has its own report: the recoverable refusal is over.
+        if !self.refusing || self.stalled {
             return None;
         }
         let cause = self.failure_cause.unwrap_or("Io");
@@ -1843,7 +1844,7 @@ impl LogStore {
     /// (the writer's next pass) when the refusal has not been reported yet.
     #[must_use]
     pub fn report_due(&self) -> Option<Instant> {
-        if !self.refusing {
+        if !self.refusing || self.stalled {
             return None;
         }
         self.refusal_report_at
@@ -2889,6 +2890,15 @@ impl LogStore {
                 // repair met on the way is not.
                 self.cap_refused =
                     !within && self.cap_temporary && !self.stalled && self.repair.is_none();
+                if !within && !self.cap_refused {
+                    // Refused at the cap for a cause that is not the
+                    // recoverable refusal reported every 30 s (it has its
+                    // own report): that report stops; a later recoverable
+                    // refusal is reported from its entry again.
+                    self.refusing = false;
+                    self.refusal_started = None;
+                    self.refusal_report_at = None;
+                }
                 self.encode_buf.clear();
                 return Err(());
             }
