@@ -2265,7 +2265,10 @@ fn a_worker_still_tearing_down_never_holds_a_write_at_the_cap() {
     open.send(()).unwrap();
     let deadline = std::time::Instant::now() + GATE_BOUND;
     while !tearing.load(Ordering::Acquire) {
-        assert!(std::time::Instant::now() < deadline, "the worker ends its image");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker ends its image"
+        );
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let started = std::time::Instant::now();
@@ -2640,7 +2643,11 @@ fn a_second_open_after_an_interrupted_ownership_record_recovers() {
             std::fs::read(temps.join("owner")).unwrap(),
             b"mqttiumd log store temporary directory\n"
         );
-        assert_eq!(built_left(&path), left, "the interrupted build is left as it is");
+        assert_eq!(
+            built_left(&path),
+            left,
+            "the interrupted build is left as it is"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2683,15 +2690,15 @@ fn the_temporary_directory_is_published_whole_and_an_unmarked_one_is_refused() {
         ("no record", None),
         ("a prefix of the record", Some(&b"mqttiumd log"[..])),
         ("zeros", Some(&[0u8; 39][..])),
-        ("the record and more", Some(&b"mqttiumd log store temporary directory\nX"[..])),
+        (
+            "the record and more",
+            Some(&b"mqttiumd log store temporary directory\nX"[..]),
+        ),
     ] {
         std::fs::remove_dir_all(&temps).unwrap();
         std::fs::create_dir(&temps).unwrap();
-        std::fs::set_permissions(
-            &temps,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
+        std::fs::set_permissions(&temps, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         if let Some(record) = record {
             std::fs::write(temps.join("owner"), record).unwrap();
         }
@@ -2729,7 +2736,11 @@ fn an_unmarked_temporary_directory_is_refused_and_no_linked_file_is_written() {
     std::fs::write(&operators, b"").unwrap();
     std::fs::hard_link(&operators, temps.join("owner.staging")).unwrap();
     let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
-    assert_eq!(std::fs::read(&operators).unwrap(), b"", "the operator's file is written");
+    assert_eq!(
+        std::fs::read(&operators).unwrap(),
+        b"",
+        "the operator's file is written"
+    );
     if let Ok(staged) = std::fs::read(temps.join("owner.staging")) {
         assert_eq!(staged, b"", "the linked name is written");
     }
@@ -2769,10 +2780,17 @@ fn an_open_syncs_the_temporary_directory_before_it_trusts_its_record() {
     }));
     let opened = open_scripted(&path, &script);
     assert!(
-        script.lock().unwrap().seen.contains(&StorePoint::TempDirSync),
+        script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&StorePoint::TempDirSync),
         "the point is reached"
     );
-    assert!(opened.is_err(), "the open goes on after a failed directory sync");
+    assert!(
+        opened.is_err(),
+        "the open goes on after a failed directory sync"
+    );
     drop(opened);
     assert_eq!(listing(&temps), before, "a temporary file is created");
     assert!(!suffixed(&path, ".mlog").exists(), "a fresh log is created");
@@ -2904,11 +2922,15 @@ fn a_stall_met_at_the_cap_is_not_reported_as_a_cap_refusal() {
     run.world.store.set_image_gate(Some(gate));
     run.step_until(|r| r.next().exists());
     run.step_to_the_cap();
-    script.lock().unwrap().swap_images_at = vec![(StorePoint::CheckpointRenaming, run.path.clone())];
+    script.lock().unwrap().swap_images_at =
+        vec![(StorePoint::CheckpointRenaming, run.path.clone())];
     open.send(()).unwrap();
     await_image(&run.world.store);
     assert_eq!(run.step_once(), Ok(false));
-    assert!(run.world.store.is_stalled(), "the replaced image stalls the store");
+    assert!(
+        run.world.store.is_stalled(),
+        "the replaced image stalls the store"
+    );
     assert!(
         !run.world.store.refused_at_cap(),
         "a stall is reported as a temporary refusal at the cap"

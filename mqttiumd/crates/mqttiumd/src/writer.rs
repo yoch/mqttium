@@ -7830,16 +7830,16 @@ mod tests {
                 })
                 .is_ok()
         };
-        let in_progress =
-            |store: &StoreBackend| matches!(store, StoreBackend::Log(log) if log.image_in_progress());
-        let refuse_once = |store: &mut StoreBackend, create: &mut dyn FnMut(&mut StoreBackend) -> bool| {
-            for _ in 0..40 {
-                if !create(store) {
-                    return;
+        let in_progress = |store: &StoreBackend| matches!(store, StoreBackend::Log(log) if log.image_in_progress());
+        let refuse_once =
+            |store: &mut StoreBackend, create: &mut dyn FnMut(&mut StoreBackend) -> bool| {
+                for _ in 0..40 {
+                    if !create(store) {
+                        return;
+                    }
                 }
-            }
-            panic!("no write was refused at the cap");
-        };
+                panic!("no write was refused at the cap");
+            };
         // The write that reaches the threshold starts the first rotation.
         assert!(create(&mut store));
         refuse_once(&mut store, &mut create);
@@ -7851,7 +7851,10 @@ mod tests {
             assert!(Instant::now() < deadline, "the worker ends");
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(create(&mut store), "committed once the first image is written");
+        assert!(
+            create(&mut store),
+            "committed once the first image is written"
+        );
         refuse_once(&mut store, &mut create);
         // One pass of the writer's report, as before a Stop: both episodes.
         assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
@@ -7864,7 +7867,10 @@ mod tests {
         assert_eq!(rows, 2, "one report per episode");
         drop(permit);
         while in_progress(&store) {
-            assert!(Instant::now() < deadline + Duration::from_secs(30), "the worker ends");
+            assert!(
+                Instant::now() < deadline + Duration::from_secs(30),
+                "the worker ends"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         drop(store);
