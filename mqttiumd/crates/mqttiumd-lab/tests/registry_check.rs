@@ -27,6 +27,11 @@ fn summary(registry: &Registry, report: &Report) -> String {
         out.push_str(&format!("machine {}:\n", companion.machine));
         out.push_str(&machine_summary(companion, report));
     }
+    out.push_str(&format!(
+        "mandatory: {} PUBLISHes held by a pending control result handed back intact, \
+         {} retried after its result and applied\n",
+        report.held_deferred, report.retry_passed
+    ));
     out.push_str(&format!("findings ({}):\n", report.groups.len()));
     for ((rule, kind, cause), group) in &report.groups {
         out.push_str(&format!("- {rule} / {kind} / {cause:?} x{}\n", group.count));
@@ -491,4 +496,76 @@ fn the_checker_reports_a_second_copy_of_the_continuation_token() {
             .any(|(kind, _)| *kind == Kind::ForbiddenEffectPresent),
         "a copy on the coalesced ask passes: {verdict:?}"
     );
+}
+
+#[test]
+fn a_publish_held_by_a_pending_control_waits_intact_and_passes_once_it_is_answered() {
+    // Record 0074, as amended: a pending control result holds every
+    // PUBLISH back, handed back intact; once the result is in, the input
+    // handed back passes the gate. Both observations are mandatory.
+    use mqttiumd_lab::registry_check::explore::{Report, explore};
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    let registry = registry();
+    let mut report = Report::default();
+    explore(&registry, PROFILES[0], 3, &mut report);
+    assert!(report.groups.is_empty(), "{:?}", report.keys());
+    assert!(report.held_deferred > 0, "no PUBLISH was held back");
+    assert!(report.retry_passed > 0, "no retry passed the gate");
+    let exercised: BTreeSet<&str> = report
+        .coverage
+        .values()
+        .map(|coverage| coverage.rule.as_str())
+        .collect();
+    for rule in [
+        "inbound_qos2.absent.publish.held",
+        "inbound_qos2.admission_pending.publish.held",
+        "inbound_qos2.await_pubrel.publish.held",
+    ] {
+        assert!(exercised.contains(rule), "{rule} is never stepped");
+    }
+    // A run that never makes them fails.
+    let mut empty = Report::default();
+    empty.require_mandatory();
+    let missing: u64 = empty
+        .groups
+        .iter()
+        .filter(|((_, kind, _), _)| *kind == Kind::MandatoryCoverage)
+        .map(|(_, group)| group.count)
+        .sum();
+    assert_eq!(missing, 2 + 2 * PROFILES.len() as u64);
+}
+
+#[test]
+fn the_checker_reports_a_held_gate_row_that_lets_the_publish_through() {
+    // A broken held-gate row planted in a copy of the registry held in
+    // memory: the PUBLISH admitted while a control result is pending. The
+    // owner hands it back: the checker must report the row.
+    use mqttiumd_lab::registry_check::explore::{Report, explore};
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    const ROW: &str = "inbound_qos2.absent.publish.held";
+    let mut planted = registry();
+    let rule = planted
+        .rules
+        .iter_mut()
+        .find(|rule| rule.id == ROW)
+        .expect("the row");
+    rule.disposition = "TRANSITION".into();
+    rule.next_state_class = "AdmissionPending".into();
+    rule.required = vec!["Persist".into()];
+    rule.forbidden.clear();
+    let mut report = Report::default();
+    explore(&planted, PROFILES[0], 2, &mut report);
+    let (_, group) = report
+        .groups
+        .iter()
+        .find(|((rule, kind, _), _)| rule == ROW && *kind == Kind::Disposition)
+        .expect("the planted row is reported");
+    println!("{}\n{}", group.example.detail, group.example.reproducer());
+    assert!(
+        group
+            .example
+            .detail
+            .starts_with("row says TRANSITION, the owner did NeedCapacity")
+    );
+    assert_eq!(group.example.trace, [Action::Subscribe]);
 }

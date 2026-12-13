@@ -131,6 +131,8 @@ pub fn target(shadow: &Shadow, action: &Action) -> Option<(u16, &'static str)> {
         | Action::Close
         | Action::Reconnect
         | Action::PubrelShort { .. }
+        | Action::Subscribe
+        | Action::ControlResult
         | Action::Wake => None,
     }
 }
@@ -274,12 +276,12 @@ pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
         |order: Option<u64>| order.is_some_and(|order| shadow.preceded(order, Some((pid, None))));
     match *action {
         Action::Publish { big, .. } => {
-            // The stage 1 alphabet has no SUBSCRIBE or UNSUBSCRIBE: no
-            // identifier collision; a lifecycle transition under way holds
-            // every PUBLISH back.
+            // The control request of the alphabet takes an identifier no
+            // PUBLISH carries: no collision. Its pending store result, or a
+            // lifecycle transition under way, holds every PUBLISH back.
             out.set(
                 "publish_gate",
-                if shadow.lifecycle_pending {
+                if shadow.lifecycle_pending || shadow.control.is_some() {
                     "held"
                 } else {
                     "open"
@@ -405,6 +407,8 @@ pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
         | Action::Close
         | Action::Reconnect
         | Action::PubrelShort { .. }
+        | Action::Subscribe
+        | Action::ControlResult
         | Action::Wake => {}
     }
     out
