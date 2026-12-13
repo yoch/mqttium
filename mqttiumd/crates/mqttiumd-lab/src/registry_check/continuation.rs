@@ -3,10 +3,13 @@
 //! and stepped like any continuation. Its state and guards are derived from
 //! the shadow alone, as those of `inbound_qos2` are.
 
-use super::check::Facts;
+use mqttiumd_core::contract::effects::Effect;
+use mqttiumd_core::contract::ids::EffectId;
+
+use super::check::{Attributed, Facts, attribute as attribute_exchange};
 use super::registry::{GuardPoint, Registry};
 use super::shadow::{Belief, Shadow};
-use super::world::{Action, World};
+use super::world::{Action, World, kind_name};
 
 /// The machine of the release continuation.
 pub const MACHINE: &str = "release_continuation";
@@ -104,4 +107,38 @@ pub fn derive(registry: &Registry, world: &World, action: &Action, free: usize) 
         selected,
         bystander,
     })
+}
+
+/// Splits the effects of a step of the machine at `point`: the release of
+/// the exchange it selected with what follows it, the held answer of the
+/// one other exchange the step may release, and the draw of the
+/// continuation. One `Continue` at most belongs to the machine: a step
+/// draws one continuation or none, so a second copy, even of the same
+/// token, is nobody's (record 0074: one continuation is outstanding at
+/// most). Whether the one it owns is required or forbidden is the row's.
+pub fn attribute(shadow: &Shadow, point: &Point, effects: &[(EffectId, Effect)]) -> Attributed {
+    let mut attributed = match point.selected {
+        Some(selected) => attribute_exchange(shadow, point.bystander, selected, effects),
+        None => {
+            let mut attributed = Attributed::default();
+            for (_, effect) in effects {
+                attributed.unattributed.push(kind_name(effect).to_owned());
+            }
+            attributed
+        }
+    };
+    attributed.unattributed.retain(|kind| kind != "Continue");
+    let draws = effects
+        .iter()
+        .filter(|(_, effect)| matches!(effect, Effect::Continue { .. }))
+        .count();
+    if draws > 0 {
+        attributed.addressed.push("Continue");
+    }
+    for _ in 1..draws {
+        attributed
+            .unattributed
+            .push("Continue beyond the one continuation a step draws".into());
+    }
+    attributed
 }

@@ -71,11 +71,13 @@ pub fn load(contracts: &Path, machine: &str) -> Result<registry::Registry, Strin
     Ok(registry)
 }
 
-/// Explores every stage 1 profile to `depth`.
+/// Explores every stage 1 profile to `depth`. A mandatory observation
+/// none of them made is a finding ([`explore::Report::require_mandatory`]).
 pub fn run(registry: &registry::Registry, depth: usize) -> explore::Report {
     let mut report = explore::Report::default();
     for profile in world::PROFILES {
         explore::explore(registry, profile, depth, &mut report);
     }
+    report.require_mandatory();
     report
 }

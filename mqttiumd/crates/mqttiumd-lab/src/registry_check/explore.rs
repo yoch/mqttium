@@ -19,6 +19,12 @@ use super::world::{Action, EffectChoice, OutcomeChoice, Profile, World};
 /// The Packet Identifiers of the producer the alphabet uses.
 pub const PIDS: [u16; 2] = [1, 2];
 
+/// The rows an exploration must step at least once.
+pub const MANDATORY_ROWS: [&str; 2] = [
+    "release_continuation.outstanding.asked.coalesced",
+    "release_continuation.idle.asked.nothing",
+];
+
 /// One disagreement, with the shortest history that shows it.
 #[derive(Clone, Debug)]
 pub struct Finding {
@@ -97,6 +103,8 @@ pub struct Report {
     pub excluded: u64,
     /// State checks run (shadow agreement and invariants).
     pub state_checks: u64,
+    /// The mandatory rows each profile stepped ([`MANDATORY_ROWS`]).
+    pub mandatory: BTreeMap<&'static str, BTreeSet<&'static str>>,
 }
 
 impl Report {
@@ -121,6 +129,39 @@ impl Report {
         variant.0 += 1;
         if shorter(&finding, &variant.1) {
             variant.1 = finding;
+        }
+    }
+
+    /// Records as a finding every mandatory observation the exploration
+    /// never made: in each profile, the rows of the release wake asked
+    /// while the continuation is outstanding and with nothing selected
+    /// (record 0074).
+    pub fn require_mandatory(&mut self) {
+        let mut missing = Vec::new();
+        for profile in super::world::PROFILES {
+            for rule in MANDATORY_ROWS {
+                if !self
+                    .mandatory
+                    .get(profile.name)
+                    .is_some_and(|stepped| stepped.contains(rule))
+                {
+                    missing.push((profile.name, format!("never observed: a step of {rule}")));
+                }
+            }
+        }
+        for (profile, detail) in missing {
+            self.record(Finding {
+                rule: "coverage".into(),
+                kind: Kind::MandatoryCoverage,
+                cause: Cause::Unclassified,
+                profile,
+                trace: Vec::new(),
+                probe: None,
+                fill: 0,
+                point: String::new(),
+                variant: detail.clone(),
+                detail,
+            });
         }
     }
 
@@ -339,9 +380,14 @@ fn probes(world: &World) -> Vec<(Action, bool)> {
             out.push((Action::Pubrel { pid: raw_pid }, true));
         }
     }
-    // The adapter asks for the wake only while one is owed; the
-    // continuation it draws is stepped whatever it then selects.
-    if shadow.wake_owed() {
+    // The adapter asks for the wake while one is owed, and receipt
+    // maintenance asks with the same input at any time: while the
+    // continuation is outstanding the ask is coalesced, and with nothing
+    // selected it does nothing (both mandatory coverage). Before the first
+    // operation the same input would register receipts, which no S0
+    // profile does. The continuation the wake draws is stepped whatever it
+    // then selects.
+    if !shadow.ops.is_empty() || shadow.wake_owed() || shadow.continuation.is_some() {
         out.push((Action::Wake, true));
     }
     if shadow.continuation.is_some() {
@@ -745,6 +791,13 @@ fn run_continuation_probe(
     };
     let rule = &registry.rules[index];
     report.transitions += 1;
+    if let Some(mandatory) = MANDATORY_ROWS.iter().find(|row| **row == rule.id) {
+        report
+            .mandatory
+            .entry(profile.name)
+            .or_default()
+            .insert(mandatory);
+    }
     let coverage = report.coverage.entry(key.clone()).or_default();
     coverage.rule.clone_from(&rule.id);
     coverage.disposition.clone_from(&rule.disposition);
@@ -772,37 +825,7 @@ fn run_continuation_probe(
         }
         _ => None,
     };
-    // The effects of the continuation: its draw, and the release of the
-    // exchange it selected with what follows it; the held answer of the
-    // one other exchange the step may release is a bystander's.
-    let mut attributed = match point.selected {
-        Some(selected) => attribute(&shadow_before, point.bystander, selected, &stepped.effects),
-        None => Attributed::default(),
-    };
-    if point.selected.is_none() {
-        for (_, effect) in &stepped.effects {
-            let kind = super::world::kind_name(effect);
-            if matches!(
-                effect,
-                mqttiumd_core::contract::effects::Effect::Continue { .. }
-            ) {
-                attributed.addressed.push(kind);
-            } else {
-                attributed.unattributed.push(kind.to_owned());
-            }
-        }
-    } else {
-        // The draw of the continuation itself belongs to the machine.
-        attributed.unattributed.retain(|kind| kind != "Continue");
-        if stepped.effects.iter().any(|(_, effect)| {
-            matches!(
-                effect,
-                mqttiumd_core::contract::effects::Effect::Continue { .. }
-            )
-        }) {
-            attributed.addressed.push("Continue");
-        }
-    }
+    let attributed = super::continuation::attribute(&shadow_before, point, &stepped.effects);
     let observation = Observation {
         stepped: &stepped,
         absorbed,
