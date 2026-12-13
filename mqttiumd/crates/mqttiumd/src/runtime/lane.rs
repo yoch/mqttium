@@ -186,6 +186,13 @@ pub(super) struct Releases {
     pub(super) last: &'static str,
 }
 
+/// A release counter exhausted (`Releases::bump`): the run stops (cold).
+#[cold]
+#[inline(never)]
+fn release_counter_exhausted() -> Failure {
+    Failure::plain("release_counter_exhausted")
+}
+
 impl Releases {
     #[inline]
     pub(super) fn receipt(&mut self, site: &'static str) -> Result<(), Failure> {
@@ -220,10 +227,13 @@ impl Releases {
     /// before it, so its exhaustion ends the run instead.
     #[inline]
     fn bump(counter: &mut u64) -> Result<(), Failure> {
-        *counter = counter
-            .checked_add(1)
-            .ok_or_else(|| Failure::plain("release_counter_exhausted"))?;
-        Ok(())
+        match counter.checked_add(1) {
+            Some(next) => {
+                *counter = next;
+                Ok(())
+            }
+            None => Err(release_counter_exhausted()),
+        }
     }
 
     #[inline]
