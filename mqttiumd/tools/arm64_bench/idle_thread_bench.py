@@ -13,6 +13,14 @@ of each thread, and their totals.
 Targets are interleaved: every (mode, count, will, Keep Alive) case runs on
 each target in the order of `--target` on even repetitions and in the reverse
 order on odd ones, each run on a fresh broker and a fresh store directory.
+
+Any broker process is read the same way. A target labelled `mosquitto` (or
+`mosquitto-*`) starts Mosquitto with the comparison's configuration
+(`persistence false` unless `--mosquitto-conf-fragment`; it runs in the first
+mode only and is recorded with mode `mosquitto`). `--attach PID:PORT[:LABEL]`
+measures a broker that is already running (any implementation): the clients
+connect to PORT and the threads of PID are read; it is neither started nor
+stopped, and runs in the first mode only, recorded with mode `attached`.
 """
 
 from __future__ import annotations
@@ -31,6 +39,16 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from compare_common import (  # noqa: E402
+    QUEUE_SETTINGS,
+    is_mosquitto,
+    load_fragment,
+    machine_info,
+    mosquitto_build_info,
+    mosquitto_config,
+    mqttiumd_build_info,
+    port_answers,
+)
 from run_arm64_bench import free_port, thread_sample, thread_window  # noqa: E402
 
 SCHEMA_VERSION = 1
@@ -113,42 +131,92 @@ class Pinger:
                     self.failed += 1
 
 
+class Attached:
+    """A broker process this tool did not start: read, never signalled."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+    def poll(self) -> None:
+        return None
+
+
+def parse_attach(text: str) -> tuple[str, int, int]:
+    parts = text.split(":")
+    if len(parts) not in (2, 3) or not parts[0].isdigit() or not parts[1].isdigit():
+        raise SystemExit(f"bad --attach {text!r}: PID:PORT[:LABEL]")
+    label = parts[2] if len(parts) == 3 else f"pid{parts[0]}"
+    return label, int(parts[0]), int(parts[1])
+
+
 def run_case(
     label: str,
-    binary: Path,
+    binary: Path | None,
     extra: list[str],
     mode: str,
     n: int,
     will: bool,
     keep_alive: int,
     args: argparse.Namespace,
+    attach: tuple[int, int] | None = None,
 ) -> list[dict]:
     work = Path(tempfile.mkdtemp(prefix="idle-threads-", dir=args.work_dir))
-    port = free_port()
+    config_text = None
+    if attach is not None:
+        kind = "attached"
+        pid, port = attach
+        broker_args: list[str] = []
+        command = [f"(attached pid {pid})"]
+        try:
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
+        except OSError as exc:
+            raise SystemExit(f"--attach: cannot read process {pid}: {exc}") from exc
+        mode = "attached"
+    elif is_mosquitto(label):
+        kind = "mosquitto"
+        port = free_port()
+        config_text = mosquitto_config(port, work, max_inflight=None, queue=args.mosquitto_queue,
+                                       fragment=args.fragment)
+        (work / "mosquitto.conf").write_text(config_text)
+        broker_args = ["-c", str(work / "mosquitto.conf")]
+        mode = "mosquitto"
+    else:
+        kind = "mqttiumd"
+        port = free_port()
     events = work / "events.jsonl"
-    broker_args = [
-        "--listen", f"127.0.0.1:{port}",
-        "--events", str(events),
-        "--event-level", "ops",
-        *MODES[mode],
-        "--io-threads", str(args.io_threads),
-    ]
-    if mode != "volatile":
-        broker_args += ["--db", str(work / "broker.sqlite")]
-    if args.delivery_shards is not None:
-        broker_args += ["--delivery-shards", str(args.delivery_shards)]
-    if args.max_connections is not None:
-        broker_args += ["--max-connections", str(args.max_connections)]
-    broker_args += extra
-    command = ["taskset", "-c", args.broker_cpus, str(binary), *broker_args]
+    if kind == "mqttiumd":
+        broker_args = [
+            "--listen", f"127.0.0.1:{port}",
+            "--events", str(events),
+            "--event-level", "ops",
+            # `--no-db` is the runners' word for "no --db", not a broker option.
+            *[a for a in MODES[mode] if a != "--no-db"],
+            "--io-threads", str(args.io_threads),
+        ]
+        if mode != "volatile":
+            broker_args += ["--db", str(work / "broker.sqlite")]
+        if args.delivery_shards is not None:
+            broker_args += ["--delivery-shards", str(args.delivery_shards)]
+        if args.max_connections is not None:
+            broker_args += ["--max-connections", str(args.max_connections)]
+        broker_args += extra
     log = (work / "broker.log").open("wb")
-    proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+    if kind == "attached":
+        proc = Attached(attach[0])
+    else:
+        command = ["taskset", "-c", args.broker_cpus, str(binary), *broker_args]
+        proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
     socks: list[socket.socket] = []
     pinger = None
     rows = []
     try:
         deadline = time.monotonic() + 10
-        while not (events.exists() and b'"ready"' in events.read_bytes()):
+        while True:
+            if kind == "mqttiumd":
+                if events.exists() and b'"ready"' in events.read_bytes():
+                    break
+            elif port_answers(port):
+                break
             if proc.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError(f"{label}: broker not ready: {(work / 'broker.log').read_text()}")
             time.sleep(0.02)
@@ -173,8 +241,14 @@ def run_case(
             row = {
                 "schema_version": SCHEMA_VERSION,
                 "target": label,
-                "executable": str(binary),
+                "kind": kind,
+                "executable": str(binary) if binary is not None else command[0],
                 "broker_args": broker_args,
+                "cmd": command,
+                "config_text": config_text,
+                "mosquitto_conf_fragment": args.fragment if kind == "mosquitto" else None,
+                "identity": args.identities.get(label),
+                "machine": args.machine,
                 "mode": mode,
                 "clients": n,
                 "will": will,
@@ -214,12 +288,13 @@ def run_case(
             pinger.stop.set()
         for s in socks:
             s.close()
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        if kind != "attached":
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         log.close()
         shutil.rmtree(work, ignore_errors=True)
 
@@ -254,7 +329,15 @@ def print_row(row: dict) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--target", action="append", required=True, help="LABEL=EXECUTABLE[,ARG...]")
+    ap.add_argument("--target", action="append", default=[],
+                    help="LABEL=EXECUTABLE[,ARG...]; LABEL mosquitto (or mosquitto-*) starts Mosquitto")
+    ap.add_argument("--attach", action="append", default=[],
+                    help="PID:PORT[:LABEL] of a running broker to measure (not started, not stopped)")
+    ap.add_argument("--mosquitto-conf-fragment", default=None,
+                    help="file whose lines replace 'persistence false' in Mosquitto's configuration "
+                         "({run_dir} = the run's directory); recorded verbatim")
+    ap.add_argument("--mosquitto-queue", choices=sorted(QUEUE_SETTINGS), default="default",
+                    help="Mosquitto queue setting (default: its own max_queued_messages 1000)")
     ap.add_argument("--modes", default="log,durable", help=f"comma-separated, of {sorted(MODES)}")
     ap.add_argument("--counts", default="1,200", help="idle clients per run, comma-separated")
     ap.add_argument("--wills", default="off", help="comma-separated off,on: every client with or without a Will")
@@ -271,6 +354,15 @@ def main() -> int:
     ap.add_argument("--out", required=True, help="JSON lines, appended")
     args = ap.parse_args()
     targets = [parse_target(t) for t in args.target]
+    attached = [parse_attach(a) for a in args.attach]
+    if not targets and not attached:
+        ap.error("give at least one --target or --attach")
+    args.fragment = load_fragment(args.mosquitto_conf_fragment)
+    args.machine = machine_info()
+    args.identities = {
+        label: (mosquitto_build_info(binary) if is_mosquitto(label) else mqttiumd_build_info(binary))
+        for label, binary, _ in targets
+    }
     modes = [m for m in args.modes.split(",") if m]
     unknown = [m for m in modes if m not in MODES]
     if unknown:
@@ -286,9 +378,15 @@ def main() -> int:
             for will in wills:
                 for keep_alive in keep_alives:
                     for rep in range(args.reps):
-                        order = targets if rep % 2 == 0 else targets[::-1]
-                        for label, binary, extra in order:
-                            for row in run_case(label, binary, extra, mode, n, will, keep_alive, args):
+                        # Mosquitto and attached brokers have no storage mode: first mode only.
+                        cases = [(label, binary, extra, None) for label, binary, extra in targets
+                                 if mode == modes[0] or not is_mosquitto(label)]
+                        if mode == modes[0]:
+                            cases += [(label, None, [], (pid, port)) for label, pid, port in attached]
+                        order = cases if rep % 2 == 0 else cases[::-1]
+                        for label, binary, extra, attach in order:
+                            for row in run_case(label, binary, extra, mode, n, will, keep_alive, args,
+                                                attach=attach):
                                 row["rep"] = rep
                                 with out.open("a") as stream:
                                     stream.write(json.dumps(row) + "\n")
