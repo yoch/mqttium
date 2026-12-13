@@ -9892,6 +9892,132 @@ mod tests {
         conn2.close();
     }
 
+    /// The single owner's own signal is not held by its pass: the owner
+    /// raises it at once (`Wake::signals_its_owner`), so the second task of
+    /// a held pass already finds the first one's signal, while both IDs are
+    /// still published once at the end of the pass. The owner's signal sets
+    /// no external pending flag, and a signal from another thread still
+    /// interrupts the owner's poll.
+    #[test]
+    fn core_wake_single_owner_pass_raises_the_owners_own_signal_at_once() {
+        struct Publisher {
+            core: Arc<ConnCore>,
+            id: u64,
+            seen: Arc<Mutex<Vec<(u64, bool)>>>,
+        }
+
+        impl reactor::Driven for Publisher {
+            fn descriptor(&self) -> RawFd {
+                self.core.stream.as_raw_fd()
+            }
+            fn may_hold_core_wakes(&self) -> bool {
+                true
+            }
+            fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+                let mut seen = self.seen.lock().unwrap();
+                if !seen.iter().any(|(id, _)| *id == self.id) {
+                    seen.push((self.id, crate::wake::take_owner_signal()));
+                    drop(seen);
+                    self.core.mark_active();
+                }
+                Ok(Turn {
+                    progress: true,
+                    deadline: None,
+                    settled: true,
+                })
+            }
+            fn finish(self: Box<Self>, code: &'static str) {
+                self.core.stop(code);
+                self.core.finish_task(None, code, std::iter::empty());
+            }
+        }
+
+        let owner = Reactors::inline_for_test();
+        let ready = ReadyQueue::new();
+        let wake = Wake::new();
+        owner.tie_wake_for_test(&wake);
+        assert!(wake.signals_its_owner(), "sanity: the owner's own signal");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (server1, _peer1) = socket_pair();
+        let (server2, _peer2) = socket_pair();
+        let mut cores = Vec::new();
+        let mut connections = Vec::new();
+        for (server, id) in [(server1, 61), (server2, 62)] {
+            let (core, connection) = open_on(
+                &owner.0,
+                server,
+                wake.clone(),
+                Some((Arc::clone(&ready), id)),
+                false,
+            )
+            .unwrap();
+            owner.0.register(
+                &core.link,
+                Box::new(Publisher {
+                    core: Arc::clone(&core),
+                    id,
+                    seen: Arc::clone(&seen),
+                }),
+            );
+            cores.push(core);
+            connections.push(connection);
+        }
+        let _ = crate::wake::take_owner_signal();
+        // One pass takes both registrations and runs both tasks.
+        owner.pass(Duration::from_millis(10));
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "both tasks ran in the pass: {seen:?}");
+        assert!(
+            seen[1].1,
+            "the second task of the pass found no owner signal from the first: it was held ({seen:?})"
+        );
+        let mut ids = Vec::new();
+        ready.drain_into(&mut ids);
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [61, 62],
+            "both connections of the pass are listed ready"
+        );
+        assert_eq!(
+            ready.take_publications_for_test(),
+            1,
+            "the pass publishes both IDs under one lock"
+        );
+        assert!(
+            crate::wake::take_owner_signal(),
+            "the second task's signal is left for the owner's next pass"
+        );
+        assert!(
+            !crate::wake::take_owner_signal(),
+            "the owner's signal is consumed once"
+        );
+        assert!(
+            !wake.is_pending(),
+            "the owner's own signal set the external pending flag"
+        );
+
+        // Another thread's signal still interrupts the owner's poll.
+        let signal = wake.clone();
+        let signaller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            signal.wake();
+        });
+        let started = Instant::now();
+        owner.pass(Duration::from_secs(10));
+        signaller.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "another thread's signal did not interrupt the owner's poll"
+        );
+        assert!(wake.is_pending(), "another thread's signal is pending");
+        for connection in &connections {
+            connection.close();
+        }
+        drop(cores);
+    }
+
     /// `BURST_TIME` yield witness: a task that publishes to `ReadyQueue` and
     /// then yields on `BURST_TIME` while staying continuously ready must flush
     /// the coordinator publication and wake at the yield boundary rather than
