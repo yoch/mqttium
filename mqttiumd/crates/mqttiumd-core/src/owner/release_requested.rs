@@ -101,6 +101,25 @@ pub(super) fn unregistered(slots: usize) -> (Owner, (EffectId, ReceiptCollection
 }
 
 fn unregistered_with(slots: usize, recovered: u16) -> (Owner, (EffectId, ReceiptCollection)) {
+    let mut owner = recovered_with(slots, recovered);
+    // Receipt collection on, as the product runs it: the first collection
+    // registers the empty prefix.
+    let effects = applied(&mut owner, Input::MaintainReceipts);
+    let pending = effects
+        .iter()
+        .find_map(|(effect, taken)| match taken {
+            Effect::CollectReceipts { collection } => Some((*effect, *collection)),
+            _ => None,
+        })
+        .expect("the collection");
+    assert!(!owner.collection_ready());
+    (owner, pending)
+}
+
+/// An owner whose box has `slots` places, its session 1 recovered with
+/// `recovered` QoS 2 exchanges awaiting their PUBREL and connected again on
+/// `CONN`, receipt collection never asked for (the S0 profile).
+pub(super) fn recovered_with(slots: usize, recovered: u16) -> Owner {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([9; 16]));
@@ -176,18 +195,7 @@ fn unregistered_with(slots: usize, recovered: u16) -> (Owner, (EffectId, Receipt
             },
         },
     );
-    // Receipt collection on, as the product runs it: the first collection
-    // registers the empty prefix.
-    let effects = applied(&mut owner, Input::MaintainReceipts);
-    let pending = effects
-        .iter()
-        .find_map(|(effect, taken)| match taken {
-            Effect::CollectReceipts { collection } => Some((*effect, *collection)),
-            _ => None,
-        })
-        .expect("the collection");
-    assert!(!owner.collection_ready());
-    (owner, pending)
+    owner
 }
 
 pub(super) fn exchange(raw: u16) -> ExchangeId {

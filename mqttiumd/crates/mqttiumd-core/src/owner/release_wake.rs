@@ -639,3 +639,62 @@ fn a_late_admission_result_is_judged_against_the_history_it_names() {
         assert_eq!(outcome, contradiction(second.1), "{at:?}: other facts");
     }
 }
+
+// Record 0074 with receipt collection never asked for (the S0 profile):
+// `MaintainReceipts` there only asks for the release wake once the first
+// operation is drawn. Asked again while the continuation is outstanding it
+// is coalesced (`release_continuation.outstanding.asked.coalesced`); asked
+// with nothing selected it does nothing
+// (`release_continuation.idle.asked.nothing`).
+
+/// The S0 owner after PUBLISH(1), its admission committed, PUBREL(1)
+/// stepped with the box full (a requested release), and the wake asked
+/// for: the continuation it drew.
+fn s0_requested() -> (Owner, ContinuationId) {
+    let mut owner = super::release_requested::recovered_with(6, 0);
+    let admission = applied(&mut owner, publish(1, 1));
+    assert_eq!(kinds(&admit(&mut owner, &admission, 1)), ["PUBREC"]);
+    let free = owner.outbox().free_slots();
+    for order in 0..free {
+        let outcome =
+            owner.step_checked(super::release_requested::pingreq(2 + order as u64), WHOLE);
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+    }
+    let outcome = owner.step_checked(pubrel(1, 2 + free as u64), WHOLE);
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(phase(&owner, 1), Some(ExchangePhase::ReleaseRequested));
+    super::release_requested::taken(&mut owner);
+    assert!(owner.release_wake_owed());
+    let continuation = asked_wake(&mut owner);
+    (owner, continuation)
+}
+
+#[test]
+fn without_receipts_a_wake_asked_while_its_continuation_is_outstanding_is_coalesced() {
+    let (mut owner, continuation) = s0_requested();
+    let counters = owner.counters;
+    assert!(applied(&mut owner, Input::MaintainReceipts).is_empty());
+    assert_eq!(owner.counters, counters, "nothing drawn");
+    assert_eq!(phase(&owner, 1), Some(ExchangePhase::ReleaseRequested));
+    assert!(!owner.release_wake_owed(), "still outstanding");
+    let submitted = applied(&mut owner, step_wake(continuation));
+    assert_eq!(releases(&submitted), [1]);
+}
+
+#[test]
+fn without_receipts_a_wake_asked_with_nothing_selected_does_nothing() {
+    let (mut owner, continuation) = s0_requested();
+    let submitted = applied(&mut owner, step_wake(continuation));
+    assert_eq!(releases(&submitted), [1]);
+    assert!(!owner.release_wake_owed());
+    let counters = owner.counters;
+    assert!(applied(&mut owner, Input::MaintainReceipts).is_empty());
+    assert_eq!(owner.counters, counters, "nothing drawn");
+    assert_eq!(phase(&owner, 1), Some(ExchangePhase::ReleasePending));
+}
