@@ -11495,6 +11495,8 @@ mod open_resolution;
 mod page_admission;
 #[path = "runtime_tests/parked_heads.rs"]
 mod parked_heads;
+#[path = "runtime_tests/parked_open_fairness.rs"]
+mod parked_open_fairness;
 #[path = "runtime_tests/peer_deadlines.rs"]
 mod peer_deadlines;
 #[path = "runtime_tests/per_pass.rs"]
