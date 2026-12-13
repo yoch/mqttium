@@ -1333,9 +1333,22 @@ pub struct LogStore {
     /// The cause of the first failure of the current run of failures, not
     /// yet reported ([`LogStore::take_checkpoint_failure_notice`]).
     failure_notice: Option<&'static str>,
-    /// The last frame refused at the cap was refused for an image write
-    /// in progress, with no failed attempt behind it: temporary.
+    /// The last frame refused at the cap was refused for a recoverable
+    /// cause: an image write in progress, or a failed image whose retry
+    /// is due (no directory sync owed, no promotion failed): temporary.
     cap_temporary: bool,
+    /// Frames are refused at the cap during a run of failed images.
+    refusing: bool,
+    /// When the refusal during that run was first reported, on the
+    /// writer's clock (`take_refusal_notice`).
+    refusal_started: Option<Instant>,
+    /// When it is reported again.
+    refusal_report_at: Option<Instant>,
+    /// A run of failures ended, not yet reported
+    /// ([`LogStore::take_recovery_notice`]).
+    recovery_unreported: bool,
+    /// The cause of the first failure of the current run of failed images.
+    failure_cause: Option<&'static str>,
     /// What looks like checkpoint images an earlier binary left beside the
     /// database, found at the open and kept (`images_left_beside`).
     left_beside: Vec<PathBuf>,
@@ -1502,6 +1515,11 @@ impl LogStore {
                     sync_failure_reported: false,
                     failure_notice: None,
                     cap_temporary: false,
+                    refusing: false,
+                    refusal_started: None,
+                    refusal_report_at: None,
+                    recovery_unreported: false,
+                    failure_cause: None,
                     left_beside,
                     left_beside_reported: false,
                     points,
@@ -1709,6 +1727,11 @@ impl LogStore {
             sync_failure_reported: false,
             failure_notice: None,
             cap_temporary: false,
+            refusing: false,
+            refusal_started: None,
+            refusal_report_at: None,
+            recovery_unreported: false,
+            failure_cause: None,
             left_beside,
             left_beside_reported: false,
             points,
@@ -1783,6 +1806,53 @@ impl LogStore {
     #[must_use]
     pub fn refused_at_cap(&self) -> bool {
         self.cap_refused
+    }
+
+    /// How often a refusal at the cap during a run of failed images is
+    /// reported again.
+    pub const REFUSAL_REPORT_EVERY: Duration = Duration::from_secs(30);
+
+    /// The refusal at the cap during a run of failed images, on the
+    /// writer's clock `now`: `Some(0)` the first time it is asked once
+    /// frames are refused there, then the milliseconds since that first
+    /// report every `REFUSAL_REPORT_EVERY`, each with the cause of the
+    /// run's first failure; `None` between, and when no such refusal is in
+    /// progress.
+    pub fn take_refusal_notice(&mut self, now: Instant) -> Option<(u64, &'static str)> {
+        if !self.refusing {
+            return None;
+        }
+        let cause = self.failure_cause.unwrap_or("Io");
+        let Some(started) = self.refusal_started else {
+            self.refusal_started = Some(now);
+            self.refusal_report_at = Some(now + Self::REFUSAL_REPORT_EVERY);
+            return Some((0, cause));
+        };
+        let due = self.refusal_report_at?;
+        if now < due {
+            return None;
+        }
+        self.refusal_report_at = Some(now + Self::REFUSAL_REPORT_EVERY);
+        let elapsed = now.saturating_duration_since(started).as_millis();
+        Some((u64::try_from(elapsed).unwrap_or(u64::MAX), cause))
+    }
+
+    /// When the refusal at the cap is next reported (`take_refusal_notice`),
+    /// for the writer's wait: `None` when no run of failed images refuses
+    /// frames, so that the writer is not woken for it. Reported at once
+    /// (the writer's next pass) when the refusal has not been reported yet.
+    #[must_use]
+    pub fn report_due(&self) -> Option<Instant> {
+        if !self.refusing {
+            return None;
+        }
+        self.refusal_report_at
+    }
+
+    /// True once when a run of failures ended (the store writes again):
+    /// the recovery to report.
+    pub fn take_recovery_notice(&mut self) -> bool {
+        std::mem::take(&mut self.recovery_unreported)
     }
 
     /// The cause of a run of failed checkpoint attempts (the image, its
@@ -2379,7 +2449,7 @@ impl LogStore {
                     }
                     // The rotation ends here, through its repair or not: a
                     // run of failures ends with it.
-                    self.image_failed = false;
+                    self.end_failure_run();
                     return Ok(true);
                 }
             }
@@ -2411,7 +2481,9 @@ impl LogStore {
         // Reported once per run of failures, with the cause of its first.
         if !self.image_failed {
             self.image_failed = true;
-            self.failure_notice = Some(error.read_error().code());
+            let cause = error.read_error().code();
+            self.failure_notice = Some(cause);
+            self.failure_cause = Some(cause);
         }
     }
 
@@ -2433,6 +2505,10 @@ impl LogStore {
     /// sealed segment, the cap and one frame, a preallocation chunk and one
     /// image.
     fn within_cap(&mut self, needed_end: u64) -> bool {
+        // Temporary when refused below for a recoverable cause: an image
+        // still being written, or a failed image whose retry is due, with
+        // no directory sync owed. A failed promotion, a stall or a repair
+        // is not.
         self.cap_temporary = false;
         let cap = self.checkpoint_bytes.saturating_mul(2);
         if self.wal_len < cap || needed_end <= cap {
@@ -2445,6 +2521,8 @@ impl LogStore {
             && self.retry_after.is_some_and(|at| Instant::now() < at)
         {
             self.stats.cap_refusals += 1;
+            self.cap_temporary = !self.dir_sync_due;
+            self.note_refusing();
             return false;
         }
         let started = Instant::now();
@@ -2454,10 +2532,11 @@ impl LogStore {
             Some(Checkpoint::Writing { .. })
         ) {
             // Still writing when it was looked at: not waited for. Behind
-            // a failed attempt, a retry still writing is no temporary
-            // refusal, and its episode is not reported as one: the
-            // failure is (`take_checkpoint_failure_notice`).
-            self.cap_temporary = !self.image_failed;
+            // a failed attempt, its episode is not reported as recovering
+            // by itself: the failure is (`take_checkpoint_failure_notice`,
+            // `take_refusal_notice`).
+            self.cap_temporary = true;
+            self.note_refusing();
             if !self.image_stall {
                 self.image_stall = true;
                 if !self.image_failed {
@@ -2478,8 +2557,39 @@ impl LogStore {
         );
         if !done {
             self.stats.cap_refusals += 1;
+            // A failed image back to its retry is recoverable; a failed
+            // promotion (the checkpoint installed) is not.
+            self.cap_temporary = matches!(
+                self.rotation.as_ref().map(|r| &r.checkpoint),
+                Some(Checkpoint::Pending { .. })
+            ) && !self.dir_sync_due;
+            if self.cap_temporary {
+                self.note_refusing();
+            }
         }
         done
+    }
+
+    /// A frame was refused at the cap for a recoverable cause: during a
+    /// run of failed images, the refusal is reported
+    /// (`take_refusal_notice`).
+    fn note_refusing(&mut self) {
+        if self.image_failed {
+            self.refusing = true;
+        }
+    }
+
+    /// A run of failures ended (a rotation completed, a repair made): its
+    /// end is reported once, and the reports of its refusal stop.
+    fn end_failure_run(&mut self) {
+        if self.image_failed {
+            self.recovery_unreported = true;
+        }
+        self.image_failed = false;
+        self.refusing = false;
+        self.refusal_started = None;
+        self.refusal_report_at = None;
+        self.failure_cause = None;
     }
 
     /// Joins a worker still writing an image and removes the image: the
@@ -2559,7 +2669,7 @@ impl LogStore {
         }
         self.compact_at = self.checkpoint_bytes;
         // A rotation completed: a run of failures is over.
-        self.image_failed = false;
+        self.end_failure_run();
         self.sync_failure_reported = false;
         // The checkpoint is durable. A failed sync here leaves the directory
         // sync due: no frame is written, so none acknowledged, until it
@@ -2634,7 +2744,7 @@ impl LogStore {
             self.repair = None;
             // The whole state is checkpointed and a log rooted there: a
             // run of failures is over.
-            self.image_failed = false;
+            self.end_failure_run();
         }
         Ok(())
     }

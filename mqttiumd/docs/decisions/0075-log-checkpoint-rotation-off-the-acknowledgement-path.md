@@ -249,19 +249,54 @@ frame is never undone by a failed checkpoint.
   less than `CHECKPOINT_RETRY_AFTER` (1 s) ago, the frame is refused too.
   In every case the refusal is a failed write (`Commit` unknown for a
   command): nothing is acknowledged that the store could not hold.
-  Only an image write in progress with no failed attempt behind it is
-  temporary: it alone defers the coordinator's maintenance
-  (`refused_at_cap`) and is reported as `log_checkpoint_stalled` with
-  `recovery: automatic`. A failed attempt (the image, its installation or
-  its worker failed: no space, an error of the medium) starts a run of
-  failures, reported once with the cause of its first
-  (`log_checkpoint_failed`, `forced: false`), which needs an operator.
-  While the run lasts, attempts go on once a second, no episode is
-  reported as recovering by itself, and maintenance refused at the cap
-  takes the existing failure path: the coordinator stops with that
-  error, as before the deferral existed. The run ends with the next
-  completed rotation. A
-  constant above zero would let the frame wait that long for a worker that
+  Three cases, one rule: a refusal at the cap that a later write can
+  overcome without anything else done is temporary; anything else fails at
+  once.
+  - An ordinary stall: the image is still being written, no attempt has
+    failed. Temporary. Reported once per episode as `log_checkpoint_stalled`
+    (`recovery: automatic`); the coordinator's maintenance refused there is
+    deferred (`refused_at_cap`).
+  - A run of failed images: an attempt failed (the image, its installation
+    or its worker: no space, an error of the medium), and the image is
+    retried once a second. Still temporary while the rotation stays
+    recoverable: the broker keeps serving, client writes at the cap keep
+    their unknown answer and its later resolution, and the coordinator's
+    maintenance refused there is deferred, as in a stall. Reported as
+    `log_checkpoint_failed` (`forced: false`) with the cause of the run's
+    first failure: once at that failure (no `refusing_since_ms`); again at
+    the entry into refusal at the cap (`refusing_since_ms: 0`); again every
+    30 s while the refusal lasts, with the time since that entry. The 30 s
+    deadline is the writer thread's (`LogStore::report_due`, read by the
+    writer's wait as a volatile store's snapshot instant is), not one of
+    the coordinator's: the writer wakes for it only while such a refusal
+    is in progress, and fires it when the broker is otherwise idle.
+    `log_checkpoint_stalled` is not written while a failure is the cause.
+    The run ends with the next completed rotation, or a completed repair,
+    reported once as `log_checkpoint_saved` (`forced: false`).
+  - Immediate failures: what is not a recoverable refusal at the cap fails
+    as before. A promotion that failed or whose outcome is uncertain, a
+    repair due, a directory sync owed (each reported once per run as
+    `log_checkpoint_failed` with its cause), a stall (`log_store_stalled`),
+    a failure of the event journal itself: a client write is answered
+    unknown, and maintenance takes the failure path (the coordinator stops
+    with that error).
+  Why maintenance is deferred during a run of failed images rather than
+  failed: a stop would turn a full disk into repeated start failures,
+  since the open's recovery must itself write and install the image
+  (observed: a store at the cap with its checkpoint not installed, the
+  temporary directory unwritable, refuses to open with an error that names
+  that directory, both segments kept, and opens once an image can be
+  written; with the checkpoint at `R1` already installed, the open needs no
+  image and starts); and a stop triggered by maintenance would make
+  availability depend on unrelated traffic and on when a checkpoint or a
+  sweep happens to meet the cap. What it costs while it lasts: no durable
+  admission, delayed reclamation (expiry sweeps, receipt collection),
+  capacity that fills, and after a restart up to the deferral's length of
+  elapsed-time knowledge lost (the session clock's last checkpoint). No
+  acknowledgement or expiry guarantee is weakened: delivery expiry is
+  checked independently at the first byte. No stop bound and no option
+  exist for it in this version.
+  A constant above zero would let the frame wait that long for a worker that
   is about to end; the value is zero by decision (below). The frame was provably not
   written, but the store contract has no answer for that: the only cause
   that says "nothing was written", `FailingMedium`, means a medium declared

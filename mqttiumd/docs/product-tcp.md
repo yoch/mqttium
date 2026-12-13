@@ -657,7 +657,7 @@ the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in
 the receipt reception use the normal build and its normal autocheckpoint.
 
-In `--storage-mode log` four events report the state of the store's
+In `--storage-mode log` five events report the state of the store's
 files, each at the `ops` level and once per occurrence
 ([record 0075](decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md)):
 
@@ -665,7 +665,8 @@ files, each at the `ops` level and once per occurrence
 | - | - | - |
 | `log_store_stalled` | `cause: checkpoint_rename_undetermined`, `recovery: reopen` | a rename's effect could not be told: nothing more is written (writes answered unknown) until the broker is restarted, which reads which checkpoint holds |
 | `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint image was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until the image is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one image write (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
-| `log_checkpoint_failed` | `cause: <read error>`, `forced: false` | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`): reported once per run of failures. Attempts go on once a second; at the cap of the second segment writes are refused, and a maintenance write refused there stops the broker with that error. Free the space or repair the medium |
+| `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; or a promotion or directory sync that failed): reported once at the failure, without `refusing_since_ms`. If the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since. Attempts go on once a second and the broker keeps serving; its own maintenance writes wait. Free the space or repair the medium: the end of the run is reported by `log_checkpoint_saved` |
+| `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop) |
 | `log_store_leftovers` | `images: <count>`, `cleanup: operator` | at start, files `<db>.snapshot.<pid>.<seq>.tmp` beside the database look like checkpoint images an earlier binary left after a crash. They are kept, as is any `-journal` beside them, since a backup can look the same: remove them yourself once you know they are not yours |
 
 A `log` store keeps its temporary files in a directory beside the
@@ -686,10 +687,19 @@ A first start interrupted while that directory is built leaves
 removes it, and none needs it; remove it at leisure.
 
 While the second segment is at its cap and the checkpoint image is still
-being written, the broker's own maintenance writes (the session-clock
-checkpoint, a message-expiry page) are not failed: they are sent again
-every 100 ms until the image is written. A clock checkpoint deferred long
-enough is reported late (`session_clock_degraded`), as any late one.
+being written, or is retried after a failure, the broker's own maintenance
+writes (the session-clock checkpoint, a message-expiry page) are not
+failed: they are sent again every 100 ms until the image is written. A
+clock checkpoint deferred long enough is reported late
+(`session_clock_degraded`), as any late one. A promotion that failed, a
+directory sync owed or a stall is not waited for: such a refusal stops
+the broker with its error.
+
+A broker restarted while its second segment is at its cap and the image
+still cannot be written (the file system of `<db>.mqttiumd-tmp` full)
+does not start: the open's recovery must write that image first. The
+error names that directory; both segments are kept, and the next start
+after space is freed recovers every acknowledged write.
 
 ## System reception
 
