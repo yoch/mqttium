@@ -11557,6 +11557,8 @@ mod idle_shrink_wake;
 mod immediate_reply;
 #[path = "runtime_tests/inflight_release.rs"]
 mod inflight_release;
+#[path = "runtime_tests/inline_notifications.rs"]
+mod inline_notifications;
 #[path = "runtime_tests/input_end_flush.rs"]
 mod input_end_flush;
 #[path = "runtime_tests/lifecycle_batch.rs"]
