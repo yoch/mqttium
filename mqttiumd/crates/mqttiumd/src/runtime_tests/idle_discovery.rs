@@ -115,6 +115,25 @@ fn an_idle_durable_broker_with_nothing_to_expire_sweeps_no_message_expiry() {
     });
 }
 
+/// A sweep asked before a window opens and still unanswered when it
+/// opens (a writer slow to answer) was not asked in that window: the
+/// window counts only the sweeps the passes it runs ask.
+#[test]
+fn a_sweep_asked_before_a_window_is_not_counted_in_it() {
+    with_runtime(128, |runtime, _| {
+        idle_broker_sweeps_no_message_expiry(runtime);
+        // A request the writer has not answered yet: this one never is.
+        let asked = (runtime.message_now().unwrap(), None);
+        runtime.message_expiry_request = Some(asked);
+        let sweeps = message_expiry_sweeps_over(runtime, 1);
+        runtime.message_expiry_request = None;
+        assert_eq!(
+            sweeps, 0,
+            "a sweep asked before the window counted as asked in it"
+        );
+    });
+}
+
 #[test]
 fn the_first_expiring_publication_after_an_idle_interval_is_swept_at_its_time() {
     use crate::session_time::testing::FakeClock;
