@@ -19,6 +19,10 @@ enum End {
     /// A reset before the core has read any of the burst: the transport
     /// fails with the burst decoded and queued for the core.
     ResetUnread,
+    /// A FIN, the waiting publication read by the core in a visit of its
+    /// own before the rest of the burst arrives: the rest is read by the
+    /// visit of a connection that already waits (the other reading loop).
+    FinAfterWaiting,
 }
 
 /// A connected MQTT 5 session subscribed to the Will topic at QoS 0.
@@ -77,7 +81,7 @@ fn close_code(directory: &Path, generation: ConnectionGeneration) -> Option<Stri
 /// Ends the client's stream as `end` says.
 fn end_stream(client: TcpStream, end: End) {
     match end {
-        End::Fin => client.shutdown(Shutdown::Write).unwrap(),
+        End::Fin | End::FinAfterWaiting => client.shutdown(Shutdown::Write).unwrap(),
         End::Reset | End::ResetUnread => {
             let socket = socket2::Socket::from(client);
             socket.set_linger(Some(Duration::ZERO)).unwrap();
@@ -194,6 +198,8 @@ enum Setup {
     Exceeding,
     /// `PendingTerminal` with a Session Expiry Interval of zero.
     PendingTerminalEnding,
+    /// `Legacy`, the session first subscribed to `x` at QoS 1.
+    LegacySubscribed,
 }
 
 /// The persistent MQTT 5 CONNECT of `behind-5`, Session Expiry 60 s.
@@ -228,7 +234,7 @@ fn burst_after(
 ) -> Outcome {
     let mut watcher = watcher(runtime);
     let (source, mut client) = peer(runtime);
-    let v5 = !matches!(setup, Setup::Legacy);
+    let v5 = !matches!(setup, Setup::Legacy | Setup::LegacySubscribed);
     let connect = if v5 {
         let expiry = match setup {
             Setup::PendingTerminalEnding => SessionExpiry::OnDisconnect,
@@ -250,6 +256,12 @@ fn burst_after(
     runtime.connect(source, connect).unwrap();
     assert_eq!(served_frame(runtime, &mut client).0, 0x20);
     let session = runtime.peers[&source].session.unwrap();
+    if matches!(setup, Setup::LegacySubscribed) {
+        runtime
+            .packet(source, 0x82, vec![0, 1, 0, 1, b'x', 1])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut client), (0x90, vec![0, 1, 1]));
+    }
     let qos2 = match setup {
         Setup::PendingTerminal | Setup::PendingTerminalEnding => 7,
         _ => crate::receiving::MAXIMUM as u16,
@@ -273,7 +285,7 @@ fn burst_after(
     }
     until(runtime, |r| r.frames.is_empty());
     let mut burst = match setup {
-        Setup::Legacy => wire_publish(2, qos2 + 1, false),
+        Setup::Legacy | Setup::LegacySubscribed => wire_publish(2, qos2 + 1, false),
         Setup::PendingTerminal | Setup::PendingTerminalEnding => {
             runtime.peers[&source].io.pause_wire_progress(true);
             runtime.packet(source, 0x32, publish_body(8)).unwrap();
@@ -284,6 +296,22 @@ fn burst_after(
             wire_publish(1, 9, true)
         }
         Setup::Exceeding => wire_publish(1, 9, true),
+    };
+    let end = if matches!(end, End::FinAfterWaiting) {
+        client.write_all(&burst).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.peers[&source].deferred_publish().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "set-up: the publication never waited"
+            );
+            runtime.connections().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        burst.clear();
+        End::Fin
+    } else {
+        end
     };
     burst.extend_from_slice(between);
     burst.extend_from_slice(last);
@@ -522,5 +550,181 @@ fn a_pubrel_in_the_prefix_leaves_its_exchange_to_complete_on_resume() {
         until(runtime, |r| {
             r.owner.exchange(outcome.session, one).is_none()
         });
+    });
+}
+
+/// MQTT 3.1.1 PUBREL of identifier zero: a malformed packet.
+const PUBREL_ZERO: &[u8] = &[0x62, 2, 0, 0];
+
+/// A packet read after the DISCONNECT, even one allowed to pass the
+/// waiting publication (a PUBREL of another identifier), does not overtake
+/// it: the DISCONNECT came first and decides the close. Both reading
+/// loops: the burst read whole, and the rest read once the publication
+/// waits.
+fn nothing_overtakes_the_disconnect(end: End) {
+    with_runtime(128, |runtime, directory| {
+        let outcome = burst_after(
+            runtime,
+            directory,
+            Setup::Legacy,
+            DISCONNECT_311,
+            PUBREL_ZERO,
+            end,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
+        assert!(
+            outcome.will.is_none(),
+            "a packet read after the DISCONNECT decided the close: {:?}",
+            outcome.will
+        );
+    });
+}
+
+#[test]
+fn a_pubrel_read_after_the_disconnect_does_not_overtake_it() {
+    nothing_overtakes_the_disconnect(End::Fin);
+}
+
+#[test]
+fn a_pubrel_read_after_the_disconnect_by_a_waiting_connection_does_not_overtake_it() {
+    nothing_overtakes_the_disconnect(End::FinAfterWaiting);
+}
+
+/// A PUBREL read after a malformed packet kept behind the waiting
+/// publication is not applied ahead of it: the malformed packet ends the
+/// connection first, and the exchange of the PUBREL stays awaiting it.
+fn nothing_overtakes_an_earlier_error(end: End) {
+    with_runtime(128, |runtime, directory| {
+        let outcome = burst_after(
+            runtime,
+            directory,
+            Setup::Legacy,
+            MALFORMED_PINGREQ,
+            &[0x62, 2, 0, 1],
+            end,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("packet_refused"));
+        assert!(
+            runtime
+                .owner
+                .exchange(outcome.session, InboundPacketId::new(1).unwrap())
+                .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel),
+            "a PUBREL read after a malformed packet was applied"
+        );
+    });
+}
+
+#[test]
+fn a_pubrel_read_after_a_malformed_packet_is_not_applied_ahead_of_it() {
+    nothing_overtakes_an_earlier_error(End::Fin);
+}
+
+#[test]
+fn a_pubrel_read_after_a_malformed_packet_by_a_waiting_connection_is_not_applied_ahead_of_it() {
+    nothing_overtakes_an_earlier_error(End::FinAfterWaiting);
+}
+
+/// One answer that may free a slot excuses one publication over the
+/// window, not two: with the PUBACK's progress pending, publications 9 and
+/// 10 exceed the MQTT 5 Receive Maximum.
+#[test]
+fn one_pending_release_excuses_one_publication_over_the_window() {
+    will_published(
+        Setup::PendingTerminal,
+        &wire_publish(1, 10, true),
+        DISCONNECT_5,
+        End::Fin,
+        "receive_maximum",
+    );
+}
+
+/// A packet held behind a CONNECT whose Open is pending is decoded with
+/// the rest of the prefix: a malformed one, before the DISCONNECT, ends
+/// the connection first. Once the Open completes, the session closes as a
+/// loss and the Will is published.
+#[test]
+fn a_malformed_packet_held_behind_an_open_decides_the_close() {
+    with_runtime(128, |runtime, directory| {
+        let mut watcher = watcher(runtime);
+        let (source, client) = peer(runtime);
+        runtime
+            .connect(
+                source,
+                codec::Connect {
+                    version: codec::Version::V311,
+                    keep_alive: 0,
+                    will: will(),
+                    ..connect_packet(b"behind-open")
+                },
+            )
+            .unwrap();
+        // The store's answer to the Open, taken from the writer and held.
+        let opened = next_control_reply(runtime);
+        let mut burst = MALFORMED_PINGREQ.to_vec();
+        burst.extend_from_slice(DISCONNECT_311);
+        burst_then_end(runtime, source, client, &burst, 0xe0, End::ResetUnread);
+        let deadline = Instant::now() + PATIENCE;
+        while runtime
+            .peers
+            .get(&source)
+            .is_some_and(|peer| peer.closing().is_none())
+        {
+            assert!(Instant::now() < deadline, "the close was not decided");
+            runtime.connections().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.apply_control_response(opened).unwrap();
+        until(runtime, |r| !r.peers.contains_key(&source));
+        assert_eq!(
+            close_code(directory, source).as_deref(),
+            Some("packet_refused")
+        );
+        let (first, body) =
+            frame_within(runtime, &mut watcher, PATIENCE).expect("the Will was not published");
+        assert_eq!(first >> 4, 3);
+        assert_eq!(&body[2..2 + WILL_TOPIC.len()], WILL_TOPIC);
+    });
+}
+
+/// The limit of the closing scan: an UNSUBSCRIBE decoded behind the
+/// waiting publication, before the DISCONNECT and the end, is not applied.
+/// The subscription remains: a later publication to its topic is stored
+/// for the session and delivered on resume.
+#[test]
+fn an_unsubscribe_in_the_closing_prefix_is_not_applied_and_the_subscription_remains() {
+    with_runtime(128, |runtime, directory| {
+        let outcome = burst_after(
+            runtime,
+            directory,
+            Setup::LegacySubscribed,
+            &[0xa2, 5, 0, 2, 0, 1, b'x'],
+            DISCONNECT_311,
+            End::Fin,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
+        let (publisher, mut publishing) = peer(runtime);
+        runtime
+            .connect(publisher, connect_packet(b"behind-publisher"))
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x20);
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b'x', 0, 1, 0, b'm'])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
+        let (resumed, mut client) = peer(runtime);
+        runtime
+            .connect(
+                resumed,
+                codec::Connect {
+                    version: codec::Version::V311,
+                    keep_alive: 0,
+                    ..connect_packet(b"behind-311")
+                },
+            )
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut client), (0x20, vec![1, 0]));
+        let (first, body) = served_frame(runtime, &mut client);
+        assert_eq!(first & 0xf0, 0x30, "{first:02x} {body:02x?}");
+        assert_eq!(&body[..3], &[0, 1, b'x']);
     });
 }
