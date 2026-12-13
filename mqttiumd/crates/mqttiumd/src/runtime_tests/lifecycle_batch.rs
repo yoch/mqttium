@@ -370,3 +370,112 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
 fn frozen_now() -> Instant {
     crate::mono::now()
 }
+
+/// While a CONNECT waits for its Will, a retained Will held behind a
+/// retained QoS 0 command the owner holds (record 0071: retained mutations
+/// stored in their order) gives pages that ask to be read again, the read
+/// staying owed. The read is asked for at once only after an answer that
+/// may have emptied the lifecycle; otherwise the discovery's throttle
+/// holds: over 50 passes on a frozen clock, at most one read is asked.
+#[test]
+fn a_will_read_again_behind_a_retained_qos0_command_keeps_the_throttle() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (holder, mut first) = peer(runtime);
+        let mut connect = will_connect(b"again-holder", SessionExpiry::After(600));
+        if let Some(will) = connect.will.as_mut() {
+            will.retain = true;
+        }
+        runtime.connect(holder, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut first).0, 0x20);
+        let (publisher, _publishing) = connected(runtime, b"again-publisher");
+        // The business lane is the test's: a Persist stays there,
+        // unanswered; any other request (a Will read) goes to the writer
+        // and is counted.
+        let requests = crate::wake::Wake::new();
+        let ((held, lane), _control) =
+            crate::writer::owner_request_lanes(8, 1, &requests, &runtime.wake);
+        let original = std::mem::replace(&mut runtime.writer.threaded_mut().sender, held);
+        let forward = |request| {
+            let mut request = Some(request);
+            while let Some(sent) = request.take() {
+                if let Err(TrySendError::Full(back)) = original.try_send(sent) {
+                    request = Some(back);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        let mut held_persists = Vec::new();
+        let mut reads = 0usize;
+        let mut pass = |runtime: &mut Runtime<'_>, reads: &mut usize| -> usize {
+            pump(runtime);
+            while let Ok(request) = lane.try_recv() {
+                match &request {
+                    crate::writer::Request::Effect(effect)
+                        if matches!(effect.effect(), Effect::Persist { .. }) =>
+                    {
+                        held_persists.push(request);
+                    }
+                    crate::writer::Request::Effect(effect)
+                        if matches!(effect.effect(), Effect::LoadWills { .. }) =>
+                    {
+                        *reads += 1;
+                        forward(request);
+                    }
+                    _ => forward(request),
+                }
+            }
+            held_persists.len()
+        };
+        // A retained QoS 0 publication: its command stays held.
+        runtime.packet(publisher, 0x31, vec![0, 1, b'r', 0, b'v']).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while pass(runtime, &mut reads) == 0 {
+            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The holder's transport is lost: its retained Will is stored
+        // pending (its end goes to the control lane, not held).
+        runtime.close(holder, "test_lost").unwrap();
+        drop(first);
+        let deadline = Instant::now() + PATIENCE;
+        while !(runtime
+            .sessions
+            .get(b"again-holder".as_slice())
+            .is_some_and(|session| runtime.owner.connection_of(session.id).is_none())
+            && runtime.owner.will_discovery_owed()
+            && runtime.owner.lifecycle_count() == 0)
+        {
+            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+            pass(runtime, &mut reads);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (reconnect, _client) = peer(runtime);
+        runtime
+            .connect(reconnect, connect_packet_expiring(b"again-holder", 600))
+            .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.will_pending_connects.contains(&reconnect) {
+            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+            pass(runtime, &mut reads);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let frozen = crate::mono::Frozen::at(Instant::now());
+        runtime.last_will_scan = frozen_now();
+        reads = 0;
+        for _ in 0..50 {
+            pass(runtime, &mut reads);
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(frozen);
+        assert!(
+            runtime.owner.will_discovery_owed(),
+            "the Will is no longer owed: the set-up did not hold it behind the retained command"
+        );
+        assert!(
+            reads <= 1,
+            "{reads} reads of the Will inventory were asked over 50 passes while one asked to be read again"
+        );
+    });
+}
