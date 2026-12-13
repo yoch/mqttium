@@ -64,7 +64,10 @@ fn message_expiry_sweeps_stepping(
 ) -> usize {
     // Virtual time continues from the last sweep an earlier call recorded.
     let clock = crate::mono::Frozen::at(Instant::now().max(runtime.message_expiry_scan));
-    let mut sweeps = Vec::new();
+    // A request still unanswered when the window opens was asked before
+    // it: only the requests its passes ask are counted.
+    let mut sweeps: Vec<_> = runtime.message_expiry_request.into_iter().collect();
+    let asked_before = sweeps.len();
     for _ in 0..seconds * 50 {
         clock.advance(Duration::from_millis(20));
         step();
@@ -77,7 +80,7 @@ fn message_expiry_sweeps_stepping(
         // The writer's answer, if any, is collected by the next pass.
         thread::sleep(Duration::from_micros(200));
     }
-    sweeps.len()
+    sweeps.len() - asked_before
 }
 
 /// An idle broker whose store holds no publication with a Message Expiry
