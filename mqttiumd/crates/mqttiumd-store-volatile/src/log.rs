@@ -1773,6 +1773,14 @@ impl LogStore {
         self.image_gate = gate;
     }
 
+    /// The worker threads whose result was read and that the store still
+    /// holds to join, in instrumented builds.
+    #[cfg(feature = "log-write-points")]
+    #[must_use]
+    pub fn held_worker_threads(&self) -> usize {
+        self.ended_workers.len()
+    }
+
     /// Installs the gate the checkpoint worker passes once its image is
     /// written and its end announced, before its thread ends: a test holds
     /// the thread's teardown there.
