@@ -5339,6 +5339,9 @@ impl Runtime<'_> {
                 let mut will_progress = false;
                 let mut opening: Option<ConnectionGeneration> = None;
                 let mut lifecycle_result: Option<OperationId> = None;
+                // A lifecycle answer, committed or refused: an open parked
+                // for the lifecycle may go once it is applied.
+                let mut lifecycle_answered = false;
                 let mut business: Option<ConnectionGeneration> = None;
                 let mut returns_credit = false;
                 let mut is_recovery = false;
@@ -5486,6 +5489,7 @@ impl Runtime<'_> {
                                 }
                                 CommitFacts::SessionLifecycle(_) => {
                                     self.lifecycle_answered_since_scan = true;
+                                    lifecycle_answered = true;
                                     may_change_bindings = true;
                                     if has_outgoing_bindings {
                                         outgoing_binding_prune = OutgoingPrune::Full;
@@ -5503,6 +5507,7 @@ impl Runtime<'_> {
                                 if self.owner.lifecycle_operation_is_live(*operation) {
                                     self.lifecycle_answered_since_scan = true;
                                     lifecycle_result = Some(*operation);
+                                    lifecycle_answered = true;
                                 }
                             }
                             _ => {
@@ -6159,6 +6164,22 @@ impl Runtime<'_> {
                     if self.will_connect_waits() {
                         self.ask_will_read_for_connect();
                     }
+                }
+                // An open parked aside for the lifecycle may go once a
+                // lifecycle answer is applied: taken back in this pass,
+                // behind the lanes selected first, rather than at the next.
+                // An open is released at most once per answer applied (its
+                // park then sees this step); the step it takes counts
+                // against the bound of the drain, as at the top of a pass.
+                if applied && lifecycle_answered && !self.inputs.aside().is_empty() {
+                    let free = self.owner.outbox().free_slots();
+                    let releases = &self.releases;
+                    let back = self
+                        .inputs
+                        .release_aside_opens(|park| park_released(releases, free, park));
+                    step_budget = step_budget
+                        .saturating_add(back)
+                        .min(self.limits.drain_steps);
                 }
                 // Only a transition the owner applied moves the Wills on.
                 if will_progress && applied && !absorbed {

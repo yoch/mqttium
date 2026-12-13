@@ -236,6 +236,15 @@ impl Releases {
     }
 }
 
+/// Whether `input` opens a session.
+#[inline]
+pub(super) fn is_open(input: &Input) -> bool {
+    matches!(
+        input,
+        Input::OpenSession { .. } | Input::OpenSessionAt { .. } | Input::OpenSessionWillAt { .. }
+    )
+}
+
 /// A lane whose refused input is parked in place: its head waits for a
 /// release, and the inputs behind it wait for it without being tried.
 /// Inputs pushed at the front go ahead of a parked head, as they went
@@ -324,6 +333,27 @@ impl Ordered {
         while index < self.aside.len() {
             if released(&self.aside[index].1) {
                 let (input, _) = self.aside.swap_remove(index);
+                self.queue.push_back(input);
+                back += 1;
+            } else {
+                index += 1;
+            }
+        }
+        back
+    }
+
+    /// Takes the session opens aside that `released` says may go back to
+    /// the lane, at its back, as [`Self::release_aside`] takes every
+    /// input; the other inputs aside stay where they are, unordered as
+    /// ever. How many went back.
+    #[cold]
+    pub(super) fn release_aside_opens(&mut self, mut released: impl FnMut(&Park) -> bool) -> usize {
+        let mut index = 0;
+        let mut back = 0;
+        while index < self.aside.len() {
+            let (input, park) = &self.aside[index];
+            if is_open(input) && released(park) {
+                let (input, _) = self.aside.remove(index);
                 self.queue.push_back(input);
                 back += 1;
             } else {
@@ -564,5 +594,43 @@ mod tests {
         assert_eq!((lane.len(), lane.total()), (0, 1));
         assert_eq!(lane.release_aside(|_| true), 1);
         assert_eq!((lane.len(), lane.aside().len()), (1, 0));
+    }
+
+    fn open(n: u64) -> Input {
+        Input::OpenSession {
+            connection: ConnectionGeneration::new(n),
+            client_id: mqttiumd_contract::packet::SharedBytes::copy_from(b"c", 23).unwrap(),
+            clean_start: false,
+            expiry: mqttiumd_contract::session::SessionExpiry::Never,
+        }
+    }
+
+    /// The release of the opens aside takes the opens whose release came,
+    /// in their order aside, and leaves every other input aside in its
+    /// order: nothing lost, nothing taken twice.
+    #[test]
+    fn releasing_the_opens_aside_leaves_the_other_inputs_in_place() {
+        let mut lane = Ordered::default();
+        lane.park_aside(input(1), park());
+        lane.park_aside(open(2), park());
+        lane.park_aside(input(3), park());
+        lane.park_aside(open(4), park());
+        lane.park_aside(open(5), park());
+        let mut tried = 0;
+        assert_eq!(
+            lane.release_aside_opens(|_| {
+                tried += 1;
+                tried != 3
+            }),
+            2
+        );
+        assert_eq!(tried, 3, "each open aside is asked once");
+        assert_eq!(lane.pop_front(), Some(open(2)));
+        assert_eq!(lane.pop_front(), Some(open(4)));
+        assert_eq!(lane.pop_front(), None);
+        let expected = [input(1), input(3), open(5)];
+        assert!(lane.aside().iter().map(|(i, _)| i).eq(expected.iter()));
+        assert_eq!(lane.release_aside_opens(|_| false), 0);
+        assert_eq!(lane.total(), 3);
     }
 }
