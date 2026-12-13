@@ -269,9 +269,8 @@ fn a_reconnect_parked_behind_its_detachment_waits_for_the_wave_while_publication
 }
 
 /// A reconnect without Clean Start, no barrier, while unrelated clients
-/// connect, `RATE` before every pass, `k` in all.
-fn resume_among_arriving_opens(k: usize) -> usize {
-    const RATE: usize = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
+/// connect, `rate` before every pass, `k` in all.
+fn resume_among_arriving_opens(k: usize, rate: usize) -> usize {
     let clock = Arc::new(FakeClock::new(sample(0)));
     let mut counted = 0;
     with_runtime_sessions(
@@ -286,7 +285,7 @@ fn resume_among_arriving_opens(k: usize) -> usize {
             let mut arrived = 0usize;
             let mut sockets = Vec::new();
             counted = groups_until_submitted(runtime, successor, |r| {
-                for _ in 0..RATE.min(k - arrived) {
+                for _ in 0..rate.min(k - arrived) {
                     let (generation, socket) = peer(r);
                     r.connect(
                         generation,
@@ -304,14 +303,24 @@ fn resume_among_arriving_opens(k: usize) -> usize {
     counted
 }
 
-/// Property: an open parked behind its own detachment is released to the
-/// back of the ordinary inputs, behind the opens that arrived meanwhile,
-/// and only at the next pass, after the drain that applied the answer it
-/// waited for has admitted others: with one group's width of new opens
-/// arriving before each group, it waits as long as they keep arriving,
-/// `ceil(K / 16)` groups, growing with K; with fewer, one group.
+/// Property: an open parked behind its own detachment is released, in
+/// the drain that applies the answer it waited for, to the back of the
+/// ordinary inputs, behind the opens that arrived meanwhile: with one
+/// group's width (16) of new opens arriving before each group, it waits
+/// one group per pass in which a full width arrives, `K / 16`, growing
+/// with K; fewer arrivals leave it a place at once. With 32 per pass the
+/// opens refused beside it wait aside with it and go back with it.
 #[test]
 fn a_reconnect_parked_behind_its_detachment_waits_while_new_opens_fill_each_group() {
-    let counts: Vec<usize> = K.iter().map(|&k| resume_among_arriving_opens(k)).collect();
-    assert_eq!(counts, [1, 1, 1, 4], "groups waited for K in {K:?}");
+    let width = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
+    let counts: Vec<usize> = K
+        .iter()
+        .map(|&k| resume_among_arriving_opens(k, width))
+        .collect();
+    let doubled: Vec<usize> = K
+        .iter()
+        .map(|&k| resume_among_arriving_opens(k, 2 * width))
+        .collect();
+    assert_eq!(counts, [0, 0, 1, 4], "16 per pass, K in {K:?}");
+    assert_eq!(doubled, [0, 0, 1, 2], "32 per pass, K in {K:?}");
 }
