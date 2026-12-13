@@ -322,6 +322,7 @@ fn with_runtime_at(
         force_pubrec_capacity: None,
         #[cfg(test)]
         hold_delivery_started: false,
+        hold_effects: false,
         #[cfg(test)]
         hold_receipts_collected: false,
         #[cfg(test)]
@@ -11121,6 +11122,7 @@ fn direct_runtime<'a>(
         force_pubrec_capacity: None,
         #[cfg(test)]
         hold_delivery_started: false,
+        hold_effects: false,
         #[cfg(test)]
         hold_receipts_collected: false,
         #[cfg(test)]
