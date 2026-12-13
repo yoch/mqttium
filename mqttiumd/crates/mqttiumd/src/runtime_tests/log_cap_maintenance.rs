@@ -27,7 +27,10 @@ fn clock_checkpoint(runtime: &mut Runtime<'_>) -> bool {
         })
         .unwrap();
     let reply = next_control_reply(runtime);
-    let done = matches!(&reply, ControlResponse::ClockCheckpoint { result: Ok(_), .. });
+    let done = matches!(
+        &reply,
+        ControlResponse::ClockCheckpoint { result: Ok(_), .. }
+    );
     runtime
         .apply_control_response(reply)
         .expect("the coordinator goes on after a clock checkpoint at the cap");
