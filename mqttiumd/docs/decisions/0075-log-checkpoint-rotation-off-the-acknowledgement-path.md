@@ -61,8 +61,12 @@ depend on one sector write; this record describes the corrected form.
   marked directory or nothing. A failure before the rename removes what
   was built. An interrupted first open (a crash or a power loss before the
   rename) leaves only `<path>.mqttiumd-tmp.<pid>.<seq>.new`, which no open
-  adopts or removes and the next open does not need (it builds another):
-  the operator removes it at leisure. A power loss after the rename and
+  adopts or removes and the next open does not need: it builds another
+  under the next free name. A restarted process can have the same process
+  id and counter (process 1 of a container), so a name already taken is
+  skipped, up to 64 of them; past that, or on any other failure, the open
+  fails with an error that names the path. The operator removes the
+  leftovers at leisure. A power loss after the rename and
   before the parent's sync leaves the name or the built directory, both
   handled. A name created meanwhile by anyone refuses the open and is not
   touched.
