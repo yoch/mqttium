@@ -830,3 +830,56 @@ fn a_header_refused_during_a_takeover_latches_the_session_clock_of_the_decision(
         until(runtime, |r| !r.peers.contains_key(&old));
     });
 }
+
+/// A closing flush begun by a dispatch (`sink_marked_pending`) that is done
+/// at once closes its connection and drains the inputs again while the
+/// same dispatch holds a close of another connection: the nested step's
+/// inline dispatch must find the sink's vectors empty.
+#[test]
+fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
+    with_runtime(128, |runtime, _| {
+        // Fill cap-g0's session QoS 2 cap (receiving::MAXIMUM == 8), then reconnect so g0's
+        // fresh receiving window admits a 9th QoS 2 PUBLISH to the core (CapacityExceeded).
+        let (first, mut first_client) = connected(runtime, b"cap-g0");
+        for id in 1..=crate::receiving::MAXIMUM as u16 {
+            runtime.packet(first, 0x34, publish_body(id)).unwrap();
+            assert_eq!(served_frame(runtime, &mut first_client).0, 0x50);
+        }
+        runtime.close(first, "test_lost").unwrap();
+        until(runtime, |r| {
+            !r.peers.contains_key(&first)
+                && r.closing_inputs.is_empty()
+                && r.owner.lifecycle_count() == 0
+        });
+        let (g0, mut c0) = connected(runtime, b"cap-g0");
+        let (g1, mut c1) = connected(runtime, b"proto-g1");
+        let (g2, _c2) = connected(runtime, b"ping-g2");
+        // Put g1's id=1 at AwaitPubrel so QoS 1 with id=1 triggers CloseReason::ProtocolError.
+        runtime.packet(g1, 0x34, publish_body(1)).unwrap();
+        assert_eq!(served_frame(runtime, &mut c1).0, 0x50);
+        until(runtime, |r| r.frames.is_empty());
+
+        // Give g0 a tracked PINGRESP in self.frames whose Written receipt waits uncollected.
+        runtime.packet(g0, 0xc0, Vec::new()).unwrap();
+        runtime.drain_inputs().unwrap();
+        assert_eq!(read_frame(&mut c0).0, 0xd0);
+        assert!(
+            runtime
+                .frames
+                .values()
+                .any(|f| f.connection.generation == g0)
+        );
+
+        // Stage CloseConnection(g0, CapacityExceeded) + CloseConnection(g1, ProtocolError).
+        runtime.hold_effects = true;
+        runtime.packet(g0, 0x34, publish_body(9)).unwrap();
+        runtime.packet(g1, 0x32, publish_body(1)).unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.packet(g2, 0xc0, Vec::new()).unwrap(); // queued for nested inline dispatch
+
+        runtime.peers[&g0].io.write_before_arm(true);
+        runtime.hold_effects = false;
+        // Panics at runtime.rs:6589 debug_assert!(self.sink_close.is_empty() && ...).
+        runtime.dispatch().unwrap();
+    });
+}

@@ -292,3 +292,46 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
 fn frozen_now() -> Instant {
     crate::mono::now()
 }
+
+/// A TLS client whose Maximum Packet Size (1) cannot take its CONNACK and a
+/// plain one open in one lifecycle; the dispatch that takes the first
+/// open's session change closes the TLS client, and that close drains the
+/// inputs again, applying the second open's change first. The first change
+/// must still be applied.
+#[test]
+fn a_batched_open_survives_a_nested_close_before_its_session_change() {
+    with_runtime(128, |runtime, directory| {
+        let (g1, c1) = tls_test_peer(runtime, directory);
+        let mut c1_connect = connect_packet(b"stale-a");
+        c1_connect.max_packet_size = 1; // valid MQTT 5; < 5-byte V5 CONNACK
+        runtime.connect(g1, c1_connect).unwrap();
+        let r1 = next_control_reply(runtime); // WillBarrier(g1) -> Open(op1) -> Lifecycle(op1)
+
+        let (g2, _c2) = peer(runtime);
+        runtime.connect(g2, connect_packet(b"stale-b")).unwrap();
+        let r2 = next_control_reply(runtime); // joins op1 in owner.lifecycle -> Lifecycle(op2)
+
+        assert_eq!(runtime.owner.lifecycle_count(), 2);
+        runtime.apply_control_response(r1).unwrap();
+        runtime.apply_control_response(r2).unwrap();
+        // op1 dispatch -> CONNACK > max_packet(1) -> close(g1) -> nested drain applies op2
+        // -> outer session_changed(op1) sees seq1 <= seq2 and drops Opened(stale-a).
+        runtime.drain_inputs().unwrap();
+        drop(c1);
+
+        until(runtime, |r| !r.peers.contains_key(&g1));
+        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        assert!(
+            !events.contains("stale_lifecycle_result"),
+            "op1 dropped as stale"
+        );
+        assert!(
+            runtime.sessions.contains_key(b"stale-a".as_slice()),
+            "sessions missed stale-a"
+        );
+        assert!(
+            runtime.session_requests.is_empty(),
+            "g1 stuck in session_requests"
+        );
+    });
+}
