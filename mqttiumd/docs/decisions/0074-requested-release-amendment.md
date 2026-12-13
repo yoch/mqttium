@@ -378,10 +378,44 @@ bounded in its profiles. The digests are in the ledger of
 ## Note of 12 December 2026: where the excess of business requests waits
 
 With the runtime half of the port, the runtime states the reply room
-before each step (`Owner::set_reply_room`, from `Runtime::reply_room`): a
-business request beyond the room is never emitted, and the input that would
-emit it waits before the core, deferred in its order, until the disposition
-of an answer returns a place; the writer's budget at the sink
-(`Sink::writer_reply_room`) is the second bound behind that reservation, and
-a box holding a business request beyond the room is the undercharge the
-runtime's reservation check catches.
+before each step (`Owner::set_reply_room`, from `Runtime::reply_room`).
+Without delivery shards, a business request beyond the room is never
+emitted, and the input that would emit it waits before the core, deferred
+in its order, until the disposition of an answer returns a place; the
+writer's budget at the sink (`Sink::writer_reply_room`) is the second bound
+behind that reservation, and a box holding a business request beyond the
+room is the undercharge the runtime's reservation check catches. With
+delivery shards, a read of stored work (`LoadWork`) is charged only once
+the sink admits it (`work_reads`), not while it waits in the box: the room
+told to the core can then exceed what the sink admits, a business request
+emitted behind such reads may be refused by the sink and wait at the head
+of the box, and the sink's budget is the bound that holds; the reservation
+check does not cover that case.
+
+## Note of 13 December 2026: the successor of an unchanged detach under lifecycle batching
+
+The runtime's gate for a successor (a CONNECT of the Client Identifier of a
+generation whose close intent is queued) holds it behind an end and behind
+every detach but one from Never to Never (`Runtime::intent_gates_successor`):
+such a detach changes nothing a successor resumes. That exception is kept
+on the batched lifecycle of record 0069, section 3: no runtime gate and no
+queued close intent holds the successor. The core then orders the two, as
+it orders any two operations of one Client Identifier and session (no
+flight joins beside a live flight sharing either), in one of two orders:
+
+- the detach is live first (it joined the lifecycle before the successor's
+  open was stepped): the successor's open is stepped, handed back and
+  parked in the core, and waits for the commit of the group holding the
+  detach; once its answers are applied the open is taken again and
+  submitted. It then resumes the session with Session Present 1. The wait
+  is a dependency on that commit, not a bound: an open taken again competes
+  for the lifecycle's places like any other;
+- the successor's open is live first (the detach was handed back in the
+  closing lane): the detach is refused while the open is live, and once the
+  open commits the detach's guard no longer names the session as it is
+  held, and it is refused as stale. The detach changed nothing, so nothing
+  the successor resumed is overwritten and nothing is lost.
+
+A commit that stalls past the successor's CONNECT deadline closes it there,
+as any CONNECT not yet answered. Witness of the first order:
+`ended_session::the_successor_of_an_unchanged_detach_waits_for_the_detachs_group_and_no_longer`.
