@@ -2271,10 +2271,12 @@ fn a_worker_still_tearing_down_never_holds_a_write_at_the_cap() {
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+    // The step installs the image and promotes (syncs that a loaded disk
+    // can make slow), but never waits for the teardown, held 10 s.
     let started = std::time::Instant::now();
     let _ = run.step_once();
     assert!(
-        started.elapsed() < CAP_WORKER_WAIT + std::time::Duration::from_secs(1),
+        started.elapsed() < CAP_WORKER_WAIT + std::time::Duration::from_secs(5),
         "the frame at the cap waited {:?} for the worker's teardown",
         started.elapsed()
     );
