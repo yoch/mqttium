@@ -5760,14 +5760,19 @@ impl Runtime<'_> {
                     dispatched_inline = true;
                     let shards_active = self.shards.is_some();
                     // Each consumer drains its vector after the step that filled
-                    // it, also when it stops on an error.
-                    debug_assert!(
-                        self.sink_close.is_empty()
-                            && self.sink_mark_pending.is_empty()
-                            && self.sink_work_targets.is_empty()
-                            && self.sink_attach_ready.is_empty()
-                            && self.sink_suback_ready.is_empty()
-                    );
+                    // it, also when it stops on an error, and a dispatch takes
+                    // its vectors before anything can drain the inputs again:
+                    // a step nested there finds them empty. Checked in every
+                    // build: a nested step that met another dispatch's closes
+                    // or notifications would apply them out of their order.
+                    if !(self.sink_close.is_empty()
+                        && self.sink_mark_pending.is_empty()
+                        && self.sink_work_targets.is_empty()
+                        && self.sink_attach_ready.is_empty()
+                        && self.sink_suback_ready.is_empty())
+                    {
+                        return Err(Failure::plain("inline_dispatch_reentered"));
+                    }
                     let aside = self.aside_ordinary();
                     let mut sink = Sink {
                         writer: &mut self.writer,
@@ -6054,13 +6059,33 @@ impl Runtime<'_> {
                     dispatch_blocked = false;
                 }
                 if dispatched_inline {
+                    // As in `dispatch_returning_accepted`: the closes are
+                    // taken out of the sink's vector and the session change
+                    // applied before anything below can drain the inputs
+                    // again.
+                    let inline_close = std::mem::take(&mut self.sink_close);
                     // Published before any callback below can re-enter
                     // the drain: an input refused there sees it.
                     if inline_accepted != 0 {
                         self.releases.effect("inline dispatch")?;
                     }
+                    let had_close_or_change = inline_changed.is_some() || !inline_close.is_empty();
+                    if inline_error.is_none()
+                        && let Some(changed) = inline_changed
+                    {
+                        self.session_changed(changed)?;
+                    }
                     if !self.sink_mark_pending.is_empty() {
+                        // A closing flush done at once may drain the inputs
+                        // again: the step's notifications wait outside the
+                        // sink's vectors meanwhile.
+                        let attach = std::mem::take(&mut self.sink_attach_ready);
+                        let suback = std::mem::take(&mut self.sink_suback_ready);
+                        let targets = std::mem::take(&mut self.sink_work_targets);
                         self.sink_marked_pending()?;
+                        self.sink_attach_ready.extend(attach);
+                        self.sink_suback_ready.extend(suback);
+                        self.sink_work_targets.extend(targets);
                     }
                     if !self.sink_attach_ready.is_empty() || !self.sink_suback_ready.is_empty() {
                         self.inline_shard_ready()?;
@@ -6086,10 +6111,8 @@ impl Runtime<'_> {
                     if let Some(error) = inline_error {
                         return Err(error);
                     }
-                    let had_close_or_change =
-                        inline_changed.is_some() || !self.sink_close.is_empty();
-                    if had_close_or_change {
-                        self.inline_closes_and_change(inline_changed)?;
+                    if !inline_close.is_empty() {
+                        self.inline_closes(inline_close)?;
                     }
                     if inline_accepted != 0 || had_close_or_change {
                         self.session_cardinality_dirty = true;
@@ -6244,16 +6267,16 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// The closes and the session change an inline dispatch left, applied
-    /// between effects, then the timers they may end (cold).
+    /// The closes an inline dispatch left, taken out of the sink's vector
+    /// and applied after its session change, then the timers they may end
+    /// (cold).
     #[cold]
     #[inline(never)]
-    fn inline_closes_and_change(
+    fn inline_closes(
         &mut self,
-        inline_changed: Option<AppliedSessionChange>,
+        mut close: Vec<(ConnectionGeneration, &'static str)>,
     ) -> Result<(), Failure> {
-        if !self.sink_close.is_empty() {
-            let mut close = std::mem::take(&mut self.sink_close);
+        {
             let mut res = Ok(());
             for (generation, code) in close.drain(..) {
                 if code == "outgoing_queue_full"
@@ -6270,11 +6293,10 @@ impl Runtime<'_> {
                     break;
                 }
             }
-            self.sink_close = close;
+            if self.sink_close.is_empty() {
+                self.sink_close = close;
+            }
             res?;
-        }
-        if let Some(changed) = inline_changed {
-            self.session_changed(changed)?;
         }
         if !self.timers.is_empty() {
             self.timers
@@ -6966,6 +6988,11 @@ impl Runtime<'_> {
         let error = sink.error.take();
         let wake_control = sink.wake_control;
         drop(sink);
+        // What this dispatch left for the steps below is taken out of the
+        // sink's vectors first: a close or a closing flush below may drain
+        // the inputs again, and a dispatch nested there starts from empty
+        // vectors and handles its own.
+        let mut close = std::mem::take(&mut self.sink_close);
         // Published before anything below can close a connection and
         // drain the inputs again: an input refused there sees it.
         if report.accepted + retried != 0 {
@@ -6974,18 +7001,33 @@ impl Runtime<'_> {
         if wake_control {
             self.writer.wake_control();
         }
+        // The session change this dispatch took out of the box is applied
+        // before anything below can close a connection and drain the inputs
+        // again: a later operation's change applied there would make it
+        // stale, and the CONNACK it precedes (still in the box, which the
+        // sink stops at a change) would be sent before its session is
+        // installed.
+        let had_close_or_change = changed.is_some() || !close.is_empty();
+        if error.is_none()
+            && let Some(changed) = changed
+        {
+            self.session_changed(changed)?;
+        }
+        let mut attach = std::mem::take(&mut self.sink_attach_ready);
+        let mut suback = std::mem::take(&mut self.sink_suback_ready);
+        let mut targets = std::mem::take(&mut self.sink_work_targets);
         if !self.sink_mark_pending.is_empty() {
             self.sink_marked_pending()?;
         }
-        if !self.sink_attach_ready.is_empty() {
-            let mut ready = std::mem::take(&mut self.sink_attach_ready);
-            let res = self.attach_ready_shards(&ready);
-            ready.clear();
-            self.sink_attach_ready = ready;
+        if !attach.is_empty() {
+            let res = self.attach_ready_shards(&attach);
+            attach.clear();
+            if self.sink_attach_ready.is_empty() {
+                self.sink_attach_ready = attach;
+            }
             res?;
         }
-        if !self.sink_suback_ready.is_empty() {
-            let mut suback = std::mem::take(&mut self.sink_suback_ready);
+        if !suback.is_empty() {
             let mut res = Ok(());
             for session in suback.drain(..) {
                 if self.pending_suback_notify.remove(&session)
@@ -6995,11 +7037,12 @@ impl Runtime<'_> {
                     break;
                 }
             }
-            self.sink_suback_ready = suback;
+            if self.sink_suback_ready.is_empty() {
+                self.sink_suback_ready = suback;
+            }
             res?;
         }
-        if !self.sink_work_targets.is_empty() {
-            let mut targets = std::mem::take(&mut self.sink_work_targets);
+        if !targets.is_empty() {
             let mut res = Ok(());
             for target in targets.drain(..) {
                 if let Err(e) = self.notify_work(target) {
@@ -7007,7 +7050,9 @@ impl Runtime<'_> {
                     break;
                 }
             }
-            self.sink_work_targets = targets;
+            if self.sink_work_targets.is_empty() {
+                self.sink_work_targets = targets;
+            }
             res?;
         }
         if report.accepted + retried != 0 {
@@ -7021,9 +7066,7 @@ impl Runtime<'_> {
         if let Some(error) = error {
             return Err(error);
         }
-        let had_close_or_change = changed.is_some() || !self.sink_close.is_empty();
-        if !self.sink_close.is_empty() {
-            let mut close = std::mem::take(&mut self.sink_close);
+        if !close.is_empty() {
             let mut res = Ok(());
             for (generation, code) in close.drain(..) {
                 // A terminated TLS sender can reject a queued PINGRESP before
@@ -7043,11 +7086,10 @@ impl Runtime<'_> {
                     break;
                 }
             }
-            self.sink_close = close;
+            if self.sink_close.is_empty() {
+                self.sink_close = close;
+            }
             res?;
-        }
-        if let Some(changed) = changed {
-            self.session_changed(changed)?;
         }
         if had_close_or_change && !self.timers.is_empty() {
             self.timers
