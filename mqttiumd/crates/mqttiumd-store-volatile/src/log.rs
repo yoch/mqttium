@@ -2042,6 +2042,10 @@ impl LogStore {
             return Err(error);
         }
         self.dir_sync_due = false;
+        if self.sync_failure_reported {
+            // A reported run of failures ends: its end is reported too.
+            self.recovery_unreported = true;
+        }
         self.sync_failure_reported = false;
         Ok(())
     }
@@ -2670,6 +2674,10 @@ impl LogStore {
         self.compact_at = self.checkpoint_bytes;
         // A rotation completed: a run of failures is over.
         self.end_failure_run();
+        if self.sync_failure_reported {
+            // A reported run of failures ends: its end is reported too.
+            self.recovery_unreported = true;
+        }
         self.sync_failure_reported = false;
         // The checkpoint is durable. A failed sync here leaves the directory
         // sync due: no frame is written, so none acknowledged, until it
