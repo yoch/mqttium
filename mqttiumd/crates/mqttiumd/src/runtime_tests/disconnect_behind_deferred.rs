@@ -192,6 +192,8 @@ enum Setup {
     /// written: the burst's first packet, a QoS 1 publication of identifier
     /// 9, exceeds the Receive Maximum.
     Exceeding,
+    /// `PendingTerminal` with a Session Expiry Interval of zero.
+    PendingTerminalEnding,
 }
 
 /// The persistent MQTT 5 CONNECT of `behind-5`, Session Expiry 60 s.
@@ -206,6 +208,7 @@ fn persistent_5() -> codec::Connect {
 /// How the connection of a burst ended: its close code, and the Will the
 /// watcher received within a second, if any.
 struct Outcome {
+    session: SessionId,
     code: Option<String>,
     will: Option<(u8, Vec<u8>)>,
     watcher: TcpStream,
@@ -227,8 +230,13 @@ fn burst_after(
     let (source, mut client) = peer(runtime);
     let v5 = !matches!(setup, Setup::Legacy);
     let connect = if v5 {
+        let expiry = match setup {
+            Setup::PendingTerminalEnding => SessionExpiry::OnDisconnect,
+            _ => SessionExpiry::After(60),
+        };
         codec::Connect {
             will: will(),
+            expiry,
             ..persistent_5()
         }
     } else {
@@ -243,7 +251,7 @@ fn burst_after(
     assert_eq!(served_frame(runtime, &mut client).0, 0x20);
     let session = runtime.peers[&source].session.unwrap();
     let qos2 = match setup {
-        Setup::PendingTerminal => 7,
+        Setup::PendingTerminal | Setup::PendingTerminalEnding => 7,
         _ => crate::receiving::MAXIMUM as u16,
     };
     for id in 1..=qos2 {
@@ -266,7 +274,7 @@ fn burst_after(
     until(runtime, |r| r.frames.is_empty());
     let mut burst = match setup {
         Setup::Legacy => wire_publish(2, qos2 + 1, false),
-        Setup::PendingTerminal => {
+        Setup::PendingTerminal | Setup::PendingTerminalEnding => {
             runtime.peers[&source].io.pause_wire_progress(true);
             runtime.packet(source, 0x32, publish_body(8)).unwrap();
             until(runtime, |r| {
@@ -283,6 +291,7 @@ fn burst_after(
     until(runtime, |r| !r.peers.contains_key(&source));
     let will = frame_within(runtime, &mut watcher, Duration::from_secs(1));
     Outcome {
+        session,
         code: close_code(directory, source),
         will,
         watcher,
@@ -452,5 +461,66 @@ fn a_reset_without_a_disconnect_publishes_the_will() {
             .will
             .or_else(|| frame_within(runtime, &mut outcome.watcher, PATIENCE));
         assert!(will.is_some(), "the Will was not published");
+    });
+}
+
+/// A DISCONNECT that sets a Session Expiry Interval where the CONNECT's
+/// was zero is a protocol error, as on the ordinary path: the close is a
+/// refusal and the Will is published.
+#[test]
+fn a_disconnect_raising_a_zero_expiry_decoded_before_a_reset_publishes_the_will() {
+    will_published(
+        Setup::PendingTerminalEnding,
+        &[],
+        &[0xe0, 7, 0x00, 5, 0x11, 0, 0, 0, 60],
+        End::ResetUnread,
+        "packet_refused",
+    );
+}
+
+/// A PUBREL of an exchange already owned, read in the prefix behind the
+/// waiting publication (after a PUBLISH of its identifier), is not
+/// applied: the exchange stays awaiting it. The session resumes, the
+/// client sends the PUBREL again, and the exchange completes once.
+#[test]
+fn a_pubrel_in_the_prefix_leaves_its_exchange_to_complete_on_resume() {
+    with_runtime(128, |runtime, directory| {
+        let mut between = vec![0x3c, 6, 0, 1, b't', 0, 1, b'v'];
+        between.extend_from_slice(&[0x62, 2, 0, 1]);
+        let outcome = burst_after(
+            runtime,
+            directory,
+            Setup::Legacy,
+            &between,
+            DISCONNECT_311,
+            End::Fin,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
+        assert!(outcome.will.is_none(), "{:?}", outcome.will);
+        let one = InboundPacketId::new(1).unwrap();
+        assert!(
+            runtime
+                .owner
+                .exchange(outcome.session, one)
+                .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel),
+            "the PUBREL in the prefix was applied"
+        );
+        let (resumed, mut client) = peer(runtime);
+        runtime
+            .connect(
+                resumed,
+                codec::Connect {
+                    version: codec::Version::V311,
+                    keep_alive: 0,
+                    ..connect_packet(b"behind-311")
+                },
+            )
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut client), (0x20, vec![1, 0]));
+        runtime.packet(resumed, 0x62, vec![0, 1]).unwrap();
+        assert_eq!(served_frame(runtime, &mut client), (0x70, vec![0, 1]));
+        until(runtime, |r| {
+            r.owner.exchange(outcome.session, one).is_none()
+        });
     });
 }
