@@ -3137,6 +3137,50 @@ fn a_promotion_failure_run_ends_with_one_recovery_report() {
     assert!(!run.world.store.take_recovery_notice(), "once");
 }
 
+/// The repeated report of a refusal at the cap during a run of failed
+/// images stops when the store stalls: the stall has its own report, and
+/// the refusal is no longer the recoverable one reported.
+#[test]
+fn the_refusal_report_stops_when_the_store_stalls() {
+    let script = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![StorePoint::ImageWritten],
+        broken: true,
+        ..Script::default()
+    }));
+    let mut run = Run::new("refusal-stall", &script);
+    run.step_until(|r| r.next().exists());
+    let mut refused = false;
+    for _ in 0..64 {
+        if run.step_once() == Ok(false) {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "refused at the cap behind a failed image");
+    let t0 = std::time::Instant::now();
+    assert!(matches!(run.world.store.take_refusal_notice(t0), Some((0, _))));
+    // The next attempt installs a replaced image: the store stalls.
+    {
+        let mut s = script.lock().unwrap();
+        s.broken = false;
+        s.swap_images_at = vec![(StorePoint::CheckpointRenaming, run.path.clone())];
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !run.world.store.is_stalled() {
+        assert!(std::time::Instant::now() < deadline, "the store stalls");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        await_image(&run.world.store);
+        let _ = run.step_once();
+    }
+    let later = t0 + std::time::Duration::from_secs(31);
+    assert_eq!(run.world.store.report_due(), None, "the writer still woken for it");
+    assert_eq!(
+        run.world.store.take_refusal_notice(later),
+        None,
+        "the refusal still reported beside the stall"
+    );
+}
+
 /// One flipped bit of the flags of a header this binary wrote is damage,
 /// reported `Corrupt`: the header's check matches it with one of the two
 /// legal flags values. A header written whole with other flags, its check
