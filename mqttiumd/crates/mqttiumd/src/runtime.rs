@@ -6505,22 +6505,13 @@ impl Runtime<'_> {
                 // its logical close: they are current until it retires. Its
                 // transport is already shut down, and no later bytes are
                 // admitted this way.
-                let mut sealed = false;
-                let mut retires = None;
-                let mut intent_of = None;
-                if !self.closing_generations.is_empty() {
-                    match self.sealed_input_taken(input) {
-                        Some(true) => continue,
-                        Some(false) => sealed = true,
-                        None => {}
-                    }
-                    if Self::closing_input(input) {
-                        retires = self.terminal_closing_fact(input);
-                        if !matches!(input, Input::ConnectionClosed { .. }) {
-                            intent_of = closing_generation(input);
-                        }
-                    }
-                }
+                let (sealed, retires, intent_of) = if self.closing_generations.is_empty() {
+                    (false, None, None)
+                } else if let Some(taken) = self.closing_input_taken(input) {
+                    taken
+                } else {
+                    continue;
+                };
                 if !from_retry
                     && !self.deferred_by_conn.is_empty()
                     && let Some(connection) = deferral_connection(input)
@@ -6852,58 +6843,19 @@ impl Runtime<'_> {
                     }
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
                         let input = input_slot.take().expect("input retained on NeedCapacity");
-                        if need.resource == Resource::Work {
-                            return Err(self.work_grant_exceeded(&input, work_limit, need.amount));
-                        }
-                        // A read of stored work with no page permit free:
-                        // its session waits for one, the notification
-                        // handed back whole (nothing was published).
-                        if page_refused && let Input::WorkAvailable { session } = input {
-                            self.await_page_permit(session);
+                        if !self.step_needs_capacity(
+                            input,
+                            need,
+                            work_limit,
+                            page_refused,
+                            &facts,
+                            from_retry,
+                        )? {
                             continue;
-                        }
-                        self.last_refusal = Some(need.resource);
-                        // No room for the answer of a lifecycle or Will
-                        // request: the disposition of one takes it back.
-                        if need.resource == Resource::ResultSlots
-                            && need.wake == WakeCondition::ResourceReleased
-                        {
-                            self.lifecycle_room_waits = true;
-                            self.reply_room_waits = true;
-                        }
-                        // A full receipt window asks for the collection that
-                        // frees it (a store that keeps no receipts has none);
-                        // a packet asks for it where it is deferred. So does
-                        // a transition refused for result slots while the
-                        // control receipts are full (a rejected takeover's
-                        // follow-up close needs one).
-                        if ((need.resource == Resource::ReceiptSlots
-                            && !matches!(input, Input::Packet { .. }))
-                            || (need.resource == Resource::ResultSlots
-                                && need.wake == WakeCondition::ResultDelivered
-                                && self.owner.control_receipts_full()))
-                            && self.owner.receipt_status().is_some()
-                        {
-                            self.receipt_pressure_blocked = true;
-                            // Once per change of what a collection can do:
-                            // while the one outstanding is unanswered, the
-                            // maintenance is applied as nothing, and asked
-                            // again by each retry it allows, it would turn
-                            // the coordinator pass after pass.
-                            let eligibility = self.collection_eligibility();
-                            if self.maintenance_asked != Some(eligibility) {
-                                self.maintenance_asked = Some(eligibility);
-                                self.maintenance_needed = true;
-                            }
-                        }
-                        self.requeue_needing_capacity(input, need, facts.business, from_retry)?;
-                        #[cfg(test)]
-                        if facts.answer_effect.is_some() {
-                            self.check_reply_permits("refusal");
                         }
                     }
                     mqttiumd_core::owner::StepResult::Exhausted { .. } => {
-                        return Err(Failure::plain("core_exhausted"));
+                        return Err(core_exhausted());
                     }
                     mqttiumd_core::owner::StepResult::Fatal(fault) => {
                         return Err(self.core_fault(fault));
@@ -7122,6 +7074,103 @@ impl Runtime<'_> {
         self.emit_session_cardinality()?;
         Ok(())
     }
+    /// An input taken while a generation is closing, before its step
+    /// (cold): whether it is of a sealed generation, the generation whose
+    /// record retires once it is applied and the close intent it carries;
+    /// `None` when it is disposed of here. Already collected TCP facts of
+    /// a sealed generation precede its logical close: they are current
+    /// until it retires. Its transport is already shut down, and no later
+    /// bytes are admitted this way.
+    #[cold]
+    #[inline(never)]
+    fn closing_input_taken(
+        &mut self,
+        input: &Input,
+    ) -> Option<(
+        bool,
+        Option<ConnectionGeneration>,
+        Option<ConnectionGeneration>,
+    )> {
+        let sealed = match self.sealed_input_taken(input) {
+            Some(true) => return None,
+            Some(false) => true,
+            None => false,
+        };
+        let mut retires = None;
+        let mut intent_of = None;
+        if Self::closing_input(input) {
+            retires = self.terminal_closing_fact(input);
+            if !matches!(input, Input::ConnectionClosed { .. }) {
+                intent_of = closing_generation(input);
+            }
+        }
+        Some((sealed, retires, intent_of))
+    }
+
+    /// A step the owner refused for want of capacity (cold): the input is
+    /// handed back where what it waits for releases it. `Ok(false)` when
+    /// nothing else of the step remains (a read of stored work waiting for
+    /// a page permit).
+    #[cold]
+    #[inline(never)]
+    fn step_needs_capacity(
+        &mut self,
+        input: Input,
+        need: mqttiumd_contract::capacity::CapacityNeed,
+        work_limit: WorkUnits,
+        page_refused: bool,
+        facts: &StepFacts,
+        from_retry: bool,
+    ) -> Result<bool, Failure> {
+        if need.resource == Resource::Work {
+            return Err(self.work_grant_exceeded(&input, work_limit, need.amount));
+        }
+        // A read of stored work with no page permit free:
+        // its session waits for one, the notification
+        // handed back whole (nothing was published).
+        if page_refused && let Input::WorkAvailable { session } = input {
+            self.await_page_permit(session);
+            return Ok(false);
+        }
+        self.last_refusal = Some(need.resource);
+        // No room for the answer of a lifecycle or Will
+        // request: the disposition of one takes it back.
+        if need.resource == Resource::ResultSlots && need.wake == WakeCondition::ResourceReleased {
+            self.lifecycle_room_waits = true;
+            self.reply_room_waits = true;
+        }
+        // A full receipt window asks for the collection that
+        // frees it (a store that keeps no receipts has none);
+        // a packet asks for it where it is deferred. So does
+        // a transition refused for result slots while the
+        // control receipts are full (a rejected takeover's
+        // follow-up close needs one).
+        if ((need.resource == Resource::ReceiptSlots && !matches!(input, Input::Packet { .. }))
+            || (need.resource == Resource::ResultSlots
+                && need.wake == WakeCondition::ResultDelivered
+                && self.owner.control_receipts_full()))
+            && self.owner.receipt_status().is_some()
+        {
+            self.receipt_pressure_blocked = true;
+            // Once per change of what a collection can do:
+            // while the one outstanding is unanswered, the
+            // maintenance is applied as nothing, and asked
+            // again by each retry it allows, it would turn
+            // the coordinator pass after pass.
+            let eligibility = self.collection_eligibility();
+            if self.maintenance_asked != Some(eligibility) {
+                self.maintenance_asked = Some(eligibility);
+                self.maintenance_needed = true;
+            }
+        }
+        self.requeue_needing_capacity(input, need, facts.business, from_retry)?;
+        #[cfg(test)]
+        if facts.answer_effect.is_some() {
+            self.check_reply_permits("refusal");
+        }
+        Ok(true)
+    }
+
     /// Sets the owner's reply room before a step that may emit an effect
     /// awaiting an answer (`Owner::set_reply_room`).
     #[inline]
@@ -12493,6 +12542,12 @@ fn writer_pending_of(
         page_quota(in_flight_limit)
     };
     pages + inflight + usize::from(will_read)
+}
+/// The core's work budget exhausted: the run stops (cold).
+#[cold]
+#[inline(never)]
+fn core_exhausted() -> Failure {
+    Failure::plain("core_exhausted")
 }
 /// The generation of a fact of the closing lane.
 fn closing_generation(input: &Input) -> Option<ConnectionGeneration> {
