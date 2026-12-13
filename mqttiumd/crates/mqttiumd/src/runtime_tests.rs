@@ -11529,6 +11529,8 @@ mod closing_record;
 mod combined_charging;
 #[path = "runtime_tests/contenders.rs"]
 mod contenders;
+#[path = "runtime_tests/disconnect_behind_deferred.rs"]
+mod disconnect_behind_deferred;
 #[path = "runtime_tests/ended_session.rs"]
 mod ended_session;
 #[path = "runtime_tests/expiry_batch.rs"]
