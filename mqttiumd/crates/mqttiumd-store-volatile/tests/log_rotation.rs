@@ -2958,7 +2958,10 @@ fn a_built_directory_left_under_the_next_name_does_not_stop_the_open() {
         left.push(name);
     }
     let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
-    assert!(opened.is_ok(), "the open stops on a leftover's name: {opened:?}");
+    assert!(
+        opened.is_ok(),
+        "the open stops on a leftover's name: {opened:?}"
+    );
     drop(opened);
     for name in &left {
         assert_eq!(
