@@ -6593,78 +6593,82 @@ impl Runtime<'_> {
                         return Err(Failure::plain("inline_dispatch_reentered"));
                     }
                     let aside = self.aside_ordinary();
-                    let mut sink = Sink {
-                        writer: &mut self.writer,
-                        limits: self.limits,
-                        peers: &mut self.peers,
-                        sessions: &self.sessions,
-                        events: self.events.counted(&self.local_tallies),
-                        inflight: &mut self.inflight,
-                        inflight_route_ops: &mut self.inflight_route_ops,
-                        lifecycle_inflight: &mut self.lifecycle_inflight,
-                        reply_pools: &self.reply_pools,
-                        lifecycle_ops: &[],
-                        outbox_lifecycle_resolves: &mut self.outbox_lifecycle_resolves,
-                        will_operation: None,
-                        will_reads: &mut self.will_reads,
-                        work_reads: &mut self.work_reads,
-                        bindings: &self.cached_bindings,
-                        #[cfg(feature = "test-hooks")]
-                        work_cache: &self.work_cache,
-                        #[cfg(feature = "test-hooks")]
-                        hooks: &self.hooks,
-                        #[cfg(feature = "test-hooks")]
-                        emission_barriers: &mut self.emission_barriers,
-                        #[cfg(feature = "test-hooks")]
-                        releasing_qos0: false,
-                        timers: &mut self.timers,
-                        inputs: &mut self.inputs,
-                        queued_work_sessions: &mut self.queued_work_sessions,
-                        pending_work: &mut self.pending_work,
-                        pending_work_set: &mut self.pending_work_set,
-                        terminal_inputs: &mut self.terminal_inputs,
-                        terminal_effects: &mut self.terminal_effects,
-                        ordinary_reserved: self.deferred_inputs.len()
-                            + self.will_connects.len()
-                            + self.ack_inputs.len()
-                            + aside,
-                        frames: &mut self.frames,
-                        outgoing_bindings: &mut self.outgoing_bindings,
-                        shards_active,
-                        shard_attach_ready: &mut self.sink_attach_ready,
-                        shard_suback_ready: &mut self.sink_suback_ready,
-                        close: &mut self.sink_close,
-                        output_ended: &mut self.sink_output_ended,
-                        mark_pending_peers: &mut self.sink_mark_pending,
-                        pending_work_targets: &mut self.sink_work_targets,
-                        wake_control: false,
-                        session_change: None,
-                        error: None,
+                    // The sink is dropped where it is built, at the end of
+                    // this block: moved into a drop, its whole value would
+                    // be copied at every step.
+                    let (outcome, wake_control) = {
+                        let mut sink = Sink {
+                            writer: &mut self.writer,
+                            limits: self.limits,
+                            peers: &mut self.peers,
+                            sessions: &self.sessions,
+                            events: self.events.counted(&self.local_tallies),
+                            inflight: &mut self.inflight,
+                            inflight_route_ops: &mut self.inflight_route_ops,
+                            lifecycle_inflight: &mut self.lifecycle_inflight,
+                            reply_pools: &self.reply_pools,
+                            lifecycle_ops: &[],
+                            outbox_lifecycle_resolves: &mut self.outbox_lifecycle_resolves,
+                            will_operation: None,
+                            will_reads: &mut self.will_reads,
+                            work_reads: &mut self.work_reads,
+                            bindings: &self.cached_bindings,
+                            #[cfg(feature = "test-hooks")]
+                            work_cache: &self.work_cache,
+                            #[cfg(feature = "test-hooks")]
+                            hooks: &self.hooks,
+                            #[cfg(feature = "test-hooks")]
+                            emission_barriers: &mut self.emission_barriers,
+                            #[cfg(feature = "test-hooks")]
+                            releasing_qos0: false,
+                            timers: &mut self.timers,
+                            inputs: &mut self.inputs,
+                            queued_work_sessions: &mut self.queued_work_sessions,
+                            pending_work: &mut self.pending_work,
+                            pending_work_set: &mut self.pending_work_set,
+                            terminal_inputs: &mut self.terminal_inputs,
+                            terminal_effects: &mut self.terminal_effects,
+                            ordinary_reserved: self.deferred_inputs.len()
+                                + self.will_connects.len()
+                                + self.ack_inputs.len()
+                                + aside,
+                            frames: &mut self.frames,
+                            outgoing_bindings: &mut self.outgoing_bindings,
+                            shards_active,
+                            shard_attach_ready: &mut self.sink_attach_ready,
+                            shard_suback_ready: &mut self.sink_suback_ready,
+                            close: &mut self.sink_close,
+                            output_ended: &mut self.sink_output_ended,
+                            mark_pending_peers: &mut self.sink_mark_pending,
+                            pending_work_targets: &mut self.sink_work_targets,
+                            wake_control: false,
+                            session_change: None,
+                            error: None,
+                        };
+                        let mut replay_sink = self.retained_output.sink(&mut sink);
+                        let (outcome, accepted) = if let Some(shards) = self.shards.as_mut() {
+                            self.owner.step_and_dispatch_in_place_with_oracle(
+                                &mut input_slot,
+                                TurnGrant { work_limit },
+                                &mut replay_sink,
+                                shards,
+                            )
+                        } else {
+                            self.owner.step_and_dispatch_in_place(
+                                &mut input_slot,
+                                TurnGrant { work_limit },
+                                &mut replay_sink,
+                            )
+                        };
+                        inline_accepted = accepted;
+                        // A session change is rare: its large value is moved
+                        // out only when there is one.
+                        if sink.session_change.is_some() {
+                            inline_changed = sink.session_change.take();
+                        }
+                        inline_error = sink.error.take();
+                        (outcome, sink.wake_control)
                     };
-                    let mut replay_sink = self.retained_output.sink(&mut sink);
-                    let (outcome, accepted) = if let Some(shards) = self.shards.as_mut() {
-                        self.owner.step_and_dispatch_in_place_with_oracle(
-                            &mut input_slot,
-                            TurnGrant { work_limit },
-                            &mut replay_sink,
-                            shards,
-                        )
-                    } else {
-                        self.owner.step_and_dispatch_in_place(
-                            &mut input_slot,
-                            TurnGrant { work_limit },
-                            &mut replay_sink,
-                        )
-                    };
-                    inline_accepted = accepted;
-                    // A session change is rare: its large value is moved
-                    // out only when there is one.
-                    if sink.session_change.is_some() {
-                        inline_changed = sink.session_change.take();
-                    }
-                    inline_error = sink.error.take();
-                    let wake_control = sink.wake_control;
-                    drop(sink);
                     if wake_control {
                         self.writer.wake_control();
                     }
