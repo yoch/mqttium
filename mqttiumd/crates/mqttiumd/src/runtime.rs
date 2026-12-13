@@ -4674,7 +4674,6 @@ impl Runtime<'_> {
         }
     }
 
-
     fn ordinary_room(&self) -> usize {
         ordinary_room(
             &self.inputs,

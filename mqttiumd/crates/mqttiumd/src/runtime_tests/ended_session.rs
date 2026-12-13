@@ -888,3 +888,292 @@ fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_deta
         assert!(runtime.peers.contains_key(&b), "B closed");
     });
 }
+
+/// Twelve unrelated detachments are live in the lifecycle (its non-open
+/// places full, the places kept for opens free), their commands held. A,
+/// whose session expires one second after its connection ends, loses its
+/// transport: its detach is refused for want of a non-open place and waits
+/// in the closing lane, while its transport's close, applied meanwhile,
+/// unbinds the session without the deadline the detach would give it. B
+/// requests A's Client Identifier with Clean Start false two seconds later,
+/// past that deadline. A resume needs no non-open place: without the
+/// runtime's gate behind a finite detach (`intent_gates_successor`), B's
+/// open would take a place kept for opens and resume the expired session.
+/// With it, B waits until A's detach is in the lifecycle order, and gets
+/// Session Present 0.
+#[test]
+fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
+    let clock = Arc::new(crate::session_time::testing::FakeClock::new(
+        SessionClockReading {
+            domain: [0x4e; 32],
+            tick: 100,
+        },
+    ));
+    let advance = clock.clone();
+    with_runtime_clock(128, clock, |runtime, _| {
+        let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS
+            - mqttiumd_core::owner::LIFECYCLE_OPEN_RESERVE;
+        let (a, mut a_client) = peer(runtime);
+        runtime
+            .connect(
+                a,
+                codec::Connect {
+                    expiry: SessionExpiry::After(1),
+                    ..connect_packet(b"finite-a")
+                },
+            )
+            .unwrap();
+        let frames = serve(runtime, &mut [&mut a_client], PATIENCE, |frames| {
+            connack(&frames[0]).is_some()
+        });
+        assert!(connack(&frames[0]).is_some(), "A's CONNACK: {frames:?}");
+        let mut fillers = Vec::new();
+        for n in 0..places {
+            let (filler, mut client) = peer(runtime);
+            runtime
+                .connect(
+                    filler,
+                    codec::Connect {
+                        expiry: SessionExpiry::After(600),
+                        ..connect_packet(format!("filler-{n}").as_bytes())
+                    },
+                )
+                .unwrap();
+            let frames = serve(runtime, &mut [&mut client], PATIENCE, |frames| {
+                connack(&frames[0]).is_some()
+            });
+            assert!(connack(&frames[0]).is_some(), "filler {n}: {frames:?}");
+            fillers.push((filler, client));
+        }
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.frames.is_empty() {
+            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+            round(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The twelve detachments fill the non-open places, held.
+        runtime.hold_effects = true;
+        for (filler, _) in &fillers {
+            runtime.close(*filler, "test_lost").unwrap();
+        }
+        for _ in 0..20 {
+            if runtime.owner.lifecycle_count() == places {
+                break;
+            }
+            runtime.drain_inputs().unwrap();
+        }
+        assert_eq!(
+            runtime.owner.lifecycle_count(),
+            places,
+            "the detachments do not fill the non-open places; {}",
+            runtime.rest_report()
+        );
+        // A loses its transport: its detach is refused, its close applied.
+        runtime.close(a, "test_lost").unwrap();
+        drop(a_client);
+        runtime.drain_inputs().unwrap();
+        assert!(
+            runtime.closing_inputs.iter().any(|input| matches!(
+                input,
+                Input::DetachSession { connection, .. } if connection.generation == a
+            )),
+            "A's detach is not waiting in the closing lane; {}",
+            runtime.rest_report()
+        );
+        // Two seconds later, past A's deadline, B requests its session.
+        advance.set(SessionClockReading {
+            domain: [0x4e; 32],
+            tick: 100 + 2_000_000_000,
+        });
+        let (b, mut b_client) = peer(runtime);
+        runtime
+            .connect(
+                b,
+                codec::Connect {
+                    expiry: SessionExpiry::After(1),
+                    ..connect_packet(b"finite-a")
+                },
+            )
+            .unwrap();
+        for _ in 0..50 {
+            runtime.writer_results().unwrap();
+            runtime.drain_inputs().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            runtime.owner.lifecycle_op_for_connection(b).is_none(),
+            "B's open joined the lifecycle ahead of A's detach; {}",
+            runtime.rest_report()
+        );
+        runtime.hold_effects = false;
+        let frames = serve(runtime, &mut [&mut b_client], PATIENCE, |frames| {
+            connack(&frames[0]).is_some()
+        });
+        assert_eq!(
+            connack(&frames[0]).map(|body| body[..2].to_vec()),
+            Some(vec![0, 0]),
+            "B resumed a session whose expiry had passed: {frames:?}; {}",
+            runtime.rest_report()
+        );
+    });
+}
+
+/// The second order of a successor and an unchanged detach (record 0074,
+/// note of 13 December 2026): the successor joins the lifecycle first. A's
+/// session never expires and its DISCONNECT keeps that: its detach changes
+/// nothing, and no runtime gate holds a successor behind it. Twelve
+/// unrelated detachments fill the non-open places, held: A's detach is
+/// refused there and waits in the closing lane, while its transport's
+/// close unbinds the session. B requests A's Client Identifier with Clean
+/// Start false: a resume takes a place kept for opens, ahead of A's
+/// detach. Once the commands go, B resumes the session (Session Present 1,
+/// its subscription delivering), and A's detach, refused while B's open
+/// was live, is refused as out of date after it: the session stays B's,
+/// nothing lost.
+#[test]
+fn a_successor_that_joins_before_an_unchanged_detach_keeps_the_session() {
+    with_runtime(128, |runtime, _| {
+        let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS
+            - mqttiumd_core::owner::LIFECYCLE_OPEN_RESERVE;
+        let (a, mut a_client) = peer(runtime);
+        runtime.connect(a, connect_packet(b"second-a")).unwrap();
+        let frames = serve(runtime, &mut [&mut a_client], PATIENCE, |frames| {
+            connack(&frames[0]).is_some()
+        });
+        assert!(connack(&frames[0]).is_some(), "A's CONNACK: {frames:?}");
+        runtime
+            .packet(a, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        let frames = serve(runtime, &mut [&mut a_client], PATIENCE, |frames| {
+            frames[0].iter().any(|(kind, _)| *kind == 0x90)
+        });
+        assert!(
+            frames[0].iter().any(|(kind, _)| *kind == 0x90),
+            "A's SUBACK: {frames:?}"
+        );
+        let (c, mut c_client) = peer(runtime);
+        runtime.connect(c, connect_packet(b"second-c")).unwrap();
+        let frames = serve(runtime, &mut [&mut c_client], PATIENCE, |frames| {
+            connack(&frames[0]).is_some()
+        });
+        assert!(connack(&frames[0]).is_some(), "C's CONNACK: {frames:?}");
+        let mut fillers = Vec::new();
+        for n in 0..places {
+            let (filler, mut client) = peer(runtime);
+            runtime
+                .connect(
+                    filler,
+                    codec::Connect {
+                        expiry: SessionExpiry::After(600),
+                        ..connect_packet(format!("second-filler-{n}").as_bytes())
+                    },
+                )
+                .unwrap();
+            let frames = serve(runtime, &mut [&mut client], PATIENCE, |frames| {
+                connack(&frames[0]).is_some()
+            });
+            assert!(connack(&frames[0]).is_some(), "filler {n}: {frames:?}");
+            fillers.push((filler, client));
+        }
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.frames.is_empty() {
+            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+            round(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let session = runtime.sessions.get(b"second-a".as_slice()).unwrap().id;
+        runtime.hold_effects = true;
+        for (filler, _) in &fillers {
+            runtime.close(*filler, "test_lost").unwrap();
+        }
+        for _ in 0..20 {
+            if runtime.owner.lifecycle_count() == places {
+                break;
+            }
+            runtime.drain_inputs().unwrap();
+        }
+        assert_eq!(
+            runtime.owner.lifecycle_count(),
+            places,
+            "{}",
+            runtime.rest_report()
+        );
+        // A's DISCONNECT keeps its expiry (Never, stated): its detach is refused
+        // for a non-open place and waits; its close is applied.
+        runtime
+            .packet(a, 0xe0, vec![0, 5, 0x11, 0xff, 0xff, 0xff, 0xff])
+            .unwrap();
+        drop(a_client);
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.peers.contains_key(&a) {
+            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+            runtime.connections().unwrap();
+            runtime.drain_inputs().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..5 {
+            runtime.drain_inputs().unwrap();
+        }
+        assert!(
+            runtime.closing_inputs.iter().any(|input| matches!(
+                input,
+                Input::DetachSession { connection, .. } if connection.generation == a
+            )),
+            "A's detach is not waiting in the closing lane; {}",
+            runtime.rest_report()
+        );
+        // B joins the lifecycle first, on a place kept for opens.
+        let (b, mut b_client) = peer(runtime);
+        runtime.connect(b, connect_packet(b"second-a")).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.owner.lifecycle_op_for_connection(b).is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "B's open did not join ahead of A's detach; {}",
+                runtime.rest_report()
+            );
+            runtime.writer_results().unwrap();
+            runtime.drain_inputs().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            runtime.closing_inputs.iter().any(|input| matches!(
+                input,
+                Input::DetachSession { connection, .. } if connection.generation == a
+            )),
+            "A's detach is no longer waiting"
+        );
+        runtime.hold_effects = false;
+        let frames = serve(
+            runtime,
+            &mut [&mut b_client, &mut c_client],
+            PATIENCE,
+            |frames| connack(&frames[0]).is_some(),
+        );
+        assert_eq!(
+            connack(&frames[0]).map(|body| body[..2].to_vec()),
+            Some(vec![1, 0]),
+            "B did not resume the session: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        let deadline = Instant::now() + PATIENCE;
+        while !(runtime.closing_inputs.is_empty() && runtime.owner.lifecycle_count() == 0) {
+            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+            round(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            runtime.owner.connection_of(session),
+            Some(b),
+            "the session is not B's after A's detach was decided"
+        );
+        runtime.packet(c, 0x30, vec![0, 1, b't', 0, b'x']).unwrap();
+        let frames = serve(runtime, &mut [&mut b_client], PATIENCE, |frames| {
+            frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30)
+        });
+        assert!(
+            frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
+            "B's subscription does not deliver: {frames:?}"
+        );
+    });
+}
