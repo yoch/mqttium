@@ -616,32 +616,110 @@ fn a_definitive_refusal_of_an_end_stops_before_a_nested_drain_submits_the_succes
 }
 
 /// As above, but A's DISCONNECT keeps its Session Expiry Interval (Never,
-/// as at its CONNECT): its detach changes nothing stored and waits for C's
-/// open like the end did. It does not keep B from the batch C's open is
-/// in: B's open is submitted while C's answer is still held, and B
-/// resumes the session, which persists, with Session Present 1, and with
-/// it A's subscription.
+/// as at its CONNECT): its detach changes nothing stored. The runtime's
+/// gate does not hold B behind it (a detach from Never to Never), and no
+/// queued close intent does: B is not a pending CONNECT. On the batched
+/// lifecycle (record 0069, section 3) A's detach is itself a live flight,
+/// beside C's open, and the core admits no flight sharing a Client
+/// Identifier or a session with a live one: B's open is stepped, handed
+/// back and parked in the core behind the one group that holds the detach.
+/// It is submitted as soon as that group's answers are applied, not behind
+/// an unrelated open that arrived after it, and B resumes the session,
+/// which persists, with Session Present 1, and with it A's subscription,
+/// well inside its CONNECT deadline.
 #[test]
-#[ignore = "not portable as written: with lifecycle operations of disjoint sessions batched (record 0069, section 3), A's detach is itself a live flight in C's batch, and no flight shares a Client Identifier or a session with a live one, so B's open waits for the detach's answer in the core; the runtime's gate lets B through (a detach from Never to Never), which is the line's rule"]
-fn an_unchanged_detach_does_not_keep_a_successor_from_the_batch() {
+fn the_successor_of_an_unchanged_detach_waits_for_the_detachs_group_and_no_longer() {
     with_runtime(128, |runtime, _| {
         let (b, mut b_client, c, mut c_client) =
             successor_behind_an_unrelated_open(runtime, vec![0, 5, 0x11, 0xff, 0xff, 0xff, 0xff]);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !submitted(runtime, b) && Instant::now() < deadline {
+        // B's CONNECT was the helper's last step.
+        let created = Instant::now();
+        let parked = |r: &Runtime<'_>| {
+            r.inputs.aside().iter().any(|(input, _)| {
+                matches!(input, Input::OpenSessionWillAt { connection, .. } if *connection == b)
+            })
+        };
+        let detach_live = |r: &Runtime<'_>| {
+            r.sessions
+                .get(b"ended-a".as_slice())
+                .is_some_and(|session| session.detached.is_none())
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while !parked(runtime) {
+            assert!(
+                Instant::now() < deadline,
+                "B's open was never parked in the core; {}",
+                runtime.rest_report()
+            );
             round(runtime);
             thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            submitted(runtime, c),
-            "C's open was answered while effects were held"
+            !runtime.will_connects.contains_key(&b),
+            "B is held as a pending CONNECT"
         );
         assert!(
-            submitted(runtime, b),
-            "B waits behind a detach that changes nothing stored; {}",
+            runtime.owner.lifecycle_op_for_connection(b).is_none(),
+            "B's open joined the group of A's detach"
+        );
+        assert!(
+            submitted(runtime, c) && detach_live(runtime),
+            "C's open and A's detach are not the live group; {}",
             runtime.rest_report()
         );
+        // An unrelated open arrives after B's open was parked.
+        let (e, _e_client) = peer(runtime);
+        runtime.connect(e, connect_packet(b"ended-e")).unwrap();
+        for _ in 0..20 {
+            round(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let e_in_group = submitted(runtime, e);
         runtime.hold_effects = false;
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "A's detach never committed; {}",
+                runtime.rest_report()
+            );
+            round(runtime);
+            if !detach_live(runtime) {
+                break;
+            }
+            assert!(
+                !submitted(runtime, b),
+                "B's open was submitted before A's detach committed"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The group's answers applied, B's open is taken back and submitted
+        // in the passes that follow, with no other commit between.
+        let b_answered = |r: &Runtime<'_>| {
+            !r.session_requests
+                .values()
+                .any(|request| request.connection == b)
+        };
+        for _ in 0..3 {
+            if submitted(runtime, b) || b_answered(runtime) {
+                break;
+            }
+            round(runtime);
+        }
+        assert!(
+            submitted(runtime, b) || b_answered(runtime),
+            "B's open waits past the commit of the detach's group; {}",
+            runtime.rest_report()
+        );
+        if !e_in_group {
+            assert!(
+                runtime
+                    .session_requests
+                    .values()
+                    .any(|request| request.connection == e),
+                "B's open waited for the unrelated open queued after it"
+            );
+        }
         let frames = serve(
             runtime,
             &mut [&mut b_client, &mut c_client],
@@ -659,6 +737,11 @@ fn an_unchanged_detach_does_not_keep_a_successor_from_the_batch() {
             Some(vec![1, 0]),
             "B did not resume the persisting session: {frames:?}; {}",
             runtime.rest_report()
+        );
+        assert!(
+            runtime.peers.contains_key(&b) && created.elapsed() < CONNECT_DEADLINE,
+            "B was not answered inside its CONNECT deadline: {:?}",
+            created.elapsed()
         );
         runtime.packet(c, 0x30, vec![0, 1, b't', 0, b'x']).unwrap();
         let frames = serve(runtime, &mut [&mut b_client], PATIENCE, |frames| {
@@ -698,6 +781,75 @@ fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_deta
                     tick: 100 + 5_000_000_000,
                 });
             },
+        );
+        for _ in 0..50 {
+            round(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.hold_effects = false;
+        let frames = serve(
+            runtime,
+            &mut [&mut b_client, &mut c_client],
+            PATIENCE,
+            |frames| connack(&frames[0]).is_some() && connack(&frames[1]).is_some(),
+        );
+        assert_eq!(
+            connack(&frames[1]).map(|body| body[..2].to_vec()),
+            Some(vec![0, 0]),
+            "C's CONNACK: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        assert_eq!(
+            connack(&frames[0]).map(|body| body[..2].to_vec()),
+            Some(vec![0, 0]),
+            "B resumed a session whose expiry passed: {frames:?}; {}",
+            runtime.rest_report()
+        );
+        runtime.packet(c, 0x30, vec![0, 1, b't', 0, b'x']).unwrap();
+        let frames = serve(
+            runtime,
+            &mut [&mut b_client],
+            Duration::from_millis(300),
+            |frames| frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
+        );
+        assert!(
+            !frames[0].iter().any(|(kind, _)| *kind & 0xf0 == 0x30),
+            "B received a publication through the expired session's subscription: {frames:?}"
+        );
+        assert!(runtime.peers.contains_key(&b), "B closed");
+    });
+}
+
+/// As above, C's open exclusive (`successor_behind_an_exclusive_open`):
+/// A's detach cannot join it and waits, queued, behind it, its deadline
+/// not yet given to the session. Two rules keep B behind that detach, each
+/// enough here: the runtime's gate (a detach other than one from Never to
+/// Never), and, once C's open commits, the closing lane taken before the
+/// ordinary one, which puts the detach in the lifecycle before B's open,
+/// where the core admits no flight sharing its session (record 0069,
+/// section 3).
+#[test]
+fn a_successor_does_not_resume_a_session_expired_behind_an_unchanged_finite_detach_waiting_for_an_exclusive_open()
+ {
+    let clock = Arc::new(crate::session_time::testing::FakeClock::new(
+        SessionClockReading {
+            domain: [0x4d; 32],
+            tick: 100,
+        },
+    ));
+    let advance = clock.clone();
+    with_runtime_clock(128, clock, |runtime, _| {
+        let (b, mut b_client, c, mut c_client) = successor_behind_an_open(
+            runtime,
+            SessionExpiry::After(1),
+            vec![0, 0],
+            move || {
+                advance.set(SessionClockReading {
+                    domain: [0x4d; 32],
+                    tick: 100 + 5_000_000_000,
+                });
+            },
+            true,
         );
         for _ in 0..50 {
             round(runtime);
