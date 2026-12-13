@@ -1,0 +1,136 @@
+//! An ended output lane is a failure of the transport (record 0076): the
+//! transport decoded the client's normal DISCONNECT, then failed; before
+//! the core reads that DISCONNECT, a delivery to the client by the
+//! coordinator's sink meets the ended output. The close follows what the
+//! transport decoded: it is the client's, and the Will is not published.
+use super::*;
+
+const WILL_TOPIC: &[u8] = b"ended/will";
+
+/// A connected MQTT 5 session subscribed to `topic` at QoS `qos`.
+fn subscribed(
+    runtime: &mut Runtime<'_>,
+    connect: codec::Connect,
+    topic: &[u8],
+    qos: u8,
+) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut client) = peer(runtime);
+    runtime.connect(generation, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut client).0, 0x20);
+    let mut subscribe = vec![0, 1, 0, 0, topic.len() as u8];
+    subscribe.extend_from_slice(topic);
+    subscribe.push(qos);
+    runtime.packet(generation, 0x82, subscribe).unwrap();
+    assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+    (generation, client)
+}
+
+/// The close code `generation` recorded.
+fn close_code(directory: &Path, generation: ConnectionGeneration) -> Option<String> {
+    let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+    events.lines().find_map(|line| {
+        let event: serde_json::Value = serde_json::from_str(line).ok()?;
+        (event["kind"] == "connection_closed"
+            && event["connection"].as_str() == Some(&generation.get().to_string()))
+        .then(|| {
+            event["details"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    })
+}
+
+/// The DISCONNECT, then a reset, decoded and ended by the client's
+/// transport; then a publication to the client's topic, served without
+/// reading the transports until the client's close is decided.
+fn delivery_meets_the_ended_output(runtime: &mut Runtime<'_>, directory: &Path) {
+    let (_, mut watcher) = subscribed(runtime, connect_packet(b"ended-watcher"), WILL_TOPIC, 0);
+    let (victim, mut client) = subscribed(
+        runtime,
+        codec::Connect {
+            keep_alive: 0,
+            will: Some(mqttiumd_contract::will::WillSpec {
+                retain: false,
+                topic: SharedBytes::copy_from(WILL_TOPIC, 1024).unwrap(),
+                payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+            }),
+            ..connect_packet(b"ended-victim")
+        },
+        b"v",
+        1,
+    );
+    let (publisher, mut publishing) = peer(runtime);
+    runtime
+        .connect(publisher, connect_packet(b"ended-publisher"))
+        .unwrap();
+    assert_eq!(served_frame(runtime, &mut publishing).0, 0x20);
+    client.write_all(&[0xe0, 0]).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.peers[&victim].io.queued_for_core().0.last() != Some(&0xe0) {
+        assert!(
+            Instant::now() < deadline,
+            "set-up: the DISCONNECT was not read"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let socket = socket2::Socket::from(client);
+    socket.set_linger(Some(Duration::ZERO)).unwrap();
+    drop(socket);
+    while !runtime.peers[&victim].io.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "set-up: the transport did not fail"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        runtime.peers[&victim].io.queued_for_core().0.last(),
+        Some(&0xe0),
+        "set-up: the DISCONNECT was lost with the failure"
+    );
+    runtime
+        .packet(publisher, 0x32, vec![0, 1, b'v', 0, 1, 0, b'm'])
+        .unwrap();
+    // The publisher's transport is read, not the victim's.
+    while runtime
+        .peers
+        .get(&victim)
+        .is_some_and(|peer| peer.closing().is_none())
+    {
+        assert!(Instant::now() < deadline, "the delivery never met the end");
+        runtime.writer_results().unwrap();
+        runtime.discover_work();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    until(runtime, |r| !r.peers.contains_key(&victim));
+    assert_eq!(
+        close_code(directory, victim).as_deref(),
+        Some("client_disconnect")
+    );
+    watcher
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut first = [0u8; 1];
+    while Instant::now() < deadline {
+        match watcher.peek(&mut first) {
+            Ok(_) => panic!("the Will was published: {:02x?}", read_frame(&mut watcher)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("{error:?}"),
+        }
+        pump(runtime);
+    }
+}
+
+#[test]
+fn a_delivery_by_the_coordinator_meeting_the_ended_output_closes_as_the_transport_decoded() {
+    with_runtime(128, delivery_meets_the_ended_output);
+}

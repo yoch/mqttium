@@ -25,9 +25,15 @@ enum End {
     FinAfterWaiting,
     /// No end: the client keeps its connection open.
     Open,
+    /// No end, the waiting publication read by the core in a visit of its
+    /// own before the rest of the burst arrives (the other reading loop).
+    OpenAfterWaiting,
     /// No end, and the progress of the pending PUBACK is published once
     /// the burst is queued: the burst is read the ordinary way.
     OpenWithProgress,
+    /// No end, and the progress of the pending PUBACK is published once
+    /// the close is decided: what the close writes reaches the client.
+    OpenProgressAtClose,
 }
 
 /// A connected MQTT 5 session subscribed to the Will topic at QoS 0.
@@ -87,7 +93,9 @@ fn close_code(directory: &Path, generation: ConnectionGeneration) -> Option<Stri
 fn end_stream(client: TcpStream, end: End) {
     match end {
         End::Fin | End::FinAfterWaiting => client.shutdown(Shutdown::Write).unwrap(),
-        End::Open | End::OpenWithProgress => unreachable!("no end"),
+        End::Open | End::OpenAfterWaiting | End::OpenWithProgress | End::OpenProgressAtClose => {
+            unreachable!("no end")
+        }
         End::Reset | End::ResetUnread => {
             let socket = socket2::Socket::from(client);
             socket.set_linger(Some(Duration::ZERO)).unwrap();
@@ -170,13 +178,25 @@ fn burst_then_end(
             runtime.connections().unwrap();
         }
     }
-    if matches!(end, End::Open | End::OpenWithProgress) {
+    if matches!(
+        end,
+        End::Open | End::OpenAfterWaiting | End::OpenWithProgress | End::OpenProgressAtClose
+    ) {
         if matches!(end, End::OpenWithProgress) {
             runtime.peers[&generation].io.pause_wire_progress(false);
         }
         return Some(client);
     }
-    end_stream(client, end);
+    let kept = match end {
+        End::Fin | End::FinAfterWaiting => {
+            client.shutdown(Shutdown::Write).unwrap();
+            Some(client)
+        }
+        _ => {
+            end_stream(client, end);
+            None
+        }
+    };
     let io = &runtime.peers[&generation].io;
     while !io.queued_for_core().2 {
         assert!(
@@ -192,7 +212,7 @@ fn burst_then_end(
             "set-up: the last packet was lost with the end"
         );
     }
-    None
+    kept
 }
 
 /// The client's state before its burst.
@@ -227,6 +247,8 @@ fn persistent_5() -> codec::Connect {
 /// How the connection of a burst ended: its close code, and the Will the
 /// watcher received within a second, if any.
 struct Outcome {
+    /// The client's end of the connection, unless it reset it.
+    client: Option<TcpStream>,
     session: SessionId,
     code: Option<String>,
     will: Option<(u8, Vec<u8>)>,
@@ -310,7 +332,7 @@ fn burst_after(
         }
         Setup::Exceeding => wire_publish(1, 9, true),
     };
-    let end = if matches!(end, End::FinAfterWaiting) {
+    let end = if matches!(end, End::FinAfterWaiting | End::OpenAfterWaiting) {
         client.write_all(&burst).unwrap();
         let deadline = Instant::now() + PATIENCE;
         while runtime.peers[&source].deferred_publish().is_none() {
@@ -322,16 +344,36 @@ fn burst_after(
             thread::sleep(Duration::from_millis(1));
         }
         burst.clear();
-        End::Fin
+        if matches!(end, End::FinAfterWaiting) {
+            End::Fin
+        } else {
+            End::Open
+        }
     } else {
         end
     };
     burst.extend_from_slice(between);
     burst.extend_from_slice(last);
-    let _open = burst_then_end(runtime, source, client, &burst, last[0], end);
+    let client = burst_then_end(runtime, source, client, &burst, last[0], end);
+    if matches!(end, End::OpenProgressAtClose) {
+        let deadline = Instant::now() + PATIENCE;
+        while runtime
+            .peers
+            .get(&source)
+            .is_some_and(|peer| peer.closing().is_none())
+        {
+            assert!(Instant::now() < deadline, "the close was not decided");
+            runtime.connections().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(peer) = runtime.peers.get(&source) {
+            peer.io.pause_wire_progress(false);
+        }
+    }
     until(runtime, |r| !r.peers.contains_key(&source));
     let will = frame_within(runtime, &mut watcher, Duration::from_secs(1));
     Outcome {
+        client,
         session,
         code: close_code(directory, source),
         will,
@@ -840,4 +882,100 @@ fn a_reused_identifier_after_the_release_it_left_agrees_in_both_readings() {
 fn a_repeated_identifier_agrees_in_both_readings() {
     let (ordinary, scan) = both_readings(&wire_publish(1, 9, true));
     assert_eq!(scan, ordinary, "the closing scan departs from the window");
+}
+
+/// A PUBLISH that does not decode (an empty topic) whose raw identifier is
+/// 1, kept behind the waiting publication, then PUBREL 1, the connection
+/// left open with no Keep Alive: the PUBREL may not pass the PUBLISH of
+/// its identifier, and that PUBLISH ends the connection now. Both reading
+/// loops.
+fn a_pubrel_behind_a_malformed_publish_of_its_identifier(end: End) {
+    with_runtime(128, |runtime, directory| {
+        let mut outcome = burst_after(
+            runtime,
+            directory,
+            Setup::Legacy,
+            &[0x32, 4, 0, 0, 0, 1],
+            &[0x62, 2, 0, 1],
+            end,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("packet_refused"));
+        assert!(
+            runtime
+                .owner
+                .exchange(outcome.session, InboundPacketId::new(1).unwrap())
+                .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel),
+            "the PUBREL was applied"
+        );
+        let will = outcome
+            .will
+            .or_else(|| frame_within(runtime, &mut outcome.watcher, PATIENCE));
+        assert!(will.is_some(), "the Will was not published");
+    });
+}
+
+#[test]
+fn a_pubrel_behind_a_malformed_publish_of_its_identifier_ends_the_open_connection_now() {
+    a_pubrel_behind_a_malformed_publish_of_its_identifier(End::Open);
+}
+
+#[test]
+fn a_pubrel_behind_a_malformed_publish_of_its_identifier_read_by_a_waiting_connection_ends_it_now()
+{
+    a_pubrel_behind_a_malformed_publish_of_its_identifier(End::OpenAfterWaiting);
+}
+
+/// The frames the client reads until the broker ends the stream.
+fn frames_to_end(client: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut frames = Vec::new();
+    while let Ok(frame) = try_read_frame(client) {
+        frames.push(frame);
+    }
+    frames
+}
+
+/// A PUBREL that ends the connection now on the decision of a packet kept
+/// behind writes the refusal the ordinary reading writes for that packet,
+/// the connection writable: the MQTT 5 DISCONNECT with its reason.
+fn refused_with(between: &[u8], code: &str, refusal: Vec<u8>) {
+    with_runtime(128, |runtime, directory| {
+        let mut outcome = burst_after(
+            runtime,
+            directory,
+            Setup::PendingTerminal,
+            between,
+            PUBREL_ONE,
+            End::OpenProgressAtClose,
+        );
+        assert_eq!(outcome.code.as_deref(), Some(code));
+        let mut client = outcome.client.take().expect("the client's end");
+        let frames = frames_to_end(&mut client);
+        let expected = (refusal[0], refusal[2..].to_vec());
+        assert!(
+            frames.contains(&expected),
+            "no refusal {expected:02x?} before the end: {frames:02x?}"
+        );
+    });
+}
+
+#[test]
+fn a_pubrel_that_ends_the_connection_on_the_receive_maximum_writes_its_refusal() {
+    refused_with(
+        &wire_publish(1, 10, true),
+        "receive_maximum",
+        codec::disconnect_reason(0x93),
+    );
+}
+
+#[test]
+fn a_pubrel_that_ends_the_connection_on_a_malformed_packet_writes_its_refusal() {
+    let reason = codec::decode_for(codec::Version::V5, 0xc0, &[0], BOUNDS)
+        .expect_err("a PINGREQ with a payload does not decode")
+        .reason_code();
+    refused_with(
+        MALFORMED_PINGREQ,
+        "packet_refused",
+        codec::disconnect_reason(reason),
+    );
 }
