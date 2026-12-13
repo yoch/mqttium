@@ -340,7 +340,8 @@ fn report_log_stall(store: &mut mqttiumd_store_volatile::LogStore, events: &Even
             json!({"details":{"cause":"checkpoint_rename_undetermined","recovery":"reopen"}}),
         );
     }
-    if store.take_checkpoint_stall_notice() {
+    // Every episode not yet reported: two can end between two passes.
+    while store.take_checkpoint_stall_notice() {
         let _ = events.emit(
             "log_checkpoint_stalled",
             json!({"details":{"cause":"image_write_pending","recovery":"automatic"}}),
