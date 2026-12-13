@@ -1326,6 +1326,10 @@ pub struct LogStore {
     /// A checkpoint attempt failed and none has completed since: the image
     /// is not merely late, and refusals at the cap are not temporary.
     image_failed: bool,
+    /// A run of failures of the steps after the image (a directory sync
+    /// still due, a promotion not made) is reported: until a sync or a
+    /// promotion succeeds.
+    sync_failure_reported: bool,
     /// The cause of the first failure of the current run of failures, not
     /// yet reported ([`LogStore::take_checkpoint_failure_notice`]).
     failure_notice: Option<&'static str>,
@@ -1495,6 +1499,7 @@ impl LogStore {
                     image_stall: false,
                     image_stalls_unreported: 0,
                     image_failed: false,
+                    sync_failure_reported: false,
                     failure_notice: None,
                     cap_temporary: false,
                     left_beside,
@@ -1701,6 +1706,7 @@ impl LogStore {
             image_stall: false,
             image_stalls_unreported: 0,
             image_failed: false,
+            sync_failure_reported: false,
             failure_notice: None,
             cap_temporary: false,
             left_beside,
@@ -1958,10 +1964,26 @@ impl LogStore {
             return Ok(());
         }
         let wal_path = &self.wal_path;
-        self.points
-            .sync(StorePoint::DirectorySync, || sync_parent_dir(wal_path))?;
+        if let Err(error) = self
+            .points
+            .sync(StorePoint::DirectorySync, || sync_parent_dir(wal_path))
+        {
+            self.note_step_failure(&error);
+            return Err(error);
+        }
         self.dir_sync_due = false;
+        self.sync_failure_reported = false;
         Ok(())
+    }
+
+    /// A step after the image failed (a directory sync, a promotion):
+    /// reported once per run, with its cause, unless the store stalled,
+    /// which has its own report.
+    fn note_step_failure(&mut self, error: &OpenError) {
+        if !self.sync_failure_reported && !self.stalled {
+            self.sync_failure_reported = true;
+            self.failure_notice.get_or_insert(error.read_error().code());
+        }
     }
 
     /// Starts a rotation at the current revision `R1`: seals `.mlog`,
@@ -2351,7 +2373,10 @@ impl LogStore {
                     }
                 }
                 Checkpoint::Installed => {
-                    self.promote(rotation)?;
+                    if let Err(error) = self.promote(rotation) {
+                        self.note_step_failure(&error);
+                        return Err(error);
+                    }
                     // The rotation ends here, through its repair or not: a
                     // run of failures ends with it.
                     self.image_failed = false;
@@ -2535,12 +2560,18 @@ impl LogStore {
         self.compact_at = self.checkpoint_bytes;
         // A rotation completed: a run of failures is over.
         self.image_failed = false;
+        self.sync_failure_reported = false;
         // The checkpoint is durable. A failed sync here leaves the directory
         // sync due: no frame is written, so none acknowledged, until it
         // succeeds (`settle_directory`), since the frames appended from now
         // on must be reachable by the durable name `.mlog`.
-        self.dir_sync_due |= self.points.pass(StorePoint::PromotedDirSync).is_err()
-            || sync_parent_dir(&self.wal_path).is_err();
+        let promoted_sync = self
+            .points
+            .sync(StorePoint::PromotedDirSync, || sync_parent_dir(&self.wal_path));
+        if let Err(error) = promoted_sync {
+            self.dir_sync_due = true;
+            self.note_step_failure(&error);
+        }
         Ok(())
     }
 
