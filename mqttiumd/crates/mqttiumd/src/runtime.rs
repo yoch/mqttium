@@ -1536,6 +1536,10 @@ struct Runtime<'a> {
     scratch_progress: Vec<net::WireProgress>,
     scratch_responses: Vec<Response>,
     sink_close: Vec<(ConnectionGeneration, &'static str)>,
+    /// The connections of `sink_close` whose output lane has ended: a
+    /// failure of their transport (record 0076), closed after what the
+    /// transport decoded (`Runtime::close_at_transport_end`).
+    sink_output_ended: Vec<ConnectionGeneration>,
     sink_mark_pending: Vec<ConnectionGeneration>,
     sink_work_targets: Vec<SessionId>,
     sink_attach_ready: Vec<ConnectionKey>,
@@ -2267,6 +2271,52 @@ impl Runtime<'_> {
             .settle(now, &mut self.peers, self.started, self.credit_progress);
     }
 
+    /// A delivery shard's notice that a connection must close: its
+    /// refusal first when it has one and the output takes it, then the
+    /// closing flush; after what the transport decoded when the output
+    /// lane has ended (`transport_ended`); at once otherwise.
+    fn shard_close(
+        &mut self,
+        generation: ConnectionGeneration,
+        code: &'static str,
+        disconnect_reason: Option<u8>,
+        transport_ended: bool,
+    ) -> Result<(), Failure> {
+        self.progress = self.progress.wrapping_add(1);
+        let mut flushing = false;
+        if let Some(reason) = disconnect_reason
+            && let Some(peer) = self.peers.get_mut(&generation)
+            && peer.connected
+            && peer.version == Some(Version::V5)
+            && peer.closing().is_none()
+        {
+            let bytes = codec::disconnect_reason(reason);
+            if bytes.len() <= peer.max_packet_bytes()
+                && peer
+                    .io
+                    .try_send_outgoing(net::Write {
+                        expiry: None,
+                        correlation: None,
+                        bytes: net::FrameBytes::from(bytes),
+                        payload: None,
+                        report: net::WriteReport::Complete,
+                    })
+                    .is_ok()
+            {
+                flushing = true;
+            }
+        }
+        if flushing {
+            self.begin_closing_flush(generation, code)?;
+        } else if transport_ended {
+            self.close_at_transport_end(generation, code)?;
+        } else {
+            self.close(generation, code)?;
+        }
+
+        Ok(())
+    }
+
     fn drain_shard_notices(&mut self) -> Result<(), Failure> {
         let mut notices = std::mem::take(&mut self.shard_notices);
         notices.clear();
@@ -2282,36 +2332,9 @@ impl Runtime<'_> {
                         generation,
                         code,
                         disconnect_reason,
+                        transport_ended,
                     } => {
-                        self.progress = self.progress.wrapping_add(1);
-                        let mut flushing = false;
-                        if let Some(reason) = disconnect_reason
-                            && let Some(peer) = self.peers.get_mut(&generation)
-                            && peer.connected
-                            && peer.version == Some(Version::V5)
-                            && peer.closing().is_none()
-                        {
-                            let bytes = codec::disconnect_reason(reason);
-                            if bytes.len() <= peer.max_packet_bytes()
-                                && peer
-                                    .io
-                                    .try_send_outgoing(net::Write {
-                                        expiry: None,
-                                        correlation: None,
-                                        bytes: net::FrameBytes::from(bytes),
-                                        payload: None,
-                                        report: net::WriteReport::Complete,
-                                    })
-                                    .is_ok()
-                            {
-                                flushing = true;
-                            }
-                        }
-                        if flushing {
-                            self.begin_closing_flush(generation, code)?;
-                        } else {
-                            self.close(generation, code)?;
-                        }
+                        self.shard_close(generation, code, disconnect_reason, transport_ended)?;
                     }
                     crate::delivery_shard::ShardToCoord::Fatal(err) => return Err(err),
                 }
@@ -7106,6 +7129,7 @@ impl Runtime<'_> {
                         shard_attach_ready: &mut self.sink_attach_ready,
                         shard_suback_ready: &mut self.sink_suback_ready,
                         close: &mut self.sink_close,
+                        output_ended: &mut self.sink_output_ended,
                         mark_pending_peers: &mut self.sink_mark_pending,
                         pending_work_targets: &mut self.sink_work_targets,
                         wake_control: false,
@@ -7648,7 +7672,14 @@ impl Runtime<'_> {
                 {
                     continue;
                 }
-                if let Err(e) = self.close(generation, code) {
+                let closed = if code == "outgoing_queue_full"
+                    && self.sink_output_ended.contains(&generation)
+                {
+                    self.close_at_transport_end(generation, code)
+                } else {
+                    self.close(generation, code)
+                };
+                if let Err(e) = closed {
                     res = Err(e);
                     break;
                 }
@@ -7656,6 +7687,7 @@ impl Runtime<'_> {
             if self.sink_close.is_empty() {
                 self.sink_close = close;
             }
+            self.sink_output_ended.clear();
             res?;
         }
         if !self.timers.is_empty() {
@@ -8363,6 +8395,7 @@ impl Runtime<'_> {
             shard_attach_ready: &mut self.sink_attach_ready,
             shard_suback_ready: &mut self.sink_suback_ready,
             close: &mut self.sink_close,
+            output_ended: &mut self.sink_output_ended,
             mark_pending_peers: &mut self.sink_mark_pending,
             pending_work_targets: &mut self.sink_work_targets,
             wake_control: false,
@@ -8472,7 +8505,14 @@ impl Runtime<'_> {
                 {
                     continue;
                 }
-                if let Err(e) = self.close(generation, code) {
+                let closed = if code == "outgoing_queue_full"
+                    && self.sink_output_ended.contains(&generation)
+                {
+                    self.close_at_transport_end(generation, code)
+                } else {
+                    self.close(generation, code)
+                };
+                if let Err(e) = closed {
                     res = Err(e);
                     break;
                 }
@@ -8480,6 +8520,7 @@ impl Runtime<'_> {
             if self.sink_close.is_empty() {
                 self.sink_close = close;
             }
+            self.sink_output_ended.clear();
             res?;
         }
         if had_close_or_change && !self.timers.is_empty() {
@@ -12188,6 +12229,7 @@ struct Sink<'a, 'b> {
     shard_suback_ready: &'a mut Vec<SessionId>,
     limits: Limits,
     close: &'a mut Vec<(ConnectionGeneration, &'static str)>,
+    output_ended: &'a mut Vec<ConnectionGeneration>,
     mark_pending_peers: &'a mut Vec<ConnectionGeneration>,
     pending_work_targets: &'a mut Vec<SessionId>,
     wake_control: bool,

@@ -43,9 +43,13 @@ fn close_code(directory: &Path, generation: ConnectionGeneration) -> Option<Stri
 }
 
 /// The DISCONNECT, then a reset, decoded and ended by the client's
-/// transport; then a publication to the client's topic, served without
-/// reading the transports until the client's close is decided.
-fn delivery_meets_the_ended_output(runtime: &mut Runtime<'_>, directory: &Path) {
+/// transport; then `meet` makes something meet the ended output before the
+/// core reads the client's transport.
+fn ended_output(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    meet: impl Fn(&mut Runtime<'_>, ConnectionGeneration, ConnectionGeneration),
+) {
     let (_, mut watcher) = subscribed(runtime, connect_packet(b"ended-watcher"), WILL_TOPIC, 0);
     let (victim, mut client) = subscribed(
         runtime,
@@ -90,22 +94,7 @@ fn delivery_meets_the_ended_output(runtime: &mut Runtime<'_>, directory: &Path) 
         Some(&0xe0),
         "set-up: the DISCONNECT was lost with the failure"
     );
-    runtime
-        .packet(publisher, 0x32, vec![0, 1, b'v', 0, 1, 0, b'm'])
-        .unwrap();
-    // The publisher's transport is read, not the victim's.
-    while runtime
-        .peers
-        .get(&victim)
-        .is_some_and(|peer| peer.closing().is_none())
-    {
-        assert!(Instant::now() < deadline, "the delivery never met the end");
-        runtime.writer_results().unwrap();
-        runtime.discover_work();
-        runtime.drain_inputs().unwrap();
-        runtime.dispatch().unwrap();
-        thread::sleep(Duration::from_millis(1));
-    }
+    meet(runtime, publisher, victim);
     until(runtime, |r| !r.peers.contains_key(&victim));
     assert_eq!(
         close_code(directory, victim).as_deref(),
@@ -130,7 +119,56 @@ fn delivery_meets_the_ended_output(runtime: &mut Runtime<'_>, directory: &Path) 
     }
 }
 
+/// A publication to the client's topic, served without reading the
+/// transports until the client's close is decided: the coordinator's
+/// delivery meets the ended output.
+fn coordinator_delivery(
+    runtime: &mut Runtime<'_>,
+    publisher: ConnectionGeneration,
+    victim: ConnectionGeneration,
+) {
+    runtime
+        .packet(publisher, 0x32, vec![0, 1, b'v', 0, 1, 0, b'm'])
+        .unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while runtime
+        .peers
+        .get(&victim)
+        .is_some_and(|peer| peer.closing().is_none())
+    {
+        assert!(Instant::now() < deadline, "the delivery never met the end");
+        runtime.writer_results().unwrap();
+        runtime.discover_work();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn a_delivery_by_the_coordinator_meeting_the_ended_output_closes_as_the_transport_decoded() {
-    with_runtime(128, delivery_meets_the_ended_output);
+    with_runtime(128, |runtime, directory| {
+        ended_output(runtime, directory, coordinator_delivery);
+    });
+}
+
+/// A delivery shard's notice that the client's output lane has ended, as a
+/// shard sends it when its emission meets that end
+/// (`ShardSink`, `TrySendError::Disconnected`), taken by the coordinator
+/// before it reads the client's transport. A shard checks that the output
+/// is closing before it sends, so it reaches that notice only when the
+/// transport ends between that check and its send.
+#[test]
+fn a_shards_notice_of_the_ended_output_closes_as_the_transport_decoded() {
+    with_runtime(128, |runtime, directory| {
+        ended_output(
+            runtime,
+            directory,
+            |runtime: &mut Runtime<'_>, _: ConnectionGeneration, victim: ConnectionGeneration| {
+                runtime
+                    .shard_close(victim, "outgoing_queue_full", None, true)
+                    .unwrap();
+            },
+        );
+    });
 }
