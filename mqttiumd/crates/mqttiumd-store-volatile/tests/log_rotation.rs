@@ -3132,8 +3132,15 @@ fn a_promotion_failure_run_ends_with_one_recovery_report() {
     assert!(run.world.store.take_checkpoint_failure_notice().is_some());
     assert!(!run.world.store.take_recovery_notice(), "no recovery yet");
     script.lock().unwrap().broken = false;
-    assert_eq!(run.step_once(), Ok(true), "the sync succeeds, then the frame");
-    assert!(run.world.store.take_recovery_notice(), "the end of the run is not reported");
+    assert_eq!(
+        run.step_once(),
+        Ok(true),
+        "the sync succeeds, then the frame"
+    );
+    assert!(
+        run.world.store.take_recovery_notice(),
+        "the end of the run is not reported"
+    );
     assert!(!run.world.store.take_recovery_notice(), "once");
 }
 
@@ -3158,7 +3165,10 @@ fn the_refusal_report_stops_when_the_store_stalls() {
     }
     assert!(refused, "refused at the cap behind a failed image");
     let t0 = std::time::Instant::now();
-    assert!(matches!(run.world.store.take_refusal_notice(t0), Some((0, _))));
+    assert!(matches!(
+        run.world.store.take_refusal_notice(t0),
+        Some((0, _))
+    ));
     // The next attempt installs a replaced image: the store stalls.
     {
         let mut s = script.lock().unwrap();
@@ -3173,7 +3183,11 @@ fn the_refusal_report_stops_when_the_store_stalls() {
         let _ = run.step_once();
     }
     let later = t0 + std::time::Duration::from_secs(31);
-    assert_eq!(run.world.store.report_due(), None, "the writer still woken for it");
+    assert_eq!(
+        run.world.store.report_due(),
+        None,
+        "the writer still woken for it"
+    );
     assert_eq!(
         run.world.store.take_refusal_notice(later),
         None,
