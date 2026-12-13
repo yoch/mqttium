@@ -236,6 +236,7 @@ fn with_runtime_at(
         session_scan_left: false,
         pass_now: None,
         counters_due: None,
+        local_tallies: events.local_tallies(),
         message_expiry_refused: false,
         message_expiry_blocked: false,
         will_barrier_blocked: false,
@@ -5188,6 +5189,51 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
         );
         runtime.turn_at(counted + 2 * COUNTERS_INTERVAL).unwrap();
         assert_eq!(counters_records(directory).len(), 1, "written twice");
+        assert_eq!(
+            super::start::owner_wait(runtime, false, false),
+            None,
+            "nothing is owed once every count is written"
+        );
+
+        // A count the owner makes on its own thread is kept in its local
+        // tallies: owed as a shared count is, from the pass that follows it,
+        // and written at that instant plus one interval.
+        runtime.local_tallies = runtime
+            .events
+            .at_level_for_test(crate::events::Level::Ops)
+            .local_tallies();
+        let _ = runtime.wake.take();
+        runtime.counted_for_test().tally("frame_written");
+        runtime.counted_for_test().tally("frame_written");
+        assert!(runtime.local_tallies.holds_counts(), "counted locally");
+        assert!(
+            runtime.wake.take(),
+            "an owner's count announces itself as a shared one does"
+        );
+        let local = counted + 3 * COUNTERS_INTERVAL;
+        runtime.turn_at(local).unwrap();
+        assert_eq!(
+            super::start::owner_wait(runtime, false, false),
+            Some(local + COUNTERS_INTERVAL),
+            "an owner's local count owes the summary one interval after it"
+        );
+        runtime.turn_at(local + COUNTERS_INTERVAL).unwrap();
+        assert_eq!(
+            counters_records(directory).last(),
+            Some(&serde_json::json!({"frame_written": "2"})),
+            "the owner's local count at the summary's instant"
+        );
+        assert!(
+            !runtime.local_tallies.holds_counts(),
+            "taken by the summary"
+        );
+        runtime.turn_at(local + 2 * COUNTERS_INTERVAL).unwrap();
+        assert_eq!(
+            super::start::owner_wait(runtime, false, false),
+            None,
+            "nothing is owed once the owner's count is written"
+        );
+        assert_eq!(counters_records(directory).len(), 2, "written twice");
     });
     UNCAPPED_IDLE.with(|uncapped| uncapped.set(previous));
     SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.set(skipped));
@@ -10989,6 +11035,7 @@ fn direct_runtime<'a>(
         session_scan_left: false,
         pass_now: None,
         counters_due: None,
+        local_tallies: events.local_tallies(),
         message_expiry_refused: false,
         message_expiry_blocked: false,
         will_barrier_blocked: false,
@@ -11496,6 +11543,8 @@ mod inflight_release;
 mod input_end_flush;
 #[path = "runtime_tests/lifecycle_batch.rs"]
 mod lifecycle_batch;
+#[path = "runtime_tests/local_tallies.rs"]
+mod local_tallies;
 #[path = "runtime_tests/message_clock_retry.rs"]
 mod message_clock_retry;
 #[path = "runtime_tests/open_resolution.rs"]

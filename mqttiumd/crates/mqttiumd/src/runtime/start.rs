@@ -1717,6 +1717,7 @@ pub(super) fn run_inner_with(
     };
     // What was counted since the last summary, the stop of the shards
     // included, is not lost at the end.
+    runtime.local_tallies.add_into_shared();
     let flushed = runtime.events.flush_tallies().map_err(event_failure);
     run_outcome(
         events,
@@ -1830,6 +1831,7 @@ pub(super) fn runtime_on_boot<'a>(
         progress: 0,
         wake,
         counters_due: None,
+        local_tallies: events.local_tallies(),
         limits,
         security,
         message_expiry_request: None,
