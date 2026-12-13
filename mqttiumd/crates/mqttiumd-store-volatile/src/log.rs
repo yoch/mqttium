@@ -2169,6 +2169,9 @@ impl LogStore {
     /// `.mlog.next`. Only `Advance::Join` (the explicit checkpoint) waits
     /// for the worker; otherwise nothing here waits.
     fn advance_rotation(&mut self, mode: Advance) -> Result<(), OpenError> {
+        // Attempts made at the cap commit nothing: the threads of ended
+        // workers are released here too, not only after a commit.
+        self.reap_workers();
         let total = self.wal_len();
         let Some(mut rotation) = self.rotation.take() else {
             return Ok(());
