@@ -324,3 +324,36 @@ fn a_reconnect_parked_behind_its_detachment_goes_ahead_of_the_opens_that_arrived
     assert_eq!(counts, [0, 0, 0, 0], "16 per pass, K in {K:?}");
     assert_eq!(doubled, [0, 0, 0, 0], "32 per pass, K in {K:?}");
 }
+
+/// Property: the open released by the answer it waited for costs the
+/// drain one step: with nothing else in the lane and no other growth, the
+/// drain that applies the detachment's answer grows its budget by one,
+/// the open's step, counted once.
+#[test]
+fn a_released_open_is_charged_once_against_the_drain_budget() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock, |runtime, _| {
+        let (successor, mut client) = reconnect_behind_detach(runtime, false, |_| {});
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            runtime.dispatch().unwrap();
+            runtime.writer_results().unwrap();
+            if runtime.lifecycle_inflight.is_empty() && runtime.owner.outbox_is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the detachment was not answered");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(runtime.inputs.len(), 0);
+        runtime.drain_inputs().unwrap();
+        assert!(
+            runtime
+                .owner
+                .lifecycle_op_for_connection(successor)
+                .is_some()
+        );
+        let (first, last) = DRAIN_BUDGET.with(std::cell::Cell::get);
+        assert_eq!(last - first, 1, "budget {first} grew to {last}");
+        connack(runtime, &mut client);
+    });
+}
