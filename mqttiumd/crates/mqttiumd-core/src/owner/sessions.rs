@@ -567,6 +567,16 @@ impl Owner {
     pub fn set_parked_barrier(&mut self, raised: bool) {
         self.parked_barrier = raised;
     }
+    /// Whether the drain for a parked open is raised.
+    #[must_use]
+    pub fn parked_barrier_raised(&self) -> bool {
+        self.parked_barrier
+    }
+    /// Whether the opens are held (`set_opens_held`).
+    #[must_use]
+    pub fn opens_are_held(&self) -> bool {
+        self.opens_held
+    }
     /// Whether an open of `client_id` now would need an empty lifecycle
     /// (ADR 0069, parked opens): an exclusive one (a live takeover, a
     /// destructive clean start, an expired replacement), or a fresh one

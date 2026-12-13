@@ -33,6 +33,13 @@ use std::ops::Deref;
 pub(super) struct Lane {
     queue: VecDeque<Input>,
     refused: usize,
+    /// The inputs refused in place (`refuse_in_place`) since the last
+    /// release: the first ones of the queue, in their order, counted as
+    /// refused.
+    refused_front: usize,
+    /// Of those, the ones already tried in this pass, skipped by
+    /// `pop_front` until the next pass (`new_pass`).
+    skipped: usize,
 }
 
 impl Lane {
@@ -41,46 +48,92 @@ impl Lane {
     pub(super) fn push_back(&mut self, input: Input) {
         self.queue.push_back(input);
         self.refused = 0;
+        self.refused_front = 0;
+    }
+
+    /// An input refused by an attempt waits in its place: the lane keeps
+    /// its order (the ends, record 0069, parked opens), the next attempts
+    /// of the pass take the inputs behind it, and the next pass tries it
+    /// again first.
+    #[inline]
+    pub(super) fn refuse_in_place(&mut self, input: Input) {
+        self.queue.insert(self.skipped, input);
+        self.skipped += 1;
+        self.refused_front += 1;
+    }
+
+    /// A new pass: the inputs refused in place are tried again first, in
+    /// their order; they stay counted as refused until a release.
+    #[inline]
+    pub(super) fn new_pass(&mut self) {
+        self.skipped = 0;
     }
 
     /// An input refused by an attempt waits at the back for a release.
     #[inline]
     pub(super) fn refuse_back(&mut self, input: Input) {
         self.queue.push_back(input);
-        self.refused = (self.refused + 1).min(self.queue.len());
+        self.refused = (self.refused + 1).min(self.queue.len() - self.refused_front);
     }
 
     /// The inputs no attempt refused since the last release.
     #[inline]
     pub(super) fn untried(&self) -> usize {
-        self.queue.len().saturating_sub(self.refused)
+        self.queue
+            .len()
+            .saturating_sub(self.refused)
+            .saturating_sub(self.refused_front)
+    }
+
+    /// Whether an input is left to try in this pass.
+    #[inline]
+    pub(super) fn has_next(&self) -> bool {
+        self.skipped < self.queue.len()
     }
 
     /// A release: every input may be tried again.
     #[inline]
     pub(super) fn forget_refusals(&mut self) {
         self.refused = 0;
+        self.refused_front = 0;
     }
 
     /// Whether the input at `index` is one of the refused ones.
     #[inline]
     fn is_refused(&self, index: usize) -> bool {
-        index < self.queue.len() && index >= self.queue.len() - self.refused.min(self.queue.len())
+        index < self.queue.len()
+            && (index < self.refused_front
+                || index >= self.queue.len() - self.refused.min(self.queue.len()))
     }
 
-    /// The head, out of the lane.
+    /// The next input not yet tried in this pass, out of the lane.
     #[inline]
     pub(super) fn pop_front(&mut self) -> Option<Input> {
-        if self.is_refused(0) {
+        let index = self.skipped;
+        if index >= self.queue.len() {
+            return None;
+        }
+        if index < self.refused_front {
+            self.refused_front -= 1;
+        } else if self.is_refused(index) {
             self.refused -= 1;
         }
-        self.queue.pop_front()
+        if index == 0 {
+            self.queue.pop_front()
+        } else {
+            self.queue.remove(index)
+        }
     }
 
     /// The input at `index`, out of the lane. Tests.
     #[cfg(test)]
     pub(super) fn remove(&mut self, index: usize) -> Option<Input> {
-        if self.is_refused(index) {
+        if index < self.skipped {
+            self.skipped -= 1;
+        }
+        if index < self.refused_front {
+            self.refused_front -= 1;
+        } else if self.is_refused(index) {
             self.refused -= 1;
         }
         self.queue.remove(index)
@@ -93,42 +146,54 @@ impl Lane {
         if to >= from || from >= self.queue.len() {
             return;
         }
-        if self.is_refused(from) {
-            self.refused -= 1;
-        }
+        // Moved, the lane's refusals are forgotten: what moves may be
+        // tried at once, and the counts stay those of a lane in order.
         let input = self.queue.remove(from).expect("an input at the index");
         self.queue.insert(to, input);
-        if self.is_refused(to) {
-            self.refused = 0;
-        }
+        self.refused = 0;
+        self.refused_front = 0;
+        self.skipped = 0;
     }
 
     /// Keeps the inputs `keep` accepts, the refused ones still counted.
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Input) -> bool) {
         let first_refused = self.queue.len() - self.refused.min(self.queue.len());
+        let front = self.refused_front;
+        let skipped = self.skipped;
         let mut index = 0;
         let mut refused = 0;
+        let mut kept_front = 0;
+        let mut kept_skipped = 0;
         self.queue.retain(|input| {
             let kept = keep(input);
-            if kept && index >= first_refused {
+            if kept && index < front {
+                kept_front += 1;
+                if index < skipped {
+                    kept_skipped += 1;
+                }
+            } else if kept && index >= first_refused {
                 refused += 1;
             }
             index += 1;
             kept
         });
         self.refused = refused;
+        self.refused_front = kept_front;
+        self.skipped = kept_skipped;
     }
 
     /// Every input, out of the lane.
     pub(super) fn clear(&mut self) {
         self.queue.clear();
         self.refused = 0;
+        self.refused_front = 0;
+        self.skipped = 0;
     }
 
     /// The refusals counted. Tests.
     #[cfg(test)]
     pub(super) fn refused(&self) -> usize {
-        self.refused.min(self.queue.len())
+        (self.refused + self.refused_front).min(self.queue.len())
     }
 }
 
@@ -162,7 +227,12 @@ impl IntoIterator for Lane {
 /// New inputs, none refused.
 impl From<VecDeque<Input>> for Lane {
     fn from(queue: VecDeque<Input>) -> Self {
-        Self { queue, refused: 0 }
+        Self {
+            queue,
+            refused: 0,
+            refused_front: 0,
+            skipped: 0,
+        }
     }
 }
 
@@ -254,6 +324,55 @@ impl Releases {
     }
 }
 
+/// What the drain for a parked open reads of an open (record 0069, parked
+/// opens): its connection, Client Identifier, Clean Start and observation.
+#[derive(Debug, Clone)]
+pub(super) struct OpenTerms {
+    pub(super) connection: ConnectionGeneration,
+    pub(super) client_id: mqttiumd_contract::packet::SharedBytes,
+    pub(super) clean_start: bool,
+    pub(super) now: Option<u64>,
+}
+
+impl OpenTerms {
+    /// The terms of a session open.
+    pub(super) fn of(input: &Input) -> Option<Self> {
+        match input {
+            Input::OpenSession {
+                connection,
+                client_id,
+                clean_start,
+                ..
+            } => Some(Self {
+                connection: *connection,
+                client_id: client_id.clone(),
+                clean_start: *clean_start,
+                now: None,
+            }),
+            Input::OpenSessionAt {
+                connection,
+                client_id,
+                clean_start,
+                now,
+                ..
+            }
+            | Input::OpenSessionWillAt {
+                connection,
+                client_id,
+                clean_start,
+                now,
+                ..
+            } => Some(Self {
+                connection: *connection,
+                client_id: client_id.clone(),
+                clean_start: *clean_start,
+                now: Some(*now),
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Whether `input` opens a session.
 #[inline]
 pub(super) fn is_open(input: &Input) -> bool {
@@ -294,11 +413,21 @@ pub(super) struct Ordered {
     /// The opens released and put back at the front of the queue, by their
     /// connection, with their number: they are taken first, oldest first.
     ready: BTreeMap<ConnectionGeneration, u64>,
+    /// The same released opens by number, with what the drain for a parked
+    /// open reads of each: in order without a walk of the queue.
+    ready_numbers: BTreeMap<u64, OpenTerms>,
     /// An actual admission of a parked open while an end waited owes the
     /// ends the next cohort (ADR 0069, parked opens): until an end is
     /// admitted, or none waits any more, parked opens are not offered
     /// first.
     ends_turn: bool,
+    /// An end was admitted in this pass under an owed turn: the ends had
+    /// their cohort, up to the places the lifecycle gave them, once the
+    /// pass ends.
+    ends_served: bool,
+    /// A parked open was admitted after the ends were served in this pass,
+    /// while ends still wait: the ends are owed the next cohort again.
+    owed_again: bool,
     /// Inputs looked at or moved by the release of opens: what a test
     /// bounds.
     #[cfg(test)]
@@ -449,27 +578,70 @@ impl Ordered {
         !self.ready.is_empty()
     }
 
-    /// The released opens at the front of the queue, by connection, with
-    /// their number.
-    pub(super) fn ready_opens(&self) -> &BTreeMap<ConnectionGeneration, u64> {
-        &self.ready
+    /// The released opens by number, with their terms, oldest first.
+    pub(super) fn ready_opens(&self) -> impl Iterator<Item = (u64, &OpenTerms)> {
+        self.ready_numbers
+            .iter()
+            .map(|(number, terms)| (*number, terms))
     }
 
-    /// The front input, when it is a released open, with its number.
-    pub(super) fn ready_front(&self) -> Option<(&Input, u64)> {
-        if self.ready.is_empty() || self.parked_front().is_some() {
+    /// The place in the queue of the oldest released open, and its number.
+    /// The released opens are at the front of the queue, oldest first, with
+    /// at most the inputs pushed at the front since ahead of them: the
+    /// walk stops at the first.
+    fn ready_index(&self) -> Option<(usize, u64)> {
+        if self.ready.is_empty() {
             return None;
         }
-        let input = self.queue.front()?;
-        let number = self.ready.get(&open_connection(input)?)?;
-        Some((input, *number))
+        self.queue.iter().enumerate().find_map(|(index, input)| {
+            let number = self.ready.get(&open_connection(input)?)?;
+            Some((index, *number))
+        })
+    }
+
+    /// The oldest released open, with its number. A parked head before it
+    /// keeps its place, as before any input pushed at the front.
+    pub(super) fn ready_front(&self) -> Option<(&Input, u64)> {
+        let (index, number) = self.ready_index()?;
+        if self.parked.as_ref().is_some_and(|(at, _)| *at < index) {
+            return None;
+        }
+        Some((&self.queue[index], number))
+    }
+
+    /// Takes the oldest released open out of the queue, to be stepped.
+    pub(super) fn take_ready_front(&mut self) -> Option<Input> {
+        let (index, _) = self.ready_index()?;
+        if self.parked.as_ref().is_some_and(|(at, _)| *at < index) {
+            return None;
+        }
+        self.remove_at(index)
+    }
+
+    /// The input at `index`, out of the queue; a parked head after it keeps
+    /// its place.
+    fn remove_at(&mut self, index: usize) -> Option<Input> {
+        let input = self.queue.remove(index)?;
+        self.replies -= usize::from(is_reply(&input));
+        match self.parked {
+            Some((at, _)) if at == index => self.parked = None,
+            Some((ref mut at, _)) if *at > index => *at -= 1,
+            _ => {}
+        }
+        Some(input)
     }
 
     /// The open of `connection`, taken from the queue to be stepped, is no
-    /// longer a released open waiting at the front. Whether it was one.
+    /// longer a released open. Whether it was one.
     #[inline]
     pub(super) fn taken_open(&mut self, connection: ConnectionGeneration) -> bool {
-        self.ready.remove(&connection).is_some()
+        match self.ready.remove(&connection) {
+            Some(number) => {
+                self.ready_numbers.remove(&number);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether the ends are owed the next cohort.
@@ -478,30 +650,78 @@ impl Ordered {
         self.ends_turn
     }
 
-    /// Owes the ends the next cohort, or clears the debt.
-    #[inline]
+    /// A parked open was admitted while an end waits: the ends are owed
+    /// the next cohort (again, if they had theirs in this pass).
+    pub(super) fn owe_ends_turn(&mut self) {
+        if self.ends_served {
+            self.owed_again = true;
+        } else {
+            self.ends_turn = true;
+        }
+    }
+
+    /// An end was admitted: under an owed turn, the ends are being served.
+    pub(super) fn end_admitted(&mut self) {
+        if self.ends_turn {
+            self.ends_served = true;
+        }
+    }
+
+    /// A pass ended: if the ends were served under the turn, they had
+    /// their cohort, and the turn is owed only if a parked open was
+    /// admitted ahead of waiting ends since.
+    pub(super) fn pass_ended(&mut self) {
+        if self.ends_served {
+            self.ends_turn = self.owed_again;
+            self.ends_served = false;
+            self.owed_again = false;
+        }
+    }
+
+    /// No end waits: no turn is owed.
+    pub(super) fn lapse_ends_turn(&mut self) {
+        self.ends_turn = false;
+        self.ends_served = false;
+        self.owed_again = false;
+    }
+
+    /// Owes the ends the next cohort, by hand (tests).
+    #[cfg(test)]
     pub(super) fn set_ends_turn(&mut self, owed: bool) {
         self.ends_turn = owed;
     }
 
-    /// Drops the parked or released open of a closed `connection`: the
-    /// one parked leaves the lane at once, the one released is no longer
-    /// counted at the front (its stale entry is dropped when it is taken,
-    /// its connection gone).
+    /// Drops the parked or released open of a closed `connection`: either
+    /// leaves the lane at once, so that no stale entry stands before the
+    /// released opens behind it.
     pub(super) fn forget_open(&mut self, connection: ConnectionGeneration) {
         if let Some(number) = self.open_numbers.remove(&connection) {
             self.opens.remove(&number);
         }
-        self.ready.remove(&connection);
+        if let Some(number) = self.ready.remove(&connection) {
+            self.ready_numbers.remove(&number);
+            if let Some(index) = self
+                .queue
+                .iter()
+                .position(|input| open_connection(input) == Some(connection))
+            {
+                self.remove_at(index);
+            }
+        }
     }
 
-    /// Releases the parked opens that `released` says may go: each goes to
-    /// the front of the queue, ahead of every input but the opens released
-    /// before it, so that the released opens are taken oldest first, ahead
-    /// of the later ones. One pass over the parked opens and over the
-    /// released ones already at the front. How many were released.
+    /// Releases the parked opens that `released` says may go and that
+    /// `eligible` accepts (an ineligible one stays parked, so that it holds
+    /// no place before a younger one): each goes to the front of the queue,
+    /// with the opens released before it, oldest first. One pass over the
+    /// parked opens and over the front of the queue up to the released
+    /// opens there. How many were released.
     #[cold]
-    pub(super) fn release_opens(&mut self, mut released: impl FnMut(&Park) -> bool) -> usize {
+    pub(super) fn release_opens(
+        &mut self,
+        mut released: impl FnMut(&Park) -> bool,
+        mut eligible: impl FnMut(&Input) -> bool,
+    ) -> usize {
         #[cfg(test)]
         {
             self.work += self.opens.len() as u64;
@@ -509,17 +729,30 @@ impl Ordered {
         let going: Vec<u64> = self
             .opens
             .iter()
-            .filter(|(_, (_, park))| released(park))
+            .filter(|(_, (input, park))| released(park) && eligible(input))
             .map(|(number, _)| *number)
             .collect();
         if going.is_empty() {
             return 0;
         }
-        // The opens released before, still at the front, oldest first.
+        // The opens released before, wherever inputs pushed at the front
+        // put them, oldest first: they leave the queue to be merged.
         let mut front: Vec<(u64, Input)> = Vec::new();
-        while let Some((_, number)) = self.ready_front() {
-            let input = self.pop_front().expect("a released open at the front");
-            front.push((number, input));
+        let mut index = 0;
+        while front.len() < self.ready.len() && index < self.queue.len() {
+            #[cfg(test)]
+            {
+                self.work += 1;
+            }
+            let number = open_connection(&self.queue[index]).and_then(|c| self.ready.get(&c));
+            match number {
+                Some(number) => {
+                    let number = *number;
+                    let input = self.remove_at(index).expect("a released open");
+                    front.push((number, input));
+                }
+                None => index += 1,
+            }
         }
         let mut merged: Vec<(u64, Input)> = Vec::with_capacity(front.len() + going.len());
         let mut earlier = front.into_iter().peekable();
@@ -528,6 +761,9 @@ impl Ordered {
             if let Some(connection) = open_connection(&input) {
                 self.open_numbers.remove(&connection);
                 self.ready.insert(connection, *number);
+            }
+            if let Some(terms) = OpenTerms::of(&input) {
+                self.ready_numbers.insert(*number, terms);
             }
             while let Some(before) = earlier.next_if(|(other, _)| other < number) {
                 merged.push(before);
@@ -545,11 +781,16 @@ impl Ordered {
         going.len()
     }
 
-    /// The parked opens whose release came, by `released`.
-    pub(super) fn parked_opens_released(&self, mut released: impl FnMut(&Park) -> bool) -> usize {
+    /// The parked opens whose release came, by `released`, and that
+    /// `eligible` accepts: those a release would take.
+    pub(super) fn parked_opens_released(
+        &self,
+        mut released: impl FnMut(&Park) -> bool,
+        mut eligible: impl FnMut(&Input) -> bool,
+    ) -> usize {
         self.opens
             .values()
-            .filter(|(_, park)| released(park))
+            .filter(|(input, park)| released(park) && eligible(input))
             .count()
     }
 
@@ -605,6 +846,9 @@ impl Ordered {
                 .iter()
                 .any(|q| open_connection(q) == Some(*connection))
         });
+        let ready = &self.ready;
+        self.ready_numbers
+            .retain(|_, terms| ready.contains_key(&terms.connection));
         self.recount();
     }
 
@@ -616,6 +860,7 @@ impl Ordered {
         self.opens.clear();
         self.open_numbers.clear();
         self.ready.clear();
+        self.ready_numbers.clear();
         self.replies = 0;
     }
 
@@ -708,7 +953,10 @@ impl From<VecDeque<Input>> for Ordered {
             opens: BTreeMap::new(),
             open_numbers: BTreeMap::new(),
             ready: BTreeMap::new(),
+            ready_numbers: BTreeMap::new(),
             ends_turn: false,
+            ends_served: false,
+            owed_again: false,
             #[cfg(test)]
             work: 0,
         }
@@ -865,11 +1113,11 @@ mod tests {
         lane.park_open(3, open(3), named(3));
         lane.park_open(5, open(5), named(5));
         assert_eq!(lane.total(), 6);
-        assert_eq!(lane.parked_opens_released(|p| p.free != 5), 2);
-        assert_eq!(lane.release_opens(|p| p.free != 5), 2);
+        assert_eq!(lane.parked_opens_released(|p| p.free != 5, |_| true), 2);
+        assert_eq!(lane.release_opens(|p| p.free != 5, |_| true), 2);
         assert_eq!(lane.ready_front().map(|(_, number)| number), Some(3));
         lane.park_open(4, open(4), named(4));
-        assert_eq!(lane.release_opens(|p| p.free == 4), 1);
+        assert_eq!(lane.release_opens(|p| p.free == 4, |_| true), 1);
         assert_eq!(lane.total(), 7, "nothing lost, nothing doubled");
         let mut queued = Vec::new();
         while let Some(input) = lane.pop_front() {
@@ -897,7 +1145,7 @@ mod tests {
         let head = lane.pop_front().unwrap();
         lane.park_front(head, park());
         lane.park_open(1, open(1), park());
-        assert_eq!(lane.release_opens(|_| true), 1);
+        assert_eq!(lane.release_opens(|_| true, |_| true), 1);
         assert_eq!(lane.parked().map(|(at, _)| *at), Some(1));
         assert_eq!(lane.ready_front().map(|(_, number)| number), Some(1));
     }
@@ -909,12 +1157,12 @@ mod tests {
         let mut lane = Ordered::default();
         lane.park_open(1, open(1), park());
         lane.park_open(2, open(2), named(2));
-        assert_eq!(lane.release_opens(|p| p.free == 2), 1);
+        assert_eq!(lane.release_opens(|p| p.free == 2, |_| true), 1);
         lane.forget_open(ConnectionGeneration::new(1));
         lane.forget_open(ConnectionGeneration::new(2));
         assert!(!lane.has_parked_opens());
         assert!(!lane.has_ready_opens());
-        assert_eq!(lane.total(), 1, "the released one is dropped when taken");
+        assert_eq!(lane.total(), 0, "the released one is left in the queue");
     }
 
     /// Within one whole release, every input released goes to the back in
@@ -962,12 +1210,15 @@ mod tests {
         for n in 0..READY {
             lane.park_open(2 * n + 1, open(2 * n + 1), named(1));
         }
-        assert_eq!(lane.release_opens(|p| p.free == 1), READY as usize);
+        assert_eq!(
+            lane.release_opens(|p| p.free == 1, |_| true),
+            READY as usize
+        );
         for n in 0..PARKED {
             lane.park_open(2 * n + 2, open(2 * n + 2), park());
         }
         lane.work = 0;
-        assert_eq!(lane.release_opens(|_| true), PARKED as usize);
+        assert_eq!(lane.release_opens(|_| true, |_| true), PARKED as usize);
         let work = lane.work;
         let mut last = 0;
         let mut count = 0;
@@ -985,5 +1236,35 @@ mod tests {
             "{work} looked at or moved for {} opens",
             PARKED + READY
         );
+    }
+
+    /// A released open whose connection closed, or an input pushed at the
+    /// front, does not hide the released opens behind it: the oldest one
+    /// is still the one offered, and one released later goes behind it.
+    #[test]
+    fn a_stale_or_pushed_front_input_hides_no_released_open() {
+        let mut lane = Ordered::default();
+        lane.park_open(1, open(1), park());
+        lane.park_open(2, open(2), park());
+        assert_eq!(lane.release_opens(|_| true, |_| true), 2);
+        lane.forget_open(ConnectionGeneration::new(1));
+        assert_eq!(
+            lane.ready_front().map(|(_, number)| number),
+            Some(2),
+            "the closed open hides the next one"
+        );
+        lane.park_open(3, open(3), park());
+        assert_eq!(lane.release_opens(|_| true, |_| true), 1);
+        lane.push_front(input(99));
+        assert_eq!(
+            lane.ready_front().map(|(_, number)| number),
+            Some(2),
+            "an input pushed at the front hides the released opens"
+        );
+        let opens: Vec<u64> = lane
+            .iter()
+            .filter_map(|input| open_connection(input).map(|c| c.get()))
+            .collect();
+        assert_eq!(opens, [2, 3], "a closed open is left, or the order is lost");
     }
 }

@@ -760,10 +760,8 @@ fn a_parked_open_admitted_beside_a_storeless_close_owes_no_ends_turn() {
     with_runtime_clock(128, clock, |runtime, _| {
         let (successor, mut client) = successor_behind_never_to_never(runtime, false, |_| {});
         assert_eq!(place(runtime, successor), Some(Place::Aside));
-        runtime
-            .closing_inputs
-            .retain(|input| !matches!(input, Input::DetachSession { .. }));
-        runtime.closing_inputs.push_back(Input::ConnectionClosed {
+        runtime.retain_closing(|input| !matches!(input, Input::DetachSession { .. }));
+        runtime.push_closing(Input::ConnectionClosed {
             connection: ConnectionGeneration::new(9_999),
         });
         group(runtime);
@@ -794,7 +792,7 @@ fn an_owed_ends_turn_lapses_when_no_end_waits() {
             |_| {},
         );
         assert!(runtime.expiry_inputs.is_empty());
-        runtime.closing_inputs.push_back(Input::ConnectionClosed {
+        runtime.push_closing(Input::ConnectionClosed {
             connection: ConnectionGeneration::new(9_999),
         });
         runtime.inputs.set_ends_turn(true);
@@ -802,7 +800,7 @@ fn an_owed_ends_turn_lapses_when_no_end_waits() {
         assert!(!runtime.inputs.ends_turn(), "the turn did not lapse");
         // With an end waiting, the turn stays owed.
         runtime.inputs.set_ends_turn(true);
-        runtime.closing_inputs.push_back(Input::DetachSession {
+        runtime.push_closing(Input::DetachSession {
             connection: ConnectionKey {
                 session: SessionId::new(9_999),
                 generation: ConnectionGeneration::new(9_998),
@@ -816,9 +814,7 @@ fn an_owed_ends_turn_lapses_when_no_end_waits() {
             runtime.inputs.ends_turn(),
             "the turn lapsed with an end waiting"
         );
-        runtime
-            .closing_inputs
-            .retain(|input| !matches!(input, Input::DetachSession { .. }));
+        runtime.retain_closing(|input| !matches!(input, Input::DetachSession { .. }));
         runtime.refresh_parked_barrier();
         assert!(!runtime.inputs.ends_turn());
         let found = waited(runtime, subject, false, |_| {});
@@ -1131,5 +1127,302 @@ fn a_younger_connect_of_the_same_client_waits_behind_a_parked_open() {
                 && !r.owner.session_status().lifecycle_pending
         });
         assert_eq!(served_frame(runtime, &mut younger_client).0, 0x20);
+    });
+}
+
+/// `client`'s session, stored and detached: no connection holds it.
+fn detached_session(runtime: &mut Runtime<'_>, client: &[u8]) {
+    let (first, mut socket) = peer(runtime);
+    let mut connect = quiet_connect(client);
+    connect.expiry = SessionExpiry::After(600);
+    runtime.connect(first, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut socket).0, 0x20);
+    runtime.close(first, "test_lost").unwrap();
+    until(runtime, |r| {
+        !r.owner.session_status().lifecycle_pending
+            && r.closing_inputs.is_empty()
+            && r.lifecycle_inflight.is_empty()
+    });
+}
+
+/// A Clean Start of `client`'s detached session: an exclusive open.
+fn clean_start_of(client: &[u8]) -> codec::Connect {
+    let mut connect = quiet_connect(client);
+    connect.expiry = SessionExpiry::After(600);
+    connect.clean_start = true;
+    connect
+}
+
+/// The expiries live in the lifecycle.
+fn expiries_live(runtime: &Runtime<'_>) -> usize {
+    let mut ops = Vec::new();
+    runtime.owner.copy_lifecycle_ops(&mut ops);
+    ops.iter()
+        .filter(|op| {
+            matches!(
+                runtime.owner.lifecycle_action_of(**op),
+                Some(SessionAction::Expire { .. })
+            )
+        })
+        .count()
+}
+
+/// Property: the ends turn a parked open's admission owes is kept until
+/// the ends have had their cohort, whatever the number of parked opens
+/// left (record 0069, parked opens): an exclusive open A admitted while an
+/// expiry waits owes the expiry the next cohort, and an exclusive open B
+/// that arrives during A's flight does not take it again. One arrival per
+/// flight would otherwise keep the expiry out for as long as they come.
+#[test]
+fn the_ends_turn_survives_the_last_parked_open() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        detached_session(runtime, b"exclusive-a");
+        detached_session(runtime, b"exclusive-b");
+        detached_expiring(runtime, 13);
+        queue_expiries(runtime, &clock, 13);
+        let (a, mut a_client) =
+            connect_into_the_wave(runtime, clean_start_of(b"exclusive-a"), |_| {});
+        // The wave's first group commits; A, parked first, takes the empty
+        // lifecycle while the thirteenth expiry waits.
+        group(runtime);
+        assert_eq!(place(runtime, a), Some(Place::Submitted));
+        assert!(!runtime.expiry_inputs.is_empty(), "no end waits");
+        assert!(
+            runtime.inputs.ends_turn(),
+            "the debt was cleared as A started"
+        );
+        // B arrives during A's flight and parks.
+        let (b, mut b_client) = patient_peer(runtime);
+        runtime.connect(b, clean_start_of(b"exclusive-b")).unwrap();
+        read_will_checks(runtime);
+        runtime.drain_inputs().unwrap();
+        assert_eq!(place(runtime, b), Some(Place::Aside));
+        // A commits: the expiry takes the turn, not B. B is submitted only
+        // once the expiry was admitted, whenever A's answer is read.
+        let deadline = Instant::now() + PATIENCE;
+        while place(runtime, b) != Some(Place::Submitted) {
+            assert!(Instant::now() < deadline, "B was never submitted");
+            group(runtime);
+            if place(runtime, b) == Some(Place::Submitted) {
+                assert!(
+                    runtime.expiry_inputs.is_empty(),
+                    "B took the ends turn ahead of the waiting expiry"
+                );
+            }
+        }
+        connack(runtime, &mut a_client);
+        connack(runtime, &mut b_client);
+    });
+}
+
+/// Property: an owed ends turn gives the ends a cohort, up to the places
+/// the lifecycle leaves them, not one end (record 0069, parked opens): an
+/// exclusive open X1 admitted while 14 expiries wait, an exclusive X2
+/// parked behind it; once X1 commits, 12 expiries join, then X2.
+#[test]
+fn an_owed_ends_turn_gives_the_ends_a_full_cohort() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        detached_session(runtime, b"exclusive-1");
+        detached_session(runtime, b"exclusive-2");
+        detached_expiring(runtime, 26);
+        queue_expiries(runtime, &clock, 26);
+        let (x1, mut x1_client) =
+            connect_into_the_wave(runtime, clean_start_of(b"exclusive-1"), |_| {});
+        let (x2, mut x2_client) = patient_peer(runtime);
+        runtime.connect(x2, clean_start_of(b"exclusive-2")).unwrap();
+        read_will_checks(runtime);
+        runtime.drain_inputs().unwrap();
+        assert_eq!(place(runtime, x2), Some(Place::Aside));
+        group(runtime);
+        assert_eq!(place(runtime, x1), Some(Place::Submitted));
+        group(runtime);
+        assert_eq!(expiries_live(runtime), 12, "the ends cohort");
+        assert_ne!(place(runtime, x2), Some(Place::Submitted));
+        connack(runtime, &mut x1_client);
+        connack(runtime, &mut x2_client);
+    });
+}
+
+/// Property: ends refused in a pass keep their arrival order (record
+/// 0069, parked opens): 17 due expiries refused behind a live exclusive
+/// open, 16 of them in one pass, are admitted oldest first once it
+/// commits: the 12 first queued, not the seventeenth ahead of them.
+#[test]
+fn refused_ends_keep_their_arrival_order() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        detached_session(runtime, b"exclusive");
+        detached_expiring(runtime, 17);
+        let (subject, mut client) = patient_peer(runtime);
+        runtime
+            .connect(subject, clean_start_of(b"exclusive"))
+            .unwrap();
+        read_will_checks(runtime);
+        runtime.hold_effects = true;
+        runtime.drain_inputs().unwrap();
+        assert_eq!(place(runtime, subject), Some(Place::Submitted));
+        queue_expiries(runtime, &clock, 17);
+        let order: Vec<SessionId> = runtime
+            .expiry_inputs
+            .iter()
+            .filter_map(|input| match input {
+                Input::ExpireSession { guard, .. } => Some(guard.session),
+                _ => None,
+            })
+            .collect();
+        runtime.drain_inputs().unwrap();
+        assert_eq!(
+            expiries_live(runtime),
+            0,
+            "an expiry joined the exclusive open"
+        );
+        runtime.hold_effects = false;
+        group(runtime);
+        let mut ops = Vec::new();
+        runtime.owner.copy_lifecycle_ops(&mut ops);
+        let mut admitted: Vec<SessionId> = ops
+            .iter()
+            .filter_map(|op| match runtime.owner.lifecycle_action_of(*op) {
+                Some(SessionAction::Expire { guard, .. }) => Some(guard.session),
+                _ => None,
+            })
+            .collect();
+        admitted.sort();
+        let mut oldest: Vec<SessionId> = order[..12].to_vec();
+        oldest.sort();
+        assert_eq!(admitted, oldest, "the expiries admitted are not the oldest");
+        connack(runtime, &mut client);
+    });
+}
+
+/// The groups until the detachment of `closer`'s session, queued after a
+/// wave of `k` due expiries, is admitted; a PUBLISH meets the live
+/// lifecycle before every group when `steady`.
+fn close_behind_an_expiry_wave(k: usize, steady: bool) -> usize {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    let mut waited = 0;
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (publisher, mut publishing) = peer(runtime);
+        runtime
+            .connect(publisher, quiet_connect(b"publisher"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut publishing).0, 0x20);
+        let mut closers = connected_closers(runtime, 1);
+        detached_expiring(runtime, k);
+        queue_expiries(runtime, &clock, k);
+        let (closer, socket) = closers.pop().unwrap();
+        runtime.close(closer, "test_lost").unwrap();
+        drop(socket);
+        let queued = |r: &Runtime<'_>| {
+            r.closing_inputs.iter().any(|input| {
+                matches!(input, Input::DetachSession { connection, .. }
+                    if connection.generation == closer)
+            })
+        };
+        assert!(queued(runtime), "the detachment is not queued");
+        let mut sent = 0u16;
+        for _ in 0..10_000 {
+            if steady {
+                sent += 1;
+                runtime.packet(publisher, 0x32, publish_body(sent)).unwrap();
+            }
+            if group(runtime) && queued(runtime) {
+                waited += 1;
+            }
+            if !queued(runtime) {
+                break;
+            }
+        }
+        assert!(!queued(runtime), "the detachment was never admitted");
+        until(runtime, |r| {
+            r.expiry_inputs.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && !r.owner.session_status().lifecycle_pending
+        });
+    });
+    waited
+}
+
+/// Property: a close queued after a wave of due expiries waits for at
+/// most one expiry, not for the wave (record 0069, parked opens): while
+/// both wait, closes and expiries take turns. It is admitted in the first
+/// drain that offers the ends, whatever K, with full cohorts and under a
+/// barrier raised by a PUBLISH every group.
+#[test]
+fn a_close_queued_after_an_expiry_wave_does_not_wait_for_the_wave() {
+    let full: Vec<usize> = K
+        .iter()
+        .map(|&k| close_behind_an_expiry_wave(k, false))
+        .collect();
+    let barrier: Vec<usize> = K
+        .iter()
+        .map(|&k| close_behind_an_expiry_wave(k, true))
+        .collect();
+    assert_eq!(
+        full,
+        [0, 0, 0, 0],
+        "groups waited with full cohorts, K in {K:?}"
+    );
+    assert_eq!(
+        barrier,
+        [0, 0, 0, 0],
+        "groups waited under the barrier, K in {K:?}"
+    );
+}
+
+/// Property: the drain for a parked open costs a walk of the parked opens
+/// only up to the first eligible one, with no walk of the queued ends
+/// (record 0069, parked opens): 4 096 parked opens beside 4 096 queued
+/// detachments of other sessions, the flags set again after each of the
+/// detachments queued and 4 096 times more. Counted: the parked opens
+/// walked.
+#[test]
+fn the_drain_for_a_parked_open_costs_no_walk_of_the_waves() {
+    const OPENS: u64 = 4_096;
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock, |runtime, _| {
+        runtime.limits = Limits::new(4_096);
+        for n in 0..OPENS {
+            let open = Input::OpenSession {
+                connection: ConnectionGeneration::new(1_000_000 + n),
+                client_id: SharedBytes::copy_from(format!("wave-{n}").as_bytes(), 64).unwrap(),
+                clean_start: false,
+                expiry: SessionExpiry::After(600),
+            };
+            let park = runtime.park(mqttiumd_contract::capacity::CapacityNeed {
+                resource: mqttiumd_contract::capacity::Resource::ResultSlots,
+                amount: 1,
+                wake: mqttiumd_contract::capacity::WakeCondition::ResultDelivered,
+            });
+            runtime.inputs.park_open(n + 1, open, park);
+        }
+        PARKED_WALK.with(|walk| walk.set(0));
+        for n in 0..OPENS {
+            runtime.push_closing(Input::DetachSession {
+                connection: ConnectionKey {
+                    session: SessionId::new(2_000_000 + n),
+                    generation: ConnectionGeneration::new(3_000_000 + n),
+                },
+                opened_by: None,
+                expiry: SessionExpiry::After(600),
+                observed_at: 0,
+            });
+        }
+        for _ in 0..OPENS {
+            runtime.refresh_parked_barrier();
+        }
+        let walked = PARKED_WALK.with(std::cell::Cell::get);
+        assert!(
+            walked <= 2 * OPENS,
+            "{walked} parked opens walked for {} evaluations",
+            2 * OPENS
+        );
+        runtime.retain_closing(|_| false);
+        runtime.inputs.retain(|_| false);
+        runtime.refresh_parked_barrier();
     });
 }

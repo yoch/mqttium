@@ -359,6 +359,9 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     /// The step budget of this thread's last drain: as it started, and as
     /// it ended (`Runtime::drain_inputs`).
+    /// The parked and released opens walked by this thread's evaluations
+    /// of the drain for a parked open (`Runtime::parked_flags`).
+    pub(super) static PARKED_WALK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static DRAIN_BUDGET: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
     /// The places the end of this thread's passes walked to find the
@@ -2005,11 +2008,6 @@ impl Runtime<'_> {
                     detached: timer.detached,
                     now,
                 };
-                let next = &mut self.next_session_request;
-                self.end_order.stamp(&expiry, || {
-                    *next += 1;
-                    *next
-                });
                 self.expiry_inputs.push_back(expiry);
                 timer.queued = true;
                 budget -= 1;
@@ -3207,9 +3205,15 @@ impl Runtime<'_> {
     fn release_parked_opens(&mut self) -> usize {
         let free = self.owner.outbox().free_slots();
         let releases = &self.releases;
-        let released = self
-            .inputs
-            .release_opens(|park| park_released(releases, free, park));
+        let owner = &self.owner;
+        let end_order = &self.end_order;
+        let released = self.inputs.release_opens(
+            |park| park_released(releases, free, park),
+            |input| {
+                lane::OpenTerms::of(input)
+                    .is_some_and(|terms| Self::eligible(owner, end_order, &terms))
+            },
+        );
         self.refresh_parked_barrier();
         released
     }
@@ -3243,14 +3247,19 @@ impl Runtime<'_> {
         let prerequisites: Vec<ConnectionGeneration> =
             self.end_order.borrowed().keys().copied().collect();
         for generation in prerequisites {
-            let key = end_order::EndKey::Close(generation);
-            let Some(from) = self
-                .closing_inputs
-                .iter()
-                .position(|input| end_order::EndKey::of(input) == Some(key))
-            else {
+            // Each moved once while it borrows: the moves cost one walk of
+            // the lane per close intent, not one per pass.
+            if self.end_order.promoted(generation) {
+                continue;
+            }
+            // The close intent itself, not the transport's close.
+            let Some(from) = self.closing_inputs.iter().position(|input| {
+                end_order::ended_session(input).is_some()
+                    && end_order::closing_connection(input) == Some(generation)
+            }) else {
                 continue;
             };
+            self.end_order.mark_promoted(generation);
             let stamp = self.end_order.effective(&self.closing_inputs[from]);
             let to = self
                 .closing_inputs
@@ -3265,140 +3274,170 @@ impl Runtime<'_> {
     /// expiry, or a close, Will end or detachment of a session, the store
     /// operations among the closing inputs; a transport's close with no
     /// store operation is none.
+    #[inline]
     fn end_waits(&self) -> bool {
-        !self.expiry_inputs.is_empty()
-            || self.closing_inputs.iter().any(|input| {
-                matches!(
-                    input,
-                    Input::EndSession { .. }
-                        | Input::EndSessionWill { .. }
-                        | Input::DetachSession { .. }
-                )
-            })
+        !self.expiry_inputs.is_empty() || self.end_order.ends_queued()
     }
 
-    /// The Client Identifier, Clean Start and observation of an open.
-    fn open_fields(input: &Input) -> Option<(&SharedBytes, bool, Option<u64>)> {
-        match input {
-            Input::OpenSession {
-                client_id,
-                clean_start,
-                ..
-            } => Some((client_id, *clean_start, None)),
-            Input::OpenSessionAt {
-                client_id,
-                clean_start,
-                now,
-                ..
+    /// Keeps the closing inputs `keep` accepts, the count of queued ends
+    /// following (tests).
+    #[cfg(test)]
+    fn retain_closing(&mut self, mut keep: impl FnMut(&Input) -> bool) {
+        let end_order = &mut self.end_order;
+        self.closing_inputs.retain(|input| {
+            let kept = keep(input);
+            if !kept {
+                end_order.count(input, false);
             }
-            | Input::OpenSessionWillAt {
-                client_id,
-                clean_start,
-                now,
-                ..
-            } => Some((client_id, *clean_start, Some(*now))),
-            _ => None,
+            kept
+        });
+        if self.parked_state() {
+            self.refresh_parked_barrier();
         }
     }
 
-    /// The released open at the front, offered first, unless it needs an
-    /// empty lifecycle and the lifecycle is live: then no parked open is
-    /// offered first, and the drain empties the lifecycle for it.
+    /// Queues a closing input: its stamp among the closes, its end counted
+    /// (record 0069, parked opens), and the flags of the parked opens set
+    /// again, since a queued close of a waiter's session makes it
+    /// ineligible.
+    fn push_closing(&mut self, input: Input) {
+        let next = &mut self.next_session_request;
+        self.end_order.stamp(&input, || {
+            *next += 1;
+            *next
+        });
+        self.end_order.count(&input, true);
+        self.closing_inputs.push_back(input);
+        if self.parked_state() {
+            self.refresh_parked_barrier();
+        }
+    }
+
+    /// Whether a parked open is eligible (record 0069, parked opens): no
+    /// live flight or fenced end holds its client or its session, and no
+    /// close, Will end or detachment of its session is queued.
+    fn eligible(owner: &Owner, end_order: &end_order::EndOrder, terms: &lane::OpenTerms) -> bool {
+        !owner.client_lifecycle_busy(&terms.client_id)
+            && owner
+                .session_of_client(&terms.client_id)
+                .is_none_or(|session| !end_order.ends_queued_for(session))
+    }
+
+    /// Whether the parked opens hold anything the two flags depend on, or
+    /// either flag is up.
+    #[inline]
+    fn parked_state(&self) -> bool {
+        self.inputs.has_parked_opens()
+            || self.inputs.has_ready_opens()
+            || self.owner.parked_barrier_raised()
+            || self.owner.opens_are_held()
+    }
+
+    /// The oldest released open, offered first, unless it needs an empty
+    /// lifecycle and the lifecycle is live: then no parked open is offered
+    /// first, and the drain empties the lifecycle for it. The released
+    /// opens are eligible (`Self::release_parked_opens`).
     #[cold]
     fn offer_ready_open(&mut self) -> Option<Input> {
         let (input, _) = self.inputs.ready_front()?;
-        let (client, clean_start, now) = Self::open_fields(input)?;
+        let terms = lane::OpenTerms::of(input)?;
         if self.owner.lifecycle_count() > 0
             && self
                 .owner
-                .open_needs_empty_lifecycle(client, clean_start, now)
+                .open_needs_empty_lifecycle(&terms.client_id, terms.clean_start, terms.now)
         {
             return None;
         }
-        self.inputs.pop_front()
+        self.inputs.take_ready_front()
     }
 
     /// Sets the drain for a parked open and the hold of the other opens
-    /// from the parked opens, the ends turn and the lifecycle (ADR 0069,
-    /// parked opens). Called when one of them changes: a park, a release,
-    /// a close, a lifecycle step; never on the path of a step that touches
-    /// none of them.
+    /// (record 0069, parked opens), after an owed ends turn lapses when no
+    /// end waits. Called at each change of what they depend on: a park, a
+    /// release, a close, a queued close, a lifecycle step or answer, a
+    /// fenced end's deadline, a retired session, the end of a pass.
     #[cold]
     fn refresh_parked_barrier(&mut self) {
-        let (drain, hold) = self.parked_open_barrier();
+        if self.inputs.ends_turn() && !self.end_waits() {
+            self.inputs.lapse_ends_turn();
+        }
+        let (drain, hold) = self.parked_flags();
         self.owner.set_parked_barrier(drain);
         self.owner.set_opens_held(hold);
     }
 
-    /// Whether the drain holds, and whether the opens are held: the oldest
-    /// eligible parked open, by the number of its CONNECT, needs an empty
+    /// The two flags as they should be: the oldest eligible parked or
+    /// released open, by the number of its CONNECT, needs an empty
     /// lifecycle; the drain while no ends turn is owed, the hold of the
-    /// other opens while one is. An owed ends turn lapses when no end
-    /// waits. A parked open is eligible when no live flight or fenced end
-    /// holds its client or session and no close or detachment of its
-    /// session waits among the closing inputs.
-    fn parked_open_barrier(&mut self) -> (bool, bool) {
+    /// other opens while one is (a turn counts only while an end waits).
+    /// The parked and released opens are walked in order, merged, and the
+    /// walk stops at the first eligible one: no allocation, no sort.
+    fn parked_flags(&self) -> (bool, bool) {
         if !self.inputs.has_parked_opens() && !self.inputs.has_ready_opens() {
-            self.inputs.set_ends_turn(false);
             return (false, false);
         }
-        if self.inputs.ends_turn() && !self.end_waits() {
-            self.inputs.set_ends_turn(false);
-        }
-        let ends_turn = self.inputs.ends_turn();
-        let queued_ends: Vec<SessionId> = self
-            .closing_inputs
-            .iter()
-            .filter_map(|input| match input {
-                Input::EndSession { connection, .. }
-                | Input::EndSessionWill { connection, .. }
-                | Input::DetachSession { connection, .. } => Some(connection.session),
-                _ => None,
-            })
-            .collect();
-        let mut waiters: Vec<(u64, &Input)> = self
-            .inputs
-            .parked_opens()
-            .map(|(number, input, _)| (number, input))
-            .collect();
-        let ready = self.inputs.ready_opens();
-        if !ready.is_empty() {
-            let mut left = ready.len();
-            for input in self.inputs.iter() {
-                if left == 0 {
-                    break;
-                }
-                if let Some(number) = lane::open_connection(input).and_then(|c| ready.get(&c)) {
-                    waiters.push((*number, input));
-                    left -= 1;
-                }
-            }
-        }
-        waiters.sort_by_key(|(number, _)| *number);
-        for (_, input) in waiters {
-            let Some((client, clean_start, now)) = Self::open_fields(input) else {
+        let ends_turn = self.inputs.ends_turn() && self.end_waits();
+        let mut parked = self.inputs.parked_opens().peekable();
+        let mut ready = self.inputs.ready_opens().peekable();
+        loop {
+            let parked_first = match (parked.peek(), ready.peek()) {
+                (Some((p, _, _)), Some((r, _))) => p < r,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => return (false, false),
+            };
+            #[cfg(test)]
+            PARKED_WALK.with(|walk| walk.set(walk.get() + 1));
+            let terms = if parked_first {
+                let (_, input, _) = parked.next().expect("peeked");
+                lane::OpenTerms::of(input)
+            } else {
+                ready.next().map(|(_, terms)| terms.clone())
+            };
+            let Some(terms) = terms else {
                 continue;
             };
-            if self.owner.client_lifecycle_busy(client)
-                || self
-                    .owner
-                    .session_of_client(client)
-                    .is_some_and(|session| queued_ends.contains(&session))
-            {
+            if !Self::eligible(&self.owner, &self.end_order, &terms) {
                 continue;
             }
-            let needs = self
-                .owner
-                .open_needs_empty_lifecycle(client, clean_start, now);
+            let needs = self.owner.open_needs_empty_lifecycle(
+                &terms.client_id,
+                terms.clean_start,
+                terms.now,
+            );
             return (needs && !ends_turn, needs && ends_turn);
         }
-        (false, false)
     }
+
+    /// The kept flags agree with the parked opens (test builds): the
+    /// oracle of the drain for a parked open, checked after each step.
+    #[cfg(test)]
+    fn check_parked_flags(&self, site: &'static str) {
+        let expected = self.parked_flags();
+        let kept = (
+            self.owner.parked_barrier_raised(),
+            self.owner.opens_are_held(),
+        );
+        assert_eq!(
+            kept, expected,
+            "the flags of the parked opens are stale at {site}: kept {kept:?}, expected {expected:?}"
+        );
+        assert!(
+            self.end_order.counts_agree(self.closing_inputs.iter()),
+            "the count of queued ends disagrees with the closing lane at {site}"
+        );
+    }
+
     /// The ordinary inputs waiting aside whose release came.
     fn inputs_released_aside(&self) -> usize {
         let opens = if self.inputs.has_parked_opens() {
-            self.inputs
-                .parked_opens_released(|park| self.released(park))
+            self.inputs.parked_opens_released(
+                |park| self.released(park),
+                |input| {
+                    lane::OpenTerms::of(input)
+                        .is_some_and(|terms| Self::eligible(&self.owner, &self.end_order, &terms))
+                },
+            )
         } else {
             0
         };
@@ -4227,11 +4266,6 @@ impl Runtime<'_> {
                 if self.expiry_inputs.len() >= crate::writer::SESSIONS {
                     return Err(Failure::plain("expiry_input_budget"));
                 }
-                let next = &mut self.next_session_request;
-                self.end_order.stamp(&input, || {
-                    *next += 1;
-                    *next
-                });
                 self.expiry_inputs.push_back(input);
             }
             return Ok(());
@@ -4262,12 +4296,7 @@ impl Runtime<'_> {
             if self.closing_inputs.len() >= self.limits.closing_inputs {
                 return Err(Failure::plain("closing_input_budget"));
             }
-            let next = &mut self.next_session_request;
-            self.end_order.stamp(&input, || {
-                *next += 1;
-                *next
-            });
-            self.closing_inputs.push_back(input);
+            self.push_closing(input);
             self.session_cardinality_dirty = true;
             return Ok(());
         }
@@ -4449,31 +4478,34 @@ impl Runtime<'_> {
         // an empty lifecycle, unless the ends are owed this cohort (ADR
         // 0069, parked opens).
         if self.inputs.has_ready_opens()
-            && !self.inputs.ends_turn()
+            && !(self.inputs.ends_turn() && self.end_waits())
             && let Some(open) = self.offer_ready_open()
         {
             return Some(open);
         }
-        // Closes and expiries in one arrival order (record 0069, parked
-        // opens): the expiry first when its stamp is the older.
-        let expiry_first = *expiry_budget > 0
+        // Closes and expiries take turns while both wait (record 0069,
+        // parked opens): a close waits for at most one expiry, and an
+        // expiry for at most one close.
+        if *expiry_budget > 0
             && *closing_budget > 0
-            && self
-                .closing_inputs
-                .front()
-                .zip(self.expiry_inputs.front())
-                .is_some_and(|(closing, expiry)| {
-                    self.end_order.effective(expiry) < self.end_order.effective(closing)
-                });
-        if expiry_first {
+            && self.closing_inputs.has_next()
+            && self.expiry_inputs.has_next()
+            && !self.end_order.closing_first()
+        {
             *expiry_budget -= 1;
             return self.expiry_inputs.pop_front();
         }
-        if *closing_budget > 0 {
+        // A close refused in place (an older input of its connection
+        // first) is passed over for the next in the same selection, within
+        // the pass's budget: the next pass tries it again first.
+        while *closing_budget > 0 {
             *closing_budget -= 1;
             let closing = self.pop_closing_input();
             if closing.is_some() {
                 return closing;
+            }
+            if !self.closing_inputs.has_next() {
+                break;
             }
         }
         if *terminal_budget > 0 {
@@ -4484,7 +4516,7 @@ impl Runtime<'_> {
         }
         if *expiry_budget > 0 {
             *expiry_budget -= 1;
-            if !self.expiry_inputs.is_empty() {
+            if self.expiry_inputs.has_next() {
                 return self.expiry_inputs.pop_front();
             }
         }
@@ -5358,7 +5390,7 @@ impl Runtime<'_> {
             self.will_connects.remove(&generation);
             // Its parked open leaves at once (ADR 0069, parked opens): it
             // holds no place and no barrier any more.
-            if self.inputs.has_parked_opens() || self.inputs.has_ready_opens() {
+            if self.parked_state() {
                 self.inputs.forget_open(generation);
                 self.refresh_parked_barrier();
             }
@@ -5956,6 +5988,7 @@ impl Runtime<'_> {
 
     fn pop_closing_input(&mut self) -> Option<Input> {
         let input = self.closing_inputs.pop_front()?;
+        self.end_order.count(&input, false);
         let generation = closing_generation(&input).expect("closing lane classification");
         if self
             .closing_generations
@@ -5967,7 +6000,8 @@ impl Runtime<'_> {
             // Refused by the older input or the release: a release of that
             // input, its removal or the release's answer lets the close be
             // tried again.
-            self.closing_inputs.refuse_back(input);
+            self.end_order.count(&input, true);
+            self.closing_inputs.refuse_in_place(input);
             None
         }
     }
@@ -5994,6 +6028,11 @@ impl Runtime<'_> {
         self.forget_expiry(retired);
         self.expiry_inputs
             .retain(|i| !matches!(i, Input::ExpireSession {guard,..} if guard.session == retired));
+        // A retired session may have been an end the ends turn waited for,
+        // or what held a parked open (record 0069, parked opens).
+        if self.parked_state() {
+            self.refresh_parked_barrier();
+        }
         self.session_cardinality_dirty = true;
         self.sessions.retain(|_, cached| cached.id != retired);
         self.session_ids.remove(&retired);
@@ -6186,7 +6225,13 @@ impl Runtime<'_> {
                     .saturating_add(back)
                     .min(self.limits.drain_steps);
             }
+            // The ends refused in place in the last pass are tried again
+            // first, in their order (record 0069, parked opens).
+            self.closing_inputs.new_pass();
+            self.expiry_inputs.new_pass();
             while steps_taken < step_budget {
+                #[cfg(test)]
+                self.check_parked_flags("step");
                 steps_taken += 1;
                 // The input is popped once, straight into the slot the core
                 // steps in place: every check below borrows it there.
@@ -6484,6 +6529,7 @@ impl Runtime<'_> {
                 // A lifecycle answer, committed or refused: an open parked
                 // for the lifecycle may go once it is applied.
                 let mut lifecycle_answered = false;
+                let mut lifecycle_deadline = false;
                 // An end stepped, and the live operations before its step:
                 // its admission clears an ends turn (ADR 0069, parked opens).
                 let mut end_before: Option<usize> = None;
@@ -6786,6 +6832,13 @@ impl Runtime<'_> {
                     Input::ConnectionSettings { .. }
                     | Input::Deadline { .. }
                     | Input::MessagesExpired { .. } => {
+                        // A lifecycle deadline may resolve a flight or
+                        // drop a fenced end (record 0069, parked opens).
+                        lifecycle_deadline = matches!(
+                            &*input,
+                            Input::Deadline { token, .. }
+                                if self.owner.lifecycle_deadline_is_live(*token)
+                        );
                         may_change_timers = has_timers;
                         if has_outgoing_bindings {
                             outgoing_binding_prune = OutgoingPrune::Full;
@@ -7270,22 +7323,25 @@ impl Runtime<'_> {
                     if may_change_bindings {
                         self.bindings_dirty = true;
                         // The ends turn and the drain for a parked open
-                        // follow the lifecycle steps (ADR 0069, parked
+                        // follow the lifecycle steps (record 0069, parked
                         // opens): a parked open admitted while an end
                         // waits owes the ends the next cohort; an end
-                        // admitted clears it.
+                        // admitted under the turn serves it, and the turn
+                        // is settled at the end of the pass.
                         if parked_open_step
                             && opening.is_some_and(|c| {
                                 self.owner.lifecycle_op_for_connection(c).is_some()
                             })
                             && self.end_waits()
                         {
-                            self.inputs.set_ends_turn(true);
+                            self.inputs.owe_ends_turn();
                         }
                         if end_before.is_some_and(|before| self.owner.lifecycle_count() > before) {
-                            self.inputs.set_ends_turn(false);
+                            self.inputs.end_admitted();
                         }
-                        self.refresh_parked_barrier();
+                        if self.parked_state() {
+                            self.refresh_parked_barrier();
+                        }
                     }
                     match outgoing_binding_prune {
                         OutgoingPrune::None => {}
@@ -7388,8 +7444,15 @@ impl Runtime<'_> {
                 // park then sees this step). The step it takes is counted
                 // once, below, with the growth of the lane in this step,
                 // under the bound of the drain.
-                if applied && lifecycle_answered && self.inputs.has_parked_opens() {
-                    self.release_parked_opens();
+                if applied && lifecycle_deadline && self.parked_state() {
+                    self.refresh_parked_barrier();
+                }
+                if applied && lifecycle_answered {
+                    if self.inputs.has_parked_opens() {
+                        self.release_parked_opens();
+                    } else if self.parked_state() {
+                        self.refresh_parked_barrier();
+                    }
                 }
                 // Only a transition the owner applied moves the Wills on.
                 if will_progress && applied && !absorbed {
@@ -7429,6 +7492,12 @@ impl Runtime<'_> {
                 #[cfg(test)]
                 self.trace_state_after_selection();
             }
+            // The ends turn is settled once the pass gave the ends their
+            // cohort (record 0069, parked opens).
+            self.inputs.pass_ended();
+            if self.parked_state() {
+                self.refresh_parked_barrier();
+            }
             if self.timers_dirty {
                 self.timers_dirty = false;
                 self.timers
@@ -7436,6 +7505,8 @@ impl Runtime<'_> {
             }
             self.dispatch()?;
             self.drain_pending_work();
+            #[cfg(test)]
+            self.check_parked_flags("pass");
             if !direct_writer || self.progress == progress_before_pass {
                 break;
             }
@@ -7467,11 +7538,10 @@ impl Runtime<'_> {
         DRAIN_BUDGET.with(|budget| budget.set((first_budget, step_budget)));
         let queued_ends = self.closing_inputs.len() + self.expiry_inputs.len();
         if self.end_order.needs_prune(queued_ends) {
-            let keys: BTreeSet<end_order::EndKey> = self
+            let keys: BTreeSet<ConnectionGeneration> = self
                 .closing_inputs
                 .iter()
-                .chain(self.expiry_inputs.iter())
-                .filter_map(end_order::EndKey::of)
+                .filter_map(end_order::closing_connection)
                 .collect();
             self.end_order.prune(|key| keys.contains(key));
         }
@@ -7483,6 +7553,7 @@ impl Runtime<'_> {
         }
         if self.closing_inputs.is_empty() {
             self.closing_inputs.clear();
+            self.end_order.cleared();
         }
         if self.deferred_inputs.is_empty() {
             self.deferred_inputs.clear();
@@ -8058,8 +8129,11 @@ impl Runtime<'_> {
                 }
                 self.terminal_inputs.refuse_back(other);
             }
-            other if Self::closing_input(&other) => self.closing_inputs.refuse_back(other),
-            other @ Input::ExpireSession { .. } => self.expiry_inputs.refuse_back(other),
+            other if Self::closing_input(&other) => {
+                self.end_order.count(&other, true);
+                self.closing_inputs.refuse_in_place(other);
+            }
+            other @ Input::ExpireSession { .. } => self.expiry_inputs.refuse_in_place(other),
             other if self.maintenance_input(&other) => self.control_inputs.refuse_back(other),
             // The acknowledgement waits at the head of its lane, and those
             // behind it wait for it: PUBRECs keep their reception order.
@@ -9514,6 +9588,11 @@ impl Runtime<'_> {
                 retry_at: self.clock_now(),
             },
         );
+        // A released open taken back to a pending CONNECT is no waiter any
+        // more (record 0069, parked opens).
+        if self.parked_state() {
+            self.refresh_parked_barrier();
+        }
         Ok(())
     }
     /// When the barrier pump has work for the pending CONNECT of
