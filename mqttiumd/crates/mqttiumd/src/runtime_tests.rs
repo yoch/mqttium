@@ -11337,6 +11337,8 @@ fn only_the_pubrel_of_another_exchange_goes_ahead_of_a_waiting_publication() {
             panic!("QoS 2 PUBLISH")
         };
         let peer = runtime.peers.get_mut(&generation).unwrap();
+        // The packets below are MQTT 3.1.1 ones, as the connection's.
+        peer.version = Some(codec::Version::V311);
         peer.cold_mut().deferred_publish = Some(DeferredPublish {
             packet: waiting,
             ingress_order: 9,
