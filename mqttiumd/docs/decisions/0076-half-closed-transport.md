@@ -1,7 +1,7 @@
 # 0076 — A transport whose peer ended its input stays open for output until the core closes it
 
 Status: **Accepted** (13 December 2026, by the project owner; proposed
-8 December 2026). Amends the first rule of
+8 December 2026); point 5 amended 13 December 2026, by the project owner. Amends the first rule of
 [ADR 0058](0058-client-disconnect-reasons-and-tls-close-notify.md), section
 "close_notify on an orderly TLS close". Applies to `mqttiumd` (`net.rs`:
 `Incoming::InputEnded`, `Parser::end`, `ConnCore::ended_input_turn`,
@@ -99,6 +99,12 @@ The end of the peer's input is no end of the transport.
    `tls_write_io`), nor the fallback that ends it changes them.
    `connection_closed` records the latched code; a finite session expiry
    runs from the latched clock.
+   *Amendment.* A failure of the transport or the end of the peer's input follows every complete packet
+   the transport queued before it: what waits behind a publication, the held packet, its lane; no later
+   bytes. Deciding a close on such an end with no facts latched, the core reads that prefix once, in order,
+   with the ordinary decoder and the checks that need no owner or store state, admitting none of it: the
+   first protocol error it meets decides, as a loss; else the first valid DISCONNECT decides, with its own
+   facts. No wait, timer or second close decision is added.
 6. **The flush, by a per-transport watermark.** Every frame admitted to a
    transport's output lane, of the coordinator or of a delivery shard,
    whether it asks for a receipt or not (`WriteReport::None`), has a
