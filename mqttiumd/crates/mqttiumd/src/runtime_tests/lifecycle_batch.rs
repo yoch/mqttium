@@ -469,6 +469,7 @@ fn a_will_read_again_behind_a_retained_qos0_command_keeps_the_throttle() {
             thread::sleep(Duration::from_millis(1));
         }
         drop(frozen);
+        runtime.writer.threaded_mut().sender = original.clone();
         assert!(
             runtime.owner.will_discovery_owed(),
             "the Will is no longer owed: the set-up did not hold it behind the retained command"
