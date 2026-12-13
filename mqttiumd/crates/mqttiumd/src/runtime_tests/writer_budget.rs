@@ -295,7 +295,11 @@ fn the_excess_waits_before_the_core_at_the_budget_and_one_goes_per_answer_dispos
             collect(&mut held_persists);
         }
         assert_eq!(
-            (runtime.inflight.len(), persists(runtime), held_persists.len()),
+            (
+                runtime.inflight.len(),
+                persists(runtime),
+                held_persists.len()
+            ),
             (1, 0, 1),
             "at equality the core emitted another request; {}",
             runtime.rest_report()
@@ -329,7 +333,11 @@ fn the_excess_waits_before_the_core_at_the_budget_and_one_goes_per_answer_dispos
             runtime.dispatch().unwrap();
             collect(&mut held_persists);
             assert_eq!(
-                (runtime.inflight.len(), persists(runtime), held_persists.len()),
+                (
+                    runtime.inflight.len(),
+                    persists(runtime),
+                    held_persists.len()
+                ),
                 (0, 0, 0),
                 "a request was emitted while the answer was queued; {}",
                 runtime.rest_report()
