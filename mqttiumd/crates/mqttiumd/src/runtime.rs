@@ -11705,6 +11705,11 @@ impl Runtime<'_> {
         let Some(deferred) = peer.deferred_publish() else {
             return Ok(());
         };
+        // Once the connection's close is decided nothing of it is admitted:
+        // the decision came first.
+        if peer.closing().is_some() {
+            return Ok(());
+        }
         let InboundPacket::Publish {
             packet_id: Some(id),
             qos,
