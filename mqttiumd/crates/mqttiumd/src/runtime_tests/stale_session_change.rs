@@ -78,7 +78,11 @@ fn a_session_change_survives_a_closing_flush_that_drains_a_later_one() {
         runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
         let deadline = Instant::now() + PATIENCE;
         while claim.is_none() {
-            assert!(Instant::now() < deadline, "no claim; {}", runtime.rest_report());
+            assert!(
+                Instant::now() < deadline,
+                "no claim; {}",
+                runtime.rest_report()
+            );
             runtime.writer_results().unwrap();
             runtime.connections().unwrap();
             runtime.drain_inputs().unwrap();
@@ -137,7 +141,11 @@ fn a_session_change_survives_a_closing_flush_that_drains_a_later_one() {
             runtime.drain_inputs().unwrap();
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(runtime.owner.lifecycle_count(), 2, "the opens are not batched");
+        assert_eq!(
+            runtime.owner.lifecycle_count(),
+            2,
+            "the opens are not batched"
+        );
         let a_operation = runtime
             .owner
             .lifecycle_op_for_connection(a)
@@ -219,7 +227,10 @@ fn a_session_change_survives_a_closing_flush_that_drains_a_later_one() {
             "A's change was ignored as stale: {order:?}"
         );
         assert!(
-            runtime.peers.get(&a).is_some_and(|peer| peer.session.is_some())
+            runtime
+                .peers
+                .get(&a)
+                .is_some_and(|peer| peer.session.is_some())
                 && runtime.sessions.contains_key(b"stale-a".as_slice()),
             "A's committed session is not installed on its connection: {order:?}; {}",
             runtime.rest_report()

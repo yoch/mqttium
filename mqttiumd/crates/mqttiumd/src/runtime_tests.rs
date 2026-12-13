@@ -11489,8 +11489,6 @@ mod immediate_reply;
 mod inflight_release;
 #[path = "runtime_tests/inline_notifications.rs"]
 mod inline_notifications;
-#[path = "runtime_tests/stale_session_change.rs"]
-mod stale_session_change;
 #[path = "runtime_tests/input_end_flush.rs"]
 mod input_end_flush;
 #[path = "runtime_tests/lifecycle_batch.rs"]
@@ -11550,6 +11548,8 @@ mod sharded_lease;
 mod sharded_retained;
 #[path = "runtime_tests/space_wake.rs"]
 mod space_wake;
+#[path = "runtime_tests/stale_session_change.rs"]
+mod stale_session_change;
 #[path = "runtime_tests/startup_stop.rs"]
 mod startup_stop;
 #[path = "runtime_tests/stop_wake.rs"]
