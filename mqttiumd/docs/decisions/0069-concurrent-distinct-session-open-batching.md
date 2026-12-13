@@ -1,6 +1,6 @@
 # 0069 — Concurrent distinct-client session open batching
 
-Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
+Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities; amended on 13 December 2026, by the project owner, by its parked opens in section 3). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
 
 ## Context
 
@@ -160,6 +160,53 @@ opening throughput was capped at one client per `fsync` round-trip.
      of an open whose transport closed joins without admission: the open
      counts as an operation that may leave a fenced end from its admission.
 
+   - **Parked opens (amendment of 13 December 2026, by the project owner).**
+     The rule above bounds the groups of disjoint operations but not the wait of
+     an open the core refuses for capacity: measured, an exclusive open
+     during a wave of due expiries waited for the whole wave, a resume
+     while a CONNECT waited for its pending Will waited one group per
+     expiry, and a resume under steady publications nearly the whole wave.
+     - **Parked opens.** An open refused for capacity parks by its
+       `CONNECT`'s global stamp; releases re-check in the same drain after
+       lifecycle answers, and a closed transport's waiter is removed at
+       once. A waiter is **eligible** with no live flight, fenced end, or
+       queued close/detachment of its session ahead of it; ineligible
+       waiters hold no place, block no younger waiter, and raise no barrier,
+       and no younger same-client op starts a conflicting flight.
+     - **Priority, drain, and ends turn.** After lifecycle answers, deferred
+       route retries, and any startable Will read for a waiting `CONNECT`,
+       eligible parked opens run in `CONNECT` order before ends and fresh
+       opens, admitting compatible ones up to the first needing an empty
+       lifecycle (exclusive, or fresh at session capacity). While the oldest
+       eligible waiter needs an empty lifecycle and no ends turn is owed,
+       the drain barrier holds until empty (dropping on close). An actual
+       parked-open admission before eligible ends owes ends the next cohort
+       (up to 12, or 1 under an external barrier; the 4 open places apply
+       only with no external barrier and no older empty-lifecycle waiter
+       bypassed), cleared on actual end admission; an owed ends turn also
+       lapses as soon as no eligible end waits (an end can leave its queue
+       without being admitted: a cancelled expiry). Closes and expiries
+       share one arrival-stamp order, a queued prerequisite borrowing its
+       oldest waiting `CONNECT`'s stamp (causal order preserved; dropped on
+       cancellation).
+     - **Bounds.** A round is a finite cohort drained with no replenishment
+       ahead of its waiter. Under normal service an oldest eligible waiter
+       takes **0** rounds if its predecessor's round empties the lifecycle,
+       plus at most **1** residual drain and **1** owed ends round (older
+       empty-lifecycle waiters add both; compatible runs batch). No round or
+       wall-clock bound holds under unresolved/failing store outcomes,
+       unavailable prerequisites or capacity, or an active `SUBSCRIBE`,
+       `UNSUBSCRIBE`, or pending Will.
+     - **Where the waits occur** (established on the code this section
+       amends). A successor of a finite detachment or an end of its own
+       session is held by the runtime's gate (`Runtime::takeover_blocked_by`,
+       its Will check not sent) until that operation is in the lifecycle
+       order, and is never stepped before it. An open refused for capacity
+       waits among the parked opens of the ordinary lane, never as a pending
+       `CONNECT`. A deferred route admission is retried when the lifecycle
+       can be empty, not after every lifecycle answer: the answers, then the
+       release re-check and the deferred retries, as the model orders them.
+
 ## Verification
 
 - Formal model: [`../../models/session-open-batch/MSessionOpenBatch.tla`](../../models/session-open-batch/MSessionOpenBatch.tla)
@@ -179,6 +226,13 @@ opening throughput was capped at one client per `fsync` round-trip.
   implements it. Runtime replay of the Will case:
   `a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends`
   in `mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
+- Formal model of the parked opens (section 3): [`../../models/lifecycle-batch/MParkedOpen.tla`](../../models/lifecycle-batch/MParkedOpen.tla)
+  (status specification): the present rounds as counterexamples, the
+  amended rule bounded and live, each sentence of the text with the
+  configuration that supports it in the model's README. Runtime tests of
+  the parked opens in `mqttiumd/src/runtime_tests/parked_open_fairness.rs` (one
+  table per set-up, K competing operations) and the lane's tests in
+  `mqttiumd/src/runtime/lane.rs`.
 - Deterministic core replay test:
   `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives`
   in `mqttiumd-core/src/owner/sessions.rs`.

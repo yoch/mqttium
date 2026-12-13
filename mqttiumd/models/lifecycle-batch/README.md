@@ -202,8 +202,9 @@ operation of its own session. Typical case: a client loses its transport,
 reconnects, and its open collides with its own detachment, so the open is
 handed back and parked aside. The question is how many admission rounds
 pass before the open is admitted, under the present runtime and under the
-rule of record 0069 section 3 as amended ("Parked opens"; not yet
-implemented in the runtime). It has its own sidecar, `MParkedOpen.json`,
+rule of record 0069 section 3 as amended ("Parked opens"; implemented in
+the runtime since; the model's comments marked "amended rule, not
+implemented" date from before). It has its own sidecar, `MParkedOpen.json`,
 with status `specification`. `MLifecycleBatch` and its configurations are
 unchanged.
 
@@ -294,8 +295,13 @@ gives the meaning of each. The present runtime is every toggle `FALSE`.
 - The present-behaviour configurations are not replays of the runtime. Their
   traces were compared by hand with the measured sequences of the
   deterministic test of parked-open fairness
-  (`runtime_tests/parked_open_fairness.rs`, not on the integration branch
-  when this was written). See the table.
+  (`runtime_tests/parked_open_fairness.rs`, before the runtime's successor
+  gate and the rule). See the table. On the runtime with that gate, a
+  successor of its own finite detachment or end never parks behind that
+  flight (it waits as a pending CONNECT); the tests now measure an
+  exclusive open during a wave, a resume under a deferred PUBLISH or a
+  pending Will, arrivals and a detachment from Never to Never, before and
+  after the rule.
 
 ### Configurations
 

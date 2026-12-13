@@ -352,7 +352,7 @@
     {
       "decision": "0069",
       "path": "docs/decisions/0069-concurrent-distinct-session-open-batching.md",
-      "sha256": "6240336136014606466c184078b6c84f0a43b042693cfbcb0db932d741451a1b"
+      "sha256": "aa3be768dd6efe5d1c57a626dd9582500cfcb76c2d8158c97d23bfa78031fcb2"
     },
     {
       "decision": "0070",
