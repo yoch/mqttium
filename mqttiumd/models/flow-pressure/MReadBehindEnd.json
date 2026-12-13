@@ -1,0 +1,135 @@
+{
+  "module": "MReadBehindEnd.tla",
+  "status": "refinement",
+  "summary": "What may end an MQTT connection while a publication waits for a slot of the receive window (records 0060 and 0076 point 5 with its amendment): a DISCONNECT, packets that do not decode, a second CONNECT, a publication beyond what the window can become, the end of the peer's input and a failure of the transport after any prefix of the stream (Runtime::judge_prefix, Runtime::blocking_decision, Runtime::take_up_decoded_prefix, Peer::overtakes_deferred, Runtime::cold_peer_prelude, Runtime::retry_deferred_publish in runtime.rs). One plain connection of the default single-owner runtime. code-held and code-deadline reproduce two defects of the code at 606d9ce6 whose repair is in progress.",
+  "issues": [
+    672
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_3_1_1_disconnect_behind_a_waiting_publication_and_a_fin_discards_the_will"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_pubrel_read_after_the_disconnect_does_not_overtake_it"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_pubrel_read_after_the_disconnect_by_a_waiting_connection_does_not_overtake_it"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_pubrel_read_after_a_malformed_packet_is_not_applied_ahead_of_it"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_pubrel_read_after_a_malformed_packet_by_a_waiting_connection_is_not_applied_ahead_of_it"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "one_pending_release_excuses_one_publication_over_the_window"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_pubrel_blocked_by_a_malformed_packet_ends_the_open_connection_now"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_full_lookahead_ends_on_the_first_protocol_error_it_holds"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_pubrel_does_not_overtake_a_publication_beyond_the_receive_maximum"
+    }
+  ],
+  "not_replayed": "code-held (a DISCONNECT held behind a full lookahead) and code-deadline (a DISCONNECT kept behind a waiting MQTT 5 publication when its wire progress deadline fires) have no test yet: they are defects of the code at 606d9ce6 and their witnesses come with the repair. reach-excused and reach-refused (the MQTT 5 non-equivalence) have no test of their own. a_full_lookahead_ends_on_the_first_protocol_error_it_holds stages the packets kept behind through Peer::keep_behind.",
+  "configs": [
+    {
+      "config": "MReadBehindEnd-safety.cfg",
+      "expect": "pass",
+      "invariants": [
+        "CloseFactsFirst",
+        "NoPassDeciding",
+        "NothingAfterDecision"
+      ]
+    },
+    {
+      "config": "MReadBehindEnd-progress.cfg",
+      "expect": "pass",
+      "property": "Terminates"
+    },
+    {
+      "config": "MReadBehindEnd-code-held.cfg",
+      "expect": "violation",
+      "invariant": "CloseFactsFirst"
+    },
+    {
+      "config": "MReadBehindEnd-code-deadline.cfg",
+      "expect": "violation",
+      "invariant": "CloseFactsFirst"
+    },
+    {
+      "config": "MReadBehindEnd-mut-noscan.cfg",
+      "expect": "violation",
+      "invariant": "CloseFactsFirst"
+    },
+    {
+      "config": "MReadBehindEnd-mut-pass.cfg",
+      "expect": "violation",
+      "invariant": "CloseFactsFirst"
+    },
+    {
+      "config": "MReadBehindEnd-mut-pass-applied.cfg",
+      "expect": "violation",
+      "invariant": "NoPassDeciding"
+    },
+    {
+      "config": "MReadBehindEnd-mut-anyrelease.cfg",
+      "expect": "violation",
+      "invariant": "CloseFactsFirst"
+    },
+    {
+      "config": "MReadBehindEnd-mut-blockonly.cfg",
+      "expect": "liveness",
+      "property": "Terminates"
+    },
+    {
+      "config": "MReadBehindEnd-mut-boundfirst.cfg",
+      "expect": "violation",
+      "invariant": "CloseFactsFirst"
+    },
+    {
+      "config": "MReadBehindEnd-mut-admit.cfg",
+      "expect": "violation",
+      "invariant": "NothingAfterDecision"
+    },
+    {
+      "config": "MReadBehindEnd-reach-scan-disconnect.cfg",
+      "expect": "violation",
+      "invariant": "NoScanDisconnect"
+    },
+    {
+      "config": "MReadBehindEnd-reach-blocked-pubrel.cfg",
+      "expect": "violation",
+      "invariant": "NoBlockedPubrel"
+    },
+    {
+      "config": "MReadBehindEnd-reach-excused.cfg",
+      "expect": "violation",
+      "invariant": "NoExcusedByApplied"
+    },
+    {
+      "config": "MReadBehindEnd-reach-refused.cfg",
+      "expect": "violation",
+      "invariant": "NoRefusedInScan"
+    }
+  ]
+}
