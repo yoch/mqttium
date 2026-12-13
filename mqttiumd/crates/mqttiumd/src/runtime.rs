@@ -8742,11 +8742,6 @@ impl Runtime<'_> {
     fn will_discovery_startable(&self) -> bool {
         self.owner.will_discovery_startable()
     }
-    /// Whether a CONNECT waits for its own Will, still stored: the store
-    /// refuses its open until the Will is published, which needs a read of
-    /// the Will inventory, which needs an empty lifecycle. The drain
-    /// barrier is raised meanwhile (ADR 0069): a continuous lifecycle
-    /// would otherwise hold the CONNECT until its deadline.
     /// Whether the read of the Will inventory is asked for without the
     /// discovery's throttle: a CONNECT waits for its Will and a lifecycle
     /// answer was applied since the last read was asked. A read whose page
@@ -8756,6 +8751,11 @@ impl Runtime<'_> {
     fn will_read_prompt(&self) -> bool {
         self.lifecycle_answered_since_scan && self.will_connect_waits()
     }
+    /// Whether a CONNECT waits for its own Will, still stored: the store
+    /// refuses its open until the Will is published, which needs a read of
+    /// the Will inventory, which needs an empty lifecycle. The drain
+    /// barrier is raised meanwhile (ADR 0069): a continuous lifecycle
+    /// would otherwise hold the CONNECT until its deadline.
     fn will_connect_waits(&self) -> bool {
         #[cfg(test)]
         assert!(
@@ -8782,6 +8782,10 @@ impl Runtime<'_> {
                 .chain(self.inputs.all())
                 .any(|input| matches!(input, Input::DiscoverWills))
         {
+            // The read asked here answers the lifecycle answer that asked
+            // for it: the next one without the throttle waits for another
+            // answer (`will_read_prompt`).
+            self.lifecycle_answered_since_scan = false;
             self.control_inputs.push_back(Input::DiscoverWills);
         }
     }
