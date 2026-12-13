@@ -23,6 +23,11 @@ enum End {
     /// own before the rest of the burst arrives: the rest is read by the
     /// visit of a connection that already waits (the other reading loop).
     FinAfterWaiting,
+    /// No end: the client keeps its connection open.
+    Open,
+    /// No end, and the progress of the pending PUBACK is published once
+    /// the burst is queued: the burst is read the ordinary way.
+    OpenWithProgress,
 }
 
 /// A connected MQTT 5 session subscribed to the Will topic at QoS 0.
@@ -82,6 +87,7 @@ fn close_code(directory: &Path, generation: ConnectionGeneration) -> Option<Stri
 fn end_stream(client: TcpStream, end: End) {
     match end {
         End::Fin | End::FinAfterWaiting => client.shutdown(Shutdown::Write).unwrap(),
+        End::Open | End::OpenWithProgress => unreachable!("no end"),
         End::Reset | End::ResetUnread => {
             let socket = socket2::Socket::from(client);
             socket.set_linger(Some(Duration::ZERO)).unwrap();
@@ -138,7 +144,7 @@ fn burst_then_end(
     burst: &[u8],
     last: u8,
     end: End,
-) {
+) -> Option<TcpStream> {
     client.write_all(burst).unwrap();
     let deadline = Instant::now() + PATIENCE;
     while runtime.peers[&generation].io.queued_for_core().0.last() != Some(&last) {
@@ -164,6 +170,12 @@ fn burst_then_end(
             runtime.connections().unwrap();
         }
     }
+    if matches!(end, End::Open | End::OpenWithProgress) {
+        if matches!(end, End::OpenWithProgress) {
+            runtime.peers[&generation].io.pause_wire_progress(false);
+        }
+        return Some(client);
+    }
     end_stream(client, end);
     let io = &runtime.peers[&generation].io;
     while !io.queued_for_core().2 {
@@ -180,6 +192,7 @@ fn burst_then_end(
             "set-up: the last packet was lost with the end"
         );
     }
+    None
 }
 
 /// The client's state before its burst.
@@ -315,7 +328,7 @@ fn burst_after(
     };
     burst.extend_from_slice(between);
     burst.extend_from_slice(last);
-    burst_then_end(runtime, source, client, &burst, last[0], end);
+    let _open = burst_then_end(runtime, source, client, &burst, last[0], end);
     until(runtime, |r| !r.peers.contains_key(&source));
     let will = frame_within(runtime, &mut watcher, Duration::from_secs(1));
     Outcome {
@@ -727,4 +740,104 @@ fn an_unsubscribe_in_the_closing_prefix_is_not_applied_and_the_subscription_rema
         assert_eq!(first & 0xf0, 0x30, "{first:02x} {body:02x?}");
         assert_eq!(&body[..3], &[0, 1, b'x']);
     });
+}
+
+/// MQTT 5 PUBREL of identifier 1.
+const PUBREL_ONE: &[u8] = &[0x62, 2, 0, 1];
+
+/// A PUBREL that cannot pass a packet kept behind the waiting publication
+/// because that packet ends the connection makes it end now: a malformed
+/// packet, then a valid PUBREL, the connection left open with no Keep
+/// Alive. Without it nothing could free the window and the connection
+/// would wait without end.
+#[test]
+fn a_pubrel_blocked_by_a_malformed_packet_ends_the_open_connection_now() {
+    with_runtime(128, |runtime, directory| {
+        let mut outcome = burst_after(
+            runtime,
+            directory,
+            Setup::Legacy,
+            MALFORMED_PINGREQ,
+            &[0x62, 2, 0, 1],
+            End::Open,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("packet_refused"));
+        assert!(
+            runtime
+                .owner
+                .exchange(outcome.session, InboundPacketId::new(1).unwrap())
+                .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel),
+            "the PUBREL was applied"
+        );
+        let will = outcome
+            .will
+            .or_else(|| frame_within(runtime, &mut outcome.watcher, PATIENCE));
+        assert!(will.is_some(), "the Will was not published");
+    });
+}
+
+/// A publication kept behind the waiting one that already exceeds what
+/// the MQTT 5 window can become (one release pending, publications 9 and
+/// 10) ends the connection before a PUBREL read after it can free a slot.
+#[test]
+fn a_pubrel_does_not_overtake_a_publication_beyond_the_receive_maximum() {
+    with_runtime(128, |runtime, directory| {
+        let outcome = burst_after(
+            runtime,
+            directory,
+            Setup::PendingTerminal,
+            &wire_publish(1, 10, true),
+            PUBREL_ONE,
+            End::Fin,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("receive_maximum"));
+        assert!(
+            runtime
+                .owner
+                .exchange(outcome.session, InboundPacketId::new(1).unwrap())
+                .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel),
+            "the PUBREL overtook the violation"
+        );
+    });
+}
+
+/// The close code of the same burst read the ordinary way (the PUBACK's
+/// progress published, no end) and by the closing scan (a FIN while that
+/// progress is pending).
+fn both_readings(between: &[u8]) -> (Option<String>, Option<String>) {
+    let mut codes = Vec::new();
+    for end in [End::OpenWithProgress, End::Fin] {
+        with_runtime(128, |runtime, directory| {
+            let outcome = burst_after(
+                runtime,
+                directory,
+                Setup::PendingTerminal,
+                between,
+                DISCONNECT_5,
+                end,
+            );
+            codes.push(outcome.code);
+        });
+    }
+    let scan = codes.pop().unwrap();
+    (codes.pop().unwrap(), scan)
+}
+
+/// The one release (PUBACK 8) admits publication 9 in place of 8: a fresh
+/// publication reusing identifier 8 then needs a slot of its own, and
+/// exceeds the window. The ordinary reading and the closing scan agree.
+#[test]
+fn a_reused_identifier_after_the_release_it_left_agrees_in_both_readings() {
+    let (ordinary, scan) = both_readings(&wire_publish(1, 8, true));
+    assert_eq!(ordinary.as_deref(), Some("receive_maximum"));
+    assert_eq!(scan, ordinary, "the closing scan departs from the window");
+}
+
+/// A publication repeating the identifier 9 of the waiting one takes no
+/// slot more once 9 is admitted. The ordinary reading and the closing
+/// scan agree.
+#[test]
+fn a_repeated_identifier_agrees_in_both_readings() {
+    let (ordinary, scan) = both_readings(&wire_publish(1, 9, true));
+    assert_eq!(scan, ordinary, "the closing scan departs from the window");
 }
