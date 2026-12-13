@@ -336,11 +336,7 @@ fn log_test_controls(store: &mut StoreBackend, hooks: &Hooks) {
 /// and once the count of files beside the database the open kept although
 /// they look like images an earlier binary left (an operator's backup can
 /// have that name): theirs to remove.
-fn report_log_stall(
-    store: &mut mqttiumd_store_volatile::LogStore,
-    events: &Events,
-    now: Instant,
-) {
+fn report_log_stall(store: &mut mqttiumd_store_volatile::LogStore, events: &Events, now: Instant) {
     if store.take_stall_notice() {
         let _ = events.emit(
             "log_store_stalled",
@@ -8024,7 +8020,11 @@ mod tests {
         let rows = journal_rows(&journal);
         let count = |kind: &str| rows.iter().filter(|row| row["kind"] == kind).count();
         assert!(count("log_checkpoint_failed") >= 1, "the failure reported");
-        assert_eq!(count("log_checkpoint_saved"), 1, "the recovery reported once");
+        assert_eq!(
+            count("log_checkpoint_saved"),
+            1,
+            "the recovery reported once"
+        );
         assert_eq!(
             rows.iter()
                 .find(|row| row["kind"] == "log_checkpoint_saved")
@@ -8055,7 +8055,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut n = 0u8;
         loop {
-            assert!(Instant::now() < deadline, "a write refused behind a failed image");
+            assert!(
+                Instant::now() < deadline,
+                "a write refused behind a failed image"
+            );
             n = n.wrapping_add(1);
             let refused = store
                 .admin(mqttiumd_store_api::AdminCommand::CreateSession {
@@ -8093,7 +8096,11 @@ mod tests {
                 .collect()
         };
         assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
-        assert_eq!(refusals(&journal_rows(&journal)), [0], "the entry is reported");
+        assert_eq!(
+            refusals(&journal_rows(&journal)),
+            [0],
+            "the entry is reported"
+        );
         // The entry's report set the next one 30 s later.
         let first = store.snapshot_due().expect("a deadline while refusing");
         for k in 1..=10u64 {
