@@ -6457,97 +6457,18 @@ impl Runtime<'_> {
                     self.push_deferred_back(input);
                     continue;
                 }
-                match input {
-                    Input::ObservedPuback {
-                        connection,
-                        packet_id,
-                        reason,
-                        target,
-                    } => {
-                        let (conn, pi, rsn) = (*connection, *packet_id, *reason);
-                        if !(sealed || self.admit_generation(conn.generation)?) {
-                            self.journal_puback_ignored(
-                                conn,
-                                pi,
-                                rsn,
-                                *target,
-                                "connection_closed",
-                            )?;
-                            self.closing_inputs.forget_refusals();
-                            continue;
-                        }
-                        #[cfg(feature = "test-hooks")]
-                        if MUTANT_REBIND_OBSERVED_PUBACK {
-                            *target = self.owner.puback_target(conn, pi);
-                        }
-                        if target.is_none() {
-                            self.journal_puback_ignored(
-                                conn,
-                                pi,
-                                rsn,
-                                None,
-                                "no_current_matching_occurrence",
-                            )?;
-                        }
-                    }
-                    Input::Packet {
-                        packet: InboundPacket::Puback { .. } | InboundPacket::Qos2Ack { .. },
-                        ..
-                    } => return Err(Failure::plain("uncorrelated_puback_input")),
-                    Input::Packet { connection, .. } => {
-                        if !(sealed || self.admit_generation(*connection)?) {
-                            // A close behind it may go now.
-                            self.closing_inputs.forget_refusals();
-                            continue;
-                        }
-                    }
-                    Input::OpenSession { connection, .. } => {
-                        if !self.peers.contains_key(connection) {
-                            let conn = *connection;
-                            self.session_requests
-                                .retain(|pending| pending.connection != conn);
-                            self.closing_inputs.forget_refusals();
-                            continue;
-                        }
-                    }
-                    Input::OpenSessionWillAt {
-                        connection,
-                        now,
-                        client_id,
-                        ..
-                    }
-                    | Input::OpenSessionAt {
-                        connection,
-                        now,
-                        client_id,
-                        ..
-                    } => {
-                        if !self.peers.contains_key(connection) {
-                            let conn = *connection;
-                            self.session_requests
-                                .retain(|pending| pending.connection != conn);
-                            self.closing_inputs.forget_refusals();
-                            continue;
-                        }
-                        // The takeover is checked again each time the open
-                        // is taken, a retry after a refusal included: one
-                        // that is blocked now waits as a pending CONNECT,
-                        // its barrier sent again once nothing blocks it.
-                        if self
-                            .takeover_blocked_by(client_id.as_slice(), *connection)
-                            .is_some()
-                        {
-                            let open = input_slot.take().expect("taken above");
-                            self.open_blocked_again(open)?;
-                            continue;
-                        }
-                        *now = self.session_now()?;
-                    }
-                    Input::SessionEstablished { connection, .. } => {
-                        *connection = connection.filter(|g| self.peers.contains_key(g));
-                    }
-                    _ => {}
+                // One classification of the input: the data plane in line,
+                // every other input out of line. Its admission first (an
+                // input of a closed connection is disposed of here), then
+                // the rooms its step needs, then what the loop reads of it.
+                let mut facts = StepFacts::default();
+                if !self.classify_input(&mut input_slot, sealed, &mut facts)? {
+                    continue;
                 }
+                #[cfg(any(test, feature = "model-trace"))]
+                let input = input_slot
+                    .as_mut()
+                    .expect("an input classified for its step");
                 #[cfg(test)]
                 let traced_input = self.selection_trace.is_some().then(|| format!("{input:?}"));
                 #[cfg(feature = "model-trace")]
@@ -6558,445 +6479,6 @@ impl Runtime<'_> {
                 }
                 #[cfg(feature = "model-trace")]
                 let takeover_input = self.takeover_input(input);
-                let mut finish: Option<(OperationId, DeliveryId)> = None;
-                // An answer of the store holding a reply permit, returned at
-                // the input's disposition.
-                let answer_effect = if self.answer_permits.is_empty() {
-                    None
-                } else {
-                    match &*input {
-                        Input::StoreResult { effect, .. }
-                        | Input::ReceiptsCollected { effect, .. }
-                            if self.answer_permits.iter().any(|(id, _)| id == effect) =>
-                        {
-                            Some(*effect)
-                        }
-                        _ => None,
-                    }
-                };
-                // A deadline or a lifecycle answer may ask for a resolution:
-                // the core emits one only with room for its answer.
-                if answer_effect.is_some() || matches!(&*input, Input::Deadline { .. }) {
-                    #[cfg(test)]
-                    let unbounded = RESOLUTIONS_UNBOUNDED.with(std::cell::Cell::get);
-                    #[cfg(not(test))]
-                    let unbounded = false;
-                    self.owner.set_resolution_room(if unbounded {
-                        mqttiumd_core::owner::ResolutionRoom::UNBOUNDED
-                    } else {
-                        self.reply_pools.resolution_room()
-                    });
-                }
-                // And so may it a lifecycle or Will `Persist`, as may the
-                // other lifecycle inputs.
-                if answer_effect.is_some() || Self::may_persist_lifecycle(input) {
-                    self.owner
-                        .set_persist_room(self.persist_room(answer_effect));
-                    let will_connect = self.will_connect_waits();
-                    self.owner
-                        .set_lifecycle_barrier(self.route_admission_deferred() || will_connect);
-                    self.owner.set_will_read_first(will_connect);
-                }
-                // Any other step may emit a business `Persist`, a resolution
-                // or a Will read: the core emits one only with room for its
-                // answer. The answer this step disposes of is out of its
-                // lane: its room is among the free. A PINGREQ and a plain
-                // QoS 0 publication emit none (`plan_packet`,
-                // `plan_qos0_packet`; the core's test
-                // `a_plain_qos0_publication_needs_no_reply_room`): the room
-                // the core holds is left as it is.
-                if !matches!(
-                    &*input,
-                    Input::Packet {
-                        packet: InboundPacket::Pingreq
-                            | InboundPacket::Publish {
-                                qos: Qos::AtMostOnce,
-                                retain: false,
-                                ..
-                            },
-                        ..
-                    }
-                ) {
-                    let free = self.reply_room();
-                    #[cfg(test)]
-                    let free = FORCE_REPLY_ROOM.with(std::cell::Cell::get).unwrap_or(free);
-                    self.owner
-                        .set_reply_room(mqttiumd_core::owner::ReplyRoom { free });
-                }
-                // An answer of the business lane, whose room returns at its
-                // disposition (an answer of the control lane in that lane
-                // is counted there too).
-                let reply_input =
-                    matches!(&*input, Input::StoreResult { .. } | Input::WillPage { .. });
-                // A page of stored work, whose permit returns at its
-                // disposition (K = 0).
-                let page_effect = match &*input {
-                    Input::WorkPage { effect, .. } if self.shards.is_none() => Some(*effect),
-                    _ => None,
-                };
-                let mut wakes_business = false;
-                let mut collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)> =
-                    None;
-                let mut ready_work: Option<(SessionId, bool)> = None;
-                let mut will_progress = false;
-                let mut opening: Option<ConnectionGeneration> = None;
-                let mut lifecycle_result: Option<OperationId> = None;
-                // A lifecycle answer, committed or refused: an open parked
-                // for the lifecycle may go once it is applied.
-                let mut lifecycle_answered = false;
-                let mut business: Option<ConnectionGeneration> = None;
-                let mut returns_credit = false;
-                let mut is_recovery = false;
-                let mut may_change_bindings = false;
-                let mut outgoing_binding_prune = OutgoingPrune::None;
-                let mut is_receipt_collected = false;
-                let mut may_change_timers = false;
-                let mut fast_batch_step = false;
-                let mut stepped_release = false;
-                let mut zero_effect_step = false;
-                let has_outgoing_bindings = !self.outgoing_bindings.is_empty();
-                let has_timers = !self.timers.is_empty();
-
-                match &*input {
-                    Input::Packet {
-                        connection, packet, ..
-                    } => match packet {
-                        InboundPacket::Publish { qos, .. } => {
-                            business = Some(*connection);
-                            fast_batch_step = !matches!(qos, Qos::AtMostOnce);
-                        }
-                        InboundPacket::Pubrel { .. } => {
-                            fast_batch_step = true;
-                            may_change_timers = has_timers;
-                            stepped_release = true;
-                        }
-                        InboundPacket::Subscribe { .. } | InboundPacket::Unsubscribe { .. } => {
-                            business = Some(*connection);
-                        }
-                        InboundPacket::Pingreq => {}
-                        InboundPacket::ConnectResume { client_id } => {
-                            may_change_bindings = true;
-                            may_change_timers = has_timers;
-                            if has_outgoing_bindings {
-                                outgoing_binding_prune = OutgoingPrune::Full;
-                            }
-                            ready_work = self
-                                .sessions
-                                .get(client_id.as_slice())
-                                .map(|s| (s.id, true));
-                        }
-                        InboundPacket::Puback { .. } => {
-                            if has_outgoing_bindings {
-                                outgoing_binding_prune = OutgoingPrune::Full;
-                            }
-                            ready_work = self
-                                .owner
-                                .session_for_connection(*connection)
-                                .map(|id| (id, false));
-                        }
-                        InboundPacket::Qos2Ack { .. } => {
-                            if has_outgoing_bindings {
-                                outgoing_binding_prune = OutgoingPrune::Full;
-                            }
-                        }
-                    },
-                    Input::StoreResult {
-                        operation, reply, ..
-                    } => {
-                        wakes_business = true;
-                        may_change_timers = has_timers;
-                        match reply {
-                            StoreReply::Outcome(StoreOutcome::Committed(facts)) => match facts {
-                                CommitFacts::PublicationAdmitted { .. } => {
-                                    fast_batch_step = true;
-                                }
-                                CommitFacts::DeliveryFinished {
-                                    delivery,
-                                    target,
-                                    packet_id,
-                                    ..
-                                } => {
-                                    finish = Some((*operation, *delivery));
-                                    fast_batch_step = true;
-                                    zero_effect_step = true;
-                                    ready_work = Some((*target, false));
-                                    if has_outgoing_bindings {
-                                        outgoing_binding_prune =
-                                            match self.owner.connection_of(*target) {
-                                                Some(generation) => OutgoingPrune::Key((
-                                                    ConnectionKey {
-                                                        session: *target,
-                                                        generation,
-                                                    },
-                                                    *packet_id,
-                                                )),
-                                                None => OutgoingPrune::Full,
-                                            };
-                                    }
-                                }
-                                CommitFacts::DeliveryClaimed { target, .. }
-                                | CommitFacts::DeliveryConsumed { target, .. } => {
-                                    fast_batch_step =
-                                        matches!(facts, CommitFacts::DeliveryClaimed { .. });
-                                    ready_work = Some((*target, false));
-                                }
-                                CommitFacts::DeliveryStarted {
-                                    target, packet_id, ..
-                                }
-                                | CommitFacts::DeliveryPubrelReady {
-                                    target, packet_id, ..
-                                }
-                                | CommitFacts::DeliveryExpired {
-                                    target, packet_id, ..
-                                } => {
-                                    fast_batch_step = matches!(
-                                        facts,
-                                        CommitFacts::DeliveryStarted { .. }
-                                            | CommitFacts::DeliveryPubrelReady { .. }
-                                    );
-                                    ready_work = Some((*target, false));
-                                    if has_outgoing_bindings {
-                                        outgoing_binding_prune =
-                                            match self.owner.connection_of(*target) {
-                                                Some(generation) => OutgoingPrune::Key((
-                                                    ConnectionKey {
-                                                        session: *target,
-                                                        generation,
-                                                    },
-                                                    *packet_id,
-                                                )),
-                                                None => OutgoingPrune::Full,
-                                            };
-                                    }
-                                }
-                                CommitFacts::InboundReleased { .. } => {
-                                    fast_batch_step = true;
-                                }
-                                CommitFacts::RetainedQos0Stored { .. } => {}
-                                CommitFacts::SubscriptionsChanged { session, .. } => {
-                                    ready_work = Some((*session, false));
-                                    if self.shards.is_some()
-                                        && self.session_ids.contains(session)
-                                        && self.owner.subscribe_in_flight(*operation)
-                                    {
-                                        // The committed session, answered or
-                                        // resolved: its shard is notified once
-                                        // its SUBACK enters the connection's
-                                        // output, so retained replays never
-                                        // overtake it (MQTT-3.8.4-1). An
-                                        // UNSUBACK consumes no notification.
-                                        self.pending_suback_notify.insert(*session);
-                                    }
-                                }
-                                CommitFacts::WillPublished { .. } => {
-                                    will_progress = true;
-                                }
-                                CommitFacts::SessionLifecycle(_) => {
-                                    self.lifecycle_answered_since_scan = true;
-                                    lifecycle_answered = true;
-                                    may_change_bindings = true;
-                                    if has_outgoing_bindings {
-                                        outgoing_binding_prune = OutgoingPrune::Full;
-                                    }
-                                    will_progress = matches!(
-                                        self.owner.lifecycle_action_of(*operation),
-                                        Some(SessionAction::EndWill { .. })
-                                    );
-                                }
-                            },
-                            StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => {
-                                if has_outgoing_bindings {
-                                    outgoing_binding_prune = OutgoingPrune::Full;
-                                }
-                                if self.owner.lifecycle_operation_is_live(*operation) {
-                                    self.lifecycle_answered_since_scan = true;
-                                    lifecycle_result = Some(*operation);
-                                    lifecycle_answered = true;
-                                }
-                            }
-                            _ => {
-                                if has_outgoing_bindings {
-                                    outgoing_binding_prune = OutgoingPrune::Full;
-                                }
-                            }
-                        }
-                    }
-                    Input::ObservedPuback {
-                        connection,
-                        packet_id,
-                        ..
-                    }
-                    | Input::ObservedQos2Ack {
-                        connection,
-                        packet_id,
-                        ..
-                    } => {
-                        fast_batch_step = true;
-                        ready_work = Some((connection.session, false));
-                        if has_outgoing_bindings {
-                            outgoing_binding_prune = OutgoingPrune::Key((*connection, *packet_id));
-                        }
-                    }
-                    Input::FrameResult {
-                        connection,
-                        progress,
-                        ..
-                    } => {
-                        ready_work = Some((connection.session, false));
-                        returns_credit = !matches!(progress, FrameProgress::Started);
-                        if matches!(
-                            progress,
-                            FrameProgress::Written { .. } | FrameProgress::Started
-                        ) {
-                            fast_batch_step = true;
-                            zero_effect_step = !self.owner.has_held_answers();
-                        } else if has_outgoing_bindings {
-                            outgoing_binding_prune = OutgoingPrune::Full;
-                        }
-                    }
-                    Input::WorkAvailable { session } | Input::WorkPage { session, .. } => {
-                        fast_batch_step = true;
-                        ready_work = Some((*session, false));
-                    }
-                    Input::Continue { .. } | Input::MessageClock { .. } | Input::DiscoverWills => {}
-                    Input::Qos0EmitRefused { connection, .. } => {
-                        ready_work = Some((connection.session, false));
-                    }
-                    Input::WillPage { next, .. } => {
-                        will_progress = next.is_some();
-                    }
-                    Input::MaintainReceipts => {
-                        may_change_timers = has_timers;
-                    }
-                    Input::ReceiptsCollected {
-                        effect,
-                        collection,
-                        reply,
-                    } => {
-                        wakes_business = true;
-                        is_receipt_collected = true;
-                        may_change_timers = has_timers;
-                        if let ReceiptCollectionReply::Applied {
-                            closure,
-                            removed,
-                            retained,
-                            more,
-                        } = reply
-                            && self.owner.collection_reply_is_live(*effect, *collection)
-                        {
-                            collected = Some((*collection, *closure, *removed, *retained, *more));
-                        }
-                    }
-                    Input::ConnectionClosed { .. }
-                    | Input::EndSession { .. }
-                    | Input::EndSessionWill { .. }
-                    | Input::DetachSession { .. } => {
-                        returns_credit = true;
-                        may_change_bindings = true;
-                        may_change_timers = has_timers;
-                        if has_outgoing_bindings {
-                            outgoing_binding_prune = OutgoingPrune::Full;
-                        }
-                    }
-                    Input::OpenSessionWillAt { connection, .. }
-                    | Input::OpenSession { connection, .. }
-                    | Input::OpenSessionAt { connection, .. } => {
-                        opening = Some(*connection);
-                        fast_batch_step = true;
-                        may_change_bindings = true;
-                        may_change_timers = has_timers;
-                        if has_outgoing_bindings {
-                            outgoing_binding_prune = OutgoingPrune::Full;
-                        }
-                    }
-                    Input::SessionEstablished {
-                        session,
-                        connection,
-                        ..
-                    } => {
-                        may_change_bindings = true;
-                        may_change_timers = has_timers;
-                        if has_outgoing_bindings {
-                            outgoing_binding_prune = OutgoingPrune::Full;
-                        }
-                        if connection.is_some() {
-                            ready_work = Some((*session, true));
-                        }
-                    }
-                    Input::ExpireSession { .. } => {
-                        may_change_bindings = true;
-                        may_change_timers = has_timers;
-                        if has_outgoing_bindings {
-                            outgoing_binding_prune = OutgoingPrune::Full;
-                        }
-                    }
-                    Input::Recovery { .. } => {
-                        is_recovery = true;
-                        may_change_bindings = true;
-                        may_change_timers = has_timers;
-                        if has_outgoing_bindings {
-                            outgoing_binding_prune = OutgoingPrune::Full;
-                        }
-                    }
-                    Input::ConnectionSettings { .. }
-                    | Input::Deadline { .. }
-                    | Input::MessagesExpired { .. } => {
-                        may_change_timers = has_timers;
-                        if has_outgoing_bindings {
-                            outgoing_binding_prune = OutgoingPrune::Full;
-                        }
-                    }
-                }
-                let observed_puback_meta = match &*input {
-                    Input::ObservedPuback {
-                        connection,
-                        packet_id,
-                        reason,
-                        target: Some(target),
-                    } => Some((*connection, *packet_id, *reason, *target)),
-                    _ => None,
-                };
-                let was_rejected_certain = matches!(
-                    &*input,
-                    Input::StoreResult {
-                        reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(_)),
-                        ..
-                    }
-                );
-                // A fenced end is kept by the owner and issued again: no
-                // refusal of the store's own.
-                let fenced = matches!(
-                    &*input,
-                    Input::StoreResult {
-                        reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
-                            mqttiumd_contract::outcome::RejectReason::Fenced
-                        )),
-                        ..
-                    }
-                );
-                let control_refusal = lifecycle_result.filter(|_| !fenced).and_then(|op| {
-                    match self.owner.lifecycle_action_of(op) {
-                        Some(SessionAction::Detach { .. }) => Some("session_detach_rejected"),
-                        Some(SessionAction::Expire { .. }) => Some("session_expire_rejected"),
-                        // The end of a session that is still the one it
-                        // names: refused, it is neither done nor owed
-                        // again, and a successor would resume the
-                        // session its client ended.
-                        Some(SessionAction::Close { guard, .. })
-                            if self.session_is_current(*guard) =>
-                        {
-                            Some("session_close_rejected")
-                        }
-                        Some(SessionAction::EndWill { guard, .. })
-                            if self.session_is_current(*guard) =>
-                        {
-                            Some("session_will_end_rejected")
-                        }
-                        _ => None,
-                    }
-                });
-                let previous_lifecycle =
-                    opening.and_then(|conn| self.owner.lifecycle_op_for_connection(conn));
                 let mut applied = false;
                 // What the owner says of this step, read as soon as it is
                 // applied: the dispatch below can close a connection and
@@ -7006,17 +6488,11 @@ impl Runtime<'_> {
                 let mut may_unblock_work = false;
                 let mut inline_ready: Option<SessionId> = None;
                 let mut inline_ready_extra: Vec<SessionId> = Vec::new();
-                let mut lifecycle_settled = false;
-                // A recovery and the removal of a message-expiry sweep are
-                // bounded by their own batch (the core refuses a larger one),
-                // not by a turn: refused for want of work, they would be
-                // handed back for ever.
-                let work_limit =
-                    if is_recovery || matches!(input_slot, Some(Input::MessagesExpired { .. })) {
-                        WorkUnits::new(u64::MAX)
-                    } else {
-                        WorkUnits::new(65536)
-                    };
+                let work_limit = if facts.unbounded_work {
+                    WorkUnits::new(u64::MAX)
+                } else {
+                    WorkUnits::new(65536)
+                };
                 let inputs_before_dispatch = self.inputs.len();
                 let mut dispatched_inline = false;
                 let mut inline_accepted = 0usize;
@@ -7069,9 +6545,7 @@ impl Runtime<'_> {
                 // before the core may emit it: the step takes the page
                 // permit first, or the core hands the notification back
                 // before any effect (`Owner::set_page_reads_admitted`).
-                let offers_work = self.shards.is_none()
-                    && forced.is_none()
-                    && matches!(input_slot, Some(Input::WorkAvailable { .. }));
+                let offers_work = facts.offers_work && forced.is_none();
                 let page_grant = if offers_work {
                     let grant = self.take_page_permit();
                     self.owner.set_page_reads_admitted(grant.is_some());
@@ -7090,15 +6564,15 @@ impl Runtime<'_> {
                     }
                 } else if !cfg!(feature = "test-hooks")
                     && !self.effects_held()
-                    && !zero_effect_step
-                    && (!fast_batch_step || direct_writer)
+                    && !facts.zero_effect_step
+                    && (!facts.fast_batch_step || direct_writer)
                     && self.owner.outbox_is_empty()
                     && !self.bindings_dirty
                     && !self.timers_dirty
-                    && opening.is_none()
-                    && lifecycle_result.is_none()
-                    && !will_progress
-                    && !may_change_bindings
+                    && facts.opening.is_none()
+                    && facts.lifecycle_result.is_none()
+                    && !facts.will_progress
+                    && !facts.may_change_bindings
                     && self.owner.lifecycle_count() == 0
                     && self.owner.will_dispatch().is_none()
                 {
@@ -7228,30 +6702,11 @@ impl Runtime<'_> {
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
-                        // A definitive refusal that settled the current end,
-                        // detach or expiry stops the broker here, before
-                        // anything below can dispatch or close a connection
-                        // and so drain the inputs again: a successor's open
-                        // would meet the session the refusal left in place.
-                        if let Some(code) = control_refusal
-                            && let Some(operation) = lifecycle_result
-                            && !self.owner.lifecycle_operation_is_live(operation)
-                        {
-                            return Err(Failure::plain(code));
+                        if facts.other {
+                            self.applied_other_first(&facts)?;
                         }
-                        if stepped_release && self.owner.release_wake_owed() {
+                        if facts.stepped_release && self.owner.release_wake_owed() {
                             self.release_requested();
-                        }
-                        if let Some(effect) = page_effect {
-                            self.dispose_page(effect);
-                        }
-                        if reply_input && self.reply_room_waits {
-                            self.reply_room_returned()?;
-                        }
-                        if let Some(effect) = answer_effect {
-                            self.dispose_answer(effect)?;
-                            #[cfg(test)]
-                            self.check_reply_permits("disposition");
                         }
                         #[cfg(feature = "model-trace")]
                         crate::model_trace::emit(|| trace_owner_result(&self.owner, traced_result));
@@ -7262,10 +6717,10 @@ impl Runtime<'_> {
                         // nothing an absorbed input returned.
                         if !absorbed {
                             self.releases.result("applied step")?;
-                            if is_receipt_collected || is_recovery {
+                            if facts.is_receipt_collected || facts.is_recovery {
                                 self.releases.receipt("receipt collection")?;
                             }
-                            if wakes_business || returns_credit {
+                            if facts.wakes_business || facts.returns_credit {
                                 self.releases.resource("credit returned")?;
                             }
                         }
@@ -7274,9 +6729,6 @@ impl Runtime<'_> {
                             "a reservation outlived the step that took it"
                         );
                         may_unblock_work = self.owner.last_step_may_unblock_work();
-                        if let Some(operation) = lifecycle_result {
-                            lifecycle_settled = !self.owner.lifecycle_operation_is_live(operation);
-                        }
                         if may_unblock_work {
                             inline_ready = self.owner.last_inline_ready_target();
                             if inline_ready.is_some()
@@ -7286,38 +6738,22 @@ impl Runtime<'_> {
                             }
                         }
                         self.progress = self.progress.wrapping_add(1);
-                        if is_receipt_collected {
+                        if facts.is_receipt_collected {
                             self.receipt_pressure_blocked = false;
                         }
-                        if let Some(peer) = business.and_then(|key| self.peers.get_mut(&key))
+                        if let Some(peer) = facts.business.and_then(|key| self.peers.get_mut(&key))
                             && let Some(cold) = peer.cold.as_mut()
                             && cold.capacity_wait.take().is_some()
                         {
                             self.capacity_waiters = self.capacity_waiters.saturating_sub(1);
                             peer.gc_cold();
                         }
-                        if let Some(connection) = opening {
-                            self.bind_session_request(connection, previous_lifecycle);
-                        }
-                        if wakes_business && self.owner.collection_ready() {
-                            self.maintenance_needed = true;
-                        }
-                        if let Some(collected) = collected {
-                            self.receipt_collection_applied(collected)?;
-                        }
-                        if let Some((id, delivery)) = finish {
-                            self.counted()
-                                .emit_with("core_finish_observed", || {
-                                    json!({
-                                        "operation": operation(id),
-                                        "details": {"delivery": delivery_text(delivery)},
-                                    })
-                                })
-                                .map_err(event_failure)?;
+                        if facts.other {
+                            self.applied_other_then(&mut facts)?;
                         }
                         // An absorbed input (a stale, repeated or unretained
                         // result) returned nothing anyone waits for.
-                        if (wakes_business || returns_credit) && !absorbed {
+                        if (facts.wakes_business || facts.returns_credit) && !absorbed {
                             if self.capacity_waiters != 0 {
                                 self.credit_progress = self.clock_now();
                             }
@@ -7381,9 +6817,9 @@ impl Runtime<'_> {
                                 self.maintenance_needed = true;
                             }
                         }
-                        self.requeue_needing_capacity(input, need, business, from_retry)?;
+                        self.requeue_needing_capacity(input, need, facts.business, from_retry)?;
                         #[cfg(test)]
-                        if answer_effect.is_some() {
+                        if facts.answer_effect.is_some() {
                             self.check_reply_permits("refusal");
                         }
                     }
@@ -7409,9 +6845,9 @@ impl Runtime<'_> {
                 }
                 if applied {
                     if self.shards.is_some() {
-                        self.shard_post_step(was_rejected_certain);
+                        self.shard_post_step(facts.was_rejected_certain);
                     }
-                    if let Some((connection, packet_id, reason, target)) = observed_puback_meta
+                    if let Some((connection, packet_id, reason, target)) = facts.observed_puback
                         && self.owner.last_observed_puback_ignored()
                     {
                         self.journal_puback_ignored(
@@ -7423,10 +6859,10 @@ impl Runtime<'_> {
                         )?;
                     }
                     self.session_cardinality_dirty = true;
-                    if may_change_bindings {
+                    if facts.may_change_bindings {
                         self.bindings_dirty = true;
                     }
-                    match outgoing_binding_prune {
+                    match facts.outgoing_binding_prune {
                         OutgoingPrune::None => {}
                         OutgoingPrune::Key(key) => self.prune_outgoing_binding_key(key),
                         OutgoingPrune::Full => self.prune_outgoing_bindings(),
@@ -7434,11 +6870,11 @@ impl Runtime<'_> {
                     // A terminal result is consumed only after the exact input was
                     // applied. Defer the full timer sweep to the end of the pass
                     // (or when `ArmDeadline` nears its cap) to avoid O(N) scans per step.
-                    if may_change_timers {
+                    if facts.may_change_timers {
                         self.timers_dirty = true;
                     }
                 }
-                if applied && (returns_credit || wakes_business) {
+                if applied && (facts.returns_credit || facts.wakes_business) {
                     dispatch_blocked = false;
                 }
                 if dispatched_inline {
@@ -7498,7 +6934,7 @@ impl Runtime<'_> {
                     dispatch_blocked = inline_accepted == 0 && outbox_len_at_dispatch > 0;
                 } else {
                     let must_dispatch = !applied
-                        || !fast_batch_step
+                        || !facts.fast_batch_step
                         || self.single_step_hooks()
                         || self.owner.outbox().free_slots() < 16
                         || (!dispatch_blocked
@@ -7514,34 +6950,8 @@ impl Runtime<'_> {
                         dispatch_blocked = accepted == 0 && outbox_len_at_dispatch > 0;
                     }
                 }
-                if applied && let Some(operation) = lifecycle_result {
-                    self.lifecycle_result_applied(operation, lifecycle_settled);
-                    if self.will_connect_waits() {
-                        self.ask_will_read_for_connect();
-                    }
-                }
-                // An open parked aside for the lifecycle may go once a
-                // lifecycle answer is applied: taken back in this pass,
-                // behind the lanes selected first, rather than at the next.
-                // An open is released at most once per answer applied (its
-                // park then sees this step). The step it takes is counted
-                // once, below, with the growth of the lane in this step,
-                // under the bound of the drain.
-                if applied && lifecycle_answered && !self.inputs.aside().is_empty() {
-                    let free = self.owner.outbox().free_slots();
-                    let releases = &self.releases;
-                    let mut opens = Vec::new();
-                    self.inputs.release_aside_opens(
-                        |park| park_released(releases, free, park),
-                        &mut opens,
-                    );
-                    self.put_back_opens(&mut opens);
-                }
-                // Only a transition the owner applied moves the Wills on.
-                if will_progress && applied && !absorbed {
-                    // A committed Will's step names the sessions it stored a
-                    // delivery for (`last_inline_ready_target`), woken below.
-                    self.continue_will_discovery()?;
+                if applied && facts.other {
+                    self.other_input_settled(&facts, absorbed)?;
                 }
                 if applied && may_unblock_work {
                     if self.shards.is_some() {
@@ -7551,11 +6961,11 @@ impl Runtime<'_> {
                         // the step reported: a step whose input names none,
                         // or another, can free a window (an expired copy
                         // removed, a claim refused).
-                        if let Some((session, initial)) = ready_work {
+                        if let Some((session, initial)) = facts.ready_work {
                             self.rearm_ready_work(session, initial);
                         }
                         if let Some(first) = inline_ready {
-                            if ready_work.is_none_or(|(session, _)| session != first) {
+                            if facts.ready_work.is_none_or(|(session, _)| session != first) {
                                 self.rearm_ready_work(first, false);
                             }
                             for target in inline_ready_extra {
@@ -7565,7 +6975,7 @@ impl Runtime<'_> {
                     }
                 }
                 if applied && !self.parked_pages.is_empty() {
-                    self.release_parked_pages(may_change_bindings);
+                    self.release_parked_pages(facts.may_change_bindings);
                 }
                 if applied && self.inputs.len() > inputs_before_dispatch {
                     step_budget = step_budget
@@ -7629,6 +7039,623 @@ impl Runtime<'_> {
             self.will_deferred_changed(deferred)?;
         }
         self.emit_session_cardinality()?;
+        Ok(())
+    }
+    /// Sets the owner's reply room before a step that may emit an effect
+    /// awaiting an answer (`Owner::set_reply_room`).
+    #[inline]
+    fn set_owner_reply_room(&mut self) {
+        let free = self.reply_room();
+        #[cfg(test)]
+        let free = FORCE_REPLY_ROOM.with(std::cell::Cell::get).unwrap_or(free);
+        self.owner
+            .set_reply_room(mqttiumd_core::owner::ReplyRoom { free });
+    }
+
+    /// The one classification of the input in `slot` before its step: its
+    /// admission (`Ok(false)`: disposed of here), the rooms its step needs
+    /// and what the step loop reads of it (`facts`). The data plane (a
+    /// packet, a frame result, an observed acknowledgement) is classified
+    /// here, in line; every other input by `classify_other_input`.
+    #[inline(always)]
+    fn classify_input(
+        &mut self,
+        slot: &mut Option<Input>,
+        sealed: bool,
+        facts: &mut StepFacts,
+    ) -> Result<bool, Failure> {
+        let Some(input) = slot.as_mut() else {
+            return Ok(false);
+        };
+        // A PINGREQ and a plain QoS 0 publication emit no effect awaiting
+        // an answer (`plan_packet`, `plan_qos0_packet`; the core's test
+        // `a_plain_qos0_publication_needs_no_reply_room`): the room the
+        // core holds is left as it is. Any other step may emit a business
+        // `Persist`, a resolution or a Will read: the core emits one only
+        // with room for its answer.
+        let mut reply_room = true;
+        match input {
+            Input::ObservedPuback {
+                connection,
+                packet_id,
+                reason,
+                target,
+            } => {
+                let (conn, pi, rsn) = (*connection, *packet_id, *reason);
+                if !(sealed || self.admit_generation(conn.generation)?) {
+                    self.journal_puback_ignored(conn, pi, rsn, *target, "connection_closed")?;
+                    self.closing_inputs.forget_refusals();
+                    return Ok(false);
+                }
+                #[cfg(feature = "test-hooks")]
+                if MUTANT_REBIND_OBSERVED_PUBACK {
+                    *target = self.owner.puback_target(conn, pi);
+                }
+                if target.is_none() {
+                    self.journal_puback_ignored(
+                        conn,
+                        pi,
+                        rsn,
+                        None,
+                        "no_current_matching_occurrence",
+                    )?;
+                }
+                facts.observed_puback = target.map(|target| (conn, pi, rsn, target));
+                facts.fast_batch_step = true;
+                facts.ready_work = Some((conn.session, false));
+                if !self.outgoing_bindings.is_empty() {
+                    facts.outgoing_binding_prune = OutgoingPrune::Key((conn, pi));
+                }
+            }
+            Input::ObservedQos2Ack {
+                connection,
+                packet_id,
+                ..
+            } => {
+                facts.fast_batch_step = true;
+                facts.ready_work = Some((connection.session, false));
+                if !self.outgoing_bindings.is_empty() {
+                    facts.outgoing_binding_prune = OutgoingPrune::Key((*connection, *packet_id));
+                }
+            }
+            Input::Packet {
+                connection, packet, ..
+            } => {
+                if matches!(
+                    packet,
+                    InboundPacket::Puback { .. } | InboundPacket::Qos2Ack { .. }
+                ) {
+                    return Err(Failure::plain("uncorrelated_puback_input"));
+                }
+                if !(sealed || self.admit_generation(*connection)?) {
+                    // A close behind it may go now.
+                    self.closing_inputs.forget_refusals();
+                    return Ok(false);
+                }
+                match packet {
+                    InboundPacket::Publish { qos, retain, .. } => {
+                        facts.business = Some(*connection);
+                        facts.fast_batch_step = !matches!(qos, Qos::AtMostOnce);
+                        reply_room = !matches!(qos, Qos::AtMostOnce) || *retain;
+                    }
+                    InboundPacket::Pubrel { .. } => {
+                        facts.fast_batch_step = true;
+                        facts.may_change_timers = !self.timers.is_empty();
+                        facts.stepped_release = true;
+                    }
+                    InboundPacket::Subscribe { .. } | InboundPacket::Unsubscribe { .. } => {
+                        facts.business = Some(*connection);
+                    }
+                    InboundPacket::Pingreq => reply_room = false,
+                    InboundPacket::ConnectResume { client_id } => {
+                        facts.may_change_bindings = true;
+                        facts.may_change_timers = !self.timers.is_empty();
+                        if !self.outgoing_bindings.is_empty() {
+                            facts.outgoing_binding_prune = OutgoingPrune::Full;
+                        }
+                        facts.ready_work = self
+                            .sessions
+                            .get(client_id.as_slice())
+                            .map(|s| (s.id, true));
+                    }
+                    // Refused above: an acknowledgement reaches the core
+                    // as an observed one.
+                    InboundPacket::Puback { .. } | InboundPacket::Qos2Ack { .. } => {}
+                }
+            }
+            Input::FrameResult {
+                connection,
+                progress,
+                ..
+            } => {
+                facts.ready_work = Some((connection.session, false));
+                facts.returns_credit = !matches!(progress, FrameProgress::Started);
+                if matches!(
+                    progress,
+                    FrameProgress::Written { .. } | FrameProgress::Started
+                ) {
+                    facts.fast_batch_step = true;
+                    facts.zero_effect_step = !self.owner.has_held_answers();
+                } else if !self.outgoing_bindings.is_empty() {
+                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                }
+            }
+            _ => return self.classify_other_input(slot, facts),
+        }
+        if reply_room {
+            self.set_owner_reply_room();
+        }
+        Ok(true)
+    }
+
+    /// The classification of an input outside the data plane before its
+    /// step (`classify_input`), out of line: its admission, the rooms of
+    /// the resolutions, lifecycle `Persist`s and answers its step may emit,
+    /// the permits it returns, and what the step loop reads of it.
+    #[inline(never)]
+    fn classify_other_input(
+        &mut self,
+        slot: &mut Option<Input>,
+        facts: &mut StepFacts,
+    ) -> Result<bool, Failure> {
+        let Some(input) = slot.as_mut() else {
+            return Ok(false);
+        };
+        facts.other = true;
+        match input {
+            Input::OpenSession { connection, .. } => {
+                if !self.peers.contains_key(connection) {
+                    let conn = *connection;
+                    self.session_requests
+                        .retain(|pending| pending.connection != conn);
+                    self.closing_inputs.forget_refusals();
+                    return Ok(false);
+                }
+            }
+            Input::OpenSessionWillAt {
+                connection,
+                now,
+                client_id,
+                ..
+            }
+            | Input::OpenSessionAt {
+                connection,
+                now,
+                client_id,
+                ..
+            } => {
+                if !self.peers.contains_key(connection) {
+                    let conn = *connection;
+                    self.session_requests
+                        .retain(|pending| pending.connection != conn);
+                    self.closing_inputs.forget_refusals();
+                    return Ok(false);
+                }
+                // The takeover is checked again each time the open
+                // is taken, a retry after a refusal included: one
+                // that is blocked now waits as a pending CONNECT,
+                // its barrier sent again once nothing blocks it.
+                if self
+                    .takeover_blocked_by(client_id.as_slice(), *connection)
+                    .is_some()
+                {
+                    let open = slot.take().expect("taken above");
+                    self.open_blocked_again(open)?;
+                    return Ok(false);
+                }
+                *now = self.session_now()?;
+            }
+            Input::SessionEstablished { connection, .. } => {
+                *connection = connection.filter(|g| self.peers.contains_key(g));
+            }
+            _ => {}
+        }
+        // An answer of the store holding a reply permit, returned at
+        // the input's disposition.
+        let answer_effect = if self.answer_permits.is_empty() {
+            None
+        } else {
+            match &*input {
+                Input::StoreResult { effect, .. } | Input::ReceiptsCollected { effect, .. }
+                    if self.answer_permits.iter().any(|(id, _)| id == effect) =>
+                {
+                    Some(*effect)
+                }
+                _ => None,
+            }
+        };
+        facts.answer_effect = answer_effect;
+        // A deadline or a lifecycle answer may ask for a resolution:
+        // the core emits one only with room for its answer.
+        if answer_effect.is_some() || matches!(&*input, Input::Deadline { .. }) {
+            #[cfg(test)]
+            let unbounded = RESOLUTIONS_UNBOUNDED.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let unbounded = false;
+            self.owner.set_resolution_room(if unbounded {
+                mqttiumd_core::owner::ResolutionRoom::UNBOUNDED
+            } else {
+                self.reply_pools.resolution_room()
+            });
+        }
+        // And so may it a lifecycle or Will `Persist`, as may the
+        // other lifecycle inputs.
+        if answer_effect.is_some() || Self::may_persist_lifecycle(input) {
+            self.owner
+                .set_persist_room(self.persist_room(answer_effect));
+            let will_connect = self.will_connect_waits();
+            self.owner
+                .set_lifecycle_barrier(self.route_admission_deferred() || will_connect);
+            self.owner.set_will_read_first(will_connect);
+        }
+        // Any of these steps may emit a business `Persist`, a resolution
+        // or a Will read. The answer this step disposes of is out of its
+        // lane: its room is among the free.
+        self.set_owner_reply_room();
+        // An answer of the business lane, whose room returns at its
+        // disposition (an answer of the control lane in that lane
+        // is counted there too).
+        facts.reply_input = matches!(&*input, Input::StoreResult { .. } | Input::WillPage { .. });
+        // A page of stored work, whose permit returns at its
+        // disposition (K = 0).
+        facts.page_effect = match &*input {
+            Input::WorkPage { effect, .. } if self.shards.is_none() => Some(*effect),
+            _ => None,
+        };
+        facts.offers_work = self.shards.is_none() && matches!(&*input, Input::WorkAvailable { .. });
+        let has_outgoing_bindings = !self.outgoing_bindings.is_empty();
+        let has_timers = !self.timers.is_empty();
+        match &*input {
+            Input::StoreResult {
+                operation, reply, ..
+            } => {
+                facts.wakes_business = true;
+                facts.may_change_timers = has_timers;
+                match reply {
+                    StoreReply::Outcome(StoreOutcome::Committed(commit)) => match commit {
+                        CommitFacts::PublicationAdmitted { .. } => {
+                            facts.fast_batch_step = true;
+                        }
+                        CommitFacts::DeliveryFinished {
+                            delivery,
+                            target,
+                            packet_id,
+                            ..
+                        } => {
+                            facts.finish = Some((*operation, *delivery));
+                            facts.fast_batch_step = true;
+                            facts.zero_effect_step = true;
+                            facts.ready_work = Some((*target, false));
+                            if has_outgoing_bindings {
+                                facts.outgoing_binding_prune =
+                                    match self.owner.connection_of(*target) {
+                                        Some(generation) => OutgoingPrune::Key((
+                                            ConnectionKey {
+                                                session: *target,
+                                                generation,
+                                            },
+                                            *packet_id,
+                                        )),
+                                        None => OutgoingPrune::Full,
+                                    };
+                            }
+                        }
+                        CommitFacts::DeliveryClaimed { target, .. }
+                        | CommitFacts::DeliveryConsumed { target, .. } => {
+                            facts.fast_batch_step =
+                                matches!(commit, CommitFacts::DeliveryClaimed { .. });
+                            facts.ready_work = Some((*target, false));
+                        }
+                        CommitFacts::DeliveryStarted {
+                            target, packet_id, ..
+                        }
+                        | CommitFacts::DeliveryPubrelReady {
+                            target, packet_id, ..
+                        }
+                        | CommitFacts::DeliveryExpired {
+                            target, packet_id, ..
+                        } => {
+                            facts.fast_batch_step = matches!(
+                                commit,
+                                CommitFacts::DeliveryStarted { .. }
+                                    | CommitFacts::DeliveryPubrelReady { .. }
+                            );
+                            facts.ready_work = Some((*target, false));
+                            if has_outgoing_bindings {
+                                facts.outgoing_binding_prune =
+                                    match self.owner.connection_of(*target) {
+                                        Some(generation) => OutgoingPrune::Key((
+                                            ConnectionKey {
+                                                session: *target,
+                                                generation,
+                                            },
+                                            *packet_id,
+                                        )),
+                                        None => OutgoingPrune::Full,
+                                    };
+                            }
+                        }
+                        CommitFacts::InboundReleased { .. } => {
+                            facts.fast_batch_step = true;
+                        }
+                        CommitFacts::RetainedQos0Stored { .. } => {}
+                        CommitFacts::SubscriptionsChanged { session, .. } => {
+                            facts.ready_work = Some((*session, false));
+                            if self.shards.is_some()
+                                && self.session_ids.contains(session)
+                                && self.owner.subscribe_in_flight(*operation)
+                            {
+                                // The committed session, answered or
+                                // resolved: its shard is notified once
+                                // its SUBACK enters the connection's
+                                // output, so retained replays never
+                                // overtake it (MQTT-3.8.4-1). An
+                                // UNSUBACK consumes no notification.
+                                self.pending_suback_notify.insert(*session);
+                            }
+                        }
+                        CommitFacts::WillPublished { .. } => {
+                            facts.will_progress = true;
+                        }
+                        CommitFacts::SessionLifecycle(_) => {
+                            self.lifecycle_answered_since_scan = true;
+                            facts.lifecycle_answered = true;
+                            facts.may_change_bindings = true;
+                            if has_outgoing_bindings {
+                                facts.outgoing_binding_prune = OutgoingPrune::Full;
+                            }
+                            facts.will_progress = matches!(
+                                self.owner.lifecycle_action_of(*operation),
+                                Some(SessionAction::EndWill { .. })
+                            );
+                        }
+                    },
+                    StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)) => {
+                        facts.was_rejected_certain = true;
+                        if has_outgoing_bindings {
+                            facts.outgoing_binding_prune = OutgoingPrune::Full;
+                        }
+                        if self.owner.lifecycle_operation_is_live(*operation) {
+                            self.lifecycle_answered_since_scan = true;
+                            facts.lifecycle_result = Some(*operation);
+                            facts.lifecycle_answered = true;
+                            // A fenced end is kept by the owner and issued
+                            // again: no refusal of the store's own.
+                            if !matches!(reason, mqttiumd_contract::outcome::RejectReason::Fenced) {
+                                facts.control_refusal = self.control_refusal(*operation);
+                            }
+                        }
+                    }
+                    _ => {
+                        if has_outgoing_bindings {
+                            facts.outgoing_binding_prune = OutgoingPrune::Full;
+                        }
+                    }
+                }
+            }
+            Input::WorkAvailable { session } | Input::WorkPage { session, .. } => {
+                facts.fast_batch_step = true;
+                facts.ready_work = Some((*session, false));
+            }
+            Input::Continue { .. } | Input::MessageClock { .. } | Input::DiscoverWills => {}
+            Input::Qos0EmitRefused { connection, .. } => {
+                facts.ready_work = Some((connection.session, false));
+            }
+            Input::WillPage { next, .. } => {
+                facts.will_progress = next.is_some();
+            }
+            Input::MaintainReceipts => {
+                facts.may_change_timers = has_timers;
+            }
+            Input::ReceiptsCollected {
+                effect,
+                collection,
+                reply,
+            } => {
+                facts.wakes_business = true;
+                facts.is_receipt_collected = true;
+                facts.may_change_timers = has_timers;
+                if let ReceiptCollectionReply::Applied {
+                    closure,
+                    removed,
+                    retained,
+                    more,
+                } = reply
+                    && self.owner.collection_reply_is_live(*effect, *collection)
+                {
+                    facts.collected = Some((*collection, *closure, *removed, *retained, *more));
+                }
+            }
+            Input::ConnectionClosed { .. }
+            | Input::EndSession { .. }
+            | Input::EndSessionWill { .. }
+            | Input::DetachSession { .. } => {
+                facts.returns_credit = true;
+                facts.may_change_bindings = true;
+                facts.may_change_timers = has_timers;
+                if has_outgoing_bindings {
+                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                }
+            }
+            Input::OpenSessionWillAt { connection, .. }
+            | Input::OpenSession { connection, .. }
+            | Input::OpenSessionAt { connection, .. } => {
+                facts.opening = Some(*connection);
+                facts.fast_batch_step = true;
+                facts.may_change_bindings = true;
+                facts.may_change_timers = has_timers;
+                if has_outgoing_bindings {
+                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                }
+                facts.previous_lifecycle = self.owner.lifecycle_op_for_connection(*connection);
+            }
+            Input::SessionEstablished {
+                session,
+                connection,
+                ..
+            } => {
+                facts.may_change_bindings = true;
+                facts.may_change_timers = has_timers;
+                if has_outgoing_bindings {
+                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                }
+                if connection.is_some() {
+                    facts.ready_work = Some((*session, true));
+                }
+            }
+            Input::ExpireSession { .. } => {
+                facts.may_change_bindings = true;
+                facts.may_change_timers = has_timers;
+                if has_outgoing_bindings {
+                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                }
+            }
+            Input::Recovery { .. } => {
+                facts.is_recovery = true;
+                facts.unbounded_work = true;
+                facts.may_change_bindings = true;
+                facts.may_change_timers = has_timers;
+                if has_outgoing_bindings {
+                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                }
+            }
+            Input::MessagesExpired { .. } => {
+                // Bounded by its own batch (the core refuses a larger
+                // one), not by a turn: refused for want of work, it would
+                // be handed back for ever. So is a recovery.
+                facts.unbounded_work = true;
+                facts.may_change_timers = has_timers;
+                if has_outgoing_bindings {
+                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                }
+            }
+            Input::ConnectionSettings { .. } | Input::Deadline { .. } => {
+                facts.may_change_timers = has_timers;
+                if has_outgoing_bindings {
+                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                }
+            }
+            // Classified on the data plane (`classify_input`).
+            Input::Packet { .. }
+            | Input::FrameResult { .. }
+            | Input::ObservedPuback { .. }
+            | Input::ObservedQos2Ack { .. } => {}
+        }
+        Ok(true)
+    }
+
+    /// The code that stops the broker when the definitive refusal of the
+    /// lifecycle operation `operation` settles it (`applied_other_first`).
+    fn control_refusal(&self, operation: OperationId) -> Option<&'static str> {
+        match self.owner.lifecycle_action_of(operation) {
+            Some(SessionAction::Detach { .. }) => Some("session_detach_rejected"),
+            Some(SessionAction::Expire { .. }) => Some("session_expire_rejected"),
+            // The end of a session that is still the one it
+            // names: refused, it is neither done nor owed
+            // again, and a successor would resume the
+            // session its client ended.
+            Some(SessionAction::Close { guard, .. }) if self.session_is_current(*guard) => {
+                Some("session_close_rejected")
+            }
+            Some(SessionAction::EndWill { guard, .. }) if self.session_is_current(*guard) => {
+                Some("session_will_end_rejected")
+            }
+            _ => None,
+        }
+    }
+
+    /// What an applied step of an input outside the data plane does first
+    /// (out of line): a definitive refusal that settled the current end,
+    /// detach or expiry stops the broker here, before anything below can
+    /// dispatch or close a connection and so drain the inputs again (a
+    /// successor's open would meet the session the refusal left in place);
+    /// then the page, reply and answer permits the input held return.
+    #[inline(never)]
+    fn applied_other_first(&mut self, facts: &StepFacts) -> Result<(), Failure> {
+        if let Some(code) = facts.control_refusal
+            && let Some(operation) = facts.lifecycle_result
+            && !self.owner.lifecycle_operation_is_live(operation)
+        {
+            return Err(Failure::plain(code));
+        }
+        if let Some(effect) = facts.page_effect {
+            self.dispose_page(effect);
+        }
+        if facts.reply_input && self.reply_room_waits {
+            self.reply_room_returned()?;
+        }
+        if let Some(effect) = facts.answer_effect {
+            self.dispose_answer(effect)?;
+            #[cfg(test)]
+            self.check_reply_permits("disposition");
+        }
+        Ok(())
+    }
+
+    /// The rest of an applied step of an input outside the data plane
+    /// before its dispatch (out of line): whether its lifecycle answer
+    /// settled the operation, read before a nested step replaces it; the
+    /// session request an open binds; the maintenance, collection and
+    /// finish its answer reports.
+    #[inline(never)]
+    fn applied_other_then(&mut self, facts: &mut StepFacts) -> Result<(), Failure> {
+        if let Some(operation) = facts.lifecycle_result {
+            facts.lifecycle_settled = !self.owner.lifecycle_operation_is_live(operation);
+        }
+        if let Some(connection) = facts.opening {
+            self.bind_session_request(connection, facts.previous_lifecycle);
+        }
+        if facts.wakes_business && self.owner.collection_ready() {
+            self.maintenance_needed = true;
+        }
+        if let Some(collected) = facts.collected.take() {
+            self.receipt_collection_applied(collected)?;
+        }
+        if let Some((id, delivery)) = facts.finish {
+            self.counted()
+                .emit_with("core_finish_observed", || {
+                    json!({
+                        "operation": operation(id),
+                        "details": {"delivery": delivery_text(delivery)},
+                    })
+                })
+                .map_err(event_failure)?;
+        }
+        Ok(())
+    }
+
+    /// What an applied step of an input outside the data plane does after
+    /// its dispatch (out of line): its lifecycle answer applied, the opens
+    /// parked aside for the lifecycle taken back, the Wills moved on.
+    #[inline(never)]
+    fn other_input_settled(&mut self, facts: &StepFacts, absorbed: bool) -> Result<(), Failure> {
+        if let Some(operation) = facts.lifecycle_result {
+            self.lifecycle_result_applied(operation, facts.lifecycle_settled);
+            if self.will_connect_waits() {
+                self.ask_will_read_for_connect();
+            }
+        }
+        // An open parked aside for the lifecycle may go once a
+        // lifecycle answer is applied: taken back in this pass,
+        // behind the lanes selected first, rather than at the next.
+        // An open is released at most once per answer applied (its
+        // park then sees this step). The step it takes is counted
+        // once, with the growth of the lane in this step, under the
+        // bound of the drain.
+        if facts.lifecycle_answered && !self.inputs.aside().is_empty() {
+            let free = self.owner.outbox().free_slots();
+            let releases = &self.releases;
+            let mut opens = Vec::new();
+            self.inputs
+                .release_aside_opens(|park| park_released(releases, free, park), &mut opens);
+            self.put_back_opens(&mut opens);
+        }
+        // Only a transition the owner applied moves the Wills on.
+        if facts.will_progress && !absorbed {
+            // A committed Will's step names the sessions it stored a
+            // delivery for (`last_inline_ready_target`), woken below.
+            self.continue_will_discovery()?;
+        }
         Ok(())
     }
     /// The notifications an inline dispatch left: attached connections,
@@ -12240,10 +12267,56 @@ struct HeldEmission {
     since: Instant,
     released: bool,
 }
+#[derive(Default)]
 enum OutgoingPrune {
+    #[default]
     None,
     Key((ConnectionKey, OutboundPacketId)),
     Full,
+}
+/// What the step loop reads of the input it steps, classified once before
+/// the step: by `Runtime::classify_input` on the data plane (a packet, a
+/// frame result, an observed acknowledgement), by
+/// `Runtime::classify_other_input` for every other input.
+#[derive(Default)]
+struct StepFacts {
+    /// An input outside the data plane: the dispositions of its step that
+    /// concern only those inputs are read (`Runtime::applied_other_first`,
+    /// `Runtime::applied_other_then`, `Runtime::other_input_settled`).
+    other: bool,
+    business: Option<ConnectionGeneration>,
+    ready_work: Option<(SessionId, bool)>,
+    outgoing_binding_prune: OutgoingPrune,
+    observed_puback: Option<(ConnectionKey, OutboundPacketId, u8, PubackTarget)>,
+    fast_batch_step: bool,
+    zero_effect_step: bool,
+    stepped_release: bool,
+    wakes_business: bool,
+    returns_credit: bool,
+    may_change_bindings: bool,
+    may_change_timers: bool,
+    is_receipt_collected: bool,
+    is_recovery: bool,
+    // Only inputs outside the data plane set the fields below.
+    /// Bounded by its own batch, not by a turn (a recovery, the removal of
+    /// a message-expiry sweep).
+    unbounded_work: bool,
+    /// A notification of stored work without delivery shards: its read
+    /// takes a page permit first.
+    offers_work: bool,
+    answer_effect: Option<EffectId>,
+    reply_input: bool,
+    page_effect: Option<EffectId>,
+    finish: Option<(OperationId, DeliveryId)>,
+    collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)>,
+    will_progress: bool,
+    opening: Option<ConnectionGeneration>,
+    previous_lifecycle: Option<OperationId>,
+    lifecycle_result: Option<OperationId>,
+    lifecycle_answered: bool,
+    lifecycle_settled: bool,
+    was_rejected_certain: bool,
+    control_refusal: Option<&'static str>,
 }
 
 struct Sink<'a, 'b> {
