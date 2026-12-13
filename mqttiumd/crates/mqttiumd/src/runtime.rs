@@ -7416,6 +7416,8 @@ impl Runtime<'_> {
                     // applied before anything below can drain the inputs
                     // again.
                     let inline_close = std::mem::take(&mut self.sink_close);
+                    // The ended outputs go with their close list.
+                    let inline_ended = std::mem::take(&mut self.sink_output_ended);
                     // Published before any callback below can re-enter
                     // the drain: an input refused there sees it.
                     if inline_accepted != 0 {
@@ -7455,7 +7457,7 @@ impl Runtime<'_> {
                         return Err(error);
                     }
                     if !inline_close.is_empty() {
-                        self.inline_closes(inline_close)?;
+                        self.inline_closes(inline_close, inline_ended)?;
                     }
                     if inline_accepted != 0 || had_close_or_change {
                         self.session_cardinality_dirty = true;
@@ -7659,6 +7661,7 @@ impl Runtime<'_> {
     fn inline_closes(
         &mut self,
         mut close: Vec<(ConnectionGeneration, &'static str)>,
+        mut ended: Vec<ConnectionGeneration>,
     ) -> Result<(), Failure> {
         {
             let mut res = Ok(());
@@ -7672,9 +7675,7 @@ impl Runtime<'_> {
                 {
                     continue;
                 }
-                let closed = if code == "outgoing_queue_full"
-                    && self.sink_output_ended.contains(&generation)
-                {
+                let closed = if code == "outgoing_queue_full" && ended.contains(&generation) {
                     self.close_at_transport_end(generation, code)
                 } else {
                     self.close(generation, code)
@@ -7687,7 +7688,10 @@ impl Runtime<'_> {
             if self.sink_close.is_empty() {
                 self.sink_close = close;
             }
-            self.sink_output_ended.clear();
+            if self.sink_output_ended.is_empty() {
+                ended.clear();
+                self.sink_output_ended = ended;
+            }
             res?;
         }
         if !self.timers.is_empty() {
@@ -8417,6 +8421,8 @@ impl Runtime<'_> {
         // the inputs again, and a dispatch nested there starts from empty
         // vectors and handles its own.
         let mut close = std::mem::take(&mut self.sink_close);
+        // The ended outputs go with their close list.
+        let mut ended = std::mem::take(&mut self.sink_output_ended);
         // Published before anything below can close a connection and
         // drain the inputs again: an input refused there sees it.
         if report.accepted + retried != 0 {
@@ -8505,9 +8511,7 @@ impl Runtime<'_> {
                 {
                     continue;
                 }
-                let closed = if code == "outgoing_queue_full"
-                    && self.sink_output_ended.contains(&generation)
-                {
+                let closed = if code == "outgoing_queue_full" && ended.contains(&generation) {
                     self.close_at_transport_end(generation, code)
                 } else {
                     self.close(generation, code)
@@ -8520,7 +8524,10 @@ impl Runtime<'_> {
             if self.sink_close.is_empty() {
                 self.sink_close = close;
             }
-            self.sink_output_ended.clear();
+            if self.sink_output_ended.is_empty() {
+                ended.clear();
+                self.sink_output_ended = ended;
+            }
             res?;
         }
         if had_close_or_change && !self.timers.is_empty() {
