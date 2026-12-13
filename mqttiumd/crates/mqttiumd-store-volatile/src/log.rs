@@ -1393,12 +1393,14 @@ impl LogStore {
             if path.try_exists().map_err(OpenError::WriterLock)? {
                 drop(lease);
             } else {
-                // A second segment without a checkpoint is no state this
-                // store leaves: it is kept, and nothing is created over it.
+                // A segment without a checkpoint is no state this store
+                // leaves (an orphan holding acknowledged frames, or a file
+                // the store did not make): it is kept, and nothing is
+                // created over it.
                 // Looked at under the lease only: before it, another process
                 // may have created the store and left a rotation that this
                 // open must recover, not report.
-                if !names_nothing(&next_path) {
+                if !names_nothing(&wal_path) || !names_nothing(&next_path) {
                     return Err(OpenError::Corrupt);
                 }
                 let temp_dir = own_temp_dir(&mut points, path)?;
