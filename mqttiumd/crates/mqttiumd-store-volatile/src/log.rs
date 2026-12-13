@@ -337,6 +337,14 @@ const ADMIN_COLLECT_CLOSED_EPOCHS: u8 = 4;
 
 static ROTATE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Moves the counter of the temporary names of this process to `seq` at
+/// least, in instrumented builds: a test reproduces the names a restarted
+/// process with the same process id would give.
+#[cfg(feature = "log-write-points")]
+pub fn advance_temporary_names_to(seq: u64) {
+    ROTATE_SEQ.fetch_max(seq, Ordering::Relaxed);
+}
+
 /// Pure-Rust Slice-by-8 Castagnoli CRC-32C (`0x82F63B78` reflected polynomial).
 const CRC32C_TABLES: [[u32; 256]; 8] = {
     let mut tables = [[0u32; 256]; 8];
@@ -568,17 +576,32 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// name, which no open adopts or removes (the operator removes it). A
 /// `dir` created meanwhile by anyone is refused, untouched.
 fn publish_temp_dir(points: &mut Points, dir: &Path) -> Result<(), OpenError> {
-    let seq = ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut name = dir.as_os_str().to_os_string();
-    name.push(format!(".{}.{seq}.new", std::process::id()));
-    let built = PathBuf::from(name);
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(&built).map_err(OpenError::WriterLock)?;
+    // A name an interrupted open left (a restarted process can have the
+    // same process id and counter, as process 1 of a container) is never
+    // adopted nor removed: the next name is taken.
+    let mut tries = 0;
+    let built = loop {
+        let seq = ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut name = dir.as_os_str().to_os_string();
+        name.push(format!(".{}.{seq}.new", std::process::id()));
+        let built = PathBuf::from(name);
+        match builder.create(&built) {
+            Ok(()) => break built,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && tries < BUILT_NAME_TRIES =>
+            {
+                tries += 1;
+            }
+            Err(error) => return Err(naming(&built, error)),
+        }
+    };
     let record = built.join(TEMP_OWNER);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -603,6 +626,17 @@ fn publish_temp_dir(points: &mut Points, dir: &Path) -> Result<(), OpenError> {
         });
     }
     points.sync(StorePoint::OwnerRenamed, || sync_parent_dir(dir))
+}
+
+/// How many names already taken a publication of the temporary directory
+/// skips before it gives up.
+const BUILT_NAME_TRIES: u32 = 64;
+
+/// `error`, of the operation on `path`, with the path in its message: the
+/// operator sees which name to look at.
+fn naming(path: &Path, error: std::io::Error) -> OpenError {
+    let message = format!("{}: {error}", path.display());
+    OpenError::WriterLock(std::io::Error::new(error.kind(), message))
 }
 
 /// Whether `record` is a regular file, read without following a link,
