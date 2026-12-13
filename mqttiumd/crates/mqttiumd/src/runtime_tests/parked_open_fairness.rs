@@ -1085,3 +1085,51 @@ fn a_prerequisite_borrows_the_number_of_the_connect_waiting_for_it() {
         },
     );
 }
+
+/// Property: no younger operation of the same client starts a flight
+/// ahead of a parked open (record 0069, parked opens): a later CONNECT of
+/// the same Client Identifier waits as a pending CONNECT for the earlier
+/// one's open (`Runtime::takeover_blocked_by`), and the parked open is
+/// submitted first. The parked open is a Clean Start refused against the
+/// wave's first group.
+#[test]
+fn a_younger_connect_of_the_same_client_waits_behind_a_parked_open() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        detached_subject(runtime);
+        detached_expiring(runtime, 16);
+        queue_expiries(runtime, &clock, 16);
+        let (older, mut older_client) = connect_into_the_wave(
+            runtime,
+            subject_connect(true, SessionExpiry::After(600)),
+            |_| {},
+        );
+        let (younger, mut younger_client) = patient_peer(runtime);
+        runtime
+            .connect(younger, subject_connect(false, SessionExpiry::After(600)))
+            .unwrap();
+        assert_eq!(place(runtime, younger), Some(Place::PendingConnect));
+        let deadline = Instant::now() + PATIENCE;
+        while place(runtime, older) != Some(Place::Submitted) {
+            assert!(
+                Instant::now() < deadline,
+                "the parked open was never submitted"
+            );
+            assert!(
+                runtime.owner.lifecycle_op_for_connection(younger).is_none(),
+                "the younger CONNECT's open started a flight first"
+            );
+            assert_eq!(place(runtime, younger), Some(Place::PendingConnect));
+            group(runtime);
+        }
+        assert!(runtime.owner.lifecycle_op_for_connection(younger).is_none());
+        connack(runtime, &mut older_client);
+        // The younger then takes the session over.
+        until(runtime, |r| {
+            r.session_requests.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && !r.owner.session_status().lifecycle_pending
+        });
+        assert_eq!(served_frame(runtime, &mut younger_client).0, 0x20);
+    });
+}
