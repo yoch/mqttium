@@ -1571,11 +1571,6 @@ struct Runtime<'a> {
     /// as a writer that has not answered it yet holds it.
     #[cfg(test)]
     hold_inbound_released: bool,
-    /// A test keeps every effect in the owner's box while it is set: no
-    /// dispatch hands one on, and no step submits one inline, as a writer
-    /// that takes nothing would.
-    #[cfg(test)]
-    hold_effects: bool,
     /// A test holds every answer of a receipt collection back from the
     /// lanes (`held_results`) while it is set: the collection stays
     /// outstanding.
@@ -3162,7 +3157,7 @@ impl Runtime<'_> {
             return;
         }
         let mut arrival: BTreeMap<ConnectionGeneration, u64> = BTreeMap::new();
-        for (request, pending) in &self.session_requests {
+        for (request, pending) in self.session_requests.iter() {
             arrival.entry(pending.connection).or_insert(*request);
         }
         self.inputs.insert_opens(opens, |input| {
@@ -4670,18 +4665,6 @@ impl Runtime<'_> {
         }
     }
 
-    /// Whether a test keeps every effect in the box (`hold_effects`).
-    #[inline(always)]
-    fn effects_held(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.hold_effects
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
 
     fn ordinary_room(&self) -> usize {
         ordinary_room(
