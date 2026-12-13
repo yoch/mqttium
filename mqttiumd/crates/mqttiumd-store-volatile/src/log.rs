@@ -2012,7 +2012,12 @@ impl LogStore {
             let _ = remove_file(&tmp);
             return Err(NextFailure::NotNamed(OpenError::WriterLock(error)));
         }
-        let renamed = std::fs::rename(&tmp, &self.next_path)
+        // The temporary name must name the file written, and `.mlog.next`
+        // nothing: a file there is someone else's and is not replaced.
+        if !still_names(&tmp, id) {
+            return Err(NextFailure::Unexplained);
+        }
+        let renamed = rename_no_replace(&tmp, &self.next_path)
             .and_then(|()| self.points.pass(StorePoint::NextRenamed));
         // Reconciled by the identity of the descriptor kept, whatever the
         // rename reported: frames appended to a file `.mlog.next` does not
@@ -2418,6 +2423,13 @@ impl LogStore {
         self.points
             .pass(StorePoint::Promoting)
             .map_err(OpenError::WriterLock)?;
+        // Only the file appended to is promoted: another one at
+        // `.mlog.next` is someone else's, and is neither moved nor
+        // overwritten.
+        if !names(&self.next_path, rotation.next_id) {
+            self.stalled = true;
+            return Err(OpenError::Corrupt);
+        }
         let renamed = std::fs::rename(&self.next_path, &self.wal_path)
             .and_then(|()| self.points.pass(StorePoint::PromotedRenamed));
         // Reconciled by identity whatever the rename reported: a success is
@@ -2429,12 +2441,13 @@ impl LogStore {
             return Err(OpenError::WriterLock(renamed.err().unwrap_or_else(|| {
                 std::io::Error::other("log_promotion_not_done")
             })));
-        } else if renamed.is_ok() {
+        } else if renamed.is_ok() && names_nothing(&self.next_path) {
             // Reported done, but `.mlog` does not name the file appended
             // to (or its identity cannot be read): the frames since `R1`
             // may lie in a file no name leads to. The whole state is
             // checkpointed and a fresh log rooted there (`repair_now`),
-            // before any other frame is written.
+            // before any other frame is written. A file left at
+            // `.mlog.next` is no state the store leaves: a stall below.
             self.compact_at = self.checkpoint_bytes;
             self.repair = Some(Repair::Checkpoint);
             return Ok(());
