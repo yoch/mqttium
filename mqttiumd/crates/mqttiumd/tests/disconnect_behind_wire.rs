@@ -215,7 +215,9 @@ fn disconnect_behind_a_waiting_publication(reset: bool) {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        client.write_all(&connect_311_with_will(b"behind-311")).unwrap();
+        client
+            .write_all(&connect_311_with_will(b"behind-311"))
+            .unwrap();
         assert_eq!(read_packet(&mut client), (0x20, vec![0, 0]), "{mode:?}");
         let opened = broker.opened();
         let connection = opened.last().unwrap().clone();
@@ -246,7 +248,9 @@ fn disconnect_behind_a_waiting_publication(reset: bool) {
         let mut byte = [0u8; 1];
         match watcher.read(&mut byte) {
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            other => panic!("{mode:?}, reset {reset}: the Will was published: {other:?} {byte:02x?}"),
+            other => {
+                panic!("{mode:?}, reset {reset}: the Will was published: {other:?} {byte:02x?}")
+            }
         }
     }
 }
