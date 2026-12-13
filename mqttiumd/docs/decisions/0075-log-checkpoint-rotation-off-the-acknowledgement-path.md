@@ -56,8 +56,14 @@ depend on one sector write; this record describes the corrected form.
   file (never an existing one: a name there could be a link to someone's
   file), written and synced; the built directory is synced, renamed to
   `<path>.mqttiumd-tmp` only if that name does not exist
-  (`renameat2(RENAME_NOREPLACE)` on Linux; elsewhere a check just before
-  the rename), and the parent directory synced. So the name holds a whole
+  (`renameat2(RENAME_NOREPLACE)` on Linux with the GNU C library, where
+  the guarantee is the kernel's; elsewhere, musl included, since the `nix`
+  crate exposes `renameat2` with the GNU C library only, the absence is
+  checked just before a plain rename, which would replace an empty
+  directory created in between: excluded by the stable-directory
+  assumption, not prevented), and the parent directory synced. A file
+  system without the no-replace rename (`EINVAL`) makes the first open
+  fail with an error that names the built directory and the cause. So the name holds a whole
   marked directory or nothing. A failure before the rename removes what
   was built. An interrupted first open (a crash or a power loss before the
   rename) leaves only `<path>.mqttiumd-tmp.<pid>.<seq>.new`, which no open
