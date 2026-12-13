@@ -74,6 +74,20 @@ pub enum Belief {
     ReleaseFenced { op: usize },
 }
 
+/// The place an ended control request takes in `Shadow::retained`: no
+/// operation of an exchange.
+pub const CONTROL_RETAINED: usize = usize::MAX;
+
+/// A SUBSCRIBE or UNSUBSCRIBE of the producer submitted to the store.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Control {
+    pub operation: OperationId,
+    /// The effect of its `Persist`.
+    pub persist: EffectId,
+    /// What a commit of it establishes: the next route revision.
+    pub facts: CommitFacts,
+}
+
 /// One exchange of the producer, under one Packet Identifier.
 #[derive(Clone, Debug)]
 pub struct Exchange {
@@ -108,8 +122,9 @@ pub struct Shadow {
     pub answered_on_accept: bool,
     /// The operations of ended exchanges the owner still retains, the
     /// oldest first, at most `retained_operations` of them: when an
-    /// exchange ends its admission then the operation that ended it, and a
-    /// fenced release when it is issued again.
+    /// exchange ends its admission then the operation that ended it, a
+    /// fenced release when it is issued again, and an ended control request
+    /// ([`CONTROL_RETAINED`]).
     pub retained: VecDeque<usize>,
     /// The bound of `retained` (`OwnerConfig::retained_operations`).
     pub retained_operations: usize,
@@ -134,6 +149,12 @@ pub struct Shadow {
     /// A lifecycle `Persist` of the producer was emitted and is not
     /// answered: every PUBLISH is held back (`publish_gate`).
     pub lifecycle_pending: bool,
+    /// The control request of the producer whose store result is pending:
+    /// every PUBLISH is held back while it is (`publish_gate`).
+    pub control: Option<Control>,
+    /// A control request of the producer committed: its subscription is a
+    /// route.
+    pub subscribed: bool,
 }
 
 /// The packet identifier of an inbound frame of the producer, and the frame.
@@ -149,6 +170,24 @@ fn producer_frame(effect: &Effect) -> Option<(u16, &OutboundFrame)> {
         },
         _ => None,
     }
+}
+
+/// The commit facts of a control request of the producer: the session's
+/// subscriptions changed at the route revision after the one it read.
+fn control_facts(recipe: &Recipe) -> Option<CommitFacts> {
+    let update = match recipe {
+        Recipe::UpdateSubscriptions(update) => update,
+        Recipe::ReplaySubscriptions(replay) => &replay.update,
+        Recipe::TimedReplaySubscriptions(timed) => &timed.replay.update,
+        _ => return None,
+    };
+    (update.session == PRODUCER).then(|| CommitFacts::SubscriptionsChanged {
+        session: update.session,
+        route_revision: update
+            .route_revision
+            .checked_next()
+            .expect("a route revision far from exhaustion"),
+    })
 }
 
 /// The exchange a recipe of the producer's inbound QoS 2 work names.
@@ -323,6 +362,33 @@ impl Shadow {
             } => self.op_of(*operation).map(|op| (op, *effect, reply)),
             _ => None,
         };
+        // The terminal result of the pending control request ends it.
+        if let (
+            Some(control),
+            Input::StoreResult {
+                effect,
+                operation,
+                reply: StoreReply::Outcome(outcome),
+            },
+        ) = (self.control, input)
+            && control.operation == *operation
+            && control.persist == *effect
+        {
+            // The owner retains the ended request among the operations it
+            // keeps, the oldest of them leaving.
+            match outcome {
+                StoreOutcome::Committed(_) => {
+                    self.control = None;
+                    self.subscribed = true;
+                    self.retain(CONTROL_RETAINED);
+                }
+                StoreOutcome::RejectedCertain(_) => {
+                    self.control = None;
+                    self.retain(CONTROL_RETAINED);
+                }
+                StoreOutcome::PendingOrUnknown | StoreOutcome::RetiredOutcomeUnavailable => {}
+            }
+        }
         if let Some((op, effect, _)) = result
             && self.owed_answer == Some(op)
             && self.ops[op].persist == effect
@@ -334,6 +400,14 @@ impl Shadow {
                 Effect::Persist { command } => {
                     if matches!(command.recipe.get(), Recipe::SessionLifecycle(_)) {
                         self.lifecycle_pending = true;
+                    }
+                    if let Some(facts) = control_facts(command.recipe.get()) {
+                        self.control = Some(Control {
+                            operation: command.recipe.get().operation(),
+                            persist: *id,
+                            facts,
+                        });
+                        continue;
                     }
                     let Some((kind, pid, exchange, facts)) = recipe_target(command.recipe.get())
                     else {

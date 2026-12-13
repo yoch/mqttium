@@ -4,11 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use mqttiumd_core::contract::capacity::{Resource, WakeCondition};
+use mqttiumd_core::contract::effects::Input;
 use mqttiumd_core::contract::step::StepOutcome;
 use mqttiumd_core::owner::RawExchangeState;
 
 use super::check::{
-    Attributed, Class, Kind, Observation, attribute, class_of, compare, derive, divergence,
+    Attributed, Class, Derived, Kind, Observation, attribute, class_of, compare, derive, divergence,
 };
 use super::gaps::{Cause, cause};
 use super::registry::{Registry, point_key};
@@ -105,6 +107,12 @@ pub struct Report {
     pub state_checks: u64,
     /// The mandatory rows each profile stepped ([`MANDATORY_ROWS`]).
     pub mandatory: BTreeMap<&'static str, BTreeSet<&'static str>>,
+    /// PUBLISH probes held back by a pending control result and handed
+    /// back intact with nothing emitted (mandatory coverage).
+    pub held_deferred: u64,
+    /// Those PUBLISHes, retried after the control result, that passed the
+    /// gate and were applied (mandatory coverage).
+    pub retry_passed: u64,
 }
 
 impl Report {
@@ -134,10 +142,26 @@ impl Report {
 
     /// Records as a finding every mandatory observation the exploration
     /// never made: in each profile, the rows of the release wake asked
-    /// while the continuation is outstanding and with nothing selected
-    /// (record 0074).
+    /// while the continuation is outstanding and with nothing selected;
+    /// in some profile, a PUBLISH held back by a pending control result
+    /// and handed back intact, and its retry after the result passing the
+    /// gate (record 0074, `publish_gate`).
     pub fn require_mandatory(&mut self) {
         let mut missing = Vec::new();
+        for (count, what) in [
+            (
+                self.held_deferred,
+                "a PUBLISH held back by a pending control result, handed back intact",
+            ),
+            (
+                self.retry_passed,
+                "a PUBLISH handed back by the gate, retried after the control result and applied",
+            ),
+        ] {
+            if count == 0 {
+                missing.push(("every profile", format!("never observed: {what}")));
+            }
+        }
         for profile in super::world::PROFILES {
             for rule in MANDATORY_ROWS {
                 if !self
@@ -191,12 +215,14 @@ pub fn replay(profile: Profile, trace: &[Action]) -> Option<World> {
 pub fn signature(world: &World) -> String {
     let shadow = &world.shadow;
     let mut out = format!(
-        "conn:{} owed:{:?} wake:{} cursor:{} lifecycle:{}|",
+        "conn:{} owed:{:?} wake:{} cursor:{} lifecycle:{} control:{} subscribed:{}|",
         shadow.conn.is_some(),
         shadow.owed_answer,
         shadow.continuation.is_some(),
         shadow.release_cursor,
-        shadow.lifecycle_pending
+        shadow.lifecycle_pending,
+        shadow.control.is_some(),
+        shadow.subscribed
     );
     for raw_pid in PIDS {
         let stored = world.owner.raw_exchange(PRODUCER, pid(raw_pid));
@@ -260,6 +286,14 @@ fn successors(world: &World) -> Vec<Action> {
         }
         return out;
     }
+    // The store that answers every `Persist` when it accepts it owes the
+    // control request its answer before any other input.
+    if shadow.control.is_some() {
+        out.push(Action::ControlResult);
+        if shadow.answered_on_accept {
+            return out;
+        }
+    }
     if shadow.conn.is_some() {
         for raw_pid in PIDS {
             out.push(Action::Publish {
@@ -269,6 +303,11 @@ fn successors(world: &World) -> Vec<Action> {
             out.push(Action::Pubrel { pid: raw_pid });
         }
         out.push(Action::Close);
+        // One control request per history, held unanswered while the
+        // rest of the alphabet runs.
+        if shadow.control.is_none() && !shadow.subscribed {
+            out.push(Action::Subscribe);
+        }
         // A PUBREL short of the room of its release is consumed into a
         // requested release (record 0074).
         for (raw_pid, slot) in &shadow.slots {
@@ -357,6 +396,9 @@ fn probes(world: &World) -> Vec<(Action, bool)> {
                 true,
             ));
         }
+        return out;
+    }
+    if shadow.answered_on_accept && shadow.control.is_some() {
         return out;
     }
     if shadow.conn.is_some() {
@@ -648,12 +690,143 @@ pub fn run_probe(
             ));
         }
     }
+    // A PUBLISH the pending control result holds back is handed back
+    // intact; once the result is in, the input handed back passes the gate.
+    let gated = derived.facts.get("publish_gate") == Some("held") && world.shadow.control.is_some();
+    let Some((stepped, returned)) = judge(
+        registry, profile, trace, sig, probe, fill, &mut world, &derived, state, None, report,
+    ) else {
+        return;
+    };
+    if !gated {
+        return;
+    }
+    // Handed back to wait for the result, not for a capacity: only that
+    // deferral is the gate's.
+    let StepOutcome::NeedCapacity { input, need, .. } = stepped.outcome else {
+        return;
+    };
+    if need.resource != Resource::ResultSlots || need.wake != WakeCondition::ResultDelivered {
+        return;
+    }
+    if returned == Some(true) && stepped.effects.is_empty() {
+        report.held_deferred += 1;
+    }
+    let mut after = trace.to_vec();
+    after.push(Action::ControlResult);
+    // The result is delivered with the box emptied, its answer taking a
+    // place; the retry runs at the same filling as the probe.
+    world.drain();
+    let answered = world.act(&Action::ControlResult).map(|done| done.outcome);
+    if !matches!(answered, Some(StepOutcome::Applied { .. })) {
+        let detail = format!("the control result is not applied: {answered:?}");
+        report.record(Finding {
+            rule: "control".into(),
+            kind: Kind::Disposition,
+            cause: Cause::Unclassified,
+            profile: profile.name,
+            trace: after,
+            probe: None,
+            fill,
+            point: String::new(),
+            variant: detail.clone(),
+            detail,
+        });
+        return;
+    }
+    world.drain();
+    world.fill(fill);
+    let free = world.owner.outbox().free_slots();
+    let Some(retried) = derive(registry, &world, probe, free) else {
+        return;
+    };
+    let (Class::Modelled(state), Some("open")) =
+        (retried.class.clone(), retried.facts.get("publish_gate"))
+    else {
+        let detail = format!(
+            "the retry after the control result is at {} with publish_gate {:?}",
+            retried.class,
+            retried.facts.get("publish_gate")
+        );
+        report.record(Finding {
+            rule: "control".into(),
+            kind: Kind::Disposition,
+            cause: Cause::Unclassified,
+            profile: profile.name,
+            trace: after,
+            probe: Some(*probe),
+            fill,
+            point: String::new(),
+            variant: detail.clone(),
+            detail,
+        });
+        return;
+    };
+    let sig = signature(&world);
+    if let Some((stepped, _)) = judge(
+        registry,
+        profile,
+        &after,
+        &sig,
+        probe,
+        fill,
+        &mut world,
+        &retried,
+        state,
+        Some(input),
+        report,
+    ) && matches!(stepped.outcome, StepOutcome::Applied { .. })
+    {
+        report.retry_passed += 1;
+    }
+}
+
+/// Selects the row of `derived` (`state` its class), records its coverage,
+/// steps `probe` on `world`, or `input` when it is the retry of an input
+/// handed back, and compares the owner with the row. Returns the step and
+/// whether an input handed back is the one given.
+#[allow(clippy::too_many_arguments)]
+fn judge(
+    registry: &Registry,
+    profile: Profile,
+    trace: &[Action],
+    sig: &str,
+    probe: &Action,
+    fill: usize,
+    world: &mut World,
+    derived: &Derived,
+    state: &'static str,
+    input: Option<Input>,
+    report: &mut Report,
+) -> Option<(super::world::Stepped, Option<bool>)> {
+    let retry = input.is_some();
+    let context = variant_context(world, probe, fill);
+    let cause = cause(derived, probe);
+    let finding = |rule: &str, kind: Kind, point: String, detail: String| {
+        let detail = if retry {
+            format!("retry of the PUBLISH handed back, after the control result: {detail}")
+        } else {
+            detail
+        };
+        Finding {
+            rule: rule.into(),
+            kind,
+            cause,
+            profile: profile.name,
+            trace: trace.to_vec(),
+            probe: Some(*probe),
+            fill,
+            point,
+            variant: format!("{detail} | {context}"),
+            detail,
+        }
+    };
     let key = point_key(state, derived.event, &derived.point);
     let index = match registry.select(state, derived.event, &derived.point) {
         Ok(index) => index,
         Err(detail) => {
             report.record(finding("selection", Kind::Disposition, key, detail));
-            return;
+            return None;
         }
     };
     let rule = &registry.rules[index];
@@ -675,9 +848,9 @@ pub fn run_probe(
     let shadow_before = world.shadow.clone();
     let pre_raw = world.owner.raw_exchange(PRODUCER, pid(derived.pid));
     let revision = world.owner.revision();
-    let expected = world.input(probe);
-    let Some(stepped) = world.act(probe) else {
-        return;
+    let (expected, stepped) = match input {
+        Some(input) => (world.copy_input(&input), world.step(input)),
+        None => (world.input(probe), world.act(probe)?),
     };
     let absorbed = world.owner.last_step_absorbed();
     let returned_input_matches = match &stepped.outcome {
@@ -718,11 +891,12 @@ pub fn run_probe(
                 class_of(post_raw.as_ref())
             ),
         ));
-        return;
+        return Some((stepped, returned_input_matches));
     }
     for (kind, detail) in compare(rule, &observation) {
         report.record(finding(&rule.id, kind, key.clone(), detail));
     }
+    Some((stepped, returned_input_matches))
 }
 
 /// The context that tells occurrences of one finding apart: the shape of
