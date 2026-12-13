@@ -3062,6 +3062,36 @@ fn a_reopen_at_the_cap_while_no_image_can_be_written_is_refused_then_recovers() 
     crashed.recovers("once an image can be written again");
 }
 
+/// A promotion that keeps failing at the cap (the checkpoint installed,
+/// `.mlog.next` not renamed) is no recoverable refusal: a frame refused
+/// there is not reported as temporary, and maintenance is not deferred.
+#[test]
+fn a_failing_promotion_at_the_cap_is_not_a_temporary_refusal() {
+    let script = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![StorePoint::Promoting],
+        broken: true,
+        ..Script::default()
+    }));
+    let mut run = Run::new("cap-promotion", &script);
+    run.step_until(|r| r.next().exists());
+    let mut refused = false;
+    for _ in 0..64 {
+        if run.step_once() == Ok(false) {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "a write at the cap is refused");
+    assert!(
+        script.lock().unwrap().seen.contains(&StorePoint::Promoting),
+        "the promotion is attempted"
+    );
+    assert!(
+        !run.world.store.refused_at_cap(),
+        "a failed promotion is reported as a temporary refusal"
+    );
+}
+
 /// One flipped bit of the flags of a header this binary wrote is damage,
 /// reported `Corrupt`: the header's check matches it with one of the two
 /// legal flags values. A header written whole with other flags, its check
