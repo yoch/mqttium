@@ -2489,6 +2489,151 @@ fn pages_set_aside_keep_their_read_credit() {
     socket.close();
 }
 
+/// The shard keeps making progress when its read credits are all held by
+/// pages set aside: with the payload cache full of A's delivery and the
+/// credits held by pages that do not fit, A's acknowledgement still
+/// reaches the store, and its finish frees the room the pages wait for.
+/// A read the credits refuse must not stand in front of the finish.
+#[test]
+fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
+    let mut limits = Limits::BOUNDED;
+    limits.in_flight = 2;
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+    } = harness_sized("refused-read-finish", PayloadBytes::new(8), 6, limits);
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let a = SessionId::new(1);
+    let loads = attach_all(&mut worker, &commands, &requests, &socket, &[a]);
+    reply
+        .send(Response::Work {
+            effect: loads[&a],
+            session: a,
+            result: Ok(mqttiumd_store_api::WorkPage {
+                items: BoundedVec::with_capacity(0).unwrap(),
+                next: None,
+            }),
+        })
+        .unwrap();
+    worker.drain_store_replies().unwrap();
+    worker.drain_inputs().unwrap();
+
+    // A's delivery, claimed inline, fills the cache.
+    let source = LogicalOwnerId::new(0);
+    let claim = DelegatedClaim {
+        delivery: DeliveryId {
+            publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
+            index: 0,
+        },
+        target: a,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        generation: ConnectionGeneration::new(11),
+    };
+    worker.pending_inline.push_back(PendingInlineItem {
+        claim,
+        topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
+        payload: SharedBytes::copy_from(b"aaaaaaaa", 1024).unwrap(),
+        properties: None,
+    });
+    worker.drain_pending_inline().unwrap();
+
+    // Five sessions more, each with a page of one byte: the store answers
+    // every read the shard submits.
+    let others: Vec<SessionId> = (2..=6).map(SessionId::new).collect();
+    let mut loads = attach_all(&mut worker, &commands, &requests, &socket, &others);
+    let mut seq = 10;
+    let mut finish = None;
+    let mut claims = Vec::new();
+    let mut serve = |worker: &mut DeliveryShardWorker,
+                     loads: &mut std::collections::BTreeMap<SessionId, EffectId>,
+                     finish: &mut Option<EffectId>,
+                     claims: &mut Vec<SessionId>| {
+        for (session, effect) in std::mem::take(loads) {
+            seq += 1;
+            reply
+                .send(Response::Work {
+                    effect,
+                    session,
+                    result: one_page(&work_item(incarnation, epoch, session, seq, b"x")),
+                })
+                .unwrap();
+        }
+        worker.drain_store_replies().unwrap();
+        worker.drain_inputs().unwrap();
+        worker.dispatch().unwrap();
+        for request in requests.try_iter() {
+            let Request::Effect(effect) = request else {
+                continue;
+            };
+            match effect.effect() {
+                Effect::LoadWork { session, .. } => {
+                    loads.insert(*session, effect.id());
+                }
+                Effect::Persist { command } => match command.recipe.get() {
+                    Recipe::FinishDelivery(f) if f.delivery == claim.delivery => {
+                        *finish = Some(effect.id());
+                    }
+                    Recipe::ClaimDelivery(c) => claims.push(c.target),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    };
+    for _ in 0..16 {
+        serve(&mut worker, &mut loads, &mut finish, &mut claims);
+    }
+    assert!(
+        worker.pages_held > 0,
+        "set-up: no page was set aside for want of payload room"
+    );
+
+    // A acknowledges its delivery.
+    let key = ConnectionKey {
+        session: a,
+        generation: ConnectionGeneration::new(11),
+    };
+    let target = worker
+        .owner
+        .puback_target(key, claim.packet_id)
+        .expect("A's delivery was emitted");
+    assert!(matches!(
+        worker.owner.step(
+            Input::ObservedPuback {
+                connection: key,
+                packet_id: claim.packet_id,
+                reason: 0,
+                target: Some(target)
+            },
+            TurnGrant {
+                work_limit: WorkUnits::new(1024)
+            }
+        ),
+        StepOutcome::Applied { .. }
+    ));
+    for _ in 0..16 {
+        serve(&mut worker, &mut loads, &mut finish, &mut claims);
+    }
+    assert!(
+        finish.is_some(),
+        "A's finish never reached the store: {} reads and {} pages set aside hold {} credits",
+        worker.work_reads.len(),
+        worker.pages_held,
+        limits.in_flight
+    );
+    socket.close();
+}
+
 /// The MQTT frames `client` reads within `within`: first byte and body.
 fn frames_read(client: &mut TcpStream, within: Duration) -> Vec<(u8, Vec<u8>)> {
     use std::io::Read;
