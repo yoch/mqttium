@@ -19,6 +19,19 @@ fn queue_due_expiries(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize
     make_due(runtime, clock, count);
 }
 
+/// `queue_due_expiries`, `before` run once the sessions are detached and
+/// before their expiries are queued.
+fn queue_due_expiries_with(
+    runtime: &mut Runtime<'_>,
+    clock: &FakeClock,
+    count: usize,
+    before: impl FnOnce(&mut Runtime<'_>),
+) {
+    detach_expiring_sessions(runtime, count);
+    before(runtime);
+    make_due(runtime, clock, count);
+}
+
 /// `count` sessions of one second's expiry, each detached by its
 /// transport's loss, not yet due.
 fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) {
@@ -137,13 +150,16 @@ fn a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains
 }
 
 /// `progress-batched-will-starved` and `progress-batched-rule-without-will-connect`:
-/// a client with a Will loses its transport as a mass expiry starts and
-/// reconnects. Its Will is stored pending, and the store refuses its open
-/// while the Will is present: the CONNECT waits for the read of the Will
-/// inventory, which needs an empty lifecycle. While it waits nothing joins
-/// the lifecycle, which drains, and the read is asked for at once: the
-/// reconnect is answered while expiries remain, not after the whole wave
-/// (nor closed by its CONNECT deadline).
+/// a client with a Will loses its transport just before a mass expiry is
+/// queued and reconnects during it. Its Will is stored pending, and the
+/// store refuses its open while the Will is present: the CONNECT waits for
+/// the read of the Will inventory, which needs an empty lifecycle. While it
+/// waits nothing joins the lifecycle, which drains, and the read is asked
+/// for at once: the reconnect is answered while expiries remain, not after
+/// the whole wave (nor closed by its CONNECT deadline). The end is queued
+/// before the expiries: closes and expiries are taken in one arrival order
+/// (record 0069, parked opens), and an end queued after them waits for
+/// them.
 #[test]
 fn a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends() {
     let clock = Arc::new(FakeClock::new(sample(0)));
@@ -158,16 +174,17 @@ fn a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut first).0, 0x20);
-        queue_due_expiries(runtime, &clock, 4 * places);
         let due_left = |r: &Runtime<'_>| {
             r.sessions
                 .keys()
                 .filter(|id| id.as_slice().starts_with(b"due-"))
                 .count()
         };
-        // The transport is lost as the wave starts: its end joins the
-        // expiries and stores the Will pending.
-        runtime.close(holder, "test_lost").unwrap();
+        queue_due_expiries_with(runtime, &clock, 4 * places, |r| {
+            // The transport is lost as the wave is queued: its end, queued
+            // first, joins the expiries and stores the Will pending.
+            r.close(holder, "test_lost").unwrap();
+        });
         drop(first);
         runtime.drain_inputs().unwrap();
         assert!(

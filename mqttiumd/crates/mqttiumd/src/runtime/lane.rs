@@ -86,6 +86,23 @@ impl Lane {
         self.queue.remove(index)
     }
 
+    /// Moves the input at `from` to `to`, earlier in the lane: it may be
+    /// tried again. A move into the refused inputs at the back forgets the
+    /// refusals, so that the refused ones stay the last.
+    pub(super) fn move_earlier(&mut self, from: usize, to: usize) {
+        if to >= from || from >= self.queue.len() {
+            return;
+        }
+        if self.is_refused(from) {
+            self.refused -= 1;
+        }
+        let input = self.queue.remove(from).expect("an input at the index");
+        self.queue.insert(to, input);
+        if self.is_refused(to) {
+            self.refused = 0;
+        }
+    }
+
     /// Keeps the inputs `keep` accepts, the refused ones still counted.
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Input) -> bool) {
         let first_refused = self.queue.len() - self.refused.min(self.queue.len());

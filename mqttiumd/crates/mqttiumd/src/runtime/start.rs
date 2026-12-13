@@ -1890,6 +1890,7 @@ pub(super) fn runtime_on_boot<'a>(
         will_reads: None,
         last_will_deferred: None,
         next_session_request: 0,
+        end_order: Default::default(),
         generation: ConnectionGeneration::new(0),
         peer_cursor: 0,
         peer_keys: Vec::new(),

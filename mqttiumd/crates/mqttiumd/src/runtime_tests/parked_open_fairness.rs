@@ -952,3 +952,136 @@ fn a_deferred_publication_is_admitted_as_soon_as_before_once_the_lifecycle_empti
         assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
     });
 }
+
+/// `count` connected clients, `closer-n`, whose sessions outlive their
+/// connections by ten minutes: each loss is a detachment.
+fn connected_closers(
+    runtime: &mut Runtime<'_>,
+    count: usize,
+) -> Vec<(ConnectionGeneration, TcpStream)> {
+    let mut closers = Vec::new();
+    for n in 0..count {
+        let (generation, mut client) = patient_peer(runtime);
+        let mut connect = quiet_connect(format!("closer-{n}").as_bytes());
+        connect.expiry = SessionExpiry::After(600);
+        runtime.connect(generation, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        closers.push((generation, client));
+    }
+    closers
+}
+
+/// Property: closes and expiries are taken in one arrival order (record
+/// 0069, parked opens): a due expiry queued before a stream of closes is
+/// admitted in the first group, although more closes arrive before each
+/// group than a group has places for ends. Before, the closing lane was
+/// taken first and the expiry waited while the closes kept coming.
+#[test]
+fn an_older_expiry_is_not_overtaken_by_a_stream_of_younger_closes() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_sessions(
+        128,
+        256,
+        TestWriter::Single(clock.clone()),
+        Hooks::default(),
+        |runtime, _| {
+            runtime.limits = Limits::new(128);
+            let mut closers = connected_closers(runtime, 48);
+            detached_expiring(runtime, 1);
+            queue_expiries(runtime, &clock, 1);
+            let mut groups = 0;
+            for _ in 0..20 {
+                for _ in 0..16 {
+                    if let Some((generation, client)) = closers.pop() {
+                        runtime.close(generation, "test_lost").unwrap();
+                        drop(client);
+                    }
+                }
+                group(runtime);
+                if runtime.expiry_inputs.is_empty() {
+                    break;
+                }
+                groups += 1;
+            }
+            assert_eq!(groups, 0, "groups the expiry waited");
+            until(runtime, |r| {
+                r.closing_inputs.is_empty()
+                    && r.lifecycle_inflight.is_empty()
+                    && !r.owner.session_status().lifecycle_pending
+            });
+        },
+    );
+}
+
+/// Property: the close intent a waiting CONNECT depends on borrows that
+/// CONNECT's number among the ends (record 0069, parked opens): a client
+/// taking its session over from a live connection waits for that
+/// connection's detachment, queued behind 48 closes that arrived after
+/// the CONNECT, four groups' worth; the detachment is admitted in the
+/// first drain that finds it queued, not behind those closes.
+#[test]
+fn a_prerequisite_borrows_the_number_of_the_connect_waiting_for_it() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_sessions(
+        128,
+        256,
+        TestWriter::Single(clock.clone()),
+        Hooks::default(),
+        |runtime, _| {
+            runtime.limits = Limits::new(128);
+            let (predecessor, mut first) = patient_peer(runtime);
+            runtime
+                .connect(
+                    predecessor,
+                    subject_connect(false, SessionExpiry::After(600)),
+                )
+                .unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut first).0, 0x20);
+            let mut closers = connected_closers(runtime, 48);
+            let (successor, mut client) = patient_peer(runtime);
+            runtime
+                .connect(successor, subject_connect(false, SessionExpiry::After(600)))
+                .unwrap();
+            for (generation, socket) in closers.drain(..) {
+                runtime.close(generation, "test_lost").unwrap();
+                drop(socket);
+            }
+            let queued = |r: &Runtime<'_>| {
+                r.closing_inputs.iter().any(|input| {
+                    matches!(input, Input::EndSession { connection, .. }
+                        | Input::EndSessionWill { connection, .. }
+                        | Input::DetachSession { connection, .. }
+                        if connection.generation == predecessor)
+                })
+            };
+            let mut waited = 0;
+            for _ in 0..50 {
+                group(runtime);
+                if queued(runtime) {
+                    waited += 1;
+                }
+                if !runtime.peers.contains_key(&predecessor)
+                    && !queued(runtime)
+                    && runtime
+                        .owner
+                        .lifecycle_op_for_connection(predecessor)
+                        .is_none()
+                    && runtime
+                        .owner
+                        .lifecycle_op_for_connection(successor)
+                        .is_some()
+                {
+                    break;
+                }
+            }
+            drop(first);
+            assert_eq!(
+                waited, 0,
+                "drains the detachment waited after it was queued"
+            );
+            connack(runtime, &mut client);
+        },
+    );
+}

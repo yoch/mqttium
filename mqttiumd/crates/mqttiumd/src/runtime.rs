@@ -1468,6 +1468,9 @@ struct Runtime<'a> {
     will_reads: Option<EffectId>,
     last_will_deferred: Option<(OperationId, mqttiumd_core::owner::WillDeferredReason)>,
     next_session_request: u64,
+    /// The arrival stamps of the ends queued, one order across the closing
+    /// and expiry lanes (record 0069, parked opens).
+    end_order: end_order::EndOrder,
     generation: ConnectionGeneration,
     peer_cursor: usize,
     peer_keys: Vec<ConnectionGeneration>,
@@ -1997,11 +2000,17 @@ impl Runtime<'_> {
                 let Some(timer) = self.expiry_timers.get_mut(&session) else {
                     continue;
                 };
-                self.expiry_inputs.push_back(Input::ExpireSession {
+                let expiry = Input::ExpireSession {
                     guard: timer.guard,
                     detached: timer.detached,
                     now,
+                };
+                let next = &mut self.next_session_request;
+                self.end_order.stamp(&expiry, || {
+                    *next += 1;
+                    *next
                 });
+                self.expiry_inputs.push_back(expiry);
                 timer.queued = true;
                 budget -= 1;
             }
@@ -3205,6 +3214,53 @@ impl Runtime<'_> {
         released
     }
 
+    /// The close intents that waiting CONNECTs depend on borrow the number
+    /// of the oldest of them (record 0069, parked opens): each goes ahead
+    /// of the closing inputs with a younger stamp, its connection's other
+    /// closing inputs kept behind it. Rebuilt at each pass, so that a
+    /// number goes with its CONNECT.
+    #[cold]
+    fn borrow_end_stamps(&mut self) {
+        let mut borrowed: BTreeMap<ConnectionGeneration, u64> = BTreeMap::new();
+        for (connection, waiting) in &self.will_connects {
+            let client = waiting.connect.client_id.as_slice();
+            if let Some(old) = self.takeover_blocked_by(client, *connection)
+                && self
+                    .closing_generations
+                    .get(&old)
+                    .is_some_and(|closing| closing.intent_queued)
+                && let Some(number) = self
+                    .session_requests
+                    .earliest_sequence_of(client, *connection)
+            {
+                borrowed
+                    .entry(old)
+                    .and_modify(|oldest| *oldest = (*oldest).min(number))
+                    .or_insert(number);
+            }
+        }
+        self.end_order.set_borrowed(borrowed);
+        let prerequisites: Vec<ConnectionGeneration> =
+            self.end_order.borrowed().keys().copied().collect();
+        for generation in prerequisites {
+            let key = end_order::EndKey::Close(generation);
+            let Some(from) = self
+                .closing_inputs
+                .iter()
+                .position(|input| end_order::EndKey::of(input) == Some(key))
+            else {
+                continue;
+            };
+            let stamp = self.end_order.effective(&self.closing_inputs[from]);
+            let to = self
+                .closing_inputs
+                .iter()
+                .position(|input| self.end_order.effective(input) > stamp)
+                .unwrap_or(from);
+            self.closing_inputs.move_earlier(from, to);
+        }
+    }
+
     /// Whether an end waits to be admitted (ADR 0069, parked opens): an
     /// expiry, or a close, Will end or detachment of a session, the store
     /// operations among the closing inputs; a transport's close with no
@@ -4171,6 +4227,11 @@ impl Runtime<'_> {
                 if self.expiry_inputs.len() >= crate::writer::SESSIONS {
                     return Err(Failure::plain("expiry_input_budget"));
                 }
+                let next = &mut self.next_session_request;
+                self.end_order.stamp(&input, || {
+                    *next += 1;
+                    *next
+                });
                 self.expiry_inputs.push_back(input);
             }
             return Ok(());
@@ -4201,6 +4262,11 @@ impl Runtime<'_> {
             if self.closing_inputs.len() >= self.limits.closing_inputs {
                 return Err(Failure::plain("closing_input_budget"));
             }
+            let next = &mut self.next_session_request;
+            self.end_order.stamp(&input, || {
+                *next += 1;
+                *next
+            });
             self.closing_inputs.push_back(input);
             self.session_cardinality_dirty = true;
             return Ok(());
@@ -4387,6 +4453,21 @@ impl Runtime<'_> {
             && let Some(open) = self.offer_ready_open()
         {
             return Some(open);
+        }
+        // Closes and expiries in one arrival order (record 0069, parked
+        // opens): the expiry first when its stamp is the older.
+        let expiry_first = *expiry_budget > 0
+            && *closing_budget > 0
+            && self
+                .closing_inputs
+                .front()
+                .zip(self.expiry_inputs.front())
+                .is_some_and(|(closing, expiry)| {
+                    self.end_order.effective(expiry) < self.end_order.effective(closing)
+                });
+        if expiry_first {
+            *expiry_budget -= 1;
+            return self.expiry_inputs.pop_front();
         }
         if *closing_budget > 0 {
             *closing_budget -= 1;
@@ -6094,6 +6175,11 @@ impl Runtime<'_> {
                     .saturating_add(back)
                     .min(self.limits.drain_steps);
             }
+            if !self.closing_inputs.is_empty() && !self.will_connects.is_empty() {
+                self.borrow_end_stamps();
+            } else if !self.end_order.borrowed().is_empty() {
+                self.end_order.set_borrowed(BTreeMap::new());
+            }
             if self.inputs.has_parked_opens() {
                 let back = self.release_parked_opens();
                 step_budget = step_budget
@@ -7379,6 +7465,16 @@ impl Runtime<'_> {
         }
         #[cfg(test)]
         DRAIN_BUDGET.with(|budget| budget.set((first_budget, step_budget)));
+        let queued_ends = self.closing_inputs.len() + self.expiry_inputs.len();
+        if self.end_order.needs_prune(queued_ends) {
+            let keys: BTreeSet<end_order::EndKey> = self
+                .closing_inputs
+                .iter()
+                .chain(self.expiry_inputs.iter())
+                .filter_map(end_order::EndKey::of)
+                .collect();
+            self.end_order.prune(|key| keys.contains(key));
+        }
         if self.inputs.total() == 0 {
             self.inputs.clear();
         }
@@ -12363,6 +12459,7 @@ fn nz(v: u32) -> NonZeroU32 {
     NonZeroU32::new(v).expect("fixed nonzero budget")
 }
 
+mod end_order;
 mod lane;
 mod peer_deadlines;
 mod scalar_deadlines;
