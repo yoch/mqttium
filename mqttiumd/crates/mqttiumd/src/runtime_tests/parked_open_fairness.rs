@@ -478,7 +478,7 @@ fn resume_among_arriving_opens(k: usize, rate: usize) -> Waited {
         Hooks::default(),
         |runtime, _| {
             // Room for more CONNECTs in flight than a group has places.
-            runtime.limits = Limits::new(128);
+            runtime.set_limits(Limits::new(128));
             let (subject, mut client) = successor_behind_never_to_never(runtime, false, |_| {});
             let mut arrived = 0usize;
             let mut sockets = Vec::new();

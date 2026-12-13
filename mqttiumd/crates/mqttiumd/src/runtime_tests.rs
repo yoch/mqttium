@@ -282,6 +282,7 @@ fn with_runtime_at(
         closing_generations: BTreeMap::new(),
         incumbents: FlatMap::new(),
         will_reads: None,
+        writer_pending: page_quota(Limits::BOUNDED.in_flight),
         last_will_deferred: None,
         next_session_request: 0,
         generation: ConnectionGeneration::new(0),
@@ -475,19 +476,18 @@ fn with_runtime_at(
                         .unwrap()
                 })
                 .collect();
-            runtime.shards = Some(
-                crate::delivery_shard::ShardPool::spawn(
-                    outboxes,
-                    runtime.writer.threaded_mut().take_shard_handles(),
-                    runtime.owner.shard_limits().unwrap(),
-                    Limits::BOUNDED,
-                    runtime.events.clone(),
-                    runtime.clock.clone(),
-                    runtime.wake.clone(),
-                    cancel.clone(),
-                )
-                .unwrap_or_else(|spawn| panic!("shard spawn: {:?}", spawn.failure)),
-            );
+            let pool = crate::delivery_shard::ShardPool::spawn(
+                outboxes,
+                runtime.writer.threaded_mut().take_shard_handles(),
+                runtime.owner.shard_limits().unwrap(),
+                Limits::BOUNDED,
+                runtime.events.clone(),
+                runtime.clock.clone(),
+                runtime.wake.clone(),
+                cancel.clone(),
+            )
+            .unwrap_or_else(|spawn| panic!("shard spawn: {:?}", spawn.failure));
+            runtime.set_shards(Some(pool));
         }
 
         test(&mut runtime, directory);
@@ -11080,6 +11080,7 @@ fn direct_runtime<'a>(
         closing_generations: BTreeMap::new(),
         incumbents: FlatMap::new(),
         will_reads: None,
+        writer_pending: page_quota(limits.in_flight),
         last_will_deferred: None,
         next_session_request: 0,
         generation: ConnectionGeneration::new(0),

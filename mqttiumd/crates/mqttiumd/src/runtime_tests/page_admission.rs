@@ -29,7 +29,7 @@ pub(super) fn with_writers(
     let _uncapped = super::peer_deadlines::Uncapped::on();
     PAYLOAD_BYTES.with(|bytes| bytes.set(Some(cache)));
     let test = |runtime: &mut Runtime<'_>| {
-        runtime.limits.in_flight = reads;
+        runtime.set_in_flight_limit(reads);
         test(runtime);
     };
     match writers {

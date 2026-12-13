@@ -19,15 +19,19 @@ impl Sink<'_, '_> {
     /// prepaid before the core emits them (`Runtime::take_page_permit`),
     /// and the other answers keep the rest.
     fn writer_reply_room(&mut self) -> bool {
-        let pages = if self.shards_active {
-            self.work_reads.len()
-        } else {
-            page_quota(self.limits.in_flight)
-        };
-        let pending = self.inflight.len()
-            + pages
-            + super::reply_storage_taken()
-            + usize::from(self.will_reads.is_some());
+        #[cfg(test)]
+        assert_eq!(
+            *self.writer_pending,
+            super::writer_pending_of(
+                self.shards_active,
+                self.limits.in_flight,
+                self.work_reads.len(),
+                self.inflight.len(),
+                self.will_reads.is_some(),
+            ),
+            "writer_pending_out_of_step"
+        );
+        let pending = *self.writer_pending + super::reply_storage_taken();
         if self.inputs.total() + pending < WRITER_INPUTS {
             return true;
         }
@@ -631,6 +635,7 @@ impl EffectSink for Sink<'_, '_> {
                                 });
                             }
                             self.inflight.insert(id, operation_id);
+                            *self.writer_pending += 1;
                             if touches_routes {
                                 self.inflight_route_ops.insert(id, ());
                             }
@@ -1412,6 +1417,7 @@ impl Sink<'_, '_> {
                 match self.writer.try_send(Request::Effect(effect)) {
                     Ok(()) => {
                         self.inflight.insert(id, op);
+                        *self.writer_pending += 1;
                         SubmitResult::Accepted
                     }
                     Err(TrySendError::Full(Request::Effect(e))) => {
@@ -1524,6 +1530,7 @@ impl Sink<'_, '_> {
                 match self.writer.try_send(Request::Effect(effect)) {
                     Ok(()) => {
                         *self.will_reads = Some(id);
+                        *self.writer_pending += 1;
                         SubmitResult::Accepted
                     }
                     Err(TrySendError::Full(Request::Effect(effect))) => {
@@ -1549,6 +1556,7 @@ impl Sink<'_, '_> {
                 match self.writer.try_send(Request::Effect(effect)) {
                     Ok(()) => {
                         self.work_reads.insert(id, session);
+                        *self.writer_pending += usize::from(self.shards_active);
                         SubmitResult::Accepted
                     }
                     Err(TrySendError::Full(Request::Effect(e))) => {

@@ -74,7 +74,7 @@ fn with_mode(mode: Mode, test: impl FnOnce(&mut Runtime<'_>)) {
     let _uncapped = super::peer_deadlines::Uncapped::on();
     PAYLOAD_BYTES.with(|bytes| bytes.set(Some(16)));
     let test = |runtime: &mut Runtime<'_>| {
-        runtime.limits.in_flight = READS;
+        runtime.set_in_flight_limit(READS);
         test(runtime);
     };
     match mode {

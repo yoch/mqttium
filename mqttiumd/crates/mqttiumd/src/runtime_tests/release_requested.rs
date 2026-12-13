@@ -14,7 +14,7 @@ use super::*;
 
 /// No reply room is left to business answers: the last place is held.
 fn no_reply_room(runtime: &mut Runtime<'_>, mode: Mode) {
-    runtime.limits.in_flight = WRITER_INPUTS - 1;
+    runtime.set_in_flight_limit(WRITER_INPUTS - 1);
     assert_eq!(
         runtime.reply_room(),
         0,

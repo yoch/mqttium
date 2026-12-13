@@ -221,7 +221,7 @@ fn the_excess_waits_before_the_core_at_the_budget_and_one_goes_per_answer_dispos
         let ((held, lane), _control) =
             crate::writer::owner_request_lanes(8, 1, &requests, &runtime.wake);
         let original = std::mem::replace(&mut runtime.writer.threaded_mut().sender, held);
-        runtime.limits.in_flight = WRITER_INPUTS - 1;
+        runtime.set_in_flight_limit(WRITER_INPUTS - 1);
         let share = page_quota(runtime.limits.in_flight);
         assert_eq!(share, WRITER_INPUTS - 1);
         for id in 1..=3u8 {

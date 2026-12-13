@@ -45,7 +45,7 @@ fn a_shard_that_panics_is_reported_to_the_coordinator() {
         let failure =
             reported_failure(runtime, PATIENCE).expect("the panic of a shard was never reported");
         assert_eq!(failure.code, "delivery_shard_panicked");
-        let shards = runtime.shards.take().unwrap();
+        let shards = runtime.take_shards().unwrap();
         let stopped = shards.shutdown(PATIENCE);
         assert_eq!(
             stopped.err().map(|failure| failure.code),
@@ -67,7 +67,7 @@ fn a_shard_whose_lane_is_full_still_stops() {
             queued += 1;
         }
         assert!(queued > 0, "the lane took nothing");
-        let shards = runtime.shards.take().unwrap();
+        let shards = runtime.take_shards().unwrap();
         // The shard reads its lane again once the stop was asked for.
         let releaser = thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
@@ -190,7 +190,7 @@ fn a_shard_drains_a_message_enqueued_between_empty_and_stop() {
             .expect("shard must reach Empty barrier");
 
         shards.send_for_test(0, ShardTest::Mark(Arc::clone(&marker)));
-        let shards = runtime.shards.take().unwrap();
+        let shards = runtime.take_shards().unwrap();
         let shutdown_thread = thread::spawn(move || shards.shutdown(PATIENCE));
 
         let deadline = Instant::now() + PATIENCE;
@@ -241,7 +241,7 @@ fn a_shard_sheds_pending_qos0_behind_need_capacity_on_shutdown() {
         // Give the shard one turn to park the item behind NeedCapacity before stop.
         thread::sleep(Duration::from_millis(30));
 
-        let shards = runtime.shards.take().unwrap();
+        let shards = runtime.take_shards().unwrap();
         let stopped = shards.shutdown(Duration::from_millis(400));
         assert!(
             stopped.is_ok(),
@@ -292,7 +292,7 @@ fn a_cancelled_shard_sheds_every_parked_qos0_beyond_one_drain_budget() {
             );
         }
         shards.cancel_for_test().store(true, Ordering::Relaxed);
-        let shards = runtime.shards.take().unwrap();
+        let shards = runtime.take_shards().unwrap();
         let stopped = shards.shutdown(PATIENCE);
         assert!(
             stopped.is_ok(),
@@ -348,7 +348,7 @@ fn a_shard_stops_cleanly_with_a_committed_inline_claim_behind_need_capacity() {
         // Give the shard one turn to park the claim behind NeedCapacity.
         thread::sleep(Duration::from_millis(30));
 
-        let shards = runtime.shards.take().unwrap();
+        let shards = runtime.take_shards().unwrap();
         let stopped = shards.shutdown(Duration::from_millis(400));
         assert!(
             stopped.is_ok(),
