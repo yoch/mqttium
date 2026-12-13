@@ -2597,7 +2597,10 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
         worker.pages_held > 0,
         "set-up: no page was set aside for want of payload room"
     );
-    assert!(claims.is_empty(), "set-up: a page applied with the cache full");
+    assert!(
+        claims.is_empty(),
+        "set-up: a page applied with the cache full"
+    );
 
     // A acknowledges its delivery.
     let key = ConnectionKey {

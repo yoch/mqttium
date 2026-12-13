@@ -4212,7 +4212,11 @@ impl Runtime<'_> {
                     } => Some((id.get(), *qos)),
                     _ => None,
                 });
-            prefix.extend(cold.behind.iter().map(|(first, body, _)| (*first, body.clone())));
+            prefix.extend(
+                cold.behind
+                    .iter()
+                    .map(|(first, body, _)| (*first, body.clone())),
+            );
             if let Some((first, body, _)) = &cold.held_packet {
                 prefix.push((*first, body.clone()));
             }
@@ -4308,7 +4312,9 @@ impl Runtime<'_> {
         }
         match decision {
             None => Ok(()),
-            Some(Decision::Refused(code)) => self.latch_close_facts(generation, code, None).map(drop),
+            Some(Decision::Refused(code)) => {
+                self.latch_close_facts(generation, code, None).map(drop)
+            }
             Some(Decision::Disconnect(expiry, publish_will)) => {
                 self.latch_client_disconnect(generation, expiry, publish_will)
             }
