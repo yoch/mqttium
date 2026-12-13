@@ -105,6 +105,9 @@ The end of the peer's input is no end of the transport.
    with the ordinary decoder and the checks that need no owner or store state, admitting none of it: the
    first protocol error it meets decides, as a loss; else the first valid DISCONNECT decides, with its own
    facts. No wait, timer or second close decision is added.
+   The closing scan admits no pending publication, SUBSCRIBE or UNSUBSCRIBE, so clients needing
+   certainty about an unacknowledged subscription change must reconcile their desired subscriptions on
+   resume by issuing fresh requests and checking their acknowledgements.
 6. **The flush, by a per-transport watermark.** Every frame admitted to a
    transport's output lane, of the coordinator or of a delivery shard,
    whether it asks for a receipt or not (`WriteReport::None`), has a

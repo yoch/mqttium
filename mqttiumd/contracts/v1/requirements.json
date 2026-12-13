@@ -382,7 +382,7 @@
     {
       "decision": "0076",
       "path": "docs/decisions/0076-half-closed-transport.md",
-      "sha256": "cc81d7430f0508f77ce486a0721ea1d3522d517d46a973ab5e9680369c7bd0e8"
+      "sha256": "1d0d2086ae4fefae6be68cf6925b1961bc3d457d0abc7d58c9190fdf6cba228b"
     },
     {
       "decision": "0077",
