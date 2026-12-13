@@ -1978,6 +1978,7 @@ pub(super) fn runtime_on_boot<'a>(
         receipt_pressure_blocked: false,
         last_work_scan: crate::mono::now(),
         last_will_scan: crate::mono::now(),
+        lifecycle_answered_since_scan: false,
         last_maintenance_flush: crate::mono::now(),
         maintenance_needed: false,
         maintenance_asked: None,

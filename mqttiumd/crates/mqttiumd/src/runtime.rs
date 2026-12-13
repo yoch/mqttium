@@ -1500,6 +1500,11 @@ struct Runtime<'a> {
     receipt_pressure_blocked: bool,
     last_work_scan: Instant,
     last_will_scan: Instant,
+    /// A lifecycle answer was applied since the last read of the Will
+    /// inventory was asked for: an answer that may have emptied the
+    /// lifecycle, after which a CONNECT waiting for its Will has the read
+    /// asked for at once (`will_read_prompt`).
+    lifecycle_answered_since_scan: bool,
     last_maintenance_flush: Instant,
     maintenance_needed: bool,
     /// What a receipt collection could do when a refusal last asked for
@@ -5480,6 +5485,7 @@ impl Runtime<'_> {
                                     will_progress = true;
                                 }
                                 CommitFacts::SessionLifecycle(_) => {
+                                    self.lifecycle_answered_since_scan = true;
                                     may_change_bindings = true;
                                     if has_outgoing_bindings {
                                         outgoing_binding_prune = OutgoingPrune::Full;
@@ -5495,6 +5501,7 @@ impl Runtime<'_> {
                                     outgoing_binding_prune = OutgoingPrune::Full;
                                 }
                                 if self.owner.lifecycle_operation_is_live(*operation) {
+                                    self.lifecycle_answered_since_scan = true;
                                     lifecycle_result = Some(*operation);
                                 }
                             }
@@ -7792,6 +7799,15 @@ impl Runtime<'_> {
     /// the Will inventory, which needs an empty lifecycle. The drain
     /// barrier is raised meanwhile (ADR 0069): a continuous lifecycle
     /// would otherwise hold the CONNECT until its deadline.
+    /// Whether the read of the Will inventory is asked for without the
+    /// discovery's throttle: a CONNECT waits for its Will and a lifecycle
+    /// answer was applied since the last read was asked. A read whose page
+    /// asked to be read again (a retained Will behind a retained QoS 0
+    /// command the owner holds) is asked again at the throttle, not at
+    /// every pass.
+    fn will_read_prompt(&self) -> bool {
+        self.lifecycle_answered_since_scan && self.will_connect_waits()
+    }
     fn will_connect_waits(&self) -> bool {
         #[cfg(test)]
         assert!(
@@ -7825,10 +7841,11 @@ impl Runtime<'_> {
         // A read of the Will inventory is asked for only while one is owed
         // (`will_discovery_owed`): an idle broker reads none.
         // While a CONNECT waits for its Will, the read is asked for as soon
-        // as the owner would start it, whatever answer emptied the
-        // lifecycle (record 0069): not after the throttle.
+        // as the owner would start it after a lifecycle answer that may
+        // have emptied the lifecycle (record 0069): not after the throttle
+        // (`will_read_prompt`).
         if (now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
-            || self.will_connect_waits())
+            || self.will_read_prompt())
             && self.will_discovery_startable()
             && self.control_room() != 0
             && !self
@@ -7838,6 +7855,7 @@ impl Runtime<'_> {
                 .any(|input| matches!(input, Input::DiscoverWills))
         {
             self.last_will_scan = now;
+            self.lifecycle_answered_since_scan = false;
             self.control_inputs.push_back(Input::DiscoverWills);
         }
         #[cfg(feature = "test-hooks")]
