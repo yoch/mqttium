@@ -200,7 +200,7 @@ impl Runtime<'_> {
     fn unguarded(&self, kind: Scalar) -> Option<Instant> {
         match kind {
             Scalar::Maintenance => self.last_maintenance_flush.checked_add(IDLE_TICK),
-            Scalar::WillDiscovery if self.will_connect_waits() => Some(self.last_will_scan),
+            Scalar::WillDiscovery if self.will_read_prompt() => Some(self.last_will_scan),
             Scalar::WillDiscovery => self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE),
             Scalar::WillBarrier => self
                 .will_connects
@@ -263,8 +263,8 @@ impl Runtime<'_> {
             return None;
         }
         // A CONNECT waiting for its Will has the read asked for at once
-        // (`discover_work_at`).
-        if self.will_connect_waits() {
+        // after a lifecycle answer (`discover_work_at`).
+        if self.will_read_prompt() {
             return Some(self.last_will_scan);
         }
         self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
@@ -468,7 +468,7 @@ impl Runtime<'_> {
         {
             owed.push((
                 Scalar::WillDiscovery,
-                if self.will_connect_waits() {
+                if self.will_read_prompt() {
                     self.last_will_scan
                 } else {
                     self.last_will_scan + Duration::from_millis(100)
