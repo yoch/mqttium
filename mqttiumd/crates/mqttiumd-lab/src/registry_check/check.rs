@@ -41,6 +41,8 @@ pub enum Kind {
     ShadowDivergence,
     /// An executable backing of an UNREACHABLE row failed.
     BackingViolated,
+    /// An observation the exploration must make was never made.
+    MandatoryCoverage,
 }
 
 impl fmt::Display for Kind {

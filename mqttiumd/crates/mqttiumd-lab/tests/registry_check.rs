@@ -358,6 +358,8 @@ fn the_requested_release_and_its_continuation_are_checked_on_both_sides_of_their
         "release_continuation.idle.asked.draw_defer",
         "release_continuation.outstanding.continuation.requested",
         "release_continuation.outstanding.continuation.defer",
+        "release_continuation.outstanding.asked.coalesced",
+        "release_continuation.idle.asked.nothing",
     ] {
         assert!(exercised.contains(rule), "{rule} is never stepped");
     }
@@ -394,5 +396,99 @@ fn the_checker_reports_a_pubrel_short_of_capacity_handed_back() {
             .example
             .detail
             .starts_with("row says DEFER, the owner did Applied")
+    );
+}
+
+/// The comparison of one step of the release continuation's machine on
+/// `world` with the effects `effects` in place of those the owner emitted.
+fn continuation_verdict(
+    registry: &Registry,
+    shadow: &mqttiumd_lab::registry_check::shadow::Shadow,
+    point: &mqttiumd_lab::registry_check::continuation::Point,
+    world: &mqttiumd_lab::registry_check::world::World,
+    stepped: &mqttiumd_lab::registry_check::world::Stepped,
+) -> (String, Vec<(Kind, String)>) {
+    use mqttiumd_lab::registry_check::check::{Observation, compare};
+    use mqttiumd_lab::registry_check::continuation;
+    let companion = registry.companion.as_deref().expect("the companion");
+    let rule = &companion.rules[companion
+        .select(point.state, point.event, &point.point)
+        .expect("one row")];
+    let attributed = continuation::attribute(shadow, point, &stepped.effects);
+    let observation = Observation {
+        stepped,
+        absorbed: world.owner.last_step_absorbed(),
+        revision_moved: false,
+        returned_input_matches: None,
+        pre_raw: None,
+        post_raw: None,
+        post_class: Some(continuation::state(&world.shadow)),
+        attributed: &attributed,
+    };
+    (rule.id.clone(), compare(rule, &observation))
+}
+
+#[test]
+fn the_checker_reports_a_second_copy_of_the_continuation_token() {
+    // One continuation is outstanding at most (record 0074): the draw
+    // emits exactly one `Continue`, and asking again while it is
+    // outstanding emits none. The owner's own steps agree; the same steps
+    // with a second copy of the drawn token, or a copy on the coalesced
+    // ask, must be reported.
+    use mqttiumd_core::contract::effects::Effect;
+    use mqttiumd_lab::registry_check::continuation::derive;
+    use mqttiumd_lab::registry_check::explore::replay;
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    let registry = registry();
+    let companion = registry.companion.as_deref().expect("the companion");
+    let trace = [
+        Action::Publish { pid: 1, big: false },
+        Action::Result {
+            op: 0,
+            effect: EffectChoice::Persist,
+            outcome: OutcomeChoice::Committed,
+        },
+        Action::PubrelShort { pid: 1 },
+    ];
+    let mut world = replay(PROFILES[0], &trace).expect("applied");
+    world.drain();
+    assert!(world.shadow.wake_owed(), "the release is requested");
+    let free = world.owner.outbox().free_slots();
+    let point = derive(companion, &world, &Action::Wake, free).expect("an event");
+    let shadow = world.shadow.clone();
+    let mut stepped = world.act(&Action::Wake).expect("applies");
+    let (rule, verdict) = continuation_verdict(&registry, &shadow, &point, &world, &stepped);
+    assert_eq!(rule, "release_continuation.idle.asked.draw");
+    assert!(verdict.is_empty(), "{verdict:?}");
+    let draw = stepped
+        .effects
+        .iter()
+        .find(|(_, effect)| matches!(effect, Effect::Continue { .. }))
+        .cloned()
+        .expect("the draw");
+    stepped.effects.push(draw.clone());
+    let (_, verdict) = continuation_verdict(&registry, &shadow, &point, &world, &stepped);
+    assert!(
+        verdict
+            .iter()
+            .any(|(kind, detail)| *kind == Kind::UnattributedEffect && detail.contains("Continue")),
+        "two copies of the token pass: {verdict:?}"
+    );
+    // Asked again while the continuation is outstanding.
+    world.drain();
+    let free = world.owner.outbox().free_slots();
+    let point = derive(companion, &world, &Action::Wake, free).expect("an event");
+    let shadow = world.shadow.clone();
+    let mut stepped = world.act(&Action::Wake).expect("applies");
+    let (rule, verdict) = continuation_verdict(&registry, &shadow, &point, &world, &stepped);
+    assert_eq!(rule, "release_continuation.outstanding.asked.coalesced");
+    assert!(verdict.is_empty(), "{verdict:?}");
+    stepped.effects.push(draw);
+    let (_, verdict) = continuation_verdict(&registry, &shadow, &point, &world, &stepped);
+    assert!(
+        verdict
+            .iter()
+            .any(|(kind, _)| *kind == Kind::ForbiddenEffectPresent),
+        "a copy on the coalesced ask passes: {verdict:?}"
     );
 }
