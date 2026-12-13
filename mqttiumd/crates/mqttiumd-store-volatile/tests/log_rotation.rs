@@ -140,6 +140,9 @@ struct Script {
     /// own whose header has another secret of its footers (a log someone
     /// else made), when `point` passes.
     forge_at: Vec<(StorePoint, PathBuf)>,
+    /// `(point, path)`: puts someone else's file (`FOREIGN`) at `path`,
+    /// replacing what is there, when `point` passes.
+    foreign_at: Vec<(StorePoint, PathBuf)>,
     /// `(point, path)`: when `point` passes, replaces every checkpoint
     /// image in the temporary directory of the store at `path` by a file of
     /// someone else's, a copy of the checkpoint at `path` as it is then;
@@ -155,6 +158,9 @@ struct Script {
 }
 
 const CRASH: &str = "crash at a rotation point";
+
+/// The content of a file the store did not make.
+const FOREIGN: &[u8] = b"someone else's file";
 
 fn hook(script: &Arc<Mutex<Script>>) -> StoreHook {
     let script = Arc::clone(script);
@@ -184,6 +190,11 @@ fn hook(script: &Arc<Mutex<Script>>) -> StoreHook {
             let copy = suffixed(path, ".replacement");
             std::fs::copy(path, &copy).expect("copy at a point");
             std::fs::rename(&copy, path).expect("replace at a point");
+        }
+        for (_, path) in s.foreign_at.iter().filter(|(p, _)| *p == point) {
+            let foreign = suffixed(path, ".foreign");
+            std::fs::write(&foreign, FOREIGN).expect("a foreign file");
+            std::fs::rename(&foreign, path).expect("foreign at a point");
         }
         for (_, path) in s.forge_at.iter().filter(|(p, _)| *p == point) {
             let forged = suffixed(path, ".forged");
@@ -2766,6 +2777,142 @@ fn an_open_syncs_the_temporary_directory_before_it_trusts_its_record() {
     assert_eq!(listing(&temps), before, "a temporary file is created");
     assert!(!suffixed(&path, ".mlog").exists(), "a fresh log is created");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store is created only where none of its names exists: a `.mlog`
+/// without a checkpoint (an orphan holding acknowledged frames, or a file
+/// the store did not make) is refused as damage and kept, not overwritten
+/// by an empty log.
+#[test]
+fn a_new_store_is_not_created_over_an_existing_log() {
+    let dir = temp_dir("create-over-log");
+    let path = dir.join("store.sqlite");
+    std::fs::write(suffixed(&path, ".mlog"), FOREIGN).unwrap();
+    let opened = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false);
+    assert_eq!(
+        std::fs::read(suffixed(&path, ".mlog")).unwrap(),
+        FOREIGN,
+        "the existing log is overwritten"
+    );
+    assert!(matches!(opened, Err(OpenError::Corrupt)), "{opened:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Attempts that fail at the cap, one a second, do not accumulate the
+/// threads of their workers: an ended worker's thread is released once it
+/// finished, refusals or not.
+#[test]
+fn failed_attempts_at_the_cap_hold_no_growing_set_of_threads() {
+    let script = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![StorePoint::ImageWritten],
+        broken: true,
+        ..Script::default()
+    }));
+    let mut run = Run::new("cap-threads", &script);
+    run.step_until(|r| r.next().exists());
+    let mut refused = 0;
+    for _ in 0..64 {
+        if run.step_once() == Ok(false) {
+            refused += 1;
+            break;
+        }
+    }
+    assert_eq!(refused, 1, "the cap is reached");
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        await_image(&run.world.store);
+        assert_eq!(run.step_once(), Ok(false), "the attempt fails again");
+        await_image(&run.world.store);
+    }
+    // One more refusal after the last worker ended: its thread is done.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(run.step_once(), Ok(false));
+    assert!(
+        run.world.store.held_worker_threads() <= 1,
+        "{} worker threads held",
+        run.world.store.held_worker_threads()
+    );
+}
+
+/// A file someone else put at `.mlog.next` before the promotion's rename
+/// is not moved over `.mlog`, nor overwritten by a repair: the store stops
+/// with the file kept. Likewise a file put at `.mlog.next` before a new
+/// segment is renamed there is not replaced.
+#[test]
+fn a_foreign_file_at_the_new_segment_name_is_never_replaced() {
+    for point in [StorePoint::Promoting, StorePoint::NextWritten] {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut run = Run::new("foreign-next", &script);
+        script.lock().unwrap().foreign_at = vec![(point, run.next())];
+        run.step_until_reached(|_| script.lock().unwrap().seen.contains(&point));
+        for _ in 0..3 {
+            let _ = run.step();
+        }
+        let kept = [run.next(), run.wal()]
+            .iter()
+            .any(|name| std::fs::read(name).ok().as_deref() == Some(FOREIGN));
+        assert!(kept, "{point:?}: the foreign file is replaced");
+        assert!(run.world.store.is_stalled(), "{point:?}: the store goes on");
+    }
+}
+
+/// A promotion whose rename reported success while `.mlog.next` still
+/// names a file: that file is no state the store left. The store stops,
+/// rather than repair the log and leave a pair the next open refuses.
+#[test]
+fn a_promotion_that_leaves_a_file_at_the_new_segment_name_stops_the_store() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("promoted-leftover", &script);
+    script.lock().unwrap().foreign_at = vec![(StorePoint::PromotedRenamed, run.next())];
+    run.step_until_reached(|_| {
+        script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&StorePoint::PromotedRenamed)
+    });
+    let committed = run.step() == Ok(true);
+    if committed {
+        let expected = run.world.store.snapshot().unwrap();
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        let reopened =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true);
+        assert!(
+            matches!(&reopened, Ok(store) if store.snapshot().unwrap() == expected),
+            "a write acknowledged after the promotion and a reopen that refuses: {:?}",
+            reopened.as_ref().map(|_| ())
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    } else {
+        assert!(run.world.store.is_stalled(), "refused, and not stalled");
+    }
+}
+
+/// A frame refused at the cap because the installation found an
+/// unexplained state (the store stalls) is not a temporary refusal at the
+/// cap: `refused_at_cap` stays false, so that maintenance is not deferred
+/// on a store that will never write again.
+#[test]
+fn a_stall_met_at_the_cap_is_not_reported_as_a_cap_refusal() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("cap-stall-cause", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    run.step_to_the_cap();
+    script.lock().unwrap().swap_images_at = vec![(StorePoint::CheckpointRenaming, run.path.clone())];
+    open.send(()).unwrap();
+    await_image(&run.world.store);
+    assert_eq!(run.step_once(), Ok(false));
+    assert!(run.world.store.is_stalled(), "the replaced image stalls the store");
+    assert!(
+        !run.world.store.refused_at_cap(),
+        "a stall is reported as a temporary refusal at the cap"
+    );
 }
 
 /// One flipped bit of the flags of a header this binary wrote is damage,

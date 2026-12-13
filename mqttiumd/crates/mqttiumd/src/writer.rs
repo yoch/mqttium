@@ -7786,9 +7786,10 @@ mod tests {
     }
 
     /// Two episodes of writes refused at the cap, each ended by the join of
-    /// its worker, with no pass of the writer's report in between: each is
-    /// reported, once. The first episode's notice is not lost when its
-    /// worker is joined before the report is read.
+    /// its worker, with no pass of the writer's report in between: the next
+    /// pass (the last one, before a Stop) reports each, once. The first
+    /// episode's notice is not lost when its worker is joined before the
+    /// report is read.
     #[cfg(feature = "test-hooks")]
     #[test]
     fn two_episodes_at_the_cap_are_reported_twice_even_when_joined_before_the_report() {
@@ -7851,9 +7852,8 @@ mod tests {
         }
         assert!(create(&mut store), "committed once the first image is written");
         refuse_once(&mut store, &mut create);
-        for _ in 0..3 {
-            assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
-        }
+        // One pass of the writer's report, as before a Stop: both episodes.
+        assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
         let rows = std::fs::read_to_string(&journal)
             .unwrap()
             .lines()
