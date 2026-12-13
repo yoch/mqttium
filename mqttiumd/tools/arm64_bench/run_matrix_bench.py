@@ -15,6 +15,7 @@ import time
 
 from run_arm64_bench import (
     DEFAULT_V2_WINDOW,
+    MOSQUITTO_QUEUE_LINES,
     HostWatch,
     _fmt_ms,
     apply_runner_validity,
@@ -22,6 +23,7 @@ from run_arm64_bench import (
     check_cpu_sets,
     driver_identity,
     mosquitto_identity,
+    mosquitto_persistence_lines,
     run_driver_with_sync,
     runner_guard_args,
     window_reasons,
@@ -120,6 +122,8 @@ def run_case(
     max_host_busy: float = 0.5,
     max_foreign_busy: float = 0.3,
     settle_s: float = 20.0,
+    mosquitto_fragment: str | None = None,
+    mosquitto_queue: str = "unbounded",
 ) -> dict:
     runner_reasons = check_cpu_sets(broker_cpus, gen_cpus, allow_overlap=allow_cpu_overlap)
     driver_ident = driver_identity(driver, expect_source=HERE / "arm64_matrix_bench.c")
@@ -170,22 +174,26 @@ def run_case(
             ]
             if "--max-connections" not in extra:
                 cmd += ["--max-connections", str(needed_conns)]
+            extra = [a.replace("{run_dir}", str(td_path)) for a in extra]
             if "--no-db" not in extra:
                 cmd += ["--db", str(td_path / "store.sqlite")]
             cmd += [a for a in extra if a != "--no-db"]
+            config_text = None
         else:
             conf = td_path / "mosquitto.conf"
-            conf.write_text(
-                f"listener {port} 127.0.0.1\n"
+            config_text = "\n".join([
+                f"listener {port} 127.0.0.1",
                 # Both brokers then send acknowledgements at once (mqttiumd sets TCP_NODELAY).
-                "set_tcp_nodelay true\n"
-                "max_connections -1\n"
-                f"max_inflight_messages {resolved['mosquitto_max_inflight']}\n"
-                "max_queued_messages 0\n"
-                "allow_anonymous true\n"
-                "persistence false\n"
-                "log_type error\n"
-            )
+                "set_tcp_nodelay true",
+                "max_connections -1",
+                f"max_inflight_messages {resolved['mosquitto_max_inflight']}",
+                *MOSQUITTO_QUEUE_LINES[mosquitto_queue],
+                "allow_anonymous true",
+                *mosquitto_persistence_lines(mosquitto_fragment, td_path),
+                "log_type error",
+                "",
+            ])
+            conf.write_text(config_text)
             cmd = [*(["taskset", "-c", broker_cpus] if broker_cpus else []), str(binary), "-c", str(conf)]
 
         proc = subprocess.Popen(
@@ -246,6 +254,11 @@ def run_case(
             }
             data["label"] = label
             data["case"] = case_name
+            data["cmd"] = cmd
+            if config_text is not None:
+                data["config_text"] = config_text
+                data["mosquitto_queue"] = mosquitto_queue
+                data["mosquitto_conf_fragment"] = mosquitto_fragment
             return data
         finally:
             proc.terminate()

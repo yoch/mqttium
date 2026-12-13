@@ -533,20 +533,52 @@ def wait_port(port: int, proc: subprocess.Popen, log_path: Path) -> None:
     raise RuntimeError(f"broker port timeout:\n{log_path.read_text()}")
 
 
+def _sys_text(path: str) -> str:
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
 def backing_info(path: Path) -> dict:
-    """Inspect real mount/filesystem backing for DB, WAL, and .mlog paths."""
+    """Inspect real mount/filesystem backing for DB, WAL, and .mlog paths, and the block
+    device under it (model, I/O scheduler, rotational flag): a durable row names its disk."""
     out = subprocess.check_output(
         ["findmnt", "-n", "-o", "TARGET,SOURCE,FSTYPE,OPTIONS", "-T", str(path)],
         text=True,
     ).strip()
     parts = out.split(None, 3)
-    return {
+    info = {
         "path": str(path),
         "mount": parts[0] if len(parts) > 0 else "",
         "source": parts[1] if len(parts) > 1 else "",
         "fstype": parts[2] if len(parts) > 2 else "",
         "options": parts[3] if len(parts) > 3 else "",
     }
+    if info["source"].startswith("/dev/"):
+        try:
+            parent = subprocess.check_output(["lsblk", "-no", "pkname", info["source"]], text=True).strip()
+        except (OSError, subprocess.CalledProcessError):
+            parent = ""
+        dev = parent or Path(info["source"]).name
+        info["block_device"] = dev
+        info["device_model"] = _sys_text(f"/sys/block/{dev}/device/model")
+        info["scheduler"] = _sys_text(f"/sys/block/{dev}/queue/scheduler")
+        info["rotational"] = _sys_text(f"/sys/block/{dev}/queue/rotational")
+    return info
+
+
+# Mosquitto's queue settings: none (the throughput rows), or its own defaults
+# (max_queued_messages 1000: the rows about limits and slow consumers).
+MOSQUITTO_QUEUE_LINES = {"unbounded": ["max_queued_messages 0"], "default": []}
+
+
+def mosquitto_persistence_lines(fragment: str | None, run_dir: Path) -> list[str]:
+    """`persistence false`, or the lines of a configuration fragment (autosave, location,
+    plugin) with `{run_dir}` standing for the run's directory."""
+    if fragment is None:
+        return ["persistence false"]
+    return [line.replace("{run_dir}", str(run_dir)) for line in fragment.splitlines() if line.strip()]
 
 
 def resolve_pairs_profile_params(
@@ -606,11 +638,17 @@ def run_one(
     settle_s: float = 20.0,
     broker_prefix: list[str] | None = None,
     probe=None,
+    mosquitto_fragment: str | None = None,
+    mosquitto_queue: str = "unbounded",
 ) -> dict:
     """One pairs run. `broker_prefix` goes before the broker command, inside its CPU pinning
     (e.g. `setarch <arch> -R` to turn address-space randomisation off). A `probe` (see
     `run_driver_with_sync`) also receives `ready(pid)` once the broker is ready and `finish()`
-    after the run, whose result is recorded as `window_probe`."""
+    after the run, whose result is recorded as `window_probe`.
+
+    `mosquitto_fragment` replaces `persistence false` in the Mosquitto configuration and
+    `mosquitto_queue` chooses its queue setting (`MOSQUITTO_QUEUE_LINES`). `{run_dir}` in a
+    fragment or in an mqttiumd argument stands for the run's directory."""
     resolved = resolve_pairs_profile_params(
         compat_0050=compat_0050,
         send_window=send_window,
@@ -645,7 +683,7 @@ def run_one(
                 "set_tcp_nodelay true",
                 "max_connections -1",
                 f"max_inflight_messages {eff_mosq}",
-                "max_queued_messages 0",
+                *MOSQUITTO_QUEUE_LINES[mosquitto_queue],
             ]
             if tls:
                 acl = d / "acl"
@@ -666,11 +704,12 @@ def run_one(
                 lines += ["allow_anonymous true"]
             if os.geteuid() == 0:
                 lines += ["user root"]
-            lines += ["persistence false", "log_type error", ""]
+            lines += [*mosquitto_persistence_lines(mosquitto_fragment, d), "log_type error", ""]
             config_text = "\n".join(lines)
             conf.write_text(config_text)
             cmd = [str(binary), "-c", str(conf)]
         else:
+            extra_args = [a.replace("{run_dir}", str(d)) for a in extra_args]
             cmd = [
                 str(binary),
                 "--listen",
@@ -801,6 +840,8 @@ def run_one(
                 row["cmd"] = cmd
                 if config_text is not None:
                     row["config_text"] = config_text
+                    row["mosquitto_queue"] = mosquitto_queue
+                    row["mosquitto_conf_fragment"] = mosquitto_fragment
                 return row
             finally:
                 if probe is not None:
