@@ -9845,14 +9845,14 @@ mod tests {
         let wake = Wake::new();
         let (s1, mut peer1) = socket_pair();
         let (s2, mut peer2) = socket_pair();
-        let mut conn1 = spawn_plain_ready_on(
+        let conn1 = spawn_plain_ready_on(
             &owner.0,
             s1,
             Arc::clone(&clock),
             wake.clone(),
             (Arc::clone(&ready), 1),
         );
-        let mut conn2 =
+        let conn2 =
             spawn_plain_ready_on(&owner.0, s2, clock, wake.clone(), (Arc::clone(&ready), 2));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !(conn1.core.link.rests() && conn2.core.link.rests()) {
