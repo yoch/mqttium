@@ -11489,6 +11489,8 @@ mod immediate_reply;
 mod inflight_release;
 #[path = "runtime_tests/inline_notifications.rs"]
 mod inline_notifications;
+#[path = "runtime_tests/stale_session_change.rs"]
+mod stale_session_change;
 #[path = "runtime_tests/input_end_flush.rs"]
 mod input_end_flush;
 #[path = "runtime_tests/lifecycle_batch.rs"]
