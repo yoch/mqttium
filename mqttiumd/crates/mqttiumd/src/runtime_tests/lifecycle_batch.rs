@@ -429,7 +429,9 @@ fn a_will_read_again_behind_a_retained_qos0_command_keeps_the_throttle() {
             held_persists.len()
         };
         // A retained QoS 0 publication: its command stays held.
-        runtime.packet(publisher, 0x31, vec![0, 1, b'r', 0, b'v']).unwrap();
+        runtime
+            .packet(publisher, 0x31, vec![0, 1, b'r', 0, b'v'])
+            .unwrap();
         let deadline = Instant::now() + PATIENCE;
         while pass(runtime, &mut reads) == 0 {
             assert!(Instant::now() < deadline, "{}", runtime.rest_report());
