@@ -11575,6 +11575,8 @@ mod local_tallies;
 mod message_clock_retry;
 #[path = "runtime_tests/open_resolution.rs"]
 mod open_resolution;
+#[path = "runtime_tests/output_end.rs"]
+mod output_end;
 #[path = "runtime_tests/page_admission.rs"]
 mod page_admission;
 #[path = "runtime_tests/parked_heads.rs"]
