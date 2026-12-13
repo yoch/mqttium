@@ -1407,6 +1407,11 @@ struct Runtime<'a> {
     /// (`held_results`), leaving its delivery in `StartPending`.
     #[cfg(test)]
     hold_delivery_started: bool,
+    /// A test keeps every effect in the owner's box while it is set: no
+    /// dispatch hands one on, and no step submits one inline, as a writer
+    /// that takes nothing would.
+    #[cfg(test)]
+    hold_effects: bool,
     /// A test holds every answer of a receipt collection back from the
     /// lanes (`held_results`) while it is set: the collection stays
     /// outstanding.
@@ -3913,6 +3918,19 @@ impl Runtime<'_> {
             self.push_deferred_back(packet);
         }
     }
+    /// Whether a test keeps every effect in the box (`hold_effects`).
+    #[inline(always)]
+    fn effects_held(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.hold_effects
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     fn ordinary_room(&self) -> usize {
         ordinary_room(
             &self.inputs,
@@ -5726,6 +5744,7 @@ impl Runtime<'_> {
                         work_used: WorkUnits::new(0),
                     }
                 } else if !cfg!(feature = "test-hooks")
+                    && !self.effects_held()
                     && !zero_effect_step
                     && (!fast_batch_step || direct_writer)
                     && self.owner.outbox_is_empty()
@@ -6860,6 +6879,10 @@ impl Runtime<'_> {
     fn dispatch_returning_accepted(&mut self) -> Result<usize, Failure> {
         #[cfg(test)]
         self.check_reservations("dispatch");
+        #[cfg(test)]
+        if self.hold_effects {
+            return Ok(0);
+        }
         #[cfg(not(feature = "test-hooks"))]
         if self.owner.outbox_is_empty() && self.retained_output.is_empty() {
             return Ok(0);
