@@ -29,6 +29,67 @@ Reproducible C/Python load generator and idle-memory harness used for
   The pairs and matrix runners record the same per-thread breakdown over
   their measured window as `broker_threads_window`.
 
+- `compare_common.py`, `reconnect_wave.py`, `restart_recovery.py`,
+  `disk_full.py`, `sub_rss_bench.py` — drivers of the comparison with
+  Mosquitto (below).
+
+## Comparing with Mosquitto
+
+The load runners write Mosquitto's configuration themselves: `listener`,
+`set_tcp_nodelay true`, `max_connections -1`, `max_inflight_messages` equal
+to the window, `max_queued_messages 0`, `allow_anonymous true`,
+`persistence false`, `log_type error`. Two options change it, and every row
+records the configuration verbatim:
+
+- `--mosquitto-conf-fragment FILE` (`run_ab_campaign.py`, `idle_rss_bench.py`,
+  `idle_thread_bench.py` and the drivers below): the lines of FILE replace
+  `persistence false`; `{run_dir}` stands for the run's own directory. For
+  example `persistence true` / `autosave_interval 5` /
+  `autosave_on_changes false` / `persistence_location {run_dir}/`, or
+  `persistence false` / `plugin .../mosquitto_persist_sqlite.so` /
+  `plugin_opt_db_file {run_dir}/mosquitto.sqlite3` / `plugin_opt_sync full`.
+- `--mosquitto-queue unbounded|default`: `max_queued_messages 0` (the load
+  runners' default, for throughput rows) or Mosquitto's own default of 1000
+  (the drivers' default, for the rows about limits and slow consumers).
+
+Mosquitto rows carry `mosquitto -h`, the binary's digest and the owning Debian
+package (`dpkg -S`, `dpkg -s`); durable rows carry the device under the store
+(model, I/O scheduler, rotational flag).
+
+In `run_ab_campaign.py`, a target's own arguments follow the campaign's and
+mqttiumd keeps the last `--io-threads`, so `--target io0=BIN,--io-threads,0`
+runs the single-owner mode inside a campaign of `--io-threads 2`. The `--no-db`
+of `--mode volatile` only stops the runner from adding its `--db`: a target's
+`--db,{run_dir}/snap.sqlite,--snapshot-interval,5` is passed through, with a
+fresh store per run.
+
+`arm64_bench.c` drives QoS 2 both ways (PUBLISH, PUBREC, PUBREL, PUBCOMP) with
+the pacing, window and accounting of QoS 1; a publication is acknowledged at
+the end of its exchange (PUBCOMP, or a PUBREC that refuses).
+
+The drivers below take `--target LABEL=EXECUTABLE[,ARG...]` (the label
+`mosquitto` starts Mosquitto), `--mode` for mqttiumd, and write one JSON line
+per run with the command line, the version or digest, the configuration and
+the machine:
+
+- `idle_thread_bench.py` measures any broker: a `mosquitto` target, or
+  `--attach PID:PORT[:LABEL]` for a process already running (read, never
+  signalled), with the per-thread method used for mqttiumd.
+- `reconnect_wave.py`: N persistent sessions are cut (`--trigger cut`, a TCP
+  close without DISCONNECT), disconnected, or the broker restarted, then all
+  reconnect within `--spread-ms`; time to the last CONNACK, failures, sessions
+  not found, broker CPU.
+- `restart_recovery.py`: sessions with queued QoS 1 messages and retained
+  messages, then SIGTERM or SIGKILL and a restart on the same store; time to
+  the port, to ready, to the first queued delivery and to the last one, and what
+  was lost.
+- `disk_full.py`: QoS 1 load into a store on a small file system given with
+  `--small-fs DIR` (never created by the tool; without it the row is
+  `not run`), then a restart on the full store; acknowledgements, refusals,
+  stalls and false acknowledgements.
+- `sub_rss_bench.py`: memory per subscription, one connection with N
+  subscriptions and N connections with one each.
+
 ## Reproduce
 
 From `mqttiumd/`:
