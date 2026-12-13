@@ -606,6 +606,10 @@ struct PeerCold {
     /// bytes counted.
     behind: VecDeque<(u8, net::FrameBytes, net::FrameObservation)>,
     behind_bytes: usize,
+    /// A failure of the transport a receipt reported while a publication
+    /// was weighed against the receive window (`Runtime::packet_at`): the
+    /// visit closes on it once the packets read with it are applied.
+    write_failure: Option<&'static str>,
     blocked_output: Option<EffectId>,
     retire_code: Option<&'static str>,
     shard_detached: Option<Arc<AtomicBool>>,
@@ -641,6 +645,7 @@ impl PeerCold {
             && self.flush_target.is_none()
             && self.deferred_publish.is_none()
             && self.behind.is_empty()
+            && self.write_failure.is_none()
             && self.blocked_output.is_none()
             && self.retire_code.is_none()
             && self.shard_detached.is_none()
@@ -652,6 +657,7 @@ impl PeerCold {
             || self.held_packet.is_some()
             || self.deferred_publish.is_some()
             || !self.behind.is_empty()
+            || self.write_failure.is_some()
             || self.requests.is_some()
             || self.blocked_output.is_some()
             || self.closing.is_some()
@@ -700,6 +706,13 @@ struct Peer {
 /// and no more bytes than one packet of the largest size.
 const BEHIND_PACKETS: usize = net::INPUT_SLOTS;
 const BEHIND_BYTES: usize = net::MAX_PACKET_BYTES;
+
+/// A DISCONNECT may not raise a Session Expiry Interval of zero set by the
+/// CONNECT: a protocol error.
+fn disconnect_expiry_forbidden(connect: SessionExpiry, disconnect: Option<SessionExpiry>) -> bool {
+    connect == SessionExpiry::OnDisconnect
+        && disconnect.is_some_and(|value| value != SessionExpiry::OnDisconnect)
+}
 
 /// The Packet Identifier of a raw PUBLISH above QoS 0. A packet too short
 /// to hold one has none: the codec refuses it when its turn comes.
@@ -4865,48 +4878,199 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// The client's DISCONNECT, read past a publication that waits for a
-    /// slot of the window (`PeerCold::behind`, or the held packet once
-    /// that bound was reached), is taken up when the close is decided
-    /// before the packets ahead of it could be applied: at the end of the
-    /// peer's input, a failure of its transport, a deadline. It was read
-    /// first, so the close is the client's, under its facts (record 0076,
-    /// point 5): its Will decision and, for MQTT 5, its Session Expiry
-    /// Interval. The packets ahead of it go with the connection, as at an
-    /// end. Nothing is taken up once a decision is latched. Returns
-    /// whether a DISCONNECT was taken up.
-    fn take_up_parked_disconnect(
+    /// The close of a connection is decided by the failure of its
+    /// transport or the end of its peer's input while no decision is
+    /// latched. Every complete packet the transport decoded before is older
+    /// than that decision (record 0076, point 5): that prefix is read once,
+    /// in reception order (what waits behind a publication, the held
+    /// packet, the transport's lane without waiting, no later bytes), with
+    /// the ordinary decoder and the checks that need no store answer: the
+    /// MQTT 5 maximum packet size, the receive window with its distinction
+    /// between pressure and a Receive Maximum violation. Nothing of it is
+    /// admitted: no publication is taken or acknowledged, no request
+    /// applied, a PUBREL leaves its exchange awaiting it. The first
+    /// established protocol error decides the close, as a loss; otherwise
+    /// the first valid DISCONNECT decides it with its own facts. The read
+    /// stops at a refused header, a second CONNECT or an end. With neither,
+    /// the caller's decision stands. Nothing is closed here.
+    fn take_up_decoded_prefix(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
+        enum Decision {
+            Disconnect(Option<SessionExpiry>, bool),
+            Refused(&'static str),
+        }
+        let Some(peer) = self.peers.get_mut(&generation) else {
+            return Ok(());
+        };
+        if peer.retire_code().is_some() || peer.cold.as_deref().is_some_and(|c| c.closing.is_some())
+        {
+            return Ok(());
+        }
+        let version = peer.version.unwrap_or_default();
+        let connected = peer.connected;
+        let connect_expiry = peer.connect_expiry;
+        let mut prefix: Vec<(u8, net::FrameBytes)> = Vec::new();
+        let mut waiting = None;
+        if let Some(cold) = peer.cold.as_deref() {
+            waiting = cold
+                .deferred_publish
+                .as_ref()
+                .and_then(|deferred| match &deferred.packet {
+                    InboundPacket::Publish {
+                        packet_id: Some(id),
+                        qos,
+                        ..
+                    } => Some((id.get(), *qos)),
+                    _ => None,
+                });
+            prefix.extend(cold.behind.iter().map(|(first, body, _)| (*first, body.clone())));
+            if let Some((first, body, _)) = &cold.held_packet {
+                prefix.push((*first, body.clone()));
+            }
+        }
+        if peer.io.has_pending_incoming() {
+            let mut lane = VecDeque::new();
+            let _ = peer.io.drain_incoming(&mut lane, net::INPUT_SLOTS + 1);
+            for incoming in lane {
+                match incoming {
+                    net::Incoming::Packet { first, body, .. } => prefix.push((first, body)),
+                    net::Incoming::Authenticated { .. } => {}
+                    _ => break,
+                }
+            }
+        }
+        if prefix.is_empty() {
+            return Ok(());
+        }
+        let peer = &self.peers[&generation];
+        // A publication over the window is pressure while an answer that
+        // frees a slot may be written (`Runtime::packet_at`).
+        let pending_terminal = self.frames.values().any(|frame| {
+            frame.connection.generation == generation
+                && frame
+                    .packet_id
+                    .zip(frame.terminal)
+                    .is_some_and(|(id, terminal)| {
+                        peer.receiving_can_complete(id, frame.receive_serial, terminal)
+                    })
+        });
+        let mut window = peer.receiving.clone().unwrap_or_default();
+        if let Some((id, qos)) = waiting {
+            // Pressure, judged when it was read.
+            let _ = window.publish_qos(id, 0, qos);
+        }
+        let mut decision = None;
+        for (first, mut body) in prefix {
+            if first >> 4 == 1 {
+                decision = Some(Decision::Refused("second_connect"));
+                break;
+            }
+            if !connected && first >> 4 != 14 {
+                continue;
+            }
+            if version == codec::Version::V5
+                && codec::wire_size(body.len()) > codec::ANNOUNCED_PACKET_BYTES as usize
+            {
+                decision = Some(Decision::Refused("packet_too_large"));
+                break;
+            }
+            match codec::decode_frame(version, first, &mut body, BOUNDS, None) {
+                Err(_) => {
+                    decision = Some(Decision::Refused("packet_refused"));
+                    break;
+                }
+                Ok(codec::Packet::Disconnect {
+                    expiry,
+                    publish_will,
+                }) => {
+                    decision = Some(if disconnect_expiry_forbidden(connect_expiry, expiry) {
+                        Decision::Refused("packet_refused")
+                    } else {
+                        Decision::Disconnect(expiry, publish_will)
+                    });
+                    break;
+                }
+                Ok(
+                    codec::Packet::Core(InboundPacket::Publish {
+                        packet_id: Some(id),
+                        qos,
+                        ..
+                    })
+                    | codec::Packet::TimedPublish {
+                        packet:
+                            InboundPacket::Publish {
+                                packet_id: Some(id),
+                                qos,
+                                ..
+                            },
+                        ..
+                    },
+                ) => {
+                    if window.publish_qos(id.get(), 0, qos).is_err()
+                        && version != codec::Version::V311
+                        && !pending_terminal
+                    {
+                        decision = Some(Decision::Refused("receive_maximum"));
+                        break;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+        match decision {
+            None => Ok(()),
+            Some(Decision::Refused(code)) => self.latch_close_facts(generation, code, None).map(drop),
+            Some(Decision::Disconnect(expiry, publish_will)) => {
+                self.latch_client_disconnect(generation, expiry, publish_will)
+            }
+        }
+    }
+
+    /// The facts of the client's DISCONNECT, latched as the decision to
+    /// close: its Session Expiry Interval and its Will decision, at the
+    /// session clock of now, also given to an Open still pending.
+    fn latch_client_disconnect(
         &mut self,
         generation: ConnectionGeneration,
-    ) -> Result<bool, Failure> {
-        let Some(cold) = self
+        expiry: Option<SessionExpiry>,
+        publish_will: bool,
+    ) -> Result<(), Failure> {
+        let observed_at = self.session_now()?;
+        let p = self
             .peers
-            .get_mut(&generation)
-            .and_then(|peer| peer.cold.as_deref_mut())
-        else {
-            return Ok(false);
-        };
-        if cold.closing.is_some() {
-            return Ok(false);
+            .get(&generation)
+            .ok_or_else(|| Failure::plain("generation_missing"))?;
+        let connect_expiry = p.connect_expiry;
+        let will_managed = p.will_managed;
+        self.latch_close_facts(
+            generation,
+            "client_disconnect",
+            Some((expiry, Some(publish_will), observed_at)),
+        )?;
+        if let Some(pending) = self
+            .session_requests
+            .values_mut()
+            .find(|pending| pending.connection == generation)
+        {
+            pending.close_intent = Some(CloseIntent {
+                expiry: expiry.unwrap_or(connect_expiry),
+                observed_at,
+                explicit: expiry.is_some(),
+                will: will_managed.then_some(publish_will),
+            });
         }
-        let packet = if let Some(at) = cold.behind.iter().position(|(first, ..)| first >> 4 == 14)
-        {
-            let packet = cold.behind.remove(at).expect("found packet behind");
-            cold.behind_bytes -= packet.1.len();
-            packet
-        } else if cold.deferred_publish.is_some()
-            && cold
-                .held_packet
-                .as_ref()
-                .is_some_and(|(first, ..)| first >> 4 == 14)
-        {
-            cold.held_packet.take().expect("checked held packet")
-        } else {
-            return Ok(false);
-        };
-        let (first, body, observed) = packet;
-        self.packet_at(generation, first, body, observed)?;
-        Ok(true)
+        Ok(())
+    }
+
+    /// A close the failure of the transport decided (`code`): what the
+    /// transport decoded before may decide it first
+    /// (`Runtime::take_up_decoded_prefix`).
+    fn close_at_transport_end(
+        &mut self,
+        generation: ConnectionGeneration,
+        code: &'static str,
+    ) -> Result<(), Failure> {
+        self.take_up_decoded_prefix(generation)?;
+        self.close(generation, code)
     }
 
     /// The peer ended its input (`code`) and its transport still writes.
@@ -4922,9 +5086,7 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         code: &'static str,
     ) -> Result<(), Failure> {
-        if self.take_up_parked_disconnect(generation)? {
-            return Ok(());
-        }
+        self.take_up_decoded_prefix(generation)?;
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
@@ -4958,7 +5120,7 @@ impl Runtime<'_> {
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
-        if peer.retire_code().is_some() || self.take_up_parked_disconnect(generation)? {
+        if peer.retire_code().is_some() {
             return Ok(());
         }
         let code = self
@@ -9760,9 +9922,7 @@ impl Runtime<'_> {
                 expiry,
                 publish_will,
             } => {
-                if p.connect_expiry == SessionExpiry::OnDisconnect
-                    && expiry.is_some_and(|value| value != SessionExpiry::OnDisconnect)
-                {
+                if disconnect_expiry_forbidden(p.connect_expiry, expiry) {
                     let bytes = codec::disconnect_reason(0x82);
                     self.events.emit("packet_refused", json!({
                         "connection": generation.get().to_string(),
@@ -9785,30 +9945,7 @@ impl Runtime<'_> {
                     }
                     return self.close(generation, "packet_refused");
                 }
-                let observed_at = self.session_now()?;
-                let p = self
-                    .peers
-                    .get_mut(&generation)
-                    .ok_or_else(|| Failure::plain("generation_missing"))?;
-                let connect_expiry = p.connect_expiry;
-                let will_managed = p.will_managed;
-                self.latch_close_facts(
-                    generation,
-                    "client_disconnect",
-                    Some((expiry, Some(publish_will), observed_at)),
-                )?;
-                if let Some(pending) = self
-                    .session_requests
-                    .values_mut()
-                    .find(|pending| pending.connection == generation)
-                {
-                    pending.close_intent = Some(CloseIntent {
-                        expiry: expiry.unwrap_or(connect_expiry),
-                        observed_at,
-                        explicit: expiry.is_some(),
-                        will: will_managed.then_some(publish_will),
-                    });
-                }
+                self.latch_client_disconnect(generation, expiry, publish_will)?;
                 // Earlier decoded packets precede this close in the TCP stream.
                 // Apply their facts while this generation is authoritative;
                 // accepted durable work then outlives its transport.
@@ -9893,8 +10030,14 @@ impl Runtime<'_> {
                     let id_raw = id.get();
                     let qos_val = *qos;
                     if p.io.has_pending_written() {
+                        // A failure of the transport does not overtake the
+                        // packets it decoded before: the visit closes on it
+                        // once those read with this one are applied.
                         if let Some(code) = self.collect_written(generation)? {
-                            return self.close(generation, code);
+                            if let Some(peer) = self.peers.get_mut(&generation) {
+                                peer.cold_mut().write_failure.get_or_insert(code);
+                            }
+                            self.pending_peers.insert(generation);
                         }
                         if self.peers.get_mut(&generation).is_some_and(|peer| {
                             peer.receiving_mut()
@@ -10384,7 +10527,7 @@ impl Runtime<'_> {
                                             break;
                                         }
                                         self.drain_inputs()?;
-                                        self.close(generation, code)?;
+                                        self.close_at_transport_end(generation, code)?;
                                         stopped_early = true;
                                         break;
                                     }
@@ -10413,7 +10556,7 @@ impl Runtime<'_> {
                                         tls_close = Some(code);
                                     } else {
                                         self.drain_inputs()?;
-                                        self.close(generation, code)?;
+                                        self.close_at_transport_end(generation, code)?;
                                     }
                                 }
                                 net::DrainStatus::More => {}
@@ -10642,7 +10785,7 @@ impl Runtime<'_> {
                                         break;
                                     }
                                     self.drain_inputs()?;
-                                    self.close(generation, code)?;
+                                    self.close_at_transport_end(generation, code)?;
                                     break;
                                 }
                                 Err(TryRecvError::Empty) => {
@@ -10662,7 +10805,7 @@ impl Runtime<'_> {
                                         break;
                                     }
                                     self.drain_inputs()?;
-                                    self.close(generation, code)?;
+                                    self.close_at_transport_end(generation, code)?;
                                     break;
                                 }
                             }
@@ -10690,11 +10833,19 @@ impl Runtime<'_> {
                     if unsettled {
                         self.settle_closing(generation)?;
                     }
+                    if let Some(code) = self
+                        .peers
+                        .get_mut(&generation)
+                        .and_then(|peer| peer.cold.as_deref_mut())
+                        .and_then(|cold| cold.write_failure.take())
+                    {
+                        write_close.get_or_insert(code);
+                    }
                     if let Some(code) = write_close {
                         if tls {
                             tls_close.get_or_insert(code);
                         } else {
-                            self.close(generation, code)?;
+                            self.close_at_transport_end(generation, code)?;
                         }
                     }
                     // The closing flush is done once the transport's
@@ -10724,9 +10875,7 @@ impl Runtime<'_> {
                                 .get(&generation)
                                 .is_some_and(|peer| peer.closing().is_some()))
                     {
-                        if self.take_up_parked_disconnect(generation)? {
-                            continue;
-                        }
+                        self.take_up_decoded_prefix(generation)?;
                         // The two queue observations may race even though they come
                         // from one TLS task. Apply the frame facts while the exact
                         // generation still owns its exchange.
