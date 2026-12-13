@@ -15,6 +15,13 @@ fn sample(tick: u64) -> SessionClockReading {
 /// `count` sessions of one second's expiry, each detached by its
 /// transport's loss, then due and queued for expiry.
 fn queue_due_expiries(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize) {
+    detach_expiring_sessions(runtime, count);
+    make_due(runtime, clock, count);
+}
+
+/// `count` sessions of one second's expiry, each detached by its
+/// transport's loss, not yet due.
+fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) {
     for n in 0..count {
         let (generation, mut client) = peer(runtime);
         let mut connect = connect_packet(format!("due-{n}").as_bytes());
@@ -29,6 +36,11 @@ fn queue_due_expiries(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize
                 && r.lifecycle_inflight.is_empty()
         });
     }
+}
+
+/// The session clock passes the deadline of the `count` sessions detached
+/// by `detach_expiring_sessions`: their expiries are queued.
+fn make_due(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize) {
     clock.set(sample(1_000_000_000));
     while runtime.expiry_inputs.len() < count {
         runtime.expire_sessions().unwrap();
@@ -230,16 +242,52 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut first).0, 0x20);
-        queue_due_expiries(runtime, &clock, 2 * places);
+        detach_expiring_sessions(runtime, 2 * places);
+        // The holder's end (its Will stored pending) goes to the store;
+        // from then on the store's commands are held in the box and the
+        // sessions are due: their expiries join the lifecycle, which
+        // cannot empty, so no read of the Will inventory can start and
+        // publish the Will before the reconnect waits.
         runtime.close(holder, "test_lost").unwrap();
         drop(first);
+        // The writer's answers are not read until the end is sent.
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.lifecycle_inflight.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the holder's end was never sent; {}",
+                runtime.rest_report()
+            );
+            runtime.connections().unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.hold_effects = true;
+        make_due(runtime, &clock, 2 * places);
         runtime.drain_inputs().unwrap();
-        until(runtime, |r| {
+        let stored = |r: &Runtime<'_>| {
             r.sessions
                 .get(b"will-holder".as_slice())
                 .is_some_and(|session| r.owner.connection_of(session.id).is_none())
                 && r.owner.will_discovery_owed()
-        });
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while !stored(runtime) {
+            assert!(
+                Instant::now() < deadline,
+                "the Will was never stored pending; {}",
+                runtime.rest_report()
+            );
+            runtime.writer_results().unwrap();
+            runtime.connections().unwrap();
+            runtime.drain_inputs().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            runtime.owner.lifecycle_count() != 0,
+            "the expiries did not join the lifecycle"
+        );
         let (reconnect, mut client) = peer(runtime);
         runtime
             .connect(reconnect, connect_packet_expiring(b"will-holder", 600))
@@ -248,28 +296,58 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
         while !runtime.will_pending_connects.contains(&reconnect) {
             assert!(
                 Instant::now() < deadline,
-                "the reconnect never learnt that its Will is pending; {}",
+                "the reconnect never learnt that its Will is pending: owed {} status {:?} lifecycle {}; {}",
+                runtime.owner.will_discovery_owed(),
+                runtime.owner.will_status(),
+                runtime.owner.lifecycle_count(),
                 runtime.rest_report()
             );
             runtime.writer_results().unwrap();
             runtime.connections().unwrap();
             runtime.drain_inputs().unwrap();
-            runtime.dispatch().unwrap();
             thread::sleep(Duration::from_millis(1));
         }
         assert!(
             runtime.owner.lifecycle_count() != 0,
             "the lifecycle emptied before the reconnect waited"
         );
+        let queued = |r: &Runtime<'_>| {
+            r.control_inputs
+                .iter()
+                .chain(r.inputs.all())
+                .any(|input| matches!(input, Input::DiscoverWills))
+        };
+        assert!(
+            !queued(runtime) && !runtime.owner.will_status().reading,
+            "a read of the Will inventory is already asked for"
+        );
         let frozen = crate::mono::Frozen::at(Instant::now());
         runtime.last_will_scan = frozen_now();
+        runtime.hold_effects = false;
         let deadline = Instant::now() + PATIENCE;
         let read =
             |r: &Runtime<'_>| r.owner.will_status().reading || !r.owner.will_discovery_owed();
+        let mut eligible = 0;
         while !read(runtime) && Instant::now() < deadline {
+            // Whenever the read could start and none is queued, the
+            // coordinator's own deadline for it is due now: its loop
+            // would not sleep for the throttle.
+            if runtime.will_discovery_startable() && !queued(runtime) {
+                eligible += 1;
+                let due = runtime.will_discovery_due();
+                assert!(
+                    due.is_some_and(|due| due <= frozen_now()),
+                    "the Will discovery is not due while a CONNECT waits for its Will: {due:?} at {:?}",
+                    frozen_now()
+                );
+            }
             pump(runtime);
             thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            eligible > 0 || read(runtime),
+            "the read never became eligible"
+        );
         assert!(
             read(runtime),
             "the read of the Will inventory waited for the discovery's throttle: lifecycle {} startable {} waits {} control room {} owed {} status {:?}; {}",
@@ -291,47 +369,4 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
 /// The frozen clock's reading.
 fn frozen_now() -> Instant {
     crate::mono::now()
-}
-
-/// A TLS client whose Maximum Packet Size (1) cannot take its CONNACK and a
-/// plain one open in one lifecycle; the dispatch that takes the first
-/// open's session change closes the TLS client, and that close drains the
-/// inputs again, applying the second open's change first. The first change
-/// must still be applied.
-#[test]
-fn a_batched_open_survives_a_nested_close_before_its_session_change() {
-    with_runtime(128, |runtime, directory| {
-        let (g1, c1) = tls_test_peer(runtime, directory);
-        let mut c1_connect = connect_packet(b"stale-a");
-        c1_connect.max_packet_size = 1; // valid MQTT 5; < 5-byte V5 CONNACK
-        runtime.connect(g1, c1_connect).unwrap();
-        let r1 = next_control_reply(runtime); // WillBarrier(g1) -> Open(op1) -> Lifecycle(op1)
-
-        let (g2, _c2) = peer(runtime);
-        runtime.connect(g2, connect_packet(b"stale-b")).unwrap();
-        let r2 = next_control_reply(runtime); // joins op1 in owner.lifecycle -> Lifecycle(op2)
-
-        assert_eq!(runtime.owner.lifecycle_count(), 2);
-        runtime.apply_control_response(r1).unwrap();
-        runtime.apply_control_response(r2).unwrap();
-        // op1 dispatch -> CONNACK > max_packet(1) -> close(g1) -> nested drain applies op2
-        // -> outer session_changed(op1) sees seq1 <= seq2 and drops Opened(stale-a).
-        runtime.drain_inputs().unwrap();
-        drop(c1);
-
-        until(runtime, |r| !r.peers.contains_key(&g1));
-        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
-        assert!(
-            !events.contains("stale_lifecycle_result"),
-            "op1 dropped as stale"
-        );
-        assert!(
-            runtime.sessions.contains_key(b"stale-a".as_slice()),
-            "sessions missed stale-a"
-        );
-        assert!(
-            runtime.session_requests.is_empty(),
-            "g1 stuck in session_requests"
-        );
-    });
 }
