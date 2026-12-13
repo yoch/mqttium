@@ -589,7 +589,7 @@ static void send_pingreq(struct bench *b, struct conn *c) {
 
 static bool can_send_publish(const struct bench *b, const struct conn *c) {
     if (c->failed) return false;
-    if (b->qos == 1 && c->inflight >= c->max_inflight) return false;
+    if (b->qos >= 1 && c->inflight >= c->max_inflight) return false;
     if (c->wlen - c->woff >= b->max_wbuf_bytes) return false;
     return true;
 }
@@ -598,7 +598,7 @@ static bool send_publish(struct bench *b, struct conn *c, uint64_t idx, uint64_t
     if (!can_send_publish(b, c)) return false;
 
     uint16_t pid = 0;
-    if (b->qos == 1) {
+    if (b->qos >= 1) {
         for (unsigned tries = 0; tries < 65535; tries++) {
             uint16_t cand = c->next_pid;
             c->next_pid = (cand == 65535) ? 1 : (uint16_t)(cand + 1);
@@ -618,7 +618,7 @@ static bool send_publish(struct bench *b, struct conn *c, uint64_t idx, uint64_t
     hdr[hp++] = (uint8_t)(c->topic_len >> 8);
     hdr[hp++] = (uint8_t)(c->topic_len & 0xff);
     memcpy(hdr + hp, c->topic, c->topic_len); hp += c->topic_len;
-    if (b->qos == 1) {
+    if (b->qos >= 1) {
         hdr[hp++] = (uint8_t)(pid >> 8);
         hdr[hp++] = (uint8_t)(pid & 0xff);
     }
@@ -629,7 +629,7 @@ static bool send_publish(struct bench *b, struct conn *c, uint64_t idx, uint64_t
     b->recs[idx].disp = DISP_SUBMITTED;
     conn_append(c, hdr, hp);
     conn_append(c, b->payload_template, b->payload_size);
-    if (b->qos == 1) {
+    if (b->qos >= 1) {
         c->pid_to_idx[pid] = (uint32_t)(idx + 1);
         c->inflight++;
     }
@@ -683,13 +683,26 @@ static void handle_packet(struct bench *b, struct conn *c, uint8_t first, const 
         }
     } else if (ptype == 9) { /* SUBACK */
         if (len >= 4) c->subscribed = true;
-    } else if (ptype == 4) { /* PUBACK */
-        if (len < 2 || c->role != ROLE_PUB) return;
+    } else if (ptype == 4 || ptype == 5 || ptype == 7) { /* PUBACK, PUBREC, PUBCOMP */
+        /* QoS 1 ends at PUBACK. QoS 2 ends at PUBCOMP, or at a PUBREC that refuses
+         * (reason >= 0x80); a PUBREC that accepts is answered with PUBREL and keeps the
+         * identifier and the window slot until PUBCOMP. The acknowledgement time of a
+         * QoS 2 publication is the end of its exchange. */
+        if (len < 2 || c->role != ROLE_PUB || !c->pid_to_idx) {
+            b->stray_ack++;
+            return;
+        }
         uint16_t pid = ((uint16_t)body[0] << 8) | body[1];
         int reason = (len >= 3) ? body[2] : 0;
         uint32_t idx1 = c->pid_to_idx[pid];
-        if (!idx1) {
+        bool expected = (ptype == 4) ? (b->qos == 1) : (b->qos == 2);
+        if (!idx1 || !expected) {
             b->stray_ack++;
+            return;
+        }
+        if (ptype == 5 && reason < 0x80) {
+            uint8_t rel[4] = {0x62, 2, (uint8_t)(pid >> 8), (uint8_t)(pid & 0xff)};
+            conn_append(c, rel, 4);
             return;
         }
         c->pid_to_idx[pid] = 0;
@@ -697,6 +710,13 @@ static void handle_packet(struct bench *b, struct conn *c, uint8_t first, const 
         struct msg_rec *r = &b->recs[idx1 - 1];
         r->ack_ns = rx_ns;
         r->ack_reason = reason;
+    } else if (ptype == 6) { /* PUBREL to a QoS 2 subscriber */
+        if (len < 2 || c->role != ROLE_SUB) {
+            b->invalid++;
+            return;
+        }
+        uint8_t comp[4] = {0x70, 2, body[0], body[1]};
+        conn_append(c, comp, 4);
     } else if (ptype == 3) { /* PUBLISH */
         uint8_t qos = (first >> 1) & 3;
         if (len < 2) { b->invalid++; return; }
@@ -727,8 +747,10 @@ static void handle_packet(struct bench *b, struct conn *c, uint8_t first, const 
         if (r->copies++ == 0) {
             r->recv_ns = rx_ns;
         }
-        if (qos == 1) {
-            uint8_t ack[4] = {0x40, 2, (uint8_t)(pid >> 8), (uint8_t)(pid & 0xff)};
+        if (qos == 1 || qos == 2) {
+            /* PUBACK, or PUBREC (the delivery counts at the PUBLISH; PUBREL gets PUBCOMP) */
+            uint8_t ack[4] = {(uint8_t)(qos == 1 ? 0x40 : 0x50), 2, (uint8_t)(pid >> 8),
+                              (uint8_t)(pid & 0xff)};
             conn_append(c, ack, 4);
         }
     } else if (ptype == 13) { /* PINGRESP */
@@ -826,7 +848,7 @@ static void attach_conn_fd(struct bench *b, struct conn *c, int fd) {
     c->use_tls = b->use_tls;
     c->next_pid = 1;
     c->max_inflight = b->send_window;
-    if (c->role == ROLE_PUB && b->qos == 1 && !c->pid_to_idx) {
+    if (c->role == ROLE_PUB && b->qos >= 1 && !c->pid_to_idx) {
         c->pid_to_idx = calloc(65536, sizeof(uint32_t));
         if (!c->pid_to_idx) die("calloc pid");
     }
@@ -933,7 +955,7 @@ static void finalize_unsubmitted_slots(struct bench *b, uint64_t next_idx) {
             if (b->recs[idx].disp != DISP_UNCLASSIFIED) continue;
             if (pub->failed) {
                 b->recs[idx].disp = DISP_DROPPED_DISCONNECT;
-            } else if (b->qos == 1 && (pub->inflight >= pub->max_inflight || b->recs[idx].delayed_by_window)) {
+            } else if (b->qos >= 1 && (pub->inflight >= pub->max_inflight || b->recs[idx].delayed_by_window)) {
                 b->recs[idx].disp = DISP_DROPPED_WINDOW;
             } else if (pub->wlen - pub->woff >= b->max_wbuf_bytes || (b->qos == 0 && b->recs[idx].delayed_by_window)) {
                 b->recs[idx].disp = DISP_DROPPED_WBUF;
@@ -948,7 +970,7 @@ static void finalize_unsubmitted_slots(struct bench *b, uint64_t next_idx) {
         struct conn *pub = &b->conns[b->pairs + (idx % b->pairs)];
         if (pub->failed) {
             b->recs[idx].disp = DISP_DROPPED_DISCONNECT;
-        } else if (b->qos == 1 && pub->inflight >= pub->max_inflight) {
+        } else if (b->qos >= 1 && pub->inflight >= pub->max_inflight) {
             b->recs[idx].disp = DISP_DROPPED_WINDOW;
         } else if (pub->wlen - pub->woff >= b->max_wbuf_bytes) {
             b->recs[idx].disp = DISP_DROPPED_WBUF;
@@ -1103,7 +1125,7 @@ static void stats_add(struct stats_acc *a, const struct bench *b, uint64_t meas_
                 if (r->delayed_by_window || lag > b->late_threshold_ns) {
                     st->submitted_late++;
                 }
-                if (b->qos == 1) {
+                if (b->qos >= 1) {
                     if (r->ack_ns) {
                         if (r->ack_reason < 128) {
                             st->acked_ok++;
@@ -1195,7 +1217,7 @@ static void stats_finish(struct stats_acc *a, const struct bench *cfg, struct be
         (st->scheduled > 0 && (double)st->submitted < cfg->min_submit_ratio * (double)st->scheduled);
     st->flag_dropped_by_window = (st->dropped_by_window > 0);
     st->flag_dropped_by_wbuf = (st->dropped_by_wbuf > 0);
-    if (cfg->qos == 1) {
+    if (cfg->qos >= 1) {
         st->flag_delivery_incomplete =
             (st->received < st->submitted || st->ack_missing > 0 || st->ack_no_deliv > 0);
     } else {
@@ -1403,7 +1425,7 @@ static void engine_handshake(struct bench *b, loop_hook_fn hook, void *hook_ctx)
 static void engine_loop(struct bench *b, uint64_t warmup_start, loop_hook_fn hook, void *hook_ctx) {
     uint64_t meas_start = warmup_start + (uint64_t)b->warmup_ms * NS_PER_MS;
     uint64_t end = meas_start + (uint64_t)b->duration_ms * NS_PER_MS;
-    uint64_t drain_ms = b->drain_ms ? b->drain_ms : ((b->qos == 1) ? 15000ULL : 800ULL);
+    uint64_t drain_ms = b->drain_ms ? b->drain_ms : ((b->qos >= 1) ? 15000ULL : 800ULL);
     uint64_t stop = end + drain_ms * NS_PER_MS;
     unsigned gpairs = b->gpairs ? b->gpairs : b->pairs;
 
@@ -1499,12 +1521,12 @@ static void engine_loop(struct bench *b, uint64_t warmup_start, loop_hook_fn hoo
                     conn_flush(b, c);
                     any_pending = true;
                 }
-                if (b->qos == 1 && c->role == ROLE_PUB && !c->failed && c->inflight > 0) {
+                if (b->qos >= 1 && c->role == ROLE_PUB && !c->failed && c->inflight > 0) {
                     any_pending = true;
                 }
             }
             uint64_t settle_ns = hook ? (10ULL * NS_PER_MS) : (150ULL * NS_PER_MS);
-            if (b->qos == 1 && !any_pending && now >= end + settle_ns) {
+            if (b->qos >= 1 && !any_pending && now >= end + settle_ns) {
                 bool all_acked_delivered = true;
                 for (uint64_t i = b->warmup_count; i < b->total_count; i++) {
                     if (b->recs[i].ack_ns && b->recs[i].ack_reason < 128 && !b->recs[i].recv_ns) {
@@ -1743,6 +1765,14 @@ static void fb_handle_pkt(struct fake_broker *fb, struct fake_peer *p,
         if (fb->drop_idle0_ping && p->role == ROLE_IDLE && p->pair == 0) return;
         uint8_t pkt[2] = {0xd0, 0x00};
         fb_send_all(p->fd, pkt, sizeof(pkt));
+    } else if (ptype == 6) { /* PUBREL from a QoS 2 publisher -> PUBCOMP */
+        if (len < 2) return;
+        uint8_t pkt[5] = {0x70, 3, body[0], body[1], 0};
+        fb_send_all(p->fd, pkt, sizeof(pkt));
+    } else if (ptype == 5) { /* PUBREC from a QoS 2 subscriber -> PUBREL */
+        if (len < 2) return;
+        uint8_t pkt[4] = {0x62, 2, body[0], body[1]};
+        fb_send_all(p->fd, pkt, sizeof(pkt));
     } else if (ptype == 3) { /* PUBLISH */
         uint8_t qos = (first >> 1) & 3;
         if (len < 2) return;
@@ -1750,9 +1780,10 @@ static void fb_handle_pkt(struct fake_broker *fb, struct fake_peer *p,
         size_t pos = 2 + tlen;
         if (pos + (qos ? 2 : 0) + 1 > len) return;
         uint16_t pid = 0;
-        if (qos == 1) {
+        if (qos == 1 || qos == 2) {
             pid = ((uint16_t)body[pos] << 8) | body[pos + 1];
-            uint8_t ack[5] = {0x40, 3, (uint8_t)(pid >> 8), (uint8_t)(pid & 0xff), 0};
+            uint8_t ack[5] = {(uint8_t)(qos == 1 ? 0x40 : 0x50), 3, (uint8_t)(pid >> 8),
+                              (uint8_t)(pid & 0xff), 0};
             fb_send_all(p->fd, ack, sizeof(ack));
         }
         fb->pub_seen++;
@@ -1766,7 +1797,7 @@ static void fb_handle_pkt(struct fake_broker *fb, struct fake_peer *p,
         hp += encode_varint(fwd + hp, len);
         if (hp + len <= sizeof(fwd)) {
             memcpy(fwd + hp, body, len);
-            if (qos == 1) {
+            if (qos >= 1) {
                 uint16_t spid = ++sub->sub_pid;
                 if (spid == 0) spid = ++sub->sub_pid;
                 fwd[hp + 2 + tlen] = (uint8_t)(spid >> 8);
@@ -1774,7 +1805,7 @@ static void fb_handle_pkt(struct fake_broker *fb, struct fake_peer *p,
             }
             fb_send_all(sub->fd, fwd, hp + len);
             if (fb->dup_once_at > 0 && fb->pub_seen == fb->dup_once_at) {
-                if (qos == 1) {
+                if (qos >= 1) {
                     uint16_t spid2 = ++sub->sub_pid;
                     if (spid2 == 0) spid2 = ++sub->sub_pid;
                     fwd[hp + 2 + tlen] = (uint8_t)(spid2 >> 8);
@@ -2157,6 +2188,22 @@ static int run_selftest(void) {
         CHECK(st.valid, "real-loop healthy QoS 1 valid");
     }
 
+    /* 2b. Real-loop socketpair QoS 2: PUBREC/PUBREL/PUBCOMP both ways, same accounting as QoS 1 */
+    {
+        struct bench_stats st;
+        run_socketpair_case(2, 0, 30, 2, 1000, 30, 80, 150, 64, 256 * 1024,
+                            12, 0, 0, false, false, &st, NULL, 0);
+        CHECK(st.effective_window_min == 12 && st.effective_window_max == 12,
+              "QoS 2 window clamped to CONNACK RM=12");
+        CHECK(st.scheduled == 80 && st.submitted == 80 && st.received == 80,
+              "real-loop QoS 2 delivered 100%");
+        CHECK(st.acked_ok == 80 && st.ack_missing == 0 && st.stray_ack == 0,
+              "every QoS 2 exchange ended with PUBCOMP");
+        CHECK(st.ack_ms[0] > 0.0, "QoS 2 acknowledgement latency recorded");
+        CHECK(st.unclassified_slots == 0 && !st.flag_accounting_error, "QoS 2 accounting exact");
+        CHECK(st.valid, "real-loop healthy QoS 2 valid");
+    }
+
     /* 3. Real-loop socketpair QoS 0 with 5% broker drop -> INVALID & p99/p99.9 == +inf */
     {
         struct bench_stats st;
@@ -2438,7 +2485,7 @@ static int run_selftest(void) {
               "the late thread's own lag p99 invalidates the run");
     }
 
-    printf("{\"selftest\":\"pass\",\"suite\":\"arm64_bench\",\"tests\":12}\n");
+    printf("{\"selftest\":\"pass\",\"suite\":\"arm64_bench\",\"tests\":13}\n");
     return 0;
 }
 
@@ -2447,7 +2494,7 @@ static void usage(void) {
             "usage: arm64_bench --selftest\n"
             "       arm64_bench PORT PKI_OR_NONE PAIRS QOS RATE DURATION_MS PAYLOAD_BYTES [WINDOW] [OPTIONS]\n"
             "options:\n"
-            "  --window N              max QoS 1 inflight per publisher (default 64)\n"
+            "  --window N              max QoS 1/2 inflight per publisher (default 64)\n"
             "  --warmup-ms MS          warm-up interval excluded from statistics (default 0)\n"
             "  --idle-conns N          extra idle keep-alive connections (default 0)\n"
             "  --keepalive S           keep-alive seconds for idle conns (default 30)\n"
@@ -2487,6 +2534,10 @@ int main(int argc, char **argv) {
     unsigned rate = (unsigned)atoi(argv[5]);
     unsigned duration_ms = (unsigned)atoi(argv[6]);
     unsigned payload_size = (unsigned)atoi(argv[7]);
+    if (qos > 2) {
+        fprintf(stderr, "QOS must be 0, 1 or 2\n");
+        return 2;
+    }
 
     unsigned send_window = 64;
     unsigned warmup_ms = 0;
