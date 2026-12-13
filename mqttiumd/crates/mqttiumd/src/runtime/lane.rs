@@ -26,7 +26,7 @@
 use super::{Failure, Input};
 use mqttiumd_contract::capacity::CapacityNeed;
 use mqttiumd_contract::ids::ConnectionGeneration;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Deref;
 
 #[derive(Default)]
@@ -268,8 +268,17 @@ pub(super) struct Ordered {
     /// The answers of the writer's business lane the lane holds, queued,
     /// parked or aside (`is_reply`).
     replies: usize,
-    /// Arrival lookups and inputs moved by the release of opens and their
-    /// placement: what a test bounds.
+    /// The session opens refused that wait for a release, by the number
+    /// of their CONNECT (ADR 0069, parked opens): one queue in arrival
+    /// order, apart from the inputs aside.
+    opens: BTreeMap<u64, (Input, Park)>,
+    /// The number of each open in `opens`, by its connection.
+    open_numbers: BTreeMap<ConnectionGeneration, u64>,
+    /// The opens released and put back at the front of the queue, by their
+    /// connection, with their number: they are taken first, oldest first.
+    ready: BTreeMap<ConnectionGeneration, u64>,
+    /// Inputs looked at or moved by the release of opens: what a test
+    /// bounds.
     #[cfg(test)]
     work: u64,
 }
@@ -362,29 +371,16 @@ impl Ordered {
     }
 
     /// Takes the inputs aside that `released` says may go back to the
-    /// lane, at its back. Called only while some wait. The session opens
-    /// released are handed to `opens` instead, for their place by arrival
-    /// (`insert_opens`); every other input released goes to the back in
-    /// the order of the swap removal, as before. A release of the opens
-    /// alone (`release_aside_opens`) may have left the others in another
-    /// order aside than a whole release would have: they carry none.
-    /// How many went back, those opens included.
+    /// lane, at its back. Called only while some wait.
+    /// How many went back.
     #[cold]
-    pub(super) fn release_aside(
-        &mut self,
-        mut released: impl FnMut(&Park) -> bool,
-        opens: &mut Vec<Input>,
-    ) -> usize {
+    pub(super) fn release_aside(&mut self, mut released: impl FnMut(&Park) -> bool) -> usize {
         let mut index = 0;
         let mut back = 0;
         while index < self.aside.len() {
             if released(&self.aside[index].1) {
                 let (input, _) = self.aside.swap_remove(index);
-                if is_open(&input) {
-                    opens.push(input);
-                } else {
-                    self.queue.push_back(input);
-                }
+                self.queue.push_back(input);
                 back += 1;
             } else {
                 index += 1;
@@ -393,85 +389,143 @@ impl Ordered {
         back
     }
 
-    /// Hands to `opens`, in their order aside, the session opens aside that
-    /// `released` says may go back; the other inputs aside stay where they
-    /// are, in their order. One stable pass over the inputs aside. How
-    /// many were handed.
-    #[cold]
-    pub(super) fn release_aside_opens(
-        &mut self,
-        mut released: impl FnMut(&Park) -> bool,
-        opens: &mut Vec<Input>,
-    ) -> usize {
-        let before = opens.len();
-        #[cfg(test)]
-        {
-            self.work += self.aside.len() as u64;
+    /// A refused session open waits for its release in the queue of parked
+    /// opens, by the number of its CONNECT (`number`).
+    pub(super) fn park_open(&mut self, number: u64, input: Input, park: Park) {
+        debug_assert!(is_open(&input), "only an open waits among the parked opens");
+        if let Some(connection) = open_connection(&input) {
+            self.open_numbers.insert(connection, number);
         }
-        opens.extend(
-            self.aside
-                .extract_if(.., |(input, park)| is_open(input) && released(park))
-                .map(|(input, _)| input),
-        );
-        opens.len() - before
+        if let Some((replaced, _)) = self.opens.insert(number, (input, park)) {
+            // One request, one number: never two opens under one.
+            debug_assert!(false, "two parked opens of one number: {replaced:?}");
+        }
     }
 
-    /// Puts the opens released from aside back in the lane by their
-    /// arrival, `order` (the number of their CONNECT, `None` for one whose
-    /// request is gone): each goes ahead of the first queued open that
-    /// arrived after it, never ahead of a parked head or of what precedes
-    /// it; an open with no later one queued, or no number, goes to the
-    /// back. One sort of the opens released, then one merge with the
-    /// queue: each input is looked up and moved once. Drains `opens`.
-    #[cold]
-    pub(super) fn insert_opens(
-        &mut self,
-        opens: &mut Vec<Input>,
-        order: impl Fn(&Input) -> Option<u64>,
-    ) {
-        if opens.is_empty() {
-            return;
+    /// Whether a parked open waits for its release.
+    #[inline]
+    pub(super) fn has_parked_opens(&self) -> bool {
+        !self.opens.is_empty()
+    }
+
+    /// How many parked opens wait for their release.
+    #[inline]
+    pub(super) fn parked_open_count(&self) -> usize {
+        self.opens.len()
+    }
+
+    /// The parked opens, by number.
+    pub(super) fn parked_opens(&self) -> impl Iterator<Item = (u64, &Input, &Park)> {
+        self.opens
+            .iter()
+            .map(|(number, (input, park))| (*number, input, park))
+    }
+
+    /// Whether released opens wait at the front of the queue.
+    #[inline]
+    pub(super) fn has_ready_opens(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    /// The front input, when it is a released open, with its number.
+    pub(super) fn ready_front(&self) -> Option<(&Input, u64)> {
+        if self.ready.is_empty() || self.parked_front().is_some() {
+            return None;
         }
-        let mut keyed: Vec<(u64, Input)> = opens
-            .drain(..)
-            .map(|input| (order(&input).unwrap_or(u64::MAX), input))
-            .collect();
-        // Stable: opens of one number keep their order.
-        keyed.sort_by_key(|(number, _)| *number);
-        let first = self.parked.as_ref().map_or(0, |(at, _)| at + 1);
+        let input = self.queue.front()?;
+        let number = self.ready.get(&open_connection(input)?)?;
+        Some((input, *number))
+    }
+
+    /// The open of `connection`, taken from the queue to be stepped, is no
+    /// longer a released open waiting at the front.
+    #[inline]
+    pub(super) fn taken_open(&mut self, connection: ConnectionGeneration) {
+        self.ready.remove(&connection);
+    }
+
+    /// Drops the parked or released open of a closed `connection`: the
+    /// one parked leaves the lane at once, the one released is no longer
+    /// counted at the front (its stale entry is dropped when it is taken,
+    /// its connection gone).
+    pub(super) fn forget_open(&mut self, connection: ConnectionGeneration) {
+        if let Some(number) = self.open_numbers.remove(&connection) {
+            self.opens.remove(&number);
+        }
+        self.ready.remove(&connection);
+    }
+
+    /// Releases the parked opens that `released` says may go: each goes to
+    /// the front of the queue, ahead of every input but the opens released
+    /// before it, so that the released opens are taken oldest first, ahead
+    /// of the later ones. One pass over the parked opens and over the
+    /// released ones already at the front. How many were released.
+    #[cold]
+    pub(super) fn release_opens(&mut self, mut released: impl FnMut(&Park) -> bool) -> usize {
         #[cfg(test)]
         {
-            let queued = self.queue.len() as u64;
-            let released = keyed.len() as u64;
-            self.work += released + queued.saturating_sub(first as u64) + queued + released;
+            self.work += self.opens.len() as u64;
         }
-        let capacity = self.queue.len() + keyed.len();
-        let queued = std::mem::replace(&mut self.queue, VecDeque::with_capacity(capacity));
-        let mut released = keyed.into_iter().peekable();
-        for (index, input) in queued.into_iter().enumerate() {
-            if index >= first
-                && let Some(later) = order(&input)
-            {
-                while let Some((_, open)) = released.next_if(|(number, _)| *number < later) {
-                    self.queue.push_back(open);
-                }
+        let going: Vec<u64> = self
+            .opens
+            .iter()
+            .filter(|(_, (_, park))| released(park))
+            .map(|(number, _)| *number)
+            .collect();
+        if going.is_empty() {
+            return 0;
+        }
+        // The opens released before, still at the front, oldest first.
+        let mut front: Vec<(u64, Input)> = Vec::new();
+        while let Some((_, number)) = self.ready_front() {
+            let input = self.pop_front().expect("a released open at the front");
+            front.push((number, input));
+        }
+        let mut merged: Vec<(u64, Input)> = Vec::with_capacity(front.len() + going.len());
+        let mut earlier = front.into_iter().peekable();
+        for number in &going {
+            let (input, _) = self.opens.remove(number).expect("a parked open");
+            if let Some(connection) = open_connection(&input) {
+                self.open_numbers.remove(&connection);
+                self.ready.insert(connection, *number);
             }
-            self.queue.push_back(input);
+            while let Some(before) = earlier.next_if(|(other, _)| other < number) {
+                merged.push(before);
+            }
+            merged.push((*number, input));
         }
-        self.queue.extend(released.map(|(_, open)| open));
+        merged.extend(earlier);
+        #[cfg(test)]
+        {
+            self.work += 2 * merged.len() as u64;
+        }
+        for (_, input) in merged.into_iter().rev() {
+            self.push_front(input);
+        }
+        going.len()
+    }
+
+    /// The parked opens whose release came, by `released`.
+    pub(super) fn parked_opens_released(&self, mut released: impl FnMut(&Park) -> bool) -> usize {
+        self.opens
+            .values()
+            .filter(|(_, park)| released(park))
+            .count()
     }
 
     /// The inputs queued, parked and aside included.
     #[inline]
     pub(super) fn total(&self) -> usize {
-        self.queue.len() + self.aside.len()
+        self.queue.len() + self.aside.len() + self.opens.len()
     }
 
-    /// Every input, the queued ones in order, then those aside.
+    /// Every input, the queued ones in order, then those aside, then the
+    /// parked opens.
     pub(super) fn all(&self) -> impl Iterator<Item = &Input> {
         self.queue
             .iter()
             .chain(self.aside.iter().map(|(input, _)| input))
+            .chain(self.opens.values().map(|(input, _)| input))
     }
 
     /// Keeps the inputs `keep` accepts, the queued and those aside; a
@@ -497,6 +551,20 @@ impl Ordered {
             self.queue.retain(|input| keep(input));
         }
         self.aside.retain(|(input, _)| keep(input));
+        let numbers = &mut self.open_numbers;
+        self.opens.retain(|_, (input, _)| {
+            let kept = keep(input);
+            if !kept && let Some(connection) = open_connection(input) {
+                numbers.remove(&connection);
+            }
+            kept
+        });
+        let queue = &self.queue;
+        self.ready.retain(|connection, _| {
+            queue
+                .iter()
+                .any(|q| open_connection(q) == Some(*connection))
+        });
         self.recount();
     }
 
@@ -505,6 +573,9 @@ impl Ordered {
         self.queue.clear();
         self.parked = None;
         self.aside.clear();
+        self.opens.clear();
+        self.open_numbers.clear();
+        self.ready.clear();
         self.replies = 0;
     }
 
@@ -561,12 +632,19 @@ impl<'a> IntoIterator for &'a Ordered {
     }
 }
 
-/// Every input, the queued ones in order, then those aside.
+/// Every input, the queued ones in order, then those aside, then the
+/// parked opens.
 impl IntoIterator for Ordered {
     type Item = Input;
     type IntoIter = std::iter::Chain<
-        std::collections::vec_deque::IntoIter<Input>,
-        std::iter::Map<std::vec::IntoIter<(Input, Park)>, fn((Input, Park)) -> Input>,
+        std::iter::Chain<
+            std::collections::vec_deque::IntoIter<Input>,
+            std::iter::Map<std::vec::IntoIter<(Input, Park)>, fn((Input, Park)) -> Input>,
+        >,
+        std::iter::Map<
+            std::collections::btree_map::IntoValues<u64, (Input, Park)>,
+            fn((Input, Park)) -> Input,
+        >,
     >;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -574,6 +652,7 @@ impl IntoIterator for Ordered {
         self.queue
             .into_iter()
             .chain(self.aside.into_iter().map(aside))
+            .chain(self.opens.into_values().map(aside))
     }
 }
 
@@ -586,6 +665,9 @@ impl From<VecDeque<Input>> for Ordered {
             parked: None,
             aside: Vec::new(),
             replies,
+            opens: BTreeMap::new(),
+            open_numbers: BTreeMap::new(),
+            ready: BTreeMap::new(),
             #[cfg(test)]
             work: 0,
         }
@@ -594,13 +676,15 @@ impl From<VecDeque<Input>> for Ordered {
 
 impl std::fmt::Debug for Ordered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.parked.is_none() && self.aside.is_empty() {
+        if self.parked.is_none() && self.aside.is_empty() && self.opens.is_empty() {
             return self.queue.fmt(f);
         }
         f.debug_struct("Ordered")
             .field("queue", &self.queue)
             .field("parked", &self.parked)
             .field("aside", &self.aside)
+            .field("opens", &self.opens)
+            .field("ready", &self.ready)
             .finish()
     }
 }
@@ -707,9 +791,7 @@ mod tests {
         assert_eq!(lane.pop_front(), Some(input(3)));
         lane.park_aside(input(4), park());
         assert_eq!((lane.len(), lane.total()), (0, 1));
-        let mut opens = Vec::new();
-        assert_eq!(lane.release_aside(|_| true, &mut opens), 1);
-        assert!(opens.is_empty());
+        assert_eq!(lane.release_aside(|_| true), 1);
         assert_eq!((lane.len(), lane.aside().len()), (1, 0));
     }
 
@@ -722,190 +804,145 @@ mod tests {
         }
     }
 
-    /// The release of the opens aside takes the opens whose release came,
-    /// in their order aside, and leaves every other input aside in its
-    /// order: nothing lost, nothing taken twice.
-    #[test]
-    fn releasing_the_opens_aside_leaves_the_other_inputs_in_place() {
-        let mut lane = Ordered::default();
-        lane.park_aside(input(1), park());
-        lane.park_aside(open(2), park());
-        lane.park_aside(input(3), park());
-        lane.park_aside(open(4), park());
-        lane.park_aside(open(5), park());
-        let mut tried = 0;
-        let mut opens = Vec::new();
-        assert_eq!(
-            lane.release_aside_opens(
-                |_| {
-                    tried += 1;
-                    tried != 3
-                },
-                &mut opens
-            ),
-            2
-        );
-        assert_eq!(tried, 3, "each open aside is asked once");
-        assert!(opens.iter().eq([open(2), open(4)].iter()));
-        let expected = [input(1), input(3), open(5)];
-        assert!(lane.aside().iter().map(|(i, _)| i).eq(expected.iter()));
-        let mut none = Vec::new();
-        assert_eq!(lane.release_aside_opens(|_| false, &mut none), 0);
-        assert_eq!(lane.total(), 3);
+    /// Each park names its input (`free`), so that a release can choose.
+    fn named(n: usize) -> Park {
+        Park { free: n, ..park() }
     }
 
-    /// Within one whole release, the opens are handed over and every other
-    /// input released goes to the back in the order the swap removal gave
-    /// them before; the same are left aside.
+    /// Parked opens wait apart from the inputs aside, in the order of
+    /// their numbers whatever the order they were parked in; those
+    /// released go to the front of the queue, oldest first, ahead of every
+    /// input but a parked head's turn, and the released ones already there
+    /// keep their order with them. Nothing lost, nothing taken twice.
     #[test]
-    fn a_whole_release_puts_the_other_inputs_back_in_the_order_of_its_swap_removal() {
-        // Each park names its input (`free`), so that the release can
-        // choose: 1, 2, 5 and 6 are released, 3 and 4 kept.
-        let named = |n: usize| Park { free: n, ..park() };
+    fn parked_opens_go_back_to_the_front_in_the_order_of_their_connects() {
+        let mut lane = Ordered::default();
+        lane.push_back(input(100));
+        lane.push_back(open(90));
+        lane.park_aside(input(101), park());
+        lane.park_open(7, open(7), named(7));
+        lane.park_open(3, open(3), named(3));
+        lane.park_open(5, open(5), named(5));
+        assert_eq!(lane.total(), 6);
+        assert_eq!(lane.parked_opens_released(|p| p.free != 5), 2);
+        assert_eq!(lane.release_opens(|p| p.free != 5), 2);
+        assert_eq!(lane.ready_front().map(|(_, number)| number), Some(3));
+        lane.park_open(4, open(4), named(4));
+        assert_eq!(lane.release_opens(|p| p.free == 4), 1);
+        assert_eq!(lane.total(), 7, "nothing lost, nothing doubled");
+        let mut queued = Vec::new();
+        while let Some(input) = lane.pop_front() {
+            if let Some(connection) = open_connection(&input) {
+                lane.taken_open(connection);
+            }
+            queued.push(input);
+        }
+        assert!(
+            queued
+                .iter()
+                .eq([open(3), open(4), open(7), input(100), open(90)].iter())
+        );
+        assert!(!lane.has_ready_opens());
+        let left: Vec<u64> = lane.parked_opens().map(|(number, _, _)| number).collect();
+        assert_eq!(left, [5]);
+    }
+
+    /// A parked head stays where it is: released opens go ahead of it, as
+    /// any input pushed at the front does, and the head stays parked.
+    #[test]
+    fn released_opens_go_ahead_of_a_parked_head_and_keep_it_parked() {
+        let mut lane = Ordered::default();
+        lane.push_back(input(100));
+        let head = lane.pop_front().unwrap();
+        lane.park_front(head, park());
+        lane.park_open(1, open(1), park());
+        assert_eq!(lane.release_opens(|_| true), 1);
+        assert_eq!(lane.parked().map(|(at, _)| *at), Some(1));
+        assert_eq!(lane.ready_front().map(|(_, number)| number), Some(1));
+    }
+
+    /// The open of a closed connection leaves at once: parked, it leaves
+    /// the lane; released, it is no longer counted at the front.
+    #[test]
+    fn a_closed_connections_open_is_forgotten_at_once() {
+        let mut lane = Ordered::default();
+        lane.park_open(1, open(1), park());
+        lane.park_open(2, open(2), named(2));
+        assert_eq!(lane.release_opens(|p| p.free == 2), 1);
+        lane.forget_open(ConnectionGeneration::new(1));
+        lane.forget_open(ConnectionGeneration::new(2));
+        assert!(!lane.has_parked_opens());
+        assert!(!lane.has_ready_opens());
+        assert_eq!(lane.total(), 1, "the released one is dropped when taken");
+    }
+
+    /// Within one whole release, every input released goes to the back in
+    /// the order the swap removal gives them; the same are left aside.
+    #[test]
+    fn a_whole_release_puts_the_inputs_back_in_the_order_of_its_swap_removal() {
         let mut lane = Ordered::default();
         for n in 1..=6u64 {
-            let entry = if n % 2 == 0 { open(n) } else { input(n) };
-            lane.park_aside(entry, named(n as usize));
+            lane.park_aside(input(n), named(n as usize));
         }
-        let mut opens = Vec::new();
-        let back = lane.release_aside(|p| [1, 2, 5, 6].contains(&p.free), &mut opens);
+        let back = lane.release_aside(|p| [1, 2, 5, 6].contains(&p.free));
         assert_eq!(back, 4);
         let mut queued = Vec::new();
         while let Some(input) = lane.pop_front() {
             queued.push(input);
         }
         // Visits: 1 taken (6 moves to its place), 6 taken (5 moves), 5
-        // taken (4 moves), 4 kept, 2 taken (3 moves), 3 kept: before, the
-        // opens went to the back between them, 1, 6, 5, 2.
-        assert!(queued.iter().eq([input(1), input(5)].iter()));
-        assert!(opens.iter().eq([open(6), open(2)].iter()));
+        // taken (4 moves), 4 kept, 2 taken (3 moves), 3 kept.
+        assert!(
+            queued
+                .iter()
+                .eq([input(1), input(6), input(5), input(2)].iter())
+        );
         assert!(
             lane.aside()
                 .iter()
                 .map(|(i, _)| i)
-                .eq([open(4), input(3)].iter())
+                .eq([input(4), input(3)].iter())
         );
     }
 
-    /// Opens released go back by the number of their CONNECT: ahead of
-    /// the first queued open that arrived after them, behind everything
-    /// else ahead of it, never ahead of a parked head; one without a
-    /// number goes to the back.
-    #[test]
-    fn released_opens_go_back_in_arrival_order() {
-        let order = |input: &Input| open_connection(input).map(|c| c.get() * 10);
-        let mut lane = Ordered::default();
-        lane.push_back(input(100));
-        let head = lane.pop_front().unwrap();
-        lane.park_front(head, park());
-        lane.push_back(open(3));
-        lane.push_back(input(101));
-        lane.push_back(open(7));
-        let mut opens = vec![open(8), open(1), open(5)];
-        lane.insert_opens(&mut opens, order);
-        assert!(opens.is_empty());
-        assert_eq!(lane.parked().map(|(at, _)| *at), Some(0));
-        let mut queued = Vec::new();
-        while lane.parked_front().is_none()
-            && let Some(input) = lane.pop_front()
-        {
-            queued.push(input);
-        }
-        assert!(queued.is_empty(), "the parked head stays first");
-        let mut lane2 = Ordered::default();
-        lane2.push_back(open(3));
-        lane2.push_back(input(101));
-        lane2.push_back(open(7));
-        let mut opens = vec![open(8), open(1), open(5)];
-        lane2.insert_opens(&mut opens, |input| {
-            open_connection(input).and_then(|c| (c.get() != 8).then(|| c.get() * 10))
-        });
-        let mut queued = Vec::new();
-        while let Some(input) = lane2.pop_front() {
-            queued.push(input);
-        }
-        assert!(
-            queued
-                .iter()
-                .eq([open(1), open(3), input(101), open(5), open(7), open(8)].iter())
-        );
-    }
-
-    /// A wave of opens released by one answer goes back in work linear in
-    /// the inputs aside and queued: 4 096 opens aside, behind a lifecycle
-    /// that held them, beside a queue of 3 000 inputs whose opens arrived
-    /// between them. Counted: arrival lookups and inputs moved, in test
-    /// builds; a removal per open and an insertion scan per open took
-    /// 27 584 998 of them here.
+    /// A wave of parked opens released by one answer goes back in work
+    /// linear in the parked opens: 4 096 opens beside a queue of 3 000
+    /// inputs, of which 64 released opens already at the front. Counted
+    /// in test builds: the parked opens looked at and the opens moved.
     #[test]
     fn a_wave_of_released_opens_goes_back_in_linear_work() {
-        const ASIDE: u64 = 4_096;
+        const PARKED: u64 = 4_096;
         const QUEUED: u64 = 3_000;
+        const READY: u64 = 64;
         let mut lane = Ordered::default();
         for n in 0..QUEUED {
-            lane.push_back(if n % 2 == 0 {
-                open(2 * n + 1)
-            } else {
-                input(1_000_000 + n)
-            });
+            lane.push_back(input(1_000_000 + n));
         }
-        for n in 0..ASIDE {
-            lane.park_aside(open(2 * n + 2), park());
+        for n in 0..READY {
+            lane.park_open(2 * n + 1, open(2 * n + 1), named(1));
         }
-        let order = |input: &Input| open_connection(input).map(|c| c.get());
-        let mut opens = Vec::new();
-        assert_eq!(
-            lane.release_aside_opens(|_| true, &mut opens),
-            ASIDE as usize
-        );
-        lane.insert_opens(&mut opens, order);
+        assert_eq!(lane.release_opens(|p| p.free == 1), READY as usize);
+        for n in 0..PARKED {
+            lane.park_open(2 * n + 2, open(2 * n + 2), park());
+        }
+        lane.work = 0;
+        assert_eq!(lane.release_opens(|_| true), PARKED as usize);
         let work = lane.work;
         let mut last = 0;
         let mut count = 0;
         while let Some(queued) = lane.pop_front() {
             count += 1;
-            if let Some(number) = order(&queued) {
+            if let Some(connection) = open_connection(&queued) {
+                let number = connection.get();
                 assert!(number > last, "open {number} after {last}");
                 last = number;
             }
         }
-        assert_eq!(count, ASIDE + QUEUED);
+        assert_eq!(count, PARKED + QUEUED + READY);
         assert!(
-            work <= 4 * (ASIDE + QUEUED),
-            "{work} lookups and moves for {} inputs",
-            ASIDE + QUEUED
+            work <= 4 * (PARKED + READY),
+            "{work} looked at or moved for {} opens",
+            PARKED + READY
         );
-    }
-
-    /// A release of the opens alone, then a whole release: of aside
-    /// [open, A, B], one whole release gives the others as [B, A] (the
-    /// swap removal moves B into the open's place); the opens first, then
-    /// the rest, gives [A, B]. These inputs carry no order among them:
-    /// both are acceptable, and this pins the two-stage one.
-    #[test]
-    fn a_release_of_the_opens_then_a_whole_release_keeps_the_others_in_their_order_aside() {
-        let mut whole = Ordered::default();
-        whole.park_aside(open(1), park());
-        whole.park_aside(input(2), park());
-        whole.park_aside(input(3), park());
-        let mut opens = Vec::new();
-        assert_eq!(whole.release_aside(|_| true, &mut opens), 3);
-        assert!(opens.iter().eq([open(1)].iter()));
-        assert_eq!(whole.pop_front(), Some(input(3)));
-        assert_eq!(whole.pop_front(), Some(input(2)));
-
-        let mut staged = Ordered::default();
-        staged.park_aside(open(1), park());
-        staged.park_aside(input(2), park());
-        staged.park_aside(input(3), park());
-        let mut opens = Vec::new();
-        assert_eq!(staged.release_aside_opens(|_| true, &mut opens), 1);
-        assert!(opens.iter().eq([open(1)].iter()));
-        let mut none = Vec::new();
-        assert_eq!(staged.release_aside(|_| true, &mut none), 2);
-        assert!(none.is_empty());
-        assert_eq!(staged.pop_front(), Some(input(2)));
-        assert_eq!(staged.pop_front(), Some(input(3)));
-        assert_eq!(staged.total(), 0);
     }
 }

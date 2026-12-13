@@ -3155,34 +3155,65 @@ impl Runtime<'_> {
         !lane.is_empty() && lane.parked_front().is_none_or(|park| self.released(park))
     }
 
-    /// Puts the opens released from aside back among the ordinary inputs
-    /// in the order their CONNECTs arrived (the number of their pending
-    /// request, `session_requests`): each goes ahead of the queued opens
-    /// that arrived after it, not to the back behind them.
+    /// Parks a refused session open in the queue of parked opens, by the
+    /// number of its CONNECT (ADR 0069, parked opens): the earliest request
+    /// of its Client Identifier, which is its own (a later CONNECT of the
+    /// same identifier waits for the earlier one, `takeover_blocked_by`).
     #[cold]
-    #[inline(never)]
-    fn put_back_opens(&mut self, opens: &mut Vec<Input>) {
-        if opens.is_empty() {
-            return;
-        }
-        let mut arrival: BTreeMap<ConnectionGeneration, u64> = BTreeMap::new();
-        for (request, pending) in self.session_requests.iter() {
-            arrival.entry(pending.connection).or_insert(*request);
-        }
-        self.inputs.insert_opens(opens, |input| {
-            lane::open_connection(input).and_then(|connection| arrival.get(&connection).copied())
-        });
+    fn park_open(&mut self, open: Input, park: Park) {
+        let number = match &open {
+            Input::OpenSession {
+                connection,
+                client_id,
+                ..
+            }
+            | Input::OpenSessionAt {
+                connection,
+                client_id,
+                ..
+            }
+            | Input::OpenSessionWillAt {
+                connection,
+                client_id,
+                ..
+            } => self
+                .session_requests
+                .earliest_sequence_of(client_id.as_slice(), *connection),
+            _ => None,
+        };
+        // An open with no request of its own left is dropped when it is
+        // taken (its connection gone): it waits last meanwhile.
+        let number = number.unwrap_or(u64::MAX - self.inputs.parked_open_count() as u64);
+        self.inputs.park_open(number, open, park);
+    }
+
+    /// Releases the parked opens whose release came, to the front of the
+    /// ordinary inputs, oldest first. How many.
+    #[cold]
+    fn release_parked_opens(&mut self) -> usize {
+        let free = self.owner.outbox().free_slots();
+        let releases = &self.releases;
+        self.inputs
+            .release_opens(|park| park_released(releases, free, park))
     }
     /// The ordinary inputs waiting aside whose release came.
     fn inputs_released_aside(&self) -> usize {
+        let opens = if self.inputs.has_parked_opens() {
+            self.inputs
+                .parked_opens_released(|park| self.released(park))
+        } else {
+            0
+        };
         if self.inputs.aside().is_empty() {
-            return 0;
+            return opens;
         }
-        self.inputs
-            .aside()
-            .iter()
-            .filter(|(_, park)| self.released(park))
-            .count()
+        opens
+            + self
+                .inputs
+                .aside()
+                .iter()
+                .filter(|(_, park)| self.released(park))
+                .count()
     }
 
     /// Whether what `park` waits for was released since its refusal.
@@ -4688,17 +4719,20 @@ impl Runtime<'_> {
     /// writer and the deadlines keep their own charge while they wait.
     #[inline]
     fn aside_ordinary(&self) -> usize {
+        let opens = self.inputs.parked_open_count();
         if self.inputs.aside().is_empty() {
-            return 0;
+            return opens;
         }
-        self.inputs
-            .aside()
-            .iter()
-            .filter(|(input, _)| {
-                !Self::writer_input(input)
-                    && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
-            })
-            .count()
+        opens
+            + self
+                .inputs
+                .aside()
+                .iter()
+                .filter(|(input, _)| {
+                    !Self::writer_input(input)
+                        && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
+                })
+                .count()
     }
     fn writer_input(input: &Input) -> bool {
         matches!(
@@ -5075,6 +5109,9 @@ impl Runtime<'_> {
                 .or_else(crate::events::monotonic_ns);
             self.session_cardinality_dirty = true;
             self.will_connects.remove(&generation);
+            // Its parked open leaves at once (ADR 0069, parked opens): it
+            // holds no place and no barrier any more.
+            self.inputs.forget_open(generation);
             self.will_pending_connects.remove(&generation);
             #[cfg(feature = "test-hooks")]
             if let Some(session) = peer.session
@@ -5880,12 +5917,16 @@ impl Runtime<'_> {
             if !self.inputs.aside().is_empty() {
                 let free = self.owner.outbox().free_slots();
                 let releases = &self.releases;
-                let mut opens = Vec::new();
                 let back = self
                     .inputs
-                    .release_aside(|park| park_released(releases, free, park), &mut opens);
-                self.put_back_opens(&mut opens);
+                    .release_aside(|park| park_released(releases, free, park));
                 // The inputs back from aside are this round's work too.
+                step_budget = step_budget
+                    .saturating_add(back)
+                    .min(self.limits.drain_steps);
+            }
+            if self.inputs.has_parked_opens() {
+                let back = self.release_parked_opens();
                 step_budget = step_budget
                     .saturating_add(back)
                     .min(self.limits.drain_steps);
@@ -6038,6 +6079,9 @@ impl Runtime<'_> {
                         }
                     }
                     Input::OpenSession { connection, .. } => {
+                        if self.inputs.has_ready_opens() {
+                            self.inputs.taken_open(*connection);
+                        }
                         if !self.peers.contains_key(connection) {
                             let conn = *connection;
                             self.session_requests
@@ -6058,6 +6102,9 @@ impl Runtime<'_> {
                         client_id,
                         ..
                     } => {
+                        if self.inputs.has_ready_opens() {
+                            self.inputs.taken_open(*connection);
+                        }
                         if !self.peers.contains_key(connection) {
                             let conn = *connection;
                             self.session_requests
@@ -7055,22 +7102,15 @@ impl Runtime<'_> {
                         self.ask_will_read_for_connect();
                     }
                 }
-                // An open parked aside for the lifecycle may go once a
+                // An open parked for the lifecycle may go once a
                 // lifecycle answer is applied: taken back in this pass,
                 // behind the lanes selected first, rather than at the next.
                 // An open is released at most once per answer applied (its
                 // park then sees this step). The step it takes is counted
                 // once, below, with the growth of the lane in this step,
                 // under the bound of the drain.
-                if applied && lifecycle_answered && !self.inputs.aside().is_empty() {
-                    let free = self.owner.outbox().free_slots();
-                    let releases = &self.releases;
-                    let mut opens = Vec::new();
-                    self.inputs.release_aside_opens(
-                        |park| park_released(releases, free, park),
-                        &mut opens,
-                    );
-                    self.put_back_opens(&mut opens);
+                if applied && lifecycle_answered && self.inputs.has_parked_opens() {
+                    self.release_parked_opens();
                 }
                 // Only a transition the owner applied moves the Wills on.
                 if will_progress && applied && !absorbed {
@@ -7772,6 +7812,12 @@ impl Runtime<'_> {
                     #[cfg(test)]
                     self.check_page_permits("page park");
                 }
+            }
+            // A session open waits among the parked opens, in the order
+            // of its CONNECT (ADR 0069, parked opens).
+            open if lane::is_open(&open) => {
+                let park = self.park(need);
+                self.park_open(open, park);
             }
             // No order among these: the input waits aside for its release.
             other => {

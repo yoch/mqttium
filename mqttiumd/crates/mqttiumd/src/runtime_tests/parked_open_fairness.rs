@@ -126,7 +126,8 @@ enum Place {
     PendingConnect,
     /// Queued among the ordinary inputs, not yet tried or released.
     Queued,
-    /// Refused by the core and parked aside (`lane::Ordered::park_aside`).
+    /// Refused by the core and parked, waiting for its release, among the
+    /// parked opens (`lane::Ordered::park_open`).
     Aside,
     /// Submitted: a lifecycle flight.
     Submitted,
@@ -147,9 +148,8 @@ fn place(runtime: &Runtime<'_>, connection: ConnectionGeneration) -> Option<Plac
         Some(Place::Submitted)
     } else if runtime
         .inputs
-        .aside()
-        .iter()
-        .any(|(input, _)| is_ours(input))
+        .parked_opens()
+        .any(|(_, input, _)| is_ours(input))
     {
         Some(Place::Aside)
     } else if runtime.inputs.iter().any(is_ours) {
@@ -435,14 +435,15 @@ fn resume_under_the_route_barrier(k: usize, steady: bool) -> Waited {
 }
 
 /// Property: a resume refused while a deferred PUBLISH holds the drain
-/// barrier waits, parked aside, for nearly the whole expiry wave while
-/// route packets keep meeting a live lifecycle: the empty lifecycle
-/// admits first an expiry, whose lane is selected ahead of the ordinary
-/// inputs, and the barrier admits nothing beside it; between two
-/// refusals it is released to the ordinary inputs. One PUBLISH alone
-/// delays it by a bounded number of groups.
+/// barrier waits, parked, for a bounded number of groups whether route
+/// packets keep meeting a live lifecycle or one did: released to the
+/// front of the ordinary inputs, ahead of the PUBLISH that arrived since,
+/// it joins the lifecycle the first time it is empty before that PUBLISH
+/// meets it. Released to their back, as before the queue of parked opens,
+/// it waited behind each new PUBLISH, for nearly the whole wave
+/// (0, 0, 2, 7).
 #[test]
-fn a_resume_waits_parked_for_the_wave_while_publications_are_deferred() {
+fn a_resume_waits_parked_a_bounded_time_while_publications_are_deferred() {
     let steady: Vec<Waited> = K
         .iter()
         .map(|&k| resume_under_the_route_barrier(k, true))
@@ -456,7 +457,7 @@ fn a_resume_waits_parked_for_the_wave_while_publications_are_deferred() {
     let groups = |found: &[Waited]| found.iter().map(|w| w.groups).collect::<Vec<_>>();
     assert_eq!(
         groups(&steady),
-        [0, 0, 2, 7],
+        [0, 0, 2, 2],
         "steady publisher, K in {K:?}"
     );
     assert_eq!(groups(&once), [0, 0, 2, 2], "one PUBLISH, K in {K:?}");
@@ -684,5 +685,28 @@ fn a_released_open_is_charged_once_against_the_drain_budget() {
         let (first, last) = DRAIN_BUDGET.with(std::cell::Cell::get);
         assert_eq!(last - first, 1, "budget {first} grew to {last}");
         connack(runtime, &mut client);
+    });
+}
+
+/// Property: the open of a connection that closes while it is parked
+/// leaves the parked opens at once, in the close: it holds no place, no
+/// count of inputs waiting and no barrier afterwards.
+#[test]
+fn a_parked_open_leaves_at_once_when_its_connection_closes() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock, |runtime, _| {
+        let (successor, client) = successor_behind_never_to_never(runtime, false, |_| {});
+        assert_eq!(place(runtime, successor), Some(Place::Aside));
+        assert!(runtime.inputs.has_parked_opens());
+        runtime.close(successor, "test_lost").unwrap();
+        drop(client);
+        assert!(!runtime.peers.contains_key(&successor));
+        assert_eq!(place(runtime, successor), None);
+        assert!(!runtime.inputs.has_parked_opens());
+        until(runtime, |r| {
+            r.session_requests.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && !r.owner.session_status().lifecycle_pending
+        });
     });
 }

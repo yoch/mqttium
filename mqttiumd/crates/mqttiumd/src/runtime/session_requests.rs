@@ -10,6 +10,7 @@
 //! scan of every request for every pending CONNECT.
 
 use super::PendingSession;
+use mqttiumd_contract::ids::ConnectionGeneration;
 use mqttiumd_contract::packet::SharedBytes;
 use std::collections::BTreeMap;
 
@@ -42,11 +43,6 @@ impl SessionRequests {
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
         self.by_sequence.is_empty()
-    }
-
-    /// The requests with their sequence, in the order of their CONNECTs.
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&u64, &PendingSession)> {
-        self.by_sequence.iter()
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &PendingSession> {
@@ -83,6 +79,21 @@ impl SessionRequests {
         self.visits.set(self.visits.get() + 1);
         let (sequence, _) = self.earliest.get(client_id)?;
         self.by_sequence.get(sequence)
+    }
+
+    /// The sequence of the earliest outstanding request of `client_id`,
+    /// when it is the one of `connection`.
+    #[inline]
+    pub(super) fn earliest_sequence_of(
+        &self,
+        client_id: &[u8],
+        connection: ConnectionGeneration,
+    ) -> Option<u64> {
+        let (sequence, _) = self.earliest.get(client_id)?;
+        self.by_sequence
+            .get(sequence)
+            .filter(|request| request.connection == connection)
+            .map(|_| *sequence)
     }
 
     /// Keeps the requests `keep` keeps; the index follows. A Client

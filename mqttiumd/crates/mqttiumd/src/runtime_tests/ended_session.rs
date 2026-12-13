@@ -635,7 +635,7 @@ fn the_successor_of_an_unchanged_detach_waits_for_the_detachs_group_and_no_longe
         // B's CONNECT was the helper's last step.
         let created = Instant::now();
         let parked = |r: &Runtime<'_>| {
-            r.inputs.aside().iter().any(|(input, _)| {
+            r.inputs.parked_opens().any(|(_, input, _)| {
                 matches!(input, Input::OpenSessionWillAt { connection, .. } if *connection == b)
             })
         };
