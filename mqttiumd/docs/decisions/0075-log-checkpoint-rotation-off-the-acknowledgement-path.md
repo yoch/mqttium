@@ -141,8 +141,10 @@ length):
    and the store keeps appending to `.mlog` (a sealed `.mlog` alone is an
    ordinary log).
 5. Create `.mlog.next` based at `R1`: header written and `fsync`ed under a
-   temporary name, renamed, directory synced. The file is kept open, never
-   reopened by name. A rename error is reconciled by identity: the new name
+   temporary name, renamed without replacement (the temporary name checked
+   to name the written file first; a file someone else put at `.mlog.next`
+   is kept and stalls the store), directory synced. The file is kept open,
+   never reopened by name. A rename error is reconciled by identity: the new name
    holds the written file (it happened), or nothing while the temporary
    name still holds it (it did not: back to `.mlog`), or anything else (an
    unexplained state: the store writes nothing more until reopened).
@@ -160,14 +162,18 @@ length):
    reconciled by identity as in 5; a failed directory sync leaves a sync
    due.
 9. Promotion: once every due directory sync succeeded (so the checkpoint at
-   `R1` is durable before `.mlog` disappears), `.mlog.next` is renamed over
-   `.mlog` and the result is reconciled by identity whatever the rename
-   reported: `.mlog` names the file appended to and `.mlog.next` nothing
-   (done); `.mlog.next` still names it (not done, attempted again later);
-   the rename reported success and `.mlog` names another file, or no
-   identity can be read (the repair below, before any other frame is
-   written: the frames since `R1` may lie in a file no name leads to); the
-   rename reported failure and neither name holds the file (a stall). Then
+   `R1` is durable before `.mlog` disappears), and only if `.mlog.next`
+   names the file appended to (otherwise a stall: someone else's file is
+   neither moved nor overwritten), `.mlog.next` is renamed over `.mlog`
+   and the result is reconciled by identity whatever the rename reported:
+   `.mlog` names the file appended to and `.mlog.next` nothing (done);
+   `.mlog.next` still names it (not done, attempted again later); the
+   rename reported success, `.mlog.next` names nothing and `.mlog` another
+   file, or no identity can be read (the repair below, before any other
+   frame is written: the frames since `R1` may lie in a file no name leads
+   to); anything else, a file left at `.mlog.next` after a rename reported
+   done included (a stall, not a repair that would leave a pair the next
+   open refuses). Then
    the directory is synced; a failed sync leaves it due, and no frame is
    written, so none acknowledged, until a sync succeeds: every frame from
    then on relies on the durable name `.mlog`.
@@ -303,7 +309,9 @@ frame is never undone by a failed checkpoint.
 
 Whether the store is created or opened is decided under the lease: the
 open looks for the checkpoint before it takes the lease, and looks again
-once it holds it. A store another process created, wrote to and released
+once it holds it. A store is created only where neither `.mlog` nor
+`.mlog.next` exists: either one without a checkpoint is refused as
+`Corrupt` and kept (an orphan log may hold acknowledged frames). A store another process created, wrote to and released
 in between is opened as any existing store (its rotation, if it left one,
 recovered), never replaced by a fresh one.
 
@@ -522,8 +530,17 @@ Everything this record changes in what is written, in one place:
   frame whose append completes the rotation at the cap settles the
   directory sync of the promotion before it is written; the explicit
   checkpoint fails while that sync is due.
+- One host: the exclusion of writers is the `flock` lease on
+  `<path>.writer-lock`, which excludes the processes of one host on a
+  local file system. Two hosts sharing the directory (a network file
+  system, a disk mounted twice) are not excluded from each other and are
+  not supported: each could hold its own lease and write the same files.
 - The names of the store must stay in one stable directory, changed by no
-  one else while the store is open: identities (device, inode) detect a
+  one else while the store is opened as well as while it is open (the
+  open reads `.mlog`, `.mlog.next`, the temporary directory and its record
+  by name before it holds any descriptor of them), and, when the path of
+  the store is relative, in the same working directory of the process:
+  the store keeps its paths as given. Identities (device, inode) detect a
   name replaced at every hand-over by rename (the log at a rotation's
   start, `.mlog.next` after its rename, the image before and after its
   installation, the promotion), and the temporary directory is private to
