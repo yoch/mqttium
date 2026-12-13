@@ -68,7 +68,10 @@ fn own_clock_checkpoint(runtime: &mut Runtime<'_>) -> Option<bool> {
     runtime.expire_sessions().unwrap();
     runtime.clock_checkpoint?;
     let reply = next_control_reply(runtime);
-    let done = matches!(&reply, ControlResponse::ClockCheckpoint { result: Ok(_), .. });
+    let done = matches!(
+        &reply,
+        ControlResponse::ClockCheckpoint { result: Ok(_), .. }
+    );
     runtime
         .apply_control_response(reply)
         .expect("the coordinator goes on after a clock checkpoint at the cap");
@@ -80,9 +83,12 @@ fn own_clock_checkpoint(runtime: &mut Runtime<'_>) -> Option<bool> {
 fn bound_holds_the_retry(runtime: &Runtime<'_>) {
     let now = Instant::now();
     let bound = runtime.wait_until(now);
-    for deferred in [runtime.message_expiry_deferred, runtime.clock_checkpoint_deferred]
-        .into_iter()
-        .flatten()
+    for deferred in [
+        runtime.message_expiry_deferred,
+        runtime.clock_checkpoint_deferred,
+    ]
+    .into_iter()
+    .flatten()
     {
         assert!(
             bound.is_some_and(|bound| bound <= deferred.max(now)),
@@ -106,7 +112,15 @@ fn until_done(
             Some(false) => sent += 1,
             None => {}
         }
-        assert!(Instant::now() < deadline, "the step completes");
+        assert!(
+            Instant::now() < deadline,
+            "the step completes: sent {sent}, expiry request {:?} retry {} deferred {:?}, clock checkpoint {:?} deferred {:?}",
+            runtime.message_expiry_request,
+            runtime.message_expiry_retry,
+            runtime.message_expiry_deferred,
+            runtime.clock_checkpoint,
+            runtime.clock_checkpoint_deferred
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -114,7 +128,10 @@ fn until_done(
 #[test]
 fn maintenance_refused_at_the_log_cap_is_completed_by_the_same_broker() {
     let controls = Directory::new();
-    std::fs::write(controls.0.join("log-checkpoint-bytes"), b"0").unwrap();
+    // Small enough for clock checkpoints to fill to the cap in a few
+    // hundred frames, large enough for the setup's writes to stay below
+    // it whatever the speed of a worker not yet held.
+    std::fs::write(controls.0.join("log-checkpoint-bytes"), b"2048").unwrap();
     let hold = controls.0.join("hold-log-image");
     with_runtime_layout(
         128,
@@ -163,7 +180,7 @@ fn maintenance_refused_at_the_log_cap_is_completed_by_the_same_broker() {
             // value expire, the cap is reached again, with a held worker.
             std::fs::write(&hold, b"").unwrap();
             let reach_the_cap = |runtime: &mut Runtime<'_>| {
-                for _ in 0..8 {
+                for _ in 0..400 {
                     if !clock_checkpoint(runtime) {
                         return;
                     }
@@ -210,33 +227,42 @@ fn maintenance_refused_at_the_log_cap_is_completed_by_the_same_broker() {
 /// clock checkpoint deferred, the oracle agrees too.
 #[test]
 fn a_deferred_retry_is_a_source_of_the_wait_bound_and_the_oracle_agrees() {
-    with_runtime_layout(128, TestWriter::Log, Hooks::default(), |runtime, _directory| {
-        let _uncapped = super::peer_deadlines::Uncapped::on();
-        let now = Instant::now();
-        let header = (runtime.message_now().unwrap(), None);
-        runtime.message_expiry_request = Some(header);
-        runtime.message_expiry_input = None;
-        runtime.message_expiry_retry = true;
-        let at = now + crate::runtime::MAINTENANCE_DEFERRED;
-        runtime.message_expiry_deferred = Some(at);
-        runtime.scalars_moved();
-        // `wait_until` runs the oracle at this wait (`check_wait_bound`).
-        let bound = runtime.wait_until(now);
-        assert!(bound.is_some_and(|b| b <= at), "{bound:?} {at:?}");
-        let (owed, fresh) = runtime.message_expiry_parts(now);
-        assert_eq!((owed, fresh), (Some(at), None), "the retry's instant");
-        let later = at + Duration::from_millis(1);
-        assert_eq!(runtime.message_expiry_parts(later).0, Some(later), "due once passed");
-        let _ = runtime.wait_until(later);
+    with_runtime_layout(
+        128,
+        TestWriter::Log,
+        Hooks::default(),
+        |runtime, _directory| {
+            let _uncapped = super::peer_deadlines::Uncapped::on();
+            let now = Instant::now();
+            let header = (runtime.message_now().unwrap(), None);
+            runtime.message_expiry_request = Some(header);
+            runtime.message_expiry_input = None;
+            runtime.message_expiry_retry = true;
+            let at = now + crate::runtime::MAINTENANCE_DEFERRED;
+            runtime.message_expiry_deferred = Some(at);
+            runtime.scalars_moved();
+            // `wait_until` runs the oracle at this wait (`check_wait_bound`).
+            let bound = runtime.wait_until(now);
+            assert!(bound.is_some_and(|b| b <= at), "{bound:?} {at:?}");
+            let (owed, fresh) = runtime.message_expiry_parts(now);
+            assert_eq!((owed, fresh), (Some(at), None), "the retry's instant");
+            let later = at + Duration::from_millis(1);
+            assert_eq!(
+                runtime.message_expiry_parts(later).0,
+                Some(later),
+                "due once passed"
+            );
+            let _ = runtime.wait_until(later);
 
-        runtime.message_expiry_request = None;
-        runtime.message_expiry_retry = false;
-        runtime.message_expiry_deferred = None;
-        runtime.clock_checkpoint = None;
-        let deferred = runtime.clock_now() + Duration::from_secs(3600);
-        runtime.clock_checkpoint_deferred = Some(deferred);
-        runtime.scalars_moved();
-        // The oracle of the session deadlines and of the bound at this wait.
-        let _ = runtime.wait_until(runtime.clock_now());
-    });
+            runtime.message_expiry_request = None;
+            runtime.message_expiry_retry = false;
+            runtime.message_expiry_deferred = None;
+            runtime.clock_checkpoint = None;
+            let deferred = runtime.clock_now() + Duration::from_secs(3600);
+            runtime.clock_checkpoint_deferred = Some(deferred);
+            runtime.scalars_moved();
+            // The oracle of the session deadlines and of the bound at this wait.
+            let _ = runtime.wait_until(runtime.clock_now());
+        },
+    );
 }
