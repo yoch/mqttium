@@ -853,7 +853,7 @@ fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
         });
         let (g0, mut c0) = connected(runtime, b"cap-g0");
         let (g1, mut c1) = connected(runtime, b"proto-g1");
-        let (g2, _c2) = connected(runtime, b"ping-g2");
+        let (g2, mut c2) = connected(runtime, b"ping-g2");
         // Put g1's id=1 at AwaitPubrel so QoS 1 with id=1 triggers CloseReason::ProtocolError.
         runtime.packet(g1, 0x34, publish_body(1)).unwrap();
         assert_eq!(served_frame(runtime, &mut c1).0, 0x50);
@@ -879,7 +879,33 @@ fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
 
         runtime.peers[&g0].io.write_before_arm(true);
         runtime.hold_effects = false;
-        // Panics at runtime.rs:6589 debug_assert!(self.sink_close.is_empty() && ...).
+        // One dispatch: g0's closing flush is done at once, its close
+        // collects the PINGRESP's receipt and drains again, and the nested
+        // drain steps g2's PINGREQ, whose inline dispatch must find the
+        // outer dispatch's vectors empty.
         runtime.dispatch().unwrap();
+        let pingreq_queued = |r: &Runtime<'_>| {
+            r.inputs.all().any(|input| {
+                matches!(input, Input::Packet { connection, packet: InboundPacket::Pingreq, .. } if *connection == g2)
+            })
+        };
+        assert!(
+            !pingreq_queued(runtime),
+            "g2's PINGREQ was not stepped in the nested drain; {}",
+            runtime.rest_report()
+        );
+        let closing = |r: &Runtime<'_>, g: ConnectionGeneration| {
+            r.peers
+                .get(&g)
+                .is_none_or(|peer| peer.retire_code().is_some())
+        };
+        assert!(
+            closing(runtime, g0) && closing(runtime, g1),
+            "the dispatch did not close both g0 and g1; {}",
+            runtime.rest_report()
+        );
+        // g2's PINGRESP was submitted then: it reaches g2 without any
+        // later pass.
+        assert_eq!(read_frame(&mut c2).0, 0xd0, "g2's PINGRESP");
     });
 }
