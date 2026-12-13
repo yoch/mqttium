@@ -182,7 +182,10 @@ fn a_close_loop_leaves_the_ended_outputs_of_another_close_list() {
         let pending = ConnectionGeneration::new(1_000_001);
         runtime.sink_output_ended.push(pending);
         runtime
-            .inline_closes(vec![(ConnectionGeneration::new(1_000_000), "protocol_error")])
+            .inline_closes(
+                vec![(ConnectionGeneration::new(1_000_000), "protocol_error")],
+                Vec::new(),
+            )
             .unwrap();
         assert_eq!(runtime.sink_output_ended, vec![pending]);
     });
