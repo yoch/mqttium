@@ -7,6 +7,18 @@ appended to `--out`; `--summary` computes medians and ranges strictly over
 VALID rows (invalid runs are excluded from statistics and reported separately),
 refuses unversioned or mixed-schema JSONL files, and flags cross-target
 effective window mismatches.
+
+A target's own arguments come after the campaign's (`--mode`, `--io-threads`), and
+mqttiumd keeps the last `--io-threads` it reads: `--target io0=BIN,--io-threads,0`
+runs the single-owner mode inside a campaign of `--io-threads 2`. The `--no-db` of
+`--mode volatile` only stops the runner from adding its own `--db`; a target's own
+`--db PATH --snapshot-interval N` is passed through (write `{run_dir}` in PATH for
+the run's fresh directory, so that no snapshot is carried from one run to the next).
+
+Mosquitto runs with `persistence false` and no queue bound unless
+`--mosquitto-conf-fragment FILE` (lines that replace `persistence false`, with
+`{run_dir}` for the run's directory) and `--mosquitto-queue default` (its own
+`max_queued_messages 1000`) say otherwise; both are recorded in every row.
 """
 
 from __future__ import annotations
@@ -20,7 +32,8 @@ import sys
 import tempfile
 import time
 
-from run_arm64_bench import DEFAULT_V2_WINDOW, check_cpu_sets, make_pki, mosquitto_identity, run_one, runner_guard_args
+from compare_common import load_fragment, machine_info, mosquitto_build_info
+from run_arm64_bench import DEFAULT_V2_WINDOW, check_cpu_sets, make_pki, run_one, runner_guard_args
 from run_arm64_bench import ensure_driver as ensure_pairs_driver
 from run_matrix_bench import SCENARIOS, run_case
 from run_matrix_bench import ensure_driver as ensure_matrix_driver
@@ -119,8 +132,11 @@ def campaign(args: argparse.Namespace) -> int:
         if unknown:
             raise SystemExit(f"unknown matrix cases: {unknown}")
     identities = {
-        label: mosquitto_identity(path) for label, path, _ in targets if label == "mosquitto"
+        label: mosquitto_build_info(path) for label, path, _ in targets if label == "mosquitto"
     }
+    fragment = load_fragment(args.mosquitto_conf_fragment)
+    mosquitto_settings = {"mosquitto_fragment": fragment, "mosquitto_queue": args.mosquitto_queue}
+    machine = machine_info()
     any_invalid = False
     guards = {
         "gen_threads": args.gen_threads,
@@ -166,6 +182,7 @@ def campaign(args: argparse.Namespace) -> int:
                             keepalive_s=args.keepalive,
                             gen_extra_args=args.gen_arg,
                             **guards,
+                            **mosquitto_settings,
                         )
                         name = f"{pairs}:{qos}:{rate}"
                     else:
@@ -189,6 +206,7 @@ def campaign(args: argparse.Namespace) -> int:
                             idle_conns=args.idle_conns,
                             keepalive_s=args.keepalive,
                             **guards,
+                            **mosquitto_settings,
                         )
                         name = case
                     row.update(
@@ -204,6 +222,7 @@ def campaign(args: argparse.Namespace) -> int:
                             "executable": str(path),
                             "broker_args": broker_args,
                             "window_choice": window_choice,
+                            "machine": machine,
                         }
                     )
                     if label in identities:
@@ -432,6 +451,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gen-threads", type=int, default=1, help="Generator threads (disjoint connections each)")
     ap.add_argument("--gen-arg", action="append", default=[],
                     help="Extra generator argument (pairs driver only, recorded in run_params), e.g. --gen-arg=--spin-below-us --gen-arg=1000")
+    ap.add_argument("--mosquitto-conf-fragment", default=None,
+                    help="File whose lines replace 'persistence false' in Mosquitto's configuration "
+                         "({run_dir} = the run's directory), e.g. 'persistence true', 'autosave_interval 5', "
+                         "'persistence_location {run_dir}/'; recorded verbatim in each row")
+    ap.add_argument("--mosquitto-queue", choices=("unbounded", "default"), default="unbounded",
+                    help="Mosquitto queue setting: unbounded (max_queued_messages 0, the default here: "
+                         "throughput rows) or default (Mosquitto's own 1000: limits and slow consumers)")
     runner_guard_args(ap)
     ap.add_argument("--out", default="")
     return ap
