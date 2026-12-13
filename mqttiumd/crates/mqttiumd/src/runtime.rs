@@ -4865,6 +4865,50 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    /// The client's DISCONNECT, read past a publication that waits for a
+    /// slot of the window (`PeerCold::behind`, or the held packet once
+    /// that bound was reached), is taken up when the close is decided
+    /// before the packets ahead of it could be applied: at the end of the
+    /// peer's input, a failure of its transport, a deadline. It was read
+    /// first, so the close is the client's, under its facts (record 0076,
+    /// point 5): its Will decision and, for MQTT 5, its Session Expiry
+    /// Interval. The packets ahead of it go with the connection, as at an
+    /// end. Nothing is taken up once a decision is latched. Returns
+    /// whether a DISCONNECT was taken up.
+    fn take_up_parked_disconnect(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<bool, Failure> {
+        let Some(cold) = self
+            .peers
+            .get_mut(&generation)
+            .and_then(|peer| peer.cold.as_deref_mut())
+        else {
+            return Ok(false);
+        };
+        if cold.closing.is_some() {
+            return Ok(false);
+        }
+        let packet = if let Some(at) = cold.behind.iter().position(|(first, ..)| first >> 4 == 14)
+        {
+            let packet = cold.behind.remove(at).expect("found packet behind");
+            cold.behind_bytes -= packet.1.len();
+            packet
+        } else if cold.deferred_publish.is_some()
+            && cold
+                .held_packet
+                .as_ref()
+                .is_some_and(|(first, ..)| first >> 4 == 14)
+        {
+            cold.held_packet.take().expect("checked held packet")
+        } else {
+            return Ok(false);
+        };
+        let (first, body, observed) = packet;
+        self.packet_at(generation, first, body, observed)?;
+        Ok(true)
+    }
+
     /// The peer ended its input (`code`) and its transport still writes.
     /// The end is the decision to close, unless one came before. Its facts
     /// are reserved (`PeerCold::input_end`) before the inputs already
@@ -4878,6 +4922,9 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         code: &'static str,
     ) -> Result<(), Failure> {
+        if self.take_up_parked_disconnect(generation)? {
+            return Ok(());
+        }
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
@@ -4911,7 +4958,7 @@ impl Runtime<'_> {
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
-        if peer.retire_code().is_some() {
+        if peer.retire_code().is_some() || self.take_up_parked_disconnect(generation)? {
             return Ok(());
         }
         let code = self
@@ -10677,6 +10724,9 @@ impl Runtime<'_> {
                                 .get(&generation)
                                 .is_some_and(|peer| peer.closing().is_some()))
                     {
+                        if self.take_up_parked_disconnect(generation)? {
+                            continue;
+                        }
                         // The two queue observations may race even though they come
                         // from one TLS task. Apply the frame facts while the exact
                         // generation still owns its exchange.
