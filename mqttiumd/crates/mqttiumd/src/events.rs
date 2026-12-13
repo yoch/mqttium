@@ -289,6 +289,13 @@ impl Tallies {
         }
     }
 
+    /// `count` counts of the fast kind at `index`, announced as one.
+    fn fast_many(&self, index: usize, count: u64) {
+        if self.fast[index].fetch_add(count, crate::sync::Ordering::Relaxed) == 0 {
+            self.announce();
+        }
+    }
+
     /// One count of `kind` in the map, announced when it takes the map
     /// from empty.
     fn slow(&self, kind: &str) {
@@ -375,6 +382,103 @@ impl Tallies {
             self.dirty.swap(false, crate::sync::Ordering::Relaxed);
         }
         Ok(counts)
+    }
+}
+
+/// The counts of the fast kinds that the coordinator makes on its own
+/// thread, in plain cells: no atomic operation per count. The first count
+/// since they were last added into the shared counters announces itself
+/// as a shared count does (`Tallies::announce`): the summary is owed from
+/// that pass, whichever counts it finds. They are added into the shared
+/// counters before the summary takes them (`Runtime::counters_at`, the
+/// run's end) and, at the latest, when dropped: none is lost.
+pub(crate) struct LocalTallies {
+    tallies: crate::sync::Arc<Tallies>,
+    level: Level,
+    counts: [std::cell::Cell<u64>; FAST_TALLIES.len()],
+    any: std::cell::Cell<bool>,
+}
+
+impl LocalTallies {
+    /// Counts `kind` here when it is a fast kind not written at this level.
+    #[inline]
+    fn count(&self, kind: &str) -> bool {
+        if self.level != Level::Ops {
+            return false;
+        }
+        let Some(index) = fast_tally_index(kind) else {
+            return false;
+        };
+        let cell = &self.counts[index];
+        cell.set(cell.get().wrapping_add(1));
+        if !self.any.replace(true) {
+            self.tallies.announce();
+        }
+        true
+    }
+
+    /// Adds the counts into the shared counters.
+    pub(crate) fn add_into_shared(&self) {
+        if !self.any.replace(false) {
+            return;
+        }
+        for (index, cell) in self.counts.iter().enumerate() {
+            let count = cell.take();
+            if count != 0 {
+                self.tallies.fast_many(index, count);
+            }
+        }
+    }
+
+    /// Whether a count is held here (tests).
+    #[cfg(test)]
+    pub(crate) fn holds_counts(&self) -> bool {
+        self.any.get()
+    }
+}
+
+impl Drop for LocalTallies {
+    fn drop(&mut self) {
+        self.add_into_shared();
+    }
+}
+
+/// A journal whose fast counts made by the caller go to its `LocalTallies`;
+/// everything else as `Events` does.
+#[derive(Clone, Copy)]
+pub(crate) struct Counted<'a> {
+    events: &'a Events,
+    local: &'a LocalTallies,
+}
+
+impl Counted<'_> {
+    #[inline]
+    #[must_use]
+    pub(crate) fn records(&self, kind: &str) -> bool {
+        self.events.records(kind)
+    }
+
+    #[inline]
+    pub(crate) fn tally(&self, kind: &str) {
+        if !self.local.count(kind) {
+            self.events.tally(kind);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn emit(&self, kind: &str, fields: Value) -> io::Result<()> {
+        if self.local.count(kind) {
+            return Ok(());
+        }
+        self.events.emit(kind, fields)
+    }
+
+    #[inline]
+    pub(crate) fn emit_with(&self, kind: &str, fields: impl FnOnce() -> Value) -> io::Result<()> {
+        if self.local.count(kind) {
+            return Ok(());
+        }
+        self.events.emit_with(kind, fields)
     }
 }
 
@@ -529,6 +633,25 @@ impl Events {
     /// clones, sets it for good.
     pub(crate) fn notify(&self, wake: &Wake) {
         let _ = self.tallies.wake.set(wake.clone());
+    }
+
+    /// The coordinator's own counts of the fast kinds (`LocalTallies`).
+    pub(crate) fn local_tallies(&self) -> LocalTallies {
+        LocalTallies {
+            tallies: self.tallies.clone(),
+            level: self.level,
+            counts: std::array::from_fn(|_| std::cell::Cell::new(0)),
+            any: std::cell::Cell::new(false),
+        }
+    }
+
+    /// This journal, with the fast counts the caller makes going to `local`.
+    #[inline]
+    pub(crate) fn counted<'a>(&'a self, local: &'a LocalTallies) -> Counted<'a> {
+        Counted {
+            events: self,
+            local,
+        }
     }
 
     /// Whether a count was made since the last summary took the counts:

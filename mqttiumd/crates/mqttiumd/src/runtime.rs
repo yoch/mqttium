@@ -1244,6 +1244,9 @@ struct Runtime<'a> {
     /// first pass that found a count unwritten (`counters_at`); none while
     /// every count is written.
     counters_due: Option<Instant>,
+    /// The fast counts this coordinator makes on its own thread, added into
+    /// the journal's shared counters when the summary takes them.
+    local_tallies: crate::events::LocalTallies,
     /// The message expiry was handed back by the core since the last
     /// productive pass or its last queueing; the lanes count their own
     /// refusals (`lane::Lane`, `Runtime::after_pass`).
@@ -1880,6 +1883,7 @@ impl Runtime<'_> {
             self.counters_due = Some(now + COUNTERS_INTERVAL);
         }
         if self.counters_due.is_some_and(|due| now >= due) {
+            self.local_tallies.add_into_shared();
             self.events.flush_tallies().map_err(event_failure)?;
             // A count made between the drain's clear and its take of that
             // counter is written by this flush, yet its announcement raised
@@ -1892,6 +1896,18 @@ impl Runtime<'_> {
                 .then_some(now + COUNTERS_INTERVAL);
         }
         Ok(())
+    }
+
+    /// The journal, with this coordinator's fast counts kept local.
+    #[inline]
+    fn counted(&self) -> crate::events::Counted<'_> {
+        self.events.counted(&self.local_tallies)
+    }
+
+    /// Tests: `counted`.
+    #[cfg(test)]
+    pub(crate) fn counted_for_test(&self) -> crate::events::Counted<'_> {
+        self.counted()
     }
 
     /// The clock reading of the pass in progress, or a fresh one outside a
@@ -5755,7 +5771,7 @@ impl Runtime<'_> {
                         limits: self.limits,
                         peers: &mut self.peers,
                         sessions: &self.sessions,
-                        events: &self.events,
+                        events: self.events.counted(&self.local_tallies),
                         inflight: &mut self.inflight,
                         inflight_route_ops: &mut self.inflight_route_ops,
                         lifecycle_inflight: &mut self.lifecycle_inflight,
@@ -5913,7 +5929,7 @@ impl Runtime<'_> {
                             self.receipt_collection_applied(collected)?;
                         }
                         if let Some((id, delivery)) = finish {
-                            self.events
+                            self.counted()
                                 .emit_with("core_finish_observed", || {
                                     json!({
                                         "operation": operation(id),
@@ -6275,7 +6291,7 @@ impl Runtime<'_> {
         target: Option<PubackTarget>,
         code: &'static str,
     ) -> Result<(), Failure> {
-        self.events
+        self.counted()
             .emit(
                 "puback_ignored",
                 puback_fields(connection, packet_id, reason, target, None, code),
@@ -6892,7 +6908,7 @@ impl Runtime<'_> {
             limits: self.limits,
             peers: &mut self.peers,
             sessions: &self.sessions,
-            events: &self.events,
+            events: self.events.counted(&self.local_tallies),
             inflight: &mut self.inflight,
             inflight_route_ops: &mut self.inflight_route_ops,
             lifecycle_inflight: &mut self.lifecycle_inflight,
@@ -7427,7 +7443,7 @@ impl Runtime<'_> {
                         self.session_cardinality_dirty = true;
                         if !self.session_ids.contains(&session) {
                             self.dispose_page(effect);
-                            self.events
+                            self.counted()
                                 .emit(
                                     "work_page_ignored",
                                     json!({
@@ -8673,6 +8689,7 @@ impl Runtime<'_> {
                     let wire_qos = qos.to_wire();
                     let dup = *dup;
                     self.events
+                        .counted(&self.local_tallies)
                         .emit_with("publish_validated", || {
                             json!({
                                 "connection": generation.get().to_string(),
@@ -8804,7 +8821,7 @@ impl Runtime<'_> {
                         .checked_add(1)
                         .ok_or_else(|| Failure::plain("puback_observation_exhausted"))?;
                     let observation = self.puback_observation;
-                    self.events
+                    self.counted()
                         .emit_with("puback_observed", || {
                             puback_fields(
                                 connection,
@@ -10076,7 +10093,7 @@ impl Runtime<'_> {
                     frame.wire_released |= released;
                     let frame_kind = frame.kind;
                     let frame_serial = frame.receive_serial;
-                    self.events.emit_with("wire_receive_credit",||json!({
+                    self.events.counted(&self.local_tallies).emit_with("wire_receive_credit",||json!({
                         "connection": generation.get().to_string(),
                         "details": {
                             "effect": effect_text(progress.effect),
@@ -10170,7 +10187,7 @@ impl Runtime<'_> {
         let generation = connection.generation;
         let (kind, id) = (pending.kind, pending.packet_id);
         if kind == FrameKind::Publish0 {
-            self.events
+            self.counted()
                 .emit_with("frame_written", || {
                     json!({
                         "connection": generation.get().to_string(),
@@ -10185,7 +10202,7 @@ impl Runtime<'_> {
                 .map_err(event_failure)?;
         } else if kind != FrameKind::Pingresp || pending.was_retained {
             let serial = pending.receive_serial;
-            self.events
+            self.counted()
                 .emit_with("frame_written", || {
                     json!({
                         "connection": generation.get().to_string(),
@@ -10225,7 +10242,7 @@ impl Runtime<'_> {
                 released
             };
             let serial = pending.receive_serial;
-            self.events
+            self.counted()
                 .emit_with("receive_credit", || {
                     json!({
                         "connection": generation.get().to_string(),
@@ -10375,7 +10392,7 @@ impl Runtime<'_> {
                 self.session_cardinality_dirty = true;
                 if !self.session_ids.contains(&session) {
                     self.dispose_page(effect);
-                    self.events
+                    self.counted()
                         .emit(
                             "work_page_ignored",
                             json!({
@@ -10499,7 +10516,7 @@ impl Runtime<'_> {
         code: &str,
     ) -> Result<(), Failure> {
         if frame.was_retained {
-            self.events
+            self.counted()
                 .emit(
                     "frame_failed",
                     json!({"connection":frame.connection.generation.get().to_string(),
@@ -10599,7 +10616,7 @@ struct Sink<'a, 'b> {
     writer: &'a mut StoreHandle<'b>,
     peers: &'a mut PeerTable,
     sessions: &'a BTreeMap<SharedBytes, Session>,
-    events: &'a Events,
+    events: crate::events::Counted<'a>,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
     inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
     lifecycle_inflight: &'a mut BTreeMap<EffectId, OperationId>,
