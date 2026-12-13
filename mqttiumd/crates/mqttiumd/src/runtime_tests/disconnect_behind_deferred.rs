@@ -34,6 +34,9 @@ enum End {
     /// No end, and the progress of the pending PUBACK is published once
     /// the close is decided: what the close writes reaches the client.
     OpenProgressAtClose,
+    /// A FIN, and the progress of the pending PUBACK published once the
+    /// close is decided: what the close writes reaches the client.
+    FinProgressAtClose,
 }
 
 /// A connected MQTT 5 session subscribed to the Will topic at QoS 0.
@@ -92,7 +95,9 @@ fn close_code(directory: &Path, generation: ConnectionGeneration) -> Option<Stri
 /// Ends the client's stream as `end` says.
 fn end_stream(client: TcpStream, end: End) {
     match end {
-        End::Fin | End::FinAfterWaiting => client.shutdown(Shutdown::Write).unwrap(),
+        End::Fin | End::FinAfterWaiting | End::FinProgressAtClose => {
+            client.shutdown(Shutdown::Write).unwrap()
+        }
         End::Open | End::OpenAfterWaiting | End::OpenWithProgress | End::OpenProgressAtClose => {
             unreachable!("no end")
         }
@@ -188,7 +193,7 @@ fn burst_then_end(
         return Some(client);
     }
     let kept = match end {
-        End::Fin | End::FinAfterWaiting => {
+        End::Fin | End::FinAfterWaiting | End::FinProgressAtClose => {
             client.shutdown(Shutdown::Write).unwrap();
             Some(client)
         }
@@ -205,7 +210,7 @@ fn burst_then_end(
         );
         thread::sleep(Duration::from_millis(1));
     }
-    if matches!(end, End::Fin | End::ResetUnread) {
+    if matches!(end, End::Fin | End::FinProgressAtClose | End::ResetUnread) {
         assert_eq!(
             io.queued_for_core().0.last(),
             Some(&last),
@@ -249,6 +254,8 @@ fn persistent_5() -> codec::Connect {
 struct Outcome {
     /// The client's end of the connection, unless it reset it.
     client: Option<TcpStream>,
+    /// The subscriber of the burst's topic, when asked for.
+    topic_watcher: Option<TcpStream>,
     session: SessionId,
     code: Option<String>,
     will: Option<(u8, Vec<u8>)>,
@@ -266,6 +273,21 @@ fn burst_after(
     between: &[u8],
     last: &[u8],
     end: End,
+) -> Outcome {
+    burst_after_watching(runtime, directory, setup, between, last, end, false)
+}
+
+/// `burst_after`, with a subscriber of the burst's topic `t` connected
+/// right before the burst when `watch_topic`: it receives a publication of
+/// the burst only if one is admitted.
+fn burst_after_watching(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    setup: Setup,
+    between: &[u8],
+    last: &[u8],
+    end: End,
+    watch_topic: bool,
 ) -> Outcome {
     let mut watcher = watcher(runtime);
     let (source, mut client) = peer(runtime);
@@ -332,6 +354,19 @@ fn burst_after(
         }
         Setup::Exceeding => wire_publish(1, 9, true),
     };
+    let topic_watcher = watch_topic.then(|| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"behind-topic-watcher"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        runtime
+            .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+        client
+    });
     let end = if matches!(end, End::FinAfterWaiting | End::OpenAfterWaiting) {
         client.write_all(&burst).unwrap();
         let deadline = Instant::now() + PATIENCE;
@@ -355,7 +390,7 @@ fn burst_after(
     burst.extend_from_slice(between);
     burst.extend_from_slice(last);
     let client = burst_then_end(runtime, source, client, &burst, last[0], end);
-    if matches!(end, End::OpenProgressAtClose) {
+    if matches!(end, End::OpenProgressAtClose | End::FinProgressAtClose) {
         let deadline = Instant::now() + PATIENCE;
         while runtime
             .peers
@@ -374,6 +409,7 @@ fn burst_after(
     let will = frame_within(runtime, &mut watcher, Duration::from_secs(1));
     Outcome {
         client,
+        topic_watcher,
         session,
         code: close_code(directory, source),
         will,
@@ -978,4 +1014,112 @@ fn a_pubrel_that_ends_the_connection_on_a_malformed_packet_writes_its_refusal() 
         "packet_refused",
         codec::disconnect_reason(reason),
     );
+}
+
+/// No publication waiting behind the connection's refusal is admitted
+/// after it: an early decision on a packet read after the waiting
+/// publication writes its refusal and flushes; the answer the waiting
+/// publication waits for is written during that flush, which frees its
+/// slot. The subscriber of its topic receives nothing.
+#[test]
+fn a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet() {
+    with_runtime(128, |runtime, directory| {
+        let mut outcome = burst_after_watching(
+            runtime,
+            directory,
+            Setup::PendingTerminal,
+            &wire_publish(1, 10, true),
+            PUBREL_ONE,
+            End::OpenProgressAtClose,
+            true,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("receive_maximum"));
+        let mut topic_watcher = outcome.topic_watcher.take().unwrap();
+        let published = frame_within(runtime, &mut topic_watcher, Duration::from_secs(1));
+        assert!(
+            published.is_none(),
+            "a publication was admitted after the connection's refusal: {published:?}"
+        );
+    });
+}
+
+/// On a half-close the output still writes: the closing scan's decision
+/// on a packet that does not decode writes the refusal the ordinary
+/// reading writes for it, the MQTT 5 DISCONNECT with the decoder's reason.
+#[test]
+fn the_closing_scan_writes_the_refusal_of_its_decision_on_a_half_close() {
+    let reason = codec::decode_for(codec::Version::V5, 0xc0, &[0], BOUNDS)
+        .expect_err("a PINGREQ with a payload does not decode")
+        .reason_code();
+    with_runtime(128, |runtime, directory| {
+        let mut outcome = burst_after(
+            runtime,
+            directory,
+            Setup::PendingTerminal,
+            MALFORMED_PINGREQ,
+            DISCONNECT_5,
+            End::FinProgressAtClose,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("packet_refused"));
+        let mut client = outcome.client.take().expect("the client's end");
+        let frames = frames_to_end(&mut client);
+        assert!(
+            frames.contains(&(0xe0, vec![reason, 0])),
+            "no refusal before the end: {frames:02x?}"
+        );
+    });
+}
+
+/// MQTT 3.1.1, the packets kept behind the waiting publication at their
+/// bound, the first of them a packet that does not decode, and a held
+/// packet that neither fits nor passes: the connection ends on the first
+/// protocol error in reception order, not on the bound.
+#[test]
+fn a_full_lookahead_ends_on_the_first_protocol_error_it_holds() {
+    with_runtime(128, |runtime, directory| {
+        let (source, mut client) = peer(runtime);
+        runtime
+            .connect(
+                source,
+                codec::Connect {
+                    version: codec::Version::V311,
+                    keep_alive: 0,
+                    ..connect_packet(b"behind-lookahead")
+                },
+            )
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
+        let window = crate::receiving::MAXIMUM as u16;
+        for id in 1..=window + 1 {
+            runtime
+                .packet(source, 0x34, vec![0, 1, b't', 0, id as u8, b'v'])
+                .unwrap();
+        }
+        for id in 1..=window {
+            assert_eq!(
+                served_frame(runtime, &mut client),
+                (0x50, id.to_be_bytes().to_vec())
+            );
+        }
+        let waiting = runtime.peers.get_mut(&source).unwrap();
+        assert!(waiting.deferred_publish().is_some());
+        let observed = Ok(MessageTime {
+            domain: [1; 32],
+            tick: 0,
+        });
+        waiting
+            .keep_behind((0xc0, vec![0].into(), observed))
+            .unwrap();
+        for _ in 1..BEHIND_PACKETS {
+            waiting
+                .keep_behind((0xc0, Vec::new().into(), observed))
+                .unwrap();
+        }
+        waiting.cold_mut().held_packet = Some((0x30, vec![0, 1, b't'].into(), observed));
+        until(runtime, |r| !r.peers.contains_key(&source));
+        assert_eq!(
+            close_code(directory, source).as_deref(),
+            Some("packet_refused")
+        );
+    });
 }

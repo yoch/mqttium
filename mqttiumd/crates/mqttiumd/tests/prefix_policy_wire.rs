@@ -317,6 +317,47 @@ fn a_denied_publish_behind_a_waiting_publication_decides_the_close_before_the_di
     assert_eq!(code, "not_authorized");
 }
 
+/// A PUBLISH the policy denies, held behind a CONNECT whose Open is still
+/// pending, then a DISCONNECT and the end, all in one burst: the policy
+/// judges the held PUBLISH as the ordinary reading does after the
+/// CONNACK, and the close is its refusal, not the DISCONNECT behind it.
+/// (If the Open commits before the end is read, the ordinary reading
+/// itself decides; either way the close is the refusal.)
+#[test]
+fn a_denied_publish_held_behind_a_pending_open_decides_the_close_before_the_disconnect() {
+    let broker = Broker::start();
+    let mut client = Client::open(&broker, "sensor");
+    let mut burst = connect_with_will(b"capteur-1", b"atelier/capteur-1");
+    burst.extend_from_slice(&publish(b"not/granted", 0, 0));
+    burst.extend_from_slice(&[0xe0, 0]);
+    client.send(&burst);
+    // The end follows as soon as the broker has read the CONNECT.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(broker.dir.join("events.jsonl"))
+        .unwrap_or_default()
+        .contains("\"connect_validated\"")
+    {
+        assert!(std::time::Instant::now() < deadline, "no CONNECT read");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(client);
+    let code = loop {
+        let events = std::fs::read_to_string(broker.dir.join("events.jsonl")).unwrap_or_default();
+        let closes: Vec<String> = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["kind"] == "connection_closed")
+            .map(|event| event["details"]["code"].as_str().unwrap_or("").to_owned())
+            .collect();
+        if let Some(code) = closes.last() {
+            break code.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "no close");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(code, "not_authorized");
+}
+
 fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
     if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {

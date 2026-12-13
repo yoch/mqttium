@@ -172,3 +172,18 @@ fn a_shards_notice_of_the_ended_output_closes_as_the_transport_decoded() {
         );
     });
 }
+
+/// The connections a close loop found with an ended output belong to that
+/// loop's close list: another close loop run in between, as a nested
+/// drain runs one while the first loop closes a connection, leaves them.
+#[test]
+fn a_close_loop_leaves_the_ended_outputs_of_another_close_list() {
+    with_runtime(128, |runtime, _| {
+        let pending = ConnectionGeneration::new(1_000_001);
+        runtime.sink_output_ended.push(pending);
+        runtime
+            .inline_closes(vec![(ConnectionGeneration::new(1_000_000), "protocol_error")])
+            .unwrap();
+        assert_eq!(runtime.sink_output_ended, vec![pending]);
+    });
+}
