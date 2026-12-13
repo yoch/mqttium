@@ -3108,6 +3108,35 @@ fn a_failing_promotion_at_the_cap_is_not_a_temporary_refusal() {
     );
 }
 
+/// Every reported run of failures ends with one recovery report, a run
+/// started by a promotion whose directory sync failed included: once the
+/// sync succeeds, the end is reported once.
+#[test]
+fn a_promotion_failure_run_ends_with_one_recovery_report() {
+    let script = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![StorePoint::PromotedDirSync, StorePoint::DirectorySync],
+        break_at: Some(StorePoint::Promoting),
+        ..Script::default()
+    }));
+    let mut run = Run::new("promotion-recovery-report", &script);
+    run.step_until_reached(|_| {
+        script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&StorePoint::PromotedDirSync)
+    });
+    for _ in 0..3 {
+        let _ = run.step_once();
+    }
+    assert!(run.world.store.take_checkpoint_failure_notice().is_some());
+    assert!(!run.world.store.take_recovery_notice(), "no recovery yet");
+    script.lock().unwrap().broken = false;
+    assert_eq!(run.step_once(), Ok(true), "the sync succeeds, then the frame");
+    assert!(run.world.store.take_recovery_notice(), "the end of the run is not reported");
+    assert!(!run.world.store.take_recovery_notice(), "once");
+}
+
 /// One flipped bit of the flags of a header this binary wrote is damage,
 /// reported `Corrupt`: the header's check matches it with one of the two
 /// legal flags values. A header written whole with other flags, its check
