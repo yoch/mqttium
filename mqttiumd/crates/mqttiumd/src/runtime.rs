@@ -4891,11 +4891,13 @@ impl Runtime<'_> {
     /// than that decision (record 0076, point 5): that prefix is read once,
     /// in reception order (what waits behind a publication, the held
     /// packet, the transport's lane without waiting, no later bytes), with
-    /// the ordinary decoder and the checks that need no store answer: the
-    /// MQTT 5 maximum packet size, the receive window with its distinction
-    /// between pressure and a Receive Maximum violation. Nothing of it is
-    /// admitted: no publication is taken or acknowledged, no request
-    /// applied, a PUBREL leaves its exchange awaiting it. The first
+    /// the ordinary decoder and the checks that need no owner or store
+    /// state: the MQTT 5 maximum packet size, the receive window with its distinction
+    /// between pressure and a Receive Maximum violation, each answer that
+    /// may free a slot excusing one publication over it (once the session
+    /// is open; a packet held behind a pending Open is decoded too).
+    /// Nothing of it is admitted: no publication is taken or acknowledged,
+    /// no request applied, a PUBREL leaves its exchange awaiting it. The first
     /// established protocol error decides the close, as a loss; otherwise
     /// the first valid DISCONNECT decides it with its own facts. The read
     /// stops at a refused header, a second CONNECT or an end. With neither,
@@ -4912,7 +4914,10 @@ impl Runtime<'_> {
         {
             return Ok(());
         }
-        let version = peer.version.unwrap_or_default();
+        // Before its CONNECT is read a connection has no prefix to read.
+        let Some(version) = peer.version else {
+            return Ok(());
+        };
         let connected = peer.connected;
         let connect_expiry = peer.connect_expiry;
         let mut prefix: Vec<(u8, net::FrameBytes)> = Vec::new();
@@ -4954,29 +4959,33 @@ impl Runtime<'_> {
         }
         let peer = &self.peers[&generation];
         // A publication over the window is pressure while an answer that
-        // frees a slot may be written (`Runtime::packet_at`).
-        let pending_terminal = self.frames.values().any(|frame| {
-            frame.connection.generation == generation
-                && frame
-                    .packet_id
-                    .zip(frame.terminal)
-                    .is_some_and(|(id, terminal)| {
-                        peer.receiving_can_complete(id, frame.receive_serial, terminal)
-                    })
-        });
+        // frees a slot may be written (`Runtime::packet_at`): each such
+        // answer excuses one publication over the window, no more.
+        let mut releases = self
+            .frames
+            .values()
+            .filter(|frame| {
+                frame.connection.generation == generation
+                    && frame
+                        .packet_id
+                        .zip(frame.terminal)
+                        .is_some_and(|(id, terminal)| {
+                            peer.receiving_can_complete(id, frame.receive_serial, terminal)
+                        })
+            })
+            .count();
         let mut window = peer.receiving.clone().unwrap_or_default();
-        if let Some((id, qos)) = waiting {
-            // Pressure, judged when it was read.
-            let _ = window.publish_qos(id, 0, qos);
+        if let Some((id, qos)) = waiting
+            && window.publish_qos(id, 0, qos).is_err()
+        {
+            // Pressure, judged when it was read: it holds a release.
+            releases = releases.saturating_sub(1);
         }
         let mut decision = None;
         for (first, mut body) in prefix {
             if first >> 4 == 1 {
                 decision = Some(Decision::Refused("second_connect"));
                 break;
-            }
-            if !connected && first >> 4 != 14 {
-                continue;
             }
             if version == codec::Version::V5
                 && codec::wire_size(body.len()) > codec::ANNOUNCED_PACKET_BYTES as usize
@@ -5015,13 +5024,15 @@ impl Runtime<'_> {
                             },
                         ..
                     },
-                ) => {
+                ) if connected => {
                     if window.publish_qos(id.get(), 0, qos).is_err()
                         && version != codec::Version::V311
-                        && !pending_terminal
                     {
-                        decision = Some(Decision::Refused("receive_maximum"));
-                        break;
+                        if releases == 0 {
+                            decision = Some(Decision::Refused("receive_maximum"));
+                            break;
+                        }
+                        releases -= 1;
                     }
                 }
                 Ok(_) => {}
