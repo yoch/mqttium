@@ -2352,6 +2352,9 @@ impl LogStore {
                 }
                 Checkpoint::Installed => {
                     self.promote(rotation)?;
+                    // The rotation ends here, through its repair or not: a
+                    // run of failures ends with it.
+                    self.image_failed = false;
                     return Ok(true);
                 }
             }
@@ -2598,6 +2601,9 @@ impl LogStore {
             self.wal_base_rev = revision;
             self.compact_at = self.checkpoint_bytes;
             self.repair = None;
+            // The whole state is checkpointed and a log rooted there: a
+            // run of failures is over.
+            self.image_failed = false;
         }
         Ok(())
     }
