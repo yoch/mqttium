@@ -657,7 +657,7 @@ the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in
 the receipt reception use the normal build and its normal autocheckpoint.
 
-In `--storage-mode log` three events report the state of the store's
+In `--storage-mode log` four events report the state of the store's
 files, each at the `ops` level and once per occurrence
 ([record 0075](decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md)):
 
@@ -665,7 +665,31 @@ files, each at the `ops` level and once per occurrence
 | - | - | - |
 | `log_store_stalled` | `cause: checkpoint_rename_undetermined`, `recovery: reopen` | a rename's effect could not be told: nothing more is written (writes answered unknown) until the broker is restarted, which reads which checkpoint holds |
 | `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint image was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until the image is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one image write (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
+| `log_checkpoint_failed` | `cause: <read error>`, `forced: false` | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`): reported once per run of failures. Attempts go on once a second; at the cap of the second segment writes are refused, and a maintenance write refused there stops the broker with that error. Free the space or repair the medium |
 | `log_store_leftovers` | `images: <count>`, `cleanup: operator` | at start, files `<db>.snapshot.<pid>.<seq>.tmp` beside the database look like checkpoint images an earlier binary left after a crash. They are kept, as is any `-journal` beside them, since a backup can look the same: remove them yourself once you know they are not yours |
+
+A `log` store keeps its temporary files in a directory beside the
+database, `<db>.mqttiumd-tmp`, mode `0o700`, marked by a file `owner`. Two
+refusals at start concern it, and the broker does not start until the
+operator acts:
+
+- `log_temporary_directory_not_owned`: something else is at that name (a
+  file, a link, a directory of another user or writable by others). Move
+  it away if it is not needed.
+- `log_temporary_directory_unmarked`: a directory of the broker's user
+  without the whole `owner` record (written by an earlier build, or left
+  by someone else). The broker writes nothing into it; check what it holds
+  and remove it, and the next start creates a new one.
+
+A first start interrupted while that directory is built leaves
+`<db>.mqttiumd-tmp.<pid>.<seq>.new` beside the database. No start uses or
+removes it, and none needs it; remove it at leisure.
+
+While the second segment is at its cap and the checkpoint image is still
+being written, the broker's own maintenance writes (the session-clock
+checkpoint, a message-expiry page) are not failed: they are sent again
+every 100 ms until the image is written. A clock checkpoint deferred long
+enough is reported late (`session_clock_degraded`), as any late one.
 
 ## System reception
 
