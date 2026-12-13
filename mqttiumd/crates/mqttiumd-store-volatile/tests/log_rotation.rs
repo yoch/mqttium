@@ -2974,6 +2974,68 @@ fn a_built_directory_left_under_the_next_name_does_not_stop_the_open() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A run of failures ends with the rotation that ends it, whichever way it
+/// ends: here the first image fails, the next is installed, and the
+/// promotion ends through its repair (`.mlog` replaced just after the
+/// rename), which succeeds. In the next rotation, a write at the cap while
+/// its worker is still writing is a temporary refusal again: maintenance
+/// would be deferred, not failed.
+#[test]
+fn a_failure_run_ends_with_a_rotation_ended_by_its_repair() {
+    let script = Arc::new(Mutex::new(Script {
+        fail: vec![StorePoint::ImageWritten],
+        ..Script::default()
+    }));
+    let mut run = Run::new("failure-run-repair", &script);
+    script.lock().unwrap().replace_at = vec![(StorePoint::PromotedRenamed, run.wal())];
+    run.step_until_reached(|_| {
+        script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&StorePoint::PromotedRenamed)
+    });
+    assert!(script.lock().unwrap().fail.is_empty(), "the first image failed");
+    script.lock().unwrap().replace_at.clear();
+    // The repair is made by the next writes.
+    for _ in 0..3 {
+        assert_eq!(run.step(), Ok(true));
+    }
+    assert!(!run.next().exists(), "the rotation ended");
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    run.step_to_the_cap();
+    assert_eq!(run.step_once(), Ok(false), "refused at the cap");
+    assert!(
+        run.world.store.refused_at_cap(),
+        "a write at the cap while the worker writes is taken for a failure"
+    );
+    drop(open);
+}
+
+/// A store left at the cap of its second segment, its checkpoint not yet
+/// installed (`C = R0`), reopened while no image can be written in the
+/// temporary directory (here: the directory made read-only, as a full file
+/// system refuses the file): recovery needs that image before it promotes,
+/// so the open is refused, with both segments kept; once an image can be
+/// written again, the open recovers every acknowledged write.
+#[test]
+fn a_reopen_at_the_cap_while_no_image_can_be_written_is_refused_then_recovers() {
+    use std::os::unix::fs::PermissionsExt;
+    let crashed = crash_at(StorePoint::ImageWritten, |_| Vec::new());
+    assert!(crashed.next().exists());
+    let temps = suffixed(&crashed.path, ".mqttiumd-tmp");
+    std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let before = crashed.files();
+    let refused = crashed.open();
+    std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let error = refused.expect_err("the open is refused while no image can be written");
+    eprintln!("the open at the cap without an image: {error:?}");
+    assert_eq!(crashed.files(), before, "both segments are kept");
+    crashed.recovers("once an image can be written again");
+}
+
 /// One flipped bit of the flags of a header this binary wrote is damage,
 /// reported `Corrupt`: the header's check matches it with one of the two
 /// legal flags values. A header written whole with other flags, its check
