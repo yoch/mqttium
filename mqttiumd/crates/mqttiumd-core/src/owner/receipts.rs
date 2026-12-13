@@ -330,8 +330,13 @@ impl Owner {
             return Ok(super::Change::Nothing);
         }
         if !self.receipts.enabled {
+            // Collection registers the empty prefix, so it starts only
+            // before the first operation is drawn. Afterwards the input can
+            // only ask for the wake of the deferred releases (record 0074):
+            // with none to draw, one outstanding or nothing selected, it
+            // does nothing.
             if self.counters.operation != Some(OperationSeq::new(1)) {
-                return Err(IMPOSSIBLE);
+                return Ok(super::Change::Nothing);
             }
             if self.outbox.capacity() < MAX_TRANSITION_SLOTS + 2 {
                 return Err(Stop::Fatal(CoreFault::BoxTooSmall {
