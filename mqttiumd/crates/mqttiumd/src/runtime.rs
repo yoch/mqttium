@@ -707,6 +707,55 @@ struct Peer {
 const BEHIND_PACKETS: usize = net::INPUT_SLOTS;
 const BEHIND_BYTES: usize = net::MAX_PACKET_BYTES;
 
+/// What the packets a transport decoded, read next in order without
+/// admitting any, decide (`Runtime::judge_prefix`).
+#[derive(Clone, Copy)]
+enum PrefixDecision {
+    /// The client's valid DISCONNECT: its Session Expiry Interval and its
+    /// Will decision.
+    Disconnect(Option<SessionExpiry>, bool),
+    /// A protocol error the broker establishes, by its close code.
+    Refused(&'static str),
+}
+
+impl PrefixDecision {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Disconnect(..) => "client_disconnect",
+            Self::Refused(code) => code,
+        }
+    }
+}
+
+/// The receive window as reading a prefix would leave it
+/// (`Runtime::judge_prefix`). A publication over it takes the place of an
+/// occurrence whose terminal answer may be written
+/// (`Runtime::window_releases`), that occurrence leaving: what
+/// `Runtime::packet_at` does when it defers such a publication until that
+/// answer frees its slot, then admits it. With none left, MQTT 5 counts a
+/// Receive Maximum violation; MQTT 3.1.1 announces no maximum, a burst
+/// beyond the window is pressure.
+struct ShadowWindow {
+    window: crate::receiving::Window,
+    releases: Vec<(u16, Option<u64>, crate::receiving::Terminal)>,
+    legacy: bool,
+}
+
+impl ShadowWindow {
+    /// Reads a publication of `id` at `qos`: whether it is admissible.
+    fn admit(&mut self, id: u16, qos: Qos) -> bool {
+        if self.window.publish_qos(id, 0, qos).is_ok() || self.legacy {
+            return true;
+        }
+        while let Some((left, serial, terminal)) = self.releases.pop() {
+            if self.window.complete_frame(left, serial, terminal) {
+                return self.window.publish_qos(id, 0, qos).is_ok();
+            }
+        }
+        false
+    }
+}
+
 /// A DISCONNECT may not raise a Session Expiry Interval of zero set by the
 /// CONNECT: a protocol error.
 fn disconnect_expiry_forbidden(connect: SessionExpiry, disconnect: Option<SessionExpiry>) -> bool {
@@ -910,10 +959,9 @@ impl Peer {
     /// Whether this packet goes ahead of the publication that waits for a
     /// slot: only a PUBREL, which completes another exchange and frees its
     /// slot, and commutes with every packet but the PUBLISH of its own
-    /// identifier. Everything else keeps its place in the stream. Nothing
-    /// passes a packet kept behind that ends the connection, which came
-    /// first: a DISCONNECT, a second CONNECT, a packet that does not decode
-    /// or exceeds the MQTT 5 maximum size.
+    /// identifier. Everything else keeps its place in the stream. A packet
+    /// kept behind that ends the connection is decided before it can pass
+    /// (`Runtime::blocking_decision`).
     fn overtakes_deferred(&self, first: u8, body: &[u8]) -> bool {
         if first >> 4 != 6 || body.len() < 2 {
             return false;
@@ -929,15 +977,11 @@ impl Peer {
                 InboundPacket::Publish { packet_id, .. } => packet_id.map(|id| id.get()),
                 _ => None,
             });
-        let version = self.version.unwrap_or_default();
         waiting != Some(id)
-            && cold.behind.iter().all(|(first, body, _)| {
-                raw_publish_id(*first, body) != Some(id)
-                    && !matches!(first >> 4, 1 | 14)
-                    && !(version == codec::Version::V5
-                        && codec::wire_size(body.len()) > codec::ANNOUNCED_PACKET_BYTES as usize)
-                    && codec::well_formed(version, *first, body, BOUNDS)
-            })
+            && cold
+                .behind
+                .iter()
+                .all(|(first, body, _)| raw_publish_id(*first, body) != Some(id))
     }
 
     /// The retained head cannot be examined again until a receive credit
@@ -4890,23 +4934,16 @@ impl Runtime<'_> {
     /// latched. Every complete packet the transport decoded before is older
     /// than that decision (record 0076, point 5): that prefix is read once,
     /// in reception order (what waits behind a publication, the held
-    /// packet, the transport's lane without waiting, no later bytes), with
-    /// the ordinary decoder and the checks that need no owner or store
-    /// state: the MQTT 5 maximum packet size, the receive window with its distinction
-    /// between pressure and a Receive Maximum violation, each answer that
-    /// may free a slot excusing one publication over it (once the session
-    /// is open; a packet held behind a pending Open is decoded too).
-    /// Nothing of it is admitted: no publication is taken or acknowledged,
-    /// no request applied, a PUBREL leaves its exchange awaiting it. The first
-    /// established protocol error decides the close, as a loss; otherwise
-    /// the first valid DISCONNECT decides it with its own facts. The read
-    /// stops at a refused header, a second CONNECT or an end. With neither,
-    /// the caller's decision stands. Nothing is closed here.
+    /// packet, the transport's lane without waiting, no later bytes) and
+    /// judged as `Runtime::judge_prefix` does, a packet held behind a
+    /// pending Open included. Nothing of it is admitted: no publication is
+    /// taken or acknowledged, no request applied, a PUBREL leaves its
+    /// exchange awaiting it. The first established protocol error decides
+    /// the close, as a loss; otherwise the first valid DISCONNECT decides
+    /// it with its own facts. The read stops at a refused header, a second
+    /// CONNECT or an end. With neither, the caller's decision stands.
+    /// Nothing is closed here.
     fn take_up_decoded_prefix(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
-        enum Decision {
-            Disconnect(Option<SessionExpiry>, bool),
-            Refused(&'static str),
-        }
         let Some(peer) = self.peers.get_mut(&generation) else {
             return Ok(());
         };
@@ -4915,25 +4952,11 @@ impl Runtime<'_> {
             return Ok(());
         }
         // Before its CONNECT is read a connection has no prefix to read.
-        let Some(version) = peer.version else {
+        if peer.version.is_none() {
             return Ok(());
-        };
-        let connected = peer.connected;
-        let connect_expiry = peer.connect_expiry;
+        }
         let mut prefix: Vec<(u8, net::FrameBytes)> = Vec::new();
-        let mut waiting = None;
         if let Some(cold) = peer.cold.as_deref() {
-            waiting = cold
-                .deferred_publish
-                .as_ref()
-                .and_then(|deferred| match &deferred.packet {
-                    InboundPacket::Publish {
-                        packet_id: Some(id),
-                        qos,
-                        ..
-                    } => Some((id.get(), *qos)),
-                    _ => None,
-                });
             prefix.extend(
                 cold.behind
                     .iter()
@@ -4957,96 +4980,154 @@ impl Runtime<'_> {
         if prefix.is_empty() {
             return Ok(());
         }
-        let peer = &self.peers[&generation];
-        // A publication over the window is pressure while an answer that
-        // frees a slot may be written (`Runtime::packet_at`): each such
-        // answer excuses one publication over the window, no more.
-        let mut releases = self
-            .frames
-            .values()
-            .filter(|frame| {
-                frame.connection.generation == generation
-                    && frame
-                        .packet_id
-                        .zip(frame.terminal)
-                        .is_some_and(|(id, terminal)| {
-                            peer.receiving_can_complete(id, frame.receive_serial, terminal)
-                        })
-            })
-            .count();
-        let mut window = peer.receiving.clone().unwrap_or_default();
-        if let Some((id, qos)) = waiting
-            && window.publish_qos(id, 0, qos).is_err()
-        {
-            // Pressure, judged when it was read: it holds a release.
-            releases = releases.saturating_sub(1);
+        let decision = self.judge_prefix(
+            generation,
+            prefix.iter().map(|(first, body)| (*first, &body[..])),
+        );
+        match decision {
+            None => Ok(()),
+            Some(decision) => self.latch_prefix_decision(generation, decision),
         }
-        let mut decision = None;
-        for (first, mut body) in prefix {
+    }
+
+    /// The occurrences of `generation`'s receive window whose terminal
+    /// answer is queued and may be written: each may free its slot. A
+    /// publication over the window waits for one (`Runtime::packet_at`),
+    /// and takes its place when read in a prefix (`ShadowWindow`).
+    fn window_releases(
+        &self,
+        generation: ConnectionGeneration,
+    ) -> impl Iterator<Item = (u16, Option<u64>, crate::receiving::Terminal)> + '_ {
+        let peer = self.peers.get(&generation);
+        self.frames.values().filter_map(move |frame| {
+            let (id, terminal) = frame.packet_id.zip(frame.terminal)?;
+            (frame.connection.generation == generation
+                && peer?.receiving_can_complete(id, frame.receive_serial, terminal))
+            .then_some((id, frame.receive_serial, terminal))
+        })
+    }
+
+    /// What `packets`, decoded by `generation`'s transport and read next in
+    /// order after its waiting publication, would decide, admitting none of
+    /// them: the first protocol error the broker establishes, else the
+    /// first valid DISCONNECT, else nothing. With the ordinary decoder and
+    /// the checks that need no owner or store state: a second CONNECT, the
+    /// MQTT 5 maximum packet size, and the receive window as reading each
+    /// publication would leave it (`ShadowWindow`, the releases those of
+    /// `Runtime::packet_at`), once the session is open.
+    fn judge_prefix<'b>(
+        &self,
+        generation: ConnectionGeneration,
+        packets: impl IntoIterator<Item = (u8, &'b [u8])>,
+    ) -> Option<PrefixDecision> {
+        let peer = self.peers.get(&generation)?;
+        let version = peer.version?;
+        let mut window = ShadowWindow {
+            window: peer.receiving.as_deref().cloned().unwrap_or_default(),
+            releases: self.window_releases(generation).collect(),
+            legacy: version == codec::Version::V311,
+        };
+        if let Some(InboundPacket::Publish {
+            packet_id: Some(id),
+            qos,
+            ..
+        }) = peer
+            .cold
+            .as_deref()
+            .and_then(|cold| cold.deferred_publish.as_ref())
+            .map(|deferred| &deferred.packet)
+        {
+            // Pressure, judged when it was read: it takes the place it
+            // waits for.
+            let _ = window.admit(id.get(), *qos);
+        }
+        for (first, body) in packets {
             if first >> 4 == 1 {
-                decision = Some(Decision::Refused("second_connect"));
-                break;
+                return Some(PrefixDecision::Refused("second_connect"));
             }
             if version == codec::Version::V5
                 && codec::wire_size(body.len()) > codec::ANNOUNCED_PACKET_BYTES as usize
             {
-                decision = Some(Decision::Refused("packet_too_large"));
-                break;
+                return Some(PrefixDecision::Refused("packet_too_large"));
             }
-            match codec::decode_frame(version, first, &mut body, BOUNDS, None) {
-                Err(_) => {
-                    decision = Some(Decision::Refused("packet_refused"));
-                    break;
+            if first >> 4 == 3 {
+                if !codec::well_formed(version, first, body, BOUNDS) {
+                    return Some(PrefixDecision::Refused("packet_refused"));
                 }
+                if peer.connected
+                    && let Some(id) = raw_publish_id(first, body)
+                    && let Some(qos) = Qos::from_wire((first >> 1) & 3)
+                    && !window.admit(id, qos)
+                {
+                    return Some(PrefixDecision::Refused("receive_maximum"));
+                }
+                continue;
+            }
+            match codec::decode_for(version, first, body, BOUNDS) {
+                Err(_) => return Some(PrefixDecision::Refused("packet_refused")),
                 Ok(codec::Packet::Disconnect {
                     expiry,
                     publish_will,
                 }) => {
-                    decision = Some(if disconnect_expiry_forbidden(connect_expiry, expiry) {
-                        Decision::Refused("packet_refused")
-                    } else {
-                        Decision::Disconnect(expiry, publish_will)
-                    });
-                    break;
-                }
-                Ok(
-                    codec::Packet::Core(InboundPacket::Publish {
-                        packet_id: Some(id),
-                        qos,
-                        ..
-                    })
-                    | codec::Packet::TimedPublish {
-                        packet:
-                            InboundPacket::Publish {
-                                packet_id: Some(id),
-                                qos,
-                                ..
-                            },
-                        ..
-                    },
-                ) if connected => {
-                    if window.publish_qos(id.get(), 0, qos).is_err()
-                        && version != codec::Version::V311
-                    {
-                        if releases == 0 {
-                            decision = Some(Decision::Refused("receive_maximum"));
-                            break;
-                        }
-                        releases -= 1;
-                    }
+                    return Some(
+                        if disconnect_expiry_forbidden(peer.connect_expiry, expiry) {
+                            PrefixDecision::Refused("packet_refused")
+                        } else {
+                            PrefixDecision::Disconnect(expiry, publish_will)
+                        },
+                    );
                 }
                 Ok(_) => {}
             }
         }
+        None
+    }
+
+    /// A PUBREL that its identifier lets pass the waiting publication
+    /// (`Peer::overtakes_deferred`) cannot pass a packet kept behind it
+    /// that ends the connection, received first: what the packets kept
+    /// behind decide, if anything (`Runtime::judge_prefix`).
+    fn blocking_decision(&self, generation: ConnectionGeneration) -> Option<PrefixDecision> {
+        let cold = self.peers.get(&generation)?.cold.as_deref()?;
+        if cold.behind.is_empty() {
+            return None;
+        }
+        self.judge_prefix(
+            generation,
+            cold.behind
+                .iter()
+                .map(|(first, body, _)| (*first, &body[..])),
+        )
+    }
+
+    /// Latches what a prefix decided as the decision to close.
+    fn latch_prefix_decision(
+        &mut self,
+        generation: ConnectionGeneration,
+        decision: PrefixDecision,
+    ) -> Result<(), Failure> {
         match decision {
-            None => Ok(()),
-            Some(Decision::Refused(code)) => {
+            PrefixDecision::Refused(code) => {
                 self.latch_close_facts(generation, code, None).map(drop)
             }
-            Some(Decision::Disconnect(expiry, publish_will)) => {
+            PrefixDecision::Disconnect(expiry, publish_will) => {
                 self.latch_client_disconnect(generation, expiry, publish_will)
             }
         }
+    }
+
+    /// A PUBREL found a packet kept behind the waiting publication that
+    /// ends the connection (`Runtime::blocking_decision`): the connection
+    /// ends now, on that packet's decision. Waiting would hold it with
+    /// nothing able to free its window.
+    fn close_on_blocking_decision(
+        &mut self,
+        generation: ConnectionGeneration,
+        decision: PrefixDecision,
+    ) -> Result<(), Failure> {
+        self.latch_prefix_decision(generation, decision)?;
+        self.drain_inputs()?;
+        self.close(generation, decision.code())
     }
 
     /// The facts of the client's DISCONNECT, latched as the decision to
@@ -10075,18 +10156,10 @@ impl Runtime<'_> {
                             });
                         }
                     }
+                    let pending_terminal = self.window_releases(generation).next().is_some();
                     let Some(p) = self.peers.get_mut(&generation) else {
                         return Ok(());
                     };
-                    let pending_terminal = self.frames.values().any(|frame| {
-                        frame.connection.generation == generation
-                            && frame
-                                .packet_id
-                                .zip(frame.terminal)
-                                .is_some_and(|(id, terminal)| {
-                                    p.receiving_can_complete(id, frame.receive_serial, terminal)
-                                })
-                    });
                     // MQTT 3.1.1 has no Receive Maximum to announce: a burst
                     // beyond the window is pressure, never a violation.
                     let unannounced = p.version == Some(codec::Version::V311);
@@ -10519,6 +10592,19 @@ impl Runtime<'_> {
                                                 }
                                             }
                                         }
+                                        // A PUBREL that passes the waiting
+                                        // publication: not a packet kept
+                                        // behind it that ends the connection.
+                                        if has_deferred
+                                            && first >> 4 == 6
+                                            && let Some(decision) =
+                                                self.blocking_decision(generation)
+                                        {
+                                            hit_terminal = true;
+                                            self.close_on_blocking_decision(generation, decision)?;
+                                            stopped_early = true;
+                                            break;
+                                        }
                                         if business_waits
                                             && business_header(first)
                                             && let Some(peer) = self.peers.get_mut(&generation)
@@ -10776,6 +10862,18 @@ impl Runtime<'_> {
                                                 break;
                                             }
                                         }
+                                    }
+                                    // Not a packet kept behind it that ends
+                                    // the connection.
+                                    if first >> 4 == 6
+                                        && self
+                                            .peers
+                                            .get(&generation)
+                                            .is_some_and(|peer| peer.deferred_publish().is_some())
+                                        && let Some(decision) = self.blocking_decision(generation)
+                                    {
+                                        self.close_on_blocking_decision(generation, decision)?;
+                                        break;
                                     }
                                     // It was taken from the lane to learn what it is;
                                     // it goes no further for now (record 0046).
