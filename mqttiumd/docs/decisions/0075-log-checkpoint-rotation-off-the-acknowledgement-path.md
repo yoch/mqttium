@@ -1,6 +1,6 @@
 # 0075 — The `log` store checkpoints off the acknowledgement path: a sealed segment, `.mlog.next`, promotion by rename
 
-Status: **Proposed** (6 December 2026). Applies to `mqttiumd-store-volatile`
+Status: **Accepted** (13 December 2026, by the project owner; proposed 6 December 2026). Applies to `mqttiumd-store-volatile`
 (`log.rs`), `mqttiumd-store-sqlite` (`snapshot.rs`: the image is prepared
 apart from its installation) and `mqttiumd` (the events path may not take
 `<path>.mlog.next`).

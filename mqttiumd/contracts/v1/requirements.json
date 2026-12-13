@@ -380,6 +380,11 @@
       "sha256": "cf11257bf08340759751accc2495ed2a3f57102c546b3bf029450bb064ea633c"
     },
     {
+      "decision": "0075",
+      "path": "docs/decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md",
+      "sha256": "6f8989214642366d0cefea30b7e6fb10bba054f52778df0a29a119e7a649d5c1"
+    },
+    {
       "decision": "0076",
       "path": "docs/decisions/0076-half-closed-transport.md",
       "sha256": "676a61aa0c45956f9171daa83055694a947c3a5c514303699544dc1f302cd37b"
