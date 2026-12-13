@@ -16,6 +16,9 @@ enum End {
     /// A reset once the core has kept the DISCONNECT behind the waiting
     /// publication: the transport fails.
     Reset,
+    /// A reset before the core has read any of the burst: the transport
+    /// fails with the burst decoded and queued for the core.
+    ResetUnread,
 }
 
 /// A connected MQTT 5 session subscribed to the Will topic at QoS 0.
@@ -75,7 +78,7 @@ fn close_code(directory: &Path, generation: ConnectionGeneration) -> Option<Stri
 fn end_stream(client: TcpStream, end: End) {
     match end {
         End::Fin => client.shutdown(Shutdown::Write).unwrap(),
-        End::Reset => {
+        End::Reset | End::ResetUnread => {
             let socket = socket2::Socket::from(client);
             socket.set_linger(Some(Duration::ZERO)).unwrap();
             drop(socket);
@@ -119,24 +122,25 @@ fn frame_within(
     frame
 }
 
-/// Writes `burst`, which ends with a DISCONNECT, and waits until the
+/// Writes `burst`, whose last packet begins with `last`, and waits until the
 /// transport of `generation` has queued all of it for the core. Before a
 /// reset the core reads it first, the DISCONNECT kept behind the waiting
-/// publication; a FIN comes with the packets unread. Then ends the stream
+/// publication; a FIN and an unread reset come with the packets unread. Then ends the stream
 /// as `end` says and waits until the transport has met the end.
 fn burst_then_end(
     runtime: &mut Runtime<'_>,
     generation: ConnectionGeneration,
     mut client: TcpStream,
     burst: &[u8],
+    last: u8,
     end: End,
 ) {
     client.write_all(burst).unwrap();
     let deadline = Instant::now() + PATIENCE;
-    while runtime.peers[&generation].io.queued_for_core().0.last() != Some(&0xe0) {
+    while runtime.peers[&generation].io.queued_for_core().0.last() != Some(&last) {
         assert!(
             Instant::now() < deadline,
-            "set-up: the transport never read the DISCONNECT: {:02x?}",
+            "set-up: the transport never read the last packet: {:02x?}",
             runtime.peers[&generation].io.queued_for_core().0
         );
         thread::sleep(Duration::from_millis(1));
@@ -165,144 +169,288 @@ fn burst_then_end(
         );
         thread::sleep(Duration::from_millis(1));
     }
-    if matches!(end, End::Fin) {
+    if matches!(end, End::Fin | End::ResetUnread) {
         assert_eq!(
             io.queued_for_core().0.last(),
-            Some(&0xe0),
-            "set-up: the DISCONNECT was lost with the end"
+            Some(&last),
+            "set-up: the last packet was lost with the end"
         );
     }
 }
 
-/// MQTT 3.1.1: the window of eight QoS 2 exchanges is full, a ninth
-/// publication waits for a slot, and the DISCONNECT and the end follow it
-/// in one burst.
-fn mqtt311_disconnect_behind_a_waiting_publication(end: End) {
-    with_runtime(128, |runtime, directory| {
-        let mut watcher = watcher(runtime);
-        let (source, mut client) = peer(runtime);
-        runtime
-            .connect(
-                source,
-                codec::Connect {
-                    version: codec::Version::V311,
-                    keep_alive: 0,
-                    will: will(),
-                    ..connect_packet(b"behind-311")
-                },
-            )
-            .unwrap();
-        assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
-        let window = crate::receiving::MAXIMUM as u16;
-        for id in 1..=window {
-            runtime
-                .packet(source, 0x34, vec![0, 1, b't', 0, id as u8, b'v'])
-                .unwrap();
+/// The client's state before its burst.
+#[derive(Clone, Copy)]
+enum Setup {
+    /// MQTT 3.1.1, the window full of eight QoS 2 exchanges: the burst's
+    /// first packet, a ninth QoS 2 publication, waits for a slot.
+    Legacy,
+    /// MQTT 5, seven QoS 2 exchanges and a QoS 1 PUBACK the client has read
+    /// before its transport published the progress: the burst's first
+    /// packet, a QoS 1 publication of identifier 9, waits for that progress.
+    PendingTerminal,
+    /// MQTT 5, the window full of eight QoS 2 exchanges whose PUBRECs are
+    /// written: the burst's first packet, a QoS 1 publication of identifier
+    /// 9, exceeds the Receive Maximum.
+    Exceeding,
+}
+
+/// The persistent MQTT 5 CONNECT of `behind-5`, Session Expiry 60 s.
+fn persistent_5() -> codec::Connect {
+    codec::Connect {
+        keep_alive: 0,
+        expiry: SessionExpiry::After(60),
+        ..connect_packet(b"behind-5")
+    }
+}
+
+/// How the connection of a burst ended: its close code, and the Will the
+/// watcher received within a second, if any.
+struct Outcome {
+    code: Option<String>,
+    will: Option<(u8, Vec<u8>)>,
+    watcher: TcpStream,
+}
+
+/// Connects a client with a Will as `setup` says, then sends one burst:
+/// the waiting (or exceeding) publication, `between`, `last`, and ends
+/// its stream as `end` says. Serves the runtime until the connection is
+/// closed.
+fn burst_after(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    setup: Setup,
+    between: &[u8],
+    last: &[u8],
+    end: End,
+) -> Outcome {
+    let mut watcher = watcher(runtime);
+    let (source, mut client) = peer(runtime);
+    let v5 = !matches!(setup, Setup::Legacy);
+    let connect = if v5 {
+        codec::Connect {
+            will: will(),
+            ..persistent_5()
         }
-        for id in 1..=window {
+    } else {
+        codec::Connect {
+            version: codec::Version::V311,
+            keep_alive: 0,
+            will: will(),
+            ..connect_packet(b"behind-311")
+        }
+    };
+    runtime.connect(source, connect).unwrap();
+    assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+    let session = runtime.peers[&source].session.unwrap();
+    let qos2 = match setup {
+        Setup::PendingTerminal => 7,
+        _ => crate::receiving::MAXIMUM as u16,
+    };
+    for id in 1..=qos2 {
+        let body = if v5 {
+            publish_body(id)
+        } else {
+            vec![0, 1, b't', 0, id as u8, b'v']
+        };
+        runtime.packet(source, 0x34, body).unwrap();
+        until(runtime, |r| {
+            r.owner
+                .exchange(session, InboundPacketId::new(id).unwrap())
+                .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel)
+        });
+        assert_eq!(
+            served_frame(runtime, &mut client),
+            (0x50, id.to_be_bytes().to_vec())
+        );
+    }
+    until(runtime, |r| r.frames.is_empty());
+    let mut burst = match setup {
+        Setup::Legacy => wire_publish(2, qos2 + 1, false),
+        Setup::PendingTerminal => {
+            runtime.peers[&source].io.pause_wire_progress(true);
+            runtime.packet(source, 0x32, publish_body(8)).unwrap();
+            until(runtime, |r| {
+                r.frames.values().any(|p| p.kind == FrameKind::Puback)
+            });
+            assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
+            wire_publish(1, 9, true)
+        }
+        Setup::Exceeding => wire_publish(1, 9, true),
+    };
+    burst.extend_from_slice(between);
+    burst.extend_from_slice(last);
+    burst_then_end(runtime, source, client, &burst, last[0], end);
+    until(runtime, |r| !r.peers.contains_key(&source));
+    let will = frame_within(runtime, &mut watcher, Duration::from_secs(1));
+    Outcome {
+        code: close_code(directory, source),
+        will,
+        watcher,
+    }
+}
+
+/// A normal DISCONNECT ends the burst: the close is the client's and the
+/// Will is discarded.
+fn normal_disconnect(setup: Setup, last: &[u8], end: End) {
+    with_runtime(128, |runtime, directory| {
+        let outcome = burst_after(runtime, directory, setup, &[], last, end);
+        assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
+        assert!(
+            outcome.will.is_none(),
+            "the Will was published after a normal DISCONNECT: {:?}",
+            outcome.will
+        );
+        if matches!(setup, Setup::PendingTerminal) {
+            let (resumed, mut client) = peer(runtime);
+            runtime.connect(resumed, persistent_5()).unwrap();
+            let (kind, body) = served_frame(runtime, &mut client);
             assert_eq!(
-                served_frame(runtime, &mut client),
-                (0x50, id.to_be_bytes().to_vec())
+                (kind, &body[..2]),
+                (0x20, &[0, 0][..]),
+                "the DISCONNECT's Session Expiry Interval of zero was lost"
             );
         }
-        let mut burst = wire_publish(2, window + 1, false);
-        burst.extend_from_slice(&[0xe0, 0]);
-        burst_then_end(runtime, source, client, &burst, end);
-        until(runtime, |r| !r.peers.contains_key(&source));
-        assert_eq!(
-            close_code(directory, source).as_deref(),
-            Some("client_disconnect")
-        );
-        let published = frame_within(runtime, &mut watcher, Duration::from_secs(1));
-        assert!(
-            published.is_none(),
-            "the Will was published after a normal DISCONNECT: {published:?}"
-        );
     });
 }
 
+/// The close of a burst is decided by `code` and the Will is published.
+fn will_published(setup: Setup, between: &[u8], last: &[u8], end: End, code: &str) {
+    with_runtime(128, |runtime, directory| {
+        let mut outcome = burst_after(runtime, directory, setup, between, last, end);
+        assert_eq!(outcome.code.as_deref(), Some(code));
+        // A machine busy with other work may take longer than the second.
+        let (first, body) = outcome
+            .will
+            .or_else(|| frame_within(runtime, &mut outcome.watcher, PATIENCE))
+            .expect("the Will was not published");
+        assert_eq!(first >> 4, 3);
+        assert_eq!(&body[2..2 + WILL_TOPIC.len()], WILL_TOPIC);
+    });
+}
+
+/// DISCONNECT 0x00, Session Expiry Interval 0.
+const DISCONNECT_5: &[u8] = &[0xe0, 7, 0x00, 5, 0x11, 0, 0, 0, 0];
+/// MQTT 3.1.1 DISCONNECT.
+const DISCONNECT_311: &[u8] = &[0xe0, 0];
+/// A PINGREQ with a payload: a malformed packet.
+const MALFORMED_PINGREQ: &[u8] = &[0xc0, 1, 0];
+
 #[test]
 fn a_3_1_1_disconnect_behind_a_waiting_publication_and_a_fin_discards_the_will() {
-    mqtt311_disconnect_behind_a_waiting_publication(End::Fin);
+    normal_disconnect(Setup::Legacy, DISCONNECT_311, End::Fin);
 }
 
 #[test]
 fn a_3_1_1_disconnect_behind_a_waiting_publication_and_a_reset_discards_the_will() {
-    mqtt311_disconnect_behind_a_waiting_publication(End::Reset);
-}
-
-/// MQTT 5: seven QoS 2 exchanges and a QoS 1 PUBACK the client has read
-/// before its transport published the progress; an eighth identifier waits
-/// for that progress, and the DISCONNECT 0x00 with a Session Expiry
-/// Interval of zero and the end follow it in one burst. The Will is
-/// discarded and the session ends with the connection.
-fn mqtt5_disconnect_behind_a_waiting_publication(end: End) {
-    with_runtime(128, |runtime, directory| {
-        let mut watcher = watcher(runtime);
-        let persistent = || codec::Connect {
-            keep_alive: 0,
-            expiry: SessionExpiry::After(60),
-            ..connect_packet(b"behind-5")
-        };
-        let (source, mut client) = peer(runtime);
-        runtime
-            .connect(
-                source,
-                codec::Connect {
-                    will: will(),
-                    ..persistent()
-                },
-            )
-            .unwrap();
-        assert_eq!(served_frame(runtime, &mut client).0, 0x20);
-        let session = runtime.peers[&source].session.unwrap();
-        for id in 1..=7 {
-            runtime.packet(source, 0x34, publish_body(id)).unwrap();
-            until(runtime, |r| {
-                r.owner
-                    .exchange(session, InboundPacketId::new(id).unwrap())
-                    .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel)
-            });
-            assert_eq!(read_frame(&mut client), (0x50, id.to_be_bytes().to_vec()));
-        }
-        until(runtime, |r| r.frames.is_empty());
-        runtime.peers[&source].io.pause_wire_progress(true);
-        runtime.packet(source, 0x32, publish_body(8)).unwrap();
-        until(runtime, |r| {
-            r.frames.values().any(|p| p.kind == FrameKind::Puback)
-        });
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
-        let mut burst = wire_publish(1, 9, true);
-        // DISCONNECT 0x00, Session Expiry Interval 0.
-        burst.extend_from_slice(&[0xe0, 7, 0x00, 5, 0x11, 0, 0, 0, 0]);
-        burst_then_end(runtime, source, client, &burst, end);
-        until(runtime, |r| !r.peers.contains_key(&source));
-        assert_eq!(
-            close_code(directory, source).as_deref(),
-            Some("client_disconnect")
-        );
-        let published = frame_within(runtime, &mut watcher, Duration::from_secs(1));
-        assert!(
-            published.is_none(),
-            "the Will was published after a normal DISCONNECT: {published:?}"
-        );
-        let (resumed, mut client) = peer(runtime);
-        runtime.connect(resumed, persistent()).unwrap();
-        let (kind, body) = served_frame(runtime, &mut client);
-        assert_eq!(
-            (kind, &body[..2]),
-            (0x20, &[0, 0][..]),
-            "the DISCONNECT's Session Expiry Interval of zero was lost"
-        );
-    });
+    normal_disconnect(Setup::Legacy, DISCONNECT_311, End::Reset);
 }
 
 #[test]
 fn an_mqtt5_disconnect_behind_a_waiting_publication_and_a_fin_keeps_its_facts() {
-    mqtt5_disconnect_behind_a_waiting_publication(End::Fin);
+    normal_disconnect(Setup::PendingTerminal, DISCONNECT_5, End::Fin);
 }
 
 #[test]
 fn an_mqtt5_disconnect_behind_a_waiting_publication_and_a_reset_keeps_its_facts() {
-    mqtt5_disconnect_behind_a_waiting_publication(End::Reset);
+    normal_disconnect(Setup::PendingTerminal, DISCONNECT_5, End::Reset);
+}
+
+/// The transport fails with the burst decoded and none of it read by the
+/// core: the DISCONNECT the transport received decides the close.
+#[test]
+fn a_3_1_1_disconnect_decoded_before_a_reset_discards_the_will() {
+    normal_disconnect(Setup::Legacy, DISCONNECT_311, End::ResetUnread);
+}
+
+#[test]
+fn an_mqtt5_disconnect_decoded_before_a_reset_keeps_its_facts() {
+    normal_disconnect(Setup::PendingTerminal, DISCONNECT_5, End::ResetUnread);
+}
+
+/// A malformed packet received before the DISCONNECT ends the connection
+/// first: the close is the refusal's and the Will is published, whether
+/// the end is a FIN or a failure of the transport.
+#[test]
+fn a_malformed_packet_before_the_disconnect_publishes_the_will() {
+    will_published(
+        Setup::Legacy,
+        MALFORMED_PINGREQ,
+        DISCONNECT_311,
+        End::Fin,
+        "packet_refused",
+    );
+}
+
+#[test]
+fn a_malformed_packet_decoded_before_a_reset_publishes_the_will() {
+    will_published(
+        Setup::Legacy,
+        MALFORMED_PINGREQ,
+        DISCONNECT_311,
+        End::ResetUnread,
+        "packet_refused",
+    );
+}
+
+/// A second CONNECT received before the DISCONNECT ends the connection
+/// first.
+#[test]
+fn a_second_connect_before_the_disconnect_publishes_the_will() {
+    let mut connect = vec![0x10, 12, 0, 4, b'M', b'Q', b'T', b'T', 4, 0x02, 0, 0, 0, 0];
+    connect[1] = (connect.len() - 2) as u8;
+    will_published(
+        Setup::Legacy,
+        &connect,
+        DISCONNECT_311,
+        End::Fin,
+        "second_connect",
+    );
+}
+
+/// An MQTT 5 publication beyond the Receive Maximum, decoded before the
+/// DISCONNECT and before the transport failed, ends the connection first.
+#[test]
+fn a_publication_beyond_the_receive_maximum_decoded_before_a_reset_publishes_the_will() {
+    will_published(
+        Setup::Exceeding,
+        &[],
+        DISCONNECT_5,
+        End::ResetUnread,
+        "receive_maximum",
+    );
+}
+
+/// A DISCONNECT with Reason Code 0x04 (Disconnect with Will Message)
+/// decides the close with its facts: the Will is published.
+#[test]
+fn a_disconnect_with_will_decoded_before_a_reset_publishes_the_will() {
+    will_published(
+        Setup::PendingTerminal,
+        &[],
+        &[0xe0, 2, 0x04, 0],
+        End::ResetUnread,
+        "client_disconnect",
+    );
+}
+
+/// Without a DISCONNECT in what the transport decoded, its failure decides
+/// the close as before.
+#[test]
+fn a_reset_without_a_disconnect_publishes_the_will() {
+    with_runtime(128, |runtime, directory| {
+        // A PINGREQ stands last, where the burst's end is checked.
+        let mut outcome = burst_after(
+            runtime,
+            directory,
+            Setup::Legacy,
+            &[],
+            &[0xc0, 0],
+            End::ResetUnread,
+        );
+        assert_ne!(outcome.code.as_deref(), Some("client_disconnect"));
+        let will = outcome
+            .will
+            .or_else(|| frame_within(runtime, &mut outcome.watcher, PATIENCE));
+        assert!(will.is_some(), "the Will was not published");
+    });
 }
