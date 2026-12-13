@@ -1,0 +1,36 @@
+{
+  "module": "MParkedOpen.tla",
+  "status": "specification",
+  "summary": "Opens parked behind a lifecycle operation of their own session (record 0069, section 3), at the level of the runtime's admission rounds, with MLifecycleBatch's admission predicate. The present runtime (releases observed at the top of a drain, before the answers; the closing and expiry lanes selected before the ordinary inputs; a released open at the back of the ordinary inputs and parked again when refused) admits a parked open only after a number of rounds that grows with the competing load: an exclusive reconnect behind an expiry wave, a resume while publications keep raising the drain barrier, a resume beside another client's CONNECT waiting for its pending Will, a resume while fresh opens keep filling each group. A priority for parked opens alone starves the ends. The proposed rule (release re-check in the drain, CONNECT order, parked opens before ends, a drain for a waiter needing an empty lifecycle, a one-for-one ends turn consumed on an actual admission, one arrival order across closes and expiries with a queued prerequisite borrowing its waiter's stamp, removal of a closed waiter) admits each of the four in 0 rounds, two waiters in at most 2 rounds with ends never waiting behind more than one parked-open admission, and under weak fairness of the drain and the store only, with younger exclusive opens and closes replenished without end, an older parked reconnect's queued detachment, its admission and an older due expiry all come. Without the ends turn, or with the closing lane before the expiry lane, they do not. Specification of a proposed rule: no implementation to replay yet.",
+  "issues": [
+    685
+  ],
+  "tests": [],
+  "configs": [
+    {
+      "config": "MParkedOpen-present-exclusive-behind-expiries.cfg",
+      "expect": "violation",
+      "invariant": "ParkedOpenRoundsWithin"
+    },
+    {
+      "config": "MParkedOpen-present-resume-steady-publications.cfg",
+      "expect": "violation",
+      "invariant": "ParkedOpenRoundsWithin"
+    },
+    {
+      "config": "MParkedOpen-present-resume-pending-will.cfg",
+      "expect": "violation",
+      "invariant": "ParkedOpenRoundsWithin"
+    },
+    {
+      "config": "MParkedOpen-present-resume-arrivals.cfg",
+      "expect": "violation",
+      "invariant": "ParkedOpenRoundsWithin"
+    },
+    {
+      "config": "MParkedOpen-mut-one-sided-priority.cfg",
+      "expect": "violation",
+      "invariant": "EndsServedWithin"
+    }
+  ]
+}
