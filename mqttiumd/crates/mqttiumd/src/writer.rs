@@ -7971,7 +7971,11 @@ mod tests {
             "{} episodes reported as recovering by themselves",
             count("log_checkpoint_stalled")
         );
-        assert_eq!(count("log_checkpoint_failed"), 1, "the failure reported once");
+        assert_eq!(
+            count("log_checkpoint_failed"),
+            1,
+            "the failure reported once"
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
