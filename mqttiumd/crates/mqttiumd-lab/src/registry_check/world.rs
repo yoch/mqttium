@@ -32,6 +32,11 @@ const EPOCH: u64 = 2;
 const FILLER_CONN: u64 = 90;
 /// The first connection of the producer; each reconnection takes the next.
 const FIRST_CONN: u64 = 11;
+/// The Packet Identifier of the producer's control request: it collides
+/// with no exchange of the alphabet.
+pub const CONTROL_PID: u16 = 40;
+/// The filter it subscribes: no PUBLISH of the alphabet matches it.
+pub const CONTROL_FILTER: &[u8] = b"p1/other";
 /// The largest payload the recovered limits admit.
 pub const MAX_PAYLOAD: u64 = 8;
 /// The payload bytes of the owner's account (`OwnerConfig::payload_bytes`).
@@ -132,6 +137,12 @@ pub enum Action {
     PubrelShort {
         pid: u16,
     },
+    /// A SUBSCRIBE of the producer on its current connection; its store
+    /// result is held until [`Action::ControlResult`] (record 0074: a
+    /// pending control result holds every PUBLISH back).
+    Subscribe,
+    /// The store commits the pending control request.
+    ControlResult,
     /// The adapter asks for the wake of the deferred releases
     /// (`Input::MaintainReceipts`), as it does only while one is owed.
     Wake,
@@ -159,6 +170,8 @@ impl fmt::Display for Action {
             Self::Publish { pid, big: true } => write!(f, "PUBLISH({pid}, oversized)"),
             Self::Pubrel { pid } => write!(f, "PUBREL({pid})"),
             Self::PubrelShort { pid } => write!(f, "PUBREL({pid}), the box full"),
+            Self::Subscribe => write!(f, "SUBSCRIBE({CONTROL_PID})"),
+            Self::ControlResult => write!(f, "Result(SUBSCRIBE({CONTROL_PID}), Committed)"),
             Self::Wake => write!(f, "MaintainReceipts (release wake)"),
             Self::Continue => write!(f, "Continue(release continuation)"),
             Self::Result {
@@ -249,6 +262,9 @@ pub struct World {
     /// The ingress order of the next packet on the producer's connection.
     order: u64,
     filler_order: u64,
+    /// The producer's connection whose settings the adapter reported: a
+    /// control request needs them.
+    settings: Option<ConnectionGeneration>,
 }
 
 impl World {
@@ -303,6 +319,7 @@ impl World {
             profile,
             order: 1,
             filler_order: 1,
+            settings: None,
         };
         let page = Input::Recovery {
             facts: BoundedVec::from_slice(&facts, facts.len()).expect("fits"),
@@ -456,6 +473,33 @@ impl World {
                     reply: StoreReply::Outcome(outcome),
                 })
             }
+            Action::Subscribe => {
+                use mqttiumd_core::contract::pubsub::{
+                    FilterList, SubscriptionFilter, SubscriptionOptions,
+                };
+                let filters = [SubscriptionFilter {
+                    filter: bytes(CONTROL_FILTER),
+                    qos: Qos::AtMostOnce,
+                    options: SubscriptionOptions::DEFAULT,
+                }];
+                Some(Input::Packet {
+                    connection: shadow.conn?,
+                    ingress_order: self.order,
+                    packet: InboundPacket::Subscribe {
+                        packet_id: pid(CONTROL_PID),
+                        filters: FilterList::copy_from(&filters).expect("one"),
+                        denied: 0,
+                    },
+                })
+            }
+            Action::ControlResult => {
+                let control = shadow.control?;
+                Some(Input::StoreResult {
+                    effect: control.persist,
+                    operation: control.operation,
+                    reply: StoreReply::Outcome(StoreOutcome::Committed(control.facts)),
+                })
+            }
             Action::Wake => Some(Input::MaintainReceipts),
             Action::Continue => Some(Input::Continue {
                 continuation: shadow.continuation?,
@@ -479,8 +523,28 @@ impl World {
             let free = self.owner.outbox().free_slots();
             self.fill(free);
         }
+        if let (Action::Subscribe, Some(connection)) = (action, self.shadow.conn)
+            && self.settings != Some(connection)
+        {
+            let outcome = self.owner.step(
+                Input::ConnectionSettings {
+                    connection,
+                    receive_maximum: 8,
+                    maximum_packet_size: 65536,
+                },
+                GRANT,
+            );
+            assert!(
+                matches!(outcome, StepOutcome::Applied { .. }),
+                "settings: {outcome:?}"
+            );
+            self.settings = Some(connection);
+        }
         match action {
-            Action::Publish { .. } | Action::Pubrel { .. } | Action::PubrelShort { .. } => {
+            Action::Publish { .. }
+            | Action::Pubrel { .. }
+            | Action::PubrelShort { .. }
+            | Action::Subscribe => {
                 self.order += 1;
             }
             Action::Reconnect => self.order = 1,
@@ -490,7 +554,7 @@ impl World {
     }
 
     /// The same input again, rebuilt: an `Input` is never copied.
-    fn copy_input(&self, input: &Input) -> Option<Input> {
+    pub fn copy_input(&self, input: &Input) -> Option<Input> {
         Some(match input {
             Input::Packet {
                 connection,
@@ -526,6 +590,7 @@ impl World {
                         client_id: client_id.clone(),
                     },
                     InboundPacket::Pingreq => InboundPacket::Pingreq,
+                    InboundPacket::Subscribe { .. } => packet.clone(),
                     _ => return None,
                 },
             },
