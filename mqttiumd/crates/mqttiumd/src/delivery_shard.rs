@@ -1929,6 +1929,18 @@ struct DeliveryShardWorker {
     /// not: each keeps the read credit of its read (`work_reads`) until
     /// then, so that the pages a shard holds stay within its credits.
     pages_held: usize,
+    /// The reads of stored work the owner emitted and the store has not
+    /// taken yet: each holds its read credit from before its step
+    /// (`Owner::set_page_reads_admitted`), so that the outbox never
+    /// refuses one for want of a credit, a refusal that would stop the
+    /// effects behind it, a finish that frees the payload cache among
+    /// them.
+    planned_reads: usize,
+    /// The sessions whose read of stored work found no credit free, each
+    /// once, oldest first: offered their work again as credits return
+    /// (`DeliveryShardWorker::wake_page_waiters`).
+    page_waiters: VecDeque<SessionId>,
+    page_waiting: FlatSet<SessionId>,
     ack_inputs: VecDeque<(Input, net::ShardAckCredit)>,
     control_inputs: VecDeque<Input>,
     terminal_inputs: VecDeque<Input>,
@@ -2006,6 +2018,9 @@ impl DeliveryShardWorker {
             parked_pages: VecDeque::new(),
             parked_at: 0,
             pages_held: 0,
+            planned_reads: 0,
+            page_waiters: VecDeque::new(),
+            page_waiting: FlatSet::new(),
             ack_inputs: VecDeque::new(),
             control_inputs: VecDeque::new(),
             terminal_inputs: VecDeque::new(),
@@ -2199,6 +2214,46 @@ impl DeliveryShardWorker {
         }
     }
 
+    /// The read credits free: the shard's limit less the reads planned or
+    /// outstanding and the pages held.
+    fn page_credits_free(&self) -> usize {
+        self.limits
+            .in_flight
+            .saturating_sub(self.planned_reads + self.work_reads.len() + self.pages_held)
+    }
+
+    /// Whether the next step of `Input::WorkAvailable` may emit a read of
+    /// stored work: if a credit is free it is taken now, before the read
+    /// exists, and returned if the step emits none.
+    fn page_read_admitted(&mut self) -> bool {
+        let admitted = self.page_credits_free() > 0;
+        self.owner.set_page_reads_admitted(admitted);
+        if admitted {
+            self.planned_reads += 1;
+        }
+        admitted
+    }
+
+    /// `session`'s read of stored work found no credit free: it waits for
+    /// one, once whatever it asks.
+    fn await_page_read(&mut self, session: SessionId) {
+        if self.page_waiting.insert(session) {
+            self.page_waiters.push_back(session);
+        }
+    }
+
+    /// Offers their work again to as many waiting sessions as credits are
+    /// free, the oldest first.
+    fn wake_page_waiters(&mut self) {
+        for _ in 0..self.page_credits_free() {
+            let Some(session) = self.page_waiters.pop_front() else {
+                break;
+            };
+            self.page_waiting.remove(&session);
+            self.queue_work(session);
+        }
+    }
+
     /// `Runtime::stranded_work` for the sessions of this shard: a
     /// connected session with ready work has a work turn queued or a wake
     /// pending (a read of its work in flight, a page waiting). The turn is
@@ -2214,6 +2269,7 @@ impl DeliveryShardWorker {
                 continue;
             }
             let woken = self.work_reads.values().any(|s| *s == session)
+                || self.page_waiting.contains(&session)
                 || self
                     .parked_pages
                     .iter()
@@ -3162,7 +3218,7 @@ impl DeliveryShardWorker {
                 frames: &mut self.frames,
                 inflight: &mut self.inflight,
                 work_reads: &mut self.work_reads,
-                pages_held: self.pages_held,
+                planned_reads: &mut self.planned_reads,
                 timers: &mut self.timers,
                 next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
@@ -3277,7 +3333,7 @@ impl DeliveryShardWorker {
                 frames: &mut self.frames,
                 inflight: &mut self.inflight,
                 work_reads: &mut self.work_reads,
-                pages_held: self.pages_held,
+                planned_reads: &mut self.planned_reads,
                 timers: &mut self.timers,
                 next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
@@ -3381,6 +3437,9 @@ impl DeliveryShardWorker {
     }
 
     fn drain_inputs(&mut self) -> Result<(), Failure> {
+        if !self.page_waiters.is_empty() {
+            self.wake_page_waiters();
+        }
         if !self.parked_pages.is_empty() && self.progress != self.parked_at {
             while let Some(page) = self.parked_pages.pop_back() {
                 self.store_inputs.push_front(page);
@@ -3559,6 +3618,10 @@ impl DeliveryShardWorker {
                 }
             );
             let inputs_before = self.inputs.len();
+            // A read of stored work is admitted before its step: it takes
+            // a credit then, or the owner hands the input back whole.
+            let offers_work = matches!(input, Input::WorkAvailable { .. });
+            let admitted = offers_work && self.page_read_admitted();
 
             let mut close_notices = Vec::new();
             let mut sink = ShardSink {
@@ -3568,7 +3631,7 @@ impl DeliveryShardWorker {
                 frames: &mut self.frames,
                 inflight: &mut self.inflight,
                 work_reads: &mut self.work_reads,
-                pages_held: self.pages_held,
+                planned_reads: &mut self.planned_reads,
                 timers: &mut self.timers,
                 next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
@@ -3597,6 +3660,11 @@ impl DeliveryShardWorker {
                 &mut self.retained_output.sink(&mut sink),
             );
             let sink_err = sink.error.take();
+            // Read at once: a later step replaces the owner's hints.
+            let page_refused = offers_work && self.owner.last_step_page_refused();
+            if admitted && self.owner.last_page_read().is_none() {
+                self.planned_reads -= 1;
+            }
             for notice in close_notices {
                 self.notify_coord(notice);
             }
@@ -3689,6 +3757,10 @@ impl DeliveryShardWorker {
                         self.queue_reported_ready(Some(session));
                         self.try_publish_lease(session);
                     }
+                    // A page disposed of returns its credit.
+                    if is_page && !self.page_waiters.is_empty() {
+                        self.wake_page_waiters();
+                    }
                     if self.inputs.len() > inputs_before {
                         step_budget = step_budget
                             .saturating_add(self.inputs.len() - inputs_before)
@@ -3748,6 +3820,11 @@ impl DeliveryShardWorker {
                             ));
                             ack_blocked = true;
                         }
+                        // No credit for the read it selected: the session
+                        // waits for one, and the other inputs go on.
+                        Input::WorkAvailable { session } if page_refused => {
+                            self.await_page_read(session);
+                        }
                         other => {
                             if let Input::WorkAvailable { session } = &other {
                                 self.queued_work_sessions.insert(*session);
@@ -3783,7 +3860,7 @@ impl DeliveryShardWorker {
             frames: &mut self.frames,
             inflight: &mut self.inflight,
             work_reads: &mut self.work_reads,
-            pages_held: self.pages_held,
+            planned_reads: &mut self.planned_reads,
             timers: &mut self.timers,
             next_timer_due: &mut self.next_timer_due,
             inputs: &mut self.inputs,
@@ -3947,7 +4024,7 @@ struct ShardSink<'a> {
     frames: &'a mut ScopedFlatMap<EffectId, ShardPendingFrame>,
     inflight: &'a mut ScopedFlatMap<EffectId, OperationId>,
     work_reads: &'a mut ScopedFlatMap<EffectId, SessionId>,
-    pages_held: usize,
+    planned_reads: &'a mut usize,
     timers: &'a mut BTreeMap<DeadlineToken, Instant>,
     next_timer_due: &'a mut Option<Instant>,
     inputs: &'a mut VecDeque<Input>,
@@ -4079,9 +4156,9 @@ impl EffectSink for ShardSink<'_> {
                 }
             }
             Effect::LoadWork { session, .. } => {
-                if self.work_reads.len() + self.pages_held >= self.limits.in_flight {
-                    return refused(effect, SubmitBlock::InFlightLimit);
-                }
+                // The read holds the credit its step took
+                // (`DeliveryShardWorker::page_read_admitted`): no credit
+                // refuses it here, ahead of the effects behind it.
                 let session = *session;
                 match self.store.sender.try_send(Request::Effect(effect)) {
                     Ok(()) => {
@@ -4090,6 +4167,8 @@ impl EffectSink for ShardSink<'_> {
                             lease_trace::shard("Scan", json!({}))
                         });
                         self.work_reads.insert(id, session);
+                        debug_assert!(*self.planned_reads > 0, "a read emitted without its credit");
+                        *self.planned_reads = self.planned_reads.saturating_sub(1);
                         if let Some(sess) = self.sessions.get_mut(&session) {
                             sess.in_flight_load = Some((id, sess.seen_dirty_seq));
                         }

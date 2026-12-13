@@ -919,7 +919,7 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
             frames: &mut worker.frames,
             inflight: &mut worker.inflight,
             work_reads: &mut worker.work_reads,
-            pages_held: worker.pages_held,
+            planned_reads: &mut worker.planned_reads,
             timers: &mut worker.timers,
             next_timer_due: &mut worker.next_timer_due,
             inputs: &mut worker.inputs,
@@ -2556,7 +2556,7 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
     let mut claims = Vec::new();
     let mut serve = |worker: &mut DeliveryShardWorker,
                      loads: &mut std::collections::BTreeMap<SessionId, EffectId>,
-                     finish: &mut Option<EffectId>,
+                     finish: &mut Option<(EffectId, OperationId)>,
                      claims: &mut Vec<SessionId>| {
         for (session, effect) in std::mem::take(loads) {
             seq += 1;
@@ -2581,7 +2581,7 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
                 }
                 Effect::Persist { command } => match command.recipe.get() {
                     Recipe::FinishDelivery(f) if f.delivery == claim.delivery => {
-                        *finish = Some(effect.id());
+                        *finish = Some((effect.id(), command.recipe.operation()));
                     }
                     Recipe::ClaimDelivery(c) => claims.push(c.target),
                     _ => {}
@@ -2597,6 +2597,7 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
         worker.pages_held > 0,
         "set-up: no page was set aside for want of payload room"
     );
+    assert!(claims.is_empty(), "set-up: a page applied with the cache full");
 
     // A acknowledges its delivery.
     let key = ConnectionKey {
@@ -2630,6 +2631,31 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
         worker.work_reads.len(),
         worker.pages_held,
         limits.in_flight
+    );
+
+    // The finish commits: its room goes to the pages set aside, whose
+    // deliveries are claimed.
+    let (finish, operation) = finish.unwrap();
+    reply
+        .send(Response::Store {
+            effect: finish,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryFinished {
+                delivery: claim.delivery,
+                target: a,
+                packet_id: claim.packet_id,
+                claim: claim.claim_operation,
+            })),
+            targets: Vec::new(),
+        })
+        .unwrap();
+    let mut finish = None;
+    for _ in 0..16 {
+        serve(&mut worker, &mut loads, &mut finish, &mut claims);
+    }
+    assert!(
+        !claims.is_empty(),
+        "no page set aside was applied once the finish freed the payload cache"
     );
     socket.close();
 }
