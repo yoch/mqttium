@@ -3039,6 +3039,10 @@ impl DeliveryShardWorker {
                 if let Some(sess) = self.sessions.remove(&session) {
                     self.cleanup_generation_state(sess.generation);
                 }
+                // A retired session no longer waits for a read credit.
+                if self.page_waiting.remove(&session) {
+                    self.page_waiters.retain(|waiting| *waiting != session);
+                }
                 self.outgoing_bindings
                     .retain(|(conn, _), _| conn.session != session);
                 self.owner
