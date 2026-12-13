@@ -1123,3 +1123,108 @@ fn a_full_lookahead_ends_on_the_first_protocol_error_it_holds() {
         );
     });
 }
+
+/// MQTT 3.1.1 with a Will, the window full of exchanges waiting for the
+/// client's PUBREL, a publication waiting, the packets kept behind it at
+/// their bound (all of them valid), and `held` the packet that found no
+/// room behind: the close of the full lookahead, and the Will the watcher
+/// received within a second.
+fn full_lookahead_holding(held: (u8, Vec<u8>)) -> (Option<String>, Option<(u8, Vec<u8>)>) {
+    let mut result = (None, None);
+    with_runtime(128, |runtime, directory| {
+        let mut watcher = watcher(runtime);
+        let (source, mut client) = peer(runtime);
+        runtime
+            .connect(
+                source,
+                codec::Connect {
+                    version: codec::Version::V311,
+                    keep_alive: 0,
+                    will: will(),
+                    ..connect_packet(b"behind-held")
+                },
+            )
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
+        let window = crate::receiving::MAXIMUM as u16;
+        for id in 1..=window + 1 {
+            runtime
+                .packet(source, 0x34, vec![0, 1, b't', 0, id as u8, b'v'])
+                .unwrap();
+        }
+        for id in 1..=window {
+            assert_eq!(
+                served_frame(runtime, &mut client),
+                (0x50, id.to_be_bytes().to_vec())
+            );
+        }
+        let waiting = runtime.peers.get_mut(&source).unwrap();
+        assert!(waiting.deferred_publish().is_some());
+        let observed = Ok(MessageTime {
+            domain: [1; 32],
+            tick: 0,
+        });
+        for _ in 0..BEHIND_PACKETS {
+            waiting
+                .keep_behind((0xc0, Vec::new().into(), observed))
+                .unwrap();
+        }
+        let (first, body) = held;
+        assert!(
+            waiting
+                .keep_behind((first, body.clone().into(), observed))
+                .is_err(),
+            "set-up: the packet found room behind"
+        );
+        waiting.cold_mut().held_packet = Some((first, body.into(), observed));
+        until(runtime, |r| !r.peers.contains_key(&source));
+        result = (
+            close_code(directory, source),
+            frame_within(runtime, &mut watcher, Duration::from_secs(1)),
+        );
+    });
+    result
+}
+
+/// The DISCONNECT the client sent after the packets kept behind, held for
+/// want of room: the full lookahead's close is the client's, its Will
+/// discarded, as at a failure of the transport from the same state.
+#[test]
+fn a_full_lookahead_holding_a_disconnect_closes_as_the_client_decided() {
+    let (code, will) = full_lookahead_holding((0xe0, Vec::new()));
+    assert_eq!(code.as_deref(), Some("client_disconnect"));
+    assert!(will.is_none(), "the Will was published: {will:?}");
+}
+
+/// A held packet that does not decode: the close is its refusal, the
+/// first protocol error in reception order, not the bound.
+#[test]
+fn a_full_lookahead_holding_a_malformed_packet_closes_on_its_refusal() {
+    let (code, _) = full_lookahead_holding((0xc0, vec![0]));
+    assert_eq!(code.as_deref(), Some("packet_refused"));
+}
+
+/// MQTT 5: a DISCONNECT kept behind a publication that waits for the
+/// progress of a written answer, the client keeping its connection open
+/// and reading nothing more: the publication's wire deadline fires before
+/// that progress arrives. The close is the client's DISCONNECT, its Will
+/// discarded.
+#[test]
+fn a_disconnect_behind_a_publication_past_its_wire_deadline_keeps_its_facts() {
+    with_runtime(128, |runtime, directory| {
+        let outcome = burst_after(
+            runtime,
+            directory,
+            Setup::PendingTerminal,
+            &[],
+            DISCONNECT_5,
+            End::Open,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
+        assert!(
+            outcome.will.is_none(),
+            "the Will was published: {:?}",
+            outcome.will
+        );
+    });
+}
