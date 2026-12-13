@@ -11364,7 +11364,12 @@ impl Runtime<'_> {
                 .and_then(|peer| peer.receiving.as_ref())
                 .is_some_and(|window| window.all_wait_for_remote_pubrel())
         {
-            self.close(generation, "receive_lookahead_capacity")?;
+            // A packet kept behind that ends the connection came first.
+            if let Some((at, decision)) = self.blocking_decision(generation) {
+                self.close_on_blocking_decision(generation, at, decision)?;
+            } else {
+                self.close(generation, "receive_lookahead_capacity")?;
+            }
             return Ok(None);
         }
         Ok(Some(backpressured || blocked_prefix))
