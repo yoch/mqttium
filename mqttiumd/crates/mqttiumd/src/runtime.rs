@@ -303,6 +303,10 @@ thread_local! {
     /// for a core deadline alone, `signal` for none.
     pub(crate) static WAIT_BOUNDS: std::cell::RefCell<std::collections::BTreeMap<&'static str, usize>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The step budget of this thread's last drain: as it started, and as
+    /// it ended (`Runtime::drain_inputs`).
+    pub(super) static DRAIN_BUDGET: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
     /// The places the end of this thread's passes walked to find the
     /// connections whose deadlines it arms (`Runtime::settle_peer_deadlines`).
     pub(crate) static SETTLE_WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -5143,6 +5147,8 @@ impl Runtime<'_> {
             + usize::from(self.message_expiry_input.is_some())
             + self.deferred_retries)
             .min(self.limits.drain_steps);
+        #[cfg(test)]
+        let first_budget = step_budget;
         let mut steps_taken = 0usize;
         let mut outbox_len_at_dispatch = self.owner.outbox().len();
         let mut dispatch_blocked = false;
@@ -6189,20 +6195,18 @@ impl Runtime<'_> {
                 // lifecycle answer is applied: taken back in this pass,
                 // behind the lanes selected first, rather than at the next.
                 // An open is released at most once per answer applied (its
-                // park then sees this step); the step it takes counts
-                // against the bound of the drain, as at the top of a pass.
+                // park then sees this step). The step it takes is counted
+                // once, below, with the growth of the lane in this step,
+                // under the bound of the drain.
                 if applied && lifecycle_answered && !self.inputs.aside().is_empty() {
                     let free = self.owner.outbox().free_slots();
                     let releases = &self.releases;
                     let mut opens = Vec::new();
-                    let back = self.inputs.release_aside_opens(
+                    self.inputs.release_aside_opens(
                         |park| park_released(releases, free, park),
                         &mut opens,
                     );
                     self.put_back_opens(&mut opens);
-                    step_budget = step_budget
-                        .saturating_add(back)
-                        .min(self.limits.drain_steps);
                 }
                 // Only a transition the owner applied moves the Wills on.
                 if will_progress && applied && !absorbed {
@@ -6276,6 +6280,8 @@ impl Runtime<'_> {
             outbox_len_at_dispatch = self.owner.outbox().len();
             dispatch_blocked = false;
         }
+        #[cfg(test)]
+        DRAIN_BUDGET.with(|budget| budget.set((first_budget, step_budget)));
         if self.inputs.total() == 0 {
             self.inputs.clear();
         }
