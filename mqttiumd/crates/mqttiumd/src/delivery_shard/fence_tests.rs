@@ -2663,6 +2663,223 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
     socket.close();
 }
 
+/// The sessions waiting for a read credit stay bounded by the sessions of
+/// the shard: with every credit held by pages set aside, sessions attach,
+/// wait for a credit, detach and retire, one after the other; each leaves
+/// the waiters as it retires. A live waiter is offered its work again once
+/// credits return.
+#[test]
+fn a_retired_session_leaves_the_read_waiters() {
+    let mut limits = Limits::BOUNDED;
+    limits.in_flight = 2;
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+    } = harness_sized("retired-read-waiter", PayloadBytes::new(8), 16, limits);
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let a = SessionId::new(1);
+    let loads = attach_all(&mut worker, &commands, &requests, &socket, &[a]);
+    reply
+        .send(Response::Work {
+            effect: loads[&a],
+            session: a,
+            result: Ok(mqttiumd_store_api::WorkPage {
+                items: BoundedVec::with_capacity(0).unwrap(),
+                next: None,
+            }),
+        })
+        .unwrap();
+    worker.drain_store_replies().unwrap();
+    worker.drain_inputs().unwrap();
+
+    // A's delivery, claimed inline, fills the cache.
+    let source = LogicalOwnerId::new(0);
+    let claim = DelegatedClaim {
+        delivery: DeliveryId {
+            publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
+            index: 0,
+        },
+        target: a,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        generation: ConnectionGeneration::new(11),
+    };
+    worker.pending_inline.push_back(PendingInlineItem {
+        claim,
+        topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
+        payload: SharedBytes::copy_from(b"aaaaaaaa", 1024).unwrap(),
+        properties: None,
+    });
+    worker.drain_pending_inline().unwrap();
+
+    // Five sessions more, each with a page of one byte: the store answers
+    // every read the shard submits.
+    let others: Vec<SessionId> = (2..=6).map(SessionId::new).collect();
+    let mut loads = attach_all(&mut worker, &commands, &requests, &socket, &others);
+    let mut seq = 10;
+    let mut finish = None;
+    let mut claims = Vec::new();
+    let mut serve = |worker: &mut DeliveryShardWorker,
+                     loads: &mut std::collections::BTreeMap<SessionId, EffectId>,
+                     finish: &mut Option<(EffectId, OperationId)>,
+                     claims: &mut Vec<SessionId>| {
+        for (session, effect) in std::mem::take(loads) {
+            seq += 1;
+            reply
+                .send(Response::Work {
+                    effect,
+                    session,
+                    result: one_page(&work_item(incarnation, epoch, session, seq, b"x")),
+                })
+                .unwrap();
+        }
+        worker.drain_store_replies().unwrap();
+        worker.drain_inputs().unwrap();
+        worker.dispatch().unwrap();
+        for request in requests.try_iter() {
+            let Request::Effect(effect) = request else {
+                continue;
+            };
+            match effect.effect() {
+                Effect::LoadWork { session, .. } => {
+                    loads.insert(*session, effect.id());
+                }
+                Effect::Persist { command } => match command.recipe.get() {
+                    Recipe::FinishDelivery(f) if f.delivery == claim.delivery => {
+                        *finish = Some((effect.id(), command.recipe.operation()));
+                    }
+                    Recipe::ClaimDelivery(c) => claims.push(c.target),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    };
+    for _ in 0..16 {
+        serve(&mut worker, &mut loads, &mut finish, &mut claims);
+    }
+    assert!(
+        worker.pages_held > 0,
+        "set-up: no page was set aside for want of payload room"
+    );
+    assert!(
+        claims.is_empty(),
+        "set-up: a page applied with the cache full"
+    );
+
+    // Sessions come and go while no credit is free.
+    for n in 7..=14 {
+        let session = SessionId::new(n);
+        let generation = ConnectionGeneration::new(10 + n);
+        let reads = attach_all(&mut worker, &commands, &requests, &socket, &[session]);
+        assert!(reads.is_empty(), "set-up: a read with no credit free");
+        assert!(
+            worker.page_waiting.contains(&session),
+            "set-up: the session does not wait for a credit"
+        );
+        let completed = Arc::<AtomicBool>::default();
+        commands
+            .send(CoordToShard::Detach {
+                connection: ConnectionKey {
+                    session,
+                    generation,
+                },
+                dirty_seq: 2,
+                completed: Arc::clone(&completed),
+            })
+            .unwrap();
+        worker.drain_coord_messages().unwrap();
+        worker.drain_inputs().unwrap();
+        worker.dispatch().unwrap();
+        worker.drain_coord_messages().unwrap();
+        commands.send(CoordToShard::Retire { session }).unwrap();
+        worker.drain_coord_messages().unwrap();
+        assert!(
+            !worker.page_waiting.contains(&session) && !worker.page_waiters.contains(&session),
+            "the retired session {n} still waits for a credit: {:?}",
+            worker.page_waiters
+        );
+    }
+    // A live session waits.
+    let live = SessionId::new(15);
+    let reads = attach_all(&mut worker, &commands, &requests, &socket, &[live]);
+    assert!(reads.is_empty(), "set-up: a read with no credit free");
+    assert!(worker.page_waiting.contains(&live));
+
+    // A acknowledges its delivery.
+    let key = ConnectionKey {
+        session: a,
+        generation: ConnectionGeneration::new(11),
+    };
+    let target = worker
+        .owner
+        .puback_target(key, claim.packet_id)
+        .expect("A's delivery was emitted");
+    assert!(matches!(
+        worker.owner.step(
+            Input::ObservedPuback {
+                connection: key,
+                packet_id: claim.packet_id,
+                reason: 0,
+                target: Some(target)
+            },
+            TurnGrant {
+                work_limit: WorkUnits::new(1024)
+            }
+        ),
+        StepOutcome::Applied { .. }
+    ));
+    for _ in 0..16 {
+        serve(&mut worker, &mut loads, &mut finish, &mut claims);
+    }
+    assert!(
+        finish.is_some(),
+        "A's finish never reached the store: {} reads and {} pages set aside hold {} credits",
+        worker.work_reads.len(),
+        worker.pages_held,
+        limits.in_flight
+    );
+
+    // The finish commits: its room goes to the pages set aside, whose
+    // deliveries are claimed.
+    let (finish, operation) = finish.unwrap();
+    reply
+        .send(Response::Store {
+            effect: finish,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryFinished {
+                delivery: claim.delivery,
+                target: a,
+                packet_id: claim.packet_id,
+                claim: claim.claim_operation,
+            })),
+            targets: Vec::new(),
+        })
+        .unwrap();
+    let mut finish = None;
+    for _ in 0..16 {
+        serve(&mut worker, &mut loads, &mut finish, &mut claims);
+    }
+    for _ in 0..32 {
+        serve(&mut worker, &mut loads, &mut finish, &mut claims);
+    }
+    assert!(
+        !worker.page_waiting.contains(&live) && !worker.page_waiters.contains(&live),
+        "the live waiter was not offered its work once credits returned: {:?}",
+        worker.page_waiters
+    );
+    socket.close();
+}
+
 /// The MQTT frames `client` reads within `within`: first byte and body.
 fn frames_read(client: &mut TcpStream, within: Duration) -> Vec<(u8, Vec<u8>)> {
     use std::io::Read;
