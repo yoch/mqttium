@@ -31,6 +31,110 @@
       "config": "MParkedOpen-mut-one-sided-priority.cfg",
       "expect": "violation",
       "invariant": "EndsServedWithin"
+    },
+    {
+      "config": "MParkedOpen-rule-exclusive-behind-expiries.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ParkedOpenRoundsWithin",
+        "EndsServedWithin"
+      ]
+    },
+    {
+      "config": "MParkedOpen-rule-resume-steady-publications.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ParkedOpenRoundsWithin",
+        "EndsServedWithin"
+      ]
+    },
+    {
+      "config": "MParkedOpen-rule-resume-pending-will.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ParkedOpenRoundsWithin",
+        "EndsServedWithin"
+      ]
+    },
+    {
+      "config": "MParkedOpen-rule-resume-arrivals.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ParkedOpenRoundsWithin",
+        "EndsServedWithin"
+      ]
+    },
+    {
+      "config": "MParkedOpen-mut-no-drain-barrier.cfg",
+      "expect": "violation",
+      "invariant": "ParkedOpenRoundsWithin"
+    },
+    {
+      "config": "MParkedOpen-mut-no-release-in-drain.cfg",
+      "expect": "violation",
+      "invariant": "ParkedOpenRoundsWithin"
+    },
+    {
+      "config": "MParkedOpen-rule-two-waiters-older.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ParkedOpenRoundsWithin",
+        "EndsServedWithin"
+      ]
+    },
+    {
+      "config": "MParkedOpen-rule-two-waiters-younger.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ParkedOpenRoundsWithin",
+        "EndsServedWithin"
+      ]
+    },
+    {
+      "config": "MParkedOpen-rule-prerequisite-borrowed-stamp.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PrerequisiteServedWithin",
+        "EndsServedWithin"
+      ]
+    },
+    {
+      "config": "MParkedOpen-mut-prerequisite-own-stamp.cfg",
+      "expect": "violation",
+      "invariant": "PrerequisiteServedWithin"
+    },
+    {
+      "config": "MParkedOpen-rule-liveness.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EventualService"
+    },
+    {
+      "config": "MParkedOpen-rule-liveness-own-stamp.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EventualService"
+    },
+    {
+      "config": "MParkedOpen-mut-liveness-no-ends-turn.cfg",
+      "expect": "liveness",
+      "property": "EventualService"
+    },
+    {
+      "config": "MParkedOpen-mut-liveness-lane-order.cfg",
+      "expect": "liveness",
+      "property": "EventualService"
     }
   ]
 }
