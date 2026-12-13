@@ -4995,8 +4995,10 @@ impl Runtime<'_> {
     /// exchange awaiting it. The first established protocol error decides
     /// the close, as a loss; otherwise the first valid DISCONNECT decides
     /// it with its own facts. The read stops at a refused header, a second
-    /// CONNECT or an end. With neither, the caller's decision stands.
-    /// Nothing is closed here.
+    /// CONNECT or an end. With neither, the caller's decision stands. The
+    /// deciding packet is read by the ordinary path
+    /// (`Runtime::read_deciding_packet`): its refusal is written while the
+    /// output still writes (a half-close).
     fn take_up_decoded_prefix(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
         let Some(peer) = self.peers.get_mut(&generation) else {
             return Ok(());
@@ -5009,15 +5011,11 @@ impl Runtime<'_> {
         if peer.version.is_none() {
             return Ok(());
         }
-        let mut prefix: Vec<(u8, net::FrameBytes)> = Vec::new();
+        let mut prefix: Vec<(u8, net::FrameBytes, net::FrameObservation)> = Vec::new();
         if let Some(cold) = peer.cold.as_deref() {
-            prefix.extend(
-                cold.behind
-                    .iter()
-                    .map(|(first, body, _)| (*first, body.clone())),
-            );
-            if let Some((first, body, _)) = &cold.held_packet {
-                prefix.push((*first, body.clone()));
+            prefix.extend(cold.behind.iter().cloned());
+            if let Some(packet) = &cold.held_packet {
+                prefix.push(packet.clone());
             }
         }
         if peer.io.has_pending_incoming() {
@@ -5025,7 +5023,11 @@ impl Runtime<'_> {
             let _ = peer.io.drain_incoming(&mut lane, net::INPUT_SLOTS + 1);
             for incoming in lane {
                 match incoming {
-                    net::Incoming::Packet { first, body, .. } => prefix.push((first, body)),
+                    net::Incoming::Packet {
+                        first,
+                        body,
+                        observed,
+                    } => prefix.push((first, body, observed)),
                     net::Incoming::Authenticated { .. } => {}
                     _ => break,
                 }
@@ -5036,12 +5038,18 @@ impl Runtime<'_> {
         }
         let decision = self.judge_prefix(
             generation,
-            prefix.iter().map(|(first, body)| (*first, &body[..])),
+            prefix.iter().map(|(first, body, _)| (*first, &body[..])),
         );
-        match decision {
-            None => Ok(()),
-            Some((_, decision)) => self.latch_prefix_decision(generation, decision),
+        let Some((at, decision)) = decision else {
+            return Ok(());
+        };
+        // Its ordinary reading, with its refusal while the output writes (a
+        // half-close); its decision latched should that reading not decide.
+        let packet = prefix.swap_remove(at);
+        if !self.read_deciding_packet(generation, packet, decision)? {
+            self.latch_prefix_decision(generation, decision)?;
         }
+        Ok(())
     }
 
     /// The occurrences of `generation`'s receive window whose terminal
@@ -5233,22 +5241,36 @@ impl Runtime<'_> {
         else {
             return Ok(());
         };
-        if matches!(decision, PrefixDecision::Refused("receive_maximum")) {
-            return self.refuse_receive_maximum(generation);
-        }
-        self.packet_at(generation, first, body, observed)?;
         // The ordinary reading of the packet ends the connection; should it
         // not, its decision does.
-        if self
-            .peers
-            .get(&generation)
-            .is_some_and(|peer| peer.closing().is_none() && peer.retire_code().is_none())
-        {
+        if !self.read_deciding_packet(generation, (first, body, observed), decision)? {
             self.latch_prefix_decision(generation, decision)?;
             self.drain_inputs()?;
             return self.close(generation, decision.code());
         }
         Ok(())
+    }
+
+    /// The packet that decides a prefix (`Runtime::judge_prefix`), read by
+    /// the ordinary path, with its ordinary refusal and closing flush: a
+    /// publication over what the window can become is refused as
+    /// `Runtime::packet_at` refuses one (`Runtime::refuse_receive_maximum`).
+    /// Whether the connection's close is decided after it.
+    fn read_deciding_packet(
+        &mut self,
+        generation: ConnectionGeneration,
+        (first, body, observed): (u8, net::FrameBytes, net::FrameObservation),
+        decision: PrefixDecision,
+    ) -> Result<bool, Failure> {
+        if matches!(decision, PrefixDecision::Refused("receive_maximum")) {
+            self.refuse_receive_maximum(generation)?;
+        } else {
+            self.packet_at(generation, first, body, observed)?;
+        }
+        Ok(self
+            .peers
+            .get(&generation)
+            .is_none_or(|peer| peer.closing().is_some() || peer.retire_code().is_some()))
     }
 
     /// A publication beyond the MQTT 5 Receive Maximum ends the connection:
