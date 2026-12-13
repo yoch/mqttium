@@ -1,6 +1,6 @@
 # 0069 — Concurrent distinct-client session open batching
 
-Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
+Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities; amended on 13 December 2026, by the project owner, by the guarantees for opens set aside in section 3). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
 
 ## Context
 
@@ -160,6 +160,112 @@ opening throughput was capped at one client per `fsync` round-trip.
      of an open whose transport closed joins without admission: the open
      counts as an operation that may leave a fenced end from its admission.
 
+   - **Opens set aside, and the ends: what is guaranteed (amendment of
+     13 December 2026, signed by the project owner).** An open the broker
+     cannot admit at once because session operations already under way
+     leave it no room (a Clean Start, a resumption, a new session) is set
+     aside. While the store answers, no subscription change is under way,
+     the client's own session has no Will awaiting publication, and the
+     capacity it needs is available:
+     1. An open set aside is admitted once the group of session operations
+        under way when it was set aside has completed, and at most one
+        further group owed to ends of sessions that were already waiting.
+        (Tests `an_exclusive_open_waits_parked_for_one_drain_during_an_expiry_wave`,
+        `a_resume_waits_parked_a_bounded_time_while_publications_are_deferred`,
+        `a_resume_waits_parked_a_bounded_time_while_a_will_is_pending`,
+        `a_parked_resume_goes_ahead_of_the_opens_that_arrived_after_it`,
+        `a_resume_behind_a_never_to_never_detachment_parks_for_one_group`,
+        in `mqttiumd/src/runtime_tests/parked_open_fairness.rs`; model
+        configurations `rule-exclusive-behind-expiries`,
+        `rule-resume-steady-publications`, `rule-resume-pending-will`,
+        `rule-resume-arrivals`, `rule-two-waiters-older`,
+        `rule-two-waiters-younger`.)
+     2. Opens set aside are admitted in the order their CONNECTs arrived,
+        and a later CONNECT with the same Client Identifier never starts
+        before an earlier one. (Lane test
+        `parked_opens_go_back_to_the_front_in_the_order_of_their_connects`;
+        test `a_younger_connect_of_the_same_client_waits_behind_a_parked_open`.)
+     3. If the client's connection closes while its open is set aside,
+        that open is dropped at once and holds back no other client.
+        (Test `a_parked_open_leaves_at_once_when_its_connection_closes`;
+        lane tests `a_closed_connections_open_is_forgotten_at_once`,
+        `a_stale_or_pushed_front_input_hides_no_released_open`.)
+     4. A disconnection's end or a Will's end queued during a wave of
+        session expiries waits behind at most one expiry, not behind the
+        wave. (Test `a_close_queued_after_an_expiry_wave_does_not_wait_for_the_wave`.)
+     5. Expiries are never held back without end: not by a stream of
+        disconnections (test
+        `an_older_expiry_is_not_overtaken_by_a_stream_of_younger_closes`),
+        not by a stream of opens set aside (tests
+        `expiries_are_served_while_exclusive_opens_keep_arriving`,
+        `the_ends_turn_survives_the_last_parked_open`,
+        `an_owed_ends_turn_gives_the_ends_a_full_cohort`; model
+        configurations `rule-liveness`, and `mut-liveness-no-ends-turn`
+        without the rule), and they are taken in the order they fell due
+        (test `refused_ends_keep_their_arrival_order`).
+     6. Not promised: no number of groups and no time is guaranteed while
+        the store does not answer or answers with failures, while what an
+        open waits for (its own session's previous operation, room for a
+        new session) is unavailable, while a subscription change is under
+        way, or while the client's own session has a Will awaiting
+        publication.
+
+   - **Opens set aside: how it is done** (not part of the signed text).
+     - *Where the waits occur.* A successor of its own session's finite
+       detachment or end is held before the core (`Runtime::takeover_blocked_by`,
+       its Will check not sent) until that operation is in the lifecycle
+       order, and is never stepped before it. An open refused for capacity
+       waits among the parked opens of the ordinary lane, never as a
+       pending CONNECT.
+     - *The queue.* A refused open parks by the number of its CONNECT (its
+       session request, the earliest of its Client Identifier). After each
+       lifecycle answer, in the same drain, the parked opens whose release
+       came and that are eligible (no live flight or fenced end of their
+       client or session, no close or detachment of their session queued)
+       go to the front of the ordinary inputs, oldest first; an ineligible
+       one stays parked and holds no place. A closed connection's parked
+       or released open leaves the lane at once.
+     - *Priority.* After the lifecycle answers, the deferred route retries
+       and a Will read asked for a waiting CONNECT, the oldest released
+       open is offered before closes, expiries and fresh opens, unless it
+       needs an empty lifecycle (an exclusive open, or a fresh one at
+       session capacity) while the lifecycle is live, or an ends turn is
+       owed.
+     - *The drain and the hold.* While the oldest eligible parked or
+       released open needs an empty lifecycle and no ends turn is owed,
+       nothing joins a live lifecycle (`Owner::set_parked_barrier`); while
+       one is owed, no open joins it (`Owner::set_opens_held`), so that
+       the places kept for opens are not used past that waiter. Both are
+       set again at each change of what they depend on (a park, a release,
+       a close, a queued close, a lifecycle step or answer, a lifecycle
+       deadline, a retired session, a blocked open taken back, the end of
+       a pass); in test builds an oracle recomputes them after every step.
+       The walk stops at the first eligible open: the sessions with a
+       queued end are counted, so that no walk of the closing lane is
+       needed.
+     - *The ends turn.* A parked open admitted while an end waits owes the
+       ends the next cohort; the turn is kept until ends have been admitted
+       in a pass under it, the cohort up to the places the lifecycle gives
+       them, and is owed again if a parked open is admitted after them
+       while ends still wait; it lapses as soon as no end waits. An end is
+       an expiry, or a close, Will end or detachment of a session; a
+       transport's close with no store operation is none. An end whose
+       session has a live flight counts as waiting, which keeps a turn
+       owed for at most one group. The size of the owed cohort (up to 12,
+       or 1 under a drain barrier) is that of the places, not counted
+       apart.
+     - *Closes and expiries.* While both wait, the two lanes are offered
+       alternately, one bit choosing which goes first; each keeps its
+       order of arrival, an end refused in a pass keeping its place for the
+       next pass. A queued close or detachment that a waiting CONNECT
+       depends on borrows that CONNECT's number among the closes, moved
+       once ahead of the closes stamped after it; the number goes with the
+       CONNECT.
+     - *Deferred route admissions.* A PUBLISH, SUBSCRIBE or UNSUBSCRIBE
+       deferred by a live lifecycle is retried when the lifecycle can be
+       empty, not after every lifecycle answer: the answers, then the
+       release and the deferred retries.
+
 ## Verification
 
 - Formal model: [`../../models/session-open-batch/MSessionOpenBatch.tla`](../../models/session-open-batch/MSessionOpenBatch.tla)
@@ -179,6 +285,12 @@ opening throughput was capped at one client per `fsync` round-trip.
   implements it. Runtime replay of the Will case:
   `a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends`
   in `mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
+- Formal model of the opens set aside: [`../../models/lifecycle-batch/MParkedOpen.tla`](../../models/lifecycle-batch/MParkedOpen.tla)
+  (status specification): the rounds before the guarantees as
+  counterexamples, the guarantees bounded and live; the model's README
+  maps each configuration to the text. Runtime tests in
+  `mqttiumd/src/runtime_tests/parked_open_fairness.rs` and
+  `mqttiumd/src/runtime/lane.rs`.
 - Deterministic core replay test:
   `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives`
   in `mqttiumd-core/src/owner/sessions.rs`.
