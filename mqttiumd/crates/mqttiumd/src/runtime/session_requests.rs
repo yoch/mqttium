@@ -44,6 +44,11 @@ impl SessionRequests {
         self.by_sequence.is_empty()
     }
 
+    /// The requests with their sequence, in the order of their CONNECTs.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&u64, &PendingSession)> {
+        self.by_sequence.iter()
+    }
+
     pub(super) fn values(&self) -> impl Iterator<Item = &PendingSession> {
         self.by_sequence.values()
     }
