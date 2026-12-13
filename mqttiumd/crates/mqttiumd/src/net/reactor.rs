@@ -2074,6 +2074,17 @@ impl InlinePool {
 }
 
 #[cfg(test)]
+impl InlinePool {
+    /// Ties `wake` to this owner's loop and marks the calling thread its
+    /// owner, as `install_inline` does for the coordinator's signal.
+    pub(crate) fn tie_wake_for_test(&self, wake: &Wake) {
+        let shared = self.0.threads[0].0.clone();
+        wake.set_alert(Arc::new(move || shared.alert()));
+        crate::wake::mark_owner();
+    }
+}
+
+#[cfg(test)]
 impl Drop for InlinePool {
     fn drop(&mut self) {
         if let Some(owned) = OWNED.with(|owned| owned.borrow_mut().take()) {
