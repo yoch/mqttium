@@ -303,15 +303,15 @@ fn resume_among_arriving_opens(k: usize, rate: usize) -> usize {
     counted
 }
 
-/// Property: an open parked behind its own detachment is released, in
-/// the drain that applies the answer it waited for, to the back of the
-/// ordinary inputs, behind the opens that arrived meanwhile: with one
-/// group's width (16) of new opens arriving before each group, it waits
-/// one group per pass in which a full width arrives, `K / 16`, growing
-/// with K; fewer arrivals leave it a place at once. With 32 per pass the
-/// opens refused beside it wait aside with it and go back with it.
+/// Property: an open parked behind its own detachment is released in the
+/// drain that applies the answer it waited for, and goes back by the
+/// arrival of its CONNECT, ahead of the opens that arrived after it: it
+/// takes the first place the detachment's commit leaves, whatever the
+/// number of new CONNECTs arriving before each group (16 or 32) and in
+/// all (K). Before, released to the back, it waited one group per pass in
+/// which a full width of newcomers arrived.
 #[test]
-fn a_reconnect_parked_behind_its_detachment_waits_while_new_opens_fill_each_group() {
+fn a_reconnect_parked_behind_its_detachment_goes_ahead_of_the_opens_that_arrived_after_it() {
     let width = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
     let counts: Vec<usize> = K
         .iter()
@@ -321,6 +321,6 @@ fn a_reconnect_parked_behind_its_detachment_waits_while_new_opens_fill_each_grou
         .iter()
         .map(|&k| resume_among_arriving_opens(k, 2 * width))
         .collect();
-    assert_eq!(counts, [0, 0, 1, 4], "16 per pass, K in {K:?}");
-    assert_eq!(doubled, [0, 0, 1, 2], "32 per pass, K in {K:?}");
+    assert_eq!(counts, [0, 0, 0, 0], "16 per pass, K in {K:?}");
+    assert_eq!(doubled, [0, 0, 0, 0], "32 per pass, K in {K:?}");
 }
