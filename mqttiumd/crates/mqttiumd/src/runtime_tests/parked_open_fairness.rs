@@ -471,17 +471,13 @@ fn resume_under_the_route_barrier(k: usize, steady: bool) -> Waited {
 /// packets keep meeting a live lifecycle or one did: released to the
 /// front of the ordinary inputs and offered, once the lifecycle is empty,
 /// before the expiries (record 0069, parked opens). Refused against the
-/// wave's first group (the same for every K), it waits for that group,
-/// the residual drain, and for one more group when part of that group's
-/// answers is left for the next drain: each answer applied grants the
-/// deferred PUBLISH a retry, selected ahead of the next answer, and the
-/// retries spend the steps the drain counted for the answers, so that
-/// the lifecycle does not empty in that drain and the PUBLISH stays
-/// deferred (K = 4 and 16 here; with K = 1 the group is one answer, with
-/// K = 64 the PUBLISH is admitted beside the expiries left). In the
-/// record's units: 0 rounds, a residual drain of one or two groups.
-/// Before the queue of parked opens it waited behind each new PUBLISH,
-/// for nearly the whole wave.
+/// wave's first group (the same for every K), it waits for that group
+/// and no more: in the record's units, 0 rounds, 1 residual drain. While
+/// each lifecycle answer granted the deferred PUBLISH a retry, refused
+/// again and spending a step the drain counted for the answers, part of
+/// that group's answers was left for the next drain and it waited one
+/// group more (1, 2, 2, 1). Before the queue of parked opens it waited
+/// behind each new PUBLISH, for nearly the whole wave.
 #[test]
 fn a_resume_waits_parked_a_bounded_time_while_publications_are_deferred() {
     let steady: Vec<Waited> = K
@@ -497,10 +493,10 @@ fn a_resume_waits_parked_a_bounded_time_while_publications_are_deferred() {
     let groups = |found: &[Waited]| found.iter().map(|w| w.groups).collect::<Vec<_>>();
     assert_eq!(
         groups(&steady),
-        [1, 2, 2, 1],
+        [1, 1, 1, 1],
         "steady publisher, K in {K:?}"
     );
-    assert_eq!(groups(&once), [1, 2, 2, 1], "one PUBLISH, K in {K:?}");
+    assert_eq!(groups(&once), [1, 1, 1, 1], "one PUBLISH, K in {K:?}");
     for found in steady.iter().chain(&once) {
         assert!(waited_parked(found), "where it waited: {found:?}");
     }
@@ -892,5 +888,67 @@ fn expiries_are_served_while_exclusive_opens_keep_arriving() {
             expiries_live(runtime)
         );
         assert_eq!(groups, 1, "expiries served within {groups} groups");
+    });
+}
+
+/// Property: a deferred PUBLISH, whose admission needs an empty
+/// lifecycle, is retried when the lifecycle can be empty, not after every
+/// lifecycle answer while other flights of the group are still live: such
+/// a retry is refused again and spends a step of the drain. Counted in
+/// the set-up of the route barrier, K = 16, while the resume waits.
+#[test]
+fn a_deferred_publication_is_not_retried_while_the_lifecycle_stays_live() {
+    DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
+    let found = resume_under_the_route_barrier(16, false);
+    let refused = DEFERRED_RETRIES_REFUSED.with(std::cell::Cell::get);
+    assert_eq!(refused, 0, "retries refused again: {found:?}");
+}
+
+/// Property: a PUBLISH deferred behind a live lifecycle is admitted no
+/// later than before its retries waited for an empty lifecycle: in the
+/// drain that applies the answer emptying it or the next, by the
+/// writer's timing (the next, measured before the change), no group
+/// committing in between, and never refused again meanwhile. One due expiry is live
+/// when it is deferred.
+#[test]
+fn a_deferred_publication_is_admitted_as_soon_as_before_once_the_lifecycle_empties() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (publisher, mut publishing) = peer(runtime);
+        runtime
+            .connect(publisher, quiet_connect(b"publisher"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut publishing).0, 0x20);
+        detached_expiring(runtime, 1);
+        queue_expiries(runtime, &clock, 1);
+        runtime.hold_effects = true;
+        runtime.drain_inputs().unwrap();
+        assert_eq!(runtime.owner.lifecycle_count(), 1);
+        runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
+        runtime.drain_inputs().unwrap();
+        assert_eq!(
+            runtime.deferred_inputs.len(),
+            1,
+            "the PUBLISH was not deferred"
+        );
+        runtime.hold_effects = false;
+        DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
+        assert!(group(runtime), "the expiry was not committed");
+        assert_eq!(runtime.owner.lifecycle_count(), 0);
+        // The drains after the one that emptied the lifecycle before the
+        // PUBLISH is admitted.
+        let mut drains = 0;
+        while !runtime.deferred_inputs.is_empty() {
+            drains += 1;
+            assert!(drains < 100, "the PUBLISH was never admitted");
+            group(runtime);
+        }
+        assert!(
+            drains <= 1,
+            "{drains} drains after the one that emptied the lifecycle"
+        );
+        assert_eq!(DEFERRED_RETRIES_REFUSED.with(std::cell::Cell::get), 0);
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
     });
 }
