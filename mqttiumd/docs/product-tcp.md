@@ -53,8 +53,8 @@ artifact's BUILD.json and extraction receipt identify its actual platform.
 all descendants. Empty levels are significant. Leading wildcards exclude `$`
 topics; explicit `$SYS/#` is allowed but creates no metrics service. Matching
 preserves UTF-8 bytes and case. A session with several eligible matching
-filters gets one delivery at their maximum granted QoS, capped by published
-QoS and outgoing QoS 1. No Local is applied separately to each contribution.
+filters gets one delivery at their maximum granted QoS, capped by the published
+QoS. No Local is applied separately to each contribution.
 UNSUBSCRIBE removes a literal stored filter only. The destination set is frozen
 at admission; later replacement or removal never reroutes an old obligation.
 
@@ -208,6 +208,31 @@ malformed encodings remain protocol/malformed errors. Finite overrides are
 supported; they do not reset a deadline when a command result is delayed. DISCONNECT has no MQTT ACK:
 local client completion alone does not establish durable termination.
 
+The end of a client's input (a FIN, its close_notify, a packet cut short)
+does not end the transport
+([record 0076](decisions/0076-half-closed-transport.md)). The broker stops
+reading, applies the packets decoded before the end, and closes once every
+frame admitted to the connection before that decision is written, at once
+when nothing is owed. A reply queued meanwhile, a DISCONNECT that answers a
+refusal for instance, reaches the client before the end of the stream. The
+flush is bounded by the 2-second closing fallback, and a frame the client
+does not read fails sooner at the 250 ms write budget. On TLS the close
+sends close_notify when the session is healthy and no frame is left
+partly or never written; otherwise the client reads a truncated stream.
+
+A close's facts (its code, its instant and session clock, and for a
+DISCONNECT its expiry and Will decision) are fixed by the first decision to
+close, and neither the flush nor a write that fails during it changes them:
+`connection_closed` records that code, and a finite session expiry runs
+from that clock. When the end of the input or a transport failure comes
+while packets wait behind a publication held for capacity, those packets
+are read once, in order, and none is admitted: the first protocol error
+among them decides the close as a loss; otherwise the first valid
+DISCONNECT decides it, with its own expiry and Will decision. A held
+PUBLISH, SUBSCRIBE or UNSUBSCRIBE is then neither admitted nor
+acknowledged; a client that did not receive its acknowledgement sends the
+request again when it resumes.
+
 The broker closes the transport before it commits the end of the session
 ([ADR 0059](decisions/0059-disconnect-durability-boundary.md)). The end of
 the client's stream, or close_notify, is therefore not an acknowledgement.
@@ -269,8 +294,19 @@ reason 0xA1, as the CONNACK announces.
 
 Information the protocol gives a server nothing to do with is validated and left unused: a User Property on CONNECT,
 SUBSCRIBE, UNSUBSCRIBE, an acknowledgement or DISCONNECT, the Reason String of an acknowledgement or of a DISCONNECT, and
-Request Response Information (no Response Information is returned). A publication or a Will that carries a User Property is
-still refused: the broker would have to forward it and does not store it.
+Request Response Information (no Response Information is returned).
+
+An MQTT 5 publication carries its application properties end to end
+([record 0053](decisions/0053-publish-properties.md)): Payload Format
+Indicator, Content Type, Response Topic, Correlation Data and its User
+Properties, in their order. They are stored with the publication, sent
+unaltered to MQTT 5 subscribers, live and in retained replay, and left out
+of the PUBLISH an MQTT 3.1.1 subscriber receives. A publication may carry up
+to 64 User Properties and 16,384 bytes of these properties in all; one more
+property, or one byte more, is refused with 0x95. A Payload Format
+Indicator of 1 over a payload that is not UTF-8 is refused with 0x99. A
+Will that carries any property other than a zero Will Delay Interval, a
+User Property included, is refused at CONNECT.
 Malformed options are distinguished from well-formed unsupported options.
 
 Necessary CONNECT properties are validated. Peer Maximum Packet Size constrains
@@ -361,8 +397,10 @@ both limits.
 Timers, ordinary inputs and the effect box are multiplied for every further
 sixteen connections of the limit; the effect box stops at 4,096 and the commands in flight at 512. A full input queue slows its peer through
 TCP and closes nothing; the store worker commits the commands waiting in
-its queue as one transaction (record 0045). Maintenance and the single lifecycle flight share reserved four-slot
-writer request/reply lanes. Maintenance has four owner control inputs; closure
+its queue as one transaction (record 0045). Maintenance and up to sixteen
+session lifecycle operations in flight share the writer's reserved control
+lanes of 32 places; consecutive lifecycle commands are committed as one
+transaction (record 0069). Maintenance has four owner control inputs; closure
 has a separate bounded two-facts-per-transport lane. Known terminal operation
 timers are removed only after their corresponding owner transition applies.
 
@@ -382,7 +420,7 @@ reference, although immutable payload bytes are shared, against a limit of
 64 MiB. A new fanout that does not fit is dropped as a batch with
 `capacity_exceeded`. The frozen profile had 128 entries and 4 MiB for each. The durable
 account has 256 MiB payload, 65,536 references and 32,768 exchange slots shared by
-incoming QoS 2 and claimed outgoing QoS 1. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
+incoming QoS 2 and claimed outgoing QoS 1 and 2. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The
 eight announced by the broker is the incoming limit. QoS 0 uses no such slot.
 
@@ -414,9 +452,12 @@ reconcile knowledge but do not authorize output on a retired connection.
 
 ## Filters, ordering and initially QoS 0
 
-SUBSCRIBE grants the requested QoS 0, 1 or 2 to an eligible filter.
-Unsupported shared/wildcard filters are refused per filter, with results in
-request order. The durable SessionId/revision owns the subscription. Replacement
+SUBSCRIBE grants the requested QoS 0, 1 or 2 to an eligible filter, with
+results in request order. A `$share/` filter from an MQTT 5 client is
+answered DISCONNECT 0x9E (Shared Subscriptions not supported, as the CONNACK
+announces) and the connection is closed. In MQTT 3.1.1 such a filter is an
+ordinary Topic Filter, which the broker refuses to hold: return code 0x80
+for that filter, its neighbours served and the connection kept. The durable SessionId/revision owns the subscription. Replacement
 of the same session/filter, including 0→1 and 1→0, is atomic without duplicate
 or remove/add gap. An unknown mutation retains its OperationId and authorizes
 no positive SUBACK.
@@ -437,9 +478,10 @@ projection, captures destination generations and shares immutable bytes.
 
 Absent subscribers get no retained volatile work. A later connection or restart
 cannot replay it. The owner records `qos0_dropped` with origin, target when
-applicable, and one of `no_subscribers`, `destination_absent`,
-`capacity_exceeded`, `packet_too_large`, `connection_closed`, `output_saturated`
-or `write_failed`. An unavailable fanout budget drops the new batch; a closed,
+applicable, and one of `message_expired`, `temporal_uncertain`,
+`no_subscribers`, `destination_absent`, `capacity_exceeded`,
+`packet_too_large`, `connection_closed`, `output_saturated` or
+`write_failed`. An unavailable fanout budget drops the new batch; a closed,
 absent, slow/saturated or undersized destination can lose its own delivery while
 independent destinations and controls progress. A local or ambiguous write
 outcome never grants a new attempt on another connection.
@@ -584,12 +626,13 @@ their bytes and meanings; kind 3 remains implicit QoS 1 rather than silently
 being reinterpreted. [ADR 0026](decisions/0026-qos0-volatile-and-consumed.md)
 specifies the layouts and separate volatile/consumed cycles.
 
-SQLite schema **6** stores compact receipt guards, retention/attachment, durable
-detachment/deadline and one temporal anchor. Schemas 1/2/3/4/5 and other
-incompatible versions are refused with typed InvalidData before write-affecting
-pragmas. There is no implicit migration, checkpoint, reset or empty replacement.
-Current schema 14 loopback and schema 15 mTLS files are supported; older-format files remain
-historical inputs until a separate migration is supplied. Invalid/over-budget current files also refuse
+The SQLite schema, 14 for the loopback profile and 15 for the mTLS profile,
+stores among the rest compact receipt guards, retention/attachment, durable
+detachment/deadline and one temporal anchor. A file of any other schema
+version, older or newer, is refused with a typed schema-version error before
+write-affecting pragmas. There is no implicit migration, checkpoint, reset or
+empty replacement; older-format files remain historical inputs until a
+separate migration is supplied. Invalid/over-budget current files also refuse
 readiness without resetting partial recovery.
 
 Publication metadata is collected after its final marker/obligation reference;
@@ -598,7 +641,7 @@ removes the cumulative receipt ceiling described below. Outgoing QoS 1 numbers
 are recycled after known durable Finish application; session capacity, active
 claims, checked causal identities and storage budgets remain finite.
 
-SIGINT/SIGTERM closes sockets and drains accepted writer work before releasing
+SIGINT, SIGTERM and SIGHUP close sockets and drain accepted writer work before releasing
 the writer. Accepted commands are not called certainly rejected. Shutdown has
 a finite deadline; a stuck storage operation reports incomplete shutdown with
 unknown outcome. SIGKILL has no graceful drain and depends on SQLite recovery.
@@ -667,6 +710,10 @@ files, each at the `ops` level and once per occurrence
 | `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint image was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until the image is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one image write (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
 | `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; or a promotion or directory sync that failed): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
 | `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop) |
+
+The checkpoint of a clean stop that fails is reported as
+`log_checkpoint_failed` with its `cause` and `forced: true`, and the stop
+reports the failure.
 | `log_store_leftovers` | `images: <count>`, `cleanup: operator` | at start, files `<db>.snapshot.<pid>.<seq>.tmp` beside the database look like checkpoint images an earlier binary left after a crash. They are kept, as is any `-journal` beside them, since a backup can look the same: remove them yourself once you know they are not yours |
 
 A `log` store keeps its temporary files in a directory beside the
@@ -852,7 +899,7 @@ with its `cause` (`timer_unavailable`, `arm_failed`, `timer_ended`,
 `not_armed`), then `left` when a timer is armed again or nothing is owed. Each
 detached session with a finite deadline has one entry in the session expiry
 timer map, bounded by the 4,096 live sessions. Each reactor turn queues at
-most four due sessions and marks them queued to avoid duplicate expiry
+most sixteen due sessions, as many as the lifecycle has places (record 0069), and marks them queued to avoid duplicate expiry
 inputs. The separate message expiry scan is described below.
 Unknown lifecycle commands retain their OperationId. A session end (Detach,
 Expire, Close, the Will end) whose resolution fences it never executed and is
@@ -990,7 +1037,9 @@ OpenWillAt installs the exact attachment's immutable Will before known Open
 allows CONNACK. Normal DISCONNECT0 cancels it durably; DISCONNECT4 and every other reason
 code a client may send request it.
 EOF/RST, transport error, Keep Alive expiry and a protocol close after accepted
-Open make it Pending. Takeover closes the old transport and admits its zero-delay
+Open make it Pending, unless a normal DISCONNECT the transport decoded before
+the end or the failure decides the close first (see the end of a client's
+stream above). Takeover closes the old transport and admits its zero-delay
 Will before opening the replacement, including Clean Start0. Peer.session and
 the original opening OperationId guard delayed closure; ClientID is not an
 attachment identity. A rejected CONNECT installs nothing. A committed Open may
