@@ -6999,20 +6999,11 @@ impl Runtime<'_> {
                         self.sink_suback_ready.extend(suback);
                         self.sink_work_targets.extend(targets);
                     }
-                    if !self.sink_attach_ready.is_empty() || !self.sink_suback_ready.is_empty() {
+                    if !self.sink_attach_ready.is_empty()
+                        || !self.sink_suback_ready.is_empty()
+                        || !self.sink_work_targets.is_empty()
+                    {
                         self.inline_shard_ready()?;
-                    }
-                    if !self.sink_work_targets.is_empty() {
-                        let mut targets = std::mem::take(&mut self.sink_work_targets);
-                        let mut res = Ok(());
-                        for target in targets.drain(..) {
-                            if let Err(e) = self.notify_work(target) {
-                                res = Err(e);
-                                break;
-                            }
-                        }
-                        self.sink_work_targets = targets;
-                        res?;
                     }
                     if inline_accepted != 0 {
                         self.progress = self.progress.wrapping_add(1);
@@ -7169,20 +7160,27 @@ impl Runtime<'_> {
         self.emit_session_cardinality()?;
         Ok(())
     }
-    /// The shard readiness an inline dispatch left: attached connections
-    /// and SUBACKs that notify their work (cold: no shards).
+    /// The notifications an inline dispatch left: attached connections,
+    /// SUBACKs and targets that notify their work (cold: no shards for the
+    /// first two).
     #[cold]
     #[inline(never)]
     fn inline_shard_ready(&mut self) -> Result<(), Failure> {
-        if !self.sink_attach_ready.is_empty() {
-            let mut ready = std::mem::take(&mut self.sink_attach_ready);
+        // All three are taken out of the sink's vectors first: a close in
+        // `attach_ready_shards` may drain the inputs again, and an inline
+        // step nested there must find the vectors empty.
+        let mut ready = std::mem::take(&mut self.sink_attach_ready);
+        let mut suback = std::mem::take(&mut self.sink_suback_ready);
+        let mut targets = std::mem::take(&mut self.sink_work_targets);
+        if !ready.is_empty() {
             let res = self.attach_ready_shards(&ready);
             ready.clear();
-            self.sink_attach_ready = ready;
+            if self.sink_attach_ready.is_empty() {
+                self.sink_attach_ready = ready;
+            }
             res?;
         }
-        if !self.sink_suback_ready.is_empty() {
-            let mut suback = std::mem::take(&mut self.sink_suback_ready);
+        if !suback.is_empty() {
             let mut res = Ok(());
             for session in suback.drain(..) {
                 if self.pending_suback_notify.remove(&session)
@@ -7192,7 +7190,22 @@ impl Runtime<'_> {
                     break;
                 }
             }
-            self.sink_suback_ready = suback;
+            if self.sink_suback_ready.is_empty() {
+                self.sink_suback_ready = suback;
+            }
+            res?;
+        }
+        if !targets.is_empty() {
+            let mut res = Ok(());
+            for target in targets.drain(..) {
+                if let Err(e) = self.notify_work(target) {
+                    res = Err(e);
+                    break;
+                }
+            }
+            if self.sink_work_targets.is_empty() {
+                self.sink_work_targets = targets;
+            }
             res?;
         }
         Ok(())
