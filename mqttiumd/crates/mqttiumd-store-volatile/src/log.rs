@@ -1318,6 +1318,15 @@ pub struct LogStore {
     /// ([`LogStore::take_checkpoint_stall_notice`]): an episode that ended
     /// before the report was read is still reported.
     image_stalls_unreported: u32,
+    /// A checkpoint attempt failed and none has completed since: the image
+    /// is not merely late, and refusals at the cap are not temporary.
+    image_failed: bool,
+    /// The cause of the first failure of the current run of failures, not
+    /// yet reported ([`LogStore::take_checkpoint_failure_notice`]).
+    failure_notice: Option<&'static str>,
+    /// The last frame refused at the cap was refused for an image write
+    /// in progress, with no failed attempt behind it: temporary.
+    cap_temporary: bool,
     /// What looks like checkpoint images an earlier binary left beside the
     /// database, found at the open and kept (`images_left_beside`).
     left_beside: Vec<PathBuf>,
@@ -1480,6 +1489,9 @@ impl LogStore {
                     stall_reported: false,
                     image_stall: false,
                     image_stalls_unreported: 0,
+                    image_failed: false,
+                    failure_notice: None,
+                    cap_temporary: false,
                     left_beside,
                     left_beside_reported: false,
                     points,
@@ -1683,6 +1695,9 @@ impl LogStore {
             stall_reported: false,
             image_stall: false,
             image_stalls_unreported: 0,
+            image_failed: false,
+            failure_notice: None,
+            cap_temporary: false,
             left_beside,
             left_beside_reported: false,
             points,
@@ -1757,6 +1772,14 @@ impl LogStore {
     #[must_use]
     pub fn refused_at_cap(&self) -> bool {
         self.cap_refused
+    }
+
+    /// The cause of a run of failed checkpoint attempts (the image, its
+    /// installation or its worker failed), once, the first time it is
+    /// asked after the run started: an operator is needed (no space, an
+    /// error of the medium). Attempts go on once a second meanwhile.
+    pub fn take_checkpoint_failure_notice(&mut self) -> Option<&'static str> {
+        self.failure_notice.take()
     }
 
     /// Whether the worker of the checkpoint image is running and has not
@@ -2264,7 +2287,7 @@ impl LogStore {
                                 state,
                                 retry_at: self.retry_at(rotation.sealed_len, total),
                             };
-                            self.checkpoint_failed();
+                            self.checkpoint_failed(&error);
                             return Err(error);
                         }
                     }
@@ -2318,7 +2341,7 @@ impl LogStore {
                             state,
                             retry_at: self.retry_at(rotation.sealed_len, total),
                         };
-                        self.checkpoint_failed();
+                        self.checkpoint_failed(&error);
                         return Err(error);
                     }
                 }
@@ -2349,9 +2372,14 @@ impl LogStore {
         total.saturating_add(self.checkpoint_bytes).min(cap)
     }
 
-    fn checkpoint_failed(&mut self) {
+    fn checkpoint_failed(&mut self, error: &OpenError) {
         self.stats.failures += 1;
         self.retry_after = Some(Instant::now() + CHECKPOINT_RETRY_AFTER);
+        // Reported once per run of failures, with the cause of its first.
+        if !self.image_failed {
+            self.image_failed = true;
+            self.failure_notice = Some(error.read_error().code());
+        }
     }
 
     /// Whether the frame that would end the segment appended to at
@@ -2372,6 +2400,7 @@ impl LogStore {
     /// sealed segment, the cap and one frame, a preallocation chunk and one
     /// image.
     fn within_cap(&mut self, needed_end: u64) -> bool {
+        self.cap_temporary = false;
         let cap = self.checkpoint_bytes.saturating_mul(2);
         if self.wal_len < cap || needed_end <= cap {
             return true;
@@ -2391,10 +2420,16 @@ impl LogStore {
             self.rotation.as_ref().map(|r| &r.checkpoint),
             Some(Checkpoint::Writing { .. })
         ) {
-            // Still writing when it was looked at: not waited for.
+            // Still writing when it was looked at: not waited for. Behind
+            // a failed attempt, a retry still writing is no temporary
+            // refusal, and its episode is not reported as one: the
+            // failure is (`take_checkpoint_failure_notice`).
+            self.cap_temporary = !self.image_failed;
             if !self.image_stall {
                 self.image_stall = true;
-                self.image_stalls_unreported = self.image_stalls_unreported.saturating_add(1);
+                if !self.image_failed {
+                    self.image_stalls_unreported = self.image_stalls_unreported.saturating_add(1);
+                }
             }
             self.stats.cap_stalls += 1;
             self.stats.cap_refusals += 1;
@@ -2490,6 +2525,8 @@ impl LogStore {
             return Err(OpenError::Corrupt);
         }
         self.compact_at = self.checkpoint_bytes;
+        // A rotation completed: a run of failures is over.
+        self.image_failed = false;
         // The checkpoint is durable. A failed sync here leaves the directory
         // sync due: no frame is written, so none acknowledged, until it
         // succeeds (`settle_directory`), since the frames appended from now
@@ -2690,7 +2727,8 @@ impl LogStore {
             if !within || self.repair.is_some() || self.settle_directory().is_err() {
                 // Temporary only when the cap was the cause: a stall or a
                 // repair met on the way is not.
-                self.cap_refused = !within && !self.stalled && self.repair.is_none();
+                self.cap_refused =
+                    !within && self.cap_temporary && !self.stalled && self.repair.is_none();
                 self.encode_buf.clear();
                 return Err(());
             }

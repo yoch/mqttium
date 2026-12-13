@@ -242,7 +242,19 @@ frame is never undone by a failed checkpoint.
   still reported: each episode is reported exactly once. While the cap holds and the last attempt failed
   less than `CHECKPOINT_RETRY_AFTER` (1 s) ago, the frame is refused too.
   In every case the refusal is a failed write (`Commit` unknown for a
-  command): nothing is acknowledged that the store could not hold. A
+  command): nothing is acknowledged that the store could not hold.
+  Only an image write in progress with no failed attempt behind it is
+  temporary: it alone defers the coordinator's maintenance
+  (`refused_at_cap`) and is reported as `log_checkpoint_stalled` with
+  `recovery: automatic`. A failed attempt (the image, its installation or
+  its worker failed: no space, an error of the medium) starts a run of
+  failures, reported once with the cause of its first
+  (`log_checkpoint_failed`, `forced: false`), which needs an operator.
+  While the run lasts, attempts go on once a second, no episode is
+  reported as recovering by itself, and maintenance refused at the cap
+  takes the existing failure path: the coordinator stops with that
+  error, as before the deferral existed. The run ends with the next
+  completed rotation. A
   constant above zero would let the frame wait that long for a worker that
   is about to end; the value is zero by decision (below). The frame was provably not
   written, but the store contract has no answer for that: the only cause

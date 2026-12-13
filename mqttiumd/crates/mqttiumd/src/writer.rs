@@ -347,6 +347,12 @@ fn report_log_stall(store: &mut mqttiumd_store_volatile::LogStore, events: &Even
             json!({"details":{"cause":"image_write_pending","recovery":"automatic"}}),
         );
     }
+    if let Some(cause) = store.take_checkpoint_failure_notice() {
+        let _ = events.emit(
+            "log_checkpoint_failed",
+            json!({"details":{"cause":cause,"forced":false}}),
+        );
+    }
     if let Some(images) = store.take_leftover_notice() {
         let _ = events.emit(
             "log_store_leftovers",
@@ -7873,6 +7879,99 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An image whose installation fails, attempt after attempt, at the
+    /// cap of the second segment: a failure, not a temporary refusal. Over
+    /// several seconds of writes and clock checkpoints, the failure is
+    /// reported once with its cause (`log_checkpoint_failed`), no episode
+    /// after it says the recovery is automatic, and the clock checkpoint
+    /// is answered by the failure path, not deferred again and again (a
+    /// deferral is legitimate only while the first image is still being
+    /// written).
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_failing_image_at_the_cap_is_a_reported_failure_not_a_temporary_refusal() {
+        use mqttiumd_store_volatile::log::StorePoint;
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-log-cap-failing-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = dir.join("events.jsonl");
+        let events = Events::open_at(&journal, crate::events::Level::Ops).unwrap();
+        let mut log = mqttiumd_store_volatile::LogStore::open_or_create(
+            &dir.join("store.sqlite"),
+            StoreIncarnation::new(1),
+            limits(),
+            None,
+            false,
+        )
+        .unwrap();
+        let reading = |tick: u64| SessionClockReading {
+            domain: [0x5c; 32],
+            tick,
+        };
+        let mut anchor = log.checkpoint_session_clock(None, reading(1)).unwrap();
+        log.set_store_hook(Some(Box::new(|point| {
+            if point == StorePoint::ImageWritten {
+                Err(std::io::Error::other("injected image failure"))
+            } else {
+                Ok(())
+            }
+        })));
+        log.set_checkpoint_bytes(0);
+        let mut store = StoreBackend::Log(log);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut state = BusinessState::default();
+        let (mut deferred, mut tick, mut n) = (0u32, 2u64, 0u8);
+        let until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < until {
+            n = n.wrapping_add(1);
+            let _ = store.admin(mqttiumd_store_api::AdminCommand::CreateSession {
+                client_id: vec![b'f', n],
+            });
+            let reply = control_response(
+                &mut store,
+                ControlRequest::ClockCheckpoint {
+                    expected: anchor,
+                    reading: reading(tick),
+                },
+                &events,
+                &Hooks::default(),
+                &cancel,
+                &mut state,
+            );
+            tick += 1;
+            match reply {
+                ControlResponse::ClockCheckpoint {
+                    result: Ok(next), ..
+                } => anchor = next,
+                ControlResponse::ClockCheckpointDeferred { .. } => deferred += 1,
+                _ => {}
+            }
+            assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let count = |kind: &str| rows.iter().filter(|row| row["kind"] == kind).count();
+        assert!(
+            deferred <= 5,
+            "a clock checkpoint deferred {deferred} times for a failed image"
+        );
+        assert!(
+            count("log_checkpoint_stalled") <= 1,
+            "{} episodes reported as recovering by themselves",
+            count("log_checkpoint_stalled")
+        );
+        assert_eq!(count("log_checkpoint_failed"), 1, "the failure reported once");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
