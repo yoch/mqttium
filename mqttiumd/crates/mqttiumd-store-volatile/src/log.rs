@@ -2675,9 +2675,9 @@ impl LogStore {
         // sync due: no frame is written, so none acknowledged, until it
         // succeeds (`settle_directory`), since the frames appended from now
         // on must be reachable by the durable name `.mlog`.
-        let promoted_sync = self
-            .points
-            .sync(StorePoint::PromotedDirSync, || sync_parent_dir(&self.wal_path));
+        let promoted_sync = self.points.sync(StorePoint::PromotedDirSync, || {
+            sync_parent_dir(&self.wal_path)
+        });
         if let Err(error) = promoted_sync {
             self.dir_sync_due = true;
             self.note_step_failure(&error);
@@ -3614,9 +3614,9 @@ fn recover_rotation(
             // medium) refuses the open: the error names where.
             let image = prepare_state_image_in(paths.temp_dir, paths.path, &state, policy, lease)
                 .map_err(|error| match error {
-                    OpenError::WriterLock(io) => naming(paths.temp_dir, io),
-                    other => other,
-                })?;
+                OpenError::WriterLock(io) => naming(paths.temp_dir, io),
+                other => other,
+            })?;
             let installed = points
                 .pass(StorePoint::RecoveryImageWritten)
                 .map_err(OpenError::WriterLock)
