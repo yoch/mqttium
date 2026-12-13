@@ -3629,12 +3629,9 @@ fn recover_rotation(
             // its temporary name, the sidecars removed, the rename, the
             // directory sync.
             // An image that cannot be written (no space, a read-only
-            // medium) refuses the open: the error names where.
-            let image = prepare_state_image_in(paths.temp_dir, paths.path, &state, policy, lease)
-                .map_err(|error| match error {
-                OpenError::WriterLock(io) => naming(paths.temp_dir, io),
-                other => other,
-            })?;
+            // medium) refuses the open: the error names the file that
+            // failed (`prepare_state_image_in`).
+            let image = prepare_state_image_in(paths.temp_dir, paths.path, &state, policy, lease)?;
             let installed = points
                 .pass(StorePoint::RecoveryImageWritten)
                 .map_err(OpenError::WriterLock)

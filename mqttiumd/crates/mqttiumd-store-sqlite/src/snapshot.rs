@@ -168,20 +168,34 @@ fn prepare_image_at(
             Some(meta.permissions())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(OpenError::WriterLock(error)),
+        Err(error) => return Err(naming(path, OpenError::WriterLock(error))),
     };
-    create_temp_with_permissions(&tmp, existing_perms.as_ref(), policy.is_some())?;
+    create_temp_with_permissions(&tmp, existing_perms.as_ref(), policy.is_some())
+        .map_err(|error| naming(&tmp, error))?;
     let write_result = write_snapshot_file(&tmp, state, policy, expected);
     if let Err(error) = write_result {
         let _ = remove_file(&tmp);
-        return Err(error);
+        return Err(naming(&tmp, error));
     }
     match File::open(&tmp).and_then(|file| file.sync_all().map(|()| file)) {
         Ok(file) => Ok(PreparedImage { path: tmp, file }),
         Err(error) => {
             let _ = remove_file(&tmp);
-            Err(OpenError::WriterLock(error))
+            Err(naming(&tmp, OpenError::WriterLock(error)))
         }
+    }
+}
+
+/// An I/O failure of the operation on `path`, with that path in its
+/// message: the operator sees which file failed (a full file system, a
+/// read-only medium). Other errors are kept as they are.
+fn naming(path: &Path, error: OpenError) -> OpenError {
+    match error {
+        OpenError::WriterLock(io) => {
+            let message = format!("{}: {io}", path.display());
+            OpenError::WriterLock(std::io::Error::new(io.kind(), message))
+        }
+        other => other,
     }
 }
 
