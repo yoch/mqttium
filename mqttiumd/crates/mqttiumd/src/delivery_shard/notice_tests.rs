@@ -23,6 +23,7 @@ fn close(generation: u64, code: &'static str) -> ShardToCoord {
         generation: ConnectionGeneration::new(generation),
         code,
         disconnect_reason: Some(0x82),
+        transport_ended: false,
     }
 }
 
@@ -39,6 +40,7 @@ fn busy_coordinator_receives_first_close_of_each_live_generation() {
                 generation,
                 code,
                 disconnect_reason,
+                ..
             } => Some((generation.get(), *code, *disconnect_reason)),
             _ => None,
         })

@@ -1946,6 +1946,7 @@ pub(super) fn runtime_on_boot<'a>(
         scratch_progress: Vec::new(),
         scratch_responses: Vec::new(),
         sink_close: Vec::new(),
+        sink_output_ended: Vec::new(),
         sink_mark_pending: Vec::new(),
         sink_work_targets: Vec::new(),
         sink_attach_ready: Vec::new(),

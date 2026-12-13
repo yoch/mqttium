@@ -931,6 +931,8 @@ impl EffectSink for Sink<'_, '_> {
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         self.close.push((generation, "outgoing_queue_full"));
+                        // A failure of the transport (`Runtime::close_at_transport_end`).
+                        self.output_ended.push(generation);
                         offer.refuse(SubmitBlock::Closed)
                     }
                 }
@@ -1177,6 +1179,9 @@ impl EffectSink for Sink<'_, '_> {
                     Err(_) => {
                         self.outgoing_bindings.remove(&binding_key);
                         self.close.push((generation, "outgoing_queue_full"));
+                        // The output lane has ended: a failure of the
+                        // transport (`Runtime::close_at_transport_end`).
+                        self.output_ended.push(generation);
                         decision
                     }
                 }

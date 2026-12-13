@@ -507,6 +507,10 @@ pub(crate) enum ShardToCoord {
         generation: ConnectionGeneration,
         code: &'static str,
         disconnect_reason: Option<u8>,
+        /// The connection's output lane has ended: a failure of its
+        /// transport, closed after what the transport decoded
+        /// (`Runtime::close_at_transport_end`).
+        transport_ended: bool,
     },
     Fatal(Failure),
 }
@@ -2554,6 +2558,7 @@ impl DeliveryShardWorker {
                             generation: connection.generation,
                             code: "packet_too_large",
                             disconnect_reason: Some(0x95),
+                            transport_ended: false,
                         });
                         continue;
                     }
@@ -2605,6 +2610,7 @@ impl DeliveryShardWorker {
                                 code: "packet_refused",
                                 disconnect_reason: (version == Version::V5)
                                     .then_some(error.reason_code()),
+                                transport_ended: false,
                             });
                         }
                     }
@@ -4286,6 +4292,7 @@ impl EffectSink for ShardSink<'_> {
                             generation: connection.generation,
                             code: "outgoing_packet_limit",
                             disconnect_reason: None,
+                            transport_ended: false,
                         });
                         return refused(effect, SubmitBlock::Closed);
                     }
@@ -4397,6 +4404,7 @@ impl EffectSink for ShardSink<'_> {
                             generation: connection.generation,
                             code: "outgoing_queue_full",
                             disconnect_reason: None,
+                            transport_ended: true,
                         });
                         refused(lent.restore(frame.payload), SubmitBlock::Closed)
                     }
@@ -4456,6 +4464,7 @@ impl EffectSink for ShardSink<'_> {
                         generation: connection.generation,
                         code: "outgoing_encode_failed",
                         disconnect_reason: None,
+                        transport_ended: false,
                     });
                     let _ = effect.into_parts();
                     self.emit_frame_failed(connection.generation, id, packet_kind);
@@ -4472,6 +4481,7 @@ impl EffectSink for ShardSink<'_> {
                         generation: connection.generation,
                         code: "outgoing_packet_limit",
                         disconnect_reason: None,
+                        transport_ended: false,
                     });
                     return refused(effect, SubmitBlock::Closed);
                 }
@@ -4542,6 +4552,7 @@ impl EffectSink for ShardSink<'_> {
                             generation: connection.generation,
                             code: "outgoing_queue_full",
                             disconnect_reason: None,
+                            transport_ended: true,
                         });
                         refused(effect, SubmitBlock::Closed)
                     }
@@ -4674,6 +4685,7 @@ impl EffectSink for ShardSink<'_> {
                     generation: *connection,
                     code,
                     disconnect_reason,
+                    transport_ended: false,
                 });
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
