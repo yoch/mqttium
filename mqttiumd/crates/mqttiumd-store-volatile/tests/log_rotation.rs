@@ -3057,7 +3057,11 @@ fn a_reopen_at_the_cap_while_no_image_can_be_written_is_refused_then_recovers() 
     let refused = crashed.open();
     std::fs::set_permissions(&temps, std::fs::Permissions::from_mode(0o700)).unwrap();
     let error = refused.expect_err("the open is refused while no image can be written");
-    eprintln!("the open at the cap without an image: {error:?}");
+    let named = temps.display().to_string();
+    assert!(
+        matches!(&error, OpenError::WriterLock(e) if e.to_string().contains(&named)),
+        "the error names the temporary directory: {error:?}"
+    );
     assert_eq!(crashed.files(), before, "both segments are kept");
     crashed.recovers("once an image can be written again");
 }
