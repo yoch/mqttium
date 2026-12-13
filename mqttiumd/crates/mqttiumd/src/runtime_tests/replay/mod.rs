@@ -853,7 +853,7 @@ impl World {
         for connection in closed.iter().chain(runtime.retiring.iter()) {
             connection.settle_for_test(self.patience)?;
         }
-        let pool = runtime.shards.take();
+        let pool = runtime.take_shards();
         let Runtime {
             writer: StoreHandle::Threaded(writer),
             ..
@@ -1569,12 +1569,12 @@ impl World {
             Ok(built) => built,
             Err((failure, shards)) => {
                 // The shards already started are stopped with the pool.
-                runtime.shards = failure.started.map(|pool| *pool);
+                runtime.set_shards(failure.started.map(|pool| *pool));
                 self.adopt_shards(shards);
                 return self.coord_fails(failure.failure);
             }
         };
-        runtime.shards = Some(pool);
+        runtime.set_shards(Some(pool));
         self.adopt_shards(shards);
         self.coord_phase = CoordPhase::ShardsReady;
         self.next_ready = 0;

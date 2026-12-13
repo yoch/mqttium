@@ -158,7 +158,7 @@ fn a_pubrel_without_reply_room_passes_a_publication_waiting_for_its_slot(mode: M
         let (releaser, mut releaser_client, releaser_session) =
             at_pubrec(runtime, mode, b"slot-releaser", SessionExpiry::Never);
         // One place of reply room is left, which the held answer takes.
-        runtime.limits.in_flight = WRITER_INPUTS - 1;
+        runtime.set_in_flight_limit(WRITER_INPUTS - 1);
         assert_eq!(
             runtime.reply_room(),
             0,
@@ -256,7 +256,7 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_disconnect_detaches(mo
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (releaser, _releaser_client, session) =
             at_pubrec(runtime, mode, b"disconnecting", SessionExpiry::After(3600));
-        runtime.limits.in_flight = WRITER_INPUTS - 1;
+        runtime.set_in_flight_limit(WRITER_INPUTS - 1);
         assert_eq!(runtime.reply_room(), 0, "{}", runtime.rest_report());
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         runtime.packet(releaser, 0xe0, Vec::new()).unwrap();
@@ -314,7 +314,7 @@ fn a_pubrel_waiting_for_reply_room_is_released_before_the_takeover(mode: Mode) {
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (releaser, _releaser_client, session) =
             at_pubrec(runtime, mode, b"taken-over", SessionExpiry::Never);
-        runtime.limits.in_flight = WRITER_INPUTS - 1;
+        runtime.set_in_flight_limit(WRITER_INPUTS - 1);
         assert_eq!(runtime.reply_room(), 0, "{}", runtime.rest_report());
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         for _ in 0..4 {
@@ -390,7 +390,7 @@ fn a_repeated_pubrel_waiting_for_room_is_absorbed(mode: Mode) {
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (releaser, mut releaser_client, session) =
             at_pubrec(runtime, mode, b"repeating", SessionExpiry::Never);
-        runtime.limits.in_flight = WRITER_INPUTS - 1;
+        runtime.set_in_flight_limit(WRITER_INPUTS - 1);
         assert_eq!(
             runtime.reply_room(),
             0,

@@ -80,7 +80,7 @@ fn a_business_answer_without_room_does_not_fence_its_release(mode: Mode) {
             NonZeroU32::new(65_536).unwrap(),
         );
         assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
-        runtime.limits.in_flight = WRITER_INPUTS - ROOM;
+        runtime.set_in_flight_limit(WRITER_INPUTS - ROOM);
         assert_eq!(page_quota(runtime.limits.in_flight), WRITER_INPUTS - ROOM);
         let (publisher, mut publisher_client) = connected(runtime, b"room-publisher");
         let (pinger, mut pinger_client) = connected(runtime, b"room-pinger");
@@ -443,7 +443,7 @@ fn the_writer_alone_releases_the_in_flight_limit() {
             connected_without_keep_alive(runtime, b"held-publisher");
         let (pinger, mut pinger_client) = connected_without_keep_alive(runtime, b"held-pinger");
         std::fs::write(controls.join("hold-ordinary"), b"").unwrap();
-        runtime.limits.in_flight = 1;
+        runtime.set_in_flight_limit(1);
         for id in 1..=2u8 {
             runtime
                 .packet(publisher, 0x32, vec![0, 1, b'h', 0, id, 0, b'v'])
@@ -504,7 +504,7 @@ fn a_pubrel_without_reply_room_waits_on_its_connection(mode: Mode) {
             NonZeroU32::new(65_536).unwrap(),
         );
         assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
-        runtime.limits.in_flight = WRITER_INPUTS - ROOM;
+        runtime.set_in_flight_limit(WRITER_INPUTS - ROOM);
         let (publisher, mut publisher_client) = connected(runtime, b"room-publisher");
         let (releaser, mut releaser_client) = connected(runtime, b"room-releaser");
         // The releaser's exchange reaches PUBREC.
@@ -890,7 +890,7 @@ fn a_held_answer_keeps_its_charge(mode: Mode) {
             NonZeroU32::new(65_536).unwrap(),
         );
         assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
-        runtime.limits.in_flight = WRITER_INPUTS - ROOM;
+        runtime.set_in_flight_limit(WRITER_INPUTS - ROOM);
         let (_, mut subscriber) = super::page_admission::subscriber(
             runtime,
             b"held-subscriber",
@@ -962,7 +962,7 @@ fn threaded_a_held_answer_keeps_its_charge() {
 #[should_panic(expected = "inline dispatch: Reply")]
 fn an_undercharged_inline_effect_trips_the_check_at_its_submission() {
     with_mode(Mode::Direct, |runtime| {
-        runtime.limits.in_flight = WRITER_INPUTS - ROOM;
+        runtime.set_in_flight_limit(WRITER_INPUTS - ROOM);
         let (publisher, _client) = connected(runtime, b"undercharged");
         FORCE_REPLY_ROOM.with(|room| room.set(Some(usize::MAX)));
         for id in 1..=ROOM as u8 + 1 {

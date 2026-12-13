@@ -1020,7 +1020,7 @@ fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() 
             // priority lifecycle controls continue unimpeded.
             let (pub_gen, _pub_client) = connected(runtime, b"evict-pub");
             let saved_in_flight = runtime.limits.in_flight;
-            runtime.limits.in_flight = 0;
+            runtime.set_in_flight_limit(0);
             runtime.packet(pub_gen, 0x32, publish_body(1)).unwrap();
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
@@ -1182,7 +1182,7 @@ fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() 
             // 4) Unblock ordinary business output: Outbox::dispatch now visits
             // `stale_effect_id` and must drop it via `outbox_lifecycle_resolves`
             // without sending it to the business writer.
-            runtime.limits.in_flight = saved_in_flight;
+            runtime.set_in_flight_limit(saved_in_flight);
             until_timed(runtime, |r| {
                 r.inflight.is_empty() && r.owner.outbox().is_empty()
             });

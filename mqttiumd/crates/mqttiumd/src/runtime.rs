@@ -1537,6 +1537,14 @@ struct Runtime<'a> {
     /// successor's open: an unbind does not clear it.
     incumbents: FlatMap<SessionId, ConnectionGeneration>,
     will_reads: Option<EffectId>,
+    /// The answers the writer's business lane owes outside the queues of
+    /// inputs, kept where they change: the store requests in flight, the
+    /// Will read in flight, and the pages' share (the reads in flight with
+    /// delivery shards, `page_quota` reserved whole without them). Read
+    /// for the reply room before each step (`reply_room`) and by the sink
+    /// (`Sink::writer_reply_room`); recomputed and compared before every
+    /// step in test builds (`check_writer_pending`).
+    writer_pending: usize,
     last_will_deferred: Option<(OperationId, mqttiumd_core::owner::WillDeferredReason)>,
     next_session_request: u64,
     generation: ConnectionGeneration,
@@ -2788,27 +2796,72 @@ impl Runtime<'_> {
     /// counts the coordinator keeps: no walk.
     #[inline]
     fn reply_room(&self) -> usize {
-        let pages = if self.shards.is_some() {
-            self.work_reads.len()
-        } else {
-            page_quota(self.limits.in_flight)
-        };
         // An answer a test holds back from its lane keeps its charge
         // until it is put back and disposed of.
         #[cfg(test)]
-        let pages = pages
-            + self
-                .held_results
-                .iter()
-                .filter(|input| matches!(input, Input::StoreResult { .. } | Input::WillPage { .. }))
-                .count();
+        let held = self
+            .held_results
+            .iter()
+            .filter(|input| matches!(input, Input::StoreResult { .. } | Input::WillPage { .. }))
+            .count();
+        #[cfg(not(test))]
+        let held = 0;
         WRITER_INPUTS.saturating_sub(
-            pages
-                + reply_storage_taken()
-                + usize::from(self.will_reads.is_some())
-                + self.inflight.len()
-                + self.inputs.replies(),
+            self.writer_pending + held + reply_storage_taken() + self.inputs.replies(),
         )
+    }
+
+    /// What `writer_pending` keeps, recomputed from its sources.
+    fn writer_pending_now(&self) -> usize {
+        writer_pending_of(
+            self.shards.is_some(),
+            self.limits.in_flight,
+            self.work_reads.len(),
+            self.inflight.len(),
+            self.will_reads.is_some(),
+        )
+    }
+
+    /// The kept count of the answers owed outside the queues equals its
+    /// recomputation (test builds, before every step).
+    #[cfg(test)]
+    fn check_writer_pending(&self) {
+        assert_eq!(
+            self.writer_pending,
+            self.writer_pending_now(),
+            "writer_pending_out_of_step"
+        );
+    }
+
+    /// Installs or removes the delivery shards: the pages' share of the
+    /// reply room changes with them (`writer_pending`).
+    pub(super) fn set_shards(&mut self, shards: Option<crate::delivery_shard::ShardPool>) {
+        self.shards = shards;
+        self.writer_pending = self.writer_pending_now();
+    }
+
+    /// Replaces the limits (tests): the pages' share of the reply room
+    /// follows the in-flight limit (`writer_pending`).
+    #[cfg(test)]
+    pub(super) fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+        self.writer_pending = self.writer_pending_now();
+    }
+
+    /// Sets the in-flight limit alone (tests, `set_limits`).
+    #[cfg(test)]
+    pub(super) fn set_in_flight_limit(&mut self, in_flight: usize) {
+        self.set_limits(Limits {
+            in_flight,
+            ..self.limits
+        });
+    }
+
+    /// Takes the delivery shards out (`set_shards`).
+    pub(super) fn take_shards(&mut self) -> Option<crate::delivery_shard::ShardPool> {
+        let shards = self.shards.take();
+        self.writer_pending = self.writer_pending_now();
+        shards
     }
 
     /// Whether the step of `input`, unless it is an answer of the store
@@ -6633,6 +6686,7 @@ impl Runtime<'_> {
                             will_operation: None,
                             will_reads: &mut self.will_reads,
                             work_reads: &mut self.work_reads,
+                            writer_pending: &mut self.writer_pending,
                             bindings: &self.cached_bindings,
                             #[cfg(feature = "test-hooks")]
                             work_cache: &self.work_cache,
@@ -7091,6 +7145,8 @@ impl Runtime<'_> {
         sealed: bool,
         facts: &mut StepFacts,
     ) -> Result<bool, Failure> {
+        #[cfg(test)]
+        self.check_writer_pending();
         let Some(input) = slot.as_mut() else {
             return Ok(false);
         };
@@ -8456,6 +8512,7 @@ impl Runtime<'_> {
             will_operation: will_op,
             will_reads: &mut self.will_reads,
             work_reads: &mut self.work_reads,
+            writer_pending: &mut self.writer_pending,
             bindings: &self.cached_bindings,
             #[cfg(feature = "test-hooks")]
             work_cache: &self.work_cache,
@@ -8906,7 +8963,9 @@ impl Runtime<'_> {
                 self.progress = self.progress.wrapping_add(1);
                 match response {
                     Response::Wills { effect, result } => {
-                        if self.will_reads.take() != Some(effect) {
+                        let taken = self.will_reads.take();
+                        self.writer_pending -= usize::from(taken.is_some());
+                        if taken != Some(effect) {
                             return Err(Failure::plain("will_read_correlation"));
                         }
                         let page = result.map_err(|e| Failure::read(e, ReadPhase::Work))?;
@@ -8922,7 +8981,9 @@ impl Runtime<'_> {
                         reply,
                         targets,
                     } => {
-                        if self.inflight.remove(&effect) != Some(operation) {
+                        let removed = self.inflight.remove(&effect);
+                        self.writer_pending -= usize::from(removed.is_some());
+                        if removed != Some(operation) {
                             return Err(Failure::plain("uncorrelated_store_result"));
                         }
                         #[cfg(feature = "model-trace")]
@@ -9028,7 +9089,10 @@ impl Runtime<'_> {
                                 .map_err(event_failure)?;
                             continue;
                         }
-                        if self.work_reads.remove(&effect) != Some(session) {
+                        let removed = self.work_reads.remove(&effect);
+                        self.writer_pending -=
+                            usize::from(removed.is_some() && self.shards.is_some());
+                        if removed != Some(session) {
                             return Err(Failure::plain("uncorrelated_work_page"));
                         }
                         // The page holds the permit its read took.
@@ -12085,7 +12149,9 @@ impl Runtime<'_> {
                 else {
                     return Err(Failure::plain("held_work_kind"));
                 };
-                if self.work_reads.remove(&effect) != Some(session) {
+                let removed = self.work_reads.remove(&effect);
+                self.writer_pending -= usize::from(removed.is_some() && self.shards.is_some());
+                if removed != Some(session) {
                     return Err(Failure::plain("uncorrelated_work_page"));
                 }
                 if let Some(permit) = self.page_permits.get_mut(&effect) {
@@ -12375,6 +12441,8 @@ struct Sink<'a, 'b> {
     will_operation: Option<OperationId>,
     will_reads: &'a mut Option<EffectId>,
     work_reads: &'a mut ScopedSeqMap<EffectId, SessionId>,
+    /// `Runtime::writer_pending`, kept as the sink submits requests.
+    writer_pending: &'a mut usize,
     bindings: &'a FlatMap<SessionId, ConnectionGeneration>,
     #[cfg(feature = "test-hooks")]
     work_cache: &'a BTreeMap<DeliveryId, WorkItem>,
@@ -12407,6 +12475,24 @@ struct Sink<'a, 'b> {
     wake_control: bool,
     session_change: Option<AppliedSessionChange>,
     error: Option<Failure>,
+}
+/// The answers the writer's business lane owes outside the queues of
+/// inputs (`Runtime::writer_pending`): the store requests in flight, the
+/// Will read in flight and the pages' share (the reads in flight with
+/// delivery shards, `page_quota` reserved whole without them).
+fn writer_pending_of(
+    shards: bool,
+    in_flight_limit: usize,
+    work_reads: usize,
+    inflight: usize,
+    will_read: bool,
+) -> usize {
+    let pages = if shards {
+        work_reads
+    } else {
+        page_quota(in_flight_limit)
+    };
+    pages + inflight + usize::from(will_read)
 }
 /// The generation of a fact of the closing lane.
 fn closing_generation(input: &Input) -> Option<ConnectionGeneration> {

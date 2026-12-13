@@ -79,7 +79,7 @@ pub(super) fn releases_committed(directory: &Path) -> usize {
 
 /// No reply room is left to business answers: the last place is held.
 pub(super) fn no_reply_room(runtime: &mut Runtime<'_>, mode: Mode) {
-    runtime.limits.in_flight = WRITER_INPUTS - 1;
+    runtime.set_in_flight_limit(WRITER_INPUTS - 1);
     assert_eq!(
         runtime.reply_room(),
         0,

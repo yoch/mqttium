@@ -1463,12 +1463,12 @@ pub(super) fn run_inner_with(
                 cancel.clone(),
             );
             match pool {
-                Ok(pool) => runtime.shards = Some(pool),
+                Ok(pool) => runtime.set_shards(Some(pool)),
                 Err(spawn) => {
                     // The shards already running are stopped with the
                     // pool at the end of the run: joined, or reported
                     // left running.
-                    runtime.shards = spawn.started.map(|pool| *pool);
+                    runtime.set_shards(spawn.started.map(|pool| *pool));
                     return Err(spawn.failure);
                 }
             }
@@ -1754,7 +1754,7 @@ pub(super) fn run_inner_with(
         runtime.retiring.push(p.io);
     }
     let socket_result = release_at_stop(&mut runtime, Duration::from_secs(2));
-    let (shard_result, masked_shard_fault) = if let Some(pool) = runtime.shards.take() {
+    let (shard_result, masked_shard_fault) = if let Some(pool) = runtime.take_shards() {
         #[cfg(test)]
         let pool = before_shard_stop(pool);
         pool.shutdown_reporting(Duration::from_secs(3))
@@ -1936,6 +1936,9 @@ pub(super) fn runtime_on_boot<'a>(
         closing_generations: BTreeMap::new(),
         incumbents: FlatMap::new(),
         will_reads: None,
+        // No request in flight yet, and no delivery shards before
+        // `set_shards`: the pages' share is reserved whole.
+        writer_pending: page_quota(limits.in_flight),
         last_will_deferred: None,
         next_session_request: 0,
         generation: ConnectionGeneration::new(0),
