@@ -1479,6 +1479,13 @@ pub struct Owner {
     /// read of the Will inventory that could start goes before any
     /// operation joins an idle lifecycle.
     will_read_first: bool,
+    /// The oldest eligible parked open needs an empty lifecycle while
+    /// ends take their turn (ADR 0069, parked opens): no open joins a
+    /// live lifecycle, so the places kept for opens are not used past it.
+    opens_held: bool,
+    /// The drain for a parked open that needs an empty lifecycle (ADR
+    /// 0069, parked opens): nothing joins a live lifecycle.
+    parked_barrier: bool,
     lifecycle_enabled: bool,
     inline_claim_enabled: bool,
     delegated_deliveries: bool,
@@ -1730,6 +1737,8 @@ impl Owner {
             fenced_ends: alloc::vec::Vec::new(),
             lifecycle_barrier: false,
             will_read_first: false,
+            opens_held: false,
+            parked_barrier: false,
             lifecycle_enabled: false,
             inline_claim_enabled: false,
             delegated_deliveries: false,

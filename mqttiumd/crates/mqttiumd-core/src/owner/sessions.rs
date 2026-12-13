@@ -551,6 +551,80 @@ impl Owner {
     pub fn set_lifecycle_barrier(&mut self, raised: bool) {
         self.lifecycle_barrier = raised;
     }
+    /// Holds or lets go the opens, before a step (ADR 0069, parked opens):
+    /// held, no open joins a live lifecycle, ends still do. The adapter
+    /// holds them while the oldest eligible parked open needs an empty
+    /// lifecycle and ends take the turn they are owed, so that no younger
+    /// open uses the places kept for opens past that waiter.
+    pub fn set_opens_held(&mut self, held: bool) {
+        self.opens_held = held;
+    }
+    /// Raises or lowers the drain for a parked open (ADR 0069, parked
+    /// opens): the adapter raises it while the oldest eligible parked open
+    /// needs an empty lifecycle and no ends turn is owed, and sets it only
+    /// when what it depends on changes, apart from the drain barrier it
+    /// sets before each step. Raised, nothing joins a live lifecycle.
+    pub fn set_parked_barrier(&mut self, raised: bool) {
+        self.parked_barrier = raised;
+    }
+    /// Whether an open of `client_id` now would need an empty lifecycle
+    /// (ADR 0069, parked opens): an exclusive one (a live takeover, a
+    /// destructive clean start, an expired replacement), or a fresh one
+    /// for which the sessions held plus the fresh opens in flight leave no
+    /// room. The predicates of `plan_session_open` and `lifecycle_joins`.
+    #[must_use]
+    pub fn open_needs_empty_lifecycle(
+        &self,
+        client_id: &SharedBytes,
+        clean_start: bool,
+        now: Option<u64>,
+    ) -> bool {
+        let known = self
+            .session_by_client
+            .get(client_id)
+            .and_then(|&idx| self.sessions.as_slice().get(idx));
+        let Some(known) = known else {
+            let pending_fresh = self.lifecycle.iter().filter(|f| f.creates_session).count();
+            return self.sessions.len().saturating_add(pending_fresh) >= self.sessions.capacity();
+        };
+        !Self::resumes_without_destruction(known, clean_start, now)
+    }
+    /// Whether an open of the stored session `s` resumes it without
+    /// destroying it: no Clean Start, detached, kept after a disconnect
+    /// and not expired at `now`. The predicate `plan_session_open` states
+    /// inline (a conformance mutant is anchored on its text): the two
+    /// change together.
+    fn resumes_without_destruction(s: &Session, clean_start: bool, now: Option<u64>) -> bool {
+        !clean_start
+            && s.connection.is_none()
+            && s.expiry != SessionExpiry::OnDisconnect
+            && !s
+                .detached()
+                .and_then(|d| d.deadline)
+                .is_some_and(|deadline| now.is_some_and(|now| now >= deadline))
+    }
+    /// Whether a live flight or a fenced end holds the client `client_id`
+    /// or its stored session (ADR 0069, parked opens: such an open is not
+    /// eligible).
+    #[must_use]
+    pub fn client_lifecycle_busy(&self, client_id: &SharedBytes) -> bool {
+        let session = self
+            .session_by_client
+            .get(client_id)
+            .and_then(|&idx| self.sessions.as_slice().get(idx).map(|s| s.id));
+        self.lifecycle.iter().any(|f| {
+            f.client_id == *client_id
+                || session.is_some_and(|s| Self::target_session(&f.command.action) == Some(s))
+        }) || session.is_some_and(|s| self.end_fenced(s))
+    }
+    /// The stored session of `client_id`, if any.
+    #[must_use]
+    pub fn session_of_client(&self, client_id: &SharedBytes) -> Option<SessionId> {
+        self.session_by_client
+            .get(client_id)
+            .and_then(|&idx| self.sessions.as_slice().get(idx))
+            .map(|s| s.id)
+    }
     /// Whether a CONNECT waits for its own Will, still stored, before a
     /// step (ADR 0069). While it does, an owed read of the Will inventory
     /// that could start (`will_discovery_startable`) goes first: no
@@ -614,7 +688,7 @@ impl Owner {
         }
         // The drain barrier: a route admission, or a CONNECT waiting for
         // its own Will, waits for the lifecycle to empty.
-        if self.lifecycle_barrier {
+        if self.lifecycle_barrier || self.parked_barrier || (joining.opens && self.opens_held) {
             return false;
         }
         // The places kept for opens.

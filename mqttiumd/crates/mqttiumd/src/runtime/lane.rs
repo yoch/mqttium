@@ -277,6 +277,11 @@ pub(super) struct Ordered {
     /// The opens released and put back at the front of the queue, by their
     /// connection, with their number: they are taken first, oldest first.
     ready: BTreeMap<ConnectionGeneration, u64>,
+    /// An actual admission of a parked open while an end waited owes the
+    /// ends the next cohort (ADR 0069, parked opens): until an end is
+    /// admitted, or none waits any more, parked opens are not offered
+    /// first.
+    ends_turn: bool,
     /// Inputs looked at or moved by the release of opens: what a test
     /// bounds.
     #[cfg(test)]
@@ -427,6 +432,12 @@ impl Ordered {
         !self.ready.is_empty()
     }
 
+    /// The released opens at the front of the queue, by connection, with
+    /// their number.
+    pub(super) fn ready_opens(&self) -> &BTreeMap<ConnectionGeneration, u64> {
+        &self.ready
+    }
+
     /// The front input, when it is a released open, with its number.
     pub(super) fn ready_front(&self) -> Option<(&Input, u64)> {
         if self.ready.is_empty() || self.parked_front().is_some() {
@@ -438,10 +449,22 @@ impl Ordered {
     }
 
     /// The open of `connection`, taken from the queue to be stepped, is no
-    /// longer a released open waiting at the front.
+    /// longer a released open waiting at the front. Whether it was one.
     #[inline]
-    pub(super) fn taken_open(&mut self, connection: ConnectionGeneration) {
-        self.ready.remove(&connection);
+    pub(super) fn taken_open(&mut self, connection: ConnectionGeneration) -> bool {
+        self.ready.remove(&connection).is_some()
+    }
+
+    /// Whether the ends are owed the next cohort.
+    #[inline]
+    pub(super) fn ends_turn(&self) -> bool {
+        self.ends_turn
+    }
+
+    /// Owes the ends the next cohort, or clears the debt.
+    #[inline]
+    pub(super) fn set_ends_turn(&mut self, owed: bool) {
+        self.ends_turn = owed;
     }
 
     /// Drops the parked or released open of a closed `connection`: the
@@ -668,6 +691,7 @@ impl From<VecDeque<Input>> for Ordered {
             opens: BTreeMap::new(),
             open_numbers: BTreeMap::new(),
             ready: BTreeMap::new(),
+            ends_turn: false,
             #[cfg(test)]
             work: 0,
         }

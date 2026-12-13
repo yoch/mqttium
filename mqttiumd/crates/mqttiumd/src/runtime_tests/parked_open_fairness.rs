@@ -316,16 +316,33 @@ fn successor_behind_never_to_never(
     (successor, client)
 }
 
-/// The subject's CONNECT, once the first group of the wave is admitted:
-/// its open is tried against a live lifecycle.
+/// The subject's CONNECT against the wave's first group, the same for
+/// every K: the effects are held while that group is admitted, then
+/// `before_subject` runs (a PUBLISH that meets it, for instance), then
+/// the subject's open is tried against the live group and refused. The
+/// effects go once it is parked.
 fn connect_into_the_wave(
     runtime: &mut Runtime<'_>,
     connect: codec::Connect,
+    before_subject: impl FnOnce(&mut Runtime<'_>),
 ) -> (ConnectionGeneration, TcpStream) {
+    runtime.hold_effects = true;
+    runtime.drain_inputs().unwrap();
+    assert!(
+        runtime.owner.lifecycle_count() > 0,
+        "no group of the wave is live"
+    );
+    before_subject(runtime);
     let (subject, client) = patient_peer(runtime);
     runtime.connect(subject, connect).unwrap();
     read_will_checks(runtime);
     runtime.drain_inputs().unwrap();
+    runtime.hold_effects = false;
+    assert_eq!(
+        place(runtime, subject),
+        Some(Place::Aside),
+        "the open was not refused"
+    );
     (subject, client)
 }
 
@@ -339,9 +356,11 @@ fn clean_start_on_a_detached_session(k: usize) -> Waited {
         detached_subject(runtime);
         detached_expiring(runtime, k);
         queue_expiries(runtime, &clock, k);
-        group(runtime);
-        let (subject, mut client) =
-            connect_into_the_wave(runtime, subject_connect(true, SessionExpiry::After(600)));
+        let (subject, mut client) = connect_into_the_wave(
+            runtime,
+            subject_connect(true, SessionExpiry::After(600)),
+            |_| {},
+        );
         found = Some(waited(runtime, subject, false, |_| {}));
         connack(runtime, &mut client);
     });
@@ -364,17 +383,22 @@ fn clean_start_behind_never_to_never(k: usize) -> Waited {
     found.unwrap()
 }
 
-/// Property: an exclusive open, gated by nothing, waits for the whole
-/// wave of due expiries: the expiry lane is selected ahead of the
-/// ordinary inputs, each group refills with expiries (12, the places left
-/// by those kept for opens), and an exclusive open joins only an empty
-/// lifecycle. It waits parked aside. On a detached session, its CONNECT
-/// read as the wave's first group commits: `ceil((K - 12) / 12)` groups
-/// past that first one (none for K up to 12); behind a detachment from
-/// Never to Never, the expiries queued as it is admitted:
-/// `ceil((K - 11) / 12)` groups past it.
+/// Property: an exclusive open during a wave of due expiries waits for
+/// the drain of the group live when it was refused and no more (record
+/// 0069, parked opens): while it is the oldest eligible parked open and
+/// no ends turn is owed, nothing joins the live lifecycle, and once it is
+/// empty the parked opens are offered before the expiries. It waits
+/// parked. In the record's units: 0 rounds, 1 residual drain.
+///
+/// On a detached session, refused against the wave's first group (the
+/// same for every K): one group, that group, the residual drain. Behind
+/// a detachment from Never to Never, the expiries queued as it is
+/// admitted: none past the detachment's group, which is the residual
+/// drain. Before the rule it waited for the whole wave: 0, 0, 1, 5 with
+/// its CONNECT read as the first group committed, and 0, 0, 1, 5 past
+/// the detachment.
 #[test]
-fn an_exclusive_open_waits_parked_for_the_whole_expiry_wave() {
+fn an_exclusive_open_waits_parked_for_one_drain_during_an_expiry_wave() {
     let detached: Vec<Waited> = K
         .iter()
         .map(|&k| clean_start_on_a_detached_session(k))
@@ -388,12 +412,12 @@ fn an_exclusive_open_waits_parked_for_the_whole_expiry_wave() {
     let groups = |found: &[Waited]| found.iter().map(|w| w.groups).collect::<Vec<_>>();
     assert_eq!(
         groups(&detached),
-        [0, 0, 1, 5],
+        [1, 1, 1, 1],
         "detached session, K in {K:?}"
     );
     assert_eq!(
         groups(&behind),
-        [0, 0, 1, 5],
+        [0, 0, 0, 0],
         "behind Never to Never, K in {K:?}"
     );
     for found in detached.iter().chain(&behind) {
@@ -418,11 +442,19 @@ fn resume_under_the_route_barrier(k: usize, steady: bool) -> Waited {
         detached_subject(runtime);
         detached_expiring(runtime, k);
         queue_expiries(runtime, &clock, k);
-        group(runtime);
         let mut sent = 1u16;
-        runtime.packet(publisher, 0x32, publish_body(sent)).unwrap();
-        let (subject, mut client) =
-            connect_into_the_wave(runtime, subject_connect(false, SessionExpiry::After(600)));
+        let (subject, mut client) = connect_into_the_wave(
+            runtime,
+            subject_connect(false, SessionExpiry::After(600)),
+            |r| {
+                r.packet(publisher, 0x32, publish_body(sent)).unwrap();
+                r.drain_inputs().unwrap();
+                assert!(
+                    !r.deferred_inputs.is_empty(),
+                    "the PUBLISH was not deferred"
+                );
+            },
+        );
         found = Some(waited(runtime, subject, false, |r| {
             if steady {
                 sent += 1;
@@ -437,11 +469,19 @@ fn resume_under_the_route_barrier(k: usize, steady: bool) -> Waited {
 /// Property: a resume refused while a deferred PUBLISH holds the drain
 /// barrier waits, parked, for a bounded number of groups whether route
 /// packets keep meeting a live lifecycle or one did: released to the
-/// front of the ordinary inputs, ahead of the PUBLISH that arrived since,
-/// it joins the lifecycle the first time it is empty before that PUBLISH
-/// meets it. Released to their back, as before the queue of parked opens,
-/// it waited behind each new PUBLISH, for nearly the whole wave
-/// (0, 0, 2, 7).
+/// front of the ordinary inputs and offered, once the lifecycle is empty,
+/// before the expiries (record 0069, parked opens). Refused against the
+/// wave's first group (the same for every K), it waits for that group,
+/// the residual drain, and for one more group when part of that group's
+/// answers is left for the next drain: each answer applied grants the
+/// deferred PUBLISH a retry, selected ahead of the next answer, and the
+/// retries spend the steps the drain counted for the answers, so that
+/// the lifecycle does not empty in that drain and the PUBLISH stays
+/// deferred (K = 4 and 16 here; with K = 1 the group is one answer, with
+/// K = 64 the PUBLISH is admitted beside the expiries left). In the
+/// record's units: 0 rounds, a residual drain of one or two groups.
+/// Before the queue of parked opens it waited behind each new PUBLISH,
+/// for nearly the whole wave.
 #[test]
 fn a_resume_waits_parked_a_bounded_time_while_publications_are_deferred() {
     let steady: Vec<Waited> = K
@@ -457,10 +497,10 @@ fn a_resume_waits_parked_a_bounded_time_while_publications_are_deferred() {
     let groups = |found: &[Waited]| found.iter().map(|w| w.groups).collect::<Vec<_>>();
     assert_eq!(
         groups(&steady),
-        [0, 0, 2, 2],
+        [1, 2, 2, 1],
         "steady publisher, K in {K:?}"
     );
-    assert_eq!(groups(&once), [0, 0, 2, 2], "one PUBLISH, K in {K:?}");
+    assert_eq!(groups(&once), [1, 2, 2, 1], "one PUBLISH, K in {K:?}");
     for found in steady.iter().chain(&once) {
         assert!(waited_parked(found), "where it waited: {found:?}");
     }
@@ -575,10 +615,13 @@ fn resume_while_a_will_is_pending(k: usize) -> Waited {
             .expect("the holder's CONNECT does not wait for its Will")
             .retry_at = crate::mono::now() + Duration::from_secs(3600);
         queue_expiries(runtime, &clock, k);
+        // The read of the Will inventory goes first on the empty lifecycle.
         runtime.discover_work();
-        group(runtime);
-        let (subject, mut client) =
-            connect_into_the_wave(runtime, subject_connect(false, SessionExpiry::After(600)));
+        let (subject, mut client) = connect_into_the_wave(
+            runtime,
+            subject_connect(false, SessionExpiry::After(600)),
+            |_| {},
+        );
         found = Some(waited(runtime, subject, false, |r| r.discover_work()));
         // The holder's check is retried again: its CONNECT is answered.
         if let Some(waiting) = runtime.will_connects.get_mut(&again) {
@@ -590,20 +633,21 @@ fn resume_while_a_will_is_pending(k: usize) -> Waited {
 }
 
 /// Property: while another client's CONNECT waits for its pending Will,
-/// a resume refused under the barrier it raises waits, parked aside, for
-/// the whole expiry wave: the empty lifecycle admits first an expiry,
-/// whose lane is selected ahead of the ordinary inputs, and the barrier
-/// admits nothing beside it: one expiry per group, `K - 1` groups past
-/// the first.
+/// a resume refused under the barrier it raises waits, parked, for the
+/// group it was refused against and no more, whatever K (record 0069,
+/// parked opens): once the lifecycle is empty the parked opens are
+/// offered before the expiries. In the record's units: 0 rounds, 1
+/// residual drain. Before the rule, the empty lifecycle admitted first an
+/// expiry, one per group, and it waited for the whole wave.
 #[test]
-fn a_resume_waits_parked_for_the_wave_while_a_will_is_pending() {
+fn a_resume_waits_parked_a_bounded_time_while_a_will_is_pending() {
     let found: Vec<Waited> = K
         .iter()
         .map(|&k| resume_while_a_will_is_pending(k))
         .collect();
     println!("(iv) pending Will: {found:?}");
     let groups: Vec<usize> = found.iter().map(|w| w.groups).collect();
-    assert_eq!(groups, [0, 3, 15, 63], "K in {K:?}");
+    assert_eq!(groups, [1, 1, 1, 1], "K in {K:?}");
     for found in &found {
         assert!(waited_parked(found), "where it waited: {found:?}");
     }
@@ -708,5 +752,145 @@ fn a_parked_open_leaves_at_once_when_its_connection_closes() {
                 && r.lifecycle_inflight.is_empty()
                 && !r.owner.session_status().lifecycle_pending
         });
+    });
+}
+
+/// Property: a transport's close with no store operation is no end the
+/// ends turn waits for (record 0069, parked opens): a parked open
+/// admitted while only such a close is queued owes the ends nothing.
+#[test]
+fn a_parked_open_admitted_beside_a_storeless_close_owes_no_ends_turn() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock, |runtime, _| {
+        let (successor, mut client) = successor_behind_never_to_never(runtime, false, |_| {});
+        assert_eq!(place(runtime, successor), Some(Place::Aside));
+        runtime
+            .closing_inputs
+            .retain(|input| !matches!(input, Input::DetachSession { .. }));
+        runtime.closing_inputs.push_back(Input::ConnectionClosed {
+            connection: ConnectionGeneration::new(9_999),
+        });
+        group(runtime);
+        assert_eq!(place(runtime, successor), Some(Place::Submitted));
+        assert!(
+            !runtime.inputs.ends_turn(),
+            "a store-less close was owed a turn"
+        );
+        connack(runtime, &mut client);
+    });
+}
+
+/// Property: an owed ends turn lapses in the same selection that finds no
+/// end waiting (record 0069, parked opens, the correction to its text):
+/// store-less closes keep none owed, and the drain for an exclusive
+/// parked open rises at once. The turn is set by hand, with only a
+/// store-less close queued and the wave's single expiry live.
+#[test]
+fn an_owed_ends_turn_lapses_when_no_end_waits() {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        detached_subject(runtime);
+        detached_expiring(runtime, 1);
+        queue_expiries(runtime, &clock, 1);
+        let (subject, mut client) = connect_into_the_wave(
+            runtime,
+            subject_connect(true, SessionExpiry::After(600)),
+            |_| {},
+        );
+        assert!(runtime.expiry_inputs.is_empty());
+        runtime.closing_inputs.push_back(Input::ConnectionClosed {
+            connection: ConnectionGeneration::new(9_999),
+        });
+        runtime.inputs.set_ends_turn(true);
+        runtime.refresh_parked_barrier();
+        assert!(!runtime.inputs.ends_turn(), "the turn did not lapse");
+        // With an end waiting, the turn stays owed.
+        runtime.inputs.set_ends_turn(true);
+        runtime.closing_inputs.push_back(Input::DetachSession {
+            connection: ConnectionKey {
+                session: SessionId::new(9_999),
+                generation: ConnectionGeneration::new(9_998),
+            },
+            opened_by: None,
+            expiry: SessionExpiry::Never,
+            observed_at: 0,
+        });
+        runtime.refresh_parked_barrier();
+        assert!(
+            runtime.inputs.ends_turn(),
+            "the turn lapsed with an end waiting"
+        );
+        runtime
+            .closing_inputs
+            .retain(|input| !matches!(input, Input::DetachSession { .. }));
+        runtime.refresh_parked_barrier();
+        assert!(!runtime.inputs.ends_turn());
+        let found = waited(runtime, subject, false, |_| {});
+        assert_eq!(found.groups, 1, "{found:?}");
+        connack(runtime, &mut client);
+    });
+}
+
+/// Property: younger exclusive opens arriving without end do not starve
+/// the expiries (record 0069, parked opens, the ends turn): each parked
+/// open admitted while an end waits owes the ends the next cohort, so
+/// the expiries are admitted while exclusive opens keep arriving, one
+/// before every group.
+#[test]
+fn expiries_are_served_while_exclusive_opens_keep_arriving() {
+    const ARRIVALS: usize = 12;
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        for n in 0..ARRIVALS {
+            let (first, mut client) = peer(runtime);
+            let mut connect = quiet_connect(format!("exclusive-{n}").as_bytes());
+            connect.expiry = SessionExpiry::After(600);
+            runtime.connect(first, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            read_frame(&mut client);
+            runtime.close(first, "test_lost").unwrap();
+            until(runtime, |r| {
+                !r.owner.session_status().lifecycle_pending
+                    && r.closing_inputs.is_empty()
+                    && r.lifecycle_inflight.is_empty()
+            });
+        }
+        detached_expiring(runtime, 4);
+        queue_expiries(runtime, &clock, 4);
+        let mut sockets = Vec::new();
+        let mut groups = 0usize;
+        let expiries_live = |r: &Runtime<'_>| {
+            let mut ops = Vec::new();
+            r.owner.copy_lifecycle_ops(&mut ops);
+            ops.iter()
+                .filter(|op| {
+                    matches!(
+                        r.owner.lifecycle_action_of(**op),
+                        Some(SessionAction::Expire { .. })
+                    )
+                })
+                .count()
+        };
+        for n in 0..ARRIVALS {
+            if runtime.expiry_inputs.is_empty() && expiries_live(runtime) == 0 {
+                break;
+            }
+            let (generation, socket) = patient_peer(runtime);
+            let mut connect = quiet_connect(format!("exclusive-{n}").as_bytes());
+            connect.expiry = SessionExpiry::After(600);
+            connect.clean_start = true;
+            runtime.connect(generation, connect).unwrap();
+            sockets.push(socket);
+            if group(runtime) {
+                groups += 1;
+            }
+        }
+        assert!(
+            runtime.expiry_inputs.is_empty() && expiries_live(runtime) == 0,
+            "the expiries starved: {} queued, {} live",
+            runtime.expiry_inputs.len(),
+            expiries_live(runtime)
+        );
+        assert_eq!(groups, 1, "expiries served within {groups} groups");
     });
 }

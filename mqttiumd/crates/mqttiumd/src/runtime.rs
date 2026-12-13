@@ -3185,6 +3185,7 @@ impl Runtime<'_> {
         // taken (its connection gone): it waits last meanwhile.
         let number = number.unwrap_or(u64::MAX - self.inputs.parked_open_count() as u64);
         self.inputs.park_open(number, open, park);
+        self.refresh_parked_barrier();
     }
 
     /// Releases the parked opens whose release came, to the front of the
@@ -3193,8 +3194,145 @@ impl Runtime<'_> {
     fn release_parked_opens(&mut self) -> usize {
         let free = self.owner.outbox().free_slots();
         let releases = &self.releases;
-        self.inputs
-            .release_opens(|park| park_released(releases, free, park))
+        let released = self
+            .inputs
+            .release_opens(|park| park_released(releases, free, park));
+        self.refresh_parked_barrier();
+        released
+    }
+
+    /// Whether an end waits to be admitted (ADR 0069, parked opens): an
+    /// expiry, or a close, Will end or detachment of a session, the store
+    /// operations among the closing inputs; a transport's close with no
+    /// store operation is none.
+    fn end_waits(&self) -> bool {
+        !self.expiry_inputs.is_empty()
+            || self.closing_inputs.iter().any(|input| {
+                matches!(
+                    input,
+                    Input::EndSession { .. }
+                        | Input::EndSessionWill { .. }
+                        | Input::DetachSession { .. }
+                )
+            })
+    }
+
+    /// The Client Identifier, Clean Start and observation of an open.
+    fn open_fields(input: &Input) -> Option<(&SharedBytes, bool, Option<u64>)> {
+        match input {
+            Input::OpenSession {
+                client_id,
+                clean_start,
+                ..
+            } => Some((client_id, *clean_start, None)),
+            Input::OpenSessionAt {
+                client_id,
+                clean_start,
+                now,
+                ..
+            }
+            | Input::OpenSessionWillAt {
+                client_id,
+                clean_start,
+                now,
+                ..
+            } => Some((client_id, *clean_start, Some(*now))),
+            _ => None,
+        }
+    }
+
+    /// The released open at the front, offered first, unless it needs an
+    /// empty lifecycle and the lifecycle is live: then no parked open is
+    /// offered first, and the drain empties the lifecycle for it.
+    #[cold]
+    fn offer_ready_open(&mut self) -> Option<Input> {
+        let (input, _) = self.inputs.ready_front()?;
+        let (client, clean_start, now) = Self::open_fields(input)?;
+        if self.owner.lifecycle_count() > 0
+            && self
+                .owner
+                .open_needs_empty_lifecycle(client, clean_start, now)
+        {
+            return None;
+        }
+        self.inputs.pop_front()
+    }
+
+    /// Sets the drain for a parked open and the hold of the other opens
+    /// from the parked opens, the ends turn and the lifecycle (ADR 0069,
+    /// parked opens). Called when one of them changes: a park, a release,
+    /// a close, a lifecycle step; never on the path of a step that touches
+    /// none of them.
+    #[cold]
+    fn refresh_parked_barrier(&mut self) {
+        let (drain, hold) = self.parked_open_barrier();
+        self.owner.set_parked_barrier(drain);
+        self.owner.set_opens_held(hold);
+    }
+
+    /// Whether the drain holds, and whether the opens are held: the oldest
+    /// eligible parked open, by the number of its CONNECT, needs an empty
+    /// lifecycle; the drain while no ends turn is owed, the hold of the
+    /// other opens while one is. An owed ends turn lapses when no end
+    /// waits. A parked open is eligible when no live flight or fenced end
+    /// holds its client or session and no close or detachment of its
+    /// session waits among the closing inputs.
+    fn parked_open_barrier(&mut self) -> (bool, bool) {
+        if !self.inputs.has_parked_opens() && !self.inputs.has_ready_opens() {
+            self.inputs.set_ends_turn(false);
+            return (false, false);
+        }
+        if self.inputs.ends_turn() && !self.end_waits() {
+            self.inputs.set_ends_turn(false);
+        }
+        let ends_turn = self.inputs.ends_turn();
+        let queued_ends: Vec<SessionId> = self
+            .closing_inputs
+            .iter()
+            .filter_map(|input| match input {
+                Input::EndSession { connection, .. }
+                | Input::EndSessionWill { connection, .. }
+                | Input::DetachSession { connection, .. } => Some(connection.session),
+                _ => None,
+            })
+            .collect();
+        let mut waiters: Vec<(u64, &Input)> = self
+            .inputs
+            .parked_opens()
+            .map(|(number, input, _)| (number, input))
+            .collect();
+        let ready = self.inputs.ready_opens();
+        if !ready.is_empty() {
+            let mut left = ready.len();
+            for input in self.inputs.iter() {
+                if left == 0 {
+                    break;
+                }
+                if let Some(number) = lane::open_connection(input).and_then(|c| ready.get(&c)) {
+                    waiters.push((*number, input));
+                    left -= 1;
+                }
+            }
+        }
+        waiters.sort_by_key(|(number, _)| *number);
+        for (_, input) in waiters {
+            let Some((client, clean_start, now)) = Self::open_fields(input) else {
+                continue;
+            };
+            if self.owner.client_lifecycle_busy(client)
+                || self
+                    .owner
+                    .session_of_client(client)
+                    .is_some_and(|session| queued_ends.contains(&session))
+            {
+                continue;
+            }
+            let needs = self
+                .owner
+                .open_needs_empty_lifecycle(client, clean_start, now);
+            return (needs && !ends_turn, needs && ends_turn);
+        }
+        (false, false)
     }
     /// The ordinary inputs waiting aside whose release came.
     fn inputs_released_aside(&self) -> usize {
@@ -4236,6 +4374,16 @@ impl Runtime<'_> {
             *control_budget -= 1;
             return self.control_inputs.pop_front();
         }
+        // Eligible parked opens, released, in the order of their CONNECTs,
+        // before the ends and the fresh opens, up to the first that needs
+        // an empty lifecycle, unless the ends are owed this cohort (ADR
+        // 0069, parked opens).
+        if self.inputs.has_ready_opens()
+            && !self.inputs.ends_turn()
+            && let Some(open) = self.offer_ready_open()
+        {
+            return Some(open);
+        }
         if *closing_budget > 0 {
             *closing_budget -= 1;
             let closing = self.pop_closing_input();
@@ -5111,7 +5259,10 @@ impl Runtime<'_> {
             self.will_connects.remove(&generation);
             // Its parked open leaves at once (ADR 0069, parked opens): it
             // holds no place and no barrier any more.
-            self.inputs.forget_open(generation);
+            if self.inputs.has_parked_opens() || self.inputs.has_ready_opens() {
+                self.inputs.forget_open(generation);
+                self.refresh_parked_barrier();
+            }
             self.will_pending_connects.remove(&generation);
             #[cfg(feature = "test-hooks")]
             if let Some(session) = peer.session
@@ -6034,6 +6185,8 @@ impl Runtime<'_> {
                     self.push_deferred_back(input);
                     continue;
                 }
+                // A released parked open taken now (ADR 0069, parked opens).
+                let mut parked_open_step = false;
                 match input {
                     Input::ObservedPuback {
                         connection,
@@ -6080,7 +6233,7 @@ impl Runtime<'_> {
                     }
                     Input::OpenSession { connection, .. } => {
                         if self.inputs.has_ready_opens() {
-                            self.inputs.taken_open(*connection);
+                            parked_open_step = self.inputs.taken_open(*connection);
                         }
                         if !self.peers.contains_key(connection) {
                             let conn = *connection;
@@ -6103,7 +6256,7 @@ impl Runtime<'_> {
                         ..
                     } => {
                         if self.inputs.has_ready_opens() {
-                            self.inputs.taken_open(*connection);
+                            parked_open_step = self.inputs.taken_open(*connection);
                         }
                         if !self.peers.contains_key(connection) {
                             let conn = *connection;
@@ -6227,6 +6380,9 @@ impl Runtime<'_> {
                 // A lifecycle answer, committed or refused: an open parked
                 // for the lifecycle may go once it is applied.
                 let mut lifecycle_answered = false;
+                // An end stepped, and the live operations before its step:
+                // its admission clears an ends turn (ADR 0069, parked opens).
+                let mut end_before: Option<usize> = None;
                 let mut business: Option<ConnectionGeneration> = None;
                 let mut returns_credit = false;
                 let mut is_recovery = false;
@@ -6474,6 +6630,7 @@ impl Runtime<'_> {
                     | Input::EndSession { .. }
                     | Input::EndSessionWill { .. }
                     | Input::DetachSession { .. } => {
+                        end_before = Some(self.owner.lifecycle_count());
                         returns_credit = true;
                         may_change_bindings = true;
                         may_change_timers = has_timers;
@@ -6507,6 +6664,7 @@ impl Runtime<'_> {
                         }
                     }
                     Input::ExpireSession { .. } => {
+                        end_before = Some(self.owner.lifecycle_count());
                         may_change_bindings = true;
                         may_change_timers = has_timers;
                         if has_outgoing_bindings {
@@ -7007,6 +7165,23 @@ impl Runtime<'_> {
                     self.session_cardinality_dirty = true;
                     if may_change_bindings {
                         self.bindings_dirty = true;
+                        // The ends turn and the drain for a parked open
+                        // follow the lifecycle steps (ADR 0069, parked
+                        // opens): a parked open admitted while an end
+                        // waits owes the ends the next cohort; an end
+                        // admitted clears it.
+                        if parked_open_step
+                            && opening.is_some_and(|c| {
+                                self.owner.lifecycle_op_for_connection(c).is_some()
+                            })
+                            && self.end_waits()
+                        {
+                            self.inputs.set_ends_turn(true);
+                        }
+                        if end_before.is_some_and(|before| self.owner.lifecycle_count() > before) {
+                            self.inputs.set_ends_turn(false);
+                        }
+                        self.refresh_parked_barrier();
                     }
                     match outgoing_binding_prune {
                         OutgoingPrune::None => {}
