@@ -3014,6 +3014,32 @@ fn a_failure_run_ends_with_a_rotation_ended_by_its_repair() {
     drop(open);
 }
 
+/// A promotion that cannot be made durable (its directory sync keeps
+/// failing) is a failure of the checkpoint like a failed image: reported
+/// once, with its cause.
+#[test]
+fn a_promotion_whose_directory_sync_keeps_failing_is_reported_once() {
+    let script = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![StorePoint::PromotedDirSync, StorePoint::DirectorySync],
+        break_at: Some(StorePoint::Promoting),
+        ..Script::default()
+    }));
+    let mut run = Run::new("promotion-sync-report", &script);
+    run.step_until_reached(|_| {
+        script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&StorePoint::PromotedDirSync)
+    });
+    for _ in 0..4 {
+        let _ = run.step_once();
+    }
+    let first = run.world.store.take_checkpoint_failure_notice();
+    assert!(first.is_some(), "a promotion that is not durable is not reported");
+    assert_eq!(run.world.store.take_checkpoint_failure_notice(), None, "once");
+}
+
 /// A store left at the cap of its second segment, its checkpoint not yet
 /// installed (`C = R0`), reopened while no image can be written in the
 /// temporary directory (here: the directory made read-only, as a full file
