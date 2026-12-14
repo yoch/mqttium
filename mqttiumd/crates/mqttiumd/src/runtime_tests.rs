@@ -535,6 +535,26 @@ fn wait_for_boot(writer: &Writer) -> crate::writer::Boot {
         .unwrap()
 }
 
+/// Stops a run under test when dropped: by the thread that would have
+/// stopped it, also when that thread fails.
+#[cfg(feature = "test-hooks")]
+struct CancelOnDrop<'a>(&'a AtomicBool);
+#[cfg(feature = "test-hooks")]
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Waits until the writer's thread left its start-up, its boot sent, or
+/// ended there; without a deadline, as `wait_for_boot`.
+#[cfg(feature = "test-hooks")]
+fn wait_until_entered(writer: &Writer) {
+    while !writer.entered_its_loop() && !writer.is_finished() {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// A connection the test made, whose CONNECT, sent by the test, is part of
 /// a case's set-up: its CONNECT deadline is the test's `PATIENCE`, as every
 /// other wait of a set-up, not the product's `CONNECT_DEADLINE`. The
@@ -5955,15 +5975,46 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
             },
         ));
     });
+    // The store's boot is the set-up's: the run is started on a booted
+    // writer, its own start-up deadline (ten seconds for the boot) not
+    // spent on synced writes a busy disk stalls.
+    wait_until_entered(&writer);
     let (result, client) = thread::scope(|scope| {
         let watcher = scope.spawn(|| {
+            // A client that fails ends the run as well: it would serve on.
+            let _ends = CancelOnDrop(&cancel);
             let address = ready_address(&event_path);
-            let mut client = TcpStream::connect(address).unwrap();
-            client.set_read_timeout(Some(PATIENCE)).unwrap();
-            client.write_all(&connect_v311(b"l14-kept", false)).unwrap();
-            let mut connack = [0; 4];
-            client.read_exact(&mut connack).unwrap();
-            assert_eq!(connack, [0x20, 2, 0, 0], "the session opened");
+            // The session's open is the set-up: a CONNECT the run closes
+            // at its CONNECT deadline (3 s from the acceptance, the open's
+            // commit included, which a busy disk stalls past it) is made
+            // again; each such close must be a `connect_deadline` record.
+            let deadline = Instant::now() + PATIENCE;
+            let mut remade = 0;
+            let client = loop {
+                let mut client = TcpStream::connect(address).unwrap();
+                client.set_read_timeout(Some(PATIENCE)).unwrap();
+                client.write_all(&connect_v311(b"l14-kept", false)).unwrap();
+                let mut connack = [0; 4];
+                match client.read_exact(&mut connack) {
+                    Ok(()) => {
+                        assert_eq!(connack, [0x20, 2, 0, 0], "the session opened");
+                        break client;
+                    }
+                    Err(error) => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+                        assert!(Instant::now() < deadline, "the session never opened");
+                        remade += 1;
+                    }
+                }
+            };
+            let deadline_closes = std::fs::read_to_string(&event_path)
+                .unwrap()
+                .lines()
+                .filter(|line| {
+                    line.contains("\"connection_closed\"") && line.contains("\"connect_deadline\"")
+                })
+                .count();
+            assert_eq!(remade, deadline_closes, "a CONNECT closed otherwise");
             cancel.store(true, Ordering::Relaxed);
             client
         });
@@ -5978,7 +6029,9 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
             Limits::BOUNDED,
             2,
         );
-        (result, watcher.join().unwrap())
+        let client = watcher.join();
+        let client = client.unwrap_or_else(|_| panic!("no client was served; the run: {result:?}"));
+        (result, client)
     });
     super::start::BEFORE_SHARD_STOP.with(|seam| seam.borrow_mut().take());
     assert!(
@@ -5986,6 +6039,10 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
         "the second shard was held past its deadline: {result:?}"
     );
     std::fs::write(controls.join("hold-ordinary"), b"").unwrap();
+    // The writer is held by the test, which releases it once it read the
+    // journal and the probe: the writer's stop budget (5 s) would measure
+    // those steps of the test, which a loaded disk stretches past it.
+    super::start::WRITER_STOP_BUDGET.with(|budget| budget.set(Some(PATIENCE)));
     let (run, submitted) = thread::scope(|scope| {
         let (controls, event_path) = (&controls, &event_path);
         let releaser = scope.spawn(move || {
@@ -6014,13 +6071,17 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
         let run = super::start::finish_threaded(&mut writer, &events, &cancel, result);
         (run, releaser.join().unwrap())
     });
+    super::start::WRITER_STOP_BUDGET.with(|budget| budget.set(None));
     drop(client);
     assert_eq!(
         submitted,
         Ok(false),
         "a shard submitted to the writer after its lane accepted Stop"
     );
-    assert!(matches!(&run, Err(failure) if failure.code == "shard_shutdown_deadline"));
+    assert!(
+        matches!(&run, Err(failure) if failure.code == "shard_shutdown_deadline"),
+        "the stop of the held run: {run:?}"
+    );
 
     // Recovery: the accepted Open is in the store, and a run on the same
     // file boots from it and stops clean.
@@ -6040,10 +6101,11 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
         2,
     )
     .unwrap();
+    wait_until_entered(&writer);
     let result = thread::scope(|scope| {
         let watcher = scope.spawn(|| {
+            let _ends = CancelOnDrop(&cancel);
             let _ = ready_address(&event_path);
-            cancel.store(true, Ordering::Relaxed);
         });
         let result = run_inner(
             &"127.0.0.1:0".parse().unwrap(),
