@@ -756,9 +756,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         flags
     };
     let will_outside_profile = will_fields.as_ref().is_some_and(|(_, _, properties)| {
-        ((flags >> 3) & 3) != 1
-            || properties.will_delay.is_some_and(|delay| delay != 0)
-            || properties.unsupported
+        properties.will_delay.is_some_and(|delay| delay != 0) || properties.unsupported
     });
     if props.authentication {
         return Err(Error {
@@ -767,25 +765,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             ..unsupported("AuthenticationMethodNotSupported")
         });
     }
-    // A Will QoS beyond the profile's (QoS 1) is refused with QoS not
-    // supported (MQTT-3.2.2-12); MQTT 3.1.1 has no such return code and
-    // maps it to 3 (Server unavailable).
-    if will_fields.is_some() && (flags >> 3) & 3 == 2 {
-        #[cfg(feature = "mutants")]
-        let reason = if crate::mutant::active(crate::mutant::Mutant::WillQosReasonUnspecific) {
-            0x83
-        } else {
-            0x9b
-        };
-        #[cfg(not(feature = "mutants"))]
-        let reason = 0x9b;
-        return Err(Error {
-            peer_maximum,
-            reason,
-            ..unsupported("WillQosNotSupported")
-        });
-    }
-    if flags & !(2 | 0x0c | 0x20) != 0
+    if flags & !(2 | 0x1c | 0x20) != 0
         || expiry.is_none()
         || props.unsupported
         || will_outside_profile
@@ -841,7 +821,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             let retain = flags & 0x20 != 0;
             Ok(WillSpec {
                 retain,
-                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
+                qos: check_will(flags),
                 topic: SharedBytes::copy_from(topic, bounds.max_topic.min(MAX_WILL_TOPIC_BYTES))
                     .map_err(|_| Error {
                         peer_maximum,
@@ -895,6 +875,17 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         topic_alias_maximum: props.alias_maximum.unwrap_or(0),
         request_problem_information: props.problem_information.unwrap_or(true),
     }))
+}
+
+/// The QoS of the Will a CONNECT carries, from its flags: 0, 1 and 2 are
+/// all accepted and stored (MQTT-3.1.2-12; QoS 3 was refused as a
+/// Malformed Packet before).
+fn check_will(flags: u8) -> mqttiumd_contract::packet::Qos {
+    match (flags >> 3) & 3 {
+        0 => mqttiumd_contract::packet::Qos::AtMostOnce,
+        1 => mqttiumd_contract::packet::Qos::AtLeastOnce,
+        _ => mqttiumd_contract::packet::Qos::ExactlyOnce,
+    }
 }
 
 fn identifier(input: &mut Cursor<'_>) -> Result<InboundPacketId, Error> {
@@ -1294,7 +1285,7 @@ pub fn session_refusal_for(version: Version, reason: u8) -> Result<Vec<u8>, Erro
 }
 
 /// What the configuration lets a CONNECT carry. The default is today's
-/// profile (no credentials, no empty ClientID, Will QoS 1 only).
+/// profile (no credentials, no empty ClientID).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ConnectProfile {
     /// User Name and Password are read and checked against a password file.
@@ -3267,15 +3258,24 @@ mod tests {
 
     #[test]
     fn will_profile_refusals_do_not_accept_ignored_properties() {
-        for flags in [0x04, 0x14, 0x24, 0x34] {
-            kind(
-                decode(
-                    0x10,
-                    &will_connect(EXPIRY, &[], flags, b"a/b", b"offline"),
-                    BOUNDS,
-                ),
-                ErrorKind::Unsupported,
-            );
+        // Will QoS 0 and 2, with or without Will Retain, are accepted and
+        // keep their QoS.
+        for (flags, qos) in [
+            (0x04, mqttiumd_contract::packet::Qos::AtMostOnce),
+            (0x14, mqttiumd_contract::packet::Qos::ExactlyOnce),
+            (0x24, mqttiumd_contract::packet::Qos::AtMostOnce),
+            (0x34, mqttiumd_contract::packet::Qos::ExactlyOnce),
+            (0x0c, mqttiumd_contract::packet::Qos::AtLeastOnce),
+        ] {
+            let Ok(Packet::Connect(Connect { will: Some(will), .. })) = decode(
+                0x10,
+                &will_connect(EXPIRY, &[], flags, b"a/b", b"offline"),
+                BOUNDS,
+            ) else {
+                panic!("Will flags {flags:#04x} refused");
+            };
+            assert_eq!(will.qos, qos);
+            assert_eq!(will.retain, flags & 0x20 != 0);
         }
         for properties in [
             &[0x18, 0, 0, 0, 1][..],             // nonzero delay
