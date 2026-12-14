@@ -8,7 +8,7 @@ configurations. None is a proof of that code, and none replaces its tests.
 | Module | Code | Question |
 | - | - | - |
 | `MReadBehind` | `Peer::overtakes_deferred`, `Peer::keep_behind`, `Peer::lookahead_blocked` in `crates/mqttiumd/src/runtime.rs`; `Window::all_wait_for_remote_pubrel` in `receiving.rs`; record 0060 | What may be read behind an MQTT 3.1.1 PUBLISH that waits for a slot, how much, and when does the wait end? |
-| `MReadBehindEnd` | `Runtime::judge_prefix`, `ShadowWindow::admit`, `Runtime::window_releases`, `Runtime::blocking_decision`, `Runtime::take_up_decoded_prefix`, `Runtime::on_input_ended`, `Runtime::close_at_transport_end`, `Runtime::cold_peer_prelude`, `Runtime::retry_deferred_publish` in `crates/mqttiumd/src/runtime.rs`; records 0060 and 0076 (point 5 and its amendment) | Behind a waiting publication, which packet, end or failure decides the close and with which facts, and does anything pass or follow that decision? |
+| `MReadBehindEnd` | `Runtime::judge_prefix`, `ShadowWindow::admit`, `Runtime::close_decided`, `Runtime::window_releases`, `Runtime::blocking_decision`, `Runtime::take_up_decoded_prefix`, `Runtime::on_input_ended`, `Runtime::close_at_transport_end`, `Runtime::cold_peer_prelude`, `Runtime::retry_deferred_publish` in `crates/mqttiumd/src/runtime.rs`; records 0060 and 0076 (point 5 and its amendment) | Behind a waiting publication, which packet, end or failure decides the close and with which facts, and does anything pass or follow that decision? |
 | `MSessionQuota` | `Owner::plan_admission` and `slots_by_session` in `crates/mqttiumd-core/src/owner.rs`; record 0061 | Does a session hold more QoS 2 exchanges than its bound across its connections, and when is a publication at the bound refused? |
 | `MQos0Window` | `Owner::plan_qos0_continue` and `VolatileQueue` in `crates/mqttiumd-core/src/owner/pubsub.rs`; record 0063 | Is a volatile QoS 0 burst paced by the window of its connection, in order, without one stalled socket holding another? |
 
@@ -40,8 +40,8 @@ python ../tools/formal/run_tlc.py --models-dir models/flow-pressure --list
 python ../tools/formal/run_tlc.py --models-dir models/flow-pressure
 ```
 
-36 configurations, the whole directory in about three minutes on a shared machine;
-the largest (`MReadBehindEnd-safety`, `-progress`) explore 9,777 states.
+44 configurations, the whole directory in a few minutes on a shared machine;
+the largest (`MReadBehindEnd-safety`, `-progress`) explore 19,620 states.
 
 ## MReadBehind
 
@@ -132,52 +132,68 @@ reads it.
 
 | Property | Statement | How it can fail |
 | - | - | - |
-| `CloseFactsFirst` | The close carries the facts of the first deciding packet in reception order among the packets pending when the close was decided. If none of them decides, the close carries the facts of the decision itself: the end, the failure, the bound or the deadline. | Today's code (`code-held`, `code-deadline`, below); `mut-noscan`, `mut-pass`, `mut-anyrelease`, `mut-boundfirst`. |
+| `CloseFactsFirst` | The close carries the facts of the first deciding packet in reception order among the packets pending when the close was decided. If none of them decides, the close carries the facts of the decision itself: the end, the failure, the bound, a deadline or another reason of the broker's own. | `mut-held-unjudged`, `mut-held-unjudged-malformed`, `mut-nolane`, `mut-deadline-unjudged`, `mut-own-unjudged` (below); `mut-noscan`, `mut-pass`, `mut-anyrelease`, `mut-boundfirst`. |
 | `NoPassDeciding` | A PUBREL that went ahead of the waiting publication passed nothing that `Ref` finds deciding. It restates the rule of `Runtime::blocking_decision` in another form: releases counted rather than completed. | `mut-pass-applied`. |
 | `NothingAfterDecision` | Nothing is admitted or applied once the close is decided. **This is the guard of `Runtime::retry_deferred_publish` read back on the history**; the reading loops stop once a decision is latched. | `mut-admit`. |
 | `Terminates` | Under weak fairness of the core, the transport and the writes, the connection either closes or has read everything and waits only for a PUBREL that its peer owes and has not sent. A PUBREL already received and parked does not count as owed. | `mut-blockonly`. |
 
-The safety configuration explores every scenario with `HeldJudged` and
-`DeadlineJudged` set to the repaired rule.
+The safety and progress configurations explore every scenario under the
+rule of the code.
 
-### Two counterexamples of the code at 606d9ce6
+### Closes for the broker's own reason read the decoded prefix first
 
-Two switches select a rule each: `HeldJudged` and `DeadlineJudged`. `FALSE`
-reproduces the code at `606d9ce6`; `TRUE` is the repaired rule, which the
-safety and progress configurations check. **A repair of both rules is in
-progress.** When it lands, the two configurations below set their switch to
-`TRUE` and expect `pass`; nothing else changes.
+The model first found two defects in the code at `606d9ce6`. They are now
+repaired: `Runtime::close_decided` runs the judgement of
+`Runtime::take_up_decoded_prefix` first, over what is kept behind, then the
+held packet, then the transport's lane read without waiting, in reception
+order. It uses the broker's own code only when nothing in that prefix
+decides. Three switches keep the code before the repair as mutations:
 
-`code-held` (`HeldJudged = FALSE`):
+- `HeldJudged` for the close on the lookahead bound. It now judges the
+  held packet and the lane, not only what is kept behind.
+- `DeadlineJudged` for the wire progress deadline: `Runtime::close_overdue_wire`
+  and `Runtime::retry_deferred_publish`.
+- The mutation `OwnUnjudged` for every other close the broker decides for a
+  reason of its own (`OwnClose`): Keep Alive and the connection deadlines, a
+  take-over (`Runtime::start_takeover` judges before it writes its notice),
+  the shutdown, and a delivery over the client's maximum packet size.
+
+`TRUE` (and no mutation) is the code, and the `code-` configurations check
+it. Each one is pinned to a scenario:
+
+| Configuration | Scenario | Close |
+| - | - | - |
+| `code-held` | P3, G, G, D: D held at the bound | `client_disconnect` |
+| `code-held-malformed` | P3, G, G, X: X held | `packet_refused` |
+| `code-lane` | P3, G, G, G, D: G held, D in the lane | `client_disconnect` |
+| `code-deadline` | MQTT 5, P3, D, the deadline | `client_disconnect` |
+| `code-own` | P3, D, a close of the broker's own | `client_disconnect` |
+
+The defect that `mut-held-unjudged` keeps, in the code at `606d9ce6`:
 
 - Set-up: MQTT 3.1.1, both slots awaiting the client's PUBREL, the stream
   P3, G, G, D.
 - P3 waits. G and G are kept behind, which reaches the bound.
 - D is read; `Peer::keep_behind` refuses it, so it becomes the held packet.
 - `Runtime::cold_peer_prelude` finds the lookahead blocked and every slot
-  owed. `Runtime::blocking_decision` judges `behind` only.
-- The connection closes with `receive_lookahead_capacity` and the Will is
-  published, although the client's DISCONNECT was decoded (state 10 of 10,
-  23 states).
+  owed, and `Runtime::blocking_decision` judged `behind` only.
+- The connection closed with `receive_lookahead_capacity` and the Will was
+  published, although the client's DISCONNECT had been decoded (state 10 of
+  10).
 - From the same state 9, a transport failure taken first goes through the
-  scan of `Runtime::take_up_decoded_prefix`, which reads the held packet.
-  The connection closes with `client_disconnect` and the Will is discarded.
-  The facts therefore depend on the interleaving.
+  scan, which reads the held packet, and closes with `client_disconnect`.
+  The facts therefore depended on the interleaving.
 
-A held packet that does not decode also closes on the bound, not with
-`packet_refused`. In the product the bound is `BEHIND_PACKETS`, 32 packets.
-An MQTT 3.1.1 DISCONNECT has no body, so the byte bound never refuses it.
+In the product the bound is `BEHIND_PACKETS`, 32 packets. An MQTT 3.1.1
+DISCONNECT has no body, so the byte bound never refuses it.
 
-`code-deadline` (`DeadlineJudged = FALSE`):
+The defect that `mut-deadline-unjudged` keeps:
 
 - Set-up: MQTT 5, a PUBACK pending whose write the transport has not
   reported, the stream P3, D.
 - P3 waits for the wire. D is kept behind.
-- The wire progress deadline fires: `Runtime::close_overdue_wire`, or
-  `Runtime::retry_deferred_publish` past 500 ms.
-- The connection closes with `wire_progress_deadline` without reading what
-  was decoded, and the DISCONNECT's facts are lost (state 5 of 5,
-  8 states).
+- The wire progress deadline closed with `wire_progress_deadline` without
+  reading D (state 5 of 5).
 
 ### The MQTT 5 non-equivalence, a decision on record
 
@@ -223,6 +239,11 @@ scenario flags match the tests' set-ups:
 | `mut-anyrelease` | `AnyRelease`: one pending release excuses every publication over the window | MQTT 5, one PUBACK pending, P3 waits, P4 and D kept behind, the FIN: `client_disconnect` although P4 exceeds the window (9 deep) | `one_pending_release_excuses_one_publication_over_the_window` |
 | `mut-blockonly` | `BlockOnly`: a PUBREL that may not pass is kept behind and nothing is decided | 3.1.1, P3 waits, X then PUBREL 1 kept behind, the connection open: P3 waits forever for a slot whose PUBREL is parked (stuttering at state 8) | `a_pubrel_blocked_by_a_malformed_packet_ends_the_open_connection_now` |
 | `mut-boundfirst` | `BoundFirst`: the full lookahead closes on the bound | 3.1.1, P3 waits, X and G kept behind, G held: `receive_lookahead_capacity` although X came first (10 deep) | `a_full_lookahead_ends_on_the_first_protocol_error_it_holds` |
+| `mut-held-unjudged` | `HeldJudged = FALSE`: the lookahead bound judges what is kept behind only | 3.1.1, P3 waits, G and G kept behind, D held: `receive_lookahead_capacity`, the Will published (10 deep) | `a_full_lookahead_holding_a_disconnect_closes_as_the_client_decided` |
+| `mut-held-unjudged-malformed` | `HeldJudged = FALSE` | The same with X held: `receive_lookahead_capacity`, not `packet_refused` (10 deep) | `a_full_lookahead_holding_a_malformed_packet_closes_on_its_refusal` |
+| `mut-nolane` | `NoLane`: the held packet judged, not the lane behind it | 3.1.1, P3 waits, G and G kept behind, G held, D decoded in the lane: `receive_lookahead_capacity` (11 deep) | None |
+| `mut-deadline-unjudged` | `DeadlineJudged = FALSE`: the wire progress deadline closes at once | MQTT 5, one PUBACK pending and its progress held, P3 waits, D kept behind, the client open: `wire_progress_deadline`, the Will published (5 deep) | `a_disconnect_behind_a_publication_past_its_wire_deadline_keeps_its_facts` |
+| `mut-own-unjudged` | `OwnUnjudged`: a close for the broker's own reason closes at once | 3.1.1, P3 and D decoded and unread, the client open; Keep Alive or a take-over closes: `own_reason` (4 deep) | None |
 | `mut-admit` | `AdmitWhileClosing`: no test of the decision before an admission | MQTT 5, one PUBACK pending, P3 waits, P4 kept behind, PUBREL 1 meets P4 beyond the window: `receive_maximum`; the PUBACK is written during the flush and P3 is admitted (9 deep) | `a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet` |
 
 Notes on the replays:
@@ -236,12 +257,23 @@ Notes on the replays:
   its own facts on the FIN.
 - `reach-blocked-pubrel` shows a PUBREL ending an open connection on the
   malformed packet it cannot pass.
-- `code-held`, `code-deadline` and the two `reach-` configurations of the
-  non-equivalence have no test of their own yet.
+- The lookahead tests of the repair stage what is kept behind and the held
+  packet through `Peer::keep_behind`, with 32 packets behind.
+- `mut-nolane`, `mut-own-unjudged` and the two `reach-` configurations of
+  the non-equivalence have no test of their own.
 
 Abstracted away, and not modelled:
 
 - TLS and its terminal grace;
+- what a take-over does besides its close: its notice, the new
+  connection's Open and Will (`Runtime::start_takeover`); `OwnClose` is
+  only the judgement and the close, as for Keep Alive, the connection
+  deadlines, the shutdown and a delivery over the client's maximum packet
+  size;
+- the close on a judged prefix that reads its deciding packet
+  (`PrefixOutcome::Read`, a refusal and a flush) and the one that latches it
+  (`PrefixOutcome::Latched`, a close at once) are one step with the same
+  facts;
 - a packet held behind a pending Open (the scan reads it);
 - the byte bound and the MQTT 5 maximum packet size;
 - the authorization policy;
@@ -390,8 +422,9 @@ the order received.
 | `Read` | `MReadBehindEnd` | The two reading loops of `Runtime::connections_at`: what was kept behind once no publication waits, else the held packet, else the lane. A PUBREL first meets `Runtime::blocking_decision` (`Runtime::close_on_blocking_decision`, `Runtime::read_deciding_packet`), then `Peer::overtakes_deferred` and `Peer::keep_behind`. Any other packet goes to `Runtime::packet_at`, which defers a publication or refuses it (`Runtime::refuse_receive_maximum`) | The replays of `mut-pass`, `mut-pass-applied`, `mut-blockonly` and `mut-admit`; `a_pubrel_does_not_overtake_a_publication_beyond_the_receive_maximum` |
 | `InputEnded` | `MReadBehindEnd` | `Incoming::InputEnded` taken in order: `Runtime::on_input_ended` and its scan `Runtime::take_up_decoded_prefix` (`Runtime::judge_prefix`); else the end's facts (`PeerCold::input_end`) and `Runtime::begin_closing_flush` | `a_3_1_1_disconnect_behind_a_waiting_publication_and_a_fin_discards_the_will`, `one_pending_release_excuses_one_publication_over_the_window` |
 | `TakeFailure` | `MReadBehindEnd` | `Runtime::close_at_transport_end`: the scan, then `Runtime::close` | `a_3_1_1_disconnect_decoded_before_a_reset_discards_the_will`, `a_publication_beyond_the_receive_maximum_decoded_before_a_reset_publishes_the_will` |
-| `Lookahead` | `MReadBehindEnd` | `Runtime::cold_peer_prelude`: `Peer::lookahead_blocked`, `Window::all_wait_for_remote_pubrel` and `Runtime::blocking_decision`; else the close `receive_lookahead_capacity` | `a_full_lookahead_ends_on_the_first_protocol_error_it_holds`; none yet for `code-held` |
-| `WireDeadline` | `MReadBehindEnd` | `Runtime::close_overdue_wire` and the deadline branch of `Runtime::retry_deferred_publish` | None yet (`code-deadline`) |
+| `Lookahead` | `MReadBehindEnd` | `Runtime::cold_peer_prelude`: `Peer::lookahead_blocked` and `Window::all_wait_for_remote_pubrel`, then `Runtime::close_decided` with `receive_lookahead_capacity` | `a_full_lookahead_ends_on_the_first_protocol_error_it_holds`, `a_full_lookahead_holding_a_disconnect_closes_as_the_client_decided`, `a_full_lookahead_holding_a_malformed_packet_closes_on_its_refusal` |
+| `WireDeadline` | `MReadBehindEnd` | `Runtime::close_overdue_wire` and the deadline branch of `Runtime::retry_deferred_publish`, both through `Runtime::close_decided` | `a_disconnect_behind_a_publication_past_its_wire_deadline_keeps_its_facts` |
+| `OwnClose` | `MReadBehindEnd` | `Runtime::close_decided` from the connection deadlines, the shutdown, the shard attachment faults and a delivery over the client's maximum (`broker_own_close`); `Runtime::start_takeover` and `Runtime::takeover_close` | No deterministic replay |
 | `Resume` | `MReadBehindEnd` | `Runtime::retry_deferred_publish`, which admits nothing once the close is decided | `a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet` |
 | `WriteRec`, `FinishRel` | `MReadBehindEnd` | As in `MReadBehind`; `FinishRel` also runs during the closing flush | `a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet` |
 | `Flush` | `MReadBehindEnd` | The closing flush reaches its target (`Connection::flush_complete`) and the connection retires | `the_closing_scan_writes_the_refusal_of_its_decision_on_a_half_close` |

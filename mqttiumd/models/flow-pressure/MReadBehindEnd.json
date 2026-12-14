@@ -1,7 +1,7 @@
 {
   "module": "MReadBehindEnd.tla",
   "status": "refinement",
-  "summary": "What may end an MQTT connection while a publication waits for a slot of the receive window (records 0060 and 0076 point 5 with its amendment): a DISCONNECT, packets that do not decode, a second CONNECT, a publication beyond what the window can become, the end of the peer's input and a failure of the transport after any prefix of the stream (Runtime::judge_prefix, Runtime::blocking_decision, Runtime::take_up_decoded_prefix, Peer::overtakes_deferred, Runtime::cold_peer_prelude, Runtime::retry_deferred_publish in runtime.rs). One plain connection of the default single-owner runtime. code-held and code-deadline reproduce two defects of the code at 606d9ce6 whose repair is in progress.",
+  "summary": "What may end an MQTT connection while a publication waits for a slot of the receive window (records 0060 and 0076 point 5 with its amendment): a DISCONNECT, packets that do not decode, a second CONNECT, a publication beyond what the window can become, the end of the peer's input and a failure of the transport after any prefix of the stream (Runtime::judge_prefix, Runtime::blocking_decision, Runtime::take_up_decoded_prefix, Peer::overtakes_deferred, Runtime::cold_peer_prelude, Runtime::retry_deferred_publish in runtime.rs). One plain connection of the default single-owner runtime. Runtime::close_decided reads the decoded prefix before a close the broker decides for its own reason (the lookahead bound, the wire progress deadline, the connection deadlines, a take-over); mut-held-unjudged, mut-deadline-unjudged and mut-own-unjudged keep the code before that repair.",
   "issues": [
     672
   ],
@@ -48,9 +48,21 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
       "test": "a_pubrel_does_not_overtake_a_publication_beyond_the_receive_maximum"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_full_lookahead_holding_a_disconnect_closes_as_the_client_decided"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_full_lookahead_holding_a_malformed_packet_closes_on_its_refusal"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_disconnect_behind_a_publication_past_its_wire_deadline_keeps_its_facts"
     }
   ],
-  "not_replayed": "code-held (a DISCONNECT held behind a full lookahead) and code-deadline (a DISCONNECT kept behind a waiting MQTT 5 publication when its wire progress deadline fires) have no test yet: they are defects of the code at 606d9ce6 and their witnesses come with the repair. reach-excused and reach-refused (the MQTT 5 non-equivalence) have no test of their own. a_full_lookahead_ends_on_the_first_protocol_error_it_holds stages the packets kept behind through Peer::keep_behind.",
+  "not_replayed": "mut-nolane (the lookahead bound's close without the lane) and mut-own-unjudged (a close for the broker's own reason, such as Keep Alive or a take-over, without the judgement) have no test of their own; code-lane and code-own are not replayed either. reach-excused and reach-refused (the MQTT 5 non-equivalence) have no test of their own. The lookahead tests stage the packets kept behind through Peer::keep_behind.",
   "configs": [
     {
       "config": "MReadBehindEnd-safety.cfg",
@@ -68,11 +80,61 @@
     },
     {
       "config": "MReadBehindEnd-code-held.cfg",
+      "expect": "pass",
+      "invariants": [
+        "CloseFactsFirst"
+      ]
+    },
+    {
+      "config": "MReadBehindEnd-code-held-malformed.cfg",
+      "expect": "pass",
+      "invariants": [
+        "CloseFactsFirst"
+      ]
+    },
+    {
+      "config": "MReadBehindEnd-code-lane.cfg",
+      "expect": "pass",
+      "invariants": [
+        "CloseFactsFirst"
+      ]
+    },
+    {
+      "config": "MReadBehindEnd-code-deadline.cfg",
+      "expect": "pass",
+      "invariants": [
+        "CloseFactsFirst"
+      ]
+    },
+    {
+      "config": "MReadBehindEnd-code-own.cfg",
+      "expect": "pass",
+      "invariants": [
+        "CloseFactsFirst"
+      ]
+    },
+    {
+      "config": "MReadBehindEnd-mut-held-unjudged.cfg",
       "expect": "violation",
       "invariant": "CloseFactsFirst"
     },
     {
-      "config": "MReadBehindEnd-code-deadline.cfg",
+      "config": "MReadBehindEnd-mut-held-unjudged-malformed.cfg",
+      "expect": "violation",
+      "invariant": "CloseFactsFirst"
+    },
+    {
+      "config": "MReadBehindEnd-mut-nolane.cfg",
+      "expect": "violation",
+      "invariant": "CloseFactsFirst"
+    },
+    {
+      "config": "MReadBehindEnd-mut-deadline-unjudged.cfg",
+      "expect": "violation",
+      "invariant": "CloseFactsFirst"
+    },
+    {
+      "config": "MReadBehindEnd-mut-own-unjudged.cfg",
       "expect": "violation",
       "invariant": "CloseFactsFirst"
     },
