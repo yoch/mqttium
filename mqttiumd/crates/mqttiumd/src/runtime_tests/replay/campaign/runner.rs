@@ -1472,15 +1472,28 @@ fn shut_by_client(wire: &Wire, name: &str) -> bool {
 /// No client reads a publication it did not subscribe to, one that was
 /// never published, or the Will of a client that disconnected normally;
 /// a QoS 1 publication read again by a client id is marked DUP.
+///
+/// "Again" is judged in the order the broker wrote, never by when a client
+/// read: a connection's frames are in the order of its stream, and the
+/// connections of a client id in the order they were opened (a handle is
+/// one connection), since the broker serves a session on one connection at
+/// a time. A connection taken over can still hold, unread, the first
+/// delivery the broker wrote to it before its successor's DUP copies.
 pub(super) fn foreign_oracle(wire: &Wire, violations: &mut Vec<String>) {
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut reads: Vec<(u64, &String, &Handle, &Frame)> = wire
+    let mut reads: Vec<(u64, usize, &String, &Handle, &Frame)> = wire
         .handles
         .iter()
-        .flat_map(|(name, h)| h.frames.iter().map(move |(at, f)| (*at, name, h, f)))
+        .flat_map(|(name, h)| {
+            let opened = h.open.map_or(0, |(_, _, at)| at);
+            h.frames
+                .iter()
+                .enumerate()
+                .map(move |(index, (_, f))| (opened, index, name, h, f))
+        })
         .collect();
-    reads.sort_by_key(|(at, name, _, _)| (*at, (*name).clone()));
-    for (_, name, handle, frame) in reads {
+    reads.sort_by_key(|(opened, index, name, _, _)| (*opened, *index, (*name).clone()));
+    for (_, _, name, handle, frame) in reads {
         if let Frame::Publish {
             payload,
             qos,
