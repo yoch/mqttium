@@ -1669,16 +1669,20 @@ pub(super) fn run_inner_with(
             install_owner(&runtime.wake)?;
         }
         events.emit("ready", readiness).map_err(event_failure)?;
-        // The sharded mode has no model of its own protocol yet and known
-        // open conditions (record 0066): the operator is told.
-        // So is the single-owner mode (`--io-threads 0`): no model of its
-        // pass and no full-suite proof of its own.
-        let shards = if delivery_shards > 0 {
-            format!(", delivery_shards={delivery_shards} experimental")
-        } else if crate::net::single_owner() {
-            ", io_threads=0 single-owner experimental".to_owned()
+        // The line names the serving mode and why it was chosen. The
+        // sharded mode has no model of its own protocol yet and known open
+        // conditions (record 0066): the operator is told. So is the
+        // single-owner mode: no model of its pass and of its owner's wake.
+        let mode = if crate::net::single_owner() {
+            "single-owner experimental"
         } else {
-            String::new()
+            "threaded"
+        };
+        let reason = crate::net::io_mode_reason();
+        let shards = if delivery_shards > 0 {
+            format!(", io={mode} ({reason}), delivery_shards={delivery_shards} experimental")
+        } else {
+            format!(", io={mode} ({reason})")
         };
         match storage_mode {
             crate::writer::StorageMode::Durable => {

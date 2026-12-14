@@ -3729,10 +3729,27 @@ pub fn configure_io_threads(threads: usize) {
     reactor::configure_threads(threads);
 }
 
-/// Selects the opt-in single-owner mode (`--io-threads 0`): no reactor
-/// thread; the coordinator owns the poll and runs the socket turns.
+/// Selects the single-owner mode: no reactor thread; the coordinator owns
+/// the poll and runs the socket turns. The executable selects it for a
+/// plain TCP listener without delivery shards unless the I/O threads are
+/// set, and on `--io-threads 0`.
 pub fn configure_single_owner() {
     reactor::configure_inline();
+}
+
+/// Why the serving mode was chosen, as the readiness line states it.
+static IO_MODE_REASON: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Records why the serving mode was chosen; the first record holds.
+pub fn configure_io_mode_reason(reason: &'static str) {
+    let _ = IO_MODE_REASON.set(reason);
+}
+
+/// Why the serving mode was chosen: `set` when no reason was recorded (an
+/// explicit setting, or a library caller).
+#[must_use]
+pub fn io_mode_reason() -> &'static str {
+    IO_MODE_REASON.get().copied().unwrap_or("set")
 }
 
 /// Whether the single-owner mode was selected.

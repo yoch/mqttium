@@ -57,8 +57,13 @@ jobs:
       # `kill-points` only, which no manifest may turn on: a product build
       # never carries them. The tests of the crate are run with it, among
       # them a child killed with every row of a command written and COMMIT
-      # not called.
+      # not called. This second workspace run also plays the tests of the
+      # executable in the threaded mode (`--io-threads 2` before their own
+      # options), since the first one plays them in the default, the
+      # single-owner mode of a plain TCP listener.
       - name: Kill points stay out of the product and hold in the store
+        env:
+          MQTTIUMD_TEST_BROKER_ARGS: "--io-threads 2"
         run: |
           tools/check_kill_points.sh
           cargo clippy --workspace --all-targets --features mqttiumd-lab/kill-points --locked -- -D warnings

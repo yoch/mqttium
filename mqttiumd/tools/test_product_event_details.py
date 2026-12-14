@@ -253,8 +253,13 @@ MODES = {
     "log": ["--storage-mode", "log"],
     "durable": ["--storage-mode", "durable"],
     "single-owner": ["--storage-mode", "volatile", "--io-threads", "0"],
+    "threaded": ["--storage-mode", "volatile", "--io-threads", "2"],
     "delivery-shards": ["--storage-mode", "volatile", "--delivery-shards", "1"],
 }
+
+# Without a setting of the I/O threads, plain TCP without delivery shards is
+# served by the single owner; delivery shards keep the reactor threads.
+THREADED_MODES = {"threaded", "delivery-shards"}
 
 
 def started_events(executable: Path, directory: Path, extra: list[str],
@@ -300,6 +305,7 @@ class LiveReadyEventTests(unittest.TestCase):
                 ready = [json.loads(line) for line in events.read_text().splitlines()
                          if json.loads(line).get("kind") == "ready"]
                 self.assertEqual(len(ready), 1)
+                self.assertEqual(ready[0]["details"]["single_owner"], mode not in THREADED_MODES)
                 result = check_streams([events], validators=validators)
                 self.assertEqual(result["status"], "PASS", (result.get("failure"), sorted(ready[0]["details"])))
 

@@ -1,7 +1,8 @@
-//! The opt-in single-owner mode (`--io-threads 0`): what it refuses, and the
-//! fairness and timer obligations of running the socket turns on the
-//! coordinator thread. The fairness tests also run against the threaded
-//! default, as the reference.
+//! The single-owner mode (`--io-threads 0`, the default for plain TCP
+//! without delivery shards): what it refuses, and the fairness and timer
+//! obligations of running the socket turns on the coordinator thread. The
+//! fairness tests also run against the threaded mode (`--io-threads 2`), as
+//! the reference.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

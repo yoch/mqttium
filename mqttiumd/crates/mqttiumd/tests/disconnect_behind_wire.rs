@@ -15,7 +15,10 @@ use std::time::Duration;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// The two serving modes: reactor threads, and the single owner.
-const MODES: [&[&str]; 2] = [&[], &["--io-threads", "0", "--delivery-shards", "0"]];
+const MODES: [&[&str]; 2] = [
+    &["--io-threads", "2"],
+    &["--io-threads", "0", "--delivery-shards", "0"],
+];
 
 struct Broker {
     child: Child,

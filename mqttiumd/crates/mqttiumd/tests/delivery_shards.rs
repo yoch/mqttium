@@ -1278,7 +1278,15 @@ fn the_readiness_line_marks_the_sharded_mode_experimental() {
             shards == 2,
             "{line:?}"
         );
-        assert_eq!(line.contains("experimental"), shards != 0, "{line:?}");
+        assert_eq!(line.contains("delivery_shards"), shards != 0, "{line:?}");
+        // Without a setting of the I/O threads, shards keep the threaded
+        // mode and a plain TCP listener without them is single-owner.
+        let mode = if shards == 0 {
+            "io=single-owner experimental (default for plain TCP)"
+        } else {
+            "io=threaded (default with delivery shards)"
+        };
+        assert!(line.contains(mode), "{line:?}");
     }
 }
 
