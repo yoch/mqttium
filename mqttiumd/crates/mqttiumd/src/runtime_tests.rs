@@ -9380,9 +9380,17 @@ fn disconnect_with_zero_expiry_ends_the_session(reason: u8, expected_wills: usiz
         let inspect = |directory: &Path| {
             mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap()
         };
+        // No Keep Alive: the monitor stays silent through the whole case,
+        // durable commits a loaded disk stretches past 15 s.
         let (monitor, mut monitor_client) = peer(runtime);
         runtime
-            .connect(monitor, connect_packet(b"will-monitor"))
+            .connect(
+                monitor,
+                codec::Connect {
+                    keep_alive: 0,
+                    ..connect_packet(b"will-monitor")
+                },
+            )
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut monitor_client).0, 0x20);
