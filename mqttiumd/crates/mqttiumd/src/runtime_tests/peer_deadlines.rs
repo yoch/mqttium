@@ -801,6 +801,10 @@ fn only_a_tls_close_that_entered_its_grace_waits_300_ms() {
             let (generation, mut tls) = tls_test_peer(runtime, &fixtures);
             let mut connect = connect_packet(client);
             connect.expiry = SessionExpiry::OnDisconnect;
+            // No Keep Alive: the clients are silent from their CONNECT to
+            // their DISCONNECT, through the TLS fixtures' generation and
+            // durable commits, which a loaded machine stretches past 15 s.
+            connect.keep_alive = 0;
             runtime.connect(generation, connect).unwrap();
             until(runtime, |r| r.session_requests.is_empty());
             assert_eq!(read_frame(&mut tls).0, 0x20);
