@@ -204,6 +204,22 @@ impl ExactBucket {
     }
 }
 
+/// The access policy the selection reads: allow-all until the coordinator
+/// sets one (`Owner::set_access`). A delivery shard's owner keeps the default.
+pub(super) struct Access(crate::contract::access::SharedAccess);
+
+impl Default for Access {
+    fn default() -> Self {
+        Self(alloc::sync::Arc::new(crate::contract::access::AllowAll))
+    }
+}
+
+impl core::fmt::Debug for Access {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Access")
+    }
+}
+
 /// Deterministic hash-indexed exact-map + wildcard trie pointing at indices in
 /// `Owner::routes`.
 #[derive(Debug, Default)]
@@ -212,6 +228,11 @@ pub(super) struct RouteIndex {
     wildcard: TrieNode,
     wildcard_count: usize,
     total: usize,
+    /// The policy every selection checks a route that is not fully covered
+    /// against, and how many indexed routes are not (the read checks one
+    /// selection can make at most).
+    access: Access,
+    uncovered: usize,
 }
 
 impl RouteIndex {
@@ -220,6 +241,11 @@ impl RouteIndex {
         self.wildcard = TrieNode::default();
         self.wildcard_count = 0;
         self.total = 0;
+        self.uncovered = 0;
+    }
+
+    pub(super) fn uncovered(&self) -> usize {
+        self.uncovered
     }
 
     pub(super) fn has_wildcards(&self) -> bool {
@@ -231,6 +257,7 @@ impl RouteIndex {
     }
 
     pub(super) fn insert(&mut self, index: usize, route: &Route) {
+        self.uncovered += usize::from(!route.fully_covered);
         let bytes = route.topic.as_slice();
         if bytes.contains(&b'+') || bytes.contains(&b'#') {
             self.wildcard.insert(bytes, index);
@@ -387,6 +414,18 @@ impl RouteIndex {
                     return;
                 };
                 if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
+                    continue;
+                }
+                // The read right, against the target's current rights; a
+                // fully covered route (every route under allow-all) pays
+                // this one branch.
+                if !route.fully_covered
+                    && !self.access.0.can_read(
+                        target_session.owner.as_ref().map(SharedBytes::as_slice),
+                        target_session.client_id.as_slice(),
+                        topic,
+                    )
+                {
                     continue;
                 }
                 let effective = route.max_qos.min(qos);
@@ -574,7 +613,164 @@ mod reference {
     }
 }
 
+/// Why a PUBLISH is refused before any admission: answered, routed to
+/// nobody, its connection kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PublishRefusal {
+    /// Its client may not write on its topic (MQTT 5 reason code 0x87).
+    NotAuthorized,
+}
+
+impl PublishRefusal {
+    const fn puback(self) -> PubackReason {
+        match self {
+            Self::NotAuthorized => PubackReason::NotAuthorized,
+        }
+    }
+
+    const fn pubrec(self) -> AckReason {
+        match self {
+            Self::NotAuthorized => AckReason::NotAuthorized,
+        }
+    }
+}
+
+/// Whether a client may never publish on `topic`, whatever the policy and
+/// with or without access rules: a topic starting with `$SYS` (the bridge
+/// state topics `$SYS/broker/connection/+/state` excepted, which the policy
+/// then decides) or with `$share`.
+#[must_use]
+pub fn reserved_for_broker(topic: &[u8]) -> bool {
+    if topic.starts_with(b"$SYS") {
+        return !crate::contract::topic::matches(b"$SYS/broker/connection/+/state", topic);
+    }
+    topic.starts_with(b"$share")
+}
+
 impl Owner {
+    /// The refusal of a PUBLISH of `session` on `topic`, decided against the
+    /// client's current rights when the PUBLISH arrives. The one decision
+    /// point of a refusal before admission.
+    pub(super) fn publish_refusal(&self, session: &Session, topic: &[u8]) -> Option<PublishRefusal> {
+        let denied = reserved_for_broker(topic)
+            || !self.route_index.access.0.can_write(
+                session.owner.as_ref().map(SharedBytes::as_slice),
+                session.client_id.as_slice(),
+                topic,
+            );
+        denied.then_some(PublishRefusal::NotAuthorized)
+    }
+
+    /// Answers a refused PUBLISH: nothing is admitted, stored or routed and
+    /// the connection stays. QoS 0 is answered by nothing; QoS 1 by a
+    /// PUBACK, QoS 2 by a PUBREC carrying `reason`, which ends the
+    /// exchange. The answer leaves after the answers of the publications
+    /// the connection sent before it: until then the PUBLISH waits,
+    /// unconsumed, and any applied step tries it again.
+    pub(super) fn plan_refused_publish(
+        &self,
+        session: usize,
+        publish_origin: (ConnectionGeneration, u64),
+        packet: &InboundPacket,
+        reason: PublishRefusal,
+        draft: &mut Draft,
+    ) -> Result<Change, Stop> {
+        let InboundPacket::Publish { qos, packet_id, .. } = packet else {
+            return Err(IMPOSSIBLE);
+        };
+        let Some(packet_id) = *packet_id else {
+            return Ok(Change::Nothing);
+        };
+        let (generation, order) = publish_origin;
+        let id = self.sessions.as_slice()[session].id;
+        if self.answer_owed_before(id, order) {
+            return Err(Stop::Need(CapacityNeed {
+                resource: Resource::ResultSlots,
+                amount: 1,
+                wake: WakeCondition::ResultDelivered,
+            }));
+        }
+        let frame = if *qos == Qos::AtLeastOnce {
+            OutboundFrame::Puback {
+                packet_id,
+                reason: reason.puback(),
+            }
+        } else {
+            OutboundFrame::Pubrec {
+                packet_id,
+                reason: reason.pubrec(),
+            }
+        };
+        let connection = ConnectionKey {
+            session: id,
+            generation,
+        };
+        draft.publish_frame(connection, frame, Some(order))?;
+        Ok(Change::Nothing)
+    }
+
+    /// Whether a publication `session` sent on its connection before
+    /// `order` has no answer yet (its admission pending or its answer
+    /// held): an answer made now would overtake it. Unlike
+    /// [`Owner::preceded`], the asker holds no exchange of its own.
+    fn answer_owed_before(&self, session: SessionId, order: u64) -> bool {
+        if self.unanswered_slots == 0 {
+            return false;
+        }
+        let (Some(indices), Some(generation)) = (
+            self.slots_by_session.get(&session),
+            self.connection_of(session),
+        ) else {
+            return false;
+        };
+        indices.iter().any(|index| {
+            let slot = &self.slots[index];
+            matches!(
+                slot.state,
+                SlotState::AdmissionPending(_) | SlotState::AnswerHeld { .. }
+            ) && slot
+                .place_origin
+                .is_some_and(|(origin, earlier)| origin == generation && earlier < order)
+        })
+    }
+
+    /// Installs the access policy: the coordinator calls it at start-up and
+    /// at each swap of the policy. Every route's coverage is computed again
+    /// under it before the next selection.
+    pub fn set_access(&mut self, policy: crate::contract::access::SharedAccess) {
+        self.route_index.access = Access(policy);
+        self.recompute_coverage();
+    }
+
+    /// Whether the route's target may read every topic its filter matches
+    /// under the policy in force. A route whose target is not (yet) known
+    /// is not covered: it is checked per message until recomputed.
+    pub(super) fn route_covered(&self, route: &Route) -> bool {
+        self.session_by_id
+            .get(&route.target)
+            .and_then(|&index| self.sessions.as_slice().get(index))
+            .filter(|session| session.revision == route.target_revision)
+            .is_some_and(|session| {
+                self.route_index.access.0.covers(
+                    session.owner.as_ref().map(SharedBytes::as_slice),
+                    session.client_id.as_slice(),
+                    route.topic.as_slice(),
+                )
+            })
+    }
+
+    /// Computes `fully_covered` of every route again: at the end of
+    /// recovery (routes are recovered before their sessions) and at a swap.
+    pub(super) fn recompute_coverage(&mut self) {
+        let mut uncovered = 0;
+        for index in 0..self.routes.len() {
+            let covered = self.route_covered(&self.routes.as_slice()[index]);
+            self.routes.as_mut_slice()[index].fully_covered = covered;
+            uncovered += usize::from(!covered);
+        }
+        self.route_index.uncovered = uncovered;
+    }
+
     pub(super) fn routing_work_bound(&self, input: &Input) -> u64 {
         if !matches!(
             input,
@@ -591,6 +787,7 @@ impl Owner {
         if !self.lifecycle_enabled
             && self.pubsub.connections.is_empty()
             && !self.route_index.has_wildcards()
+            && self.route_index.uncovered() == 0
             && self
                 .routes
                 .as_slice()
@@ -615,9 +812,14 @@ impl Owner {
         } else {
             8
         };
+        // Matching runs before deduplication: each matched route that is
+        // not fully covered costs one read check, overlapping filters of
+        // one subscriber included.
+        let read_checks = capacity_of(self.route_index.uncovered()).saturating_mul(4);
         targets
             .saturating_mul(per_target)
             .saturating_add(wildcard_work)
+            .saturating_add(read_checks)
             .saturating_add(capacity_of(self.routes.capacity()).min(16))
     }
 }
@@ -625,6 +827,16 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_never_publishes_on_broker_topics() {
+        for topic in ["$SYS/x", "$SYS", "$SYSTEM/x", "$SYS/broker/version", "$share/g/t", "$sharex"] {
+            assert!(reserved_for_broker(topic.as_bytes()), "{topic}");
+        }
+        for topic in ["$SYS/broker/connection/b1/state", "$SY", "a/$SYS", "$x/y", "share/x"] {
+            assert!(!reserved_for_broker(topic.as_bytes()), "{topic}");
+        }
+    }
     use crate::contract::effects::SubmitResult;
     use crate::contract::pubsub::SubscriptionOptions;
     use alloc::vec;
@@ -1893,5 +2105,325 @@ mod tests {
             )),
             "{seen:?}"
         );
+    }
+
+    // --- L17 slice B: access rules at receiver selection, refused PUBLISH ---
+
+    use crate::contract::access::{AccessCheck, AllowAll};
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    /// A policy for these tests: reads the topics that start with `read`,
+    /// covers exactly the filters of `covered`, writes everything but the
+    /// topics that start with `unwritable`. Counts its read checks.
+    struct Rules {
+        read: &'static [u8],
+        covered: &'static [&'static [u8]],
+        unwritable: Option<&'static [u8]>,
+        reads: AtomicUsize,
+    }
+    impl AccessCheck for Rules {
+        fn can_read(&self, _: Option<&[u8]>, _: &[u8], topic: &[u8]) -> bool {
+            self.reads.fetch_add(1, Relaxed);
+            topic.starts_with(self.read)
+        }
+        fn can_write(&self, _: Option<&[u8]>, _: &[u8], topic: &[u8]) -> bool {
+            !self.unwritable.is_some_and(|prefix| topic.starts_with(prefix))
+        }
+        fn covers(&self, _: Option<&[u8]>, _: &[u8], filter: &[u8]) -> bool {
+            self.covered.contains(&filter)
+        }
+    }
+    fn rules(
+        read: &'static [u8],
+        covered: &'static [&'static [u8]],
+        unwritable: Option<&'static [u8]>,
+    ) -> alloc::sync::Arc<Rules> {
+        alloc::sync::Arc::new(Rules {
+            read,
+            covered,
+            unwritable,
+            reads: AtomicUsize::new(0),
+        })
+    }
+    fn publish_on(topic: &[u8], qos: Qos, id: u16, order: u64) -> Input {
+        Input::Packet {
+            connection: ConnectionGeneration::new(1),
+            ingress_order: order,
+            packet: InboundPacket::Publish {
+                expiry: None,
+                properties: None,
+                qos,
+                topic: bytes(topic),
+                payload: bytes(b"payload"),
+                packet_id: (qos != Qos::AtMostOnce).then(|| InboundPacketId::new(id).unwrap()),
+                dup: false,
+                retain: false,
+            },
+        }
+    }
+    /// The targets of the one admission among `effects`.
+    fn admitted_targets(effects: &[(EffectId, Effect)]) -> usize {
+        effects
+            .iter()
+            .find_map(|(_, e)| match e {
+                Effect::Persist { command } => match command.recipe.get() {
+                    Recipe::AdmitPublication(admission) => Some(admission.targets.len()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("an admission")
+    }
+    fn frames(effects: &[(EffectId, Effect)]) -> Vec<OutboundFrame> {
+        effects
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Effect::EmitFrame { frame, .. } => Some(*frame),
+                _ => None,
+            })
+            .collect()
+    }
+    fn covered_flags(owner: &Owner) -> Vec<bool> {
+        owner.routes.as_slice().iter().map(|r| r.fully_covered).collect()
+    }
+
+    #[test]
+    fn covered_route_pays_no_check() {
+        let routes = [route(b"a/#", 2, Qos::AtLeastOnce, false)];
+        // Without access rules every recovered route is covered.
+        let owner = bounded_owner(&routes, 2);
+        assert_eq!(covered_flags(&owner), [true]);
+        assert_eq!(owner.route_index.uncovered(), 0);
+        // Under rules that cover the filter (and would refuse the topic if
+        // asked), QoS 1 and QoS 0 selections ask nothing.
+        for qos in [Qos::AtLeastOnce, Qos::AtMostOnce] {
+            let mut owner = bounded_owner(&routes, 2);
+            let policy = rules(b"nothing", &[b"a/#"], None);
+            owner.set_access(policy.clone());
+            connect_source(&mut owner, 1, 1);
+            let effects = apply(&mut owner, publish_on(b"a/x", qos, 1, 1));
+            if qos == Qos::AtMostOnce {
+                assert_eq!(owner.pubsub.volatile.len(), 1);
+            } else {
+                assert_eq!(admitted_targets(&effects), 1);
+            }
+            assert_eq!(policy.reads.load(Relaxed), 0, "{qos:?}");
+        }
+    }
+
+    #[test]
+    fn wide_route_filtered_per_message() {
+        let routes = [
+            route(b"a/#", 2, Qos::AtLeastOnce, false),
+            route(b"a/+", 3, Qos::AtLeastOnce, false),
+        ];
+        // QoS 1/2 admission and QoS 0 (whose delegated batch is built from
+        // the same selection): only readable topics reach the targets.
+        for qos in [Qos::AtLeastOnce, Qos::ExactlyOnce, Qos::AtMostOnce] {
+            for (topic, expected) in [(&b"a/ok"[..], 2), (&b"a/no"[..], 0)] {
+                let mut owner = bounded_owner(&routes, 3);
+                let policy = rules(b"a/ok", &[], None);
+                owner.set_access(policy.clone());
+                connect_source(&mut owner, 1, 1);
+                let effects = apply(&mut owner, publish_on(topic, qos, 1, 1));
+                let targets = if qos == Qos::AtMostOnce {
+                    owner.pubsub.volatile.len()
+                } else {
+                    admitted_targets(&effects)
+                };
+                assert_eq!(targets, expected, "{qos:?} {topic:?}");
+                assert_eq!(policy.reads.load(Relaxed), 2, "one check per matched route");
+            }
+        }
+        // The Will's selection (by ClientID) passes the same check.
+        let mut owner = bounded_owner(&routes, 3);
+        owner.set_access(rules(b"a/ok", &[], None));
+        for (topic, expected) in [(&b"a/ok"[..], 2), (&b"a/no"[..], 0)] {
+            let selected = owner
+                .route_index
+                .select_client(
+                    owner.routes.as_slice(),
+                    owner.sessions.as_slice(),
+                    &owner.session_by_id,
+                    Some(b"1"),
+                    topic,
+                    Qos::AtLeastOnce,
+                    16,
+                )
+                .unwrap();
+            assert_eq!(selected.len(), expected, "{topic:?}");
+        }
+    }
+
+    #[test]
+    fn fully_covered_recomputed() {
+        let routes = [
+            route(b"a/#", 2, Qos::AtLeastOnce, false),
+            route(b"x/#", 2, Qos::AtLeastOnce, false),
+        ];
+        // Recovery: routes come before their sessions; the end of recovery
+        // computes them under the policy in force.
+        let mut owner = bounded_owner(&routes, 2);
+        assert_eq!(covered_flags(&owner), [true, true]);
+        // A swap recomputes every route.
+        owner.set_access(rules(b"", &[b"a/#"], None));
+        assert_eq!(covered_flags(&owner), [true, false]);
+        assert_eq!(owner.route_index.uncovered(), 1);
+        // A SUBSCRIBE computes its route under the policy in force.
+        owner.push_route(route(b"a/#", 1, Qos::AtLeastOnce, false)).unwrap();
+        owner.push_route(route(b"y", 1, Qos::AtLeastOnce, false)).unwrap();
+        assert_eq!(covered_flags(&owner), [true, false, true, false]);
+        assert_eq!(owner.route_index.uncovered(), 2);
+        // A route whose target is unknown is checked per message.
+        owner.push_route(route(b"a/#", 9, Qos::AtLeastOnce, false)).unwrap();
+        assert_eq!(owner.route_index.uncovered(), 3);
+        // Removing routes recounts; swapping back covers everything known.
+        owner.remove_routes_of(SessionId::new(9));
+        assert_eq!(owner.route_index.uncovered(), 2);
+        owner.set_access(alloc::sync::Arc::new(AllowAll));
+        assert_eq!(covered_flags(&owner), [true; 4]);
+        assert_eq!(owner.route_index.uncovered(), 0);
+    }
+
+    #[test]
+    fn overlapping_filters_within_work_bound() {
+        // 64 filters of one subscriber all match `a/b/c/d/e/f`.
+        let levels = ["a", "b", "c", "d", "e", "f"];
+        let mut routes = Vec::new();
+        for mask in 1u32..64 {
+            let filter: alloc::string::String = levels
+                .iter()
+                .enumerate()
+                .map(|(i, l)| if (mask & (1 << i)) != 0 { "+" } else { *l })
+                .collect::<Vec<_>>()
+                .join("/");
+            routes.push(route(filter.as_bytes(), 2, Qos::AtLeastOnce, false));
+        }
+        routes.push(route(b"#", 2, Qos::AtLeastOnce, false));
+        let probe = publish_on(b"a/b/c/d/e/f", Qos::AtLeastOnce, 1, 2);
+        let mut allow = bounded_owner(&routes, 2);
+        connect_source(&mut allow, 1, 1);
+        let mut wide = bounded_owner(&routes, 2);
+        let policy = rules(b"a/", &[], None);
+        wide.set_access(policy.clone());
+        connect_source(&mut wide, 1, 1);
+        let (before, after) = (allow.routing_work_bound(&probe), wide.routing_work_bound(&probe));
+        assert!(after >= before + 64 * 4, "before {before}, after {after}");
+        let outcome = wide.step(
+            probe,
+            TurnGrant {
+                work_limit: WorkUnits::new(after + 1_000),
+            },
+        );
+        assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+        assert!(policy.reads.load(Relaxed) <= 64);
+        assert_eq!(admitted_targets(&drain(&mut wide)), 1);
+    }
+
+    #[test]
+    fn publish_without_write_answered_not_routed_not_closed() {
+        let routes = [route(b"#", 2, Qos::AtLeastOnce, false)];
+        for qos in [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce] {
+            let mut owner = bounded_owner(&routes, 2);
+            owner.set_access(rules(b"", &[b"#"], Some(b"a/")));
+            connect_source(&mut owner, 1, 1);
+            let effects = apply(&mut owner, publish_on(b"a/x", qos, 7, 1));
+            let id = InboundPacketId::new(7).unwrap();
+            // Nothing admitted, stored or routed, and no close.
+            assert!(
+                effects.iter().all(|(_, e)| matches!(e, Effect::EmitFrame { .. })),
+                "{qos:?}: {effects:?}"
+            );
+            assert!(owner.pubsub.volatile.is_empty());
+            let expected = match qos {
+                Qos::AtMostOnce => vec![],
+                Qos::AtLeastOnce => vec![OutboundFrame::Puback {
+                    packet_id: id,
+                    reason: PubackReason::NotAuthorized,
+                }],
+                Qos::ExactlyOnce => vec![OutboundFrame::Pubrec {
+                    packet_id: id,
+                    reason: AckReason::NotAuthorized,
+                }],
+            };
+            assert_eq!(frames(&effects), expected, "{qos:?}");
+            // A refused QoS 2 PUBLISH leaves no exchange: a PUBREL is
+            // answered as for an identifier not in use.
+            assert!(owner.slot_of(SessionId::new(1), id).is_none(), "{qos:?}");
+            // The connection goes on: an allowed PUBLISH is admitted.
+            let effects = apply(&mut owner, publish_on(b"b/x", Qos::AtLeastOnce, 8, 2));
+            assert_eq!(admitted_targets(&effects), 1);
+        }
+    }
+
+    #[test]
+    fn publish_to_broker_topics_refused_without_rules() {
+        let routes = [route(b"$SYS/#", 2, Qos::AtLeastOnce, false)];
+        for topic in [&b"$SYS/x"[..], b"$share/g/t"] {
+            let mut owner = bounded_owner(&routes, 2);
+            connect_source(&mut owner, 1, 1);
+            let effects = apply(&mut owner, publish_on(topic, Qos::AtLeastOnce, 3, 1));
+            assert_eq!(
+                frames(&effects),
+                [OutboundFrame::Puback {
+                    packet_id: InboundPacketId::new(3).unwrap(),
+                    reason: PubackReason::NotAuthorized,
+                }],
+                "{topic:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_answer_waits_for_earlier_answers() {
+        let routes = [route(b"#", 2, Qos::AtLeastOnce, false)];
+        let mut owner = bounded_owner(&routes, 2);
+        owner.set_access(rules(b"", &[b"#"], Some(b"a/")));
+        connect_source(&mut owner, 1, 1);
+        // An allowed QoS 1 PUBLISH whose admission is not answered yet.
+        let effects = apply(&mut owner, publish_on(b"b/x", Qos::AtLeastOnce, 1, 1));
+        assert_eq!(admitted_targets(&effects), 1);
+        assert!(frames(&effects).is_empty());
+        // The refused one behind it waits, unconsumed: its answer would
+        // overtake the first.
+        let outcome = owner.step_checked(publish_on(b"a/x", Qos::AtLeastOnce, 2, 2), TURN);
+        assert!(
+            matches!(
+                outcome,
+                StepOutcome::NeedCapacity {
+                    need: CapacityNeed {
+                        resource: Resource::ResultSlots,
+                        wake: WakeCondition::ResultDelivered,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(drain(&mut owner).is_empty());
+    }
+
+    #[test]
+    fn a_copy_of_an_open_exchange_follows_its_exchange() {
+        let routes = [route(b"#", 2, Qos::AtLeastOnce, false)];
+        let mut owner = bounded_owner(&routes, 2);
+        connect_source(&mut owner, 1, 1);
+        let effects = apply(&mut owner, publish_on(b"b/x", Qos::ExactlyOnce, 1, 1));
+        assert_eq!(admitted_targets(&effects), 1);
+        // The right is withdrawn while the exchange is open: the copy the
+        // client sends again is the same exchange, not a new refusal.
+        owner.set_access(rules(b"", &[b"#"], Some(b"b/")));
+        let outcome = owner.step_checked(publish_on(b"b/x", Qos::ExactlyOnce, 1, 2), TURN);
+        assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+        let effects = drain(&mut owner);
+        assert!(!frames(&effects).iter().any(|f| matches!(
+            f,
+            OutboundFrame::Pubrec {
+                reason: AckReason::NotAuthorized,
+                ..
+            }
+        )));
+        assert!(owner.slot_of(SessionId::new(1), InboundPacketId::new(1).unwrap()).is_some());
     }
 }
