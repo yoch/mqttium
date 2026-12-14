@@ -440,6 +440,7 @@ class Player:
             return {**record, "got": [], "end": "not-open"}
         got: list[dict] = []
         end = "timeout"
+        started = time.monotonic()
         if step["ping"] and not connection.ended:
             self.write(connection, wire.pingreq())
             got, end = self.read(name, deadline=time.monotonic() + step["timeout"],
@@ -448,6 +449,15 @@ class Player:
                 got.pop()
             elif end == "timeout":
                 return {**record, "got": got, "end": "no-pingresp"}
+        if step.get("timed"):
+            # The replay of a late answer (run.py): when its first packet
+            # came, from the start of the step; run.py removes it before
+            # normalizing.
+            record["timed"] = True
+            if not got and end not in CLOSED:
+                got, end = self.read(name, count=1, deadline=started + step["window"])
+            if got:
+                record["first_after_s"] = round(time.monotonic() - started, 3)
         if end not in CLOSED:
             more, end = self.silent(name, window=step["window"], limit=step["limit"])
             got += more

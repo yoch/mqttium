@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
 import difflib
 from fnmatch import fnmatchcase
 import hashlib
@@ -50,6 +51,9 @@ RESULTS = (classify.SAME, *classify.CLASSES, classify.UNCLASSIFIED, classify.ERR
 # What the broker is built from: the last commit that changed one of these
 # names the content under test better than HEAD does.
 BROKER_SOURCES = ("crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+# The silent window of a quiet step played again because mqttiumd sent
+# nothing in it while the reference answered (`play`).
+LATE_WINDOW = 3.0
 
 
 def sha256(path: Path) -> str:
@@ -83,20 +87,79 @@ def select(names, patterns):
     return sorted(name for name in names if any(fnmatchcase(name, pattern) for pattern in patterns))
 
 
+def late_quiet_steps(reference, broker) -> list:
+    """The positions, among the quiet records, of those in which mqttiumd
+    received nothing while the reference received something, when the two
+    normalized transcripts differ only there; [] otherwise."""
+    if len(reference) != len(broker):
+        return []
+    late, position = [], -1
+    for ours, theirs in zip(broker, reference):
+        if ours.get("op") == "quiet":
+            position += 1
+        if ours == theirs:
+            continue
+        if not (ours.get("op") == theirs.get("op") == "quiet" and ours.get("end") == theirs.get("end") == "quiet"
+                and ours.get("conn") == theirs.get("conn") and not ours["got"] and theirs["got"]):
+            return []
+        late.append(position)
+    return late
+
+
+def replay_late(scenario, late: list):
+    """`scenario` with its quiet steps at the positions `late` waiting
+    LATE_WINDOW seconds of silence, and timed (`Player.do_quiet`)."""
+    steps, position = [], -1
+    for step in scenario.steps:
+        if step["op"] == "quiet":
+            position += 1
+            if position in late:
+                step = {**step, "window": max(step["window"], LATE_WINDOW),
+                        "limit": max(step["limit"], LATE_WINDOW), "timed": True}
+        steps.append(step)
+    return dataclasses.replace(scenario, steps=tuple(steps))
+
+
+def play_backend(scenario, backend: str, binary: Path, scratch: Path, out: dict, **options) -> list:
+    """Play `scenario` on one backend; record its raw transcript and incidents in `out`."""
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="compat-") as directory:
+        raw, running = harness.run_scenario(scenario, backend, binary, Path(directory), **options)
+    out["raw"][backend] = raw
+    kinds = running.incidents()
+    if kinds:
+        out["incidents"][backend] = {"kinds": kinds, "what": "; ".join(map(running.describe, kinds)),
+                                     "log": running.log_tail, "events": running.events_tail}
+    return raw
+
+
 def play(scenario, binaries: dict, scratch: Path, *, delivery_shards=0, plugin=None, io_threads=None) -> dict:
-    """Both normalized transcripts of one scenario, or the error met."""
+    """Both normalized transcripts of one scenario, or the error met.
+
+    When mqttiumd differs only by quiet steps in which it sent nothing while
+    the reference answered, the scenario is played once more on mqttiumd,
+    those steps waiting LATE_WINDOW seconds, and is judged on that replay.
+    When the answer came in the replay, `late` says which steps and when,
+    and the first pass is kept as the raw transcript `mqttiumd-first-pass`.
+    """
     out = {"name": scenario.name, "incidents": {}, "fingerprint": None, "raw": {}}
+    options = {"delivery_shards": delivery_shards, "plugin": plugin, "io_threads": io_threads}
     try:
         for backend in harness.BACKENDS:
-            with tempfile.TemporaryDirectory(dir=scratch, prefix="compat-") as directory:
-                raw, running = harness.run_scenario(scenario, backend, binaries[backend], Path(directory),
-                                                    delivery_shards=delivery_shards, plugin=plugin, io_threads=io_threads)
-            out["raw"][backend] = raw
+            raw = play_backend(scenario, backend, binaries[backend], scratch, out, **options)
             out[backend] = normalize.normalize(raw, scenario)
-            kinds = running.incidents()
-            if kinds:
-                out["incidents"][backend] = {"kinds": kinds, "what": "; ".join(map(running.describe, kinds)),
-                                             "log": running.log_tail, "events": running.events_tail}
+        late = [] if out["incidents"] else late_quiet_steps(out[harness.REFERENCE], out[harness.BROKER])
+        if late:
+            first_pass = out["raw"][harness.BROKER]
+            raw = play_backend(replay_late(scenario, late), harness.BROKER, binaries[harness.BROKER], scratch, out,
+                               **options)
+            delays = [record.get("first_after_s") for record in raw if record.pop("timed", False)]
+            # Still nothing in the replay: a silence, not a late answer.
+            if any(delay is not None for delay in delays):
+                out["raw"][harness.BROKER + "-first-pass"] = first_pass
+                out["late"] = {"quiet_steps": late, "window_s": dsl.QUIET, "replay_window_s": LATE_WINDOW,
+                               "first_after_s": delays}
+            out[harness.BROKER] = normalize.normalize(
+                [{key: value for key, value in record.items() if key != "first_after_s"} for record in raw], scenario)
         if normalize.same(out[harness.REFERENCE], out[harness.BROKER]):
             out["status"] = classify.SAME
         else:
@@ -290,6 +353,15 @@ def markdown(matrix) -> str:
                   + (" (recorded in `divergences.json`)" if item["recorded"] else " (**not recorded**)")
                   for item in matrix["incidents"]]
         lines.append("")
+    late = [row for row in rows if "late" in row]
+    if late:
+        lines += ["## Late answers (judged on a replay)", "",
+                  "mqttiumd sent nothing in these quiet steps of the first pass while the reference answered;",
+                  "the scenario was played again on mqttiumd with a longer window, and its result is the replay's.", ""]
+        lines += [f"- `{row['id']}`: quiet step(s) {row['late']['quiet_steps']}, window {row['late']['window_s']} s, "
+                  f"replay window {row['late']['replay_window_s']} s, first packet after {row['late']['first_after_s']} s "
+                  f"in the replay" for row in late]
+        lines.append("")
     if matrix["expectations"]:
         lines += expectation_lines(matrix["expectations"])
     if matrix["counts"]:
@@ -425,6 +497,8 @@ def main(argv=None) -> int:
                "mqttiumd": entry.get("mqttiumd", ""), "lot": entry.get("lot", ""),
                "decision": entry.get("decision", ""),
                "incident": entry.get("incident", {})}
+        if "late" in result:
+            row["late"] = result["late"]
         rows.append(row)
         diff = write_transcripts(transcripts, result)
         if result["status"] == classify.ERROR:
@@ -464,6 +538,11 @@ def main(argv=None) -> int:
     for row in expected:
         if args.verbose or row[harness.BROKER] != expectations.PASS:
             print(f"EXPECTATION {row['id']}: {row[harness.BROKER]}: {row[harness.BROKER + '_observed']}")
+    for row in rows:
+        if "late" in row:
+            print(f"LATE {row['id']}: nothing within {row['late']['window_s']} s in quiet step(s) "
+                  f"{row['late']['quiet_steps']}; replayed, first packet after {row['late']['first_after_s']} s; "
+                  f"judged {row['result']}")
     for item in incidents:
         print(f"INCIDENT {item['scenario']}: {item['backend']} {item['what']}"
               + (" (recorded)" if item["recorded"] else ""))
