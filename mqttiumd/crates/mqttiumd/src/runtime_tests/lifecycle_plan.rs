@@ -216,8 +216,11 @@ fn room_below_the_set_size_admits_what_fits() {
 }
 
 /// Property: an ordinary PUBLISH with nothing waiting in the lifecycle
-/// queue gains no check of it: no plan, no signature, no walk. A hundred
-/// QoS 1 publications.
+/// queue and nothing live gains no work of it: no plan, no signature, no
+/// walk, and no call into the queue's work (a member taken or applied, a
+/// transition watched, the untried count): one test of the quiet
+/// lifecycle per step outside the data plane, per pop and per pass. A
+/// hundred QoS 1 publications and their store answers.
 #[test]
 fn a_publication_with_nothing_waiting_costs_no_lifecycle_choice() {
     with_runtime(128, |runtime, _| {
@@ -227,8 +230,16 @@ fn a_publication_with_nothing_waiting_costs_no_lifecycle_choice() {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut publishing).0, 0x20);
+        // One publication first: the step outside the data plane that
+        // follows the CONNECT's commit finds no live flight and leaves the
+        // lifecycle quiet.
+        runtime.packet(publisher, 0x32, publish_body(1000)).unwrap();
+        runtime.drain_inputs().unwrap();
+        group(runtime);
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
         runtime.lifecycle_plans.clear();
         runtime.lifecycle.walked = (0, 0);
+        runtime.lifecycle.calls.set(0);
         // Each publication waits for its PUBACK, as a client within its
         // Receive Maximum: handed on faster than the window the broker
         // grants is released (a PUBACK released once its write is seen),
@@ -242,6 +253,13 @@ fn a_publication_with_nothing_waiting_costs_no_lifecycle_choice() {
         assert!(runtime.lifecycle.is_empty());
         assert!(runtime.lifecycle_plans.is_empty(), "a plan was made");
         assert_eq!(runtime.lifecycle.walked, (0, 0));
+        // No call into the lifecycle's work: no member taken or applied,
+        // no transition watched, no untried count summed.
+        assert_eq!(
+            runtime.lifecycle.calls.get(),
+            0,
+            "calls into the lifecycle's work over 100 publications and their answers"
+        );
     });
 }
 

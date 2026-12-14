@@ -3525,10 +3525,18 @@ impl Runtime<'_> {
     /// The lifecycle operations a pass would still try: the members of a
     /// set not yet stepped, and one plan owed when its signature changed
     /// since it last held.
+    #[inline]
     fn lifecycle_untried(&self) -> usize {
         if self.lifecycle.is_empty() {
             return 0;
         }
+        self.lifecycle_untried_waiting()
+    }
+
+    /// `lifecycle_untried` while operations wait (out of line).
+    #[inline(never)]
+    fn lifecycle_untried_waiting(&self) -> usize {
+        self.lifecycle.count_call();
         self.lifecycle.planned_len()
             + usize::from(
                 self.lifecycle.planned_len() == 0
@@ -3681,8 +3689,9 @@ impl Runtime<'_> {
     /// next if the interactive class led and it waits. A step that keeps
     /// the count (an in-place follow-up) writes nothing. A member the
     /// owner accepted leaves the queue.
-    #[inline]
+    #[inline(never)]
     fn lifecycle_stepped(&mut self, live_before: usize, applied: bool) {
+        self.lifecycle.count_call();
         let live_after = self.owner.lifecycle_count();
         #[cfg(test)]
         let turn_before = self.lifecycle.turn;
@@ -4885,7 +4894,9 @@ impl Runtime<'_> {
     ) -> Result<Option<Input>, Failure> {
         // The members of a set the lifecycle choice admitted go first, one
         // after the other, until the set is stepped (record 0069).
-        if let Some(member) = self.lifecycle.take_planned() {
+        if !self.lifecycle.is_empty()
+            && let Some(member) = self.lifecycle.take_planned()
+        {
             return Ok(Some(member));
         }
         // A wake serves the oldest packet that waits, ahead of everything
@@ -7220,11 +7231,16 @@ impl Runtime<'_> {
                 // its transitions write the kept bits of the lifecycle
                 // choice (`lifecycle_stepped`). A step of the data plane
                 // changes no lifecycle flight (checked in test builds).
+                // Watched only outside the data plane, and only while the
+                // queue or a live flight is not quiet, or for a step that
+                // may admit one without a plan: one test otherwise.
                 let live_before = if facts.other {
                     self.owner.lifecycle_count()
                 } else {
                     0
                 };
+                let lifecycle_watch = facts.other
+                    && (facts.may_raise_lifecycle || !self.lifecycle.quiet(live_before));
                 #[cfg(test)]
                 let live_checked = self.owner.lifecycle_count();
                 // Only a planned member, or a fenced end issued again at
@@ -7373,7 +7389,7 @@ impl Runtime<'_> {
                 if let Some(input) = traced_input {
                     self.trace_selection(input, format!("{step_outcome:?}"));
                 }
-                if facts.other {
+                if lifecycle_watch {
                     self.lifecycle_stepped(
                         live_before,
                         matches!(
@@ -8326,6 +8342,7 @@ impl Runtime<'_> {
                 }
             }
             Input::Recovery { .. } => {
+                facts.may_raise_lifecycle = true;
                 facts.is_recovery = true;
                 facts.unbounded_work = true;
                 facts.may_change_bindings = true;
@@ -8345,6 +8362,7 @@ impl Runtime<'_> {
                 }
             }
             Input::ConnectionSettings { .. } | Input::Deadline { .. } => {
+                facts.may_raise_lifecycle = matches!(&*input, Input::Deadline { .. });
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
                     facts.outgoing_binding_prune = OutgoingPrune::Full;
@@ -13153,6 +13171,10 @@ struct StepFacts {
     /// concern only those inputs are read (`Runtime::applied_other_first`,
     /// `Runtime::applied_other_then`, `Runtime::other_input_settled`).
     other: bool,
+    /// A step that may admit a lifecycle flight without a plan (a deadline
+    /// issuing a fenced end again, a recovery): the live lifecycle is
+    /// watched across it however quiet the queue.
+    may_raise_lifecycle: bool,
     business: Option<ConnectionGeneration>,
     ready_work: Option<(SessionId, bool)>,
     outgoing_binding_prune: OutgoingPrune,

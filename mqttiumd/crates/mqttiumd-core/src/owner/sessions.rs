@@ -518,6 +518,7 @@ impl Owner {
     }
     /// Number of currently in-flight session lifecycle operations.
     #[must_use]
+    #[inline]
     pub fn lifecycle_count(&self) -> usize {
         self.lifecycle.len()
     }

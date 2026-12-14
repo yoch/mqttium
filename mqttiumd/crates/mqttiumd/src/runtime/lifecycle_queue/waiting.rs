@@ -237,6 +237,10 @@ pub(in crate::runtime) struct LifecycleQueue {
     /// The walks of the unsettled closes (tests).
     #[cfg(test)]
     pub(in crate::runtime) settle_walks: usize,
+    /// Calls into the queue's work that a quiet lifecycle owes nothing
+    /// (tests count them).
+    #[cfg(test)]
+    pub(in crate::runtime) calls: std::cell::Cell<u64>,
 }
 
 impl LifecycleQueue {
@@ -244,6 +248,21 @@ impl LifecycleQueue {
     #[inline]
     pub(in crate::runtime) fn is_empty(&self) -> bool {
         self.occupied == 0
+    }
+
+    /// Nothing waits, nothing is planned or being stepped, and no flight
+    /// is live (`live`, the owner's count): a step that cannot admit one
+    /// has nothing to do here (one test, two loads).
+    #[inline]
+    pub(in crate::runtime) fn quiet(&self, live: usize) -> bool {
+        self.occupied == 0 && live == 0
+    }
+
+    /// A call into the queue's work (tests count it).
+    #[inline]
+    pub(in crate::runtime) fn count_call(&self) {
+        #[cfg(test)]
+        self.calls.set(self.calls.get() + 1);
     }
 
     /// Whether a close waits unsettled.
@@ -640,6 +659,7 @@ impl LifecycleQueue {
 
     /// The next member of the planned set, for its step.
     pub(in crate::runtime) fn take_planned(&mut self) -> Option<Input> {
+        self.count_call();
         let (place, w) = self.planned.pop_front()?;
         debug_assert!(self.current.is_none(), "one member at a time");
         self.set_ended = self.planned.is_empty();
@@ -655,6 +675,7 @@ impl LifecycleQueue {
 
     /// The owner accepted the member being stepped: it leaves the queue.
     pub(in crate::runtime) fn member_applied(&mut self) {
+        self.count_call();
         let Some((place, id)) = self.current.take() else {
             return;
         };
