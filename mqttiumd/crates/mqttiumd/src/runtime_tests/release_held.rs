@@ -709,6 +709,14 @@ fn threaded_returned_room_serves_releases_and_ordinary_work() {
 /// record left at AwaitPubrel). Alone, then behind another client's
 /// publication waiting for the one exchange slot the release frees: that
 /// publication is then admitted (its PUBREC), its client still connected.
+///
+/// Behind a waiter, the coordinator's clock is frozen from the waiter's
+/// PUBLISH on: its admission must come from the release's commit, with no
+/// time passing on that clock. In real time the waiter's wait spans the
+/// releaser's durable commits, which a loaded disk stretches past the
+/// product's capacity wait (`CAPACITY_WAIT`, 5 s), after which the product
+/// rightly closes the waiter (`input_capacity`); what the test establishes
+/// does not depend on that race.
 fn a_release_behind_its_discarded_publish_completes_at_the_close(
     mode: Mode,
     behind_a_waiter: bool,
@@ -719,11 +727,13 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
         let (releaser, _client, session) =
             at_pubrec(runtime, mode, b"same-id-close", SessionExpiry::After(3600));
         let mut waiter = None;
+        let mut frozen = None;
         if behind_a_waiter {
             let (generation, client) = connected(runtime, b"same-id-waiter");
+            frozen = Some(crate::mono::Frozen::at(Instant::now()));
             runtime.packet(generation, 0x34, publish_body(8)).unwrap();
             for _ in 0..4 {
-                round(runtime, Instant::now());
+                round(runtime, crate::mono::now());
             }
             assert_eq!(
                 runtime.deferred_inputs.len(),
@@ -745,15 +755,23 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
         runtime.packet(releaser, 0x3c, publish_body(7)).unwrap();
         runtime.packet(releaser, 0x62, vec![0, 7]).unwrap();
         for _ in 0..4 {
-            round(runtime, Instant::now());
+            round(runtime, crate::mono::now());
         }
         runtime.packet(releaser, 0xe0, Vec::new()).unwrap();
-        until_gone(runtime, releaser, "the transport closed");
-        // Waits for durable commits (the release, then the detach; the
-        // waiter's admission): the harness's patience, not a window.
+        // Waits for what must happen, bounded in real time by the harness's
+        // patience; the rounds read the coordinator's clock, frozen or not.
         let deadline = Instant::now() + PATIENCE;
+        while runtime.peers.contains_key(&releaser) && Instant::now() < deadline {
+            round(runtime, crate::mono::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !runtime.peers.contains_key(&releaser),
+            "{label}: the transport closed"
+        );
+        // The release, then the detach: durable commits.
         while !detached(directory, session) && Instant::now() < deadline {
-            round(runtime, Instant::now());
+            round(runtime, crate::mono::now());
             thread::sleep(Duration::from_millis(1));
         }
         let report = runtime.rest_report();
@@ -765,11 +783,15 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
             "{label}: detached with the exchange at AwaitPubrel"
         );
         if let Some((generation, mut client)) = waiter {
-            let frames = serve_frames(runtime, &mut [&mut client], PATIENCE, |frames| {
-                has(&frames[0], 0x50, 8)
-            });
+            let deadline = Instant::now() + PATIENCE;
+            let mut frames = Vec::new();
+            while !has(&frames, 0x50, 8) && Instant::now() < deadline {
+                round(runtime, crate::mono::now());
+                frames.extend(super::page_admission::received(&mut client));
+                thread::sleep(Duration::from_millis(1));
+            }
             assert!(
-                has(&frames[0], 0x50, 8),
+                has(&frames, 0x50, 8),
                 "{label}: {frames:?}; the waiter still connected: {}; closes: {:?}",
                 runtime.peers.contains_key(&generation),
                 std::fs::read_to_string(directory.join("events.jsonl"))
@@ -780,6 +802,7 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
             );
             assert!(runtime.peers.contains_key(&generation), "{label}");
         }
+        drop(frozen);
     });
 }
 
