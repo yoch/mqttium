@@ -96,6 +96,23 @@ observations cannot be overwritten. Readiness follows exclusive writer startup,
 one durable broker epoch and complete owner recovery, not exhaustion of every
 recipient queue. An epoch belongs to the broker lifetime, not each connection.
 
+The coordinator waits at most 10 seconds for the writer's start-up (the
+store opened and the broker epoch written); past that bound the start is
+refused with `startup_deadline`. The bound is fixed: no option changes it.
+Every refusal, at start-up or while serving, is journalled as
+`startup_or_runtime_refused` with its code, and that code is the one the
+process prints (`mqttiumd refused: ...`) before it exits with status 2.
+The writer is then given 5 seconds to stop. A writer that has not ended by
+then is journalled after the refusal as `shutdown_incomplete`
+(`writer_deadline`, outcome unknown), and no `stopped` record follows; it
+does not replace the refusal's code. Only a run with no failure of its own
+returns `writer_shutdown_deadline`. The process exits without waiting for
+that writer: the store's lease, a lock on a file beside the database, ends
+with the process, and the store is left as after a loss of the process. In
+`--storage-mode log` the writer's stop writes a checkpoint image, so a
+start-up or stop on a slow medium reaches these bounds sooner than in
+`durable` mode.
+
 For initially QoS 0, keep the subscribers online. In two separate terminals,
 run these commands and wait for `subscription_ready` in their new event files:
 
