@@ -2055,6 +2055,10 @@ impl Owner {
     }
 
     fn push_route(&mut self, route: Route) -> Result<(), CoreFault> {
+        let route = Route {
+            fully_covered: self.route_covered(&route),
+            ..route
+        };
         let index = self.routes.len();
         let key = (route.target, route.topic.clone());
         self.routes
@@ -3749,10 +3753,24 @@ impl Owner {
                 qos,
                 retain,
                 packet_id,
+                topic,
                 ..
             } => {
                 if *retain && !self.lifecycle_enabled {
                     return protocol_error(draft);
+                }
+                // A PUBLISH its client may not make is refused before any
+                // admission; a copy of an exchange already open follows
+                // its exchange.
+                let open = packet_id.is_some_and(|id| self.slot_of(session.id, id).is_some());
+                if !open && let Some(reason) = self.publish_refusal(session, topic.as_slice()) {
+                    return self.plan_refused_publish(
+                        index,
+                        (connection, ingress_order),
+                        packet,
+                        reason,
+                        draft,
+                    );
                 }
                 if *qos == Qos::AtMostOnce {
                     if *retain {
@@ -5691,6 +5709,7 @@ impl Owner {
                 }
                 if *last {
                     self.recovery = None;
+                    self.recompute_coverage();
                 }
             }
             Change::Establish { session } => {
