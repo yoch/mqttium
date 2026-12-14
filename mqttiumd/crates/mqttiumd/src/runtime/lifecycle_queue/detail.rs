@@ -1,0 +1,1195 @@
+//! The set-forming rules (`plan`) explored with what the first model
+//! leaves out: unsettled closes, the interactive class split into closes
+//! (rank 0) and opens (rank 1) in one total order `(stamp, rank, seq)`, a
+//! close that a waiting open of its session depends on taking the open's
+//! stamp, operations parked out of the classes while their session has a
+//! blocking close and promoted when the count of blocking closes reaches
+//! zero on any departure, connection identity, and a room of a few
+//! operations instead of a yes or no.
+//!
+//! Every state reachable from the empty one within the depth is explored
+//! breadth first; the cycle search then looks for a reachable cycle, every
+//! answer of which includes the oldest live flight, along which an eligible
+//! operation waits while the other class is admitted.
+
+use super::super::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::time::Instant;
+
+const LIMITS: Limits = Limits {
+    places: 3,
+    open_reserve: 1,
+};
+
+/// The rules of parking under exploration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rules {
+    /// 062.
+    Specified,
+    /// Promotion only when the last blocking close leaves the settled
+    /// closes: one that leaves unsettled (cancelled, turned into a close
+    /// without store work) promotes nothing.
+    PromoteFromSettledOnly,
+    /// Nothing is parked and nothing re-keyed: a blocked operation stays
+    /// visible in its class.
+    VisibleBlocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum K {
+    OpenFresh,
+    OpenResume,
+    OpenExclusive,
+    Close,
+    Expire,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Op {
+    kind: K,
+    client: u8,
+    /// Connection generation (an expiry has none).
+    generation: u8,
+    stamp: u8,
+    seq: u8,
+    cohorts: u8,
+    overtakes: u8,
+    behind_other: bool,
+    watched: bool,
+}
+
+impl Op {
+    fn opens(&self) -> bool {
+        matches!(self.kind, K::OpenFresh | K::OpenResume | K::OpenExclusive)
+    }
+    fn session(&self) -> Option<u8> {
+        (self.kind != K::OpenFresh).then_some(self.client)
+    }
+    fn connection(&self) -> Option<u8> {
+        (self.kind != K::Expire).then_some(self.client * 2 + self.generation)
+    }
+    fn rank(&self) -> u8 {
+        u8::from(self.opens())
+    }
+    fn key(&self) -> u64 {
+        (u64::from(self.stamp) * 2 + u64::from(self.rank())) * 64 + u64::from(self.seq)
+    }
+    fn entry(&self) -> Entry<u8, u8, u8> {
+        Entry {
+            key: self.key(),
+            opens: self.opens(),
+            exclusive: self.kind == K::OpenExclusive,
+            creates_session: self.kind == K::OpenFresh,
+            may_fence: matches!(self.kind, K::OpenExclusive | K::Close | K::Expire),
+            client: self.client,
+            session: self.session(),
+            connection: self.connection(),
+        }
+    }
+    fn class(&self) -> Class {
+        if self.kind == K::Expire {
+            Class::Background
+        } else {
+            Class::Interactive
+        }
+    }
+    fn shares(&self, o: &Op) -> bool {
+        self.client == o.client
+            || (self.session().is_some() && self.session() == o.session())
+            || (self.connection().is_some() && self.connection() == o.connection())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct D {
+    closes: Vec<Op>,
+    opens: Vec<Op>,
+    unsettled: Vec<Op>,
+    bg: Vec<Op>,
+    parked: Vec<Op>,
+    /// Live flights, oldest first.
+    live: Vec<Op>,
+    route: bool,
+    retry: bool,
+    room: u8,
+    turn: Turn,
+    /// The next set formed is executed up to this many members less one.
+    cut: u8,
+    hit: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Ev {
+    Open(K, u8, u8),
+    Close(u8, u8),
+    Expire(u8),
+    Settle,
+    /// The unsettled close leaves without store work.
+    Leave,
+    DropClose(u8),
+    DropOpen(u8),
+    DropBg(u8),
+    DropParked(u8),
+    Commit(u8),
+    Refuse(u8),
+    Route,
+    Retry,
+    Room,
+}
+
+#[derive(Clone, Copy)]
+struct Cfg {
+    rules: Rules,
+    depth: usize,
+    clients: u8,
+}
+
+#[derive(Debug)]
+struct Violation {
+    property: &'static str,
+    detail: String,
+}
+
+impl D {
+    fn new() -> Self {
+        D {
+            closes: Vec::new(),
+            opens: Vec::new(),
+            unsettled: Vec::new(),
+            bg: Vec::new(),
+            parked: Vec::new(),
+            live: Vec::new(),
+            route: false,
+            retry: false,
+            room: 3,
+            turn: Turn::default(),
+            cut: 0,
+            hit: false,
+        }
+    }
+    fn interactive(&self) -> Vec<Op> {
+        let mut v: Vec<Op> = self.closes.iter().chain(&self.opens).copied().collect();
+        v.sort_by_key(Op::key);
+        v
+    }
+    fn waiting(&self) -> impl Iterator<Item = &Op> {
+        self.closes
+            .iter()
+            .chain(&self.opens)
+            .chain(&self.unsettled)
+            .chain(&self.bg)
+            .chain(&self.parked)
+    }
+    fn blocking(&self, session: Option<u8>) -> bool {
+        session.is_some()
+            && self
+                .closes
+                .iter()
+                .chain(&self.unsettled)
+                .any(|c| c.session() == session)
+    }
+    fn next_stamp(&self) -> u8 {
+        self.waiting().map(|o| o.stamp + 1).max().unwrap_or(0)
+    }
+    fn next_seq(&self) -> u8 {
+        self.waiting().map(|o| o.seq + 1).max().unwrap_or(0)
+    }
+    /// Stamps and sequences renumbered densely, keeping their order.
+    fn normalize(&mut self) {
+        let mut stamps: Vec<u8> = self.waiting().map(|o| o.stamp).collect();
+        stamps.sort_unstable();
+        stamps.dedup();
+        let mut seqs: Vec<u8> = self.waiting().map(|o| o.seq).collect();
+        seqs.sort_unstable();
+        for v in [
+            &mut self.closes,
+            &mut self.opens,
+            &mut self.unsettled,
+            &mut self.bg,
+            &mut self.parked,
+        ] {
+            for o in v.iter_mut() {
+                o.stamp =
+                    u8::try_from(stamps.binary_search(&o.stamp).expect("known")).expect("small");
+                o.seq = u8::try_from(seqs.binary_search(&o.seq).expect("known")).expect("small");
+            }
+            v.sort();
+        }
+    }
+    /// Promotes the parked operations of `session` once no close blocks it.
+    fn promote(&mut self, session: Option<u8>) {
+        if self.blocking(session) {
+            return;
+        }
+        let (back, keep): (Vec<Op>, Vec<Op>) =
+            self.parked.iter().partition(|o| o.session() == session);
+        self.parked = keep;
+        for o in back {
+            if o.kind == K::Expire {
+                self.bg.push(o);
+            } else {
+                self.opens.push(o);
+            }
+        }
+    }
+    fn place(&mut self, op: Op, rules: Rules) {
+        let blocked =
+            rules != Rules::VisibleBlocked && op.kind != K::Close && self.blocking(op.session());
+        if blocked {
+            self.parked.push(op);
+        } else if op.kind == K::Expire {
+            self.bg.push(op);
+        } else if op.kind == K::Close {
+            self.closes.push(op);
+        } else {
+            self.opens.push(op);
+        }
+    }
+}
+
+impl std::fmt::Display for D {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ops = |v: &[Op]| {
+            v.iter()
+                .map(|o| {
+                    format!(
+                        "{}{:?}(c{}g{} k{}.{}.{})",
+                        if o.watched { "*" } else { "" },
+                        o.kind,
+                        o.client,
+                        o.generation,
+                        o.stamp,
+                        o.rank(),
+                        o.seq
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        write!(
+            f,
+            "closes=[{}] opens=[{}] unsettled=[{}] bg=[{}] parked=[{}] live=[{}] route={} retry={} room={} bg_next={} cohort_bg={}",
+            ops(&self.closes),
+            ops(&self.opens),
+            ops(&self.unsettled),
+            ops(&self.bg),
+            ops(&self.parked),
+            ops(&self.live),
+            self.route,
+            self.retry,
+            self.room,
+            self.turn.bg_next,
+            self.turn.cohort_bg
+        )
+    }
+}
+
+// ---- The oracle.
+
+/// `Owner::lifecycle_admits` (no fenced end in this model) with the
+/// persistence room, `taken` operations already stepped in this set.
+fn owner_admits(d: &D, op: &Op, taken: usize) -> bool {
+    if usize::from(d.room) <= taken {
+        return false;
+    }
+    let e = op.entry();
+    let flights: Vec<Entry<u8, u8, u8>> = d.live.iter().map(Op::entry).collect();
+    if e.may_fence && flights.iter().filter(|f| f.may_fence).count() >= LIMITS.places {
+        return false;
+    }
+    if flights.is_empty() {
+        return true;
+    }
+    if e.exclusive
+        || flights.len() >= LIMITS.places
+        || flights.iter().any(|f| f.exclusive)
+        || d.route
+    {
+        return false;
+    }
+    if !e.opens
+        && flights.iter().filter(|f| !f.opens).count() >= LIMITS.places - LIMITS.open_reserve
+    {
+        return false;
+    }
+    !flights.iter().any(|f| {
+        f.client == e.client
+            || (e.session.is_some() && f.session == e.session)
+            || (e.connection.is_some() && f.connection == e.connection)
+    })
+}
+
+/// A waiting operation that must go before `op`: an earlier one (by the
+/// total order) sharing its client, session or connection, a close of its
+/// session wherever it waits, and for an expiry any close of its session.
+fn predecessor(d: &D, op: &Op) -> bool {
+    d.waiting().any(|o| {
+        o != op
+            && ((o.kind == K::Close
+                && op.session().is_some()
+                && o.session() == op.session()
+                && (op.kind != K::Close || o.key() < op.key()))
+                || (op.class() == Class::Interactive
+                    && o.class() == Class::Interactive
+                    && o.key() < op.key()
+                    && o.shares(op)))
+    })
+}
+
+fn eligible(d: &D, op: &Op) -> bool {
+    !predecessor(d, op) && !d.live.iter().any(|f| f.shares(op))
+}
+
+fn needs_empty(d: &D, op: &Op) -> bool {
+    !d.live.is_empty()
+        && !owner_admits(d, op, 0)
+        && {
+            let mut empty = d.clone();
+            empty.live.clear();
+            owner_admits(&empty, op, 0)
+        }
+        && !(!op.opens()
+            && d.live.iter().filter(|f| !f.opens()).count() >= LIMITS.places - LIMITS.open_reserve)
+}
+
+fn class_ops(d: &D, class: Class) -> Vec<Op> {
+    match class {
+        Class::Interactive => d.interactive(),
+        Class::Background => d.bg.clone(),
+    }
+}
+
+fn lead(d: &D) -> Class {
+    let bg = if d.live.is_empty() {
+        d.turn.bg_next && !d.bg.is_empty()
+    } else {
+        d.turn.cohort_bg
+    };
+    if bg {
+        Class::Background
+    } else {
+        Class::Interactive
+    }
+}
+
+fn other(c: Class) -> Class {
+    match c {
+        Class::Interactive => Class::Background,
+        Class::Background => Class::Interactive,
+    }
+}
+
+/// Every eligible operation of `class` that could be admitted, in its
+/// class order: settled closes, opens and expiries, and the parked ones
+/// (parked rightly, they are never eligible); never an unsettled close.
+fn eligible_of(d: &D, class: Class) -> Vec<Op> {
+    let mut v: Vec<Op> = d
+        .closes
+        .iter()
+        .chain(&d.opens)
+        .chain(&d.bg)
+        .chain(&d.parked)
+        .filter(|o| o.class() == class && eligible(d, o))
+        .copied()
+        .collect();
+    v.sort_by_key(|o| {
+        if class == Class::Interactive {
+            o.key()
+        } else {
+            u64::from(o.seq)
+        }
+    });
+    v
+}
+
+fn other_waits(d: &D) -> bool {
+    !eligible_of(d, other(lead(d))).is_empty()
+}
+
+fn oldest_eligible(d: &D, class: Class) -> Option<Op> {
+    eligible_of(d, class).into_iter().min_by_key(|o| o.seq)
+}
+
+fn update(d: &mut D, target: &Op, f: impl Fn(&mut Op)) {
+    for v in [
+        &mut d.closes,
+        &mut d.opens,
+        &mut d.unsettled,
+        &mut d.bg,
+        &mut d.parked,
+    ] {
+        for o in v.iter_mut() {
+            if o == target {
+                f(o);
+            }
+        }
+    }
+}
+
+fn check_admit(d: &D, op: &Op, taken: usize, first: bool) -> Result<(), Violation> {
+    let fail = |property, detail: String| Err(Violation { property, detail });
+    if !owner_admits(d, op, taken) {
+        return fail("safety: admitted what the owner refuses", format!("{op:?}"));
+    }
+    if predecessor(d, op) {
+        return fail("causal order: a predecessor waits", format!("{op:?}"));
+    }
+    if first && !d.live.is_empty() && other_waits(d) {
+        return fail(
+            "cohort closed: joined while the other class waits",
+            format!("{op:?}"),
+        );
+    }
+    // Class order: no older eligible operation of its class that fits.
+    let class = op.class();
+    for o in eligible_of(d, class) {
+        let fits = o.opens()
+            || d.live.iter().filter(|f| !f.opens()).count() < LIMITS.places - LIMITS.open_reserve;
+        if o.key() < op.key() && class == Class::Interactive && fits {
+            return fail(
+                "class order: an older eligible operation passed",
+                format!("{o:?} before {op:?}"),
+            );
+        }
+        if o.seq < op.seq && class == Class::Background && fits {
+            return fail(
+                "class order: an older eligible operation passed",
+                format!("{o:?} before {op:?}"),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_idle(d: &D, decision: &Planned) -> Result<(), Violation> {
+    // Work conservation, with its exemptions written down.
+    let closed = !d.live.is_empty() && other_waits(d);
+    if closed || (d.live.is_empty() && d.retry) {
+        return Ok(());
+    }
+    let order = [lead(d), other(lead(d))];
+    let mut ahead_needs_empty = false;
+    for class in order {
+        for o in eligible_of(d, class) {
+            if owner_admits(d, &o, 0) && !ahead_needs_empty {
+                return Err(Violation {
+                    property: if d.live.is_empty() {
+                        "no hold for ever: idle lifecycle, admissible waiter, nothing admitted"
+                    } else {
+                        "work conservation: admissible waiter left"
+                    },
+                    detail: format!("{decision:?}; {o:?}"),
+                });
+            }
+            if needs_empty(d, &o) {
+                ahead_needs_empty = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn admit(d: &mut D, op: &Op) -> Result<(), Violation> {
+    let class = op.class();
+    let waiting = other(class);
+    let was_empty = d.live.is_empty();
+    if eligible_of(d, waiting).iter().any(|o| o.watched) {
+        d.hit = true;
+    }
+    if was_empty {
+        let oldest = oldest_eligible(d, waiting);
+        let all: Vec<Op> = d.waiting().copied().collect();
+        for o in all {
+            if o.class() == class || Some(o) != oldest {
+                update(d, &o, |x| {
+                    x.behind_other = false;
+                    if x.class() != class {
+                        x.cohorts = 0;
+                        x.overtakes = 0;
+                    }
+                });
+            }
+        }
+    }
+    if let Some(o) = oldest_eligible(d, waiting) {
+        let bound = match waiting {
+            Class::Interactive => LIMITS.places - LIMITS.open_reserve,
+            Class::Background => LIMITS.places,
+        };
+        if o.behind_other {
+            return Err(Violation {
+                property: "claims 1/3: admitted the other class after it arrived behind a live cohort of it",
+                detail: format!("{o:?}"),
+            });
+        }
+        if usize::from(o.overtakes) + 1 > bound {
+            return Err(Violation {
+                property: "claims 2/4: more admissions of the other class than the bound",
+                detail: format!("{o:?}"),
+            });
+        }
+        if was_empty && o.cohorts >= 1 {
+            return Err(Violation {
+                property: "two cohorts of the other class while it waited",
+                detail: format!("{o:?}"),
+            });
+        }
+        update(d, &o, |x| {
+            x.overtakes += 1;
+            if was_empty {
+                x.cohorts += 1;
+            }
+        });
+    }
+    let found = |v: &[Op]| {
+        v.iter()
+            .position(|o| o.key() == op.key() && o.kind == op.kind)
+    };
+    if let Some(p) = found(&d.closes) {
+        d.closes.remove(p);
+    } else if let Some(p) = found(&d.opens) {
+        d.opens.remove(p);
+    } else if let Some(p) = found(&d.bg) {
+        d.bg.remove(p);
+    }
+    d.live.push(Op {
+        stamp: 0,
+        seq: 0,
+        cohorts: 0,
+        overtakes: 0,
+        behind_other: false,
+        watched: false,
+        ..*op
+    });
+    if was_empty {
+        d.turn = d.turn.on_first(class);
+    }
+    if d.bg.is_empty() {
+        d.turn = d.turn.background_emptied();
+    }
+    Ok(())
+}
+
+fn settle(mut d: D) -> Result<D, Violation> {
+    d.hit = false;
+    for _ in 0..8 {
+        if d.bg.is_empty() {
+            d.turn = d.turn.background_emptied();
+        }
+        let ib: Vec<Op> = d.interactive();
+        let ie: Vec<Entry<u8, u8, u8>> = ib.iter().map(Op::entry).collect();
+        let be: Vec<Entry<u8, u8, u8>> = d.bg.iter().map(Op::entry).collect();
+        let ue: Vec<Entry<u8, u8, u8>> = d.unsettled.iter().map(Op::entry).collect();
+        let flights: Vec<Flight<u8, u8, u8>> = d.live.iter().map(|o| o.entry().flight()).collect();
+        let live = Live {
+            flights: &flights,
+            fenced: &[],
+            in_writer: false,
+        };
+        let ext = External {
+            route_deferred: d.route,
+            will_connect_waits: false,
+            will_read_startable: false,
+            route_retry_ready: d.retry,
+            persist_room: d.room > 0,
+            control_receipts: true,
+            room: usize::from(d.room),
+            fresh_room: 3,
+        };
+        let planned = plan(&ie, &be, &ue, d.turn, &live, &ext, LIMITS);
+        let Planned::Admit(set) = planned.clone() else {
+            check_idle(&d, &planned)?;
+            return Ok(d);
+        };
+        let ops: Vec<Op> = set
+            .iter()
+            .map(|&(class, key)| {
+                let from = match class {
+                    Class::Interactive => &ib,
+                    Class::Background => &d.bg,
+                };
+                *from
+                    .iter()
+                    .find(|o| o.key() == key)
+                    .expect("planned from its class")
+            })
+            .collect();
+        let executed = if d.cut > 0 {
+            usize::from(d.cut - 1)
+        } else {
+            usize::MAX
+        };
+        let partial = executed < ops.len();
+        for (taken, op) in ops.iter().take(executed).enumerate() {
+            check_admit(&d, op, taken, taken == 0)?;
+            admit(&mut d, op)?;
+        }
+        if d.cut > 0 {
+            d.cut = 0;
+            if partial {
+                return Ok(d);
+            }
+        }
+    }
+    Err(Violation {
+        property: "no spin",
+        detail: String::new(),
+    })
+}
+
+const QI: usize = 2;
+
+fn events(d: &D, clients: u8) -> Vec<Ev> {
+    let mut v = Vec::new();
+    let interactive =
+        d.closes.len() + d.opens.len() + d.parked.iter().filter(|o| o.kind != K::Expire).count();
+    if interactive < QI {
+        for k in [K::OpenFresh, K::OpenResume, K::OpenExclusive] {
+            for c in 0..clients {
+                for g in 0..2 {
+                    v.push(Ev::Open(k, c, g));
+                }
+            }
+        }
+    }
+    if d.unsettled.is_empty() && interactive < QI {
+        for c in 0..clients {
+            for g in 0..2 {
+                // A connection with its CONNECT waiting holds no session yet.
+                if !d
+                    .waiting()
+                    .any(|o| o.opens() && o.client == c && o.generation == g)
+                {
+                    v.push(Ev::Close(c, g));
+                }
+            }
+        }
+    }
+    if !d.waiting().any(|o| o.kind == K::Expire) {
+        for c in 0..clients {
+            v.push(Ev::Expire(c));
+        }
+    }
+    if !d.unsettled.is_empty() {
+        v.push(Ev::Settle);
+        v.push(Ev::Leave);
+    }
+    for (n, kind) in [d.closes.len(), d.opens.len(), d.bg.len(), d.parked.len()]
+        .into_iter()
+        .zip(0..)
+    {
+        for k in 0..n {
+            let k = u8::try_from(k).expect("small");
+            v.push(match kind {
+                0 => Ev::DropClose(k),
+                1 => Ev::DropOpen(k),
+                2 => Ev::DropBg(k),
+                _ => Ev::DropParked(k),
+            });
+        }
+    }
+    for mask in 1..(1u8 << d.live.len()) {
+        v.push(Ev::Commit(mask));
+    }
+    if d.cut == 0 {
+        for k in 0..3 {
+            v.push(Ev::Refuse(k));
+        }
+    }
+    v.extend([Ev::Route, Ev::Retry, Ev::Room]);
+    v
+}
+
+fn apply(mut d: D, ev: Ev, rules: Rules) -> D {
+    match ev {
+        Ev::Open(kind, client, generation) => {
+            arrive_interactive(&mut d, kind, client, generation, rules)
+        }
+        Ev::Close(client, generation) => {
+            arrive_interactive(&mut d, K::Close, client, generation, rules)
+        }
+        Ev::Expire(client) => {
+            let op = Op {
+                kind: K::Expire,
+                client,
+                generation: 0,
+                stamp: d.next_stamp(),
+                seq: d.next_seq(),
+                cohorts: 0,
+                overtakes: 0,
+                behind_other: !d.live.is_empty() && !d.turn.cohort_bg,
+                watched: false,
+            };
+            d.place(op, rules);
+            d.normalize();
+            arrived(&mut d, op);
+        }
+        Ev::Settle => {
+            let c = d.unsettled.remove(0);
+            d.closes.push(c);
+        }
+        Ev::Leave => {
+            let c = d.unsettled.remove(0);
+            if rules != Rules::PromoteFromSettledOnly {
+                d.promote(c.session());
+            }
+        }
+        Ev::DropClose(k) => {
+            let c = d.closes.remove(usize::from(k));
+            d.promote(c.session());
+        }
+        Ev::DropOpen(k) => {
+            d.opens.remove(usize::from(k));
+        }
+        Ev::DropBg(k) => {
+            d.bg.remove(usize::from(k));
+        }
+        Ev::DropParked(k) => {
+            d.parked.remove(usize::from(k));
+        }
+        Ev::Commit(mask) => {
+            for k in (0..d.live.len()).rev() {
+                if mask & (1 << k) != 0 {
+                    let f = d.live.remove(k);
+                    if f.kind == K::Close {
+                        d.promote(f.session());
+                    }
+                    if d.live.is_empty() {
+                        d.turn = d.turn.on_empty(!d.bg.is_empty());
+                    }
+                }
+            }
+        }
+        Ev::Refuse(k) => d.cut = k + 1,
+        Ev::Route => d.route = !d.route,
+        Ev::Retry => d.retry = !d.retry,
+        Ev::Room => d.room = (d.room + 1) % 4,
+    }
+    d
+}
+
+fn arrive_interactive(d: &mut D, kind: K, client: u8, generation: u8, rules: Rules) {
+    let mut op = Op {
+        kind,
+        client,
+        generation,
+        stamp: d.next_stamp(),
+        seq: d.next_seq(),
+        cohorts: 0,
+        overtakes: 0,
+        behind_other: false,
+        watched: false,
+    };
+    if kind == K::Close {
+        // A close a waiting open of its session depends on takes
+        // the open's stamp.
+        if rules != Rules::VisibleBlocked
+            && let Some(s) = d
+                .opens
+                .iter()
+                .chain(&d.parked)
+                .filter(|o| {
+                    o.opens() && o.session() == op.session() && o.connection() != op.connection()
+                })
+                .map(|o| o.stamp)
+                .min()
+        {
+            op.stamp = op.stamp.min(s);
+        }
+        d.unsettled.push(op);
+        if rules != Rules::VisibleBlocked {
+            let (park, keep): (Vec<Op>, Vec<Op>) =
+                d.opens.iter().partition(|o| o.session() == op.session());
+            d.opens = keep;
+            d.parked.extend(park);
+            let (park, keep): (Vec<Op>, Vec<Op>) =
+                d.bg.iter().partition(|o| o.session() == op.session());
+            d.bg = keep;
+            d.parked.extend(park);
+        }
+    } else {
+        op.behind_other = !d.live.is_empty() && d.turn.cohort_bg;
+        d.place(op, rules);
+    }
+    d.normalize();
+    arrived(d, op);
+}
+
+/// The claims about an arrival concern the oldest eligible operation of
+/// its class only.
+fn arrived(d: &mut D, op: Op) {
+    let mut placed = op;
+    // Find it again after renumbering: the newest sequence.
+    let newest = d.waiting().map(|o| o.seq).max().expect("it waits");
+    if let Some(o) = d.waiting().find(|o| o.seq == newest) {
+        placed = *o;
+    }
+    if oldest_eligible(d, placed.class()) != Some(placed) {
+        update(d, &placed, |x| x.behind_other = false);
+    }
+}
+
+// The admission of a planned close leaves `closes`: promote its parked
+// operations when it was the last blocking close.
+fn promote_after_admissions(d: &mut D, before: &D) {
+    for c in before.closes.iter() {
+        if !d.closes.contains(c) {
+            d.promote(c.session());
+        }
+    }
+}
+
+fn step(d: &D, ev: Ev, cfg: &Cfg) -> Result<(D, D), Violation> {
+    let raw = apply(d.clone(), ev, cfg.rules);
+    let before = raw.clone();
+    let mut next = settle(raw.clone())?;
+    promote_after_admissions(&mut next, &before);
+    // A promotion is an opportunity too.
+    let next = if next.waiting().count() != before.waiting().count() || next != before {
+        let hit = next.hit;
+        let mut again = settle(next)?;
+        again.hit |= hit;
+        again
+    } else {
+        next
+    };
+    Ok((raw, next))
+}
+
+struct Report {
+    states: usize,
+    transitions: u64,
+    depth: usize,
+    secs: f64,
+    violation: Option<String>,
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "states {}, transitions {}, depth {}, {:.1} s",
+            self.states, self.transitions, self.depth, self.secs
+        )?;
+        if let Some(v) = &self.violation {
+            write!(f, "\n{v}")?;
+        }
+        Ok(())
+    }
+}
+
+fn trace(nodes: &[(D, usize, Option<Ev>)], at: usize) -> String {
+    let mut chain = Vec::new();
+    let mut c = at;
+    while c != usize::MAX {
+        chain.push(c);
+        c = nodes[c].1;
+    }
+    chain.reverse();
+    let mut out = String::new();
+    for c in chain {
+        let _ = writeln!(out, "  {:?} -> {}", nodes[c].2, nodes[c].0);
+    }
+    out
+}
+
+const MAX_STATES: usize = 3_000_000;
+
+/// Breadth first from the empty state.
+fn explore(cfg: &Cfg) -> (Report, Vec<(D, usize, Option<Ev>)>) {
+    let start = Instant::now();
+    let mut nodes: Vec<(D, usize, Option<Ev>)> = vec![(D::new(), usize::MAX, None)];
+    let mut index: HashMap<D, usize> = HashMap::from([(D::new(), 0)]);
+    let mut report = Report {
+        states: 0,
+        transitions: 0,
+        depth: 0,
+        secs: 0.0,
+        violation: None,
+    };
+    let mut level = 0..1;
+    for depth in 0..cfg.depth {
+        let end = nodes.len();
+        for id in level.clone() {
+            let d = nodes[id].0.clone();
+            for ev in events(&d, cfg.clients) {
+                report.transitions += 1;
+                match step(&d, ev, cfg) {
+                    Ok((_, mut next)) => {
+                        next.hit = false;
+                        if !index.contains_key(&next) {
+                            index.insert(next.clone(), nodes.len());
+                            nodes.push((next, id, Some(ev)));
+                        }
+                    }
+                    Err(v) => {
+                        let raw = apply(d.clone(), ev, cfg.rules);
+                        report.violation = Some(format!(
+                            "VIOLATION {}: {}\n{}  {ev:?} -> before settling: {raw}",
+                            v.property,
+                            v.detail,
+                            trace(&nodes, id)
+                        ));
+                        report.depth = depth + 1;
+                        report.states = nodes.len();
+                        report.secs = start.elapsed().as_secs_f64();
+                        return (report, nodes);
+                    }
+                }
+            }
+            assert!(
+                nodes.len() <= MAX_STATES,
+                "outgrew its bound at depth {}",
+                depth + 1
+            );
+        }
+        report.depth = depth + 1;
+        level = end..nodes.len();
+    }
+    report.states = nodes.len();
+    report.secs = start.elapsed().as_secs_f64();
+    (report, nodes)
+}
+
+/// The cycle search over the reachable states, each waiting operation of
+/// each in turn watched: a reachable cycle (arrivals, answers that include
+/// the oldest live flight, drops of others, settling and leaving of the
+/// unsettled close), never emptying the lifecycle, along which the watched
+/// operation waits and an operation of the other class is admitted while
+/// the watched one is eligible.
+fn lasso(nodes: &[(D, usize, Option<Ev>)], cfg: &Cfg, reach: usize) -> (usize, Option<String>) {
+    let mut seen: HashSet<D> = HashSet::new();
+    let mut graph: Vec<D> = Vec::new();
+    let mut level: Vec<usize> = Vec::new();
+    let mut index: HashMap<D, usize> = HashMap::new();
+    for (d, ..) in nodes {
+        for k in 0..d.waiting().count() {
+            let mut w = d.clone();
+            let target = *w.waiting().nth(k).expect("k");
+            update(&mut w, &target, |x| x.watched = true);
+            if seen.insert(w.clone()) {
+                index.insert(w.clone(), graph.len());
+                graph.push(w);
+                level.push(0);
+            }
+        }
+    }
+    let mut succ: Vec<Vec<(usize, bool, Ev)>> = Vec::new();
+    let mut id = 0;
+    while id < graph.len() {
+        let d = graph[id].clone();
+        let mut out = Vec::new();
+        // Beyond `reach` events from a seed, a state is a target only: a
+        // cycle found is real, its absence holds within the reach.
+        let evs = if level[id] < reach {
+            events(&d, cfg.clients)
+        } else {
+            Vec::new()
+        };
+        for ev in evs {
+            let allowed = match ev {
+                Ev::Commit(mask) => mask & 1 != 0,
+                Ev::DropClose(k) => !d.closes[usize::from(k)].watched,
+                Ev::DropOpen(k) => !d.opens[usize::from(k)].watched,
+                Ev::DropBg(k) => !d.bg[usize::from(k)].watched,
+                Ev::DropParked(k) => !d.parked[usize::from(k)].watched,
+                Ev::Open(..) | Ev::Close(..) | Ev::Expire(_) | Ev::Settle => true,
+                Ev::Leave => !d.unsettled.iter().any(|o| o.watched),
+                _ => false,
+            };
+            if !allowed {
+                continue;
+            }
+            let Ok((raw, mut next)) = step(&d, ev, cfg) else {
+                continue;
+            };
+            if !next.waiting().any(|o| o.watched) {
+                continue;
+            }
+            let hit = next.hit;
+            next.hit = false;
+            let to = if let Some(&t) = index.get(&next) {
+                t
+            } else {
+                index.insert(next.clone(), graph.len());
+                graph.push(next.clone());
+                level.push(level[id] + 1);
+                graph.len() - 1
+            };
+            if !d.live.is_empty() && !raw.live.is_empty() && !next.live.is_empty() {
+                out.push((to, hit, ev));
+            }
+            assert!(
+                graph.len() <= MAX_STATES,
+                "the cycle search outgrew its bound"
+            );
+        }
+        succ.push(out);
+        id += 1;
+    }
+    // A hit edge inside a strongly connected component (iterative Tarjan).
+    let n = graph.len();
+    let mut idx = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on = vec![false; n];
+    let mut comp = vec![usize::MAX; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let (mut counter, mut ncomp) = (0usize, 0usize);
+    for root in 0..n {
+        if idx[root] != usize::MAX {
+            continue;
+        }
+        let mut call: Vec<(usize, usize)> = vec![(root, 0)];
+        idx[root] = counter;
+        low[root] = counter;
+        counter += 1;
+        stack.push(root);
+        on[root] = true;
+        while let Some(&(v, i)) = call.last() {
+            if i < succ[v].len() {
+                if let Some(top) = call.last_mut() {
+                    top.1 += 1;
+                }
+                let w = succ[v][i].0;
+                if idx[w] == usize::MAX {
+                    idx[w] = counter;
+                    low[w] = counter;
+                    counter += 1;
+                    stack.push(w);
+                    on[w] = true;
+                    call.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(idx[w]);
+                }
+            } else {
+                call.pop();
+                if let Some(&(u, _)) = call.last() {
+                    low[u] = low[u].min(low[v]);
+                }
+                if low[v] == idx[v] {
+                    loop {
+                        let w = stack.pop().expect("on the stack");
+                        on[w] = false;
+                        comp[w] = ncomp;
+                        if w == v {
+                            break;
+                        }
+                    }
+                    ncomp += 1;
+                }
+            }
+        }
+    }
+    for v in 0..n {
+        for &(w, hit, ev) in &succ[v] {
+            if !hit || comp[v] != comp[w] {
+                continue;
+            }
+            // The way back from w to v inside the component.
+            let mut prev: HashMap<usize, usize> = HashMap::new();
+            let mut q = VecDeque::from([w]);
+            let mut visited = HashSet::from([w]);
+            while let Some(x) = q.pop_front() {
+                if x == v {
+                    break;
+                }
+                for &(y, _, _) in &succ[x] {
+                    if comp[y] == comp[v] && visited.insert(y) {
+                        prev.insert(y, x);
+                        q.push_back(y);
+                    }
+                }
+            }
+            let mut out = String::new();
+            let _ = writeln!(out, "  from: {}", graph[v]);
+            let _ = writeln!(out, "  {ev:?} -> {}", graph[w]);
+            let mut back = Vec::new();
+            let mut x = v;
+            while x != w {
+                back.push(x);
+                x = prev[&x];
+            }
+            for x in back.into_iter().rev() {
+                let _ = writeln!(out, "  -> {}", graph[x]);
+            }
+            return (n, Some(out));
+        }
+    }
+    (graph.len(), None)
+}
+
+/// `MQTTIUMD_LIFECYCLE_DETAIL=clients,depth` replaces a default bound.
+fn bound(default: (u8, usize)) -> (u8, usize) {
+    std::env::var("MQTTIUMD_LIFECYCLE_DETAIL")
+        .ok()
+        .and_then(|s| {
+            let (c, d) = s.split_once(',')?;
+            Some((c.trim().parse().ok()?, d.trim().parse().ok()?))
+        })
+        .unwrap_or(default)
+}
+
+fn run(rules: Rules, clients: u8, depth: usize, cycles: bool) -> (Option<String>, Option<String>) {
+    let cfg = Cfg {
+        rules,
+        depth,
+        clients,
+    };
+    let (report, _) = explore(&cfg);
+    println!("detail {rules:?}, {clients} clients: {report}");
+    let found = report.violation.clone();
+    let cycle = if cycles && found.is_none() {
+        let start = Instant::now();
+        // The search starts from the states of the first two events and
+        // follows its events four more from them.
+        let seeds = explore(&Cfg { depth: 2, ..cfg }).1;
+        let (states, c) = lasso(&seeds, &cfg, 4);
+        println!(
+            "detail {rules:?} cycles: states {states}, {:.1} s{}",
+            start.elapsed().as_secs_f64(),
+            c.as_ref()
+                .map(|t| format!("\nUNBOUNDED WAIT\n{t}"))
+                .unwrap_or_default()
+        );
+        c
+    } else {
+        None
+    };
+    (found, cycle)
+}
+
+/// 062 with unsettled closes, re-keying, parking, connections and a room
+/// of 0 to 3: every sequence from the empty state up to the depth, and the
+/// cycle search over what it reaches.
+#[test]
+fn the_set_forming_function_with_closes_parking_and_room() {
+    // Three clients to depth 4; two clients deeper, and the cycle search
+    // over the states two clients reach.
+    let (clients, depth) = bound((3, 4));
+    let (found, _) = run(Rules::Specified, clients, depth, false);
+    assert!(found.is_none(), "{found:?}");
+    let (found, cycle) = run(Rules::Specified, 2, 5, true);
+    assert!(found.is_none() && cycle.is_none(), "{found:?} {cycle:?}");
+}
+
+/// Promotion forgotten when an unsettled close leaves without store work:
+/// the parked operation is ineligible for ever.
+#[test]
+fn finds_a_parked_operation_never_promoted() {
+    let (found, _) = run(Rules::PromoteFromSettledOnly, 3, 5, false);
+    let found = found.expect("found");
+    assert!(found.contains("no hold for ever"), "{found}");
+}
+
+/// A blocked operation left visible, keys not taken: the open and the
+/// close of its session wait for each other, or the open passes it.
+#[test]
+fn finds_a_blocked_operation_left_visible() {
+    let (found, _) = run(Rules::VisibleBlocked, 3, 5, false);
+    let found = found.expect("found");
+    assert!(
+        found.contains("causal order") || found.contains("no hold for ever"),
+        "{found}"
+    );
+}
