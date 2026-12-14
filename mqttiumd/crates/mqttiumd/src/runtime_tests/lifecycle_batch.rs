@@ -26,6 +26,8 @@ fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) {
         let (generation, mut client) = peer(runtime);
         let mut connect = connect_packet(format!("due-{n}").as_bytes());
         connect.expiry = SessionExpiry::After(1);
+        // Closed by the test once open: no Keep Alive runs out first.
+        connect.keep_alive = 0;
         runtime.connect(generation, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         read_frame(&mut client);
@@ -98,8 +100,22 @@ fn an_unrelated_open_joins_the_groups_of_queued_expiries() {
 #[test]
 fn a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains() {
     let clock = Arc::new(FakeClock::new(sample(0)));
-    with_runtime_clock(128, clock.clone(), |runtime, _| {
-        let (publisher, mut client) = connected(runtime, b"publisher");
+    with_runtime_clock(128, clock.clone(), |runtime, directory| {
+        // No Keep Alive: the publisher sends nothing while the set-up
+        // detaches and expires its sessions, which a loaded disk stretches
+        // past 15 s; closed, its PUBLISH would be dropped unheld.
+        let (publisher, mut client) = peer(runtime);
+        runtime
+            .connect(
+                publisher,
+                codec::Connect {
+                    keep_alive: 0,
+                    ..connect_packet(b"publisher")
+                },
+            )
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
         let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
         queue_due_expiries(runtime, &clock, 2 * places);
         runtime.drain_inputs().unwrap();
@@ -109,7 +125,8 @@ fn a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains
         runtime.drain_inputs().unwrap();
         assert!(
             !runtime.deferred_inputs.is_empty(),
-            "the PUBLISH was not held by the live lifecycle"
+            "the PUBLISH was not held by the live lifecycle; closed on their own: {:?}",
+            closed_on_their_own(directory)
         );
         let mut held_group = runtime.owner.lifecycle_count();
         let deadline = Instant::now() + PATIENCE;
@@ -150,12 +167,7 @@ fn a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
         let (holder, mut first) = peer(runtime);
-        runtime
-            .connect(
-                holder,
-                will_connect(b"will-holder", SessionExpiry::After(600)),
-            )
-            .unwrap();
+        runtime.connect(holder, holder_connect()).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut first).0, 0x20);
         queue_due_expiries(runtime, &clock, 4 * places);
@@ -216,10 +228,36 @@ fn a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_
     });
 }
 
+/// The reconnect's CONNECT, without a Keep Alive: it waits for the Will
+/// read, the Will's admission and its own open, durable commits a loaded
+/// disk stretches past the 15 s a Keep Alive of 10 s allows, which runs
+/// before the CONNACK too.
 fn connect_packet_expiring(client: &[u8], seconds: u32) -> codec::Connect {
     let mut connect = connect_packet(client);
     connect.expiry = SessionExpiry::After(seconds);
+    connect.keep_alive = 0;
     connect
+}
+
+/// The Will holder's CONNECT, without a Keep Alive: its client sends no
+/// packet while the set-up detaches and expires dozens of sessions, each
+/// with durable commits, which a loaded disk stretches past the 15 s a
+/// Keep Alive of 10 s allows. The holder's end is the test's to make.
+fn holder_connect() -> codec::Connect {
+    codec::Connect {
+        keep_alive: 0,
+        ..will_connect(b"will-holder", SessionExpiry::After(600))
+    }
+}
+
+/// The connections the journal records closed other than by the test.
+fn closed_on_their_own(directory: &Path) -> Vec<String> {
+    std::fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("\"connection_closed\"") && !line.contains("test_lost"))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// As the reconnect above, with the coordinator's clock frozen once the
@@ -231,15 +269,10 @@ fn connect_packet_expiring(client: &[u8], seconds: u32) -> codec::Connect {
 #[test]
 fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once() {
     let clock = Arc::new(FakeClock::new(sample(0)));
-    with_runtime_clock(128, clock.clone(), |runtime, _| {
+    with_runtime_clock(128, clock.clone(), |runtime, directory| {
         let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
         let (holder, mut first) = peer(runtime);
-        runtime
-            .connect(
-                holder,
-                will_connect(b"will-holder", SessionExpiry::After(600)),
-            )
-            .unwrap();
+        runtime.connect(holder, holder_connect()).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut first).0, 0x20);
         detach_expiring_sessions(runtime, 2 * places);
@@ -255,7 +288,8 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
         while runtime.lifecycle_inflight.is_empty() {
             assert!(
                 Instant::now() < deadline,
-                "the holder's end was never sent; {}",
+                "the holder's end was never sent; closed on their own: {:?}; {}",
+                closed_on_their_own(directory),
                 runtime.rest_report()
             );
             runtime.connections().unwrap();
