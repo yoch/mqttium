@@ -184,7 +184,7 @@ fn with_runtime_at(
         ),
     };
     let mut writer = writer.unwrap();
-    let boot = writer.boot.recv_timeout(PATIENCE).unwrap().unwrap();
+    let boot = wait_for_boot(&writer);
     let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
     let mut authority =
         OwnerAuthority::from_grant(boot.grant, nz(1 + u32::try_from(shards).unwrap())).unwrap();
@@ -519,6 +519,20 @@ fn with_runtime_at(
     if let Err(payload) = outcome {
         std::panic::resume_unwind(payload);
     }
+}
+
+/// The boot of a store the test spawned. A set-up has no deadline: the
+/// boot creates the store's schema through a series of synced writes,
+/// which a disk busy with other work stalls for many seconds each, beyond
+/// any fixed patience. The wait ends with the boot, its refusal, or the end
+/// of the writer's thread without one (a panic of the store's open); a
+/// writer that never answers is the test runner's to report and end.
+fn wait_for_boot(writer: &Writer) -> crate::writer::Boot {
+    writer
+        .boot
+        .recv()
+        .expect("the writer's thread ended without a boot")
+        .unwrap()
 }
 
 /// A connection the test made, whose CONNECT, sent by the test, is part of
