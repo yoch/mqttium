@@ -357,6 +357,10 @@ thread_local! {
     /// for a core deadline alone, `signal` for none.
     pub(crate) static WAIT_BOUNDS: std::cell::RefCell<std::collections::BTreeMap<&'static str, usize>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The retries of deferred packets of this thread refused again
+    /// (`Runtime::defer` of a retried packet).
+    pub(super) static DEFERRED_RETRIES_REFUSED: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     /// The step budget of this thread's last drain: as it started, and as
     /// it ended (`Runtime::drain_inputs`).
     pub(super) static DRAIN_BUDGET: std::cell::Cell<(usize, usize)> =
@@ -4567,6 +4571,8 @@ impl Runtime<'_> {
     /// behind it waits for the same thing or for its turn.
     fn defer(&mut self, packet: Input, retried: bool) {
         if retried {
+            #[cfg(test)]
+            DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(refused.get() + 1));
             self.deferred_retries = 0;
             self.push_deferred_front(packet);
         } else {
@@ -4839,7 +4845,19 @@ impl Runtime<'_> {
     /// from the oldest. So may the room, the receipt or the effect slot a
     /// requested release waits for: its wake is asked for.
     fn retry_deferred(&mut self) {
-        self.deferred_retries = self.deferred_inputs.len();
+        // A route packet at the head waits for an empty lifecycle (record
+        // 0069, section 3): while a flight is live, its retry would be
+        // refused again and spend a step of the drain, before the answers
+        // that may empty the lifecycle. The answer that empties it grants
+        // the walk.
+        if !(self.owner.lifecycle_count() != 0
+            && self
+                .deferred_inputs
+                .front()
+                .is_some_and(Self::is_route_packet))
+        {
+            self.deferred_retries = self.deferred_inputs.len();
+        }
         if self.owner.release_wake_owed() {
             self.wake_requested_releases();
         }

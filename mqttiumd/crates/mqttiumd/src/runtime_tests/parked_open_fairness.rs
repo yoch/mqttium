@@ -440,7 +440,11 @@ fn resume_under_the_route_barrier(k: usize, steady: bool) -> Waited {
 /// admits first an expiry, whose lane is selected ahead of the ordinary
 /// inputs, and the barrier admits nothing beside it; between two
 /// refusals it is released to the ordinary inputs. One PUBLISH alone
-/// delays it by a bounded number of groups.
+/// delays it by a bounded number of groups. Since a deferred route packet
+/// is retried only when the lifecycle can be empty, its retries no longer
+/// spend the steps of a drain counted for the answers: 2 and 7 groups
+/// (K = 16, 64) with a steady publisher, 2 and 2 with one PUBLISH, became
+/// 1 and 2 in both.
 #[test]
 fn a_resume_waits_parked_for_the_wave_while_publications_are_deferred() {
     let steady: Vec<Waited> = K
@@ -456,10 +460,10 @@ fn a_resume_waits_parked_for_the_wave_while_publications_are_deferred() {
     let groups = |found: &[Waited]| found.iter().map(|w| w.groups).collect::<Vec<_>>();
     assert_eq!(
         groups(&steady),
-        [0, 0, 2, 7],
+        [0, 0, 1, 2],
         "steady publisher, K in {K:?}"
     );
-    assert_eq!(groups(&once), [0, 0, 2, 2], "one PUBLISH, K in {K:?}");
+    assert_eq!(groups(&once), [0, 0, 1, 2], "one PUBLISH, K in {K:?}");
     for found in steady.iter().chain(&once) {
         assert!(waited_parked(found), "where it waited: {found:?}");
     }
@@ -685,4 +689,17 @@ fn a_released_open_is_charged_once_against_the_drain_budget() {
         assert_eq!(last - first, 1, "budget {first} grew to {last}");
         connack(runtime, &mut client);
     });
+}
+
+/// Property: a deferred PUBLISH, whose admission needs an empty
+/// lifecycle, is retried when the lifecycle can be empty, not after every
+/// lifecycle answer while other flights of the group are still live: such
+/// a retry is refused again and spends a step of the drain. Counted in
+/// the set-up of the route barrier, K = 16, while the resume waits.
+#[test]
+fn a_deferred_publication_is_not_retried_while_the_lifecycle_stays_live() {
+    DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
+    let found = resume_under_the_route_barrier(16, false);
+    let refused = DEFERRED_RETRIES_REFUSED.with(std::cell::Cell::get);
+    assert_eq!(refused, 0, "retries refused again: {found:?}");
 }
