@@ -7728,11 +7728,15 @@ impl Runtime<'_> {
                     facts.outgoing_binding_prune = OutgoingPrune::Full;
                 }
             }
-            // Classified on the data plane (`classify_input`).
+            // Classified on the data plane (`classify_input`): never
+            // handed here. A kind moved out of the in-line classification
+            // must be classified here: reaching this arm is a defect.
             Input::Packet { .. }
             | Input::FrameResult { .. }
             | Input::ObservedPuback { .. }
-            | Input::ObservedQos2Ack { .. } => {}
+            | Input::ObservedQos2Ack { .. } => {
+                unreachable!("classified in line by classify_input")
+            }
         }
         Ok(true)
     }
