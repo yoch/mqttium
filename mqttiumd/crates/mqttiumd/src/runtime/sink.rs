@@ -1431,12 +1431,15 @@ impl Sink<'_, '_> {
                     CloseReason::CapacityExceeded => "capacity_exceeded",
                 };
                 let mut flushing = false;
-                // An MQTT 5 client is told why: its session was taken over,
-                // or a limit of the broker was exceeded (Quota exceeded).
+                // An MQTT 5 client is told why a limit of the broker was
+                // exceeded (Quota exceeded). A take-over is closed by the
+                // runtime (`Runtime::takeover_close`): what the transport
+                // decoded before comes first, its notice is written then.
                 let notice = match reason {
-                    CloseReason::SessionTakenOver => Some(0x8e),
                     CloseReason::CapacityExceeded => Some(0x97),
-                    CloseReason::ProtocolError | CloseReason::OutcomeUnknown => None,
+                    CloseReason::SessionTakenOver
+                    | CloseReason::ProtocolError
+                    | CloseReason::OutcomeUnknown => None,
                 };
                 if let Some(notice) = notice
                     && let Some(peer) = self.peers.get_mut(connection)
