@@ -346,7 +346,10 @@ pub(super) fn finish_threaded(
             "shutdown_incomplete",
             json!({"details":{"code":"writer_deadline","accepted_outcome":"unknown"}}),
         );
-        return Err(Failure::plain("writer_shutdown_deadline"));
+        // A failure of the run, journalled above before the stop began,
+        // stays its outcome: the writer left behind is reported after it,
+        // never in its place.
+        return result.and(Err(Failure::plain("writer_shutdown_deadline")));
     }
     let writer_result = writer.join_finished();
     crate::model_trace::emit(|| {
