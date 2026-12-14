@@ -243,7 +243,7 @@ scenario flags match the tests' set-ups:
 | `mut-held-unjudged-malformed` | `HeldJudged = FALSE` | The same with X held: `receive_lookahead_capacity`, not `packet_refused` (10 deep) | `a_full_lookahead_holding_a_malformed_packet_closes_on_its_refusal` |
 | `mut-nolane` | `NoLane`: the held packet judged, not the lane behind it | 3.1.1, P3 waits, G and G kept behind, G held, D decoded in the lane: `receive_lookahead_capacity` (11 deep) | None |
 | `mut-deadline-unjudged` | `DeadlineJudged = FALSE`: the wire progress deadline closes at once | MQTT 5, one PUBACK pending and its progress held, P3 waits, D kept behind, the client open: `wire_progress_deadline`, the Will published (5 deep) | `a_disconnect_behind_a_publication_past_its_wire_deadline_keeps_its_facts` |
-| `mut-own-unjudged` | `OwnUnjudged`: a close for the broker's own reason closes at once | 3.1.1, P3 and D decoded and unread, the client open; Keep Alive or a take-over closes: `own_reason` (4 deep) | None |
+| `mut-own-unjudged` | `OwnUnjudged`: a close for the broker's own reason closes at once | 3.1.1, P3 and D decoded and unread, the client open; Keep Alive or a take-over closes: `own_reason` (4 deep) | `keep_alive_behind_a_disconnect_closes_as_the_client_decided`, `keep_alive_behind_a_malformed_packet_closes_on_its_refusal`, `a_shutdown_behind_a_disconnect_closes_as_the_client_decided`, `a_takeover_behind_a_disconnect_closes_as_the_client_decided`, `an_oversized_delivery_close_behind_a_disconnect_closes_as_the_client_decided`, `an_oversized_delivery_notice_behind_a_disconnect_closes_as_the_client_decided` |
 | `mut-admit` | `AdmitWhileClosing`: no test of the decision before an admission | MQTT 5, one PUBACK pending, P3 waits, P4 kept behind, PUBREL 1 meets P4 beyond the window: `receive_maximum`; the PUBACK is written during the flush and P3 is admitted (9 deep) | `a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet` |
 
 Notes on the replays:
@@ -259,8 +259,13 @@ Notes on the replays:
   malformed packet it cannot pass.
 - The lookahead tests of the repair stage what is kept behind and the held
   packet through `Peer::keep_behind`, with 32 packets behind.
-- `mut-nolane`, `mut-own-unjudged` and the two `reach-` configurations of
-  the non-equivalence have no test of their own.
+- `mut-nolane` has no test of its own. The two `reach-` configurations of
+  the non-equivalence are replayed for a close of the broker's own reason
+  (`an_own_close_after_an_applied_pubrel_excuses_both_publications`,
+  `an_own_close_before_the_pubrel_is_applied_refuses_the_second_publication`),
+  where the stop stands for the failure; the oversized-delivery tests hand
+  the close to the sink's loop and to `Runtime::shard_close`, the owner
+  discarding such a delivery before it is emitted.
 
 Abstracted away, and not modelled:
 
@@ -424,7 +429,7 @@ the order received.
 | `TakeFailure` | `MReadBehindEnd` | `Runtime::close_at_transport_end`: the scan, then `Runtime::close` | `a_3_1_1_disconnect_decoded_before_a_reset_discards_the_will`, `a_publication_beyond_the_receive_maximum_decoded_before_a_reset_publishes_the_will` |
 | `Lookahead` | `MReadBehindEnd` | `Runtime::cold_peer_prelude`: `Peer::lookahead_blocked` and `Window::all_wait_for_remote_pubrel`, then `Runtime::close_decided` with `receive_lookahead_capacity` | `a_full_lookahead_ends_on_the_first_protocol_error_it_holds`, `a_full_lookahead_holding_a_disconnect_closes_as_the_client_decided`, `a_full_lookahead_holding_a_malformed_packet_closes_on_its_refusal` |
 | `WireDeadline` | `MReadBehindEnd` | `Runtime::close_overdue_wire` and the deadline branch of `Runtime::retry_deferred_publish`, both through `Runtime::close_decided` | `a_disconnect_behind_a_publication_past_its_wire_deadline_keeps_its_facts` |
-| `OwnClose` | `MReadBehindEnd` | `Runtime::close_decided` from the connection deadlines, the shutdown, the shard attachment faults and a delivery over the client's maximum (`broker_own_close`); `Runtime::start_takeover` and `Runtime::takeover_close` | No deterministic replay |
+| `OwnClose` | `MReadBehindEnd` | `Runtime::close_decided` from the connection deadlines, the shutdown, the shard attachment faults and a delivery over the client's maximum (`broker_own_close`); `Runtime::start_takeover` and `Runtime::takeover_close` | The `mut-own-unjudged` replays |
 | `Resume` | `MReadBehindEnd` | `Runtime::retry_deferred_publish`, which admits nothing once the close is decided | `a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet` |
 | `WriteRec`, `FinishRel` | `MReadBehindEnd` | As in `MReadBehind`; `FinishRel` also runs during the closing flush | `a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet` |
 | `Flush` | `MReadBehindEnd` | The closing flush reaches its target (`Connection::flush_complete`) and the connection retires | `the_closing_scan_writes_the_refusal_of_its_decision_on_a_half_close` |

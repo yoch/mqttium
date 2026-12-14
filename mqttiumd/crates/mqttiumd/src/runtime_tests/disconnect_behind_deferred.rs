@@ -37,6 +37,29 @@ enum End {
     /// A FIN, and the progress of the pending PUBACK published once the
     /// close is decided: what the close writes reaches the client.
     FinProgressAtClose,
+    /// No end; once the burst's last packet is kept behind the waiting
+    /// publication (or at once, for `Own::ShutdownUnread`), the broker
+    /// closes the connection for a reason of its own.
+    OpenThen(Own),
+}
+
+/// A close the broker decides for a reason of its own (`Runtime::close_decided`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Own {
+    /// The stop of the broker.
+    Shutdown,
+    /// The stop of the broker before the core has read any of the burst.
+    ShutdownUnread,
+    /// The stop of the broker once the PUBCOMP of an applied PUBREL is
+    /// queued: a second answer that may free a slot.
+    ShutdownAfterRelease,
+    /// A second CONNECT with the client's identifier.
+    Takeover,
+    /// A delivery over the client's maximum packet size, through the
+    /// sink's close list.
+    SinkOversized,
+    /// The same, through a delivery shard's notice.
+    ShardOversized,
 }
 
 /// A connected MQTT 5 session subscribed to the Will topic at QoS 0.
@@ -98,7 +121,11 @@ fn end_stream(client: TcpStream, end: End) {
         End::Fin | End::FinAfterWaiting | End::FinProgressAtClose => {
             client.shutdown(Shutdown::Write).unwrap()
         }
-        End::Open | End::OpenAfterWaiting | End::OpenWithProgress | End::OpenProgressAtClose => {
+        End::Open
+        | End::OpenAfterWaiting
+        | End::OpenWithProgress
+        | End::OpenProgressAtClose
+        | End::OpenThen(_) => {
             unreachable!("no end")
         }
         End::Reset | End::ResetUnread => {
@@ -185,7 +212,11 @@ fn burst_then_end(
     }
     if matches!(
         end,
-        End::Open | End::OpenAfterWaiting | End::OpenWithProgress | End::OpenProgressAtClose
+        End::Open
+            | End::OpenAfterWaiting
+            | End::OpenWithProgress
+            | End::OpenProgressAtClose
+            | End::OpenThen(_)
     ) {
         if matches!(end, End::OpenWithProgress) {
             runtime.peers[&generation].io.pause_wire_progress(false);
@@ -238,6 +269,8 @@ enum Setup {
     PendingTerminalEnding,
     /// `Legacy`, the session first subscribed to `x` at QoS 1.
     LegacySubscribed,
+    /// `Legacy` with a Keep Alive of 3 s.
+    LegacyKeepAlive,
 }
 
 /// The persistent MQTT 5 CONNECT of `behind-5`, Session Expiry 60 s.
@@ -254,6 +287,8 @@ fn persistent_5() -> codec::Connect {
 struct Outcome {
     /// The client's end of the connection, unless it reset it.
     client: Option<TcpStream>,
+    /// The client of the second CONNECT of a take-over.
+    successor: Option<TcpStream>,
     /// The subscriber of the burst's topic, when asked for.
     topic_watcher: Option<TcpStream>,
     session: SessionId,
@@ -291,7 +326,10 @@ fn burst_after_watching(
 ) -> Outcome {
     let mut watcher = watcher(runtime);
     let (source, mut client) = peer(runtime);
-    let v5 = !matches!(setup, Setup::Legacy | Setup::LegacySubscribed);
+    let v5 = !matches!(
+        setup,
+        Setup::Legacy | Setup::LegacySubscribed | Setup::LegacyKeepAlive
+    );
     let connect = if v5 {
         let expiry = match setup {
             Setup::PendingTerminalEnding => SessionExpiry::OnDisconnect,
@@ -305,10 +343,18 @@ fn burst_after_watching(
     } else {
         codec::Connect {
             version: codec::Version::V311,
-            keep_alive: 0,
+            keep_alive: if matches!(setup, Setup::LegacyKeepAlive) {
+                3
+            } else {
+                0
+            },
             will: will(),
             ..connect_packet(b"behind-311")
         }
+    };
+    let successor_connect = codec::Connect {
+        will: None,
+        ..connect.clone()
     };
     runtime.connect(source, connect).unwrap();
     assert_eq!(served_frame(runtime, &mut client).0, 0x20);
@@ -342,7 +388,9 @@ fn burst_after_watching(
     }
     until(runtime, |r| r.frames.is_empty());
     let mut burst = match setup {
-        Setup::Legacy | Setup::LegacySubscribed => wire_publish(2, qos2 + 1, false),
+        Setup::Legacy | Setup::LegacySubscribed | Setup::LegacyKeepAlive => {
+            wire_publish(2, qos2 + 1, false)
+        }
         Setup::PendingTerminal | Setup::PendingTerminalEnding => {
             runtime.peers[&source].io.pause_wire_progress(true);
             runtime.packet(source, 0x32, publish_body(8)).unwrap();
@@ -405,9 +453,67 @@ fn burst_after_watching(
             peer.io.pause_wire_progress(false);
         }
     }
-    until(runtime, |r| !r.peers.contains_key(&source));
-    let will = frame_within(runtime, &mut watcher, Duration::from_secs(1));
+    let mut successor = None;
+    let mut stopped = false;
+    if let End::OpenThen(own) = end {
+        if own != Own::ShutdownUnread {
+            let parked = |runtime: &Runtime<'_>| {
+                runtime.peers[&source].cold.as_deref().is_some_and(|cold| {
+                    cold.behind
+                        .back()
+                        .is_some_and(|(first, ..)| *first == last[0])
+                })
+            };
+            let deadline = Instant::now() + PATIENCE;
+            while !parked(runtime) {
+                assert!(
+                    Instant::now() < deadline,
+                    "set-up: the burst's last packet was not kept behind"
+                );
+                runtime.connections().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        if own == Own::ShutdownAfterRelease {
+            until(runtime, |r| {
+                r.frames
+                    .values()
+                    .any(|frame| frame.kind == FrameKind::Pubcomp && frame.packet_id == Some(1))
+            });
+        }
+        match own {
+            Own::Shutdown | Own::ShutdownUnread | Own::ShutdownAfterRelease => {
+                runtime.shutdown_sessions(PATIENCE).unwrap();
+                stopped = true;
+            }
+            Own::Takeover => {
+                let (next, next_client) = peer(runtime);
+                runtime.connect(next, successor_connect).unwrap();
+                successor = Some(next_client);
+            }
+            Own::SinkOversized => {
+                runtime
+                    .inline_closes(vec![(source, "outgoing_packet_limit")], Vec::new())
+                    .unwrap();
+            }
+            Own::ShardOversized => {
+                runtime
+                    .shard_close(source, "outgoing_packet_limit", None, false)
+                    .unwrap();
+            }
+        }
+    }
+    if !stopped {
+        until(runtime, |r| !r.peers.contains_key(&source));
+    }
+    // The stop closes the watcher too.
+    let will = if stopped {
+        None
+    } else {
+        frame_within(runtime, &mut watcher, Duration::from_secs(1))
+    };
     Outcome {
+        successor,
         client,
         topic_watcher,
         session,
@@ -1226,5 +1332,153 @@ fn a_disconnect_behind_a_publication_past_its_wire_deadline_keeps_its_facts() {
             "the Will was published: {:?}",
             outcome.will
         );
+    });
+}
+
+/// A close the broker decides for a reason of its own, with a decoded
+/// DISCONNECT kept behind the waiting publication: the close is the
+/// client's and its Will is discarded, never the reason's own code with
+/// the Will.
+fn own_close_behind_a_disconnect(setup: Setup, last: &[u8], own: Own) -> Outcome {
+    let mut result = None;
+    with_runtime(128, |runtime, directory| {
+        let outcome = burst_after(runtime, directory, setup, &[], last, End::OpenThen(own));
+        assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
+        assert!(
+            outcome.will.is_none(),
+            "the Will was published: {:?}",
+            outcome.will
+        );
+        result = Some(outcome);
+    });
+    result.unwrap()
+}
+
+/// Keep Alive: the 3.1.1 client sends its burst and nothing more, its
+/// Keep Alive of 3 s runs out while the DISCONNECT is kept behind.
+#[test]
+fn keep_alive_behind_a_disconnect_closes_as_the_client_decided() {
+    with_runtime(128, |runtime, directory| {
+        let outcome = burst_after(
+            runtime,
+            directory,
+            Setup::LegacyKeepAlive,
+            &[],
+            DISCONNECT_311,
+            End::Open,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
+        assert!(outcome.will.is_none(), "{:?}", outcome.will);
+    });
+}
+
+/// Keep Alive with a packet that does not decode kept behind before the
+/// DISCONNECT: the close is that packet's refusal.
+#[test]
+fn keep_alive_behind_a_malformed_packet_closes_on_its_refusal() {
+    with_runtime(128, |runtime, directory| {
+        let outcome = burst_after(
+            runtime,
+            directory,
+            Setup::LegacyKeepAlive,
+            MALFORMED_PINGREQ,
+            DISCONNECT_311,
+            End::Open,
+        );
+        assert_eq!(outcome.code.as_deref(), Some("packet_refused"));
+    });
+}
+
+/// The stop of the broker while the DISCONNECT is kept behind. (The stop
+/// closes the watcher too: the close code carries the Will decision.)
+#[test]
+fn a_shutdown_behind_a_disconnect_closes_as_the_client_decided() {
+    own_close_behind_a_disconnect(Setup::Legacy, DISCONNECT_311, Own::Shutdown);
+}
+
+/// A take-over (MQTT 5) while the old connection's DISCONNECT is kept
+/// behind: the old connection's close is its client's, decided before any
+/// notice, so the old connection receives no DISCONNECT 0x8E; its
+/// DISCONNECT's Session Expiry Interval of zero ends the session, and the
+/// second CONNECT opens without Session Present.
+#[test]
+fn a_takeover_behind_a_disconnect_closes_as_the_client_decided() {
+    with_runtime(128, |runtime, directory| {
+        let mut outcome = burst_after(
+            runtime,
+            directory,
+            Setup::PendingTerminal,
+            &[],
+            DISCONNECT_5,
+            End::OpenThen(Own::Takeover),
+        );
+        assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
+        assert!(outcome.will.is_none(), "{:?}", outcome.will);
+        let mut old = outcome.client.take().expect("the old client's end");
+        let frames = frames_to_end(&mut old);
+        assert!(
+            frames.iter().all(|(first, _)| *first != 0xe0),
+            "the old connection received a DISCONNECT: {frames:02x?}"
+        );
+        let mut next = outcome.successor.take().expect("the second CONNECT");
+        let (kind, body) = served_frame(runtime, &mut next);
+        assert_eq!((kind, &body[..2]), (0x20, &[0, 0][..]));
+    });
+}
+
+/// A delivery over the client's maximum packet size closes through the
+/// sink's close list (`outgoing_packet_limit`). The owner discards such a
+/// delivery before it is emitted (its size is checked exactly), so the
+/// sink's close is a guard: the test hands the close list to its loop.
+#[test]
+fn an_oversized_delivery_close_behind_a_disconnect_closes_as_the_client_decided() {
+    own_close_behind_a_disconnect(Setup::Legacy, DISCONNECT_311, Own::SinkOversized);
+}
+
+/// The same through a delivery shard's notice (`Runtime::shard_close`).
+#[test]
+fn an_oversized_delivery_notice_behind_a_disconnect_closes_as_the_client_decided() {
+    own_close_behind_a_disconnect(Setup::Legacy, DISCONNECT_311, Own::ShardOversized);
+}
+
+/// The model's `reach-excused` for a close of the broker's own reason:
+/// MQTT 5, PUBACK 8 pending, P9 waits, PUBREL 1 goes ahead and is applied
+/// (its PUBCOMP, queued, is a second release), P10 and the DISCONNECT are
+/// kept behind; the stop: P9 and P10 take the two releases, the close is
+/// the client's.
+#[test]
+fn an_own_close_after_an_applied_pubrel_excuses_both_publications() {
+    with_runtime(128, |runtime, directory| {
+        let mut between = PUBREL_ONE.to_vec();
+        between.extend_from_slice(&wire_publish(1, 10, true));
+        let outcome = burst_after(
+            runtime,
+            directory,
+            Setup::PendingTerminal,
+            &between,
+            DISCONNECT_5,
+            End::OpenThen(Own::ShutdownAfterRelease),
+        );
+        assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
+    });
+}
+
+/// The model's `reach-refused` for a close of the broker's own reason: the
+/// same burst, the stop before the core has read any of it: PUBREL 1 is
+/// not applied, P9 takes the one release, P10 exceeds the Receive Maximum.
+#[test]
+fn an_own_close_before_the_pubrel_is_applied_refuses_the_second_publication() {
+    with_runtime(128, |runtime, directory| {
+        let mut between = PUBREL_ONE.to_vec();
+        between.extend_from_slice(&wire_publish(1, 10, true));
+        let outcome = burst_after(
+            runtime,
+            directory,
+            Setup::PendingTerminal,
+            &between,
+            DISCONNECT_5,
+            End::OpenThen(Own::ShutdownUnread),
+        );
+        assert_eq!(outcome.code.as_deref(), Some("receive_maximum"));
     });
 }
