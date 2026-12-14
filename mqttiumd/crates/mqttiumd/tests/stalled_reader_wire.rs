@@ -1,0 +1,216 @@
+//! A broker that stalls is not the peer's slowness: bytes that arrived in
+//! time and are read late, after the broker's own stall, are judged as
+//! they arrived. Each test stops the whole broker (`SIGSTOP`) while the
+//! peer completes what it was sending, continues it past the bound, and
+//! reads the answer, in both serving modes (reactor threads, and the
+//! single owner).
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// The two serving modes: reactor threads, and the single owner.
+const MODES: [&[&str]; 2] = [&["--io-threads", "2"], &["--io-threads", "0"]];
+
+/// Longer than the partial-packet bound (5 s).
+const STALL: Duration = Duration::from_secs(6);
+
+struct Broker {
+    child: Child,
+    addr: SocketAddr,
+    dir: PathBuf,
+}
+
+impl Broker {
+    fn start(mode: &[&str]) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-stalled-reader-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.args(mode).args([
+            "--storage-mode",
+            "volatile",
+            "--listen",
+            "127.0.0.1:0",
+            "--events",
+            dir.join("events.jsonl").to_str().unwrap(),
+        ]);
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self { child, addr, dir }
+    }
+
+    /// Stops the whole process (`SIGSTOP`) or continues it (`SIGCONT`).
+    fn signal(&self, name: &str) {
+        let status = Command::new("kill")
+            .args([name, &self.child.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(status.success(), "kill {name}");
+    }
+
+    /// Runs `during` with the broker stopped for `STALL`.
+    fn stalled(&self, during: impl FnOnce()) {
+        self.signal("-STOP");
+        during();
+        thread::sleep(STALL);
+        self.signal("-CONT");
+    }
+
+    /// The close codes recorded so far, in order.
+    fn closed(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["kind"] == "connection_closed")
+            .map(|event| event["details"]["code"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.signal_quietly();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Broker {
+    fn signal_quietly(&self) -> std::io::Result<std::process::ExitStatus> {
+        Command::new("kill")
+            .args(["-CONT", &self.child.id().to_string()])
+            .stderr(Stdio::null())
+            .status()
+    }
+}
+
+/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
+/// is put first on its command line.
+fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(binary);
+    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+        command.args(extra.split_whitespace());
+    }
+    command
+}
+
+fn packet(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![first];
+    let mut length = body.len();
+    loop {
+        let mut byte = (length % 128) as u8;
+        length /= 128;
+        if length > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if length == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn text(value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+/// An MQTT 5 CONNECT with Clean Start and Keep Alive `keep_alive`.
+fn connect(id: &[u8], keep_alive: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    text(b"MQTT", &mut body);
+    body.extend_from_slice(&[5, 0x02]);
+    body.extend_from_slice(&keep_alive.to_be_bytes());
+    body.push(0);
+    text(id, &mut body);
+    packet(0x10, &body)
+}
+
+fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first)?;
+    let mut length = 0usize;
+    let mut shift = 0;
+    loop {
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte)?;
+        length |= usize::from(byte[0] & 0x7f) << shift;
+        shift += 7;
+        if byte[0] & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body)?;
+    Ok((first[0], body))
+}
+
+fn client(broker: &Broker) -> TcpStream {
+    let stream = TcpStream::connect(broker.addr).unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+}
+
+/// A QoS 1 PUBLISH whose second part arrives while the broker is stopped,
+/// read only after the partial-packet bound has passed, is acknowledged:
+/// the peer completed it in time.
+#[test]
+fn a_split_publish_completed_during_a_broker_stall_is_acknowledged() {
+    for mode in MODES {
+        for split in [1usize, 2, 5, 12] {
+            let broker = Broker::start(mode);
+            let mut stream = client(&broker);
+            stream.write_all(&connect(b"split", 30)).unwrap();
+            let (first, body) = read_packet(&mut stream).unwrap();
+            assert!(first == 0x20 && body[1] == 0, "{mode:?}: CONNACK");
+            let mut body = Vec::new();
+            text(b"t", &mut body);
+            body.extend_from_slice(&[0, 7, 0]);
+            body.extend_from_slice(b"payload");
+            let publish = packet(0x32, &body);
+            stream.write_all(&publish[..split]).unwrap();
+            // The first part is read before the stall.
+            thread::sleep(Duration::from_millis(300));
+            broker.stalled(|| stream.write_all(&publish[split..]).unwrap());
+            let answer = read_packet(&mut stream);
+            assert!(
+                matches!(&answer, Ok((0x40, body)) if body[..2] == [0, 7]),
+                "{mode:?} split {split}: {answer:?}, closes {:?}",
+                broker.closed()
+            );
+        }
+    }
+}
