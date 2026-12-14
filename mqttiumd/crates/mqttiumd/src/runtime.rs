@@ -59,9 +59,9 @@ use std::time::{Duration, Instant};
 const CONNECTIONS: usize = Limits::BOUNDED.connections;
 const IN_FLIGHT: usize = 16;
 const TIMERS: usize = 512;
-/// Expiries queued per pass, and taken per pass: as many as the lifecycle
-/// has places (ADR 0069), the places kept for opens limiting how many are
-/// in flight at once.
+/// Due expiries `expire_sessions` queues per turn: as many as the
+/// lifecycle has places (ADR 0069). What is taken from the queue is the
+/// lifecycle choice's (`lifecycle_plan`).
 const SESSION_EXPIRY_PER_TURN: usize = 16;
 /// The sizes of the lifecycle for its choice (ADR 0069).
 const LIFECYCLE_LIMITS: lifecycle_queue::Limits = lifecycle_queue::Limits {
@@ -2120,8 +2120,9 @@ impl Runtime<'_> {
         }
     }
 
-    /// One keyed wakeup per live detached session, four due inputs per turn,
-    /// earliest deadline first (`session_deadlines`).
+    /// One keyed wakeup per live detached session, at most
+    /// `SESSION_EXPIRY_PER_TURN` due expiries queued per turn, earliest
+    /// deadline first (`session_deadlines`).
     /// The periodic work scan and socket controls retain their own budgets.
     fn expire_sessions(&mut self) -> Result<(), Failure> {
         self.session_scan_left = false;
@@ -7117,8 +7118,14 @@ impl Runtime<'_> {
                 let mut facts = StepFacts::default();
                 if !self.classify_input(&mut input_slot, sealed, &mut facts)? {
                     // A member of a planned set disposed of before its step
-                    // (its connection closed): it leaves the queue.
-                    self.lifecycle.member_disposed();
+                    // (its connection closed, or its takeover blocked
+                    // again): it leaves the queue; the last of a set ends
+                    // the set, dispatched before anything else steps.
+                    if self.lifecycle.member_disposed() {
+                        let accepted = self.dispatch_returning_accepted()?;
+                        outbox_len_at_dispatch = self.owner.outbox().len();
+                        dispatch_blocked = accepted == 0 && outbox_len_at_dispatch > 0;
+                    }
                     continue;
                 }
                 #[cfg(any(test, feature = "model-trace"))]
@@ -8035,8 +8042,11 @@ impl Runtime<'_> {
                 {
                     let open = slot.take().expect("taken above");
                     // It leaves the planned set first: closing its
-                    // incumbent may drain the inputs again.
-                    self.lifecycle.member_disposed();
+                    // incumbent may drain the inputs again. The set's end,
+                    // if it was its last, is kept for the step loop, which
+                    // dispatches it.
+                    let ended = self.lifecycle.member_disposed();
+                    self.lifecycle.set_ended_again(ended);
                     self.open_blocked_again(open)?;
                     return Ok(false);
                 }
