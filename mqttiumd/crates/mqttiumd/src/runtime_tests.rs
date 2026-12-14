@@ -11741,6 +11741,8 @@ mod sharded_retained;
 mod space_wake;
 #[path = "runtime_tests/stale_session_change.rs"]
 mod stale_session_change;
+#[path = "runtime_tests/startup_deadline_stop.rs"]
+mod startup_deadline_stop;
 #[path = "runtime_tests/startup_stop.rs"]
 mod startup_stop;
 #[path = "runtime_tests/stop_wake.rs"]

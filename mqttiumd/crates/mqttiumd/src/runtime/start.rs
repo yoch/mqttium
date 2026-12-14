@@ -759,8 +759,17 @@ pub(super) fn registration_pass(
     runtime.drain_inputs()?;
     runtime.dispatch()
 }
+/// How long the coordinator waits for the writer's boot (its store opened
+/// and its epoch written) before it refuses the start-up with
+/// `startup_deadline`.
+const STARTUP_BOUND: Duration = Duration::from_secs(10);
+
 #[cfg(test)]
 thread_local! {
+    /// The start-up bound of the `run_inner_with` of this thread, in place
+    /// of `STARTUP_BOUND`.
+    pub(super) static STARTUP_BOUND_FOR_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
     /// The writer's stop budget of `finish_threaded` on this thread, in
     /// place of 5 s.
     pub(super) static WRITER_STOP_BUDGET: std::cell::Cell<Option<Duration>> =
@@ -1330,9 +1339,14 @@ pub(super) fn run_inner_with(
     let (boot, wake) = match (&mut writer, direct_boot) {
         (StoreHandle::Direct(_), Some(boot)) => (boot, crate::wake::Wake::new()),
         (StoreHandle::Threaded(w), None) => {
+            let bound = STARTUP_BOUND;
+            #[cfg(test)]
+            let bound = STARTUP_BOUND_FOR_TEST
+                .with(std::cell::Cell::get)
+                .unwrap_or(bound);
             let boot = w
                 .boot
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(bound)
                 .map_err(|_| Failure::plain("startup_deadline"))??;
             (boot, w.wake.clone())
         }
