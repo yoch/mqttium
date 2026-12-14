@@ -221,6 +221,9 @@ pub(in crate::runtime) struct LifecycleQueue {
     /// most of any. Tests.
     #[cfg(test)]
     pub(in crate::runtime) walked: (usize, usize),
+    /// The walks of the unsettled closes (tests).
+    #[cfg(test)]
+    pub(in crate::runtime) settle_walks: usize,
 }
 
 impl LifecycleQueue {
@@ -511,6 +514,10 @@ impl LifecycleQueue {
     pub(in crate::runtime) fn settle(&mut self, mut settled: impl FnMut(&Waiting) -> bool) {
         if self.unsettled.is_empty() {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.settle_walks += 1;
         }
         let ready: Vec<Key> = self
             .unsettled

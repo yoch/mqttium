@@ -21,7 +21,7 @@ use super::*;
 use crate::session_time::testing::FakeClock;
 use crate::writer::{TEST_CLOCK, TEST_CLOCK_READING};
 
-const START: SessionClockReading = SessionClockReading {
+pub(super) const START: SessionClockReading = SessionClockReading {
     domain: [0x6b; 32],
     tick: 1_000_000_000,
 };

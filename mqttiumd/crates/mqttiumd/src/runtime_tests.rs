@@ -11683,6 +11683,8 @@ mod lifecycle_batch;
 mod lifecycle_plan;
 #[path = "runtime_tests/lifecycle_tables.rs"]
 mod lifecycle_tables;
+#[path = "runtime_tests/lifecycle_wiring.rs"]
+mod lifecycle_wiring;
 #[path = "runtime_tests/local_tallies.rs"]
 mod local_tallies;
 #[cfg(feature = "test-hooks")]

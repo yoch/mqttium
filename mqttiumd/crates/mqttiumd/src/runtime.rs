@@ -3767,6 +3767,44 @@ impl Runtime<'_> {
     #[cfg(test)]
     fn check_lifecycle_idle(&mut self) {
         self.lifecycle.check_consistent();
+        // No close settled without a release that says so: otherwise it
+        // would wait unsettled with nothing to look at it again.
+        if !self.lifecycle_settle_due {
+            let (_, _, unsettled) = self.lifecycle.classes();
+            for (_, waiting) in unsettled {
+                let settled = waiting.connection.is_none_or(|generation| {
+                    self.closing_generations
+                        .get(&generation)
+                        .is_none_or(|closing| closing.is_settled(&self.owner))
+                });
+                assert!(
+                    !settled,
+                    "lifecycle_close_settled_unseen: a close settled with no release flagged"
+                );
+            }
+        }
+        self.check_lifecycle_held();
+    }
+
+    /// After every step outside the data plane and at every drain's end
+    /// (tests): an expiry waits only with its session's timer, and a
+    /// decision that held is still a hold unless a plan is owed: nothing it
+    /// read changed without changing its signature.
+    #[cfg(test)]
+    fn check_lifecycle_held(&mut self) {
+        // Every expiry waiting (not one being stepped) has its session's
+        // timer: an expiry outliving its timer is stale.
+        for waiting in self.lifecycle.all() {
+            if let Input::ExpireSession { guard, .. } = &waiting.input
+                && self.session_ids.contains(&guard.session)
+            {
+                assert!(
+                    self.expiry_timers.contains_key(&guard.session),
+                    "lifecycle_stale_expiry: an expiry of {:?} waits without its timer",
+                    guard.session
+                );
+            }
+        }
         if self.lifecycle.is_empty()
             || self.lifecycle.latched()
             || self.lifecycle.planned_len() != 0
@@ -7159,6 +7197,12 @@ impl Runtime<'_> {
                 };
                 #[cfg(test)]
                 let live_checked = self.owner.lifecycle_count();
+                // Only a planned member, or a fenced end issued again at
+                // its deadline, may raise the live lifecycle (checked in
+                // test builds, for every step).
+                #[cfg(test)]
+                let may_raise = self.lifecycle.current_class().is_some()
+                    || matches!(input_slot.as_ref(), Some(Input::Deadline { .. }));
                 let step_outcome = if let Some((resource, wake)) = forced {
                     mqttiumd_core::owner::StepResult::NeedCapacity {
                         need: mqttiumd_contract::capacity::CapacityNeed {
@@ -7307,6 +7351,17 @@ impl Runtime<'_> {
                             mqttiumd_core::owner::StepResult::Applied { .. }
                         ),
                     );
+                }
+                #[cfg(test)]
+                assert!(
+                    may_raise || self.owner.lifecycle_count() <= live_checked,
+                    "lifecycle_admitted_outside_the_plan: {} -> {} by a step that is no planned member",
+                    live_checked,
+                    self.owner.lifecycle_count()
+                );
+                #[cfg(test)]
+                if facts.other {
+                    self.check_lifecycle_held();
                 }
                 #[cfg(test)]
                 if !facts.other {
