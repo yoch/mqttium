@@ -1,0 +1,678 @@
+use super::*;
+
+fn rules(text: &str) -> AclRules {
+    AclRules::parse(text.as_bytes()).expect("valid acl")
+}
+
+fn policy(text: &str) -> AclPolicy {
+    AclPolicy::new(rules(text))
+}
+
+fn err(text: &str) -> AclError {
+    AclRules::parse(text.as_bytes()).expect_err("refused")
+}
+
+fn read(p: &AclPolicy, user: Option<&str>, client: &str, topic: &str) -> bool {
+    p.can_read(user.map(str::as_bytes), client.as_bytes(), topic.as_bytes())
+}
+
+fn write(p: &AclPolicy, user: Option<&str>, client: &str, topic: &str) -> bool {
+    p.can_write(user.map(str::as_bytes), client.as_bytes(), topic.as_bytes())
+}
+
+fn covered(p: &AclPolicy, user: Option<&str>, client: &str, filter: &str) -> bool {
+    p.covers(user.map(str::as_bytes), client.as_bytes(), filter.as_bytes())
+}
+
+// --- 1. The file format ---
+
+#[test]
+fn parser_reads_each_line_form() {
+    let r = rules(
+        "# comment\n\
+         topic read anon/#\n\
+         topic anonrw/#\n\
+         \n\
+         user bob\n\
+         topic read home/#\n\
+         topic write out/#\n\
+         topic readwrite both/#\n\
+         topic deny home/secret\n\
+         pattern read devices/%u/#\n\
+         user   alice smith  \n\
+         topic readwrite a b/c\n\
+         user bob\n\
+         topic read more/#\n",
+    );
+    let bob = r.users.get(&b"bob"[..]).expect("bob");
+    let filters: Vec<(&[u8], u8)> = bob.grants.iter().map(|g| (&*g.filter, g.access)).collect();
+    assert_eq!(
+        filters,
+        [
+            (&b"home/#"[..], READ),
+            (&b"out/#"[..], WRITE),
+            (&b"both/#"[..], READ | WRITE),
+            (&b"more/#"[..], READ),
+        ],
+        "a repeated `user` line continues the same section"
+    );
+    assert_eq!(bob.denies, [Box::from(&b"home/secret"[..])]);
+    // A user name runs to the end of the line, inner spaces kept; a topic too.
+    let alice = r.users.get(&b"alice smith"[..]).expect("alice smith");
+    assert_eq!(&*alice.grants[0].filter, b"a b/c");
+    // No access word: read and write.
+    assert_eq!(r.anonymous.grants[1].access, READ | WRITE);
+    assert_eq!(&*r.anonymous.grants[1].filter, b"anonrw/#");
+    // A pattern belongs to every client wherever it stands.
+    assert_eq!(r.patterns.grants.len(), 1);
+}
+
+#[test]
+fn parser_takes_a_lone_word_after_topic_as_the_topic() {
+    // `topic read` is the topic `read` with read and write, as in Mosquitto.
+    let r = rules("topic read\n");
+    assert_eq!(&*r.anonymous.grants[0].filter, b"read");
+    assert_eq!(r.anonymous.grants[0].access, READ | WRITE);
+}
+
+#[test]
+fn parser_trims_trailing_space_and_carriage_returns() {
+    let r = rules("topic readwrite a/#  \r\nuser bob\t\r\ntopic read b\r\n");
+    assert_eq!(&*r.anonymous.grants[0].filter, b"a/#");
+    assert!(r.users.contains_key(&b"bob"[..]));
+}
+
+#[test]
+fn parser_skips_leading_spaces_before_a_keyword() {
+    let r = rules("   topic   read   a/b\n");
+    assert_eq!(&*r.anonymous.grants[0].filter, b"a/b");
+    assert_eq!(r.anonymous.grants[0].access, READ);
+}
+
+#[test]
+fn parser_refuses_bad_lines_with_their_number() {
+    for (text, line, reason) in [
+        ("foo bar\n", 1, AclErrorReason::UnknownLine),
+        ("topic read a\n  # indented comment\n", 2, AclErrorReason::UnknownLine),
+        ("topic\tread a\n", 1, AclErrorReason::UnknownLine),
+        ("\ttopic read a\n", 1, AclErrorReason::UnknownLine),
+        ("\n\ntopic\n", 3, AclErrorReason::MissingTopic),
+        ("pattern\n", 1, AclErrorReason::MissingTopic),
+        ("topic bogus a/#\n", 1, AclErrorReason::UnknownAccess),
+        ("user\n", 1, AclErrorReason::MissingUser),
+        ("user   \n", 1, AclErrorReason::MissingUser),
+        ("topic read a/#/b\n", 1, AclErrorReason::InvalidTopic),
+        ("topic read a/b#\n", 1, AclErrorReason::InvalidTopic),
+        ("topic read a+/b\n", 1, AclErrorReason::InvalidTopic),
+        ("pattern read devices/%u+\n", 1, AclErrorReason::InvalidTopic),
+        ("topic read a\0b\n", 1, AclErrorReason::Nul),
+    ] {
+        let e = err(text);
+        assert_eq!((e.line, e.reason.clone()), (line, reason), "{text:?}");
+        assert!(e.to_string().starts_with(&format!("line {line}: ")), "{e}");
+    }
+}
+
+#[test]
+fn a_pattern_without_a_substitution_is_warned_of() {
+    let r = rules("topic read t\npattern read pub/#\npattern deny a/%u\npattern read x-%c/y\n");
+    assert_eq!(r.warnings(), ["ACL pattern 'pub/#' does not contain '%c' or '%u'"]);
+    assert!(rules("topic read a\n").warnings().is_empty());
+}
+
+#[test]
+fn parser_accepts_a_topic_with_a_space() {
+    // Only the access word is split off: the rest is the topic.
+    let r = rules("topic read a/b c\n");
+    assert_eq!(&*r.anonymous.grants[0].filter, b"a/b c");
+}
+
+#[test]
+fn parser_bounds_the_levels_of_a_rule() {
+    let deep = "a/".repeat(MAX_SEPARATORS) + "a";
+    assert!(AclRules::parse(format!("topic read {deep}\n").as_bytes()).is_ok());
+    let deeper = "a/".repeat(MAX_SEPARATORS + 1) + "a";
+    assert_eq!(err(&format!("topic read {deeper}\n")).reason, AclErrorReason::InvalidTopic);
+}
+
+#[test]
+fn an_empty_file_grants_nothing() {
+    for text in ["", "\n\n", "# only a comment\n"] {
+        let p = policy(text);
+        assert!(!read(&p, None, "c", "a"));
+        assert!(!write(&p, None, "c", "a"));
+        assert!(!read(&p, Some("bob"), "c", "a"));
+        assert!(!covered(&p, None, "c", "a"));
+    }
+}
+
+// --- Decisions: sections, tiers, deny ---
+
+const MAIN: &str = "\
+topic read anon/#
+topic write anonw/#
+
+user bob
+topic read home/#
+topic deny home/secret
+
+user alice
+topic readwrite #
+
+user dave
+topic read zone/#
+topic deny devices/dave/secret
+
+pattern read devices/%u/#
+pattern readwrite clients/%c/#
+pattern deny zone/%u
+";
+
+#[test]
+fn the_anonymous_section_is_for_anonymous_clients_only() {
+    let p = policy(MAIN);
+    assert!(read(&p, None, "c", "anon/a"));
+    assert!(!write(&p, None, "c", "anon/a"));
+    assert!(write(&p, None, "c", "anonw/x"));
+    assert!(!read(&p, None, "c", "anonw/x"));
+    // A user, with or without a section of its own, never gets it.
+    assert!(!read(&p, Some("bob"), "c", "anon/a"));
+    assert!(!read(&p, Some("eve"), "c", "anon/a"));
+}
+
+#[test]
+fn deny_wins_over_a_grant_of_the_same_section_whatever_the_order() {
+    for text in [
+        "user bob\ntopic read home/#\ntopic deny home/secret\n",
+        "user bob\ntopic deny home/secret\ntopic read home/#\n",
+    ] {
+        let p = policy(text);
+        assert!(read(&p, Some("bob"), "c", "home/a"));
+        assert!(!read(&p, Some("bob"), "c", "home/secret"));
+        assert!(read(&p, Some("bob"), "c", "home/secret/x"), "deny `home/secret` is exact");
+        assert!(!write(&p, Some("bob"), "c", "home/a"), "read gives no write");
+    }
+}
+
+#[test]
+fn a_grant_without_the_access_asked_for_does_not_stop_the_search() {
+    let p = policy("user bob\ntopic write a/#\ntopic read a/b\n");
+    assert!(read(&p, Some("bob"), "c", "a/b"));
+    assert!(write(&p, Some("bob"), "c", "a/b"));
+    assert!(!read(&p, Some("bob"), "c", "a/c"));
+}
+
+#[test]
+fn the_section_decides_before_the_patterns() {
+    let p = policy(MAIN);
+    // A section grant is final: the pattern `deny zone/%u` does not reach it.
+    assert!(read(&p, Some("dave"), "d", "zone/dave"));
+    // A section deny is final: the pattern `read devices/%u/#` does not reach it.
+    assert!(!read(&p, Some("dave"), "d", "devices/dave/secret"));
+    assert!(read(&p, Some("dave"), "d", "devices/dave/x"));
+    // Pattern deny over a pattern grant: carol has no section.
+    let q = policy("pattern read zone/#\npattern deny zone/%u\n");
+    assert!(read(&q, Some("carol"), "d", "zone/other"));
+    assert!(!read(&q, Some("carol"), "d", "zone/carol"));
+}
+
+#[test]
+fn patterns_substitute_user_and_client() {
+    let p = policy(MAIN);
+    assert!(read(&p, Some("eve"), "e1", "devices/eve/x"));
+    assert!(!read(&p, Some("eve"), "e1", "devices/bob/x"));
+    assert!(!write(&p, Some("eve"), "e1", "devices/eve/x"));
+    assert!(read(&p, Some("eve"), "e1", "clients/e1/x"));
+    assert!(write(&p, Some("eve"), "e1", "clients/e1"));
+    assert!(!write(&p, Some("eve"), "e1", "clients/e2/x"));
+    // Only a whole level is substituted; inside a level `%u` is literal.
+    let q = policy("pattern read d/x-%u-%c/%u\n");
+    assert!(!read(&q, Some("u"), "c", "d/x-u-c/u"));
+    assert!(read(&q, Some("u"), "c", "d/x-%u-%c/u"));
+    assert!(!read(&q, Some("u"), "c", "d/x-%u-%c/v"));
+    let r = policy("pattern read a/%x/%%c/%c/%u\n");
+    assert!(read(&r, Some("u"), "c", "a/%x/%%c/c/u"));
+    // In a `topic` line, `%u` is literal.
+    let s = policy("user u\ntopic read a/%u\n");
+    assert!(read(&s, Some("u"), "c", "a/%u"));
+    assert!(!read(&s, Some("u"), "c", "a/u"));
+}
+
+// --- 2. Substitution safety, `$` levels ---
+
+#[test]
+fn a_user_pattern_never_applies_to_an_anonymous_client() {
+    let p = policy("pattern read devices/%u/#\npattern read clients/%c/#\n");
+    assert!(!read(&p, None, "c", "devices//x"));
+    assert!(!read(&p, None, "c", "devices/x"));
+    // The ClientID pattern still applies.
+    assert!(read(&p, None, "c", "clients/c/x"));
+    // And a `%u` deny does not refuse an anonymous client.
+    let q = policy("pattern read clients/%c/#\npattern deny clients/%c/%u\n");
+    assert!(read(&q, None, "c", "clients/c/x"));
+}
+
+#[test]
+fn a_wildcard_identity_gets_nothing_from_patterns() {
+    let p = policy("pattern read devices/%u/#\npattern read clients/%c/#\n");
+    for user in ["+", "#", "a+", "b#c"] {
+        assert!(!read(&p, Some(user), "c", "devices/a/x"), "{user}");
+        assert!(!read(&p, Some(user), "c", "clients/c/x"), "{user}: every pattern");
+        assert!(!read(&p, Some(user), "c", &format!("devices/{user}/x")), "{user}");
+    }
+    for client in ["+", "#", "x+y"] {
+        assert!(!read(&p, Some("u"), client, "clients/a/x"), "{client}");
+        assert!(!read(&p, Some("u"), client, "devices/u/x"), "{client}: every pattern");
+    }
+    // Even a pattern that substitutes neither (Mosquitto refuses them all).
+    let q = policy("pattern read pub/#\n");
+    assert!(!read(&q, Some("a+"), "c", "pub/x"));
+    assert!(read(&q, Some("a"), "c", "pub/x"));
+    // A section still applies.
+    let r = policy("user a+\ntopic read own/#\npattern read devices/%u/#\n");
+    assert!(read(&r, Some("a+"), "c", "own/x"));
+}
+
+#[test]
+fn a_substituted_value_must_be_one_non_empty_level() {
+    let p = policy("pattern read devices/%u/#\npattern read clients/%c/#\npattern read pub/#\n");
+    for user in ["", "a/b", "/", "a/"] {
+        assert!(!read(&p, Some(user), "c", "devices//x"), "{user:?}");
+        assert!(!read(&p, Some(user), "c", "devices/a/b/x"), "{user:?}");
+        assert!(!read(&p, Some(user), "c", "devices/a/x"), "{user:?}");
+        // Only the patterns that substitute the value lose it.
+        assert!(read(&p, Some(user), "c", "pub/x"), "{user:?}");
+        assert!(read(&p, Some(user), "c", "clients/c/x"), "{user:?}");
+    }
+    for client in ["", "a/b"] {
+        assert!(!read(&p, Some("u"), client, "clients/a/b/x"), "{client:?}");
+        assert!(!read(&p, Some("u"), client, "clients//x"), "{client:?}");
+        assert!(read(&p, Some("u"), client, "devices/u/x"), "{client:?}");
+    }
+    // A refusal whose value is not one level refuses nothing, as a grant
+    // with it grants nothing.
+    let q = policy("pattern read s/#\npattern deny s/%u\n");
+    assert!(read(&q, Some("e/f"), "c", "s/e/f"));
+    assert!(!read(&q, Some("e"), "c", "s/e"));
+}
+
+#[test]
+fn a_dollar_first_level_never_matches_a_wildcard() {
+    let p = policy("user u\ntopic readwrite #\ntopic readwrite +/x\n");
+    assert!(!read(&p, Some("u"), "c", "$SYS/x"));
+    assert!(!write(&p, Some("u"), "c", "$SYS/x"));
+    assert!(!read(&p, Some("u"), "c", "$x"));
+    assert!(read(&p, Some("u"), "c", "a/x"));
+    assert!(read(&p, Some("u"), "c", "a$/x"));
+    let q = policy("user u\ntopic readwrite $SYS/#\ntopic read a/+/#\n");
+    assert!(read(&q, Some("u"), "c", "$SYS/x"));
+    assert!(read(&q, Some("u"), "c", "a/$x/y"), "only the first level is special");
+    let r = policy("pattern read +/%u\n");
+    assert!(!read(&r, Some("u"), "c", "$SYS/u"));
+}
+
+#[test]
+fn matching_follows_mqtt_levels() {
+    let p = policy("user u\ntopic read a/#\ntopic read b/+\ntopic read c\n");
+    for (topic, yes) in [
+        ("a", true),
+        ("a/", true),
+        ("a/x/y", true),
+        ("ab", false),
+        ("b/x", true),
+        ("b/", true),
+        ("b", false),
+        ("b/x/y", false),
+        ("c", true),
+        ("c/", false),
+        ("C", false),
+    ] {
+        assert_eq!(read(&p, Some("u"), "c", topic), yes, "{topic}");
+    }
+}
+
+// --- 3. `covers` and disjointness ---
+
+#[test]
+fn covers_matrix() {
+    for (rule, filter, yes) in [
+        ("#", "#", true),
+        ("#", "a/#", true),
+        ("#", "+", true),
+        ("#", "+/x", true),
+        ("#", "$SYS/#", false),
+        ("#", "$SYS", false),
+        ("+/#", "$x/y", false),
+        ("$SYS/#", "$SYS/x", true),
+        ("$SYS/#", "$SYS", true),
+        ("a/#", "a", true),
+        ("a/#", "a/b", true),
+        ("a/#", "a/+", true),
+        ("a/#", "a/#", true),
+        ("a/#", "b", false),
+        ("a", "a/#", false),
+        ("a", "a", true),
+        ("a", "a/b", false),
+        ("a/+", "a", false),
+        ("a/+", "a/b", true),
+        ("a/+", "a/+", true),
+        ("a/+", "a/#", false),
+        ("a/+", "a/b/c", false),
+        ("a/b", "a/+", false),
+        ("a/+/c", "a/+/c", true),
+        ("a/+/c", "a/b/c", true),
+        ("a/+/c", "a/b/+", false),
+        ("+", "a", true),
+        ("+", "+", true),
+        ("+", "#", false),
+        ("+/+", "a/b", true),
+        ("a/b/#", "a/b", true),
+        ("a/b/#", "a/+/c", false),
+    ] {
+        assert_eq!(
+            covers(rule.as_bytes(), filter.as_bytes(), None, false),
+            yes,
+            "{rule} covers {filter}"
+        );
+    }
+}
+
+#[test]
+fn disjoint_matrix() {
+    for (rule, filter, yes) in [
+        ("a", "b", true),
+        ("a", "a", false),
+        ("a", "a/#", false),
+        ("a/#", "a", false),
+        ("a/b", "a/#", false),
+        ("a/b", "a/+", false),
+        ("a/b", "a/c", true),
+        ("a/b", "a", true),
+        ("a", "a/b", true),
+        ("a/+", "a", true),
+        ("a/+", "a/b/c", true),
+        ("a/+/c", "a/b/+", false),
+        ("a/+/c", "a/b/d", true),
+        ("#", "x", false),
+        ("#", "$SYS/x", true),
+        ("+/x", "$SYS/x", true),
+        ("$SYS/#", "#", true),
+        ("$SYS/#", "+/x", true),
+        ("$SYS/#", "$SYS/x", false),
+        ("+", "+", false),
+        ("#", "#", false),
+        ("home/secret", "home/#", false),
+        ("home/secret", "home/+", false),
+        ("home/secret", "x/#", true),
+    ] {
+        assert_eq!(
+            disjoint(rule.as_bytes(), filter.as_bytes(), None),
+            yes,
+            "{rule} disjoint from {filter}"
+        );
+    }
+}
+
+/// Every topic of a small universe that `filter` matches is readable, by brute
+/// force: `covers` must never be true where this is false.
+fn covered_by_brute_force(p: &AclPolicy, user: Option<&str>, client: &str, filter: &str) -> bool {
+    let levels = ["a", "b", "secret", "u", "c", "$SYS", ""];
+    let mut topics: Vec<String> = Vec::new();
+    for x in levels {
+        topics.push(x.to_owned());
+        for y in levels {
+            topics.push(format!("{x}/{y}"));
+            for z in levels {
+                topics.push(format!("{x}/{y}/{z}"));
+            }
+        }
+    }
+    topics
+        .iter()
+        .filter(|t| !t.is_empty())
+        .filter(|t| mqttiumd_contract::topic::matches(filter.as_bytes(), t.as_bytes()))
+        .all(|t| read(p, user, client, t))
+}
+
+#[test]
+fn covers_never_skips_a_check_it_needs() {
+    let files = [
+        MAIN,
+        "user u\ntopic read a/#\ntopic deny a/secret\n",
+        "user u\ntopic read a/#\ntopic deny a/+/secret\n",
+        "user u\ntopic read #\ntopic deny $SYS/#\n",
+        "user u\ntopic read +/b\n",
+        "pattern read a/%u/#\npattern deny a/%u/secret\n",
+        "pattern read %u/#\n",
+        "pattern read c/%c/#\npattern read a/#\npattern deny a/b/%c\n",
+        "topic read a/#\ntopic deny a/b\npattern read a/b/%c\n",
+    ];
+    let filters = [
+        "#", "+", "a", "a/#", "a/+", "a/b", "a/b/#", "a/+/secret", "a/secret", "a/u/#", "a/u/secret",
+        "a/u/+", "+/b", "a/b/c", "$SYS/#", "$SYS/a", "c/c/#", "u/#", "u/a", "+/+/+",
+    ];
+    for file in files {
+        let p = policy(file);
+        for user in [None, Some("u"), Some("bob"), Some("dave")] {
+            for filter in filters {
+                if covered(&p, user, "c", filter) {
+                    assert!(
+                        covered_by_brute_force(&p, user, "c", filter),
+                        "{file:?}: {user:?} {filter} marked covered, but a topic is not readable"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn covers_answers_the_common_cases_yes() {
+    let p = policy(MAIN);
+    assert!(covered(&p, Some("alice"), "c", "#"));
+    assert!(covered(&p, Some("alice"), "c", "a/+/b"));
+    assert!(!covered(&p, Some("alice"), "c", "$SYS/#"));
+    assert!(covered(&p, Some("bob"), "c", "home/kitchen/#"));
+    assert!(covered(&p, Some("bob"), "c", "home/+/x"));
+    // Overlapping a deny: not covered, checked per message.
+    assert!(!covered(&p, Some("bob"), "c", "home/#"));
+    assert!(!covered(&p, Some("bob"), "c", "home/+"));
+    assert!(!covered(&p, Some("bob"), "c", "home/secret"));
+    // Outside every grant: not covered.
+    assert!(!covered(&p, Some("bob"), "c", "x/#"));
+    // Pattern grants, with their substitution.
+    assert!(covered(&p, Some("eve"), "e1", "devices/eve/#"));
+    assert!(covered(&p, Some("eve"), "e1", "clients/e1/+"));
+    assert!(!covered(&p, Some("eve"), "e1", "devices/+/x"));
+    assert!(!covered(&p, Some("eve"), "e1", "clients/e2/#"));
+    // Dave: a pattern deny `zone/%u` does not reach his section's grant.
+    assert!(covered(&p, Some("dave"), "d", "zone/#"));
+    // Dave's section deny overlaps his pattern grant.
+    assert!(!covered(&p, Some("dave"), "d", "devices/dave/#"));
+    assert!(covered(&p, Some("dave"), "d", "devices/dave/x/#"));
+    assert!(covered(&p, None, "c", "anon/#"));
+    assert!(!covered(&p, None, "c", "anonw/#"), "write only");
+}
+
+#[test]
+fn covers_for_a_wildcard_or_multi_level_identity_is_no() {
+    let p = policy("pattern read devices/%u/#\n");
+    assert!(!covered(&p, Some("a/b"), "c", "devices/a/b/#"));
+    assert!(!covered(&p, Some("+"), "c", "devices/+/#"));
+    assert!(!covered(&p, None, "c", "devices/#"));
+}
+
+// --- 12. `narrowed` ---
+
+fn narrowed_between(old: &str, new: &str, user: Option<&str>) -> bool {
+    narrowed(Some(&rules(old)), Some(&rules(new)), user.map(str::as_bytes))
+}
+
+#[test]
+fn narrowed_matrix() {
+    let base = "topic read anon/#\nuser bob\ntopic read home/#\ntopic deny home/secret\npattern read devices/%u/#\n";
+    for (new, user, yes, why) in [
+        (base, Some("bob"), false, "unchanged"),
+        (base, None, false, "unchanged, anonymous"),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\ntopic read x/#\ntopic deny home/secret\npattern read devices/%u/#\n",
+            Some("bob"),
+            false,
+            "a grant added",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic readwrite home/#\ntopic deny home/secret\npattern read devices/%u/#\n",
+            Some("bob"),
+            false,
+            "an access widened",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read #\ntopic deny home/secret\npattern read devices/%u/#\n",
+            Some("bob"),
+            false,
+            "a grant widened",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\npattern read devices/%u/#\n",
+            Some("bob"),
+            false,
+            "a deny removed",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/+\ntopic deny home/secret\npattern read devices/%u/#\n",
+            Some("bob"),
+            true,
+            "a grant narrowed",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic write home/#\ntopic deny home/secret\npattern read devices/%u/#\n",
+            Some("bob"),
+            true,
+            "an access changed",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\ntopic deny home/+\npattern read devices/%u/#\n",
+            Some("bob"),
+            true,
+            "a deny widened",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\ntopic deny home/secret\ntopic deny home/attic\npattern read devices/%u/#\n",
+            Some("bob"),
+            true,
+            "a deny added",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\ntopic deny home/secret\n",
+            Some("bob"),
+            true,
+            "a pattern grant removed",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\ntopic deny home/secret\n",
+            None,
+            false,
+            "a %u pattern removed: never anonymous's",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\ntopic deny home/secret\npattern read devices/%u/#\npattern deny devices/%u/x\n",
+            Some("bob"),
+            true,
+            "a pattern deny added",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\ntopic deny home/secret\npattern read devices/%u/#\npattern deny devices/%u/x\n",
+            None,
+            false,
+            "a %u pattern deny added: never anonymous's",
+        ),
+        (
+            "user bob\ntopic read home/#\ntopic deny home/secret\npattern read devices/%u/#\n",
+            None,
+            true,
+            "the anonymous section lost a grant",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\ntopic deny home/secret\npattern read devices/%u/#\npattern read clients/%c/#\n",
+            Some("bob"),
+            false,
+            "a pattern grant added",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\ntopic deny home/secret\npattern read devices/%u/#\nuser eve\ntopic deny devices/eve/x\n",
+            Some("eve"),
+            true,
+            "a new section shadows: its deny is new",
+        ),
+        (
+            "topic read anon/#\nuser bob\ntopic read home/#\ntopic deny home/secret\npattern read devices/%u/#\nuser eve\ntopic read x/#\n",
+            Some("eve"),
+            false,
+            "a new section with grants only keeps every pattern grant",
+        ),
+    ] {
+        assert_eq!(narrowed_between(base, new, user), yes, "{why}");
+    }
+}
+
+#[test]
+fn narrowed_between_no_file_and_a_file() {
+    let r = rules("topic read #\n");
+    assert!(narrowed(None, Some(&r), Some(b"bob")));
+    assert!(narrowed(None, Some(&r), None));
+    assert!(!narrowed(Some(&r), None, Some(b"bob")));
+    assert!(!narrowed(None, None, None));
+}
+
+#[test]
+fn narrowed_raw_comparison_keeps_dollar_users_safe() {
+    // For a user named `$x`, `%u/#` grants `$x/...`; `+/#` does not.
+    assert!(narrowed_between("pattern read %u/#\n", "pattern read +/#\n", Some("$x")));
+    assert!(!narrowed_between("pattern read a/%u/#\n", "pattern read a/+/#\n", Some("u")));
+}
+
+#[test]
+fn narrowed_never_misses_a_lost_right() {
+    // Brute force over a small universe: whenever some topic became
+    // unreadable or unwritable, `narrowed` says yes.
+    let files = [
+        "user u\ntopic read a/#\n",
+        "user u\ntopic read a/+\n",
+        "user u\ntopic readwrite a/#\ntopic deny a/b\n",
+        "user u\ntopic write a/#\n",
+        "user u\ntopic read #\n",
+        "pattern read a/%u/#\n",
+        "pattern read a/+/#\npattern deny a/%u\n",
+        "user u\ntopic read a/b\npattern deny a/%u\npattern read a/#\n",
+        "topic read a/#\nuser u\ntopic read a/u\n",
+        "",
+    ];
+    let levels = ["a", "b", "u", "$x"];
+    let mut topics = Vec::new();
+    for x in levels {
+        topics.push(x.to_owned());
+        for y in levels {
+            topics.push(format!("{x}/{y}"));
+            for z in levels {
+                topics.push(format!("{x}/{y}/{z}"));
+            }
+        }
+    }
+    for old in files {
+        for new in files {
+            let (o, n) = (policy(old), policy(new));
+            for user in [None, Some("u")] {
+                let lost = topics.iter().any(|t| {
+                    (read(&o, user, "c", t) && !read(&n, user, "c", t))
+                        || (write(&o, user, "c", t) && !write(&n, user, "c", t))
+                });
+                if lost {
+                    assert!(
+                        narrowed(Some(o.rules()), Some(n.rules()), user.map(str::as_bytes)),
+                        "{old:?} -> {new:?} for {user:?}"
+                    );
+                }
+            }
+        }
+    }
+}
