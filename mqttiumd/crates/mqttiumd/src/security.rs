@@ -130,6 +130,9 @@ pub struct ListenerRuntime {
     pub tls: Option<Arc<ServerConfig>>,
     /// The lowest TLS version a handshake may conclude with.
     pub min_tls_version: rustls::ProtocolVersion,
+    /// The security settings in force on this listener (its own with
+    /// `per_listener_settings true`, the broker's otherwise).
+    pub scope: crate::config::SecurityScope,
 }
 
 impl ListenerRuntime {
@@ -142,6 +145,7 @@ impl ListenerRuntime {
             mode: SecurityMode::of(security),
             tls: security.map(|security| security.tls.clone()),
             min_tls_version: rustls::ProtocolVersion::TLSv1_3,
+            scope: crate::config::SecurityScope::default(),
         }]
     }
 }
