@@ -14,6 +14,7 @@ pub(crate) mod mono;
 pub mod mutant;
 pub mod net;
 pub mod policy_transition;
+pub mod privileges;
 pub mod runtime;
 pub mod session_time;
 pub mod settings;
