@@ -12178,6 +12178,9 @@ fn nz(v: u32) -> NonZeroU32 {
 }
 
 mod lane;
+// Temporary: not used by the runtime until it is wired in.
+#[allow(dead_code)]
+mod lifecycle_queue;
 mod peer_deadlines;
 mod scalar_deadlines;
 mod session_deadlines;
