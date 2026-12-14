@@ -1472,7 +1472,7 @@ fn shut_by_client(wire: &Wire, name: &str) -> bool {
 /// No client reads a publication it did not subscribe to, one that was
 /// never published, or the Will of a client that disconnected normally;
 /// a QoS 1 publication read again by a client id is marked DUP.
-fn foreign_oracle(wire: &Wire, violations: &mut Vec<String>) {
+pub(super) fn foreign_oracle(wire: &Wire, violations: &mut Vec<String>) {
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     let mut reads: Vec<(u64, &String, &Handle, &Frame)> = wire
         .handles

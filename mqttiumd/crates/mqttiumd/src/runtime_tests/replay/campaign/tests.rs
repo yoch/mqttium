@@ -1,6 +1,8 @@
 //! The campaigns' own tests: replayability, the oracles' bite, the smoke
 //! campaign and the long campaign.
-use super::runner::{Mutant, SeedOutcome, campaign, replay_kept, retained_read_oracle, run_seed};
+use super::runner::{
+    Mutant, SeedOutcome, campaign, foreign_oracle, replay_kept, retained_read_oracle, run_seed,
+};
 use super::*;
 
 fn spec(family: Family, k: usize, faults: bool) -> Spec {
@@ -1192,6 +1194,73 @@ fn the_retained_oracle_catches_a_lost_retained_message_beside_a_withheld_command
             .any(|f| f.contains("after m1 was retained on r/b and did not read it")),
         "{:?}",
         planted.failures
+    );
+}
+
+/// Kept seed of the offline family (`s6-uniform/6`, K = 0, no fault, seed
+/// 177): S2 resumes session `s`, the broker writes it m0 and m1, then S3
+/// takes the session over: DISCONNECT 0x8e on S2, then S3's CONNACK and
+/// the two DUP copies. S3 reads first; S2 reads its first deliveries, still
+/// unread, after. Judged by the readers' clock, S2's first copies looked
+/// like repeats; in the order the broker wrote, they are the first, and a
+/// copy without DUP on the later connection is still a repeat.
+#[test]
+fn the_dup_oracle_judges_a_taken_over_connection_in_the_order_the_broker_wrote() {
+    let publish = |pid, dup, payload: &str| Frame::Publish {
+        topic: "f/a".into(),
+        qos: 1,
+        pid,
+        dup,
+        payload: payload.into(),
+        retain: false,
+        expiry: None,
+    };
+    let history = |s3_dup| {
+        let mut wire = Wire::default();
+        wire.handles.insert(
+            "S2".into(),
+            Handle {
+                client_id: "s".into(),
+                open: Some((false, true, 10)),
+                frames: vec![
+                    (40, publish(1, false, "m0")),
+                    (40, publish(2, false, "m1")),
+                    (40, Frame::Disconnect { reason: 0x8e }),
+                ],
+                ..Handle::default()
+            },
+        );
+        wire.handles.insert(
+            "S3".into(),
+            Handle {
+                client_id: "s".into(),
+                open: Some((false, true, 20)),
+                frames: vec![
+                    (
+                        30,
+                        Frame::Connack {
+                            present: true,
+                            reason: 0,
+                        },
+                    ),
+                    (30, publish(1, s3_dup, "m0")),
+                    (30, publish(2, s3_dup, "m1")),
+                ],
+                ..Handle::default()
+            },
+        );
+        let mut violations = Vec::new();
+        foreign_oracle(&wire, &mut violations);
+        violations.retain(|v| v.contains("again without DUP"));
+        violations
+    };
+    assert_eq!(history(true), Vec::<String>::new());
+    assert_eq!(
+        history(false),
+        [
+            "S3 read m0 again without DUP",
+            "S3 read m1 again without DUP"
+        ]
     );
 }
 
