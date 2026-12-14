@@ -360,9 +360,23 @@ fn a_burst_of_opens_on_a_failing_medium_stays_bounded() {
 /// The topic of the Wills of the race tests.
 const STATUS: &[u8] = b"atelier/sensor/status";
 
-/// A connected subscriber of the Will topic.
+/// A connected subscriber of the Will topic, without a Keep Alive: it
+/// sends nothing once subscribed, while a race runs through durable
+/// commits and real deadlines that a loaded machine stretches past the
+/// 15 s a Keep Alive of 10 s allows; its close would lose the Will.
 fn will_watcher(runtime: &mut Runtime<'_>) -> TcpStream {
-    let (watcher, mut watching) = connected(runtime, b"will-watcher");
+    let (watcher, mut watching) = super::peer(runtime);
+    runtime
+        .connect(
+            watcher,
+            codec::Connect {
+                keep_alive: 0,
+                ..connect_packet(b"will-watcher")
+            },
+        )
+        .unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut watching).0, 0x20);
     let mut subscribe = vec![0, 1, 0, 0, STATUS.len() as u8];
     subscribe.extend_from_slice(STATUS);
     subscribe.push(1);
@@ -397,13 +411,16 @@ fn the_old_will_once_and_the_replacement_intact(
     });
 
     let mut replacement = will_connect(b"will-racer", SessionExpiry::Never);
+    // Silent once acknowledged, while the test serves the rest of the race.
+    replacement.keep_alive = 0;
     if let Some(will) = replacement.will.as_mut() {
         will.payload = SharedBytes::copy_from(b"replacement-will", 32768).unwrap();
     }
     if let Some(release) = release {
         std::fs::write(release, b"").unwrap();
     }
-    let (new, mut new_client) = peer(runtime);
+    // The replacement's CONNECT deadline is not the race's: the harness's.
+    let (new, mut new_client) = super::peer(runtime);
     runtime.connect(new, replacement).unwrap();
     until(runtime, |r| r.session_requests.is_empty());
     assert_eq!(
@@ -1249,10 +1266,16 @@ fn a_same_client_id_reconnect_during_will_open_reconciliation_keeps_replacement_
         // Start the same-ClientID replacement *before* relaying `resolved`, so
         // the replacement connects while old reconciliation is still pending.
         let mut replacement = will_connect(b"will-racer", SessionExpiry::Never);
+        // Silent once acknowledged, while the test serves the rest of the race.
+        replacement.keep_alive = 0;
         if let Some(will) = replacement.will.as_mut() {
             will.payload = SharedBytes::copy_from(b"replacement-will", 32768).unwrap();
         }
-        let (new, mut new_client) = peer(runtime);
+        // The replacement waits for the old open's reconciliation, the
+        // Will's commit and its own open: its CONNECT deadline is the
+        // harness's, not the product's three seconds, which only the first
+        // attachment's close is about.
+        let (new, mut new_client) = super::peer(runtime);
         runtime.connect(new, replacement).unwrap();
         runtime.drain_inputs().unwrap();
         runtime.dispatch().unwrap();
