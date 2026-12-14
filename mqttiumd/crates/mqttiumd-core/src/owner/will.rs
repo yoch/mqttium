@@ -755,6 +755,7 @@ mod tests {
                 expiry: SessionExpiry::Never,
                 opened_by: None,
                 detached: None,
+                owner: None,
             });
         }
         assert!(
@@ -779,6 +780,7 @@ mod tests {
             ),
             session: SessionId::new(99),
             client_id: bytes(b"capteur"),
+            owner: None,
             spec: WillSpec {
                 retain: false,
                 qos: crate::contract::packet::Qos::AtLeastOnce,

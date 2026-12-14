@@ -471,6 +471,8 @@ pub(super) fn single_identity_was_used(
 pub(crate) struct RetainedEntry {
     pub(crate) publication: PublicationId,
     pub(crate) producer_client_id: std::sync::Arc<[u8]>,
+    /// The producer's user; None is the shared anonymous principal.
+    pub(crate) producer_owner: Option<std::sync::Arc<[u8]>>,
     pub(crate) source: SessionId,
     pub(crate) qos: Qos,
     pub(crate) payload: PayloadId,
@@ -501,6 +503,7 @@ fn read_charge(topic: &[u8], entry: &RetainedEntry) -> usize {
     256usize
         .saturating_add(topic.len())
         .saturating_add(entry.producer_client_id.len())
+        .saturating_add(entry.producer_owner.as_ref().map_or(0, |owner| owner.len()))
 }
 
 /// Whether the cold inventory reader accepts a row's topic and producer.
@@ -567,7 +570,7 @@ impl RetainedCache {
             "SELECT \
              r.topic,r.publication,r.producer_client_id,p.topic,p.qos,p.retain,p.retained_version,\
              y.length,y.refs,length(y.bytes),p.expiry_domain,p.expiry_tick,p.expiry_interval,\
-             p.source,p.payload \
+             p.source,p.payload,r.producer_owner \
              FROM retained r LEFT JOIN publications p \
              ON p.id=r.publication \
              LEFT JOIN payloads y ON y.id=p.payload \
@@ -589,10 +592,12 @@ impl RetainedCache {
             )?;
             let client =
                 reader::borrow_blob(row, 2, MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes))?;
+            let producer_owner = sessions::owner(row, 15)?;
             meter.charge(
                 256usize
                     .checked_add(topic.len())
                     .and_then(|n| n.checked_add(client.len()))
+                    .and_then(|n| n.checked_add(producer_owner.as_ref().map_or(0, Vec::len)))
                     .ok_or(ReadError::LimitExceeded)?,
             )?;
             if !readable(topic, client)
@@ -632,6 +637,7 @@ impl RetainedCache {
                 RetainedEntry {
                     publication,
                     producer_client_id,
+                    producer_owner: producer_owner.map(Into::into),
                     source,
                     qos,
                     payload,
@@ -827,6 +833,7 @@ pub(super) fn snapshot(
                 RetainedRecord {
                     publication: entry.publication,
                     producer_client_id: entry.producer_client_id.to_vec(),
+                    producer_owner: entry.producer_owner.as_deref().map(<[u8]>::to_vec),
                 },
             )
         })
@@ -986,8 +993,12 @@ pub(super) fn install(
     payload: PayloadId,
     length: u64,
     expiry: Option<MessageExpiry>,
-    producer_client_id: std::sync::Arc<[u8]>,
+    producer: SessionIdentity,
 ) -> Guard<()> {
+    let SessionIdentity {
+        client_id: producer_client_id,
+        owner: producer_owner,
+    } = producer;
     let client = producer_client_id.as_ref();
     // The cold inventory reader's predicate, and its field limits.
     let budget = inventory_budget();
@@ -1000,9 +1011,15 @@ pub(super) fn install(
     // The overlay records only a row the statement inserted.
     if conn
         .prepare_cached(
-            "INSERT INTO retained(topic,publication,producer_client_id) VALUES(?1,?2,?3)",
+            "INSERT INTO retained(topic,publication,producer_client_id,producer_owner) \
+             VALUES(?1,?2,?3,?4)",
         )?
-        .execute(params![topic, publication.to_be_bytes().as_slice(), client])?
+        .execute(params![
+            topic,
+            publication.to_be_bytes().as_slice(),
+            client,
+            producer_owner.as_deref()
+        ])?
         != 1
     {
         return Err(Abort::Fault);
@@ -1012,6 +1029,7 @@ pub(super) fn install(
         RetainedDelta::Set(RetainedEntry {
             publication,
             producer_client_id,
+            producer_owner,
             source,
             qos,
             payload,
@@ -1111,7 +1129,7 @@ pub(super) fn subscribe(
             for_each_retained(base, delta, |topic, entry| {
                 if mqttiumd_contract::topic::matches(name, topic)
                     && !(change.options.no_local()
-                        && entry.producer_client_id.as_ref() == client.as_ref())
+                        && entry.producer_client_id.as_ref() == client.client_id.as_ref())
                 {
                     let eligible = match (entry.expiry, observed) {
                         (None, _) => true,

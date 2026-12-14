@@ -3365,7 +3365,7 @@ impl Owner {
         }
         match input {
             Input::OpenSessionWillAt {
-                owner: _,
+                owner,
                 connection,
                 client_id,
                 clean_start,
@@ -3379,6 +3379,7 @@ impl Owner {
                 *expiry,
                 *now,
                 will.as_ref(),
+                owner.as_ref(),
                 draft,
             ),
             Input::EndSessionWill {
@@ -3418,6 +3419,7 @@ impl Owner {
                 *expiry,
                 None,
                 None,
+                None,
                 draft,
             ),
             Input::OpenSessionAt {
@@ -3432,6 +3434,7 @@ impl Owner {
                 *clean_start,
                 *expiry,
                 Some(*now),
+                None,
                 None,
                 draft,
             ),
@@ -6256,9 +6259,10 @@ impl Owner {
                 expiry,
                 opened_by,
                 detached,
+                owner,
             } => {
                 let session = Session {
-                    owner: None,
+                    owner: owner.clone(),
                     queued_messages: 0,
                     queued_bytes: 0,
                     id: *session,

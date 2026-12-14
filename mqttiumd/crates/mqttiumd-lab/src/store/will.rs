@@ -93,7 +93,7 @@ pub(super) fn page(
 pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     let SessionAction::OpenWillAt {
-        owner: _,
+        owner,
         client_id,
         expected,
         clean_start,
@@ -104,6 +104,10 @@ pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guar
     else {
         return Err(failed);
     };
+    let owner_bytes = owner.as_ref().map(SharedBytes::as_slice);
+    if super::durable::owner_mismatch(state, client_id.as_slice(), owner_bytes) {
+        return Err(RejectReason::OwnerMismatch);
+    }
     if state.wills.values().any(|i| i.client_id == *client_id) {
         return Err(failed);
     }
@@ -136,7 +140,7 @@ pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guar
             now: *now,
         },
     };
-    let facts = state.stage_session(&legacy)?;
+    let facts = state.stage_session_owned(&legacy, owner_bytes)?;
     if let (Some(spec), CommitFacts::SessionLifecycle(SessionChange::Opened { session, .. })) =
         (will, facts)
     {
@@ -146,6 +150,7 @@ pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guar
                 id: command.operation,
                 session,
                 client_id: client_id.clone(),
+                owner: owner.clone(),
                 spec: spec.clone(),
                 state: WillState::Armed,
             },
@@ -198,7 +203,13 @@ pub(super) fn publish(
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     let intent = state.wills.get(&value.will).ok_or(failed)?;
+    // A receiver gets the Will at most at the QoS its client asked for.
     if intent.state != WillState::Pending
+        || value
+            .targets
+            .as_slice()
+            .iter()
+            .any(|target| target.effective_qos > intent.spec.qos)
         || value.live_retain.is_some() != intent.spec.retain
         || value.topic != intent.spec.topic
         || payload != Some(&intent.spec.payload)
@@ -208,6 +219,8 @@ pub(super) fn publish(
     }
     let source_session = intent.session;
     let source_client = intent.client_id.clone();
+    let source_owner = intent.owner.clone();
+    let qos = intent.spec.qos;
     let retain = intent.spec.retain;
     state.stage_publication(
         Admission {
@@ -215,13 +228,13 @@ pub(super) fn publish(
             properties: None,
             operation: value.operation,
             request: None,
-            will_source: Some(source_client.as_slice()),
+            will_source: Some((source_client.as_slice(), source_owner.as_ref())),
             publication: value.publication,
             source_session,
             source_revision: Revision::new(0),
             inbound: None,
             route_revision: value.route_revision,
-            qos: Qos::AtLeastOnce,
+            qos,
             retain,
             topic: &value.topic,
             payload: value.payload,
@@ -242,14 +255,14 @@ pub(super) fn receipt_capacity(state: &DurableState, canonical: &[u8]) -> Result
     let bytes = state
         .operations
         .values()
-        .filter(|r| r.recipe.get(6) == Some(&8) && matches!(r.recipe.get(39), Some(5 | 7)))
+        .filter(|r| r.recipe.get(6) == Some(&8) && matches!(r.recipe.get(39), Some(5 | 7 | 8)))
         .try_fold(0usize, |n, r| n.checked_add(r.recipe.len()))
         .ok_or(ReadError::LimitExceeded)?;
     const MAX_BYTES: usize = 8 * 1024 * 1024;
     if bytes > MAX_BYTES {
         return Err(ReadError::LimitExceeded);
     }
-    let is_open = canonical.get(6) == Some(&8) && matches!(canonical.get(39), Some(5 | 7));
+    let is_open = canonical.get(6) == Some(&8) && matches!(canonical.get(39), Some(5 | 7 | 8));
     Ok(!is_open
         || bytes
             .checked_add(canonical.len())

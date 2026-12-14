@@ -117,6 +117,7 @@ fn subscribed(extra: &[u8]) -> Owner {
             expiry: SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         });
     }
     let page = Input::Recovery {
@@ -157,6 +158,7 @@ fn presence() -> WillIntent {
         ),
         session: SessionId::new(99),
         client_id: bytes(b"presence"),
+        owner: None,
         spec: WillSpec {
             retain: false,
             qos: crate::contract::packet::Qos::AtLeastOnce,

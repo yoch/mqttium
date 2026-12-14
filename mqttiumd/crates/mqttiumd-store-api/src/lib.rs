@@ -310,6 +310,9 @@ pub struct SessionRecord {
     pub expiry: mqttiumd_contract::session::SessionExpiry,
     pub opened_by: Option<OperationId>,
     pub detached: Option<mqttiumd_contract::session::SessionDetachment>,
+    /// The user the session belongs to; None is the one principal shared by
+    /// anonymous clients. Another user's Open of this ClientID is refused.
+    pub owner: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -416,6 +419,18 @@ pub struct WillPage {
 pub struct RetainedRecord {
     pub publication: PublicationId,
     pub producer_client_id: Vec<u8>,
+    /// The user of the session (or of the Will) that produced it; None is
+    /// the shared anonymous principal.
+    pub producer_owner: Option<Vec<u8>>,
+}
+
+/// The durable QoS 1/2 obligations towards one session, read at recovery
+/// for the per-session queue bound: how many, and their payload bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct QueuedCount {
+    pub target: SessionId,
+    pub messages: u64,
+    pub payload_bytes: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -972,6 +987,13 @@ pub trait DurableStore {
         limit: usize,
     ) -> Result<PolicyPurgePage, ReadError> {
         let _ = (policy, scope, after, limit);
+        Err(ReadError::Unavailable)
+    }
+
+    /// Per target, the durable QoS 1/2 obligations and their payload bytes
+    /// (one grouped read), ordered by target. Targets with none are absent.
+    /// At most one entry per stored session.
+    fn queued_counts(&self) -> Result<Vec<QueuedCount>, ReadError> {
         Err(ReadError::Unavailable)
     }
 

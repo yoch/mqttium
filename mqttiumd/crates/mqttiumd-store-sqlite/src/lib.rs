@@ -54,6 +54,7 @@ mod codec;
 mod commit_error_tests;
 mod group;
 mod message_expiry;
+mod policy_purge;
 mod policy_transition;
 mod pubsub;
 mod reader;
@@ -122,9 +123,17 @@ pub use group::{GroupRefused, MAX_GROUP};
 /// epoch while keeping live origins warm.
 pub(crate) const MAX_ORIGIN_CACHE_ENTRIES: usize = 256;
 
-/// An active session's revision, and its client identifier once a path that
-/// needs it has read it.
-pub(crate) type ActiveSession = (Revision, Option<std::sync::Arc<[u8]>>);
+/// The identity of a session as the paths that need it read it: its
+/// ClientID, and its owner (None is the shared anonymous principal).
+#[derive(Clone, Debug)]
+pub(crate) struct SessionIdentity {
+    pub(crate) client_id: std::sync::Arc<[u8]>,
+    pub(crate) owner: Option<std::sync::Arc<[u8]>>,
+}
+
+/// An active session's revision, and its identity once a path that needs
+/// it has read it.
+pub(crate) type ActiveSession = (Revision, Option<SessionIdentity>);
 
 /// Connection-local derived caches, strictly invalidated whenever SQLite's
 /// `PRAGMA data_version` changes (any commit by another connection) or when
@@ -320,7 +329,8 @@ struct Admission<'a> {
     properties: Option<&'a std::sync::Arc<mqttiumd_contract::properties::PublishProperties>>,
     operation: OperationId,
     request: Option<mqttiumd_contract::ids::RequestId>,
-    will_source: Option<&'a [u8]>,
+    /// A Will's frozen ClientID and owner; None for a client's PUBLISH.
+    will_source: Option<(&'a [u8], Option<&'a SharedBytes>)>,
     publication: PublicationId,
     source_session: SessionId,
     source_revision: Revision,
@@ -1183,32 +1193,37 @@ fn active_session_cached(
     }
 }
 
-/// The client identifier of a session a guard already checked, read only
-/// by the paths that use it (a retained row's producer, No Local) and kept
-/// with that session's cached revision.
+/// The client identifier and owner of a session a guard already checked,
+/// read only by the paths that use them (a retained row's producer and its
+/// owner, No Local, the subscriber of a retained replay) and kept with that
+/// session's cached revision. One statement reads both.
 fn session_client_cached(
     conn: &Connection,
     caches: &mut StoreCaches,
     delta: &TxDelta,
     session: SessionId,
-) -> Result<std::sync::Arc<[u8]>, Fault> {
+) -> Result<SessionIdentity, Fault> {
     if !delta.sessions_invalidated
-        && let Some((_, Some(client))) = caches.active_sessions.get(&session)
+        && let Some((_, Some(identity))) = caches.active_sessions.get(&session)
     {
-        return Ok(std::sync::Arc::clone(client));
+        return Ok(identity.clone());
     }
-    let client: std::sync::Arc<[u8]> = conn
-        .prepare_cached("SELECT client_id FROM sessions WHERE id=?1")?
-        .query_row([session.to_be_bytes().as_slice()], |row| {
-            reader::copy_blob(row, 0, MAX_CLIENT_ID_BYTES)
-        })?
-        .into();
+    let identity = {
+        let mut statement =
+            conn.prepare_cached("SELECT client_id,owner FROM sessions WHERE id=?1")?;
+        let mut rows = statement.query([session.to_be_bytes().as_slice()])?;
+        let row = rows.next()?.ok_or(Fault::Corrupt)?;
+        SessionIdentity {
+            client_id: reader::copy_blob(row, 0, MAX_CLIENT_ID_BYTES)?.into(),
+            owner: sessions::owner(row, 1)?.map(Into::into),
+        }
+    };
     if !delta.sessions_invalidated
         && let Some((_, cached)) = caches.active_sessions.get_mut(&session)
     {
-        *cached = Some(std::sync::Arc::clone(&client));
+        *cached = Some(identity.clone());
     }
-    Ok(client)
+    Ok(identity)
 }
 
 fn exists(conn: &Connection, sql: &str, key: &[u8]) -> Result<bool, Fault> {
@@ -1394,7 +1409,8 @@ fn stage_publication_with_claim(
     }
     // The costs are part of the frozen recipe and must be the costs of
     // what it admits: the store releases exactly what it charged.
-    let exactly_once = admit.qos == Qos::ExactlyOnce;
+    // An inbound QoS 2 exchange: a Will at QoS 2 has none.
+    let exactly_once = admit.qos == Qos::ExactlyOnce && admit.will_source.is_none();
     let reference_count = u64::try_from(targets.len()).map_err(|_| Abort::Refused(failed))?
         + u64::from(retained_mask.is_some() && length > 0);
     if admit.costs.payload_bytes != admit.payload.length
@@ -1666,8 +1682,12 @@ fn stage_publication_with_claim(
             .ok_or(Abort::Refused(failed))?;
     }
     if will_install_retained {
-        let producer_client_id = if let Some(client) = admit.will_source {
-            std::sync::Arc::from(client)
+        // The producer's owner is copied here, at the retained write only.
+        let producer = if let Some((client, owner)) = admit.will_source {
+            SessionIdentity {
+                client_id: std::sync::Arc::from(client),
+                owner: owner.map(|owner| std::sync::Arc::from(owner.as_slice())),
+            }
         } else {
             session_client_cached(conn, caches, delta, admit.source_session)?
         };
@@ -1681,7 +1701,7 @@ fn stage_publication_with_claim(
             admit.payload.id,
             length,
             admit.expiry,
-            producer_client_id,
+            producer,
         )?;
     }
     if !skip_transient_pub && !exactly_once && !has_own_obligation && !will_install_retained {
@@ -3761,8 +3781,8 @@ impl SqliteStore {
             },
         )?;
         section(
-            "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline FROM sessions
-              WHERE (state = ?1 OR state NOT IN (1, 2)) AND ?2 = ?2 ORDER BY id",
+            "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline, owner
+              FROM sessions WHERE (state = ?1 OR state NOT IN (1, 2)) AND ?2 = ?2 ORDER BY id",
             &mut out,
             &mut position,
             &mut |row| {
@@ -3782,7 +3802,21 @@ impl SqliteStore {
                 let Ok(client_id) = SharedBytes::copy_from(bytes, MAX_CLIENT_ID_BYTES) else {
                     return Ok(Err(RecoveryRefused::Read(ReadError::LimitExceeded)));
                 };
+                let owner = match sessions::owner(row, 8)? {
+                    Some(name) => {
+                        meter.charge(name.len())?;
+                        let Ok(name) = SharedBytes::copy_from(
+                            &name,
+                            mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES,
+                        ) else {
+                            return Ok(Err(RecoveryRefused::Read(ReadError::AllocationFailed)));
+                        };
+                        Some(name)
+                    }
+                    None => None,
+                };
                 Ok(Ok(RecoveredFact::Session {
+                    owner,
                     session,
                     client_id,
                     revision: Revision::new(blob_u64(reader::borrow_blob(row, 2, 8)?)?),
@@ -3970,8 +4004,8 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
         let mut sessions = BTreeMap::new();
         {
             let mut statement = conn.prepare(
-                "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline \
-                 FROM sessions",
+                "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline, \
+                 owner FROM sessions",
             )?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
@@ -3998,6 +4032,7 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
                             )?,
                             &meta,
                         )?,
+                        owner: sessions::owner(row, 8)?,
                     },
                 );
             }
@@ -4375,6 +4410,44 @@ impl DurableStore for SqliteStore {
             }
             Txn::NotWritten(_) => Err(ReadError::Unavailable),
         }
+    }
+
+    fn purge_unreadable(
+        &mut self,
+        policy: &dyn mqttiumd_contract::access::AccessCheck,
+        scope: &mqttiumd_store_api::PurgeScope,
+        after: Option<DeliveryId>,
+        limit: usize,
+    ) -> Result<mqttiumd_store_api::PolicyPurgePage, ReadError> {
+        match self.transact(|conn, meta| {
+            let page = policy_purge::purge(conn, meta, policy, scope, after, limit)
+                .map_err(|fault| Abort::Read(fault.read_error()))?;
+            // A page that removes nothing writes nothing.
+            if page.removed.is_empty() {
+                Err(Abort::Refused(page))
+            } else {
+                Ok(page)
+            }
+        }) {
+            Txn::Committed(page) | Txn::Refused(page) => Ok(page),
+            Txn::ReadFailed(error) => Err(error),
+            Txn::NotWritten(UnknownCause::Commit) => {
+                self.caches.get_mut().clear_after_uncertain_commit();
+                Err(ReadError::Unavailable)
+            }
+            Txn::NotWritten(_) => Err(ReadError::Unavailable),
+        }
+    }
+
+    fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
+        let read = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|error| reader::sql_error(&error))?;
+        let meta = read_meta(&read).map_err(|fault| fault.read_error())?;
+        let counts = policy_purge::queued_counts(&read, &meta).map_err(|fault| fault.read_error())?;
+        read.commit().map_err(|error| reader::sql_error(&error))?;
+        Ok(counts)
     }
 
     fn checkpoint_session_clock(

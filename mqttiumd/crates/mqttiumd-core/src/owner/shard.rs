@@ -1217,6 +1217,7 @@ mod tests {
                     expiry: SessionExpiry::Never,
                     opened_by: None,
                     detached: None,
+                    owner: None,
                 })
                 .unwrap();
         }

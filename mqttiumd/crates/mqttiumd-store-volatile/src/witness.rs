@@ -269,7 +269,7 @@ impl OriginWitness {
 
 #[inline]
 pub(crate) fn is_open_will_recipe(canonical: &[u8]) -> bool {
-    canonical.get(6) == Some(&8) && matches!(canonical.get(39), Some(5 | 7))
+    canonical.get(6) == Some(&8) && matches!(canonical.get(39), Some(5 | 7 | 8))
 }
 
 #[inline]

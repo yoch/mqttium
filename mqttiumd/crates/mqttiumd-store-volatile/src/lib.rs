@@ -1,5 +1,5 @@
 //! High-throughput indexed in-memory store (`VolatileStore`, ADR 0052) with
-//! optional periodic atomic Schema-14 / Schema-15 SQLite snapshots.
+//! optional periodic atomic Schema-16 / Schema-17 SQLite snapshots.
 //!
 //! Preserves 100% of the `DurableStore` contract (including exact guards,
 //! accounting, receipt retirement, retained replay, message expiry, and Will
@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod log;
+mod policy_purge;
 mod read;
 mod snapshot;
 mod tables;
@@ -208,7 +209,8 @@ struct Admission<'a> {
     properties: Option<&'a std::sync::Arc<mqttiumd_contract::properties::PublishProperties>>,
     operation: OperationId,
     request: Option<mqttiumd_contract::ids::RequestId>,
-    will_source: Option<&'a [u8]>,
+    /// A Will's frozen ClientID and owner; None for a client's PUBLISH.
+    will_source: Option<(&'a [u8], Option<&'a SharedBytes>)>,
     publication: PublicationId,
     source_session: SessionId,
     source_revision: Revision,
@@ -1748,7 +1750,8 @@ impl VolatileStore {
         {
             return Err(failed);
         }
-        let exactly_once = admit.qos == Qos::ExactlyOnce;
+        // An inbound QoS 2 exchange: a Will at QoS 2 has none.
+        let exactly_once = admit.qos == Qos::ExactlyOnce && admit.will_source.is_none();
         let raw_ref_count = u64::try_from(targets.len()).map_err(|_| failed)?
             + u64::from(retained_mask.is_some() && length > 0);
         if admit.costs.payload_bytes != admit.payload.length
@@ -1952,23 +1955,23 @@ impl VolatileStore {
         } else {
             charged
         };
-        let retained_producer: Option<Vec<u8>> =
+        // The producer's owner is copied here, at the retained write only.
+        let retained_producer: Option<(Vec<u8>, Option<Vec<u8>>)> =
             if retained_mask.is_some() && length > 0 && !expired {
-                let client = if let Some(client) = admit.will_source {
-                    client.to_vec()
+                let (client, owner) = if let Some((client, owner)) = admit.will_source {
+                    (client.to_vec(), owner.map(|o| o.as_slice().to_vec()))
                 } else {
-                    self.sessions
-                        .get(&admit.source_session)
-                        .ok_or(failed)?
-                        .client_id
-                        .as_slice()
-                        .to_vec()
+                    let row = self.sessions.get(&admit.source_session).ok_or(failed)?;
+                    (
+                        row.client_id.as_slice().to_vec(),
+                        row.owner.as_ref().map(|o| o.as_slice().to_vec()),
+                    )
                 };
                 if client.is_empty() || client.contains(&0) || std::str::from_utf8(&client).is_err()
                 {
                     return Err(failed);
                 }
-                Some(client)
+                Some((client, owner))
             } else {
                 None
             };
@@ -2123,13 +2126,14 @@ impl VolatileStore {
             *self.inbound_by_pub.get_or_insert_default(admit.publication) += 1;
         }
         self.accounts = final_accounts;
-        if let Some(producer_client_id) = retained_producer {
+        if let Some((producer_client_id, producer_owner)) = retained_producer {
             let topic_vec = admit.topic.as_slice().to_vec();
             self.retained.insert(
                 topic_vec.clone(),
                 RetainedRecord {
                     publication: admit.publication,
                     producer_client_id,
+                    producer_owner,
                 },
             );
             self.retained_by_pub.insert(admit.publication, topic_vec);
@@ -2169,7 +2173,13 @@ impl VolatileStore {
     ) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         let intent = self.wills.get(&value.will).ok_or(failed)?;
+        // A receiver gets the Will at most at the QoS its client asked for.
         if intent.state != WillState::Pending
+            || value
+                .targets
+                .as_slice()
+                .iter()
+                .any(|target| target.effective_qos > intent.spec.qos)
             || value.live_retain.is_some() != intent.spec.retain
             || value.topic != intent.spec.topic
             || payload.as_ref() != Some(&intent.spec.payload)
@@ -2179,6 +2189,8 @@ impl VolatileStore {
         }
         let source_session = intent.session;
         let source_client = intent.client_id.clone();
+        let source_owner = intent.owner.clone();
+        let qos = intent.spec.qos;
         let retain = intent.spec.retain;
         self.exec_publication(
             Admission {
@@ -2186,13 +2198,13 @@ impl VolatileStore {
                 properties: None,
                 operation: value.operation,
                 request: None,
-                will_source: Some(source_client.as_slice()),
+                will_source: Some((source_client.as_slice(), source_owner.as_ref())),
                 publication: value.publication,
                 source_session,
                 source_revision: Revision::new(0),
                 inbound: None,
                 route_revision: value.route_revision,
-                qos: Qos::AtLeastOnce,
+                qos,
                 retain,
                 topic: &value.topic,
                 payload: value.payload,
@@ -2917,10 +2929,28 @@ impl VolatileStore {
                 expiry,
                 ..
             } => {
-                let will = match &command.action {
-                    SessionAction::OpenWillAt { will, .. } => will.as_ref(),
-                    _ => None,
+                let (will, owner) = match &command.action {
+                    SessionAction::OpenWillAt { will, owner, .. } => (will.as_ref(), owner.as_ref()),
+                    _ => (None, None),
                 };
+                // A session belongs to the user who opened it: another
+                // user's Open of its ClientID changes nothing, Clean Start
+                // included.
+                if let Some(&id) = self.active_by_client.get(client_id.as_slice())
+                    && self.validated
+                    && self.sessions.get(&id).is_some_and(|row| row.owner.as_ref() != owner)
+                {
+                    return Err(CommitErr::Refused(RejectReason::OwnerMismatch));
+                }
+                if !self.validated
+                    && self.sessions.iter().any(|(_, row)| {
+                        row.state == SessionState::Active
+                            && row.client_id.as_slice() == client_id.as_slice()
+                            && row.owner.as_ref() != owner
+                    })
+                {
+                    return Err(CommitErr::Refused(RejectReason::OwnerMismatch));
+                }
                 if self
                     .wills_by_client
                     .get(client_id.as_slice())
@@ -3035,6 +3065,7 @@ impl VolatileStore {
                         session,
                         VSession::new(
                             client_id.clone(),
+                            owner.cloned(),
                             revision,
                             SessionState::Active,
                             *expiry,
@@ -3058,6 +3089,7 @@ impl VolatileStore {
                             id: command.operation,
                             session,
                             client_id: client_id.clone(),
+                            owner: owner.cloned(),
                             spec: spec.clone(),
                             state: WillState::Armed,
                         },
@@ -3220,10 +3252,24 @@ impl VolatileStore {
                 {
                     return Err(failed);
                 }
+                let revoked_owner = (*reason == SessionEndReason::PolicyRevoked)
+                    .then(|| row.owner.clone());
                 let (markers, deliveries, routes_count) = self
                     .preflight_cancel_session(guard.session)
                     .map_err(|_| failed)?;
                 let _next_rev = self.next_revision()?;
+
+                // A revoked user's session ends whatever its expiry, live or
+                // detached, and no Will of that user is published: the armed
+                // one goes before the cancel would make it Pending, and the
+                // user's Pending ones with it.
+                if let Some(owner) = revoked_owner {
+                    let session = guard.session;
+                    self.remove_wills(|intent| {
+                        (intent.session == session && intent.state == WillState::Armed)
+                            || (intent.state == WillState::Pending && intent.owner == owner)
+                    });
+                }
 
                 let cancelled =
                     self.cancel_session_in_place(guard.session, markers, deliveries, routes_count);
@@ -3235,6 +3281,27 @@ impl VolatileStore {
                     route_revision: self.route_revision,
                     cancelled,
                 }))
+            }
+        }
+    }
+
+    /// Removes every Will `drop` selects, with its accounting.
+    fn remove_wills(&mut self, mut drop: impl FnMut(&WillIntent) -> bool) {
+        let doomed: Vec<OperationId> = self
+            .wills
+            .iter()
+            .filter(|(_, intent)| drop(intent))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in doomed {
+            if let Some(removed) = self.wills.remove(&id) {
+                self.wills_bytes -= removed.spec.payload.len() as u64;
+                if let Some(c) = self.wills_by_client.get_mut(removed.client_id.as_slice()) {
+                    *c -= 1;
+                    if *c == 0 {
+                        self.wills_by_client.remove(removed.client_id.as_slice());
+                    }
+                }
             }
         }
     }
@@ -3780,6 +3847,20 @@ impl DurableStore for VolatileStore {
         Ok(result)
     }
 
+    fn purge_unreadable(
+        &mut self,
+        policy: &dyn mqttiumd_contract::access::AccessCheck,
+        scope: &mqttiumd_store_api::PurgeScope,
+        after: Option<DeliveryId>,
+        limit: usize,
+    ) -> Result<mqttiumd_store_api::PolicyPurgePage, ReadError> {
+        self.purge_page(policy, scope, after, limit)
+    }
+
+    fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
+        self.queued_by_target()
+    }
+
     fn checkpoint_session_clock(
         &mut self,
         expected: Option<SessionClockAnchor>,
@@ -4257,6 +4338,7 @@ impl DurableStore for VolatileStore {
                     session,
                     VSession::new(
                         cid.clone(),
+                        None,
                         revision,
                         SessionState::Active,
                         SessionExpiry::Never,

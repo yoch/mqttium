@@ -87,6 +87,9 @@ pub enum RecoveredFact {
         expiry: crate::session::SessionExpiry,
         opened_by: Option<OperationId>,
         detached: Option<crate::session::SessionDetachment>,
+        /// The user the session belongs to; None is the shared anonymous
+        /// principal.
+        owner: Option<SharedBytes>,
     },
     /// An inbound QoS 2 slot linking a client replay to its publication.
     InboundExchange {
@@ -3583,6 +3586,7 @@ mod recovery_order_tests {
                 expiry: crate::session::SessionExpiry::Never,
                 opened_by: None,
                 detached: None,
+                owner: None,
             },
             RecoveredFact::InboundExchange {
                 exchange: ExchangeId {

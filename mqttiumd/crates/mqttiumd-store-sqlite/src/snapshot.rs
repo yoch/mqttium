@@ -272,8 +272,8 @@ fn write_snapshot_file(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO sessions (id, revision, state, expiry, opened_by, detached_by, deadline, client_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO sessions (id, revision, state, expiry, opened_by, detached_by, deadline, client_id, owner)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for (id, row) in &state.sessions {
             let opened = row.opened_by.map(|op| op.to_be_bytes());
@@ -288,14 +288,15 @@ fn write_snapshot_file(
                 detached_op.as_ref().map(|b| b.as_slice()),
                 deadline.as_ref().map(|b| b.as_slice()),
                 row.client_id.as_slice(),
+                row.owner.as_deref(),
             ])?;
         }
     }
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO wills (id, session, state, client_id, topic, payload, retain)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO wills (id, session, state, client_id, topic, payload, retain, qos, owner)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for (id, intent) in &state.wills {
             let state_code = match intent.state {
@@ -310,6 +311,8 @@ fn write_snapshot_file(
                 intent.spec.topic.as_slice(),
                 intent.spec.payload.as_slice(),
                 i64::from(intent.spec.retain),
+                i64::from(intent.spec.qos.to_wire()),
+                intent.owner.as_ref().map(mqttiumd_contract::packet::SharedBytes::as_slice),
             ])?;
         }
     }
@@ -403,14 +406,15 @@ fn write_snapshot_file(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO retained (topic, publication, producer_client_id)
-             VALUES (?1, ?2, ?3)",
+            "INSERT INTO retained (topic, publication, producer_client_id, producer_owner)
+             VALUES (?1, ?2, ?3, ?4)",
         )?;
         for (topic, row) in &state.retained {
             stmt.execute(params![
                 topic.as_slice(),
                 row.publication.to_be_bytes().as_slice(),
                 row.producer_client_id.as_slice(),
+                row.producer_owner.as_deref(),
             ])?;
         }
     }

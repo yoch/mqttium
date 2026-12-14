@@ -1682,6 +1682,7 @@ pub fn representative_fact(kind: &str, topic_hex: &str) -> Option<RecoveredFact>
             expiry: mqttiumd_contract::session::SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         },
         "InboundExchange" => RecoveredFact::InboundExchange {
             exchange: ExchangeId {

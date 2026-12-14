@@ -1,4 +1,4 @@
-//! Durable zero-delay QoS1 Will intentions, independent of their source session.
+//! Durable zero-delay Will intentions (QoS 0, 1 or 2), independent of their source session.
 //! The installing Open OperationId is the never-reused occurrence identity.
 use crate::capacity::BoundedVec;
 use crate::command::{Costs, DeliveryCause, PayloadRef, Reader, RecipeError, Target};
@@ -93,6 +93,9 @@ pub struct WillIntent {
     pub session: SessionId,
     /// MQTT No Local compares this frozen ClientID even after source cleanup.
     pub client_id: SharedBytes,
+    /// The user of the Open that installed it; None is the shared anonymous
+    /// principal. A retained Will records it as its producer's owner.
+    pub owner: Option<SharedBytes>,
     pub spec: WillSpec,
     pub state: WillState,
 }
@@ -142,7 +145,6 @@ impl WillPublication {
                     index: index as u32,
                 })
                 || target.cause != DeliveryCause::LiveExact
-                || target.effective_qos > Qos::AtLeastOnce
                 || last.is_some_and(|session| session >= target.session)
             {
                 return Err(RecipeError::InvalidField("will_targets"));

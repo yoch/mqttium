@@ -129,6 +129,7 @@ fn crowded() -> Owner {
         expiry: crate::contract::session::SessionExpiry::Never,
         opened_by: None,
         detached: None,
+        owner: None,
     };
     let mut facts = alloc::vec![
         RecoveredFact::Epoch {

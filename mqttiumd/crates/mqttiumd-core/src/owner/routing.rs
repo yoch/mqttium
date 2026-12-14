@@ -957,6 +957,7 @@ mod tests {
                 expiry: s.expiry,
                 opened_by: None,
                 detached: None,
+                owner: None,
             });
         }
         // A recovery is granted the work of its batch, as the runtime does.

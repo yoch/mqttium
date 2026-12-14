@@ -1,6 +1,6 @@
 //! Log-first durable store (`LogStore`): CRC-32C-framed append-only decision
 //! journal (`.mlog`) paired with an indexed in-memory [`VolatileStore`] and
-//! atomic Schema-14 / Schema-15 SQLite checkpoints.
+//! atomic Schema-16 / Schema-17 SQLite checkpoints.
 //!
 //! # Architecture
 //! Every durable mutation in `mqttiumd` is already a deterministic, canonical
@@ -16,7 +16,7 @@
 //!    only after `sync_data()` succeeds. On any write/sync failure (or
 //!    `Durability::Failing`), `.mlog` is truncated back to its prior offset
 //!    and RAM remains untouched.
-//! 4. Periodically compacts `.mlog` into an atomic Schema-14 / Schema-15 SQLite
+//! 4. Periodically compacts `.mlog` into an atomic Schema-16 / Schema-17 SQLite
 //!    checkpoint at `<path>`, rotating `<path>.mlog` with `base_revision = R`
 //!    and `fsync`ing the parent directory.
 //!
@@ -329,6 +329,8 @@ const TAG_COLLECT_CLOSED_RECEIPTS: u8 = 5;
 const TAG_CHECKPOINT_CLOCK: u8 = 6;
 const TAG_EXPIRE_MESSAGES: u8 = 7;
 const TAG_ADMIN: u8 = 8;
+/// The deliveries one page of a policy purge ended; replayed exactly.
+const TAG_END_DELIVERIES: u8 = 9;
 
 const ADMIN_CREATE_SESSION: u8 = 1;
 const ADMIN_ADD_ROUTE: u8 = 2;
@@ -1974,7 +1976,7 @@ impl LogStore {
         &self.store
     }
 
-    /// Checkpoints the full state into the Schema-14 / Schema-15 SQLite
+    /// Checkpoints the full state into the Schema-16 / Schema-17 SQLite
     /// database at `<path>` and leaves `<path>.mlog` an empty log rooted at
     /// its revision: completes a rotation in progress, then rotates again if
     /// anything was committed since its base.
@@ -3355,6 +3357,59 @@ impl DurableStore for LogStore {
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError> {
         self.store.snapshot_with_budget(budget)
     }
+
+    /// The policy is not logged: the page is selected first, then the
+    /// identities it ends are, and the replay ends exactly them.
+    fn purge_unreadable(
+        &mut self,
+        policy: &dyn mqttiumd_contract::access::AccessCheck,
+        scope: &mqttiumd_store_api::PurgeScope,
+        after: Option<DeliveryId>,
+        limit: usize,
+    ) -> Result<mqttiumd_store_api::PolicyPurgePage, ReadError> {
+        let selection = self.store.purge_selection(policy, scope, after, limit)?;
+        if selection.removed.is_empty() {
+            return crate::policy_purge::page(selection);
+        }
+        if self.durability == Durability::Failing {
+            return Err(ReadError::Unavailable);
+        }
+        self.prepare_frame(1, |buf| {
+            encode_end_deliveries_record(buf, &selection.removed);
+        });
+        let Ok(prev_len) = self.flush_prepared_frame() else {
+            return Err(ReadError::Io);
+        };
+        match self.store.end_unclaimed(&selection.removed) {
+            Ok(()) => {
+                self.maybe_compact();
+                crate::policy_purge::page(selection)
+            }
+            Err(error) => {
+                self.rollback_wal_to(prev_len);
+                Err(error)
+            }
+        }
+    }
+
+    fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
+        self.store.queued_counts()
+    }
+}
+
+fn encode_end_deliveries_record(
+    buf: &mut Vec<u8>,
+    removed: &[mqttiumd_contract::message_expiry::ExpiredDelivery],
+) {
+    buf.push(TAG_END_DELIVERIES);
+    let count = u16::try_from(removed.len()).expect("a purge page fits in u16");
+    buf.extend_from_slice(&count.to_be_bytes());
+    for item in removed {
+        buf.extend_from_slice(&item.delivery.publication.to_be_bytes());
+        buf.extend_from_slice(&item.delivery.index.to_be_bytes());
+        buf.extend_from_slice(&item.target.get().to_be_bytes());
+        buf.extend_from_slice(&item.payload_len.to_be_bytes());
+    }
 }
 
 /// The position in `commands` of the first member to be framed that shares
@@ -4091,6 +4146,24 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                 store
                     .expire_messages(MessageTime { domain, tick }, after, limit)
                     .map_err(OpenError::Read)?;
+            }
+            TAG_END_DELIVERIES => {
+                let count = usize::from(cur.take_u16()?);
+                if count == 0 || count > mqttiumd_store_api::POLICY_PURGE_PAGE_ROWS {
+                    return Err(OpenError::Corrupt);
+                }
+                let mut removed = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let publication = PublicationId::from_be_slice(cur.take(32)?)
+                        .map_err(|_| OpenError::Corrupt)?;
+                    let index = cur.take_u32()?;
+                    removed.push(mqttiumd_contract::message_expiry::ExpiredDelivery {
+                        delivery: DeliveryId { publication, index },
+                        target: SessionId::new(cur.take_u64()?),
+                        payload_len: cur.take_u64()?,
+                    });
+                }
+                store.end_unclaimed(&removed).map_err(OpenError::Read)?;
             }
             TAG_ADMIN => {
                 let subtag = cur.take_u8()?;

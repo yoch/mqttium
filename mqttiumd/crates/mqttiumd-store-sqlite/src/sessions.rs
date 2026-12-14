@@ -1,8 +1,8 @@
 //! Schema-6 explicit retention, attachment guards and bounded atomic cleanup.
 use super::*;
 use mqttiumd_contract::session::{
-    SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
-    SessionExpiry, SessionGuard, SessionLifecycle,
+    MAX_SESSION_OWNER_BYTES, SessionAction, SessionCancellations, SessionChange,
+    SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
 
 pub(crate) fn expiry_code(expiry: SessionExpiry) -> i64 {
@@ -37,12 +37,13 @@ pub(super) fn attachment(bytes: Option<&[u8]>, meta: &Meta) -> Result<Option<Ope
         .transpose()
 }
 
-type CurrentSession = (
+pub(super) type CurrentSession = (
     SessionId,
     Revision,
     SessionExpiry,
     Option<OperationId>,
     Option<SessionDetachment>,
+    Option<Vec<u8>>,
 );
 
 pub(super) fn detachment(
@@ -132,7 +133,7 @@ fn active_for_client(
     client: &[u8],
 ) -> Result<Option<CurrentSession>, Fault> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id,revision,state,expiry,opened_by,detached_by,deadline \
+        "SELECT id,revision,state,expiry,opened_by,detached_by,deadline,owner \
          FROM sessions WHERE client_id=?1 \
          LIMIT 2",
     )?;
@@ -153,10 +154,24 @@ fn active_for_client(
                 expiry,
                 binding,
                 detachment(row, 5, 6, expiry, binding, meta)?,
+                owner(row, 7)?,
             ));
         }
     }
     Ok(found)
+}
+
+/// A session's owner: None is the shared anonymous principal; a user name
+/// is valid UTF-8 without NUL, at most `MAX_SESSION_OWNER_BYTES` long.
+pub(super) fn owner(row: &rusqlite::Row<'_>, index: usize) -> Result<Option<Vec<u8>>, Fault> {
+    let owner = reader::optional_blob(row, index, MAX_SESSION_OWNER_BYTES)?;
+    if owner
+        .as_deref()
+        .is_some_and(|name| name.contains(&0) || std::str::from_utf8(name).is_err())
+    {
+        return Err(Fault::Corrupt);
+    }
+    Ok(owner)
 }
 
 fn count(conn: &Connection, sql: &str, key: &[u8], maximum: u64) -> Result<usize, Fault> {
@@ -170,6 +185,24 @@ fn count(conn: &Connection, sql: &str, key: &[u8], maximum: u64) -> Result<usize
         return Err(Fault::Read(ReadError::LimitExceeded));
     }
     Ok(number)
+}
+
+/// Deletes the armed Will of `session` and every Pending Will of its owner.
+fn revoke_wills(conn: &Connection, session: SessionId) -> Guard<()> {
+    let key = session.to_be_bytes();
+    let owner = {
+        let mut statement = conn.prepare_cached("SELECT owner FROM sessions WHERE id=?1")?;
+        let mut rows = statement.query([key.as_slice()])?;
+        let row = rows
+            .next()?
+            .ok_or(Abort::Refused(RejectReason::PreconditionFailed))?;
+        owner(row, 0)?
+    };
+    conn.prepare_cached("DELETE FROM wills WHERE session=?1 AND state=1")?
+        .execute([key.as_slice()])?;
+    conn.prepare_cached("DELETE FROM wills WHERE state=2 AND owner IS ?1")?
+        .execute([owner.as_deref()])?;
+    Ok(())
 }
 
 /// Preflight metadata only. Ordinary receipt recipes and payload bytes do not
@@ -378,10 +411,43 @@ fn lifecycle_erase(
     })
 }
 
+/// The active session of an Open's ClientID, after the owner comparison: a
+/// session that belongs to another user refuses the Open before anything
+/// changes (Clean Start included). None is the shared anonymous principal.
+pub(super) fn owned_session(
+    conn: &Connection,
+    meta: &Meta,
+    client_id: &[u8],
+    owner: Option<&[u8]>,
+) -> Guard<Option<CurrentSession>> {
+    let current = active_for_client(conn, meta, client_id)?;
+    if current
+        .as_ref()
+        .is_some_and(|(.., stored)| stored.as_deref() != owner)
+    {
+        return refused(RejectReason::OwnerMismatch);
+    }
+    Ok(current)
+}
+
 pub(super) fn stage(
     conn: &Connection,
     meta: &mut Meta,
     command: &SessionLifecycle,
+) -> Guard<CommitFacts> {
+    stage_owned(conn, meta, command, None, None)
+}
+
+/// `owner` is that of the Will-aware Open this legacy form stands for; the
+/// legacy Open forms themselves are anonymous. `known` is the session the
+/// caller already read and compared with `owned_session`, in this
+/// transaction; None reads it here.
+pub(super) fn stage_owned(
+    conn: &Connection,
+    meta: &mut Meta,
+    command: &SessionLifecycle,
+    owner: Option<&[u8]>,
+    known: Option<Option<CurrentSession>>,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     if matches!(command.action, SessionAction::OpenWillAt { .. }) {
@@ -405,14 +471,19 @@ pub(super) fn stage(
             expiry,
             ..
         } => {
+            let current = match known {
+                Some(current) => current,
+                None => owned_session(conn, meta, client_id.as_slice(), owner)?,
+            };
             if matches!(expiry, SessionExpiry::After(_)) && clock(conn)?.is_none() {
                 return refused(failed);
             }
             if will::has_client(conn, meta, client_id.as_slice())? {
                 return refused(failed);
             }
-            let current = active_for_client(conn, meta, client_id.as_slice())?;
-            if current.map(|(session, _, _, opened_by, _)| SessionGuard { session, opened_by })
+            if current
+                .as_ref()
+                .map(|&(session, _, _, opened_by, _, _)| SessionGuard { session, opened_by })
                 != *expected
             {
                 return refused(failed);
@@ -422,15 +493,15 @@ pub(super) fn stage(
                 _ => None,
             };
             if now.is_none()
-                && current.is_some_and(|(_, _, _, _, detached)| {
+                && current.as_ref().is_some_and(|(_, _, _, _, detached, _)| {
                     detached.and_then(|d| d.deadline).is_some()
                 })
             {
                 return refused(failed);
             }
-            let replace = current.is_some_and(|(_, _, previous, _, detached)| {
+            let replace = current.as_ref().is_some_and(|(_, _, previous, _, detached, _)| {
                 *clean_start
-                    || previous == SessionExpiry::OnDisconnect
+                    || *previous == SessionExpiry::OnDisconnect
                     || detached
                         .and_then(|d| d.deadline)
                         .zip(now)
@@ -438,14 +509,14 @@ pub(super) fn stage(
             });
             let mut cancelled = SessionCancellations::default();
             let retired = if replace {
-                let old = current.ok_or(Abort::Refused(failed))?.0;
+                let old = current.as_ref().ok_or(Abort::Refused(failed))?.0;
                 cancelled = lifecycle_erase(conn, meta, old)?;
                 Some(old)
             } else {
                 None
             };
-            let (session, revision, session_present) = if let Some((session, revision, _, _, _)) =
-                current.filter(|_| !replace)
+            let (session, revision, session_present) = if let Some(&(session, revision, ..)) =
+                current.as_ref().filter(|_| !replace)
             {
                 conn.prepare_cached(
                     "UPDATE sessions SET expiry=?2,opened_by=?3,detached_by=NULL,deadline=NULL \
@@ -474,15 +545,16 @@ pub(super) fn stage(
                 let revision = Revision::new(1);
                 let inserted = conn
                     .prepare_cached(
-                        "INSERT INTO sessions(id,revision,state,client_id,expiry,opened_by) \
-                         VALUES(?1,?2,1,?3,?4,?5)",
+                        "INSERT INTO sessions(id,revision,state,client_id,expiry,opened_by,owner) \
+                         VALUES(?1,?2,1,?3,?4,?5,?6)",
                     )?
                     .execute(params![
                         session.to_be_bytes().as_slice(),
                         revision.to_be_bytes().as_slice(),
                         client_id.as_slice(),
                         expiry_code(*expiry),
-                        command.operation.to_be_bytes().as_slice()
+                        command.operation.to_be_bytes().as_slice(),
+                        owner
                     ]);
                 match inserted {
                     Ok(_) => {}
@@ -521,6 +593,13 @@ pub(super) fn stage(
                 ) && expiry != SessionExpiry::OnDisconnect)
             {
                 return refused(failed);
+            }
+            // A revoked user's session ends whatever its expiry, live or
+            // detached, and no Will of that user is published: the armed
+            // one is deleted before the erase would make it Pending, and
+            // the user's Pending ones go with it.
+            if *reason == SessionEndReason::PolicyRevoked {
+                revoke_wills(conn, guard.session)?;
             }
             let cancelled = lifecycle_erase(conn, meta, guard.session)?;
             SessionChange::Closed {

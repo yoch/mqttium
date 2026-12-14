@@ -206,6 +206,7 @@ fn sessions_resumed(sessions: &[(u64, &[u8], crate::contract::session::SessionEx
             expiry: *expiry,
             opened_by: None,
             detached: None,
+            owner: None,
         });
     }
     for (session, _, _) in sessions {

@@ -293,6 +293,7 @@ fn session_fact(session: u64, client_id: &[u8]) -> RecoveredFact {
         expiry: crate::contract::session::SessionExpiry::Never,
         opened_by: None,
         detached: None,
+        owner: None,
     }
 }
 

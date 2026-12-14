@@ -66,7 +66,8 @@ struct Admission<'a> {
     properties: Option<&'a std::sync::Arc<mqttiumd_contract::properties::PublishProperties>>,
     operation: OperationId,
     request: Option<mqttiumd_contract::ids::RequestId>,
-    will_source: Option<&'a [u8]>,
+    /// A Will's frozen ClientID and owner; None for a client's PUBLISH.
+    will_source: Option<(&'a [u8], Option<&'a SharedBytes>)>,
     publication: PublicationId,
     source_session: SessionId,
     source_revision: Revision,
@@ -333,6 +334,17 @@ impl FactRef<'_> {
                     expiry: record.expiry,
                     opened_by: record.opened_by,
                     detached: record.detached,
+                    owner: record
+                        .owner
+                        .as_ref()
+                        .map(|owner| {
+                            SharedBytes::copy_from(
+                                owner,
+                                mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES,
+                            )
+                        })
+                        .transpose()
+                        .map_err(|_| ReadError::LimitExceeded)?,
                 }
             }
             Self::Inbound(packet_id, marker) => {
@@ -729,7 +741,24 @@ trait Staging {
     fn end_obligation(&mut self, delivery: DeliveryId) -> Result<(), AdminRefused>;
     fn stage_admin(&mut self, command: AdminCommand) -> Result<AdminDone, AdminRefused>;
     fn stage_session(&mut self, command: &SessionLifecycle) -> Guard<CommitFacts>;
+    /// `owner` is that of the Will-aware Open a legacy Open stands for; the
+    /// legacy forms themselves are anonymous.
+    fn stage_session_owned(
+        &mut self,
+        command: &SessionLifecycle,
+        owner: Option<&[u8]>,
+    ) -> Guard<CommitFacts>;
     fn inventory(&self) -> impl Iterator<Item = FactRef<'_>>;
+}
+
+/// Whether an active session of `client_id` belongs to another user than
+/// `owner` (None: the shared anonymous principal).
+pub(super) fn owner_mismatch(state: &DurableState, client_id: &[u8], owner: Option<&[u8]>) -> bool {
+    state.sessions.values().any(|record| {
+        record.state == SessionState::Active
+            && record.client_id == client_id
+            && record.owner.as_deref() != owner
+    })
 }
 
 impl Staging for DurableState {
@@ -891,7 +920,8 @@ impl Staging for DurableState {
         // The costs are part of the frozen recipe. They must be the
         // costs of what the recipe admits: the store releases exactly
         // what it charged, row by row.
-        let exactly_once = admit.qos == Qos::ExactlyOnce;
+        // An inbound QoS 2 exchange: a Will at QoS 2 has none.
+        let exactly_once = admit.qos == Qos::ExactlyOnce && admit.will_source.is_none();
         let reference_count = u64::try_from(targets.len()).map_err(|_| failed)?
             + u64::from(retained_mask.is_some() && length > 0);
         if admit.costs.payload_bytes != admit.payload.length
@@ -1447,6 +1477,7 @@ impl Staging for DurableState {
                         expiry: SessionExpiry::Never,
                         opened_by: None,
                         detached: None,
+                        owner: None,
                     },
                 );
                 Ok(AdminDone::SessionCreated { session, revision })
@@ -1524,6 +1555,14 @@ impl Staging for DurableState {
     }
 
     fn stage_session(&mut self, command: &SessionLifecycle) -> Guard<CommitFacts> {
+        self.stage_session_owned(command, None)
+    }
+
+    fn stage_session_owned(
+        &mut self,
+        command: &SessionLifecycle,
+        owner: Option<&[u8]>,
+    ) -> Guard<CommitFacts> {
         let failed = RejectReason::PreconditionFailed;
         if matches!(command.action, SessionAction::OpenWillAt { .. }) {
             return will_memory::open(self, command);
@@ -1546,6 +1585,10 @@ impl Staging for DurableState {
                 expiry,
                 ..
             } => {
+                // Another user's session of this ClientID: nothing changes.
+                if owner_mismatch(self, client_id.as_slice(), owner) {
+                    return Err(RejectReason::OwnerMismatch);
+                }
                 if matches!(expiry, SessionExpiry::After(_)) && self.session_clock.is_none() {
                     return Err(failed);
                 }
@@ -1625,6 +1668,7 @@ impl Staging for DurableState {
                                 expiry: *expiry,
                                 opened_by: Some(command.operation),
                                 detached: None,
+                                owner: owner.map(<[u8]>::to_vec),
                             },
                         );
                         (session, revision, false)
@@ -1718,6 +1762,19 @@ impl Staging for DurableState {
                     ) && row.expiry != SessionExpiry::OnDisconnect)
                 {
                     return Err(failed);
+                }
+                // A revoked user's session ends whatever its expiry, and no
+                // Will of that user is published: the armed one goes before
+                // the cancel would make it Pending, the Pending ones with it.
+                if *reason == SessionEndReason::PolicyRevoked {
+                    let owner = row.owner.clone();
+                    let session = guard.session;
+                    self.wills.retain(|_, intent| {
+                        !((intent.session == session && intent.state == mqttiumd_contract::will::WillState::Armed)
+                            || (intent.state == mqttiumd_contract::will::WillState::Pending
+                                && intent.owner.as_ref().map(SharedBytes::as_slice)
+                                    == owner.as_deref()))
+                    });
                 }
                 let cancelled = cancel_session(self, guard.session).map_err(|_| failed)?;
                 SessionChange::Closed {
@@ -2124,6 +2181,120 @@ impl DurableStore for MemoryStore {
         } else {
             Err(ReadError::Unavailable)
         }
+    }
+
+    /// The oracle of the policy purge: key order, `limit` deliveries
+    /// visited, a claimed copy kept, the unreadable rest ended.
+    fn purge_unreadable(
+        &mut self,
+        policy: &dyn mqttiumd_contract::access::AccessCheck,
+        scope: &mqttiumd_store_api::PurgeScope,
+        after: Option<DeliveryId>,
+        limit: usize,
+    ) -> Result<mqttiumd_store_api::PolicyPurgePage, ReadError> {
+        if limit == 0 || limit > mqttiumd_store_api::POLICY_PURGE_PAGE_ROWS {
+            return Err(ReadError::LimitExceeded);
+        }
+        let state = &self.committed;
+        let mut visited = state
+            .obligations
+            .range((
+                after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+                std::ops::Bound::Unbounded,
+            ))
+            .peekable();
+        let mut removed = Vec::new();
+        let mut last = None;
+        for _ in 0..limit {
+            let Some((delivery, record)) = visited.next() else {
+                break;
+            };
+            last = Some(*delivery);
+            let target = state
+                .sessions
+                .get(&record.target)
+                .filter(|row| row.state == SessionState::Active)
+                .ok_or(ReadError::InvalidData)?;
+            let publication = state
+                .publications
+                .get(&delivery.publication)
+                .ok_or(ReadError::InvalidData)?;
+            let payload = state
+                .payloads
+                .get(&publication.payload)
+                .ok_or(ReadError::InvalidData)?;
+            if state.outbound.contains_key(delivery) {
+                continue;
+            }
+            let owner = target.owner.as_deref();
+            let in_scope = match scope {
+                mqttiumd_store_api::PurgeScope::All => true,
+                mqttiumd_store_api::PurgeScope::Principals(principals) => principals
+                    .iter()
+                    .any(|principal| principal.as_ref().map(SharedBytes::as_slice) == owner),
+            };
+            if in_scope && !policy.can_read(owner, &target.client_id, &publication.topic) {
+                removed.push(ExpiredDelivery {
+                    delivery: *delivery,
+                    target: record.target,
+                    payload_len: payload.bytes.len() as u64,
+                });
+            }
+        }
+        let more = last.is_some() && visited.peek().is_some();
+        let mut page = mqttiumd_store_api::PolicyPurgePage {
+            removed: BoundedVec::with_capacity(removed.len())
+                .map_err(|_| ReadError::AllocationFailed)?,
+            more,
+            next: if more { last } else { None },
+        };
+        if removed.is_empty() {
+            return Ok(page);
+        }
+        let mut staged = self.committed.clone();
+        for item in removed {
+            staged
+                .end_obligation(item.delivery)
+                .map_err(|_| ReadError::InvalidData)?;
+            page.removed
+                .try_push(item)
+                .map_err(|_| ReadError::LimitExceeded)?;
+        }
+        if self.commit(staged).is_ok() {
+            Ok(page)
+        } else {
+            Err(ReadError::Unavailable)
+        }
+    }
+
+    fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
+        let state = &self.committed;
+        let mut out: Vec<mqttiumd_store_api::QueuedCount> = Vec::new();
+        let mut counts: BTreeMap<SessionId, (u64, u64)> = BTreeMap::new();
+        for (delivery, record) in &state.obligations {
+            if record.qos == Qos::AtMostOnce {
+                continue;
+            }
+            let publication = state
+                .publications
+                .get(&delivery.publication)
+                .ok_or(ReadError::InvalidData)?;
+            let payload = state
+                .payloads
+                .get(&publication.payload)
+                .ok_or(ReadError::InvalidData)?;
+            let entry = counts.entry(record.target).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += payload.bytes.len() as u64;
+        }
+        out.extend(counts.into_iter().map(|(target, (messages, payload_bytes))| {
+            mqttiumd_store_api::QueuedCount {
+                target,
+                messages,
+                payload_bytes,
+            }
+        }));
+        Ok(out)
     }
 
     fn checkpoint_session_clock(

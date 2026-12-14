@@ -1,0 +1,187 @@
+//! The store side of a policy reconcile: the receiptless purge of queued,
+//! never-claimed deliveries a target may no longer read, and the per-target
+//! count of durable QoS 1/2 obligations read at recovery.
+//!
+//! The purge is the sibling of message expiry's cancel of never-started
+//! copies: a delivery with an `outbound` claim is kept and finishes (at most
+//! the session's outgoing window of them), every other one the policy no
+//! longer lets its target read ends through `end_obligation`, which releases
+//! exactly what it held. There is no time guard and no receipt: a page run
+//! again removes nothing more, so a lost answer is retried with its cursor.
+use super::*;
+use mqttiumd_contract::access::AccessCheck;
+use mqttiumd_contract::message_expiry::ExpiredDelivery;
+use mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES;
+use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, QueuedCount};
+
+/// The obligations of one page in key order after `after`, with what the
+/// policy question needs: the target's owner and ClientID, the topic, the
+/// payload length, and whether a claim holds the copy.
+const PAGE: &str = "SELECT o.publication,o.idx,o.target,s.id,s.owner,s.client_id,p.topic,y.length,\
+                    c.publication IS NOT NULL \
+                    FROM obligations o \
+                    LEFT JOIN sessions s ON s.id=o.target \
+                    LEFT JOIN publications p ON p.id=o.publication \
+                    LEFT JOIN payloads y ON y.id=p.payload \
+                    LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
+                    WHERE ?1 IS NULL OR o.publication>?1 OR (o.publication=?1 AND o.idx>?2) \
+                    ORDER BY o.publication,o.idx LIMIT ?3";
+
+fn in_scope(scope: &PurgeScope, owner: Option<&[u8]>) -> bool {
+    match scope {
+        PurgeScope::All => true,
+        PurgeScope::Principals(principals) => principals
+            .iter()
+            .any(|principal| principal.as_ref().map(SharedBytes::as_slice) == owner),
+    }
+}
+
+pub(super) fn purge(
+    conn: &Connection,
+    meta: &mut Meta,
+    policy: &dyn AccessCheck,
+    scope: &PurgeScope,
+    after: Option<DeliveryId>,
+    limit: usize,
+) -> Result<PolicyPurgePage, Fault> {
+    if limit == 0 || limit > POLICY_PURGE_PAGE_ROWS {
+        return Err(ReadError::LimitExceeded.into());
+    }
+    let mut ended = Vec::new();
+    ended
+        .try_reserve_exact(limit)
+        .map_err(|_| ReadError::AllocationFailed)?;
+    let mut visited = 0usize;
+    let mut last = None;
+    {
+        let mut statement = conn.prepare_cached(PAGE)?;
+        let mut rows = statement.query(params![
+            after.map(|d| d.publication.to_be_bytes().to_vec()),
+            after.map_or(0, |d| i64::from(d.index)),
+            i64::try_from(limit).map_err(|_| Fault::Corrupt)?
+        ])?;
+        while let Some(row) = rows.next()? {
+            visited += 1;
+            let delivery = DeliveryId {
+                publication: PublicationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
+                    .map_err(|_| Corrupt)?,
+                index: u32::try_from(row.get::<_, i64>(1)?).map_err(|_| Corrupt)?,
+            };
+            last = Some(delivery);
+            let target =
+                SessionId::from_be_slice(reader::borrow_blob(row, 2, 8)?).map_err(|_| Corrupt)?;
+            // Every obligation names a live session, a publication and a
+            // payload: a missing one is corruption, never "nothing to purge".
+            if matches!(row.get_ref(3)?, rusqlite::types::ValueRef::Null)
+                || matches!(row.get_ref(6)?, rusqlite::types::ValueRef::Null)
+                || matches!(row.get_ref(7)?, rusqlite::types::ValueRef::Null)
+            {
+                return Err(Fault::Corrupt);
+            }
+            if row.get::<_, bool>(8)? {
+                // Claimed for sending: it finishes (the stated rule).
+                continue;
+            }
+            let owner = reader::optional_blob(row, 4, MAX_SESSION_OWNER_BYTES)?;
+            if !in_scope(scope, owner.as_deref()) {
+                continue;
+            }
+            let client = reader::borrow_blob(row, 5, MAX_CLIENT_ID_BYTES)?;
+            let topic = reader::borrow_blob(row, 6, meta.limits.max_topic_bytes)?;
+            if policy.can_read(owner.as_deref(), client, topic) {
+                continue;
+            }
+            let payload_len = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
+            ended.push(ExpiredDelivery {
+                delivery,
+                target,
+                payload_len,
+            });
+        }
+    }
+    let more = match last {
+        Some(last) if visited == limit => conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM obligations WHERE publication>?1 \
+                 OR (publication=?1 AND idx>?2))",
+            )?
+            .query_row(
+                params![last.publication.to_be_bytes().as_slice(), i64::from(last.index)],
+                |row| row.get(0),
+            )?,
+        _ => false,
+    };
+    let mut removed =
+        BoundedVec::with_capacity(ended.len()).map_err(|_| ReadError::AllocationFailed)?;
+    for item in ended {
+        end_obligation(
+            conn,
+            meta,
+            &item.delivery.publication.to_be_bytes(),
+            i64::from(item.delivery.index),
+        )
+        .map_err(|error| match error {
+            Abort::Read(error) => Fault::Read(error),
+            Abort::Fault | Abort::Refused(_) => Fault::Corrupt,
+        })?;
+        removed
+            .try_push(item)
+            .map_err(|_| ReadError::LimitExceeded)?;
+    }
+    Ok(PolicyPurgePage {
+        removed,
+        more,
+        next: if more { last } else { None },
+    })
+}
+
+/// One grouped read: per target, its durable QoS 1/2 obligations and the
+/// payload bytes they hold. A stored session has at most one entry.
+pub(super) fn queued_counts(conn: &Connection, meta: &Meta) -> Result<Vec<QueuedCount>, Fault> {
+    let bound = meta.limits.max_sessions.min(MAX_RECOVERY_INVENTORY_ROWS);
+    let mut out = Vec::new();
+    out.try_reserve_exact(bound.min(4_096))
+        .map_err(|_| ReadError::AllocationFailed)?;
+    // The payload length is an 8-byte big-endian BLOB, which SQL cannot
+    // sum: one scan ordered by target (index `obligations_by_target`) is
+    // grouped here instead.
+    let mut statement = conn.prepare_cached(
+        "SELECT o.target,y.length FROM obligations o \
+         JOIN publications p ON p.id=o.publication \
+         JOIN payloads y ON y.id=p.payload \
+         WHERE o.qos>0 ORDER BY o.target LIMIT ?1",
+    )?;
+    let mut rows = statement.query([i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1)
+        .map_err(|_| Corrupt)?])?;
+    let mut seen = 0usize;
+    while let Some(row) = rows.next()? {
+        seen += 1;
+        if seen > MAX_RECOVERY_INVENTORY_ROWS {
+            return Err(ReadError::LimitExceeded.into());
+        }
+        let target =
+            SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?).map_err(|_| Corrupt)?;
+        let length = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
+        match out.last_mut() {
+            Some(QueuedCount {
+                target: last,
+                messages,
+                payload_bytes,
+            }) if *last == target => {
+                *messages += 1;
+                *payload_bytes = payload_bytes.checked_add(length).ok_or(Corrupt)?;
+            }
+            _ => {
+                if out.len() >= bound {
+                    return Err(ReadError::LimitExceeded.into());
+                }
+                out.push(QueuedCount {
+                    target,
+                    messages: 1,
+                    payload_bytes: length,
+                });
+            }
+        }
+    }
+    Ok(out)
+}

@@ -722,6 +722,119 @@ pub fn rejected_replay_ranges_remain_reserved<S: DurableStore>(
     assert_eq!(state.accounts.references.get(), 1);
 }
 
+// --- L17 slice A ---
+
+/// Each retained message remembers the user who produced it: copied from
+/// the producing session's owner at the retained write (None for an
+/// anonymous producer), and from the Will's owner for a retained Will. A
+/// replacement by another producer replaces it.
+pub fn retained_records_producer_owner<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    use super::ownership_conformance::{open_as, opened, will};
+    let mut w = World::with_limits(make, limits());
+    let anonymous = w.producer;
+    let alice = opened(
+        open_as(&mut w.store, w.epoch, 100, b"alice-c", Some(b"alice"), None, false, None),
+        w.epoch,
+        100,
+    );
+    w.producer = alice.session;
+    commit(
+        &mut w.store,
+        &admitted(&w, 101, b"r/a", b"21", Qos::AtLeastOnce, &[]),
+    );
+    commit(
+        &mut w.store,
+        &admitted(&w, 102, b"r/q0", b"22", Qos::AtMostOnce, &[]),
+    );
+    w.producer = anonymous;
+    commit(
+        &mut w.store,
+        &admitted(&w, 103, b"r/anon", b"23", Qos::ExactlyOnce, &[]),
+    );
+    let owner = |state: &DurableState, topic: &[u8]| {
+        state.retained[topic].producer_owner.clone()
+    };
+    let state = w.store.snapshot().unwrap();
+    assert_eq!(owner(&state, b"r/a"), Some(b"alice".to_vec()));
+    assert_eq!(owner(&state, b"r/q0"), Some(b"alice".to_vec()));
+    assert_eq!(owner(&state, b"r/anon"), None);
+    // The anonymous producer replaces alice's value: the owner follows.
+    commit(
+        &mut w.store,
+        &admitted(&w, 104, b"r/a", b"24", Qos::AtLeastOnce, &[]),
+    );
+    assert_eq!(owner(&w.store.snapshot().unwrap(), b"r/a"), None);
+    // A retained Will records its own owner, after its session is gone.
+    let bob = opened(
+        open_as(
+            &mut w.store,
+            w.epoch,
+            105,
+            b"bob-c",
+            Some(b"bob"),
+            None,
+            false,
+            Some(will(b"r/will", Qos::ExactlyOnce, true)),
+        ),
+        w.epoch,
+        105,
+    );
+    commit(
+        &mut w.store,
+        &frozen(
+            Recipe::SessionLifecycle(mqttiumd_contract::session::SessionLifecycle {
+                operation: operation_id(w.epoch, 106),
+                action: mqttiumd_contract::session::SessionAction::EndWill {
+                    guard: bob,
+                    expiry: mqttiumd_contract::session::SessionExpiry::OnDisconnect,
+                    observed_at: 0,
+                    publish: true,
+                },
+            }),
+            None,
+        ),
+    );
+    let seq = 107;
+    let publication = publication_id(w.epoch, seq);
+    let payload = PayloadRef {
+        id: PayloadId::new(INCARNATION, w.epoch, LogicalOwnerId::new(0), PayloadSeq::new(seq)),
+        length: PayloadBytes::new(4),
+    };
+    commit(
+        &mut w.store,
+        &frozen(
+            Recipe::WillPublication(mqttiumd_contract::will::WillPublication {
+                operation: operation_id(w.epoch, seq),
+                will: bob.opened_by.unwrap(),
+                publication,
+                route_revision: w.store.snapshot().unwrap().route_revision,
+                topic: bytes(b"r/will"),
+                payload,
+                costs: Costs {
+                    payload_bytes: payload.length,
+                    references: References::new(1),
+                    exchange_slots: ExchangeSlots::ZERO,
+                    receipt_slots: ReceiptSlots::new(1),
+                },
+                targets: BoundedVec::with_capacity(0).unwrap(),
+                live_retain: Some(mqttiumd_contract::retained::RetainMask::from_u16(0)),
+            }),
+            Some(b"gone"),
+        ),
+    );
+    let state = w.store.snapshot().unwrap();
+    assert!(!state.sessions.contains_key(&bob.session));
+    assert_eq!(owner(&state, b"r/will"), Some(b"bob".to_vec()));
+    assert_eq!(state.retained[b"r/will".as_slice()].producer_client_id, b"bob-c");
+    assert_eq!(
+        state.publications[&publication].qos,
+        Qos::ExactlyOnce,
+        "a retained Will keeps the QoS its client asked for"
+    );
+}
+
 pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     rejected_replay_ranges_remain_reserved(make);
     collected_retained_identities_never_execute_again(make);

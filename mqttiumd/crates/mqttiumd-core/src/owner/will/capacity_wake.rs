@@ -104,6 +104,7 @@ fn world() -> Owner {
         expiry: SessionExpiry::Never,
         opened_by: None,
         detached: None,
+        owner: None,
     };
     let facts = alloc::vec![
         RecoveredFact::Epoch { incarnation, epoch },
@@ -164,6 +165,7 @@ fn will(sequence: u64) -> WillIntent {
         ),
         session: SessionId::new(99),
         client_id: bytes(b"presence"),
+        owner: None,
         spec: WillSpec {
             retain: true,
             qos: crate::contract::packet::Qos::AtLeastOnce,

@@ -83,6 +83,9 @@ const OPENED_FOREIGN: u8 = 2;
 #[derive(Clone, Debug)]
 pub(crate) struct VSession {
     pub client_id: SharedBytes,
+    /// The user the session belongs to; None is the shared anonymous
+    /// principal.
+    pub owner: Option<SharedBytes>,
     pub revision: Revision,
     pub expiry: SessionExpiry,
     pub detached: Option<Box<SessionDetachment>>,
@@ -95,6 +98,7 @@ impl VSession {
     #[inline]
     pub(crate) fn new(
         client_id: SharedBytes,
+        owner: Option<SharedBytes>,
         revision: Revision,
         state: SessionState,
         expiry: SessionExpiry,
@@ -102,6 +106,7 @@ impl VSession {
     ) -> Self {
         Self {
             client_id,
+            owner,
             revision,
             expiry,
             detached,
@@ -242,8 +247,12 @@ impl SessionTable {
     pub(crate) fn insert_record(&mut self, id: SessionId, record: SessionRecord) {
         let client_id = SharedBytes::copy_from(&record.client_id, record.client_id.len())
             .expect("in-memory client_id fits its own length");
+        let owner = record.owner.as_ref().map(|owner| {
+            SharedBytes::copy_from(owner, owner.len()).expect("in-memory owner fits its own length")
+        });
         let row = VSession::new(
             client_id,
+            owner,
             record.revision,
             record.state,
             record.expiry,
@@ -260,6 +269,7 @@ impl SessionTable {
             expiry: row.expiry,
             opened_by: self.opened_by(id, row),
             detached: row.detached(),
+            owner: row.owner.as_ref().map(|owner| owner.as_slice().to_vec()),
         }
     }
 

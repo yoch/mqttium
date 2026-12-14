@@ -968,6 +968,7 @@ impl Owner {
         expiry: SessionExpiry,
         now: Option<u64>,
         will: Option<Option<&crate::contract::will::WillSpec>>,
+        owner: Option<&SharedBytes>,
         draft: &mut Draft,
     ) -> Result<super::Change, Stop> {
         if self.is_closed(connection) {
@@ -988,6 +989,17 @@ impl Owner {
             .session_by_client
             .get(client_id)
             .and_then(|&idx| self.sessions.as_slice().get(idx));
+        // A session belongs to the user who opened it: another user's
+        // CONNECT with its ClientID is refused before anything happens to
+        // it, takeover and Clean Start included. The store compares again
+        // inside the Open's transaction and stays the authority.
+        if known.is_some_and(|s| s.owner.as_ref() != owner) {
+            draft.emit(|| Effect::SessionRefused {
+                connection,
+                reason: 0x87,
+            })?;
+            return Ok(super::Change::Nothing);
+        }
         if now.is_none() && known.is_some_and(|s| matches!(s.expiry, SessionExpiry::After(_))) {
             // An old untimed interface cannot turn an unobserved expiry into
             // a resume, even when the requested replacement policy is Never.
@@ -1035,7 +1047,7 @@ impl Owner {
         });
         let action = match (now, will) {
             (Some(now), Some(will)) => SessionAction::OpenWillAt {
-                owner: None,
+                owner: owner.cloned(),
                 client_id: client_id.clone(),
                 expected,
                 clean_start,
@@ -1043,6 +1055,9 @@ impl Owner {
                 now,
                 will: will.cloned(),
             },
+            // The untimed and Will-less forms carry no owner: only the
+            // shared anonymous principal opens through them.
+            (_, None) if owner.is_some() => return Err(IMPOSSIBLE),
             (Some(now), None) => SessionAction::OpenAt {
                 client_id: client_id.clone(),
                 expected,
@@ -1081,6 +1096,7 @@ impl Owner {
         expiry: SessionExpiry,
         now: u64,
         will: Option<&crate::contract::will::WillSpec>,
+        owner: Option<&SharedBytes>,
         draft: &mut Draft,
     ) -> Result<super::Change, Stop> {
         self.plan_session_open(
@@ -1090,6 +1106,7 @@ impl Owner {
             expiry,
             Some(now),
             Some(will),
+            owner,
             draft,
         )
     }
@@ -2031,10 +2048,20 @@ impl Owner {
                         let connection = (!flight.connection_closed
                             && !self.is_closed(flight.connection))
                         .then_some(flight.connection);
+                        let owner = match &flight.command.action {
+                            SessionAction::OpenWillAt { owner, .. } => owner.clone(),
+                            _ => None,
+                        };
+                        // A resumed session keeps its per-session counts.
+                        let (queued_messages, queued_bytes) = self
+                            .session_by_id
+                            .get(&session)
+                            .and_then(|&index| self.sessions.as_slice().get(index))
+                            .map_or((0, 0), |held| (held.queued_messages, held.queued_bytes));
                         let value = Session {
-                            owner: None,
-                            queued_messages: 0,
-                            queued_bytes: 0,
+                            owner,
+                            queued_messages,
+                            queued_bytes,
                             id: session,
                             client_id: flight.client_id,
                             revision,
@@ -2188,6 +2215,8 @@ impl Owner {
 
 #[cfg(test)]
 mod lifecycle_batch;
+#[cfg(test)]
+mod ownership;
 #[cfg(test)]
 mod tests {
     use super::super::*;
@@ -3722,6 +3751,7 @@ mod tests {
                             operation,
                             deadline: Some(deadline),
                         }),
+                        owner: None,
                     },
                 ];
                 let outcome = owner.step(
@@ -4049,6 +4079,7 @@ mod tests {
                 expiry: SessionExpiry::Never,
                 opened_by: None,
                 detached: None,
+                owner: None,
             },
             RecoveredFact::Session {
                 session: SessionId::new(2),
@@ -4057,6 +4088,7 @@ mod tests {
                 expiry: SessionExpiry::Never,
                 opened_by: None,
                 detached: None,
+                owner: None,
             },
         ];
         assert!(

@@ -167,6 +167,7 @@ pub(super) fn recovered_with(slots: usize, recovered: u16) -> Owner {
             expiry: crate::contract::session::SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         },
     ];
     facts.extend((1..=recovered).map(|raw| RecoveredFact::InboundExchange {

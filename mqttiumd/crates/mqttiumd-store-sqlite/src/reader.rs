@@ -218,8 +218,8 @@ pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Re
     meter.charge(256)?;
     let tables: [(&str, &[(usize, usize)]); 13] = [
         (
-            "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline \
-             FROM sessions",
+            "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline, \
+             owner FROM sessions",
             &[
                 (0, 8),
                 (1, MAX_CLIENT_ID_BYTES),
@@ -227,16 +227,18 @@ pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Re
                 (5, 32),
                 (6, 32),
                 (7, 8),
+                (8, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES),
             ],
         ),
         (
-            "SELECT id,session,state,client_id,topic,payload FROM wills",
+            "SELECT id,session,state,client_id,topic,payload,owner FROM wills",
             &[
                 (0, 32),
                 (1, 8),
                 (3, mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES),
                 (4, mqttiumd_contract::will::MAX_WILL_TOPIC_BYTES),
                 (5, mqttiumd_contract::will::MAX_WILL_PAYLOAD_BYTES),
+                (6, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES),
             ],
         ),
         (
@@ -281,11 +283,12 @@ pub(crate) fn snapshot(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Re
             ],
         ),
         (
-            "SELECT topic,publication,producer_client_id FROM retained",
+            "SELECT topic,publication,producer_client_id,producer_owner FROM retained",
             &[
                 (0, meta.limits.max_topic_bytes),
                 (1, 32),
                 (2, MAX_CLIENT_ID_BYTES),
+                (3, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES),
             ],
         ),
         (

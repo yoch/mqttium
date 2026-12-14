@@ -107,6 +107,7 @@ fn resumed() -> Owner {
             expiry: crate::contract::session::SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         },
     ];
     facts.extend((1..=2).map(|raw| RecoveredFact::InboundExchange {

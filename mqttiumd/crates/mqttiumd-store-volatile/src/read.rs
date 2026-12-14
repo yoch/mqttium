@@ -191,6 +191,7 @@ pub(crate) fn validate_retained(
             256usize
                 .checked_add(topic.len())
                 .and_then(|n| n.checked_add(record.producer_client_id.len()))
+                .and_then(|n| n.checked_add(record.producer_owner.as_ref().map_or(0, Vec::len)))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
         let publication = store
@@ -673,6 +674,7 @@ impl FactRef<'_> {
                     expiry: record.expiry,
                     opened_by: store.sessions.opened_by(session, record),
                     detached: record.detached(),
+                    owner: record.owner.clone(),
                 }
             }
             Self::Inbound(packet_id, marker) => {
@@ -883,6 +885,7 @@ pub(crate) fn build_snapshot(
                 .checked_add(intent.client_id.len())
                 .and_then(|n| n.checked_add(intent.spec.topic.len()))
                 .and_then(|n| n.checked_add(intent.spec.payload.len()))
+                .and_then(|n| n.checked_add(intent.owner.as_ref().map_or(0, |o| o.len())))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
     }
@@ -893,6 +896,7 @@ pub(crate) fn build_snapshot(
                 .checked_add(if record.detached.is_some() { 40 } else { 0 })
                 .and_then(|n| n.checked_add(if record.has_opened_by() { 32 } else { 0 }))
                 .and_then(|n| n.checked_add(record.client_id.len()))
+                .and_then(|n| n.checked_add(record.owner.as_ref().map_or(0, |o| o.len())))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
     }
@@ -949,6 +953,7 @@ pub(crate) fn build_snapshot(
             256usize
                 .checked_add(topic.len())
                 .and_then(|n| n.checked_add(record.producer_client_id.len()))
+                .and_then(|n| n.checked_add(record.producer_owner.as_ref().map_or(0, Vec::len)))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
     }

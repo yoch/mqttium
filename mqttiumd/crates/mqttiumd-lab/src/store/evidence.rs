@@ -589,6 +589,7 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
             expiry,
             opened_by,
             detached,
+            owner: _,
         } => {
             let mut row = json!({
                 "kind": "Session",
@@ -1196,6 +1197,7 @@ mod expiry_tests {
             expiry: SessionExpiry::After(7),
             opened_by: Some(operation()),
             detached: Some(detached),
+            owner: None,
         };
         let row = recovered_fact(&fact);
         assert_eq!(row["expiry"], json!({"After": 7}));
@@ -1220,6 +1222,7 @@ mod expiry_tests {
             expiry: SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         };
         let row = recovered_fact(&fact);
         assert_eq!(row["expiry"], "Never");

@@ -194,6 +194,7 @@ pub(super) fn validate(state: &DurableState, budget: ReadBudget) -> Result<(), R
             256usize
                 .checked_add(topic.len())
                 .and_then(|n| n.checked_add(record.producer_client_id.len()))
+                .and_then(|n| n.checked_add(record.producer_owner.as_ref().map_or(0, Vec::len)))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
         let publication = state
@@ -286,17 +287,17 @@ pub(super) fn install(
     topic: &[u8],
     publication: PublicationId,
     source: SessionId,
-    will_source: Option<&[u8]>,
+    will_source: Option<(&[u8], Option<&SharedBytes>)>,
 ) -> Guard<()> {
-    let client = if let Some(client) = will_source {
-        client.to_vec()
+    // The producer's owner is copied here, at the retained write only.
+    let (client, owner) = if let Some((client, owner)) = will_source {
+        (client.to_vec(), owner.map(|owner| owner.as_slice().to_vec()))
     } else {
-        state
+        let row = state
             .sessions
             .get(&source)
-            .ok_or(RejectReason::PreconditionFailed)?
-            .client_id
-            .clone()
+            .ok_or(RejectReason::PreconditionFailed)?;
+        (row.client_id.clone(), row.owner.clone())
     };
     if client.is_empty() || client.contains(&0) || std::str::from_utf8(&client).is_err() {
         return Err(RejectReason::PreconditionFailed);
@@ -306,6 +307,7 @@ pub(super) fn install(
         RetainedRecord {
             publication,
             producer_client_id: client,
+            producer_owner: owner,
         },
     );
     Ok(())

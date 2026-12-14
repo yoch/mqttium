@@ -1,11 +1,11 @@
-//! The schema of version 14. Every table is `STRICT`; identities and 64-bit
+//! The schema of version 16. Every table is `STRICT`; identities and 64-bit
 //! values are 8-byte big-endian BLOBs (32 bytes for an operation-scoped
 //! identity, 16 for an exchange, 24 for an opening attempt); large BLOBs
 //! come last in their row.
 
 /// `PRAGMA user_version` of the schema below. Any other version is
 /// refused before anything is written.
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// The format named in `meta`.
 pub const FORMAT: &str = "mqttiumd-store-sqlite";
@@ -44,6 +44,7 @@ CREATE TABLE sessions (
     opened_by BLOB CHECK (opened_by IS NULL OR length(opened_by) = 32),
     detached_by BLOB CHECK (detached_by IS NULL OR length(detached_by) = 32),
     deadline BLOB CHECK (deadline IS NULL OR length(deadline) = 8),
+    owner BLOB CHECK (owner IS NULL OR length(owner) <= 1024),
     client_id BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
 
@@ -51,10 +52,12 @@ CREATE TABLE wills (
     id BLOB PRIMARY KEY CHECK (length(id)=32),
     session BLOB NOT NULL CHECK (length(session)=8),
     state INTEGER NOT NULL,
+    retain INTEGER NOT NULL,
+    qos INTEGER NOT NULL CHECK (qos IN (0, 1, 2)),
+    owner BLOB CHECK (owner IS NULL OR length(owner) <= 1024),
     client_id BLOB NOT NULL,
     topic BLOB NOT NULL,
-    payload BLOB NOT NULL,
-    retain INTEGER NOT NULL
+    payload BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE session_clock (
@@ -121,7 +124,8 @@ CREATE INDEX publications_by_payload ON publications (payload);
 CREATE TABLE retained (
     topic BLOB PRIMARY KEY,
     publication BLOB NOT NULL CHECK(length(publication)=32),
-    producer_client_id BLOB NOT NULL
+    producer_client_id BLOB NOT NULL,
+    producer_owner BLOB CHECK (producer_owner IS NULL OR length(producer_owner) <= 1024)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE payloads (

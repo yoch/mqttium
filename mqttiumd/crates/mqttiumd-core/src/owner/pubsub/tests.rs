@@ -199,6 +199,7 @@ fn world_recovered_at(max_exchanges: u32, outbound: &[RecoveredFact], clock: Opt
             expiry: crate::contract::session::SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         },
         RecoveredFact::Session {
             session: SessionId::new(2),
@@ -207,6 +208,7 @@ fn world_recovered_at(max_exchanges: u32, outbound: &[RecoveredFact], clock: Opt
             expiry: crate::contract::session::SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         },
     ];
     facts.extend_from_slice(outbound);
@@ -6075,6 +6077,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
             expiry: crate::contract::session::SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         },
         RecoveredFact::Session {
             session: SessionId::new(2),
@@ -6083,6 +6086,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
             expiry: crate::contract::session::SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         },
         RecoveredFact::Session {
             session: s3,
@@ -6091,6 +6095,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
             expiry: crate::contract::session::SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         },
         RecoveredFact::Session {
             session: s4,
@@ -6099,6 +6104,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
             expiry: crate::contract::session::SessionExpiry::Never,
             opened_by: None,
             detached: None,
+            owner: None,
         },
     ];
     assert!(

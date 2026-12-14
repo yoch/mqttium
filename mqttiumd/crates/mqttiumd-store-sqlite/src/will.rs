@@ -21,6 +21,12 @@ fn retain(raw: i64) -> Result<bool, Fault> {
         _ => Err(Fault::Corrupt),
     }
 }
+fn qos(raw: i64) -> Result<Qos, Fault> {
+    u8::try_from(raw)
+        .ok()
+        .and_then(Qos::from_wire)
+        .ok_or(Fault::Corrupt)
+}
 fn metadata(
     conn: &Connection,
     row: &rusqlite::Row<'_>,
@@ -40,6 +46,8 @@ fn metadata(
     }
     let state = state(row.get(2)?)?;
     let retain = retain(row.get(6)?)?;
+    qos(row.get(7)?)?;
+    sessions::owner(row, 8)?;
     let client = reader::borrow_blob(row, 3, mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES)?;
     let topic = reader::borrow_blob(row, 4, MAX_WILL_TOPIC_BYTES)?;
     let payload = reader::borrow_blob(row, 5, MAX_WILL_PAYLOAD_BYTES)?;
@@ -97,21 +105,29 @@ fn build(
         SharedBytes::copy_from(reader::borrow_blob(row, index, maximum)?, maximum)
             .map_err(|_| Fault::Read(ReadError::AllocationFailed))
     };
+    let owner = sessions::owner(row, 8)?
+        .map(|name| {
+            SharedBytes::copy_from(&name, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES)
+                .map_err(|_| Fault::Read(ReadError::AllocationFailed))
+        })
+        .transpose()?;
     Ok(WillIntent {
         id,
         session,
         state,
         client_id: copy(3, mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES)?,
+        owner,
         spec: WillSpec {
             retain,
-            qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
+            qos: qos(row.get(7)?)?,
             topic: copy(4, MAX_WILL_TOPIC_BYTES)?,
             payload: copy(5, MAX_WILL_PAYLOAD_BYTES)?,
         },
     })
 }
-const SELECT: &str =
-    "SELECT id,session,state,client_id,topic,payload,retain FROM wills ORDER BY id LIMIT 1025";
+/// Columns 0..=6 as before the Will QoS; 7 is the QoS, 8 the owner.
+const SELECT: &str = "SELECT id,session,state,client_id,topic,payload,retain,qos,owner \
+                      FROM wills ORDER BY id LIMIT 1025";
 
 pub(super) fn snapshot(
     conn: &Connection,
@@ -292,7 +308,7 @@ pub(super) fn open(
     command: &SessionLifecycle,
 ) -> Guard<CommitFacts> {
     let SessionAction::OpenWillAt {
-        owner: _,
+        owner,
         client_id,
         expected,
         clean_start,
@@ -303,6 +319,9 @@ pub(super) fn open(
     else {
         return refused(RejectReason::PreconditionFailed);
     };
+    let owner = owner.as_ref().map(SharedBytes::as_slice);
+    // Before anything else is decided for this Open, and before any delete.
+    let current = sessions::owned_session(conn, meta, client_id.as_slice(), owner)?;
     if has_client(conn, meta, client_id.as_slice())? {
         return refused(RejectReason::PreconditionFailed);
     }
@@ -337,21 +356,23 @@ pub(super) fn open(
             now: *now,
         },
     };
-    let facts = sessions::stage(conn, meta, &legacy)?;
+    let facts = sessions::stage_owned(conn, meta, &legacy, owner, Some(current))?;
     if let (Some(spec), CommitFacts::SessionLifecycle(SessionChange::Opened { session, .. })) =
         (will, facts)
     {
         conn.prepare_cached(
-            "INSERT INTO wills(id,session,state,client_id,topic,payload,retain) \
-             VALUES(?1,?2,1,?3,?4,?5,?6)",
+            "INSERT INTO wills(id,session,state,retain,qos,owner,client_id,topic,payload) \
+             VALUES(?1,?2,1,?3,?4,?5,?6,?7,?8)",
         )?
         .execute(params![
             command.operation.to_be_bytes().as_slice(),
             session.to_be_bytes().as_slice(),
+            i64::from(spec.retain),
+            i64::from(spec.qos.to_wire()),
+            owner,
             client_id.as_slice(),
             spec.topic.as_slice(),
             spec.payload.as_slice(),
-            i64::from(spec.retain),
         ])?;
     }
     Ok(facts)
@@ -428,14 +449,20 @@ pub(super) fn publish(
     payload: Option<&SharedBytes>,
 ) -> Guard<CommitFacts> {
     let mut statement = conn.prepare_cached(
-        "SELECT id,session,state,client_id,topic,payload,retain FROM wills WHERE id=?1",
+        "SELECT id,session,state,client_id,topic,payload,retain,qos,owner FROM wills WHERE id=?1",
     )?;
     let mut rows = statement.query([value.will.to_be_bytes().as_slice()])?;
     let Some(row) = rows.next()? else {
         return refused(RejectReason::PreconditionFailed);
     };
     let intent = build(conn, row, meta, ReadBudget::PAGE)?;
+    // A receiver gets the Will at most at the QoS its client asked for.
     if intent.state != WillState::Pending
+        || value
+            .targets
+            .as_slice()
+            .iter()
+            .any(|target| target.effective_qos > intent.spec.qos)
         || value.live_retain.is_some() != intent.spec.retain
         || value.topic != intent.spec.topic
         || payload != Some(&intent.spec.payload)
@@ -450,13 +477,13 @@ pub(super) fn publish(
         properties: None,
         operation: value.operation,
         request: None,
-        will_source: Some(intent.client_id.as_slice()),
+        will_source: Some((intent.client_id.as_slice(), intent.owner.as_ref())),
         publication: value.publication,
         source_session: intent.session,
         source_revision: Revision::new(0),
         inbound: None,
         route_revision: value.route_revision,
-        qos: Qos::AtLeastOnce,
+        qos: intent.spec.qos,
         retain: intent.spec.retain,
         topic: &value.topic,
         payload: value.payload,
@@ -487,7 +514,7 @@ pub(super) fn publish(
 }
 
 pub(super) fn is_open_will_recipe(canonical: &[u8]) -> bool {
-    canonical.get(6) == Some(&8) && matches!(canonical.get(39), Some(5 | 7))
+    canonical.get(6) == Some(&8) && matches!(canonical.get(39), Some(5 | 7 | 8))
 }
 
 const MAX_OPEN_RECEIPT_BYTES: u64 = 8 * 1024 * 1024;
@@ -497,7 +524,7 @@ fn receipt_capacity_scan(conn: &Connection) -> Result<(usize, u64), Fault> {
     let mut rows_count = 0usize;
     let mut statement = conn.prepare_cached(
         "SELECT length(recipe) FROM operations \
-         WHERE substr(recipe,7,1)=x'08' AND substr(recipe,40,1) IN (x'05',x'07') \
+         WHERE substr(recipe,7,1)=x'08' AND substr(recipe,40,1) IN (x'05',x'07',x'08') \
          LIMIT 65537",
     )?;
     let mut rows = statement.query([])?;

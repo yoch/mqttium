@@ -792,7 +792,9 @@ fn receipted_ephemeral_cycles_collect_without_reusing_session_or_attachment_iden
 
 #[test]
 fn historical_schemas_are_refused_without_modifying_the_existing_database() {
-    for version in [4, 5, 6, 7, 8] {
+    // 14 and 15 are the plain and pinned-certificate schemas before the
+    // session owner, the Will QoS and the retained producer's owner.
+    for version in [4, 5, 6, 7, 8, 14, 15] {
         let directory = Directory::new();
         let path = directory.database();
         drop(sqlite(&path));

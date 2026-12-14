@@ -4,7 +4,7 @@ The optional mTLS listener uses TLS 1.3, explicit client certificate pins,
 ClientID ownership and static topic grants. The legacy plaintext listener
 accepts loopback addresses only. For setup, see the [secure preview guide](../preview/SECURE.md)
 and [record 0035](decisions/0035-private-mtls-profile.md). The secure
-SQLite profile uses schema 15 and a separate database from schema 14.
+SQLite profile uses schema 17 and a separate database from schema 16.
 The sections below describe the shared MQTT behavior and historical loopback profile.
 Limits are those of the executable today; its readiness event lists the
 effective ones. [Bounds and transport](#bounds-and-transport) sets them beside
@@ -63,7 +63,7 @@ not matching filters. Exactly 1,024 is allowed. One more refuses the complete
 durable admission or explicitly drops the whole volatile occurrence before any
 output. The per-literal route limit, 1,024, and the total subscription limit,
 16,384, remain in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
-the decision and versioned canonical options; current schema 14 (loopback) and schema 15 (mTLS) refuse older formats
+the decision and versioned canonical options; current schema 16 (loopback) and schema 17 (mTLS) refuse older formats
 without modification or implicit migration.
 
 ## Launch and external clients
@@ -1041,7 +1041,7 @@ is unlimited, zero expires at reception and every positive value including
 The original domain/tick/interval is frozen at TCP frame completion before the
 reader channel, pending CONNECT or core input deferral and copied
 unchanged through retained replay and old owed versions. Tags13..16 preserve
-all historical tags1..12. Current SQLite schema 14/15 refuses older formats before modification.
+all historical tags1..12. Current SQLite schema 16/17 refuses older formats before modification.
 
 Known same-origin time can establish expiry across process restarts. Unknown
 continuity quarantines expiring state, with bounded references and no fresh
