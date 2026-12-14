@@ -2255,3 +2255,6 @@ fn lasso_report(variant: Variant) -> Lasso {
     println!("{variant:?} lassos: {report}");
     report
 }
+
+#[path = "detail.rs"]
+mod detail;
