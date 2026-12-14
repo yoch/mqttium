@@ -3755,7 +3755,11 @@ impl DurableStore for VolatileStore {
                     for (delivery, target) in pub_obligations {
                         result
                             .removed
-                            .try_push(ExpiredDelivery { delivery, target })
+                            .try_push(ExpiredDelivery {
+                                delivery,
+                                target,
+                                payload_len: 0,
+                            })
                             .map_err(|_| ReadError::LimitExceeded)?;
                         deliveries_to_end.push((delivery, target));
                     }

@@ -446,6 +446,7 @@ fn a_dirty_volatile_snapshot_is_taken_at_its_deadline_and_a_clean_store_sleeps()
         recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
             operation,
             action: SessionAction::OpenWillAt {
+                owner: None,
                 client_id: SharedBytes::copy_from(b"dirty", MAX_CLIENT).unwrap(),
                 expected: None,
                 clean_start: true,
@@ -697,6 +698,7 @@ impl GroupRun {
                 recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
                     operation,
                     action: SessionAction::OpenWillAt {
+                        owner: None,
                         client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
                         expected: None,
                         clean_start: true,
@@ -1010,6 +1012,7 @@ fn traced_open(
         recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
             operation,
             action: SessionAction::OpenWillAt {
+                owner: None,
                 client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
                 expected: None,
                 clean_start: true,
@@ -1279,6 +1282,7 @@ fn lifecycle_open(boot: &Boot, seq: u64, client: &[u8]) -> ControlRequest {
         recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
             operation,
             action: SessionAction::OpenWillAt {
+                owner: None,
                 client_id: SharedBytes::copy_from(client, MAX_CLIENT).unwrap(),
                 expected: None,
                 clean_start: true,

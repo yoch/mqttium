@@ -386,6 +386,9 @@ impl Owner {
                 self.replace_session(
                     idx,
                     super::Session {
+                        owner: None,
+                        queued_messages: 0,
+                        queued_bytes: 0,
                         id: session,
                         client_id,
                         revision,
@@ -414,6 +417,9 @@ impl Owner {
             let client_id = SharedBytes::copy_from(&session.get().to_be_bytes(), 8)
                 .map_err(|_| CoreFault::AllocationFailed)?;
             self.push_session(super::Session {
+                owner: None,
+                queued_messages: 0,
+                queued_bytes: 0,
                 id: session,
                 client_id,
                 revision,

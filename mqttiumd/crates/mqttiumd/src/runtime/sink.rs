@@ -1263,6 +1263,11 @@ impl Sink<'_, '_> {
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
             }
+            // The per-session queue bound records it once that bound exists.
+            Effect::SessionQueueDropped { .. } => {
+                let _ = effect.into_parts();
+                SubmitResult::Accepted
+            }
             Effect::Qos0Dropped {
                 origin,
                 target,

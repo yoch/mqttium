@@ -150,6 +150,7 @@ fn reason(reason: RejectReason) -> &'static str {
         RejectReason::Fenced => "Fenced",
         RejectReason::EpochClosed => "EpochClosed",
         RejectReason::SessionCapacityExceeded => "SessionCapacityExceeded",
+        RejectReason::OwnerMismatch => "OwnerMismatch",
     }
 }
 

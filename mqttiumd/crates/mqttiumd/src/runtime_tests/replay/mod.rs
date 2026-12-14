@@ -1648,7 +1648,7 @@ impl World {
                 ))
             },
             |runtime, (client, stream)| {
-                let generation = if runtime.accept(stream)? {
+                let generation = if runtime.accept(crate::security::ListenerId(0), stream)? {
                     runtime.generation
                 } else {
                     ConnectionGeneration::new(0)

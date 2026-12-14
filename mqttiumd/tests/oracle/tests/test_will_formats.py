@@ -37,6 +37,17 @@ def publication(*, topic=TOPIC, qos=1, cause=1, target=2, count=1, payload_lengt
     return header + targets + (be(mask, 2) if mask is not None else b"")
 
 
+def open_owned(*, owner=b"alice", qos=1, retain=False, present=True):
+    """Action 8: an owner and/or a Will at another QoS than 1."""
+    value = (PREFIX + b"\x08" + scoped(8) + bytes([8, 0, 1, 1]) + guard()
+             + be(9, 2) + b"capteur-1" + be(100))
+    value += b"\x00" if owner is None else b"\x01" + be(len(owner), 2) + owner
+    value += bytes([present])
+    if present:
+        value += bytes([retain, qos]) + be(len(TOPIC), 2) + TOPIC + be(len(PAYLOAD), 4) + PAYLOAD
+    return value
+
+
 class WillRecipes(unittest.TestCase):
     def test_open_installs_a_bounded_descriptor_and_absence_is_explicit(self):
         decoded = recipe.decode(open_will())
@@ -47,6 +58,26 @@ class WillRecipes(unittest.TestCase):
         self.assertEqual((decoded.now, decoded.expiry), (100, "Never"))
         self.assertEqual((decoded.will.topic, decoded.will.payload), (TOPIC, PAYLOAD))
         self.assertIsNone(recipe.decode(open_will(present=False)).will)
+
+    def test_action8_carries_the_owner_and_the_will_qos_without_an_alias(self):
+        decoded = recipe.decode(open_owned())
+        self.assertEqual((decoded.action, decoded.owner, decoded.will.qos), ("OpenWillAt", b"alice", 1))
+        self.assertEqual(recipe.decode(open_owned(owner=b"")).owner, b"")
+        for qos in (0, 2):
+            for retain in (False, True):
+                decoded = recipe.decode(open_owned(owner=None, qos=qos, retain=retain))
+                self.assertIsNone(decoded.owner)
+                self.assertEqual((decoded.will.qos, decoded.will.retain), (qos, retain))
+        self.assertIsNone(recipe.decode(open_will()).owner)
+        for invalid in (open_owned(owner=None), open_owned(owner=None, present=False),
+                        open_owned(owner=None, retain=True), open_owned(qos=3),
+                        open_owned(owner=b"a\x00b"), open_owned(owner=b"x" * 1025)):
+            with self.subTest(data=invalid.hex()), self.assertRaises(recipe.RecipeError):
+                recipe.decode(invalid)
+        valid = open_owned(qos=2)
+        for data in [valid[:cut] for cut in range(len(valid))] + [valid + b"\x00"]:
+            with self.subTest(data=data.hex()), self.assertRaises(recipe.RecipeError):
+                recipe.decode(data)
 
     def test_end_keeps_the_original_attachment_observation_and_publish_intent(self):
         for publish in (False, True):

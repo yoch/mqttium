@@ -120,15 +120,10 @@
       "mutant_does": "After a negative PUBREC the owner keeps the refused exchange, so the next PUBLISH with its identifier is taken for its copy",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Awaiting an independent reading again: the witness changed mechanically (one arm for Effect::SessionQueueDropped in the exhaustive kind() helper of owner/tests.rs, record 0079); the claim was reviewed sound at c0cc5918."
       },
-      "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP.",
-      "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
-        "witness": "a797bd98b3660e261f6b7f55ba3bf642d345a0fec2c06bd8256bf20fb87eaed1",
-        "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
-      }
+      "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
     },
     {
       "version": "3.1.1",
@@ -4731,15 +4726,10 @@
       "mutant_does": "A 3.1.1 CONNECT without the Will Flag gets a Will",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Awaiting an independent reading again: the mutant changed mechanically (the WillSpec literal in its site in codec.rs::client_connect gains qos: AtLeastOnce, record 0079); the claim was reviewed sound at cb04a51e."
       },
-      "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "be5bc5b849c2c42d7c021066fb2d66c25f44f8a8c9127df1d5bc3fc055b5d88c",
-        "mutant": "58e27f02724a980d08436dcd94101cc14c6dd1a96ef62edb67dee0af2a161fba"
-      }
+      "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe."
     },
     {
       "version": "5.0",

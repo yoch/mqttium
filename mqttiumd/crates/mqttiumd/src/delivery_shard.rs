@@ -4747,7 +4747,8 @@ impl EffectSink for ShardSink<'_> {
             }
             Effect::SessionChanged { .. }
             | Effect::SessionRefused { .. }
-            | Effect::LoadWills { .. } => {
+            | Effect::LoadWills { .. }
+            | Effect::SessionQueueDropped { .. } => {
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
             }

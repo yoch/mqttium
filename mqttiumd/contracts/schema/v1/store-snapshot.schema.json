@@ -685,7 +685,8 @@
                         "CapacityExceeded",
                         "Fenced",
                         "EpochClosed",
-                        "SessionCapacityExceeded"
+                        "SessionCapacityExceeded",
+                        "OwnerMismatch"
                       ]
                     },
                     "resource": {

@@ -134,6 +134,7 @@ fn late_open(grant: (StoreIncarnation, RunEpoch), shard: usize) -> (Request, Ope
         recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
             operation,
             action: SessionAction::OpenWillAt {
+                owner: None,
                 client_id: SharedBytes::copy_from(b"r2-late", crate::writer::MAX_CLIENT).unwrap(),
                 expected: None,
                 clean_start: true,

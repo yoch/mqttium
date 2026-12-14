@@ -159,6 +159,7 @@ fn presence() -> WillIntent {
         client_id: bytes(b"presence"),
         spec: WillSpec {
             retain: false,
+            qos: crate::contract::packet::Qos::AtLeastOnce,
             topic: bytes(b"atelier/presence/status"),
             payload: bytes(b"offline"),
         },

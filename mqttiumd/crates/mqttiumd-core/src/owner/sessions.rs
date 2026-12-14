@@ -1035,6 +1035,7 @@ impl Owner {
         });
         let action = match (now, will) {
             (Some(now), Some(will)) => SessionAction::OpenWillAt {
+                owner: None,
                 client_id: client_id.clone(),
                 expected,
                 clean_start,
@@ -1610,6 +1611,7 @@ impl Owner {
                         reason: match reason {
                             RejectReason::SessionCapacityExceeded => 0x97,
                             RejectReason::Fenced => 0x88,
+                            RejectReason::OwnerMismatch => 0x87,
                             _ => 0x80,
                         },
                     })?;
@@ -2030,6 +2032,9 @@ impl Owner {
                             && !self.is_closed(flight.connection))
                         .then_some(flight.connection);
                         let value = Session {
+                            owner: None,
+                            queued_messages: 0,
+                            queued_bytes: 0,
                             id: session,
                             client_id: flight.client_id,
                             revision,
@@ -2532,6 +2537,7 @@ mod tests {
         let (old_token, _) = known(&mut owner, &first, opened(1, SessionExpiry::Never));
         owner
             .push_route(Route {
+                fully_covered: true,
                 topic: bytes(b"kept"),
                 target: SessionId::new(1),
                 target_revision: Revision::new(1),
@@ -2806,6 +2812,7 @@ mod tests {
         ] {
             owner
                 .push_route(Route {
+                    fully_covered: true,
                     topic: bytes(topic),
                     target: SessionId::new(target),
                     target_revision: Revision::new(1),
@@ -2843,6 +2850,7 @@ mod tests {
     }
     fn route_of(topic: &[u8], target: u64) -> Route {
         Route {
+            fully_covered: true,
             topic: bytes(topic),
             target: SessionId::new(target),
             target_revision: Revision::new(1),
@@ -3816,6 +3824,7 @@ mod tests {
                          now: u64| {
             owner.step(
                 Input::OpenSessionWillAt {
+                    owner: None,
                     connection: ConnectionGeneration::new(generation),
                     client_id: bytes(client_id),
                     clean_start,
@@ -4078,6 +4087,7 @@ mod tests {
             assert!(matches!(
                 owner.step(
                     Input::OpenSessionWillAt {
+                        owner: None,
                         connection: ConnectionGeneration::new(10),
                         client_id: bytes(b"fresh-3"),
                         clean_start: false,
@@ -4102,6 +4112,7 @@ mod tests {
             assert!(matches!(
                 owner.step(
                     Input::OpenSessionWillAt {
+                        owner: None,
                         connection: ConnectionGeneration::new(11),
                         client_id: bytes(b"detached-1"),
                         clean_start: false,
@@ -4200,6 +4211,7 @@ mod tests {
                 apply(
                     &mut owner,
                     Input::OpenSessionWillAt {
+                        owner: None,
                         connection: ConnectionGeneration::new(connection),
                         client_id: bytes(client_id),
                         clean_start: false,
@@ -4848,6 +4860,7 @@ mod tests {
             let effects = apply(
                 owner,
                 Input::OpenSessionWillAt {
+                    owner: None,
                     connection: ConnectionGeneration::new(1),
                     client_id: bytes(b"w"),
                     clean_start: false,
@@ -5036,6 +5049,7 @@ mod tests {
             // A successor of the same client waits for the old disposition.
             let successor = owner.step(
                 Input::OpenSessionWillAt {
+                    owner: None,
                     connection: ConnectionGeneration::new(2),
                     client_id: bytes(b"w"),
                     clean_start: false,
@@ -5088,6 +5102,7 @@ mod tests {
             let successor = apply(
                 &mut owner,
                 Input::OpenSessionWillAt {
+                    owner: None,
                     connection: ConnectionGeneration::new(2),
                     client_id: bytes(b"w"),
                     clean_start: false,

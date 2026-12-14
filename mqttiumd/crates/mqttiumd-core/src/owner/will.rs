@@ -781,6 +781,7 @@ mod tests {
             client_id: bytes(b"capteur"),
             spec: WillSpec {
                 retain: false,
+                qos: crate::contract::packet::Qos::AtLeastOnce,
                 topic: bytes(b"atelier/capteur/status"),
                 payload: bytes(b"offline"),
             },
@@ -1305,6 +1306,7 @@ mod tests {
         let effects = apply(
             &mut owner,
             Input::OpenSessionWillAt {
+                owner: None,
                 connection,
                 client_id: bytes(b"new-sensor"),
                 clean_start: false,

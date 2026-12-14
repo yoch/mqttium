@@ -17,9 +17,9 @@ use mqttiumd_contract::receipts::{
 };
 use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry};
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, DurableStore, Limits, ReadBudget, ReadError, ReadPhase,
-    RecoveryCursor, RecoveryPage, RecoveryRefused, SessionClockAnchor, SessionClockReading,
-    SessionState, WillPage, WorkPage,
+    AdminCommand, AdminDone, DurableStore, Limits, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage,
+    PurgeScope, ReadBudget, ReadError, ReadPhase, RecoveryCursor, RecoveryPage, RecoveryRefused,
+    SessionClockAnchor, SessionClockReading, SessionState, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -589,6 +589,34 @@ impl DurableStore for StoreBackend {
             Self::Volatile { handle, .. } => handle.snapshot_with_budget(budget),
         }
     }
+
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        match self {
+            Self::Durable(s) => s.set_access_policy(policy),
+            Self::Log(s) => s.set_access_policy(policy),
+            Self::Volatile { handle, .. } => handle.set_access_policy(policy),
+        }
+    }
+
+    fn purge_unreadable(
+        &mut self,
+        policy: &dyn mqttiumd_contract::access::AccessCheck,
+        scope: &PurgeScope,
+        after: Option<mqttiumd_contract::ids::DeliveryId>,
+        limit: usize,
+    ) -> Result<PolicyPurgePage, ReadError> {
+        match self {
+            Self::Durable(s) => s.purge_unreadable(policy, scope, after, limit),
+            Self::Log(s) => s.purge_unreadable(policy, scope, after, limit),
+            Self::Volatile { handle, dirty, .. } => {
+                let page = handle.purge_unreadable(policy, scope, after, limit)?;
+                if !page.removed.is_empty() {
+                    *dirty = true;
+                }
+                Ok(page)
+            }
+        }
+    }
 }
 
 pub const QUEUE: usize = 1024;
@@ -792,9 +820,38 @@ pub struct Boot {
 }
 pub enum Request {
     Recovery(Option<RecoveryCursor>),
-    Session { request: u64, client: SharedBytes },
+    Session {
+        request: u64,
+        client: SharedBytes,
+    },
     Effect(OwnedEffect),
+    /// The reconcile event of a policy reload or of start-up. It travels
+    /// on this ordinary lane, never on the control lane (which overtakes):
+    /// every admission sent before it commits first.
+    PolicyReconcile(Box<PolicyReconcile>),
     Stop,
+}
+
+/// One page of the reconcile event. The writer installs `policy` (its one
+/// swap entry point, `swap_access`), then purges.
+pub struct PolicyReconcile {
+    /// The policy generation the event installs.
+    pub generation: u64,
+    /// The new snapshot.
+    pub policy: mqttiumd_contract::access::SharedAccess,
+    /// Principals removed by the policy: their sessions end with
+    /// `SessionEndReason::PolicyRevoked`. None is the anonymous principal.
+    pub revoked: Vec<Option<SharedBytes>>,
+    /// Whose queued, never-started deliveries are checked against
+    /// `policy`: the narrowed principals, or every session at start-up.
+    pub scope: PurgeScope,
+    /// The cursor of the purge.
+    pub after: Option<mqttiumd_contract::ids::DeliveryId>,
+}
+
+/// The writer's one entry point that replaces its access policy.
+fn swap_access(store: &mut StoreBackend, policy: &mqttiumd_contract::access::SharedAccess) {
+    store.set_access_policy(policy.clone());
 }
 /// A reserved lane: maintenance never waits for a network/business slot.
 pub enum ControlRequest {
@@ -899,6 +956,14 @@ pub enum Response {
         effect: EffectId,
         session: SessionId,
         result: Result<WorkPage, ReadError>,
+    },
+    /// The answer to `Request::PolicyReconcile`: the evicted deliveries
+    /// (the coordinator evicts them, releases their reservations and
+    /// forwards them as expired) and the totals.
+    PolicyReconcileDone {
+        generation: u64,
+        closed_sessions: u32,
+        result: Result<PolicyPurgePage, ReadError>,
     },
     Stopped,
 }
@@ -3063,6 +3128,25 @@ fn business_response(
             let (effect, work) = effect.into_parts();
             effect_response(store, effect, work, events, hooks, cancel, state)
         }
+        Request::PolicyReconcile(reconcile) => {
+            swap_access(store, &reconcile.policy);
+            let result = match &reconcile.scope {
+                PurgeScope::Principals(principals) if principals.is_empty() => {
+                    Ok(PolicyPurgePage::default())
+                }
+                scope => store.purge_unreadable(
+                    reconcile.policy.as_ref(),
+                    scope,
+                    reconcile.after,
+                    POLICY_PURGE_PAGE_ROWS,
+                ),
+            };
+            Response::PolicyReconcileDone {
+                generation: reconcile.generation,
+                closed_sessions: 0,
+                result,
+            }
+        }
     }
 }
 
@@ -4192,7 +4276,10 @@ fn answer_for_test(response: &Response) -> Option<EffectId> {
         Response::Wills { effect, .. }
         | Response::Store { effect, .. }
         | Response::Work { effect, .. } => Some(*effect),
-        Response::Recovery(_) | Response::Session { .. } | Response::Stopped => None,
+        Response::Recovery(_)
+        | Response::Session { .. }
+        | Response::PolicyReconcileDone { .. }
+        | Response::Stopped => None,
     }
 }
 
@@ -5869,10 +5956,12 @@ mod tests {
         };
         let spec = WillSpec {
             retain: false,
+            qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(b"status", MAX_TOPIC).unwrap(),
             payload: SharedBytes::copy_from(b"SECRET-WILL", MAX_PAYLOAD).unwrap(),
         };
         let open = |spec| SessionAction::OpenWillAt {
+            owner: None,
             client_id: client.clone(),
             expected: None,
             clean_start: false,
@@ -6243,6 +6332,7 @@ mod tests {
             recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
                 operation: operation_of(n),
                 action: SessionAction::OpenWillAt {
+                    owner: None,
                     client_id: SharedBytes::copy_from(client, MAX_CLIENT).unwrap(),
                     expected: None,
                     clean_start: true,
@@ -6420,6 +6510,7 @@ mod tests {
                 recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
                     operation: self.operation(n),
                     action: SessionAction::OpenWillAt {
+                        owner: None,
                         client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
                         expected: None,
                         clean_start: true,

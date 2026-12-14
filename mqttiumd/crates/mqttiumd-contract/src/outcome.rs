@@ -87,6 +87,9 @@ pub enum RejectReason {
     Fenced,
     /// The identity belongs to a run epoch that is closed for execution.
     EpochClosed,
+    /// The session of this ClientID belongs to another user; nothing changed
+    /// (CONNACK 0x87 Not authorized, MQTT 3.1.1 return code 5).
+    OwnerMismatch,
 }
 
 /// What the store reports about one `OperationId`.

@@ -16,7 +16,11 @@ pub(super) struct Task {
     pub core: Arc<ConnCore>,
     pub state: ServerConnection,
     pub clock: Arc<dyn SessionClock>,
-    pub policy: Arc<Policy>,
+    /// The pinned-certificate policy that names the principal; None on a
+    /// listener without client certificates (no principal).
+    pub policy: Option<Arc<Policy>>,
+    /// The lowest TLS version the listener accepts.
+    pub min_version: ProtocolVersion,
     pub stalled: Option<Box<StalledState>>,
     pub machine: Machine,
     #[cfg(feature = "test-hooks")]
@@ -616,7 +620,10 @@ impl Task {
             }
             progress = true;
         }
-        if self.state.protocol_version() != Some(ProtocolVersion::TLSv1_3)
+        if self
+            .state
+            .protocol_version()
+            .is_none_or(|version| u16::from(version) < u16::from(self.min_version))
             || self.state.handshake_kind() != Some(rustls::HandshakeKind::Full)
         {
             return Err("tls_handshake_profile");
@@ -625,18 +632,20 @@ impl Task {
         if elapsed >= HANDSHAKE_TIMEOUT {
             return Err("tls_handshake_deadline");
         }
-        let principal = self
-            .state
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .and_then(|leaf| self.policy.certificate(leaf))
-            .ok_or("tls_identity_not_allowed")?;
-        self.core
-            .principal
-            .as_deref()
-            .ok_or("tls_duplicate_authentication")?
-            .set(principal)
-            .map_err(|_| "tls_duplicate_authentication")?;
+        if let Some(policy) = &self.policy {
+            let principal = self
+                .state
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .and_then(|leaf| policy.certificate(leaf))
+                .ok_or("tls_identity_not_allowed")?;
+            self.core
+                .principal
+                .as_deref()
+                .ok_or("tls_duplicate_authentication")?
+                .set(principal)
+                .map_err(|_| "tls_duplicate_authentication")?;
+        }
         if self
             .core
             .push_incoming_one(Incoming::Authenticated { elapsed })
@@ -1376,7 +1385,8 @@ mod tests {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
             clock,
-            policy: security.policy,
+            policy: Some(security.policy),
+            min_version: ProtocolVersion::TLSv1_3,
             stalled: None,
             machine: Machine {
                 phase: Phase::Handshake {
@@ -2023,7 +2033,8 @@ mod tests {
             core: Arc::clone(&core2),
             state: ServerConnection::new(security.tls).unwrap(),
             clock: shared_clock(),
-            policy: security.policy,
+            policy: Some(security.policy),
+            min_version: ProtocolVersion::TLSv1_3,
             stalled: None,
             machine: Machine::new(),
             #[cfg(feature = "test-hooks")]
@@ -2086,7 +2097,8 @@ mod tests {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
             clock: shared_clock(),
-            policy: security.policy,
+            policy: Some(security.policy),
+            min_version: ProtocolVersion::TLSv1_3,
             stalled: None,
             machine: Machine::new(),
             #[cfg(feature = "test-hooks")]
@@ -2506,7 +2518,8 @@ mod tests {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
             clock: shared_clock(),
-            policy: security.policy,
+            policy: Some(security.policy),
+            min_version: ProtocolVersion::TLSv1_3,
             stalled: None,
             machine: Machine::new(),
             #[cfg(feature = "test-hooks")]
@@ -2606,7 +2619,8 @@ mod tests {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
             clock: shared_clock(),
-            policy: security.policy,
+            policy: Some(security.policy),
+            min_version: ProtocolVersion::TLSv1_3,
             stalled: None,
             machine: Machine::new(),
             trace: (hooks, crate::events::Events::open(events).unwrap()),

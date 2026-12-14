@@ -518,6 +518,12 @@ mutants! {
         "An MQTT 3.1.1 PUBACK carries the identifier of its PUBLISH plus one (MQTT 3.1.1 MQTT-2.3.1-6).";
     LegacyPubrecIdentifierSwapped => "legacy-pubrec-identifier-swapped",
         "An MQTT 3.1.1 PUBREC carries the identifier of its PUBLISH with its two bytes swapped (MQTT 3.1.1 MQTT-2.3.1-6).";
+    // Lot 17: one section per slice; each adds its mutants in its own.
+    // --- L17 slice A ---
+    // --- L17 slice B ---
+    // --- L17 slice C ---
+    // --- L17 slice D ---
+    // --- L17 slice E ---
 }
 
 impl Mutant {

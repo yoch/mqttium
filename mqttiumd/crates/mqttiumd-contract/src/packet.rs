@@ -269,9 +269,10 @@ impl AckReason {
             RejectReason::CapacityExceeded(_) | RejectReason::SessionCapacityExceeded => {
                 Self::QuotaExceeded
             }
-            RejectReason::Fenced | RejectReason::PreconditionFailed | RejectReason::EpochClosed => {
-                Self::ImplementationSpecificError
-            }
+            RejectReason::Fenced
+            | RejectReason::PreconditionFailed
+            | RejectReason::EpochClosed
+            | RejectReason::OwnerMismatch => Self::ImplementationSpecificError,
         }
     }
 }
@@ -303,9 +304,10 @@ impl PubackReason {
             RejectReason::CapacityExceeded(_) | RejectReason::SessionCapacityExceeded => {
                 Self::QuotaExceeded
             }
-            RejectReason::Fenced | RejectReason::PreconditionFailed | RejectReason::EpochClosed => {
-                Self::ImplementationSpecificError
-            }
+            RejectReason::Fenced
+            | RejectReason::PreconditionFailed
+            | RejectReason::EpochClosed
+            | RejectReason::OwnerMismatch => Self::ImplementationSpecificError,
         }
     }
 

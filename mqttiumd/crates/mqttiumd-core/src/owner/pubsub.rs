@@ -4607,6 +4607,7 @@ impl Owner {
                             continue;
                         }
                         self.push_route(Route {
+                            fully_covered: true,
                             topic: change.topic.clone(),
                             target: control.session,
                             target_revision: control.session_revision,

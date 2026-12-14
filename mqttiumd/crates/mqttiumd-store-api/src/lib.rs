@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References,
 };
@@ -27,6 +28,7 @@ use mqttiumd_contract::outcome::{
     CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreReply, StoreViolation,
 };
 use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::pubsub::WorkItem;
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
@@ -45,6 +47,40 @@ pub const MAX_RECOVERY_INVENTORY_ROWS: usize = 65_536;
 /// A sweep visits at most four publications and returns at most 4096 deliveries.
 pub const MESSAGE_EXPIRY_SWEEP_PUBLICATIONS: u32 = 4;
 pub const MESSAGE_EXPIRY_SWEEP_DELIVERIES: usize = 4_096;
+
+/// A page of a policy purge visits at most this many queued deliveries.
+pub const POLICY_PURGE_PAGE_ROWS: usize = 512;
+
+/// Whose queued deliveries a policy purge examines.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PurgeScope {
+    /// Every stored session: the total pass of start-up.
+    All,
+    /// The sessions of these principals; None is the shared anonymous one.
+    Principals(Vec<Option<SharedBytes>>),
+}
+
+/// One page of the receiptless purge of a policy reconcile: the queued,
+/// never-started deliveries removed because their target may no longer read
+/// them. A started delivery is kept and finishes. Running a page again
+/// removes nothing more; a lost answer is retried with the same cursor.
+#[derive(PartialEq, Eq, Debug)]
+pub struct PolicyPurgePage {
+    pub removed: BoundedVec<ExpiredDelivery>,
+    pub more: bool,
+    pub next: Option<DeliveryId>,
+}
+
+impl Default for PolicyPurgePage {
+    fn default() -> Self {
+        Self {
+            // Empty, with no backing storage, as `MessageExpirySweep`.
+            removed: BoundedVec::with_capacity(0).expect("zero capacity does not allocate"),
+            more: false,
+            next: None,
+        }
+    }
+}
 
 /// Absolute receiptless maintenance knowledge. A lost response can be retried
 /// with the same observation and key cursor without granting credits twice.
@@ -915,6 +951,27 @@ pub trait DurableStore {
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
         let _ = (after, limit, budget);
+        Err(ReadError::Unavailable)
+    }
+
+    /// Install the access policy the store consults on the writer thread
+    /// (the retained replay). Called only by the writer's swap entry point;
+    /// a store that consults no policy ignores it.
+    fn set_access_policy(&mut self, policy: SharedAccess) {
+        let _ = policy;
+    }
+
+    /// One page of the purge of a policy reconcile, after `after` in key
+    /// order, at most `limit` (1..=POLICY_PURGE_PAGE_ROWS) deliveries visited.
+    /// Receiptless and idempotent; no time guard.
+    fn purge_unreadable(
+        &mut self,
+        policy: &dyn AccessCheck,
+        scope: &PurgeScope,
+        after: Option<DeliveryId>,
+        limit: usize,
+    ) -> Result<PolicyPurgePage, ReadError> {
+        let _ = (policy, scope, after, limit);
         Err(ReadError::Unavailable)
     }
 

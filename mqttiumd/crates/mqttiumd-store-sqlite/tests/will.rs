@@ -79,6 +79,7 @@ fn establish_will(
     let result = store.apply(&command(
         op,
         SessionAction::OpenWillAt {
+            owner: None,
             client_id: bytes(b"will-source"),
             expected: None,
             clean_start: false,
@@ -86,6 +87,7 @@ fn establish_will(
             now: 0,
             will: Some(WillSpec {
                 retain,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: bytes(b"p1/topic"),
                 payload: bytes(b"offline"),
             }),
@@ -605,6 +607,7 @@ fn canonical_pressure(mut store: impl DurableStore) {
         let request = command(
             op,
             SessionAction::OpenWillAt {
+                owner: None,
                 client_id: bytes(format!("pressure-{n}").as_bytes()),
                 expected: None,
                 clean_start: false,
@@ -612,6 +615,7 @@ fn canonical_pressure(mut store: impl DurableStore) {
                 now: 0,
                 will: Some(WillSpec {
                     retain: false,
+                    qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                     topic: bytes(b"p1/example"),
                     payload: payload.clone(),
                 }),

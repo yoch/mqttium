@@ -5,7 +5,7 @@ use crate::{
     events::{Events, operation},
     net,
     receiving::Terminal,
-    security::{self, Security, TlsFiles},
+    security::{self, ListenerId, ListenerRuntime, Security, SecurityMode, TlsFiles},
     writer::{
         Boot, ControlRequest, ControlResponse, DirectWriter, Failure, Hooks, Request, Response,
         Session, StoreHandle, Writer,
@@ -1463,6 +1463,14 @@ impl IntoIterator for PeerTable {
     }
 }
 
+/// What `Runtime::admit_connect` decided for a CONNECT.
+pub enum ConnectAdmission {
+    /// Served now by `Runtime::connect`.
+    Ready,
+    /// Waits for the verdict on its credentials.
+    Pending,
+}
+
 struct Runtime<'a> {
     /// Counts what a pass achieved: a value taken from a lane, an applied
     /// transition, an effect accepted by an adapter. A pass that leaves it
@@ -1470,7 +1478,15 @@ struct Runtime<'a> {
     progress: u64,
     wake: crate::wake::Wake,
     limits: Limits,
+    /// The listeners, indexed by `ListenerId`: one today.
+    listeners: Vec<ListenerRuntime>,
+    /// The configuration of the pinned-certificate listener, if there is
+    /// one (`SecurityMode::PinnedMtls`; never with another listener).
     security: Option<Security>,
+    /// The access policy in force (`AllowAll` without access rules). The
+    /// coordinator replaces it only through `swap_access`.
+    #[allow(dead_code)]
+    access: mqttiumd_contract::access::SharedAccess,
     message_expiry_request: Option<(MessageTime, Option<PublicationId>)>,
     message_expiry_retry: bool,
     message_expiry_retry_attempts: u8,
@@ -2286,6 +2302,7 @@ impl Runtime<'_> {
         if self.shards.is_some() {
             self.drain_shard_notices()?;
         }
+        self.drain_auth_results()?;
         if !self.owner.outbox_is_empty() {
             self.dispatch()?;
         }
@@ -4511,7 +4528,7 @@ impl Runtime<'_> {
     /// handshake budget is spent, pending transports wait in the listener's
     /// backlog instead of being closed.
     fn admits_handshake(&self) -> bool {
-        self.security.is_none()
+        self.listeners.iter().all(|listener| listener.tls.is_none())
             || self
                 .peers
                 .values()
@@ -4558,7 +4575,11 @@ impl Runtime<'_> {
         short(departed)
     }
 
-    fn accept(&mut self, stream: std::net::TcpStream) -> Result<bool, Failure> {
+    fn accept(
+        &mut self,
+        listener: ListenerId,
+        stream: std::net::TcpStream,
+    ) -> Result<bool, Failure> {
         // Retiring threads count against the same hard connection budget.
         let close_reserved = self
             .peers
@@ -4574,7 +4595,10 @@ impl Runtime<'_> {
             || self.session_requests.len() >= self.limits.connections
         {
             Some("connection_limit")
-        } else if self.security.is_some()
+        } else if self
+            .listeners
+            .get(listener.index())
+            .is_some_and(|listener| listener.tls.is_some())
             && self
                 .peers
                 .values()
@@ -4599,11 +4623,19 @@ impl Runtime<'_> {
             .checked_next()
             .map_err(|_| Failure::plain("generation_exhausted"))?;
         let ready = (self.ready_peers.clone(), self.generation.get());
-        let io = match &self.security {
-            Some(security) => net::spawn_tls(
+        let tls = self
+            .listeners
+            .get(listener.index())
+            .and_then(|on| on.tls.clone().map(|tls| (tls, on)));
+        let io = match tls {
+            Some((tls, on)) => net::spawn_tls(
                 stream,
-                security.tls.clone(),
-                security.policy.clone(),
+                tls,
+                self.security
+                    .as_ref()
+                    .filter(|_| on.mode.is_pinned())
+                    .map(|security| security.policy.clone()),
+                on.min_tls_version,
                 self.clock.clone(),
                 self.wake.clone(),
                 Some(ready),
@@ -9896,6 +9928,10 @@ impl Runtime<'_> {
                         // Product CONNECTs exclusively use the receipted owner path.
                         return Err(Failure::plain("unexpected_admin_session_result"));
                     }
+                    Response::PolicyReconcileDone { .. } => {
+                        // No reconcile event is sent yet.
+                        return Err(Failure::plain("unexpected_policy_reconcile_result"));
+                    }
                     Response::Recovery(_) | Response::Stopped => {
                         return Err(Failure::plain("unexpected_writer_result"));
                     }
@@ -10232,6 +10268,109 @@ impl Runtime<'_> {
             self.queue_work(session);
         }
     }
+    /// Whether a CONNECT can be served now, before `connect`: `Pending`
+    /// while its credentials are checked off the coordinator (the verdict
+    /// comes back through `drain_auth_results`).
+    fn admit_connect(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &codec::Connect,
+    ) -> Result<ConnectAdmission, Failure> {
+        let _ = (generation, connect);
+        Ok(ConnectAdmission::Ready)
+    }
+
+    /// Reads the verdicts of the credential workers; every turn
+    /// (`turn_from`) drains it. Nothing is checked off the coordinator yet.
+    #[allow(clippy::unnecessary_wraps)]
+    fn drain_auth_results(&mut self) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    /// Settles the Client Identifier of a CONNECT (an assigned one for an
+    /// empty identifier). Today the identifier is taken as sent.
+    #[allow(clippy::unnecessary_wraps)]
+    fn connect_identify(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &mut codec::Connect,
+    ) -> Result<bool, Failure> {
+        let _ = (generation, connect);
+        Ok(true)
+    }
+
+    /// Decides whether the connection's principal may connect with this
+    /// CONNECT: the pinned-certificate policy's ClientID and Will checks.
+    fn connect_authorize(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &codec::Connect,
+    ) -> Result<bool, Failure> {
+        if let Some(security) = &self.security {
+            let principal = self
+                .peers
+                .get(&generation)
+                .and_then(|peer| peer.io.principal());
+            if principal.is_none_or(|principal| {
+                !security
+                    .policy
+                    .allows_client(principal, connect.client_id.as_slice())
+            }) {
+                self.authorization_refusal(
+                    generation,
+                    "client_id",
+                    Some(connect.max_packet_size as usize),
+                )?;
+                return Ok(false);
+            }
+            if let Some(will) = &connect.will
+                && principal.is_none_or(|principal| {
+                    !security
+                        .policy
+                        .allows_publish(principal, will.topic.as_slice())
+                })
+            {
+                self.authorization_refusal(
+                    generation,
+                    "will",
+                    Some(connect.max_packet_size as usize),
+                )?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Applies the broker's settings to a CONNECT (limits it lowers or
+    /// clamps). Today the CONNECT is taken as sent.
+    #[allow(clippy::unnecessary_wraps)]
+    fn connect_settings(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &mut codec::Connect,
+    ) -> Result<bool, Failure> {
+        let _ = (generation, connect);
+        Ok(true)
+    }
+
+    /// Checks that the success CONNACK fits the client's Maximum Packet
+    /// Size. Today's CONNACK always fits.
+    #[allow(clippy::unnecessary_wraps)]
+    fn connack_size(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &codec::Connect,
+    ) -> Result<bool, Failure> {
+        let _ = (generation, connect);
+        Ok(true)
+    }
+
+    /// Replaces the coordinator's access policy: its one swap entry point.
+    #[allow(dead_code)]
+    fn swap_access(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.access = policy;
+    }
+
     fn connect(
         &mut self,
         generation: ConnectionGeneration,
@@ -10243,35 +10382,15 @@ impl Runtime<'_> {
             }
             peer.version = Some(connect.version);
         }
-        if let Some(security) = &self.security {
-            let principal = self
-                .peers
-                .get(&generation)
-                .and_then(|peer| peer.io.principal());
-            if principal.is_none_or(|principal| {
-                !security
-                    .policy
-                    .allows_client(principal, connect.client_id.as_slice())
-            }) {
-                return self.authorization_refusal(
-                    generation,
-                    "client_id",
-                    Some(connect.max_packet_size as usize),
-                );
-            }
-            if let Some(will) = &connect.will
-                && principal.is_none_or(|principal| {
-                    !security
-                        .policy
-                        .allows_publish(principal, will.topic.as_slice())
-                })
-            {
-                return self.authorization_refusal(
-                    generation,
-                    "will",
-                    Some(connect.max_packet_size as usize),
-                );
-            }
+        // The hooks run in this order; each returns false once it has
+        // refused or closed the connection.
+        let mut connect = connect;
+        if !self.connect_identify(generation, &mut connect)?
+            || !self.connect_authorize(generation, &connect)?
+            || !self.connect_settings(generation, &mut connect)?
+            || !self.connack_size(generation, &connect)?
+        {
+            return Ok(());
         }
         crate::events::lifecycle::connect_validated(&self.events, generation, &connect)
             .map_err(event_failure)?;
@@ -10526,6 +10645,7 @@ impl Runtime<'_> {
             return Ok(());
         }
         self.queue(Input::OpenSessionWillAt {
+            owner: None,
             now: self.session_now()?,
             connection: generation,
             client_id: connect.client_id,
@@ -11095,7 +11215,11 @@ impl Runtime<'_> {
         }
         match decoded {
             Packet::TimedPublish { .. } => Err(Failure::plain("timed_publish_not_anchored")),
-            Packet::Connect(connect) => self.connect(generation, connect),
+            Packet::Connect(connect) => match self.admit_connect(generation, &connect)? {
+                ConnectAdmission::Ready => self.connect(generation, connect),
+                // The CONNECT waits for its verdict (`drain_auth_results`).
+                ConnectAdmission::Pending => Ok(()),
+            },
             Packet::Requests {
                 packet_id,
                 unsubscribe,

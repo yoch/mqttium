@@ -309,6 +309,7 @@ fn a_subscription_change_keeps_the_order_of_the_other_routes() {
             if !owner.route_by_key.contains_key(&(target, topic.clone())) {
                 owner
                     .push_route(Route {
+                        fully_covered: true,
                         topic,
                         target,
                         target_revision: Revision::new(1),
@@ -340,6 +341,7 @@ fn a_subscription_change_keeps_the_order_of_the_other_routes() {
             for (position, topic) in chosen.iter().enumerate() {
                 if !chosen[position + 1..].contains(topic) {
                     expected.push(Route {
+                        fully_covered: true,
                         topic: topic.clone(),
                         target: session,
                         target_revision: Revision::new(1),

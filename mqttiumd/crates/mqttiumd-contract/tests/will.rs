@@ -17,6 +17,7 @@ fn bytes(value: &[u8]) -> SharedBytes {
 fn will_open_end_and_publication_have_distinct_strict_roundtrips() {
     let spec = WillSpec {
         retain: false,
+        qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
         topic: bytes(b"atelier/capteur/status"),
         payload: bytes(b"offline"),
     };
@@ -28,6 +29,7 @@ fn will_open_end_and_publication_have_distinct_strict_roundtrips() {
         Recipe::SessionLifecycle(SessionLifecycle {
             operation: op(1),
             action: SessionAction::OpenWillAt {
+                owner: None,
                 client_id: bytes(b"capteur"),
                 expected: None,
                 clean_start: false,
@@ -131,6 +133,7 @@ fn invalid_will_is_rejected_before_encoding() {
         assert!(
             WillSpec {
                 retain: false,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: bytes(topic),
                 payload: bytes(b"secret")
             }
@@ -142,6 +145,7 @@ fn invalid_will_is_rejected_before_encoding() {
     assert!(
         WillSpec {
             retain: false,
+            qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: bytes(b"t"),
             payload: SharedBytes::copy_from(&payload, payload.len()).unwrap()
         }

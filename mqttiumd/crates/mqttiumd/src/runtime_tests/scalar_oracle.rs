@@ -89,6 +89,7 @@ fn the_oracle_catches_each_defect_of_the_will_discovery() {
             keep_alive: 0,
             will: Some(mqttiumd_contract::will::WillSpec {
                 retain: false,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
                 payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
             }),
@@ -242,6 +243,7 @@ fn the_oracle_leaves_prepaid_answers_out_of_the_control_room() {
             keep_alive: 0,
             will: Some(mqttiumd_contract::will::WillSpec {
                 retain: false,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
                 payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
             }),

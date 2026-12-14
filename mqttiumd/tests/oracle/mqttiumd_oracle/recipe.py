@@ -41,6 +41,7 @@ LEGACY_MAX_TARGETS = 16
 MAX_RETAINED_REPLAYS = 32_768
 MAX_RETAINED_TARGETS = 1_024
 MAX_SESSION_CLIENT_BYTES = 1024
+MAX_SESSION_OWNER_BYTES = 1024
 MAX_WILL_TOPIC_BYTES = 1024
 MAX_WILL_PAYLOAD_BYTES = 32768
 MAX_WILL_TARGETS = 1_024
@@ -379,11 +380,14 @@ class WillSpec:
     topic: bytes
     payload: bytes
     retain: bool
+    qos: int = 1
 
 
 @dataclass(frozen=True)
 class SessionOpenWillAt(SessionOpenAt):
     will: WillSpec | None
+    # The user the session belongs to; None is the shared anonymous principal.
+    owner: bytes | None = None
 
     action = "OpenWillAt"
 
@@ -924,10 +928,11 @@ def decode(data: bytes, *, _target_limit: int | None = None):
         elif action == 1:
             guard = reader.session_guard()
             reason = reader.number(1)
-            if reason > 3:
+            if reason > 4:
                 raise RecipeError("invalid session end reason")
             recipe = SessionClose(operation, guard,
-                                  ("Disconnect", "TransportLost", "Replaced", "Startup")[reason])
+                                  ("Disconnect", "TransportLost", "Replaced", "Startup",
+                                   "PolicyRevoked")[reason])
         elif action == 2:
             clean_start = reader.boolean()
             expiry = reader.session_expiry()
@@ -946,16 +951,42 @@ def decode(data: bytes, *, _target_limit: int | None = None):
             detached_operation = reader.scoped()
             deadline = reader.number(8) if reader.boolean() else None
             recipe = SessionExpire(operation, guard, detached_operation, deadline, reader.number(8))
-        elif action in (5, 7):
+        elif action in (5, 7, 8):
             clean_start = reader.boolean()
             expiry = reader.session_expiry()
             expected = reader.session_guard() if reader.boolean() else None
             client = reader.client_id()
             now = reader.number(8)
-            will = reader.will_spec(action == 7) if reader.boolean() else None
+            owner = None
+            if action == 8 and reader.boolean():
+                length = reader.number(2)
+                if length > MAX_SESSION_OWNER_BYTES:
+                    raise RecipeError("invalid session owner length")
+                owner = reader.take(length)
+                try:
+                    owner.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as error:
+                    raise RecipeError("invalid session owner") from error
+                if b"\x00" in owner:
+                    raise RecipeError("invalid session owner")
+            will = None
+            if reader.boolean():
+                if action == 8:
+                    retain = reader.boolean()
+                    qos = reader.number(1)
+                    if qos > 2:
+                        raise RecipeError("invalid Will QoS")
+                else:
+                    retain, qos = action == 7, 1
+                will = reader.will_spec(retain)
+                will = WillSpec(will.topic, will.payload, will.retain, qos)
             if action == 7 and will is None:
                 raise RecipeError("retained Will descriptor is required")
-            recipe = SessionOpenWillAt(operation, clean_start, expiry, expected, client, now, will)
+            # Action 8 is the only form of an owner or of a Will QoS other than 1.
+            if action == 8 and owner is None and (will is None or will.qos == 1):
+                raise RecipeError("non-canonical Will-aware Open")
+            recipe = SessionOpenWillAt(operation, clean_start, expiry, expected, client, now, will,
+                                       owner)
         elif action == 6:
             guard = reader.session_guard()
             expiry = reader.session_expiry()

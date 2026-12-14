@@ -160,6 +160,9 @@ pub struct ExpireDelivery {
 pub struct ExpiredDelivery {
     pub delivery: DeliveryId,
     pub target: SessionId,
+    /// Payload bytes this copy held for its target (the per-session queue
+    /// bound releases them); 0 where the store does not report it.
+    pub payload_len: u64,
 }
 
 impl ExpiringPublication {

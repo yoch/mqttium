@@ -226,6 +226,8 @@ pub enum FrameProgress {
 /// It is moved, never copied: a step either consumes it or hands it back.
 #[derive(PartialEq, Eq, Debug)]
 pub enum Input {
+    /// `owner` is the user name the connection authenticated with; None is
+    /// the one shared anonymous principal (`SessionAction::OpenWillAt`).
     OpenSessionWillAt {
         connection: ConnectionGeneration,
         client_id: SharedBytes,
@@ -233,6 +235,7 @@ pub enum Input {
         expiry: crate::session::SessionExpiry,
         now: u64,
         will: Option<crate::will::WillSpec>,
+        owner: Option<SharedBytes>,
     },
     EndSessionWill {
         connection: ConnectionKey,
@@ -498,6 +501,13 @@ pub enum Effect {
     },
     /// Run again a piece of work that is already counted.
     Continue { continuation: ContinuationId },
+    /// A QoS 1/2 receiver was skipped because its session already holds the
+    /// per-session bound of queued messages; the publication itself goes on.
+    /// Volatile: an observation for the journal, nothing to undo.
+    SessionQueueDropped {
+        target: SessionId,
+        publication: PublicationId,
+    },
 }
 
 impl Effect {

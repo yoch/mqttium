@@ -51,6 +51,7 @@ impl super::Owner {
             }
             routes
                 .try_push(Route {
+                    fully_covered: true,
                     topic: change.topic.clone(),
                     target: session,
                     target_revision: revision,
@@ -3803,6 +3804,7 @@ fn message_expiry_sweep_retires_exact_unclaimed_metadata_and_unknown_claim_recei
         message_command(apply(&mut owner, Input::WorkAvailable { session: TARGET }));
     let before = owner.leases.account().used();
     let expired = crate::contract::message_expiry::ExpiredDelivery {
+        payload_len: 0,
         delivery: delivery(0),
         target: TARGET,
     };
@@ -3861,6 +3863,7 @@ fn message_expiry_invalid_volatile_deadline_is_refused_before_admission() {
     message_clock(&mut owner, 10);
     owner
         .push_route(Route {
+            fully_covered: true,
             topic: bytes(b"topic"),
             target: TARGET,
             target_revision: Revision::new(1),
@@ -4129,6 +4132,7 @@ fn message_expiry_of_a_claimed_copy_reports_its_session_ready_for_the_next_row()
         let (claim_effect, claim) = message_command(effects);
         message_clock(&mut owner, 12);
         let expired = crate::contract::message_expiry::ExpiredDelivery {
+            payload_len: 0,
             delivery: delivery(0),
             target: TARGET,
         };
@@ -4606,6 +4610,7 @@ fn message_expiry_volatile_qos0_drops_expired_work_without_durable_identity_or_m
     message_clock(&mut owner, 10);
     owner
         .push_route(Route {
+            fully_covered: true,
             topic: bytes(b"topic"),
             target: TARGET,
             target_revision: Revision::new(1),

@@ -663,6 +663,7 @@ mod tests {
     }
     fn route(filter: &[u8], target: u64, qos: Qos, no_local: bool) -> Route {
         Route {
+            fully_covered: true,
             topic: bytes(filter),
             target: SessionId::new(target),
             target_revision: Revision::new(1),
@@ -672,6 +673,9 @@ mod tests {
     }
     fn session(id: u64) -> Session {
         Session {
+            owner: None,
+            queued_messages: 0,
+            queued_bytes: 0,
             id: SessionId::new(id),
             client_id: bytes(alloc::string::ToString::to_string(&id).as_bytes()),
             revision: Revision::new(1),

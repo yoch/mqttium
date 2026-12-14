@@ -884,6 +884,7 @@ fn group_dropped_after_staging_a_retained_will_leaves_no_retained_value() {
         ids,
         1,
         SessionAction::OpenWillAt {
+            owner: None,
             client_id: SharedBytes::copy_from(b"will-source", 64).expect("fits"),
             expected: None,
             clean_start: false,
@@ -891,6 +892,7 @@ fn group_dropped_after_staging_a_retained_will_leaves_no_retained_value() {
             now: 0,
             will: Some(WillSpec {
                 retain: true,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(b"p1/topic", 64).expect("fits"),
                 payload: SharedBytes::copy_from(b"offline", 64).expect("fits"),
             }),

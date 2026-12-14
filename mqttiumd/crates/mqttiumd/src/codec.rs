@@ -841,6 +841,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             let retain = flags & 0x20 != 0;
             Ok(WillSpec {
                 retain,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(topic, bounds.max_topic.min(MAX_WILL_TOPIC_BYTES))
                     .map_err(|_| Error {
                         peer_maximum,
@@ -873,6 +874,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     {
         Some(WillSpec {
             retain: false,
+            qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(b"w/t", MAX_WILL_TOPIC_BYTES)
                 .map_err(|_| oversized("WillTopicTooLarge"))?,
             payload: SharedBytes::copy_from(b"gone", MAX_WILL_PAYLOAD_BYTES)
@@ -1289,6 +1291,59 @@ pub fn session_refusal_for(version: Version, reason: u8) -> Result<Vec<u8>, Erro
         Version::V5 => vec![0x20, 3, 0, reason, 0],
         Version::V311 => legacy_connack_refusal(reason),
     })
+}
+
+/// What the configuration lets a CONNECT carry. The default is today's
+/// profile (no credentials, no empty ClientID, Will QoS 1 only).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ConnectProfile {
+    /// User Name and Password are read and checked against a password file.
+    pub credentials: bool,
+    /// An empty ClientID is given an assigned one.
+    pub zero_length_client_id: bool,
+    /// Will QoS 0 and 2 are accepted besides 1.
+    pub any_will_qos: bool,
+}
+
+/// What a success CONNACK announces. Today: Session Present, and the
+/// broker's fixed properties.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ConnackInfo {
+    pub session_present: bool,
+}
+
+/// The length of the MQTT 5 success CONNACK's properties, their own length
+/// byte included.
+const CONNACK_PROPERTIES: usize = 20;
+
+/// The properties of an MQTT 5 success CONNACK, preceded by their length:
+/// Receive Maximum, Maximum Packet Size, Retain Available, Topic Alias
+/// Maximum 0, Wildcard Subscription Available, no Subscription Identifiers,
+/// no Shared Subscriptions.
+fn connack_properties(info: &ConnackInfo) -> [u8; CONNACK_PROPERTIES] {
+    let _ = info;
+    [
+        19,
+        0x21,
+        0,
+        8,
+        0x27,
+        ANNOUNCED[0],
+        ANNOUNCED[1],
+        ANNOUNCED[2],
+        ANNOUNCED[3],
+        0x25,
+        1,
+        0x22,
+        0,
+        0,
+        0x28,
+        1,
+        0x29,
+        0,
+        0x2a,
+        0,
+    ]
 }
 
 /// The Connect Acknowledge Flags of an MQTT 5 success CONNACK: bit 0 is
@@ -1889,32 +1944,12 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
                 Ok(vec![0x40, 3, high, low, reason.to_wire()])
             }
         }
-        OutboundFrame::Connack { session_present } => Ok(vec![
-            0x20,
-            22,
-            u8::from(session_present),
-            0,
-            19,
-            0x21,
-            0,
-            8,
-            0x27,
-            ANNOUNCED[0],
-            ANNOUNCED[1],
-            ANNOUNCED[2],
-            ANNOUNCED[3],
-            0x25,
-            1,
-            0x22,
-            0,
-            0,
-            0x28,
-            1,
-            0x29,
-            0,
-            0x2a,
-            0,
-        ]),
+        OutboundFrame::Connack { session_present } => {
+            let mut bytes = vec![0x20, (2 + CONNACK_PROPERTIES) as u8];
+            bytes.extend_from_slice(&[u8::from(session_present), 0]);
+            bytes.extend_from_slice(&connack_properties(&ConnackInfo { session_present }));
+            Ok(bytes)
+        }
         OutboundFrame::Pubrec { packet_id, reason } => ack(0x50, packet_id, reason),
         OutboundFrame::Pubcomp { packet_id, reason } => ack(0x70, packet_id, reason),
         OutboundFrame::Pubrel { packet_id } => {
@@ -2027,32 +2062,18 @@ pub fn encode_frame_bytes(
                 Ok(FrameBytes::from_slice(&[first, 2, high, low]))
             }
             OutboundFrame::Pingresp => Ok(FrameBytes::from_slice(&[0xd0, 0])),
-            OutboundFrame::Connack { session_present } => Ok(FrameBytes::from_slice(&[
-                0x20,
-                22,
-                connack_flags(session_present),
-                connack_success_reason(),
-                19,
-                0x21,
-                0,
-                8,
-                0x27,
-                ANNOUNCED[0],
-                ANNOUNCED[1],
-                ANNOUNCED[2],
-                ANNOUNCED[3],
-                0x25,
-                1,
-                0x22,
-                0,
-                0,
-                0x28,
-                1,
-                0x29,
-                0,
-                0x2a,
-                0,
-            ])),
+            OutboundFrame::Connack { session_present } => {
+                let properties = connack_properties(&ConnackInfo { session_present });
+                let mut bytes = [0; 4 + CONNACK_PROPERTIES];
+                bytes[..4].copy_from_slice(&[
+                    0x20,
+                    (2 + CONNACK_PROPERTIES) as u8,
+                    connack_flags(session_present),
+                    connack_success_reason(),
+                ]);
+                bytes[4..].copy_from_slice(&properties);
+                Ok(FrameBytes::from_slice(&bytes))
+            }
             OutboundFrame::Suback { .. } | OutboundFrame::Unsuback { .. } => {
                 encode(frame).map(FrameBytes::from)
             }

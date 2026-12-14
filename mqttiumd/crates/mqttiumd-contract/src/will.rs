@@ -14,10 +14,12 @@ pub const MAX_WILL_PAYLOAD_BYTES: usize = 32_768;
 pub const MAX_WILL_INTENTS: usize = 1_024;
 pub const MAX_WILL_BYTES: u64 = 32 * 1024 * 1024;
 
-/// The supported profile has QoS1, delay=0 and no other properties.
+/// The supported profile has delay=0 and no other properties. `qos` is the
+/// Will QoS the client asked for; the action5/7 Open forms carry QoS 1 only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WillSpec {
     pub retain: bool,
+    pub qos: Qos,
     pub topic: SharedBytes,
     pub payload: SharedBytes,
 }
@@ -25,6 +27,7 @@ impl fmt::Debug for WillSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WillSpec")
             .field("retain", &self.retain)
+            .field("qos", &self.qos)
             .field("topic_bytes", &self.topic.len())
             .field("payload_bytes", &self.payload.len())
             .finish()
@@ -54,6 +57,8 @@ impl WillSpec {
         out.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
         out.extend_from_slice(self.payload.as_slice());
     }
+    /// The topic and payload of the descriptor; the QoS is the caller's
+    /// (QoS 1 until the caller says otherwise).
     pub(crate) fn decode(r: &mut Reader<'_>, retain: bool) -> Result<Self, RecipeError> {
         let n = usize::from(r.u16()?);
         if n > MAX_WILL_TOPIC_BYTES {
@@ -69,6 +74,7 @@ impl WillSpec {
             .map_err(|_| RecipeError::AllocationFailed)?;
         let value = Self {
             retain,
+            qos: Qos::AtLeastOnce,
             topic,
             payload,
         };

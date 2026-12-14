@@ -80,6 +80,93 @@ pub struct Security {
     pub policy: Arc<Policy>,
 }
 
+/// The listener a transport came through, an index into the listeners the
+/// coordinator holds. One listener today: `ListenerId(0)`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ListenerId(pub u16);
+
+impl ListenerId {
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// How a listener authenticates its clients. Pinned client certificates
+/// and password credentials are never combined in one configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SecurityMode {
+    /// No credential is checked: every client is the anonymous principal.
+    Open,
+    /// User names and passwords are checked against a password file.
+    Credential,
+    /// TLS with pinned client certificates and their topic policy (records
+    /// 0035, 0036). A configuration has at most one such listener, and its
+    /// `Security` is the coordinator's.
+    PinnedMtls,
+}
+
+impl SecurityMode {
+    /// The mode of today's single listener.
+    #[must_use]
+    pub const fn of(security: Option<&Security>) -> Self {
+        match security {
+            Some(_) => Self::PinnedMtls,
+            None => Self::Open,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_pinned(self) -> bool {
+        matches!(self, Self::PinnedMtls)
+    }
+}
+
+/// A listener as the coordinator holds it.
+pub struct ListenerRuntime {
+    pub id: ListenerId,
+    pub mode: SecurityMode,
+    /// The TLS configuration of the listener; None for plain TCP.
+    pub tls: Option<Arc<ServerConfig>>,
+    /// The lowest TLS version a handshake may conclude with.
+    pub min_tls_version: rustls::ProtocolVersion,
+}
+
+impl ListenerRuntime {
+    /// The single listener of today's configurations: plain TCP, or the
+    /// pinned-certificate TLS listener of `security`.
+    #[must_use]
+    pub fn single(security: Option<&Security>) -> Vec<Self> {
+        vec![Self {
+            id: ListenerId(0),
+            mode: SecurityMode::of(security),
+            tls: security.map(|security| security.tls.clone()),
+            min_tls_version: rustls::ProtocolVersion::TLSv1_3,
+        }]
+    }
+}
+
+/// Who a connection is, once its CONNECT is authenticated: a user name, or
+/// the one principal shared by every anonymous client.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum PeerAuth {
+    #[default]
+    Anonymous,
+    User(mqttiumd_contract::packet::SharedBytes),
+}
+
+impl PeerAuth {
+    /// The principal as the access policy and the session owner name it:
+    /// None for the anonymous principal.
+    #[must_use]
+    pub fn principal(&self) -> Option<&[u8]> {
+        match self {
+            Self::Anonymous => None,
+            Self::User(name) => Some(name.as_slice()),
+        }
+    }
+}
+
 pub(crate) fn bounded_file(path: &Path, maximum: usize) -> Result<Vec<u8>, &'static str> {
     let file = OpenOptions::new()
         .read(true)

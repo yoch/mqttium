@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+pub mod access;
 pub mod capacity;
 pub mod command;
 pub mod decimal;

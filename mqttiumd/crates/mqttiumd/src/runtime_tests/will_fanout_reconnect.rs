@@ -74,6 +74,7 @@ fn deferred_will(runtime: &mut Runtime<'_>) -> Vec<(ConnectionGeneration, TcpStr
         expiry: SessionExpiry::OnDisconnect,
         will: Some(mqttiumd_contract::will::WillSpec {
             retain: true,
+            qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: SharedBytes::copy_from(TOPIC, 1024).unwrap(),
             payload: SharedBytes::copy_from(b"offline", 1024).unwrap(),
         }),

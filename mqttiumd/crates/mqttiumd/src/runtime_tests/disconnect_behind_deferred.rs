@@ -81,6 +81,7 @@ fn watcher(runtime: &mut Runtime<'_>) -> TcpStream {
 fn will() -> Option<mqttiumd_contract::will::WillSpec> {
     Some(mqttiumd_contract::will::WillSpec {
         retain: false,
+        qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
         topic: SharedBytes::copy_from(WILL_TOPIC, 1024).unwrap(),
         payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
     })

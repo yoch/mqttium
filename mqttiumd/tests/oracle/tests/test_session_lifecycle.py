@@ -50,7 +50,8 @@ class SessionRecipes(unittest.TestCase):
                         self.assertEqual(decoded.expected, expected_guard)
 
     def test_close_retains_original_guard_and_reason_without_client_lookup(self):
-        for code, reason in enumerate(("Disconnect", "TransportLost", "Replaced", "Startup")):
+        for code, reason in enumerate(("Disconnect", "TransportLost", "Replaced", "Startup",
+                                       "PolicyRevoked")):
             with self.subTest(reason=reason):
                 decoded = recipe.decode(b"MQDR\x00\x01\x08" + scoped(8) + b"\x01" + guard() + bytes([code]))
                 self.assertEqual(decoded.action, "Close")
@@ -70,7 +71,7 @@ class SessionRecipes(unittest.TestCase):
                    opened(client=b"\xff"), opened(client=b"x" * 1025),
                    prefix + b"\x00\x02\x00\x00\x00\x01x",
                    prefix + b"\x00\x00\x00\x02\x00\x01x",
-                   prefix + b"\x01" + guard() + b"\x04"]
+                   prefix + b"\x01" + guard() + b"\x05"]
         for value in invalid:
             with self.subTest(data=value[:48].hex()), self.assertRaises(recipe.RecipeError):
                 recipe.decode(value)

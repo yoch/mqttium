@@ -93,6 +93,7 @@ pub(super) fn page(
 pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     let SessionAction::OpenWillAt {
+        owner: _,
         client_id,
         expected,
         clean_start,

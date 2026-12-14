@@ -429,6 +429,7 @@ fn kind(effect: &Effect) -> &'static str {
         Effect::EmitPublish { .. } => "EmitPublish",
         Effect::EmitQos0 { .. } => "EmitQos0",
         Effect::Qos0Dropped { .. } => "Qos0Dropped",
+        Effect::SessionQueueDropped { .. } => "SessionQueueDropped",
         Effect::DeliveryDiscarded { .. } => "DeliveryDiscarded",
         Effect::CloseConnection { .. } => "CloseConnection",
         Effect::ArmDeadline { .. } => "ArmDeadline",

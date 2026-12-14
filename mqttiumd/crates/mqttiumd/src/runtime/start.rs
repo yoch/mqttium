@@ -85,7 +85,41 @@ fn paths_collide_with_db(events: &std::path::Path, db: &std::path::Path) -> bool
         || resolved.ancestors().any(|a| a == temp_dir)
 }
 
+/// Prepares the process right after the configuration is read and before
+/// anything is opened (the privilege drop). Today the process keeps the
+/// identity it was started with.
+#[allow(clippy::unnecessary_wraps)]
+fn prepare_process(config: &Config) -> Result<(), Failure> {
+    let _ = config;
+    Ok(())
+}
+
+/// Installs the handlers of the signals the broker answers: today SIGINT
+/// and SIGTERM stop the run.
+fn install_signals(
+    cancel: &Arc<AtomicBool>,
+    stop: &crate::wake::StopWaiter,
+) -> Result<(), Failure> {
+    let (signal, waiter) = (cancel.clone(), stop.clone());
+    ctrlc::set_handler(move || waiter.stop(&signal)).map_err(|_| Failure::plain("signal_handler"))
+}
+
+/// Binds the listeners of the configuration: one today.
+fn bind_listeners(listen: &SocketAddr) -> Result<TcpListener, Failure> {
+    TcpListener::bind(listen).map_err(|_| Failure::plain("listen_unavailable"))
+}
+
+/// The start-up pass of the access policy over the recovered store, after
+/// recovery and receipt registration and before any delivery or listener
+/// starts. Today there is no access policy to reconcile.
+#[allow(clippy::unnecessary_wraps)]
+fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Result<(), Failure> {
+    let _ = (runtime, cancel);
+    Ok(())
+}
+
 pub fn run(config: Config) -> Result<(), Failure> {
+    prepare_process(&config)?;
     let disk_db_active = matches!(
         config.storage_mode,
         crate::writer::StorageMode::Durable
@@ -120,9 +154,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = crate::wake::StopWaiter::default();
-    let (signal, waiter) = (cancel.clone(), stop.clone());
-    ctrlc::set_handler(move || waiter.stop(&signal))
-        .map_err(|_| Failure::plain("signal_handler"))?;
+    install_signals(&cancel, &stop)?;
     events
         .emit(
             "starting",
@@ -993,7 +1025,7 @@ pub(super) fn accept_some(
             }
             Err(TryRecvError::Disconnected) => Err(Failure::plain("accept_failed")),
         },
-        |runtime, stream| runtime.accept(stream).map(drop),
+        |runtime, stream| runtime.accept(ListenerId(0), stream).map(drop),
     )
 }
 
@@ -1336,7 +1368,9 @@ pub(super) fn run_inner_with(
     let _ = &hooks;
     // The single-owner prototype serves plain TCP without delivery shards
     // (the command line refuses the rest; a library caller is refused here).
-    if crate::net::single_owner() && (security.is_some() || delivery_shards > 0) {
+    if crate::net::single_owner()
+        && (SecurityMode::of(security.as_ref()).is_pinned() || delivery_shards > 0)
+    {
         return Err(Failure::plain("single_owner_unsupported"));
     }
     let (boot, wake) = match (&mut writer, direct_boot) {
@@ -1445,6 +1479,7 @@ pub(super) fn run_inner_with(
             registration_pass(&mut runtime, &cancel)?;
             thread::sleep(Duration::from_millis(1));
         }
+        reconcile_at_startup(&mut runtime, &cancel)?;
         if delivery_shards > 0 {
             check_startup_cancel(&cancel)?;
             let shard_limits = runtime
@@ -1514,7 +1549,7 @@ pub(super) fn run_inner_with(
         }
         let sqlite_schema = sqlite.as_ref().map_or_else(
             || {
-                if runtime.security.is_some() {
+                if runtime.listeners.iter().any(|l| l.mode.is_pinned()) {
                     mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION
                 } else {
                     mqttiumd_store_sqlite::SCHEMA_VERSION
@@ -1523,13 +1558,12 @@ pub(super) fn run_inner_with(
             |s| s.user_version,
         );
         check_startup_cancel(&cancel)?;
-        let listener =
-            TcpListener::bind(listen).map_err(|_| Failure::plain("listen_unavailable"))?;
+        let listener = bind_listeners(listen)?;
         let address = listener
             .local_addr()
             .map_err(|_| Failure::plain("listen_address"))?;
         check_startup_cancel(&cancel)?;
-        let profile = if runtime.security.is_some() {
+        let profile = if runtime.listeners.iter().any(|l| l.mode.is_pinned()) {
             "mtls-will-pubsub-v1"
         } else {
             "tcp-will-pubsub-v1"
@@ -1900,7 +1934,9 @@ pub(super) fn runtime_on_boot<'a>(
         counters_due: None,
         local_tallies: events.local_tallies(),
         limits,
+        listeners: ListenerRuntime::single(security.as_ref()),
         security,
+        access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
         message_expiry_request: None,
         message_expiry_retry: false,
         message_expiry_retry_attempts: 0,

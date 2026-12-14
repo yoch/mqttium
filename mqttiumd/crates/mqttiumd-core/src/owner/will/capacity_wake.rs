@@ -166,6 +166,7 @@ fn will(sequence: u64) -> WillIntent {
         client_id: bytes(b"presence"),
         spec: WillSpec {
             retain: true,
+            qos: crate::contract::packet::Qos::AtLeastOnce,
             topic: bytes(b"atelier/presence/status"),
             payload: bytes(b"offline"),
         },
@@ -463,6 +464,7 @@ fn an_expired_delivery_reads_again_a_will_refused_for_message_references() {
     );
     let delivery = queued(&mut owner);
     let expired = crate::contract::message_expiry::ExpiredDelivery {
+        payload_len: 0,
         delivery,
         target: TARGET,
     };

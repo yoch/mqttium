@@ -131,6 +131,7 @@ fn a_reconnect_behind_a_will_refused_for_the_retained_inventory_is_answered_once
             expiry: SessionExpiry::OnDisconnect,
             will: Some(mqttiumd_contract::will::WillSpec {
                 retain: true,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(TOPIC, 1024).unwrap(),
                 payload: SharedBytes::copy_from(b"offline", 1024).unwrap(),
             }),

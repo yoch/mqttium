@@ -117,6 +117,14 @@ pub struct ParsedConfig {
     pub reports: Vec<DirectiveReport>,
 }
 
+/// One listener of a configuration. Today's configuration has one, carried
+/// by `ParsedConfig::listen` and `ParsedConfig::tls`.
+#[derive(Clone)]
+pub struct ParsedListener {
+    pub listen: SocketAddr,
+    pub tls: Option<TlsFiles>,
+}
+
 impl ParsedConfig {
     /// Disk storage or snapshotting needs a database path.
     fn needs_db(&self) -> bool {
@@ -175,12 +183,24 @@ impl ParsedConfig {
     }
 }
 
+/// What the directives of one listener set.
 #[derive(Default)]
-struct Accumulator {
+struct ListenerAcc {
     listener_set: bool,
     legacy_port: Option<u16>,
     legacy_bind: Option<IpAddr>,
     listen: Option<SocketAddr>,
+    certfile: Option<PathBuf>,
+    keyfile: Option<PathBuf>,
+    cafile: Option<PathBuf>,
+    require_certificate: Option<bool>,
+    identities: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct Accumulator {
+    /// The listeners, in the order of the file: one today.
+    listeners: Vec<ListenerAcc>,
     allow_anonymous: Option<bool>,
     max_connections: Option<usize>,
     persistence: Option<bool>,
@@ -191,11 +211,6 @@ struct Accumulator {
     require_existing_db: bool,
     explicit_storage_mode: Option<String>,
     explicit_snapshot_interval: Option<u64>,
-    certfile: Option<PathBuf>,
-    keyfile: Option<PathBuf>,
-    cafile: Option<PathBuf>,
-    require_certificate: Option<bool>,
-    identities: Option<PathBuf>,
     events: Option<PathBuf>,
     event_level: Option<Level>,
     io_threads: Option<usize>,
@@ -208,6 +223,15 @@ struct Accumulator {
 }
 
 impl Accumulator {
+    /// The listener the directives read now apply to.
+    fn listener(&mut self) -> &mut ListenerAcc {
+        if self.listeners.is_empty() {
+            self.listeners.push(ListenerAcc::default());
+        }
+        let last = self.listeners.len() - 1;
+        &mut self.listeners[last]
+    }
+
     fn record(
         &mut self,
         file: &Path,
@@ -428,783 +452,951 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
                     }
                 }
             }
-            "listener" => {
-                if acc.listener_set {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "multiple listeners are not supported (single listener per broker)",
-                    );
-                    continue;
-                }
-                if acc.legacy_port.is_some() || acc.legacy_bind.is_some() {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "cannot mix `listener` with legacy `port` or `bind_address`",
-                    );
-                    continue;
-                }
-                let tokens: Vec<&str> = rest.split_whitespace().collect();
-                if tokens.is_empty() || tokens.len() > 2 {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "listener syntax is `listener PORT [BIND_IP]`",
-                    );
-                    continue;
-                }
-                let Ok(port) = tokens[0].parse::<u16>() else {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "invalid listener port",
-                    );
-                    continue;
-                };
-                let (ip, status, reason) = if let Some(addr_str) = tokens.get(1) {
-                    match addr_str.parse::<IpAddr>() {
-                        Ok(ip) => (
-                            ip,
-                            DirectiveStatus::Equivalent,
-                            format!("single TCP listener on {ip}:{port}"),
-                        ),
-                        Err(_) => {
-                            acc.record(
-                                path,
-                                line_no,
-                                directive,
-                                DirectiveStatus::Blocking,
-                                "listener bind address must be a literal IPv4 or IPv6 address",
-                            );
-                            continue;
-                        }
-                    }
-                } else {
-                    (
-                        IpAddr::V4(Ipv4Addr::LOCALHOST),
-                        DirectiveStatus::Translated,
-                        format!(
-                            "single TCP listener on 127.0.0.1:{port} (omitted bind IP narrowed to loopback; specify explicit bind IP for non-loopback TLS)"
-                        ),
-                    )
-                };
-                acc.listener_set = true;
-                acc.listen = Some(SocketAddr::new(ip, port));
-                acc.record(path, line_no, directive, status, reason);
-            }
-            "port" => {
-                if acc.listener_set {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "cannot mix legacy `port` with `listener`",
-                    );
-                    continue;
-                }
-                match rest.parse::<u16>() {
-                    Ok(port) => {
-                        acc.legacy_port = Some(port);
-                        acc.record(
-                            path,
-                            line_no,
-                            directive,
-                            DirectiveStatus::Translated,
-                            format!("legacy `port {port}` mapped to single listener"),
-                        );
-                    }
-                    Err(_) => acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "invalid port number",
-                    ),
-                }
-            }
-            "bind_address" => {
-                if acc.listener_set {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "cannot mix legacy `bind_address` with `listener`",
-                    );
-                    continue;
-                }
-                match rest.parse::<IpAddr>() {
-                    Ok(ip) => {
-                        acc.legacy_bind = Some(ip);
-                        acc.record(
-                            path,
-                            line_no,
-                            directive,
-                            DirectiveStatus::Translated,
-                            format!("legacy `bind_address {ip}` mapped to single listener"),
-                        );
-                    }
-                    Err(_) => acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "bind_address must be a literal IPv4 or IPv6 address",
-                    ),
-                }
-            }
-            "protocol" => {
-                if rest == "mqtt" {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        "native MQTT over TCP/TLS",
-                    );
-                } else {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        format!("protocol `{rest}` is unsupported (only `mqtt` is supported)"),
-                    );
-                }
-            }
-            "max_connections" => match rest.parse::<i64>() {
-                Ok(-1) => {
-                    acc.max_connections = Some(Limits::MAX_CONNECTIONS);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Translated,
-                        format!(
-                            "unbounded Mosquitto `-1` mapped to bounded profile ceiling ({})",
-                            Limits::MAX_CONNECTIONS
-                        ),
-                    );
-                }
-                Ok(n) if (1..=Limits::MAX_CONNECTIONS as i64).contains(&n) => {
-                    acc.max_connections = Some(n as usize);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        format!("max_connections = {n}"),
-                    );
-                }
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    format!(
-                        "max_connections must be -1 or 1..={}",
-                        Limits::MAX_CONNECTIONS
-                    ),
-                ),
-            },
-            "max_packet_size" => match rest.parse::<u32>() {
-                Ok(0) => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Translated,
-                    format!(
-                        "0 (unbounded in Mosquitto) mapped to advertised broker limit ({ANNOUNCED_PACKET_BYTES} bytes)"
-                    ),
-                ),
-                Ok(n) if n == ANNOUNCED_PACKET_BYTES => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    format!("matches advertised packet limit ({ANNOUNCED_PACKET_BYTES} bytes)"),
-                ),
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    format!(
-                        "custom max_packet_size is unsupported (advertised limit is fixed at {ANNOUNCED_PACKET_BYTES} bytes)"
-                    ),
-                ),
-            },
-            "max_inflight_messages" => match rest.parse::<usize>() {
-                Ok(n) if n == crate::receiving::MAXIMUM => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    format!("matches advertised Receive Maximum ({n})"),
-                ),
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    format!(
-                        "custom max_inflight_messages is unsupported (Receive Maximum is fixed at {})",
-                        crate::receiving::MAXIMUM
-                    ),
-                ),
-            },
-            "max_qos" => {
-                if rest == "2" {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        "QoS 0, 1, and 2 supported",
-                    );
-                } else {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "only max_qos 2 is supported",
-                    );
-                }
-            }
-            "retain_available" => match parse_bool(rest) {
-                Some(true) => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    "retained messages enabled",
-                ),
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "disabling retained messages is not supported",
-                ),
-            },
-            "persistence" => match parse_bool(rest) {
-                Some(true) => {
-                    acc.persistence = Some(true);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Translated,
-                        "CFG-006: mapped to Durable SQLite WAL mode (per-commit fsync/group-commit; stronger durability and different cost profile than Mosquitto periodic snapshots)",
-                    );
-                }
-                Some(false) => {
-                    acc.persistence = Some(false);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Translated,
-                        "DUR-001: mapped to pure in-memory Volatile mode (no disk reads, no snapshots; ignores `autosave_interval` and existing DB files)",
-                    );
-                }
-                None => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "persistence expects `true` or `false`",
-                ),
-            },
-            "persistence_location" => {
-                let dir = resolve_path(base_dir, rest);
-                acc.persistence_location = Some(dir.clone());
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Translated,
-                    format!(
-                        "SQLite database directory set to {} (uses mqttiumd schema, not mosquitto.db)",
-                        dir.display()
-                    ),
-                );
-            }
-            "persistence_file" => {
-                if !is_plain_filename(rest) {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "persistence_file must be a plain filename without path separators",
-                    );
-                } else {
-                    acc.persistence_file = Some(rest.to_owned());
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Translated,
-                        format!("SQLite database filename set to `{rest}`"),
-                    );
-                }
-            }
-            "autosave_interval" => match rest.parse::<u64>() {
-                Ok(secs) if secs <= 86_400 => {
-                    acc.autosave_interval = Some(secs);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Translated,
-                        "CFG-006: not a proven loss bound; inactive when `persistence false`, ignored in Durable mode (which commits per transaction), and mapped to periodic atomic SQLite snapshot interval when `mqttiumd_storage_mode volatile` is enabled without `persistence false`",
-                    );
-                }
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "autosave_interval must be an integer 0..=86400 seconds",
-                ),
-            },
-            "allow_anonymous" => match parse_bool(rest) {
-                Some(v) => {
-                    acc.allow_anonymous = Some(v);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        if v {
-                            DirectiveStatus::Translated
-                        } else {
-                            DirectiveStatus::Equivalent
-                        },
-                        if v {
-                            "anonymous plain access permitted only on loopback without TLS (SEC-005)"
-                        } else {
-                            "anonymous access disabled; requires mTLS + mqttiumd_identities"
-                        },
-                    );
-                }
-                None => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "allow_anonymous expects `true` or `false`",
-                ),
-            },
-            "certfile" => {
-                let p = resolve_path(base_dir, rest);
-                acc.certfile = Some(p.clone());
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    format!("server certificate chain: {}", p.display()),
-                );
-            }
-            "keyfile" => {
-                let p = resolve_path(base_dir, rest);
-                acc.keyfile = Some(p.clone());
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    format!("server private key: {}", p.display()),
-                );
-            }
-            "cafile" => {
-                let p = resolve_path(base_dir, rest);
-                acc.cafile = Some(p.clone());
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    format!("client CA bundle: {}", p.display()),
-                );
-            }
-            "require_certificate" => match parse_bool(rest) {
-                Some(true) => {
-                    acc.require_certificate = Some(true);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        "mandatory client certificates (mTLS)",
-                    );
-                }
-                Some(false) => {
-                    acc.require_certificate = Some(false);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        "SEC-005: TLS without mandatory client certificates is forbidden",
-                    );
-                }
-                None => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "require_certificate expects `true` or `false`",
-                ),
-            },
-            "tls_version" => {
-                if rest == "tlsv1.3" {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        "TLS 1.3 enforced",
-                    );
-                } else {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        format!(
-                            "SEC-005: tls_version `{rest}` is refused (only `tlsv1.3` is permitted)"
-                        ),
-                    );
-                }
-            }
-            "use_identity_as_username" => match parse_bool(rest) {
-                Some(true) => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Translated,
-                    "client certificate identity bound via `mqttiumd_identities` policy",
-                ),
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "SEC-005: disabling certificate identity binding is forbidden",
-                ),
-            },
-            "log_dest" => {
-                let mut parts = rest.splitn(2, char::is_whitespace);
-                let kind = parts.next().unwrap_or("");
-                let target = parts.next().map(str::trim).unwrap_or("");
-                if kind == "file" && !target.is_empty() {
-                    let p = resolve_path(base_dir, target);
-                    acc.events = Some(p.clone());
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Translated,
-                        format!("JSONL events stream written to {}", p.display()),
-                    );
-                } else {
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Blocking,
-                        format!(
-                            "log_dest `{rest}` is unsupported (use `log_dest file PATH` or `mqttiumd_events PATH`)"
-                        ),
-                    );
-                }
-            }
-            "log_type" => match rest {
-                "error" | "warning" | "notice" | "information" => {
-                    if acc.event_level != Some(Level::Audit) {
-                        acc.event_level = Some(Level::Ops);
-                    }
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Translated,
-                        "mapped to JSONL event level `ops`",
-                    );
-                }
-                "debug" | "all" => {
-                    acc.event_level = Some(Level::Audit);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Translated,
-                        "mapped to JSONL event level `audit`",
-                    );
-                }
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    format!("unsupported log_type `{rest}`"),
-                ),
-            },
-            // Explicit native mqttiumd extension directives:
-            "mqttiumd_db" => {
-                let p = resolve_path(base_dir, rest);
-                acc.explicit_db = Some(p.clone());
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    format!("native SQLite database path: {}", p.display()),
-                );
-            }
-            "mqttiumd_existing_db" => match parse_bool(rest) {
-                Some(v) => {
-                    acc.require_existing_db = v;
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        format!("require_existing_db = {v}"),
-                    );
-                }
-                None => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "mqttiumd_existing_db expects `true` or `false`",
-                ),
-            },
-            "mqttiumd_storage_mode" => match rest {
-                "durable" | "log" | "volatile" => {
-                    acc.explicit_storage_mode = Some(rest.to_owned());
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        format!("explicit storage mode `{rest}`"),
-                    );
-                }
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "mqttiumd_storage_mode expects `durable`, `log`, or `volatile`",
-                ),
-            },
-            "mqttiumd_snapshot_interval" => match rest.parse::<u64>() {
-                Ok(secs) if secs <= 86_400 => {
-                    acc.explicit_snapshot_interval = Some(secs);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        format!("volatile snapshot interval = {secs}s"),
-                    );
-                }
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "mqttiumd_snapshot_interval expects 0..=86400 seconds",
-                ),
-            },
-            "mqttiumd_events" => {
-                let p = resolve_path(base_dir, rest);
-                acc.events = Some(p.clone());
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    format!("native JSONL events stream: {}", p.display()),
-                );
-            }
-            "mqttiumd_event_level" => match rest.parse::<Level>() {
-                Ok(level) => {
-                    acc.event_level = Some(level);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        format!("native JSONL event level `{rest}`"),
-                    );
-                }
-                Err(()) => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "mqttiumd_event_level expects `ops` or `audit`",
-                ),
-            },
-            "mqttiumd_identities" => {
-                let p = resolve_path(base_dir, rest);
-                acc.identities = Some(p.clone());
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    format!("native mTLS identities/grants policy: {}", p.display()),
-                );
-            }
-            "mqttiumd_io_threads" => match rest.parse::<usize>() {
-                Ok(n) if (0..=32).contains(&n) => {
-                    acc.io_threads = Some(n);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        format!("I/O reactor threads = {n}"),
-                    );
-                }
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "mqttiumd_io_threads expects 0..=32 (0: single-owner)",
-                ),
-            },
-            "mqttiumd_delivery_shards" => match rest.parse::<usize>() {
-                Ok(n) if n <= crate::delivery_shard::MAX_DELIVERY_SHARDS => {
-                    acc.delivery_shards = Some(n);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Equivalent,
-                        format!("resident delivery shards = {n}"),
-                    );
-                }
-                _ => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    format!(
-                        "mqttiumd_delivery_shards expects 0..={}",
-                        crate::delivery_shard::MAX_DELIVERY_SHARDS
-                    ),
-                ),
-            },
-            // Explicitly diagnosed security/routing/bridge directives (CFG-002 / SEC-005):
-            "password_file" | "acl_file" | "psk_file" | "psk_hint" | "plugin" | "auth_plugin" => {
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    format!(
-                        "CFG-002/SEC-005: `{directive}` is not supported natively; migrate credentials/ACLs to TLS 1.3 mTLS + `mqttiumd_identities`"
-                    ),
-                );
-            }
-            "connection" | "address" | "topic" | "bridge_protocol_version" | "bridge_cafile" => {
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    format!("CFG-002: MQTT bridging directive `{directive}` is not supported"),
-                );
-            }
-            "allow_zero_length_clientid" => {
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "explicit non-empty ClientID is required by mqttiumd",
-                );
-            }
-            // CFG-001: Every unknown directive MUST be refused, never silently ignored.
             _ => {
-                acc.record(
+                let line = Line {
                     path,
+                    base_dir,
                     line_no,
                     directive,
-                    DirectiveStatus::Blocking,
-                    format!("CFG-001: unknown or unsupported directive `{directive}`"),
-                );
+                    rest,
+                };
+                let known = directive_listener(acc, &line)
+                    || directive_auth(acc, &line)
+                    || directive_acl(acc, &line)
+                    || directive_clientid(acc, &line)
+                    || directive_limits(acc, &line)
+                    || directive_ops(acc, &line)
+                    || directive_storage(acc, &line)
+                    || directive_native(acc, &line);
+                // CFG-001: Every unknown directive MUST be refused, never silently ignored.
+                if !known {
+                    acc.record(
+                        path,
+                        line_no,
+                        directive,
+                        DirectiveStatus::Blocking,
+                        format!("CFG-001: unknown or unsupported directive `{directive}`"),
+                    );
+                }
             }
         }
     }
     Ok(())
 }
 
+/// One directive line of a configuration file, as the family functions
+/// read it.
+#[derive(Clone, Copy)]
+struct Line<'a> {
+    path: &'a Path,
+    base_dir: &'a Path,
+    line_no: usize,
+    directive: &'a str,
+    rest: &'a str,
+}
+
+/// Listener and transport security directives. Whether `directive` belongs to this family.
+fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    let Line {
+        path,
+        base_dir,
+        line_no,
+        directive,
+        rest,
+    } = *line;
+    let _ = (path, base_dir, line_no, rest);
+    match directive {
+        "listener" => {
+            if acc.listener().listener_set {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "multiple listeners are not supported (single listener per broker)",
+                );
+                return true;
+            }
+            if acc.listener().legacy_port.is_some() || acc.listener().legacy_bind.is_some() {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "cannot mix `listener` with legacy `port` or `bind_address`",
+                );
+                return true;
+            }
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if tokens.is_empty() || tokens.len() > 2 {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "listener syntax is `listener PORT [BIND_IP]`",
+                );
+                return true;
+            }
+            let Ok(port) = tokens[0].parse::<u16>() else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "invalid listener port",
+                );
+                return true;
+            };
+            let (ip, status, reason) = if let Some(addr_str) = tokens.get(1) {
+                match addr_str.parse::<IpAddr>() {
+                    Ok(ip) => (
+                        ip,
+                        DirectiveStatus::Equivalent,
+                        format!("single TCP listener on {ip}:{port}"),
+                    ),
+                    Err(_) => {
+                        acc.record(
+                            path,
+                            line_no,
+                            directive,
+                            DirectiveStatus::Blocking,
+                            "listener bind address must be a literal IPv4 or IPv6 address",
+                        );
+                        return true;
+                    }
+                }
+            } else {
+                (
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    DirectiveStatus::Translated,
+                    format!(
+                        "single TCP listener on 127.0.0.1:{port} (omitted bind IP narrowed to loopback; specify explicit bind IP for non-loopback TLS)"
+                    ),
+                )
+            };
+            acc.listener().listener_set = true;
+            acc.listener().listen = Some(SocketAddr::new(ip, port));
+            acc.record(path, line_no, directive, status, reason);
+        }
+        "port" => {
+            if acc.listener().listener_set {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "cannot mix legacy `port` with `listener`",
+                );
+                return true;
+            }
+            match rest.parse::<u16>() {
+                Ok(port) => {
+                    acc.listener().legacy_port = Some(port);
+                    acc.record(
+                        path,
+                        line_no,
+                        directive,
+                        DirectiveStatus::Translated,
+                        format!("legacy `port {port}` mapped to single listener"),
+                    );
+                }
+                Err(_) => acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "invalid port number",
+                ),
+            }
+        }
+        "bind_address" => {
+            if acc.listener().listener_set {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "cannot mix legacy `bind_address` with `listener`",
+                );
+                return true;
+            }
+            match rest.parse::<IpAddr>() {
+                Ok(ip) => {
+                    acc.listener().legacy_bind = Some(ip);
+                    acc.record(
+                        path,
+                        line_no,
+                        directive,
+                        DirectiveStatus::Translated,
+                        format!("legacy `bind_address {ip}` mapped to single listener"),
+                    );
+                }
+                Err(_) => acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "bind_address must be a literal IPv4 or IPv6 address",
+                ),
+            }
+        }
+        "protocol" => {
+            if rest == "mqtt" {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    "native MQTT over TCP/TLS",
+                );
+            } else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    format!("protocol `{rest}` is unsupported (only `mqtt` is supported)"),
+                );
+            }
+        }
+        "certfile" => {
+            let p = resolve_path(base_dir, rest);
+            acc.listener().certfile = Some(p.clone());
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("server certificate chain: {}", p.display()),
+            );
+        }
+        "keyfile" => {
+            let p = resolve_path(base_dir, rest);
+            acc.listener().keyfile = Some(p.clone());
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("server private key: {}", p.display()),
+            );
+        }
+        "cafile" => {
+            let p = resolve_path(base_dir, rest);
+            acc.listener().cafile = Some(p.clone());
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("client CA bundle: {}", p.display()),
+            );
+        }
+        "require_certificate" => match parse_bool(rest) {
+            Some(true) => {
+                acc.listener().require_certificate = Some(true);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    "mandatory client certificates (mTLS)",
+                );
+            }
+            Some(false) => {
+                acc.listener().require_certificate = Some(false);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "SEC-005: TLS without mandatory client certificates is forbidden",
+                );
+            }
+            None => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "require_certificate expects `true` or `false`",
+            ),
+        },
+        "tls_version" => {
+            if rest == "tlsv1.3" {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    "TLS 1.3 enforced",
+                );
+            } else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    format!(
+                        "SEC-005: tls_version `{rest}` is refused (only `tlsv1.3` is permitted)"
+                    ),
+                );
+            }
+        }
+        "use_identity_as_username" => match parse_bool(rest) {
+            Some(true) => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Translated,
+                "client certificate identity bound via `mqttiumd_identities` policy",
+            ),
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "SEC-005: disabling certificate identity binding is forbidden",
+            ),
+        },
+        "mqttiumd_identities" => {
+            let p = resolve_path(base_dir, rest);
+            acc.listener().identities = Some(p.clone());
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("native mTLS identities/grants policy: {}", p.display()),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Authentication directives: anonymous access, password files, plugins. Whether `directive` belongs to this family.
+fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    let Line {
+        path,
+        base_dir,
+        line_no,
+        directive,
+        rest,
+    } = *line;
+    let _ = (path, base_dir, line_no, rest);
+    match directive {
+        "allow_anonymous" => match parse_bool(rest) {
+            Some(v) => {
+                acc.allow_anonymous = Some(v);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    if v {
+                        DirectiveStatus::Translated
+                    } else {
+                        DirectiveStatus::Equivalent
+                    },
+                    if v {
+                        "anonymous plain access permitted only on loopback without TLS (SEC-005)"
+                    } else {
+                        "anonymous access disabled; requires mTLS + mqttiumd_identities"
+                    },
+                );
+            }
+            None => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "allow_anonymous expects `true` or `false`",
+            ),
+        },
+        // Explicitly diagnosed security/routing/bridge directives (CFG-002 / SEC-005):
+        "password_file" | "psk_file" | "psk_hint" | "plugin" | "auth_plugin" => {
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!(
+                    "CFG-002/SEC-005: `{directive}` is not supported natively; migrate credentials/ACLs to TLS 1.3 mTLS + `mqttiumd_identities`"
+                ),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Access-rule directives. Whether `directive` belongs to this family.
+fn directive_acl(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    let Line {
+        path,
+        base_dir,
+        line_no,
+        directive,
+        rest,
+    } = *line;
+    let _ = (path, base_dir, line_no, rest);
+    match directive {
+        // Explicitly diagnosed security/routing/bridge directives (CFG-002 / SEC-005):
+        "acl_file" => {
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!(
+                    "CFG-002/SEC-005: `{directive}` is not supported natively; migrate credentials/ACLs to TLS 1.3 mTLS + `mqttiumd_identities`"
+                ),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Client Identifier directives. Whether `directive` belongs to this family.
+fn directive_clientid(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    let Line {
+        path,
+        base_dir,
+        line_no,
+        directive,
+        rest,
+    } = *line;
+    let _ = (path, base_dir, line_no, rest);
+    match directive {
+        "allow_zero_length_clientid" => {
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "explicit non-empty ClientID is required by mqttiumd",
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Protocol and capacity limits. Whether `directive` belongs to this family.
+fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    let Line {
+        path,
+        base_dir,
+        line_no,
+        directive,
+        rest,
+    } = *line;
+    let _ = (path, base_dir, line_no, rest);
+    match directive {
+        "max_connections" => match rest.parse::<i64>() {
+            Ok(-1) => {
+                acc.max_connections = Some(Limits::MAX_CONNECTIONS);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Translated,
+                    format!(
+                        "unbounded Mosquitto `-1` mapped to bounded profile ceiling ({})",
+                        Limits::MAX_CONNECTIONS
+                    ),
+                );
+            }
+            Ok(n) if (1..=Limits::MAX_CONNECTIONS as i64).contains(&n) => {
+                acc.max_connections = Some(n as usize);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    format!("max_connections = {n}"),
+                );
+            }
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!(
+                    "max_connections must be -1 or 1..={}",
+                    Limits::MAX_CONNECTIONS
+                ),
+            ),
+        },
+        "max_packet_size" => match rest.parse::<u32>() {
+            Ok(0) => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Translated,
+                format!(
+                    "0 (unbounded in Mosquitto) mapped to advertised broker limit ({ANNOUNCED_PACKET_BYTES} bytes)"
+                ),
+            ),
+            Ok(n) if n == ANNOUNCED_PACKET_BYTES => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("matches advertised packet limit ({ANNOUNCED_PACKET_BYTES} bytes)"),
+            ),
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!(
+                    "custom max_packet_size is unsupported (advertised limit is fixed at {ANNOUNCED_PACKET_BYTES} bytes)"
+                ),
+            ),
+        },
+        "max_inflight_messages" => match rest.parse::<usize>() {
+            Ok(n) if n == crate::receiving::MAXIMUM => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("matches advertised Receive Maximum ({n})"),
+            ),
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!(
+                    "custom max_inflight_messages is unsupported (Receive Maximum is fixed at {})",
+                    crate::receiving::MAXIMUM
+                ),
+            ),
+        },
+        "max_qos" => {
+            if rest == "2" {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    "QoS 0, 1, and 2 supported",
+                );
+            } else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "only max_qos 2 is supported",
+                );
+            }
+        }
+        "retain_available" => match parse_bool(rest) {
+            Some(true) => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                "retained messages enabled",
+            ),
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "disabling retained messages is not supported",
+            ),
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Operations: logging, journal, bridges. Whether `directive` belongs to this family.
+fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    let Line {
+        path,
+        base_dir,
+        line_no,
+        directive,
+        rest,
+    } = *line;
+    let _ = (path, base_dir, line_no, rest);
+    match directive {
+        "log_dest" => {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let kind = parts.next().unwrap_or("");
+            let target = parts.next().map(str::trim).unwrap_or("");
+            if kind == "file" && !target.is_empty() {
+                let p = resolve_path(base_dir, target);
+                acc.events = Some(p.clone());
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Translated,
+                    format!("JSONL events stream written to {}", p.display()),
+                );
+            } else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    format!(
+                        "log_dest `{rest}` is unsupported (use `log_dest file PATH` or `mqttiumd_events PATH`)"
+                    ),
+                );
+            }
+        }
+        "log_type" => match rest {
+            "error" | "warning" | "notice" | "information" => {
+                if acc.event_level != Some(Level::Audit) {
+                    acc.event_level = Some(Level::Ops);
+                }
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Translated,
+                    "mapped to JSONL event level `ops`",
+                );
+            }
+            "debug" | "all" => {
+                acc.event_level = Some(Level::Audit);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Translated,
+                    "mapped to JSONL event level `audit`",
+                );
+            }
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!("unsupported log_type `{rest}`"),
+            ),
+        },
+        "mqttiumd_events" => {
+            let p = resolve_path(base_dir, rest);
+            acc.events = Some(p.clone());
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("native JSONL events stream: {}", p.display()),
+            );
+        }
+        "mqttiumd_event_level" => match rest.parse::<Level>() {
+            Ok(level) => {
+                acc.event_level = Some(level);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    format!("native JSONL event level `{rest}`"),
+                );
+            }
+            Err(()) => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "mqttiumd_event_level expects `ops` or `audit`",
+            ),
+        },
+        "connection" | "address" | "topic" | "bridge_protocol_version" | "bridge_cafile" => {
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!("CFG-002: MQTT bridging directive `{directive}` is not supported"),
+            );
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Persistence and storage directives. Whether `directive` belongs to this family.
+fn directive_storage(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    let Line {
+        path,
+        base_dir,
+        line_no,
+        directive,
+        rest,
+    } = *line;
+    let _ = (path, base_dir, line_no, rest);
+    match directive {
+        "persistence" => match parse_bool(rest) {
+            Some(true) => {
+                acc.persistence = Some(true);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Translated,
+                    "CFG-006: mapped to Durable SQLite WAL mode (per-commit fsync/group-commit; stronger durability and different cost profile than Mosquitto periodic snapshots)",
+                );
+            }
+            Some(false) => {
+                acc.persistence = Some(false);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Translated,
+                    "DUR-001: mapped to pure in-memory Volatile mode (no disk reads, no snapshots; ignores `autosave_interval` and existing DB files)",
+                );
+            }
+            None => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "persistence expects `true` or `false`",
+            ),
+        },
+        "persistence_location" => {
+            let dir = resolve_path(base_dir, rest);
+            acc.persistence_location = Some(dir.clone());
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Translated,
+                format!(
+                    "SQLite database directory set to {} (uses mqttiumd schema, not mosquitto.db)",
+                    dir.display()
+                ),
+            );
+        }
+        "persistence_file" => {
+            if !is_plain_filename(rest) {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "persistence_file must be a plain filename without path separators",
+                );
+            } else {
+                acc.persistence_file = Some(rest.to_owned());
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Translated,
+                    format!("SQLite database filename set to `{rest}`"),
+                );
+            }
+        }
+        "autosave_interval" => match rest.parse::<u64>() {
+            Ok(secs) if secs <= 86_400 => {
+                acc.autosave_interval = Some(secs);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Translated,
+                    "CFG-006: not a proven loss bound; inactive when `persistence false`, ignored in Durable mode (which commits per transaction), and mapped to periodic atomic SQLite snapshot interval when `mqttiumd_storage_mode volatile` is enabled without `persistence false`",
+                );
+            }
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "autosave_interval must be an integer 0..=86400 seconds",
+            ),
+        },
+        // Explicit native mqttiumd extension directives:
+        "mqttiumd_db" => {
+            let p = resolve_path(base_dir, rest);
+            acc.explicit_db = Some(p.clone());
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("native SQLite database path: {}", p.display()),
+            );
+        }
+        "mqttiumd_existing_db" => match parse_bool(rest) {
+            Some(v) => {
+                acc.require_existing_db = v;
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    format!("require_existing_db = {v}"),
+                );
+            }
+            None => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "mqttiumd_existing_db expects `true` or `false`",
+            ),
+        },
+        "mqttiumd_storage_mode" => match rest {
+            "durable" | "log" | "volatile" => {
+                acc.explicit_storage_mode = Some(rest.to_owned());
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    format!("explicit storage mode `{rest}`"),
+                );
+            }
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "mqttiumd_storage_mode expects `durable`, `log`, or `volatile`",
+            ),
+        },
+        "mqttiumd_snapshot_interval" => match rest.parse::<u64>() {
+            Ok(secs) if secs <= 86_400 => {
+                acc.explicit_snapshot_interval = Some(secs);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    format!("volatile snapshot interval = {secs}s"),
+                );
+            }
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "mqttiumd_snapshot_interval expects 0..=86400 seconds",
+            ),
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// mqttiumd-specific runtime directives. Whether `directive` belongs to this family.
+fn directive_native(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    let Line {
+        path,
+        base_dir,
+        line_no,
+        directive,
+        rest,
+    } = *line;
+    let _ = (path, base_dir, line_no, rest);
+    match directive {
+        "mqttiumd_io_threads" => match rest.parse::<usize>() {
+            Ok(n) if (0..=32).contains(&n) => {
+                acc.io_threads = Some(n);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    format!("I/O reactor threads = {n}"),
+                );
+            }
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "mqttiumd_io_threads expects 0..=32 (0: single-owner)",
+            ),
+        },
+        "mqttiumd_delivery_shards" => match rest.parse::<usize>() {
+            Ok(n) if n <= crate::delivery_shard::MAX_DELIVERY_SHARDS => {
+                acc.delivery_shards = Some(n);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    format!("resident delivery shards = {n}"),
+                );
+            }
+            _ => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!(
+                    "mqttiumd_delivery_shards expects 0..={}",
+                    crate::delivery_shard::MAX_DELIVERY_SHARDS
+                ),
+            ),
+        },
+        _ => return false,
+    }
+    true
+}
+
 /// Parses and validates a `mosquitto.conf`-compatible file without opening any
 /// socket or database.
-pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), String> {
-    let mut acc = Accumulator::default();
-    if let Err(err) = parse_file(&mut acc, path, 0) {
-        acc.errors.push(err);
-    }
-
-    // Resolve listener address.
-    let listen = if let Some(addr) = acc.listen {
+/// The address of the listener (legacy `port`/`bind_address` included).
+fn resolve_listeners(acc: &mut Accumulator) -> SocketAddr {
+    if let Some(addr) = acc.listener().listen {
         addr
-    } else if acc.legacy_port.is_some() || acc.legacy_bind.is_some() {
+    } else if acc.listener().legacy_port.is_some() || acc.listener().legacy_bind.is_some() {
         SocketAddr::new(
-            acc.legacy_bind.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            acc.legacy_port.unwrap_or(1883),
+            acc.listener()
+                .legacy_bind
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            acc.listener().legacy_port.unwrap_or(1883),
         )
     } else {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1883)
-    };
+    }
+}
 
-    // Resolve TLS & security posture (SEC-005, CFG-002).
-    let any_tls = acc.certfile.is_some()
-        || acc.keyfile.is_some()
-        || acc.cafile.is_some()
-        || acc.identities.is_some()
-        || acc.require_certificate.is_some();
+/// The transport security of the listener (SEC-005, CFG-002).
+fn resolve_security(acc: &mut Accumulator, listen: SocketAddr) -> Option<TlsFiles> {
+    let any_tls = acc.listener().certfile.is_some()
+        || acc.listener().keyfile.is_some()
+        || acc.listener().cafile.is_some()
+        || acc.listener().identities.is_some()
+        || acc.listener().require_certificate.is_some();
 
-    let explicit_listener =
-        acc.listener_set || acc.legacy_port.is_some() || acc.legacy_bind.is_some();
+    let explicit_listener = acc.listener().listener_set
+        || acc.listener().legacy_port.is_some()
+        || acc.listener().legacy_bind.is_some();
 
-    let tls = if any_tls {
+    if any_tls {
         if acc.allow_anonymous == Some(true) {
             acc.errors.push(
                 "SEC-005: `allow_anonymous true` cannot be combined with TLS / mTLS".to_owned(),
             );
         }
-        if acc.require_certificate != Some(true) {
+        if acc.listener().require_certificate != Some(true) {
             acc.errors.push(
                 "SEC-005: TLS listener requires explicit `require_certificate true`".to_owned(),
             );
         }
         match (
-            acc.certfile.clone(),
-            acc.keyfile.clone(),
-            acc.cafile.clone(),
-            acc.identities.clone(),
+            acc.listener().certfile.clone(),
+            acc.listener().keyfile.clone(),
+            acc.listener().cafile.clone(),
+            acc.listener().identities.clone(),
         ) {
             (Some(cert), Some(key), Some(client_ca), Some(identities)) => Some(TlsFiles {
                 cert,
@@ -1239,9 +1431,11 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
             ));
         }
         None
-    };
+    }
+}
 
-    // Resolve storage mode (CFG-006, DUR-001, DUR-002).
+/// The storage mode (CFG-006, DUR-001, DUR-002) and the database path.
+fn resolve_storage(acc: &mut Accumulator) -> (StorageMode, Option<PathBuf>) {
     let storage_mode = match (acc.explicit_storage_mode.as_deref(), acc.persistence) {
         (Some("durable"), Some(false)) => {
             acc.errors.push(
@@ -1312,11 +1506,16 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     } else {
         acc.persistence_file.clone().map(PathBuf::from)
     };
+    (storage_mode, db)
+}
 
+/// The limits: the connection bound and what the experimental
+/// single-owner mode refuses.
+fn resolve_limits(acc: &mut Accumulator, tls: bool) -> Limits {
     // The experimental single-owner mode serves plain TCP without delivery
     // shards; the rest is refused, not half supported.
     if acc.io_threads == Some(0) {
-        if tls.is_some() {
+        if tls {
             acc.errors.push(
                 "mqttiumd_io_threads 0 (single-owner, experimental) does not support TLS"
                     .to_owned(),
@@ -1329,6 +1528,26 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
             );
         }
     }
+    let default_limits = if cfg!(feature = "test-hooks") {
+        Limits::BOUNDED
+    } else {
+        Limits::DEFAULT
+    };
+    acc.max_connections
+        .map(Limits::new)
+        .unwrap_or(default_limits)
+}
+
+pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), String> {
+    let mut acc = Accumulator::default();
+    if let Err(err) = parse_file(&mut acc, path, 0) {
+        acc.errors.push(err);
+    }
+
+    let listen = resolve_listeners(&mut acc);
+    let tls = resolve_security(&mut acc, listen);
+    let (storage_mode, db) = resolve_storage(&mut acc);
+    let limits = resolve_limits(&mut acc, tls.is_some());
 
     let ok = !acc.has_blocking();
     let mut report = ConfigReport {
@@ -1338,15 +1557,6 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
         launch_requires: Vec::new(),
     };
     let parsed = if ok {
-        let default_limits = if cfg!(feature = "test-hooks") {
-            Limits::BOUNDED
-        } else {
-            Limits::DEFAULT
-        };
-        let limits = acc
-            .max_connections
-            .map(Limits::new)
-            .unwrap_or(default_limits);
         let default_level = if cfg!(feature = "test-hooks") {
             Level::Audit
         } else {

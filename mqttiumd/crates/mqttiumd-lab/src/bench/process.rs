@@ -639,6 +639,7 @@ impl<S: DurableStore> EffectSink for Sink<'_, S> {
             | Effect::EmitQos0 { .. }
             | Effect::Qos0Dropped { .. }
             | Effect::DeliveryDiscarded { .. }
+            | Effect::SessionQueueDropped { .. }
             | Effect::Continue { .. } => SubmitResult::NotSubmitted {
                 effect,
                 reason: SubmitBlock::Closed,

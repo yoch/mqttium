@@ -291,7 +291,8 @@
         "CapacityExceeded",
         "Fenced",
         "EpochClosed",
-        "SessionCapacityExceeded"
+        "SessionCapacityExceeded",
+        "OwnerMismatch"
       ]
     },
     "durableReadCode": {

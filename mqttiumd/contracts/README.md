@@ -37,6 +37,7 @@ or a reception stays bound to the digest it names.
 | 13 December 2026 | Record 0075 accepted (the `log` store checkpoints off the acknowledgement path: a sealed segment, `.mlog.next`, promotion by reconciled renames, the temporary directory published whole, refusals at the cap without a wait); the requirement register regenerated | `1db7fc027b2294802814f5b209ccea75f49fe837ddda59365aec9c9b73127882` | `c36be17ad2bceafafad3bb89f3a69508765bcd0e5a73138e1a9081d2bf46ca42` |
 | 13 December 2026, chained 13 December 2026 | Record 0076 amended at point 5 (a failure of the transport or the end of the peer's input does not overtake the packets the transport decoded before it: the first protocol error or valid DISCONNECT among them decides the close); the requirement register regenerated | `c36be17ad2bceafafad3bb89f3a69508765bcd0e5a73138e1a9081d2bf46ca42` | `cb8d9a3e9a3f662b08da1605ddd795b970f67e7e2e7fa1c0416cb3fd74354628` |
 | 13 December 2026, chained 13 December 2026 | Record 0076, point 5: one sentence stating the limit of the closing scan (it admits no pending publication, SUBSCRIBE or UNSUBSCRIBE; a client reconciles its subscriptions on resume); the requirement register regenerated | `cb8d9a3e9a3f662b08da1605ddd795b970f67e7e2e7fa1c0416cb3fd74354628` | `14b9ff4479f45893571137c3766e9f96a381911a2050d31663109bf45a068fea` |
+| 14 December 2026 | Record 0079 (proposed): the rejection reason `OwnerMismatch` enters the reasons of the primitives and store-snapshot schemas; the other contract additions of Lot 17 are Rust types and the canonical action8 of kind8, outside the digest | `14b9ff4479f45893571137c3766e9f96a381911a2050d31663109bf45a068fea` | `007a69b3ff38be9093d1b8eadf5f35c47a444b428b94687e80986100f416fc12` |
 
 Earlier digests are named by the reports and journals of the receptions that
 used them (`docs/reports/`, `docs/reception/`).
@@ -570,8 +571,8 @@ boolean Clean Start, policy0(OnDisconnect)/1(Never), an optional expected guard,
 and a u16-length UTF-8 ClientID of1--1024 bytes without NUL. An optional
 expected guard starts with a presence bit. Its contents are SessionId followed
 by a strict opening-token presence bit and optional opening OperationId.
-Close holds that exact guard and reason0(Disconnect),1(TransportLost),2(Replaced)
-or3(Startup). No result loss authorizes a new request identity. Close is a
+Close holds that exact guard and reason0(Disconnect),1(TransportLost),2(Replaced),
+3(Startup) or4(PolicyRevoked, record 0079). No result loss authorizes a new request identity. Close is a
 control; Open consumes the business window. The window remains1024; its
 business threshold512 reserves512 positions for bounded continuation needs,
 including detach and expiry controls for128 sessions.
@@ -805,3 +806,19 @@ means false. `will_admitted` can report the boolean `retained` without topic
 or payload bytes. The separate loopback/mTLS SQLite profile versions are
 12/13. The independent reader decodes both new tags. Neither the new layout
 nor the system reception expands fixture-based qualification.
+
+### Session owner and Will QoS of a Will-aware Open (Proposed0079)
+
+Kind8 action8 is the only form of an Open that names the user owning the
+session or carries a Will at QoS0 or2. It has the body of action5 up to the
+u64 logical observation, then an owner-presence boolean and, when present, a
+u16-length UTF-8 user name of at most1024 bytes without NUL (it may be
+empty), then the Will-presence boolean; a present Will starts with its
+retain boolean and its QoS byte (0, 1 or2), followed by the topic and
+payload of action5. An Open without owner whose Will is absent or at QoS1
+is encoded as action5 or7 and never as action8: an action8 with neither an
+owner nor a Will at another QoS is refused (`noncanonical_open_will`), so
+actions5 and7 keep their bytes. No owner means the one principal shared by
+anonymous clients. The rejection reason `OwnerMismatch` (SQLite code6)
+refuses an Open of a ClientID whose session belongs to another user before
+any change; it answers CONNACK 0x87 (MQTT 3.1.1 return code5).

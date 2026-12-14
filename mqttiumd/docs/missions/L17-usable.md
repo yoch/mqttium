@@ -1,0 +1,93 @@
+# Lot 17: an ordinary `mosquitto.conf` starts unmodified — start here
+
+Status: started 14 December 2026. Base `dev/lot16`.
+
+An ordinary `mosquitto.conf` starts unmodified and Mosquitto's own clients
+work against it: several listeners, TLS without client certificate, plain
+TCP off loopback, `password_file`, `acl_file`, an empty ClientID, Will QoS
+0/1/2, reload on SIGHUP and the common directives. A behaviour that differs
+from Mosquitto 2.1.4 is kept only when conformity or a named higher standard
+requires it; each such difference is listed with that requirement in the
+report of the lot.
+
+The lot's contract additions are declared at once by record
+[0079](../decisions/0079-lot17-contract-additions.md); the slices below give
+them their semantics. Acceptance runs Mosquitto's clients against three
+configurations (`tests/system/l17/`) with `tests/system/l17_acceptance.sh`,
+which lists every check whose slice is not integrated yet as skipped.
+
+## Seams (slice S0)
+
+The declarations each slice fills, with today's behaviour kept until then.
+
+- Listeners: `security::SecurityMode` (`Open`, `Credential`, `PinnedMtls`),
+  `ListenerId`, `ListenerRuntime` (its TLS configuration and lowest TLS
+  version), `Runtime::accept(listener, stream)`; the TLS task takes an
+  optional pinned policy (no principal without a client certificate) and
+  the listener's lowest version.
+- CONNECT: `Runtime::admit_connect` (`Ready` or `Pending`), the verdict
+  drain `Runtime::drain_auth_results` in every turn, then the hooks
+  `connect_identify`, `connect_authorize` (the pinned-certificate checks),
+  `connect_settings`, `connack_size`, in that order; `security::PeerAuth`;
+  `codec::ConnectProfile`; the CONNACK properties `codec::connack_properties`
+  of `codec::ConnackInfo`.
+- Configuration: the directive families of `config.rs`
+  (`directive_listener`, `_auth`, `_acl`, `_clientid`, `_limits`, `_ops`,
+  `_storage`, `_native`), the resolution steps (`resolve_listeners`,
+  `_security`, `_storage`, `_limits`), `ListenerAcc`, `ParsedListener`.
+- Start-up: `prepare_process` (before anything is opened),
+  `install_signals`, `reconcile_at_startup` (after recovery and receipt
+  registration, before the shards and the bind), `bind_listeners`.
+- Access policy: `AccessCheck` and `AllowAll` (contract), the coordinator's
+  `Runtime::swap_access`, the writer's `swap_access` inside
+  `Request::PolicyReconcile` (ordinary lane) answered by
+  `Response::PolicyReconcileDone`; `DurableStore::set_access_policy` and
+  `DurableStore::purge_unreadable`.
+- Core: `owner`, `queued_messages`, `queued_bytes` on the core session;
+  `fully_covered` on a route.
+
+## Slices
+
+| Slice | Subject | Record |
+| - | - | - |
+| S0 | The seams above and the contract declarations | [0079](../decisions/0079-lot17-contract-additions.md) |
+| A | Schema 16/17, Will QoS 0/1/2, session ownership, retained producer owner, revocation in the store | 0080 (reserved) |
+| B | `acl_file`: the rules, the read check at receiver selection, the retained replay filter | 0081 (reserved) |
+| C | Passwords and the hashing pool; the reload event at SIGHUP and at start-up | 0082 (reserved) |
+| D | Listeners, TLS without client certificate, the privilege drop, an empty ClientID | 0083 (reserved) |
+| E | The common directives, the log sinks, the per-session queue bound | 0084 (reserved) |
+
+### S0
+
+The declarations only: nothing an operator or a client sees changes.
+
+- `codec::client_connect` is not split into separate functions, in this lot
+  or later: its header is part of the conformance evidence of about forty
+  statements (the digests of the mutant sites it holds). `ConnectProfile`
+  stays declared; a slice adds its part as a call to a new helper from
+  inside the body, outside the mutant sites.
+- Left to the slices: the configuration-level TLS test at the start of
+  `runtime::start::run` (`config.tls.is_some()`, before any listener mode
+  exists) goes with `resolve_listeners` (D); `Peer.listener`, with the
+  accept lane carrying `(ListenerId, TcpStream)` (D); where a connection
+  keeps its `PeerAuth` (C).
+- The product-event schema will change again: D's TLS records
+  (`tls_profile`) and E's readiness fields (`ready`). Each of D and E lands
+  its schema change in one commit, so that the digest ledger of
+  `contracts/README.md` gets one row per change.
+
+### A
+
+One schema change for the lot: SQLite schema 14 becomes 16 and the
+pinned-certificate schema 15 becomes 17, with the columns `wills.qos`,
+`wills.owner`, `sessions.owner` and `retained.producer_owner`, and no column
+for the per-session count (rebuilt at recovery). Every earlier database is
+refused.
+
+### B
+
+### C
+
+### D
+
+### E

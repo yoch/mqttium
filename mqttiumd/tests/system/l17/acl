@@ -1,0 +1,5 @@
+user ha
+topic readwrite home/#
+user sensor
+topic write home/+/temp
+pattern readwrite devices/%u/#

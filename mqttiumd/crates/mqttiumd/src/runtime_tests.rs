@@ -223,7 +223,9 @@ fn with_runtime_at(
         progress: 0,
         wake: writer.wake.clone(),
         limits: Limits::BOUNDED,
+        listeners: crate::security::ListenerRuntime::single(None),
         security: None,
+        access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
         message_expiry_request: None,
         message_expiry_retry: false,
         message_expiry_retry_attempts: 0,
@@ -8028,7 +8030,10 @@ fn real_accept_reserves_both_future_close_facts_behind_a_held_lifecycle() {
         for _ in 0..CONNECTIONS {
             let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (stream, _) = listener.accept().unwrap();
-            if runtime.accept(stream).unwrap() {
+            if runtime
+                .accept(crate::security::ListenerId(0), stream)
+                .unwrap()
+            {
                 accepted += 1;
                 clients.push(client);
             }
@@ -9288,6 +9293,7 @@ fn will_connect(name: &[u8], expiry: SessionExpiry) -> codec::Connect {
     connect.expiry = expiry;
     connect.will = Some(mqttiumd_contract::will::WillSpec {
         retain: false,
+        qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
         topic: SharedBytes::copy_from(b"atelier/sensor/status", 1024).unwrap(),
         payload: SharedBytes::copy_from(b"offline-private", 32768).unwrap(),
     });
@@ -10272,7 +10278,8 @@ fn tls_test_peer(
     let io = net::spawn_tls(
         server,
         security.tls,
-        security.policy,
+        Some(security.policy),
+        rustls::ProtocolVersion::TLSv1_3,
         runtime.clock.clone(),
         runtime.wake.clone(),
         Some((runtime.ready_peers.clone(), generation.get())),
@@ -11121,7 +11128,9 @@ fn direct_runtime<'a>(
         progress: 0,
         wake: crate::wake::Wake::new(),
         limits,
+        listeners: crate::security::ListenerRuntime::single(None),
         security: None,
+        access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
         message_expiry_request: None,
         message_expiry_retry: false,
         message_expiry_retry_attempts: 0,

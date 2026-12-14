@@ -3946,7 +3946,8 @@ fn spawn_plain_on_pool(
 pub(crate) fn spawn_tls(
     stream: TcpStream,
     config: Arc<rustls::ServerConfig>,
-    policy: Arc<Policy>,
+    policy: Option<Arc<Policy>>,
+    min_version: rustls::ProtocolVersion,
     clock: Arc<dyn SessionClock>,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
@@ -3959,6 +3960,7 @@ pub(crate) fn spawn_tls(
         state,
         clock,
         policy,
+        min_version,
         stalled: None,
         machine: tls::Machine::new(),
         #[cfg(feature = "test-hooks")]

@@ -2103,7 +2103,11 @@ impl DurableStore for MemoryStore {
                     for &(delivery, target) in deliveries.as_slice() {
                         result
                             .removed
-                            .try_push(ExpiredDelivery { delivery, target })
+                            .try_push(ExpiredDelivery {
+                                delivery,
+                                target,
+                                payload_len: 0,
+                            })
                             .map_err(|_| ReadError::LimitExceeded)?;
                         staged
                             .end_obligation(delivery)

@@ -318,6 +318,13 @@ struct Session {
     /// `AckPending` (`Owner::index_closing`), and moved to or from that
     /// index when the binding changes.
     acks: SmallIndexSet,
+    /// The user the session belongs to; None is the shared anonymous
+    /// principal. Compared before a takeover of the session.
+    owner: Option<SharedBytes>,
+    /// The session's durable QoS 1/2 obligations, committed and reserved
+    /// (the per-session queue bound): messages, and their payload bytes.
+    queued_messages: u32,
+    queued_bytes: u64,
 }
 
 /// Where an exchange is listed for the close that ends it
@@ -343,6 +350,9 @@ struct Route {
     target_revision: Revision,
     max_qos: Qos,
     options: crate::contract::pubsub::SubscriptionOptions,
+    /// The target may read every topic the filter matches: no read check
+    /// per message (true under a policy that allows everything).
+    fully_covered: bool,
 }
 
 /// The effects whose results the owner applies to one operation (ADR 0001,
@@ -3355,6 +3365,7 @@ impl Owner {
         }
         match input {
             Input::OpenSessionWillAt {
+                owner: _,
                 connection,
                 client_id,
                 clean_start,
@@ -3606,6 +3617,9 @@ impl Owner {
         }
         Ok(Change::Establish {
             session: alloc::boxed::Box::new(Session {
+                owner: None,
+                queued_messages: 0,
+                queued_bytes: 0,
                 id: session,
                 client_id: client_id.clone(),
                 revision,
@@ -6226,6 +6240,7 @@ impl Owner {
                 options,
             } => {
                 let route = Route {
+                    fully_covered: true,
                     topic: topic.clone(),
                     target: *target,
                     target_revision: *target_revision,
@@ -6243,6 +6258,9 @@ impl Owner {
                 detached,
             } => {
                 let session = Session {
+                    owner: None,
+                    queued_messages: 0,
+                    queued_bytes: 0,
                     id: *session,
                     client_id: client_id.clone(),
                     revision: *revision,

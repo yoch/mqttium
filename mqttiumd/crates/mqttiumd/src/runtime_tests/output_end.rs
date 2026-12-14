@@ -57,6 +57,7 @@ fn ended_output(
             keep_alive: 0,
             will: Some(mqttiumd_contract::will::WillSpec {
                 retain: false,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: SharedBytes::copy_from(WILL_TOPIC, 1024).unwrap(),
                 payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
             }),

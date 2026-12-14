@@ -11,6 +11,8 @@ use crate::ids::{OperationId, Revision, SessionId};
 use crate::packet::SharedBytes;
 
 pub const MAX_SESSION_CLIENT_BYTES: usize = 1024;
+/// Bound of the user name that owns a session (`OpenWillAt.owner`).
+pub const MAX_SESSION_OWNER_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SessionExpiry {
@@ -92,11 +94,17 @@ pub enum SessionEndReason {
     TransportLost,
     Replaced,
     Startup,
+    /// The session's user lost its access at a policy reload: the session
+    /// ends whatever its expiry, and its Will is not published.
+    PolicyRevoked,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SessionAction {
     /// Will-aware Open, new kind8/action5. None explicitly replaces an old Will.
+    /// `owner` is the user name the session belongs to; None is the one
+    /// shared anonymous principal. Action5/7 carry no owner and at most a
+    /// QoS 1 Will; action8 carries the rest.
     OpenWillAt {
         client_id: SharedBytes,
         expected: Option<SessionGuard>,
@@ -104,6 +112,7 @@ pub enum SessionAction {
         expiry: SessionExpiry,
         now: u64,
         will: Option<crate::will::WillSpec>,
+        owner: Option<SharedBytes>,
     },
     /// Cancel or publish this exact attachment's Will, then apply retention.
     /// The captured closure observation never moves on retry/Resolve.
@@ -203,6 +212,15 @@ impl SessionLifecycle {
         {
             will.check()?;
         }
+        if let SessionAction::OpenWillAt {
+            owner: Some(owner), ..
+        } = &self.action
+            && (owner.len() > MAX_SESSION_OWNER_BYTES
+                || owner.as_slice().contains(&0)
+                || core::str::from_utf8(owner.as_slice()).is_err())
+        {
+            return Err(RecipeError::InvalidField("session_owner"));
+        }
         match &self.action {
             SessionAction::Open {
                 expiry: SessionExpiry::After(_),
@@ -254,8 +272,15 @@ impl SessionLifecycle {
                 expiry,
                 now,
                 will,
+                owner,
             } => {
-                out.push(if will.as_ref().is_some_and(|spec| spec.retain) {
+                let extended = owner.is_some()
+                    || will
+                        .as_ref()
+                        .is_some_and(|spec| spec.qos != crate::packet::Qos::AtLeastOnce);
+                out.push(if extended {
+                    8
+                } else if will.as_ref().is_some_and(|spec| spec.retain) {
                     7
                 } else {
                     5
@@ -269,8 +294,19 @@ impl SessionLifecycle {
                 out.extend_from_slice(&(client_id.len() as u16).to_be_bytes());
                 out.extend_from_slice(client_id.as_slice());
                 out.extend_from_slice(&now.to_be_bytes());
+                if extended {
+                    out.push(u8::from(owner.is_some()));
+                    if let Some(owner) = owner {
+                        out.extend_from_slice(&(owner.len() as u16).to_be_bytes());
+                        out.extend_from_slice(owner.as_slice());
+                    }
+                }
                 out.push(u8::from(will.is_some()));
                 if let Some(spec) = will {
+                    if extended {
+                        out.push(u8::from(spec.retain));
+                        out.push(spec.qos.to_wire());
+                    }
                     spec.encode(out);
                 }
             }
@@ -356,6 +392,7 @@ impl SessionLifecycle {
                     SessionEndReason::TransportLost => 1,
                     SessionEndReason::Replaced => 2,
                     SessionEndReason::Startup => 3,
+                    SessionEndReason::PolicyRevoked => 4,
                 });
             }
         }
@@ -364,7 +401,7 @@ impl SessionLifecycle {
     pub(crate) fn decode(bytes: &mut &[u8]) -> Result<Self, RecipeError> {
         let operation = read_operation(bytes)?;
         let action = match read_byte(bytes)? {
-            tag @ (5 | 7) => {
+            tag @ (5 | 7 | 8) => {
                 let clean_start = read_bool(bytes)?;
                 let expiry = read_expiry(bytes)?;
                 let expected = if read_bool(bytes)? {
@@ -380,16 +417,48 @@ impl SessionLifecycle {
                 let client_id = SharedBytes::copy_from(take(bytes, n)?, MAX_SESSION_CLIENT_BYTES)
                     .map_err(|_| RecipeError::AllocationFailed)?;
                 let now = read_u64(bytes)?;
+                let owner = if tag == 8 && read_bool(bytes)? {
+                    let raw = take(bytes, 2)?;
+                    let n = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+                    if n > MAX_SESSION_OWNER_BYTES {
+                        return Err(RecipeError::InvalidField("session_owner"));
+                    }
+                    Some(
+                        SharedBytes::copy_from(take(bytes, n)?, MAX_SESSION_OWNER_BYTES)
+                            .map_err(|_| RecipeError::AllocationFailed)?,
+                    )
+                } else {
+                    None
+                };
                 let will = if read_bool(bytes)? {
+                    let (retain, qos) = if tag == 8 {
+                        let retain = read_bool(bytes)?;
+                        let qos = crate::packet::Qos::from_wire(read_byte(bytes)?)
+                            .ok_or(RecipeError::InvalidField("will_qos"))?;
+                        (retain, qos)
+                    } else {
+                        (tag == 7, crate::packet::Qos::AtLeastOnce)
+                    };
                     let mut reader = crate::command::Reader { bytes };
-                    let value = crate::will::WillSpec::decode(&mut reader, tag == 7)?;
+                    let mut value = crate::will::WillSpec::decode(&mut reader, retain)?;
                     *bytes = reader.bytes;
+                    value.qos = qos;
                     Some(value)
                 } else if tag == 7 {
                     return Err(RecipeError::InvalidField("retained_will_required"));
                 } else {
                     None
                 };
+                // Action8 is the only form of an owner or of a Will at
+                // another QoS than 1, and never an alias of action5/7.
+                if tag == 8
+                    && owner.is_none()
+                    && will
+                        .as_ref()
+                        .is_none_or(|spec| spec.qos == crate::packet::Qos::AtLeastOnce)
+                {
+                    return Err(RecipeError::InvalidField("noncanonical_open_will"));
+                }
                 SessionAction::OpenWillAt {
                     client_id,
                     expected,
@@ -397,6 +466,7 @@ impl SessionLifecycle {
                     expiry,
                     now,
                     will,
+                    owner,
                 }
             }
             6 => SessionAction::EndWill {
@@ -438,6 +508,7 @@ impl SessionLifecycle {
                     1 => SessionEndReason::TransportLost,
                     2 => SessionEndReason::Replaced,
                     3 => SessionEndReason::Startup,
+                    4 => SessionEndReason::PolicyRevoked,
                     _ => return Err(RecipeError::InvalidField("session_end_reason")),
                 };
                 SessionAction::Close { guard, reason }
@@ -650,6 +721,7 @@ mod tests {
             SessionEndReason::TransportLost,
             SessionEndReason::Replaced,
             SessionEndReason::Startup,
+            SessionEndReason::PolicyRevoked,
         ] {
             roundtrip(SessionAction::Close {
                 guard: SessionGuard {
@@ -659,6 +731,91 @@ mod tests {
                 reason,
             });
         }
+    }
+
+    fn will(retain: bool, qos: crate::packet::Qos) -> crate::will::WillSpec {
+        crate::will::WillSpec {
+            retain,
+            qos,
+            topic: SharedBytes::copy_from(b"will/topic", 1024).unwrap(),
+            payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+        }
+    }
+
+    fn open_will(will: Option<crate::will::WillSpec>, owner: Option<SharedBytes>) -> SessionAction {
+        SessionAction::OpenWillAt {
+            client_id: SharedBytes::copy_from(b"client", 1024).unwrap(),
+            expected: Some(SessionGuard {
+                session: SessionId::new(3),
+                opened_by: Some(operation(7)),
+            }),
+            clean_start: false,
+            expiry: SessionExpiry::After(60),
+            now: 1_234,
+            will,
+            owner,
+        }
+    }
+
+    #[test]
+    fn open_will_at_round_trips_its_owner_and_every_will_qos() {
+        use crate::packet::Qos;
+        let alice = || Some(SharedBytes::copy_from(b"alice", 1024).unwrap());
+        let empty = || Some(SharedBytes::copy_from(b"", 1024).unwrap());
+        for owner in [None, alice(), empty()] {
+            roundtrip(open_will(None, owner.clone()));
+            for retain in [false, true] {
+                for qos in [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce] {
+                    roundtrip(open_will(Some(will(retain, qos)), owner.clone()));
+                }
+            }
+        }
+        // No owner and a QoS 1 Will keep the bytes of action5/7.
+        assert_eq!(roundtrip(open_will(None, None))[39], 5);
+        assert_eq!(
+            roundtrip(open_will(Some(will(true, Qos::AtLeastOnce)), None))[39],
+            7
+        );
+        assert_eq!(roundtrip(open_will(None, alice()))[39], 8);
+        assert_eq!(
+            roundtrip(open_will(Some(will(false, Qos::ExactlyOnce)), None))[39],
+            8
+        );
+    }
+
+    #[test]
+    fn open_will_at_action8_has_no_alias_of_action5_or_7() {
+        use crate::packet::Qos;
+        let owned = roundtrip(open_will(
+            Some(will(false, Qos::AtLeastOnce)),
+            Some(SharedBytes::copy_from(b"a", 1024).unwrap()),
+        ));
+        // Drop the owner (presence 1, length 2, one byte) and clear the bit.
+        let at = owned.len() - (1 + 1 + 1 + 2 + 10 + 4 + 4) - (2 + 1) - 1;
+        assert_eq!(owned[at], 1);
+        let mut alias = owned[..at].to_vec();
+        alias.push(0);
+        alias.extend_from_slice(&owned[at + 4..]);
+        assert_eq!(
+            Recipe::decode_canonical(&alias, 16, 1024),
+            Err(RecipeError::InvalidField("noncanonical_open_will"))
+        );
+        let mut wrong_qos = owned.clone();
+        let qos_at = owned.len() - (2 + 10 + 4 + 4) - 1;
+        assert_eq!(wrong_qos[qos_at], 1);
+        wrong_qos[qos_at] = 3;
+        assert_eq!(
+            Recipe::decode_canonical(&wrong_qos, 16, 1024),
+            Err(RecipeError::InvalidField("will_qos"))
+        );
+        let bad_owner = Recipe::SessionLifecycle(SessionLifecycle {
+            operation: operation(8),
+            action: open_will(None, Some(SharedBytes::copy_from(b"a\0", 1024).unwrap())),
+        });
+        assert!(matches!(
+            bad_owner.encode_canonical(&mut Vec::new()),
+            Err(RecipeError::InvalidField("session_owner"))
+        ));
     }
 
     #[test]

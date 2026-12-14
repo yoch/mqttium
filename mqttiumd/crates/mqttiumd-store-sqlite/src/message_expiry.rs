@@ -393,7 +393,11 @@ pub(super) fn sweep(
                         let target = SessionId::from_be_slice(reader::borrow_blob(row, 1, 8)?)
                             .map_err(|_| Fault::Corrupt)?;
                         deliveries
-                            .try_push(ExpiredDelivery { delivery, target })
+                            .try_push(ExpiredDelivery {
+                                delivery,
+                                target,
+                                payload_len: 0,
+                            })
                             .map_err(|_| ReadError::LimitExceeded)?;
                     }
                 }

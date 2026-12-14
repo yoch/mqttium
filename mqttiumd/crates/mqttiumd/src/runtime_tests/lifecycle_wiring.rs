@@ -390,6 +390,7 @@ fn an_open_blocked_again_leaves_the_set_before_its_incumbent_is_closed() {
         let (successor, _successor_socket) = peer(runtime);
         runtime
             .queue(Input::OpenSessionWillAt {
+                owner: None,
                 now: runtime.session_now().unwrap(),
                 connection: successor,
                 client_id: SharedBytes::copy_from(b"blocked", 23).unwrap(),

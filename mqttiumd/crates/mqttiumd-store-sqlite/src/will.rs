@@ -104,6 +104,7 @@ fn build(
         client_id: copy(3, mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES)?,
         spec: WillSpec {
             retain,
+            qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
             topic: copy(4, MAX_WILL_TOPIC_BYTES)?,
             payload: copy(5, MAX_WILL_PAYLOAD_BYTES)?,
         },
@@ -291,6 +292,7 @@ pub(super) fn open(
     command: &SessionLifecycle,
 ) -> Guard<CommitFacts> {
     let SessionAction::OpenWillAt {
+        owner: _,
         client_id,
         expected,
         clean_start,

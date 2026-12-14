@@ -145,6 +145,7 @@ fn product(routes: u32) -> Owner {
     for n in 0..routes {
         owner
             .push_route(Route {
+                fully_covered: true,
                 topic: named("w/+/", n),
                 target: SessionId::new(2),
                 target_revision: Revision::new(1),
@@ -403,6 +404,7 @@ fn session_work_and_expiry_inputs_are_charged_the_reviewed_figures() {
     let expired = |count: u32| {
         let removed: Vec<ExpiredDelivery> = (0..count)
             .map(|n| ExpiredDelivery {
+                payload_len: 0,
                 delivery: delivery_id(n),
                 target: SessionId::new(2),
             })

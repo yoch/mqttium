@@ -534,6 +534,7 @@ fn first_open<S>(world: &World<S>, sequence: u64, client: &[u8], will: bool) -> 
     command(Recipe::SessionLifecycle(SessionLifecycle {
         operation: operation_id(world.epoch, sequence),
         action: SessionAction::OpenWillAt {
+            owner: None,
             client_id: bytes(client),
             expected: None,
             clean_start: true,
@@ -541,6 +542,7 @@ fn first_open<S>(world: &World<S>, sequence: u64, client: &[u8], will: bool) -> 
             now: 0,
             will: will.then(|| WillSpec {
                 retain: false,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: bytes(b"p1/will"),
                 payload: bytes(b"gone"),
             }),
@@ -594,6 +596,7 @@ fn opens_after_a_member_that_installs_a_will_commit_in_the_same_group() {
         command(Recipe::SessionLifecycle(SessionLifecycle {
             operation: operation_id(world.epoch, sequence),
             action: SessionAction::OpenWillAt {
+                owner: None,
                 client_id: SharedBytes::copy_from(client, 1024).expect("fits"),
                 expected: Some(SessionGuard {
                     session: opened(first),
@@ -842,6 +845,7 @@ fn open_with<S>(
     command(Recipe::SessionLifecycle(SessionLifecycle {
         operation: operation_id(world.epoch, sequence),
         action: SessionAction::OpenWillAt {
+            owner: None,
             client_id: client.clone(),
             expected,
             clean_start: true,
@@ -849,6 +853,7 @@ fn open_with<S>(
             now: 0,
             will: will.then(|| WillSpec {
                 retain: false,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 topic: bytes(b"varied/will"),
                 payload: bytes(b"gone"),
             }),
