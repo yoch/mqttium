@@ -77,14 +77,33 @@ cargo build --locked -p mqttiumd
 python -m pip install -r tests/system/requirements.txt
 ```
 
-Three options size and observe the executable (records 0044, 0046 and
-0066):
+Four options size and observe the executable (records 0044, 0046, 0051
+and 0066):
 
 | Option | Values | Default |
 | - | - | - |
+| `--io-threads N` | 0 to 32. `0` is the single-owner mode: the coordinator thread also does the network I/O, with no reactor thread; it serves plain TCP with `--delivery-shards 0` only, and is refused at start-up with TLS or delivery shards. `N >= 1` runs `N` reactor threads beside the coordinator (the threaded mode). The configuration file sets the same with `mqttiumd_io_threads N`; the command line wins | Single-owner for a plain TCP listener without delivery shards; otherwise the threaded mode, with as many reactor threads as the CPUs available, within 2 to 4 |
 | `--delivery-shards K` | 0 to 16. With `K >= 1`, deliveries to subscribers are served by `K` more threads, each the owner of the sessions it is given. **Experimental**: the readiness line says so; of the protocol between the threads only the inline-claim lease has a model (`models/inline-lease`), and the open conditions are listed in `docs/reception/open-conditions.md` | 0: one owner, the runtime of record 0044 |
 | `--max-connections N` | 1 to 4,096, the number of durable sessions; another value is refused | 4,096; 16 in a build with `test-hooks`, the profile of the earlier receptions |
 | `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record | `ops`; `audit` in a build with `test-hooks` |
+
+**Serving modes.** When neither the command line nor the configuration
+file sets the I/O threads, a plain TCP listener without delivery shards is
+served in the single-owner mode, and a TLS listener or a run with delivery
+shards in the threaded mode. A setting always wins. At the rates measured
+for this choice (5,000 to 40,000 messages per second) the single-owner mode
+spends less CPU per delivered message and wakes fewer times per idle
+PINGREQ; the threaded mode keeps a higher peak throughput, mostly for bulk
+large payloads. Choose `--io-threads N` (`N >= 1`) for the highest peak
+throughput, or to keep the earlier default. The readiness line names the
+mode and why it was chosen, for example
+`io=single-owner experimental (default for plain TCP)`,
+`io=threaded (default with TLS)`, `io=threaded (default with delivery
+shards)` or `io=threaded (set)`; the `ready` event records the mode in
+`single_owner`. The single-owner mode is still marked **experimental**: its
+pass, its wait and the wake of its owner have no model
+(`models/reactor-wake/README.md`, "Not covered"), and its open conditions
+are listed in `docs/reception/open-conditions.md`.
 
 The distributed executable is built with
 `cargo build -p mqttiumd --profile dist --locked`.
