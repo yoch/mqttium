@@ -584,8 +584,9 @@ Spec == Init /\ [][Next]_vars
 (* --------------------------- progress --------------------------- *)
 
 \* One runtime pass: queued expiries first, up to ExpiryPerPass, each while
-\* the owner admits it (Runtime::pop_selected_input's static priority), then
-\* the waiting open of the last client.
+\* the owner admits it, then the waiting open of the last client. The
+\* runtime's selection is now the plan over its lifecycle queue: this order
+\* is kept as an adversarial one.
 RECURSIVE Offer(_, _, _, _)
 Offer(k, q, fl, op) ==
     IF k = 0 \/ q = {} THEN << q, fl, op >>

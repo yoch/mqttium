@@ -227,8 +227,9 @@ pub(in crate::runtime) struct LifecycleQueue {
     set_ended: bool,
     /// What the last decision that held read of the owner's view of each
     /// waiting operation it looked at (`needs_of`): a hold stands only
-    /// while each still reads the same (`held_reads_changed`).
-    held_reads: Vec<(Place, Needs)>,
+    /// while it still reads the same (`held_reads_changed`). A hold or
+    /// nothing judged at most one: the one it held on.
+    held_reads: Option<(Place, Needs)>,
     /// The waiting operations a plan inspected, the last one, and the
     /// most of any. Tests.
     #[cfg(test)]
@@ -248,6 +249,11 @@ impl LifecycleQueue {
     /// Whether a close waits unsettled.
     pub(in crate::runtime) fn has_unsettled(&self) -> bool {
         !self.unsettled.is_empty()
+    }
+
+    /// The set's end flag, taken by a disposal that hands it back.
+    pub(in crate::runtime) fn set_ended_again(&mut self, ended: bool) {
+        self.set_ended |= ended;
     }
 
     /// Whether the member just stepped was the last of its set (once).
@@ -657,8 +663,11 @@ impl LifecycleQueue {
 
     /// The member being stepped left without its step (its connection
     /// closed, or its takeover blocked again): it leaves the queue.
-    pub(in crate::runtime) fn member_disposed(&mut self) {
+    /// Whether it was the last of its set (the set's end flag is taken):
+    /// the set is then dispatched before anything else steps.
+    pub(in crate::runtime) fn member_disposed(&mut self) -> bool {
         self.member_applied();
+        std::mem::take(&mut self.set_ended)
     }
 
     fn depart(&mut self, place: Place, id: &Identity) {
@@ -904,7 +913,9 @@ impl LifecycleQueue {
         limits: Limits,
     ) -> Decided {
         let mut walked = 0usize;
-        let mut reads: Vec<(Place, Needs)> = Vec::new();
+        // The last operation judged: on a hold, the one it held on; a
+        // hold or nothing judges no other without admitting it.
+        let mut reads: Option<(Place, Needs)> = None;
         if !self.has_candidates() {
             return Decided::new(Decision::Nothing, walked, reads);
         }
@@ -991,7 +1002,7 @@ impl LifecycleQueue {
                         continue;
                     }
                     let needs = needs_of(owner, &w.input, now);
-                    reads.push((place, needs));
+                    reads = Some((place, needs));
                     // One that needs an empty lifecycle joins only an empty
                     // one: otherwise the set ends, or holds when empty.
                     if Self::needs_empty(needs, &sim, fenced.len(), ext, limits) && !sim.is_empty()
@@ -1043,7 +1054,10 @@ impl LifecycleQueue {
             self.walked = (walked, self.walked.1.max(walked));
         }
         let _ = walked;
-        self.held_reads = reads;
+        self.held_reads = match decision {
+            Decision::Admit(_) => None,
+            Decision::Hold | Decision::Nothing => reads,
+        };
         match decision {
             Decision::Admit(members) => {
                 self.held = None;
@@ -1390,11 +1404,11 @@ pub(in crate::runtime) type Members<'a> = Vec<(Place, &'a Waiting)>;
 pub(in crate::runtime) struct Decided {
     pub(in crate::runtime) decision: Decision,
     pub(in crate::runtime) walked: usize,
-    reads: Vec<(Place, Needs)>,
+    reads: Option<(Place, Needs)>,
 }
 
 impl Decided {
-    fn new(decision: Decision, walked: usize, reads: Vec<(Place, Needs)>) -> Self {
+    fn new(decision: Decision, walked: usize, reads: Option<(Place, Needs)>) -> Self {
         Self {
             decision,
             walked,

@@ -1331,6 +1331,10 @@ impl Owner {
         else {
             return Ok(None);
         };
+        // The product opens every session Will-managed (its CONNECTs open
+        // with their Will disposition): this branch plans no end for them.
+        // The runtime's test-build check on admissions outside its plan is
+        // the guard.
         if session.will_managed
             || session.expiry != SessionExpiry::OnDisconnect
             || self.end_fenced(session.id)
