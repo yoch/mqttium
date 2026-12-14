@@ -28,13 +28,33 @@ fn eligible_within(runtime: &mut Runtime<'_>, session: SessionId, within: Durati
     }
 }
 
+/// A connected client without a Keep Alive. A publication whose answer is
+/// unknown waits for its resolution, ten seconds of real time
+/// (`resolution_delay`), which leaves the two clients silent for longer
+/// than a loaded machine keeps within the 15 s of a Keep Alive of 10 s.
+fn quiet(runtime: &mut Runtime<'_>, client_id: &[u8]) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut client) = peer(runtime);
+    runtime
+        .connect(
+            generation,
+            codec::Connect {
+                keep_alive: 0,
+                ..connect_packet(client_id)
+            },
+        )
+        .unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut client).0, 0x20);
+    (generation, client)
+}
+
 /// A subscriber of `t` at QoS 1, whose lease the coordinator may reserve
 /// from, and a publisher.
 fn subscribed_pair(
     runtime: &mut Runtime<'_>,
 ) -> (SessionId, TcpStream, ConnectionGeneration, TcpStream) {
-    let (subscriber, mut subscribed) = connected(runtime, b"lease-subscriber");
-    let (publisher, publishing) = connected(runtime, b"lease-publisher");
+    let (subscriber, mut subscribed) = quiet(runtime, b"lease-subscriber");
+    let (publisher, publishing) = quiet(runtime, b"lease-publisher");
     runtime
         .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
         .unwrap();
@@ -92,6 +112,16 @@ fn read_acknowledging(
 #[cfg(feature = "test-hooks")]
 fn turn(runtime: &mut Runtime<'_>) {
     runtime.turn_at(Instant::now()).unwrap();
+}
+
+/// Whether the writer withheld an answer (`hold-admission-result`): the
+/// hold is read when the store answers, not when the command is sent.
+#[cfg(feature = "test-hooks")]
+fn withheld(directory: &Path) -> bool {
+    std::fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .any(|line| line.contains("\"store_result_held\""))
 }
 
 #[cfg(feature = "test-hooks")]
@@ -223,13 +253,28 @@ fn an_inline_claim_does_not_overtake_one_whose_outcome_is_unknown() {
         runtime
             .packet(publisher, 0x32, publication(8, b'B'))
             .unwrap();
-        let mut read = read_acknowledging(
+        // The hold is lifted only once the store's answer to A was
+        // withheld: a commit slower than the window would otherwise find
+        // the hold gone and answer A, and nothing would be unknown.
+        let deadline = Instant::now() + PATIENCE;
+        let mut read = Vec::new();
+        while !withheld(directory) && Instant::now() < deadline {
+            read.extend(read_acknowledging(
+                runtime,
+                &mut subscribed,
+                Duration::from_millis(10),
+                pump,
+                |later| read.len() + later.len() == 2,
+            ));
+        }
+        assert!(withheld(directory), "the answer to A was never withheld");
+        read.extend(read_acknowledging(
             runtime,
             &mut subscribed,
             Duration::from_millis(400),
             pump,
-            |read| read.len() == 2,
-        );
+            |later| read.len() + later.len() == 2,
+        ));
         std::fs::remove_file(&hold).unwrap();
         read.extend(read_acknowledging(
             runtime,
@@ -238,7 +283,12 @@ fn an_inline_claim_does_not_overtake_one_whose_outcome_is_unknown() {
             turn,
             |later| read.len() + later.len() == 2,
         ));
-        assert!(resolved(directory), "the admission was never resolved");
+        assert!(
+            resolved(directory),
+            "the admission was never resolved: {read:x?}; peers {:?}; last results and frames: {:?}",
+            runtime.peers.keys().collect::<Vec<_>>(),
+            last_results_and_frames(directory)
+        );
         assert_eq!(payloads(&read), b"AB", "the order of admission");
     });
 }
