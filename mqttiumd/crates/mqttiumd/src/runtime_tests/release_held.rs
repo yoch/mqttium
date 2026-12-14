@@ -749,7 +749,9 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
         }
         runtime.packet(releaser, 0xe0, Vec::new()).unwrap();
         until_gone(runtime, releaser, "the transport closed");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Waits for durable commits (the release, then the detach; the
+        // waiter's admission): the harness's patience, not a window.
+        let deadline = Instant::now() + PATIENCE;
         while !detached(directory, session) && Instant::now() < deadline {
             round(runtime, Instant::now());
             thread::sleep(Duration::from_millis(1));
@@ -763,13 +765,19 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
             "{label}: detached with the exchange at AwaitPubrel"
         );
         if let Some((generation, mut client)) = waiter {
-            let frames = serve_frames(
-                runtime,
-                &mut [&mut client],
-                Duration::from_secs(5),
-                |frames| has(&frames[0], 0x50, 8),
+            let frames = serve_frames(runtime, &mut [&mut client], PATIENCE, |frames| {
+                has(&frames[0], 0x50, 8)
+            });
+            assert!(
+                has(&frames[0], 0x50, 8),
+                "{label}: {frames:?}; the waiter still connected: {}; closes: {:?}",
+                runtime.peers.contains_key(&generation),
+                std::fs::read_to_string(directory.join("events.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .filter(|line| line.contains("\"connection_closed\""))
+                    .collect::<Vec<_>>()
             );
-            assert!(has(&frames[0], 0x50, 8), "{label}: {frames:?}");
             assert!(runtime.peers.contains_key(&generation), "{label}");
         }
     });
