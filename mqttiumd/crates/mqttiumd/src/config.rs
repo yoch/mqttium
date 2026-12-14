@@ -114,6 +114,9 @@ pub struct ParsedConfig {
     pub tls: Option<TlsFiles>,
     pub io_threads: Option<usize>,
     pub delivery_shards: Option<usize>,
+    /// The listeners, in the order of the file, each with its effective
+    /// security scope.
+    pub listeners: Vec<ParsedListener>,
     pub reports: Vec<DirectiveReport>,
 }
 
@@ -123,6 +126,28 @@ pub struct ParsedConfig {
 pub struct ParsedListener {
     pub listen: SocketAddr,
     pub tls: Option<TlsFiles>,
+    /// The security settings in force on this listener: its own with
+    /// `per_listener_settings true`, the broker's otherwise.
+    pub security: SecurityScope,
+}
+
+/// The security settings of one scope: the whole broker
+/// (`per_listener_settings false`, the default) or one listener
+/// (`per_listener_settings true`), as Mosquitto scopes them. `None` is a
+/// setting the file does not give; its default is applied where it is
+/// used. Each directive family fills only its own fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SecurityScope {
+    /// `allow_anonymous`.
+    pub allow_anonymous: Option<bool>,
+    /// `password_file`.
+    pub password_file: Option<PathBuf>,
+    /// `acl_file`.
+    pub acl_file: Option<PathBuf>,
+    /// `allow_zero_length_clientid` (default true).
+    pub allow_zero_length_clientid: Option<bool>,
+    /// `auto_id_prefix` (default `auto-`).
+    pub auto_id_prefix: Option<String>,
 }
 
 impl ParsedConfig {
@@ -195,13 +220,24 @@ struct ListenerAcc {
     cafile: Option<PathBuf>,
     require_certificate: Option<bool>,
     identities: Option<PathBuf>,
+    /// This listener's security settings, in force with
+    /// `per_listener_settings true`.
+    security: SecurityScope,
 }
 
 #[derive(Default)]
 struct Accumulator {
     /// The listeners, in the order of the file: one today.
     listeners: Vec<ListenerAcc>,
-    allow_anonymous: Option<bool>,
+    /// `per_listener_settings`: the security settings belong to the
+    /// listener they follow, not to the broker.
+    per_listener_settings: bool,
+    /// Whether a security setting was read: `per_listener_settings` must
+    /// precede them, or their scope would change after they were read.
+    security_set: bool,
+    /// The broker's security settings, in force with
+    /// `per_listener_settings false`.
+    security: SecurityScope,
     max_connections: Option<usize>,
     persistence: Option<bool>,
     persistence_location: Option<PathBuf>,
@@ -230,6 +266,26 @@ impl Accumulator {
         }
         let last = self.listeners.len() - 1;
         &mut self.listeners[last]
+    }
+
+    /// The security scope the directives read now apply to: the current
+    /// listener's with `per_listener_settings true`, the broker's
+    /// otherwise.
+    fn scope(&mut self) -> &mut SecurityScope {
+        self.security_set = true;
+        if self.per_listener_settings {
+            &mut self.listener().security
+        } else {
+            &mut self.security
+        }
+    }
+
+    /// The security settings in force on the listener `index`.
+    fn effective_scope(&self, index: usize) -> &SecurityScope {
+        match self.listeners.get(index) {
+            Some(listener) if self.per_listener_settings => &listener.security,
+            _ => &self.security,
+        }
     }
 
     fn record(
@@ -506,6 +562,36 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     } = *line;
     let _ = (path, base_dir, line_no, rest);
     match directive {
+        "per_listener_settings" => match parse_bool(rest) {
+            Some(_) if acc.security_set => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "per_listener_settings must precede every security setting (allow_anonymous, password_file, acl_file, allow_zero_length_clientid, auto_id_prefix)",
+            ),
+            Some(value) => {
+                acc.per_listener_settings = value;
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    if value {
+                        "security settings apply to the listener they follow"
+                    } else {
+                        "security settings apply to every listener"
+                    },
+                );
+            }
+            None => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "per_listener_settings expects `true` or `false`",
+            ),
+        },
         "listener" => {
             if acc.listener().listener_set {
                 acc.record(
@@ -788,7 +874,7 @@ fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     match directive {
         "allow_anonymous" => match parse_bool(rest) {
             Some(v) => {
-                acc.allow_anonymous = Some(v);
+                acc.scope().allow_anonymous = Some(v);
                 acc.record(
                     path,
                     line_no,
@@ -1382,7 +1468,7 @@ fn resolve_security(acc: &mut Accumulator, listen: SocketAddr) -> Option<TlsFile
         || acc.listener().legacy_bind.is_some();
 
     if any_tls {
-        if acc.allow_anonymous == Some(true) {
+        if acc.effective_scope(0).allow_anonymous == Some(true) {
             acc.errors.push(
                 "SEC-005: `allow_anonymous true` cannot be combined with TLS / mTLS".to_owned(),
             );
@@ -1413,12 +1499,12 @@ fn resolve_security(acc: &mut Accumulator, listen: SocketAddr) -> Option<TlsFile
             }
         }
     } else {
-        if acc.allow_anonymous == Some(false) {
+        if acc.effective_scope(0).allow_anonymous == Some(false) {
             acc.errors.push(
                 "CFG-002: `allow_anonymous false` requires TLS 1.3 mTLS (`certfile`, `keyfile`, `cafile`, `require_certificate true`, `mqttiumd_identities`)"
                     .to_owned(),
             );
-        } else if explicit_listener && acc.allow_anonymous.is_none() {
+        } else if explicit_listener && acc.effective_scope(0).allow_anonymous.is_none() {
             acc.errors.push(
                 "SEC-005/CFG-002: explicit listener defaults to `allow_anonymous false`; set explicit `allow_anonymous true` on loopback or configure TLS 1.3 mTLS (`certfile`, `keyfile`, `cafile`, `require_certificate true`, `mqttiumd_identities`)"
                     .to_owned(),
@@ -1562,6 +1648,11 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
         } else {
             Level::Ops
         };
+        let listeners = vec![ParsedListener {
+            listen,
+            tls: tls.clone(),
+            security: acc.effective_scope(0).clone(),
+        }];
         Some(ParsedConfig {
             db,
             require_existing_db: acc.require_existing_db,
@@ -1573,6 +1664,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
             tls,
             io_threads: acc.io_threads,
             delivery_shards: acc.delivery_shards,
+            listeners,
             reports: acc.reports,
         })
     } else {
