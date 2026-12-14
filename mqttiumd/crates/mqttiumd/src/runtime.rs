@@ -711,6 +711,20 @@ struct Peer {
 const BEHIND_PACKETS: usize = net::INPUT_SLOTS;
 const BEHIND_BYTES: usize = net::MAX_PACKET_BYTES;
 
+/// What `Runtime::take_up_decoded_prefix` did with a connection's decoded
+/// prefix.
+#[derive(Clone, Copy)]
+enum PrefixOutcome {
+    /// Nothing in it decides the close.
+    Nothing,
+    /// Its deciding packet was read by the ordinary path, which decided
+    /// the close (its refusal and flush, or the close itself).
+    Read,
+    /// Its decision is latched, the ordinary reading having decided
+    /// nothing.
+    Latched(PrefixDecision),
+}
+
 /// What the packets a transport decoded, read next in order without
 /// admitting any, decide (`Runtime::judge_prefix`).
 #[derive(Clone, Copy)]
@@ -758,6 +772,15 @@ impl ShadowWindow {
         }
         false
     }
+}
+
+/// The close codes of the sink and of a delivery shard that the broker
+/// decides for its own reason, not on a packet of the connection read
+/// before: a delivery or a frame of the broker over the client's maximum
+/// packet size, or one it cannot encode. What the connection's transport
+/// decoded before comes first (`Runtime::close_decided`).
+fn broker_own_close(code: &str) -> bool {
+    matches!(code, "outgoing_packet_limit" | "outgoing_encode_failed")
 }
 
 /// A DISCONNECT may not raise a Session Expiry Interval of zero set by the
@@ -2317,6 +2340,18 @@ impl Runtime<'_> {
         transport_ended: bool,
     ) -> Result<(), Failure> {
         self.progress = self.progress.wrapping_add(1);
+        // A close the broker decides for its own reason: what the transport
+        // decoded before comes first (its notice is written only then).
+        if !transport_ended && (broker_own_close(code) || code == "session_taken_over") {
+            match self.take_up_decoded_prefix(generation)? {
+                PrefixOutcome::Nothing => {}
+                PrefixOutcome::Read => return Ok(()),
+                PrefixOutcome::Latched(decision) => {
+                    self.drain_inputs()?;
+                    return self.close(generation, decision.code());
+                }
+            }
+        }
         let mut flushing = false;
         if let Some(reason) = disconnect_reason
             && let Some(peer) = self.peers.get_mut(&generation)
@@ -2397,7 +2432,7 @@ impl Runtime<'_> {
                 continue;
             }
             let Some(revision) = self.session_revisions.get(&connection.session).copied() else {
-                self.close(connection.generation, "shard_attach_without_revision")?;
+                self.close_decided(connection.generation, "shard_attach_without_revision")?;
                 continue;
             };
             let version = peer.version.unwrap_or_default();
@@ -2407,7 +2442,7 @@ impl Runtime<'_> {
             if let Some(shards) = self.shards.as_mut() {
                 let route = shards.route_for(connection);
                 if !peer.io.install_shard_route(route) {
-                    self.close(connection.generation, "shard_attached_twice")?;
+                    self.close_decided(connection.generation, "shard_attached_twice")?;
                     continue;
                 }
                 shards.attach_session(
@@ -5052,17 +5087,20 @@ impl Runtime<'_> {
     /// deciding packet is read by the ordinary path
     /// (`Runtime::read_deciding_packet`): its refusal is written while the
     /// output still writes (a half-close).
-    fn take_up_decoded_prefix(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
+    fn take_up_decoded_prefix(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<PrefixOutcome, Failure> {
         let Some(peer) = self.peers.get_mut(&generation) else {
-            return Ok(());
+            return Ok(PrefixOutcome::Nothing);
         };
         if peer.retire_code().is_some() || peer.cold.as_deref().is_some_and(|c| c.closing.is_some())
         {
-            return Ok(());
+            return Ok(PrefixOutcome::Nothing);
         }
         // Before its CONNECT is read a connection has no prefix to read.
         if peer.version.is_none() {
-            return Ok(());
+            return Ok(PrefixOutcome::Nothing);
         }
         let mut prefix: Vec<(u8, net::FrameBytes, net::FrameObservation)> = Vec::new();
         if let Some(cold) = peer.cold.as_deref() {
@@ -5087,22 +5125,45 @@ impl Runtime<'_> {
             }
         }
         if prefix.is_empty() {
-            return Ok(());
+            return Ok(PrefixOutcome::Nothing);
         }
         let decision = self.judge_prefix(
             generation,
             prefix.iter().map(|(first, body, _)| (*first, &body[..])),
         );
         let Some((at, decision)) = decision else {
-            return Ok(());
+            return Ok(PrefixOutcome::Nothing);
         };
         // Its ordinary reading, with its refusal while the output writes (a
         // half-close); its decision latched should that reading not decide.
         let packet = prefix.swap_remove(at);
-        if !self.read_deciding_packet(generation, packet, decision)? {
-            self.latch_prefix_decision(generation, decision)?;
+        if self.read_deciding_packet(generation, packet, decision)? {
+            return Ok(PrefixOutcome::Read);
         }
-        Ok(())
+        self.latch_prefix_decision(generation, decision)?;
+        Ok(PrefixOutcome::Latched(decision))
+    }
+
+    /// A close the broker decides for its own reason (a deadline, the
+    /// bound of what is kept behind a waiting publication, a take-over,
+    /// a delivery over the client's maximum packet size, the shutdown),
+    /// at an instant when packets of the connection may be decoded and
+    /// unread: what they decide comes first, in reception order
+    /// (`Runtime::take_up_decoded_prefix`); `code` decides only when
+    /// nothing in them does.
+    fn close_decided(
+        &mut self,
+        generation: ConnectionGeneration,
+        code: &'static str,
+    ) -> Result<(), Failure> {
+        match self.take_up_decoded_prefix(generation)? {
+            PrefixOutcome::Nothing => self.close(generation, code),
+            PrefixOutcome::Read => Ok(()),
+            PrefixOutcome::Latched(decision) => {
+                self.drain_inputs()?;
+                self.close(generation, decision.code())
+            }
+        }
     }
 
     /// The occurrences of `generation`'s receive window whose terminal
@@ -5762,7 +5823,7 @@ impl Runtime<'_> {
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
         for generation in generations {
-            self.close(generation, "shutdown")?;
+            self.close_decided(generation, "shutdown")?;
         }
         // Completion also needs the answer of a control-lane barrier sent
         // while everything else was complete and that stayed so: the writer
@@ -7865,6 +7926,10 @@ impl Runtime<'_> {
                 }
                 let closed = if code == "outgoing_queue_full" && ended.contains(&generation) {
                     self.close_at_transport_end(generation, code)
+                } else if code == "session_taken_over" {
+                    self.takeover_close(generation)
+                } else if broker_own_close(code) {
+                    self.close_decided(generation, code)
                 } else {
                     self.close(generation, code)
                 };
@@ -8702,6 +8767,10 @@ impl Runtime<'_> {
                 }
                 let closed = if code == "outgoing_queue_full" && ended.contains(&generation) {
                     self.close_at_transport_end(generation, code)
+                } else if code == "session_taken_over" {
+                    self.takeover_close(generation)
+                } else if broker_own_close(code) {
+                    self.close_decided(generation, code)
                 } else {
                     self.close(generation, code)
                 };
@@ -9735,7 +9804,32 @@ impl Runtime<'_> {
         }
         Ok(())
     }
+    /// The owner's close of a connection whose session is taken over
+    /// (`CloseReason::SessionTakenOver`): as `Runtime::start_takeover`
+    /// closes it, unless its close is decided already.
+    fn takeover_close(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
+        if self
+            .peers
+            .get(&generation)
+            .is_none_or(|peer| peer.closing().is_some() || peer.retire_code().is_some())
+        {
+            return Ok(());
+        }
+        self.start_takeover(generation)
+    }
+
     fn start_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
+        // What the old transport decoded before comes first: its client's
+        // DISCONNECT, or a protocol error, decides its close, and the
+        // take-over writes no notice then.
+        match self.take_up_decoded_prefix(old)? {
+            PrefixOutcome::Nothing => {}
+            PrefixOutcome::Read => return Ok(()),
+            PrefixOutcome::Latched(decision) => {
+                self.drain_inputs()?;
+                return self.close(old, decision.code());
+            }
+        }
         // The old transport closes before the new Will/Open can be accepted.
         if let Some(peer) = self.peers.get_mut(&old) {
             let legacy_close = peer.version == Some(codec::Version::V311);
@@ -11530,12 +11624,8 @@ impl Runtime<'_> {
                 .and_then(|peer| peer.receiving.as_ref())
                 .is_some_and(|window| window.all_wait_for_remote_pubrel())
         {
-            // A packet kept behind that ends the connection came first.
-            if let Some((at, decision)) = self.blocking_decision(generation) {
-                self.close_on_blocking_decision(generation, at, decision)?;
-            } else {
-                self.close(generation, "receive_lookahead_capacity")?;
-            }
+            // What is kept behind, then the held packet, came first.
+            self.close_decided(generation, "receive_lookahead_capacity")?;
             return Ok(None);
         }
         Ok(Some(backpressured || blocked_prefix))
@@ -11555,7 +11645,7 @@ impl Runtime<'_> {
             .get(&generation)
             .is_some_and(|peer| peer_deadlines::wire_progress_overdue(peer, now))
         {
-            self.close(generation, "wire_progress_deadline")?;
+            self.close_decided(generation, "wire_progress_deadline")?;
         }
         Ok(())
     }
@@ -11627,7 +11717,7 @@ impl Runtime<'_> {
             None
         };
         if let Some(code) = expired {
-            self.close(generation, code)?;
+            self.close_decided(generation, code)?;
         }
         Ok(())
     }
@@ -11970,7 +12060,7 @@ impl Runtime<'_> {
                 packet: deferred.packet,
             })?;
         } else if wire && crate::mono::since(since) > Duration::from_millis(500) {
-            self.close(generation, "wire_progress_deadline")?;
+            self.close_decided(generation, "wire_progress_deadline")?;
         }
         Ok(())
     }
