@@ -149,7 +149,10 @@ fn startup_reports_the_effective_collection_identifier_and_expiry_bounds() {
     assert_eq!(ready["qos0_output_reserve"], 32);
     assert_eq!(ready["output_slots"], 256);
     assert_eq!(ready["session_expiry_timer_slots"], 4096);
-    assert_eq!(ready["session_expiry_per_turn"], 4);
+    // Mirrors the private `SESSION_EXPIRY_PER_TURN` of
+    // `crates/mqttiumd/src/runtime.rs`, out of reach of this test crate:
+    // change both together.
+    assert_eq!(ready["session_expiry_per_turn"], 16);
     assert_eq!(details("message_expiry_clock")["batch"], 4);
     let policy = details("receipt_policy");
     assert_eq!(policy["receipt_collection_rows"], 512);
