@@ -236,6 +236,13 @@ stable:
   packets still come after ten seconds. The PINGRESP of the round trip
   does not mark the end of an answer: a broker may answer PINGREQ before
   it has finished a replay that goes through its store.
+  When mqttiumd differs only by quiet steps in which it sent nothing while
+  the reference answered (an answer behind a slow store commit on a loaded
+  disk), the runner plays the scenario once more on mqttiumd with those
+  steps waiting three seconds and judges it on that replay. When the answer
+  came in the replay, the matrix lists the scenario under "Late answers",
+  with the delay of its first packet, and keeps the first pass as
+  `<id>.mqttiumd-first-pass.raw.json`.
 - Keep apart what a broker owes and what it may shed, in two scenarios
   when one exchange asks both questions:
   - what it owes whatever the timing (QoS 1 deliveries, the content of

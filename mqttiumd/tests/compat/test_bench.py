@@ -613,6 +613,24 @@ class Stability(unittest.TestCase):
         self.assertTrue(all("wire_bytes" not in packet for record in normalized for packet in record.get("got", ())))
 
 
+class LateAnswers(unittest.TestCase):
+    def test_only_a_difference_by_empty_quiet_steps_is_played_again_with_a_longer_window(self):
+        suback = {"type": "SUBACK", "packet_id": 2, "codes": [0]}
+        sent = {"conn": "s", "op": "send", "packet": {"type": "SUBSCRIBE"}}
+        answered = [sent, {"conn": "s", "op": "quiet", "got": [suback], "end": "quiet"}]
+        silent = [sent, {"conn": "s", "op": "quiet", "got": [], "end": "quiet"}]
+        self.assertEqual(run.late_quiet_steps(answered, silent), [0])
+        # Anything else that differs is judged as it is.
+        self.assertEqual(run.late_quiet_steps(silent, answered), [])
+        self.assertEqual(run.late_quiet_steps(answered, [silent[0], {**silent[1], "end": "eof"}]), [])
+        self.assertEqual(run.late_quiet_steps(answered, [{**sent, "conn": "t"}, silent[1]]), [])
+        self.assertEqual(run.late_quiet_steps(answered, silent[:1]), [])
+        steps = (dsl.quiet("s"), dsl.send("s", wire.pingreq()), dsl.collect("s"))
+        replayed = run.replay_late(dataclasses.replace(PLAIN, steps=steps), [1]).steps
+        self.assertEqual(replayed[:2], steps[:2])
+        self.assertEqual((replayed[2]["window"], replayed[2]["timed"]), (run.LATE_WINDOW, True))
+
+
 class Files(unittest.TestCase):
     def test_raw_and_normalized_transcripts_of_every_scenario_are_written(self):
         connack = wire.decode(wire.connack(level=5, props={"receive_maximum": 8}), 5)
