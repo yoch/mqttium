@@ -60,9 +60,41 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
       "test": "a_disconnect_behind_a_publication_past_its_wire_deadline_keeps_its_facts"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "keep_alive_behind_a_disconnect_closes_as_the_client_decided"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "keep_alive_behind_a_malformed_packet_closes_on_its_refusal"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_shutdown_behind_a_disconnect_closes_as_the_client_decided"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "a_takeover_behind_a_disconnect_closes_as_the_client_decided"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "an_oversized_delivery_close_behind_a_disconnect_closes_as_the_client_decided"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "an_oversized_delivery_notice_behind_a_disconnect_closes_as_the_client_decided"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "an_own_close_after_an_applied_pubrel_excuses_both_publications"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
+      "test": "an_own_close_before_the_pubrel_is_applied_refuses_the_second_publication"
     }
   ],
-  "not_replayed": "mut-nolane (the lookahead bound's close without the lane) and mut-own-unjudged (a close for the broker's own reason, such as Keep Alive or a take-over, without the judgement) have no test of their own; code-lane and code-own are not replayed either. reach-excused and reach-refused (the MQTT 5 non-equivalence) have no test of their own. The lookahead tests stage the packets kept behind through Peer::keep_behind.",
+  "not_replayed": "mut-nolane (the lookahead bound's close without the lane) has no test of its own; code-lane and code-own are not replayed either. reach-excused and reach-refused (the MQTT 5 non-equivalence) are replayed for a close of the broker's own reason (an_own_close_after_an_applied_pubrel_excuses_both_publications, an_own_close_before_the_pubrel_is_applied_refuses_the_second_publication), not for a failure of the transport. The lookahead tests stage the packets kept behind through Peer::keep_behind.",
   "configs": [
     {
       "config": "MReadBehindEnd-safety.cfg",
