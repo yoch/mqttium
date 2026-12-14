@@ -20,6 +20,7 @@
 (*                   Window::all_wait_for_remote_pubrel                    *)
 (*   Resume          Runtime::retry_deferred_publish                       *)
 (*   WireDeadline    Runtime::close_overdue_wire                           *)
+(*   OwnClose        Runtime::close_decided, Runtime::start_takeover       *)
 (*                                                                         *)
 (* The window has two slots; identifiers 1 and 2 hold them at the start.   *)
 (* Two packets fit behind the waiting publication. A stream position is    *)
@@ -29,13 +30,14 @@
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS Mutation, Scenario, HeldJudged, DeadlineJudged
-\* HeldJudged: the close on the lookahead bound judges the held packet with
-\* what is kept behind. FALSE is the code at 606d9ce6 (Runtime::cold_peer_prelude
-\* judges `behind` only); TRUE is the repaired rule.
+\* HeldJudged: the close on the lookahead bound reads the decoded prefix
+\* first (Runtime::close_decided: what is kept behind, the held packet, the
+\* lane). TRUE is the code; FALSE is the code before that repair, which
+\* judged `behind` only (Runtime::blocking_decision).
 \* DeadlineJudged: the wire progress deadline of a waiting publication reads
-\* the decoded prefix first. FALSE is the code at 606d9ce6
-\* (Runtime::close_overdue_wire, Runtime::retry_deferred_publish close at
-\* once); TRUE is the repaired rule.
+\* the decoded prefix first (Runtime::close_decided from
+\* Runtime::close_overdue_wire and Runtime::retry_deferred_publish). TRUE is
+\* the code; FALSE is the code before that repair, which closed at once.
 
 Ids == 1..5
 Cap == 2
@@ -59,7 +61,9 @@ Streams == { <<P(3), D>>,
              <<P(3), P(4), R(1)>>,
              <<P(3), R(1), P(4), D>>,
              <<P(3), X, G, G>>,
-             <<P(3), G, G, D>> }
+             <<P(3), G, G, D>>,
+             <<P(3), G, G, X>>,
+             <<P(3), G, G, G, D>> }
 Win(a, b) == [i \in Ids |-> CASE i = 1 -> a [] i = 2 -> b [] OTHER -> "Free"]
 \* RecQueued: ReceiveStep::Pubrec, the PUBREC not written. RecWritten:
 \* RemotePubrel. Releasing: the PUBREL applied, its PUBCOMP queued.
@@ -78,13 +82,15 @@ RA == Win("RecWritten", "OwnAck")
 \* the transport decoded its last packet). `paused`: no terminal answer is
 \* written before the close is decided (a test that pauses the progress
 \* of the pending PUBACK). `timer`: the wire progress deadline may fire
-\* (WireDeadline); a test reads its burst well within it.
+\* (WireDeadline); a test reads its burst well within it. `own`: the broker
+\* may close for a reason of its own (OwnClose).
 Sc(v, w, st, e) == [vers |-> {v}, wins |-> {w}, streams |-> {st}, ends |-> e,
-                    whole |-> TRUE, paused |-> FALSE, timer |-> FALSE]
+                    whole |-> TRUE, paused |-> FALSE, timer |-> FALSE, own |-> FALSE]
 Paused(sc) == [sc EXCEPT !.paused = TRUE]
 Scen == CASE Scenario = "All" -> [vers |-> {"V311", "V5"}, wins |-> {},
                                    streams |-> Streams, ends |-> {"fin", "fail"},
-                                   whole |-> FALSE, paused |-> FALSE, timer |-> TRUE]
+                                   whole |-> FALSE, paused |-> FALSE, timer |-> TRUE,
+                                   own |-> TRUE]
           [] Scenario = "DisconnectFin" -> Sc("V311", RW, <<P(3), D>>, {"fin"})
           [] Scenario = "DisconnectThenBadPubrel" -> Sc("V311", RW, <<P(3), D, XR>>, {"fin"})
           [] Scenario = "TwoOverOneRelease" -> Paused(Sc("V5", RA, <<P(3), P(4), D>>, {"fin"}))
@@ -92,7 +98,10 @@ Scen == CASE Scenario = "All" -> [vers |-> {"V311", "V5"}, wins |-> {},
           [] Scenario = "PubrelBehindMalformed" -> Sc("V311", RW, <<P(3), X, R(1)>>, {})
           [] Scenario = "FullLookaheadError" -> Sc("V311", RW, <<P(3), X, G, G>>, {})
           [] Scenario = "RefusalThenRelease" -> Paused(Sc("V5", RA, <<P(3), P(4), R(1)>>, {}))
-          [] Scenario = "HeldDisconnect" -> Sc("V311", RW, <<P(3), G, G, D>>, {"fail"})
+          [] Scenario = "HeldDisconnect" -> Sc("V311", RW, <<P(3), G, G, D>>, {})
+          [] Scenario = "HeldMalformed" -> Sc("V311", RW, <<P(3), G, G, X>>, {})
+          [] Scenario = "LaneBehindHeld" -> Sc("V311", RW, <<P(3), G, G, G, D>>, {})
+          [] Scenario = "DisconnectBehindOwnClose" -> [Sc("V311", RW, <<P(3), D>>, {}) EXCEPT !.own = TRUE]
           [] Scenario = "DisconnectBehindWire" -> [Paused(Sc("V5", RA, <<P(3), D>>, {})) EXCEPT !.timer = TRUE]
           [] Scenario = "PubrelBeforeExcess" -> Sc("V5", RA, <<P(3), R(1), P(4), D>>, {"fail"})
 
@@ -308,23 +317,23 @@ TakeFailure ==
     /\ UNCHANGED <<ver, stream, slots, dec, tend, endAt, failed, taken, behind, held, deferred>>
 
 \* MQTT 3.1.1: the held packet neither fits nor passes and only the peer
-\* can free a slot. BoundFirst: the close on the bound whatever is kept
-\* behind (the code before the full lookahead was judged).
+\* can free a slot (Runtime::cold_peer_prelude, then Runtime::close_decided).
+\* BoundFirst: the close on the bound whatever is kept behind (the code
+\* before the full lookahead was judged). NoLane: the held packet judged
+\* but not the lane behind it.
 AllOwed == Occupied(slots) = Cap /\ \A i \in Ids : slots[i] \in {"Free", "RecWritten"}
 Lookahead ==
     /\ Reading /\ ver = "V311" /\ deferred # 0 /\ held # 0
     /\ Len(behind) >= BehindCap /\ ~Overtakes(stream[held]) /\ AllOwed
     /\ LET blk == CASE Mutation = "BoundFirst" -> None
-                    [] HeldJudged -> Judge(behind \o <<held>>)
+                    [] HeldJudged /\ Mutation = "NoLane" -> Judge(behind \o Seq0(held))
+                    [] HeldJudged -> Judge(behind \o Seq0(held) \o LanePos)
                     [] OTHER -> Blocking
        IN
        IF blk.at # 0
-       THEN /\ behind' = Remove(behind, blk.at)
-            /\ held' = IF blk.at = held THEN 0 ELSE held
-            /\ Decide(blk.code, Pending, "Closing")
-       ELSE /\ Decide("receive_lookahead_capacity", Pending, "Retired")
-            /\ UNCHANGED <<behind, held>>
-    /\ UNCHANGED <<ver, stream, slots, dec, tend, endAt, failed, taken, deferred>>
+       THEN Decide(blk.code, Pending, "Closing")
+       ELSE Decide("receive_lookahead_capacity", Pending, "Retired")
+    /\ UNCHANGED <<ver, stream, slots, dec, tend, endAt, failed, taken, behind, held, deferred>>
 
 \* MQTT 5: the waiting publication's wire progress deadline passes while
 \* its window still refuses it (Runtime::close_overdue_wire,
@@ -339,6 +348,18 @@ WireDeadline ==
 
 \* Runtime::retry_deferred_publish. AdmitWhileClosing: no test of the
 \* decision (the code before a decided close stopped admissions).
+\* A close the broker decides for a reason of its own at any time: Keep
+\* Alive and the other connection deadlines, a take-over, the shutdown, a
+\* delivery over the client's maximum packet size. Runtime::close_decided
+\* reads the decoded prefix first (Runtime::start_takeover before its
+\* notice). OwnUnjudged: the code before that repair, a close at once.
+OwnClose ==
+    /\ Scen.own /\ Reading
+    /\ LET s == IF Mutation = "OwnUnjudged" THEN None ELSE Scan IN
+       IF s.at # 0 THEN Decide(s.code, Pending, "Closing")
+       ELSE Decide("own_reason", Pending, "Retired")
+    /\ UNCHANGED <<ver, stream, slots, dec, tend, endAt, failed, taken, behind, held, deferred>>
+
 Resume ==
     /\ deferred # 0
     /\ IF Mutation = "AdmitWhileClosing" THEN phase # "Retired" ELSE Reading
@@ -379,7 +400,7 @@ Fail == /\ "fail" \in Scen.ends /\ (Scen.whole => dec = Len(stream)) /\ phase # 
                        deferred, facts, phase, log>>
 Terminal == phase = "Retired" /\ UNCHANGED vars
 
-Next == Read \/ InputEnded \/ TakeFailure \/ Lookahead \/ WireDeadline \/ Resume \/ WriteRec
+Next == Read \/ InputEnded \/ TakeFailure \/ Lookahead \/ WireDeadline \/ OwnClose \/ Resume \/ WriteRec
         \/ FinishRel \/ Flush \/ Decode \/ PeerEnd \/ Fail \/ Terminal
 FairSpec == Init /\ [][Next]_vars
             /\ WF_vars(Read) /\ WF_vars(InputEnded) /\ WF_vars(TakeFailure)
