@@ -5172,14 +5172,9 @@ impl Parser {
             self.consumed = self.consumed.wrapping_add(count);
             return Ok(None);
         }
-        if self
-            .partial
-            .as_ref()
-            .and_then(|p| p.since)
-            .is_some_and(|start| start.elapsed() >= PARTIAL_PACKET_TIMEOUT)
-        {
-            return Err("partial_packet_timeout");
-        }
+        // The partial packet times out only once every byte available has
+        // been read (`starved`): bytes that arrived in time and were read
+        // late, after a stall of the reading thread, complete the packet.
         if self.partial.is_none() {
             let mut first_byte = [0u8; 1];
             if source.pull(&mut first_byte, false)? == 0 {
@@ -5215,7 +5210,7 @@ impl Parser {
             let partial = plen > 0 || state.since.is_some();
             if source.pull(next, partial)? == 0 {
                 if plen > 0 {
-                    state.since.get_or_insert_with(Instant::now);
+                    return starved(&mut state.since);
                 }
                 return Ok(None);
             }
@@ -5249,17 +5244,10 @@ impl Parser {
                 {
                     state.offset += 1;
                 }
-                state.since.get_or_insert_with(Instant::now);
-                return Ok(None);
+                return starved(&mut state.since);
             }
             self.consumed = self.consumed.wrapping_add(count);
             state.offset += count;
-        }
-        if state
-            .since
-            .is_some_and(|start| start.elapsed() >= PARTIAL_PACKET_TIMEOUT)
-        {
-            return Err("partial_packet_timeout");
         }
         let finished = self.partial.take().expect("partial finished");
         let observed = self.observe(clock, cached_fixed);
@@ -5269,6 +5257,17 @@ impl Parser {
             observed,
         }))
     }
+}
+
+/// A partial packet found no more bytes to read: its timer starts now if it
+/// has not, and it times out once `PARTIAL_PACKET_TIMEOUT` has passed since.
+/// Checked only after the bytes available were read, so that a packet the
+/// peer completed in time is never refused for the broker's own lateness.
+fn starved(since: &mut Option<Instant>) -> Result<Option<Incoming>, &'static str> {
+    if since.get_or_insert_with(Instant::now).elapsed() >= PARTIAL_PACKET_TIMEOUT {
+        return Err("partial_packet_timeout");
+    }
+    Ok(None)
 }
 
 fn frame_observation(
@@ -6104,6 +6103,19 @@ impl Task {
             return self
                 .core
                 .ended_input_turn(&mut self.stalled, probe, "read_io");
+        }
+        // A partial packet at its deadline is judged only after a read: the
+        // rest may be in the socket with no readiness reported to this turn
+        // (a poll interrupted by a stop and continue of the process returns
+        // no event, and its deadline still runs the task). One read, at the
+        // deadline only.
+        if !self.read_owed
+            && self
+                .parser
+                .deadline()
+                .is_some_and(|at| at <= Instant::now())
+        {
+            self.read_owed = true;
         }
         if !self.read_owed
             && self.leftover.is_none()
@@ -9370,6 +9382,62 @@ mod tests {
         connection.close();
         finish(&mut connection);
         assert_eq!(connection.written.try_iter().count(), OUTPUT_SLOTS);
+    }
+
+    /// The bytes a socket holds, one pull at a time; empty: nothing to read.
+    struct Held(std::collections::VecDeque<u8>);
+
+    impl Source for Held {
+        fn pull(&mut self, into: &mut [u8], _partial: bool) -> Result<usize, &'static str> {
+            let count = into.len().min(self.0.len());
+            for (slot, byte) in into.iter_mut().zip(self.0.drain(..count)) {
+                *slot = byte;
+            }
+            Ok(count)
+        }
+    }
+
+    /// A partial packet whose rest arrived in time but is read after the
+    /// timeout, because the reading thread stalled, completes: the timeout
+    /// is judged only once every byte available has been read. With
+    /// nothing more to read, the same packet times out.
+    #[test]
+    fn a_partial_packet_read_late_completes_and_times_out_only_when_starved() {
+        let clock = SystemClock::new().unwrap();
+        let publish = [
+            0x32, 0x0c, 0, 1, b't', 0, 7, 0, b'p', b'a', b'y', b'l', b'o', b'a',
+        ];
+        for split in [1, 2, 5, 13] {
+            let mut parser = Parser::default();
+            let mut source = Held(publish[..split].iter().copied().collect());
+            assert!(matches!(
+                parser.packet(&mut source, &clock, &mut None),
+                Ok(None)
+            ));
+            let since = parser.partial.as_mut().unwrap().since.as_mut().unwrap();
+            *since -= PARTIAL_PACKET_TIMEOUT + Duration::from_secs(1);
+            source.0.extend(&publish[split..]);
+            match parser.packet(&mut source, &clock, &mut None) {
+                Ok(Some(Incoming::Packet { first, body, .. })) => {
+                    assert_eq!(first, 0x32);
+                    assert_eq!(&body[..], &publish[2..], "split {split}");
+                }
+                other => panic!("split {split}: the packet read late was refused: {other:?}"),
+            }
+            let mut parser = Parser::default();
+            let mut source = Held(publish[..split].iter().copied().collect());
+            assert!(matches!(
+                parser.packet(&mut source, &clock, &mut None),
+                Ok(None)
+            ));
+            let since = parser.partial.as_mut().unwrap().since.as_mut().unwrap();
+            *since -= PARTIAL_PACKET_TIMEOUT;
+            assert_eq!(
+                parser.packet(&mut source, &clock, &mut None).err(),
+                Some("partial_packet_timeout"),
+                "split {split}"
+            );
+        }
     }
 
     #[test]
