@@ -80,7 +80,8 @@ pub(super) fn hold_the_last_reply_place(
             vec![0, 1, b'r', 0, 1, 5, 0x02, 0, 0, 0, 60, b'v'],
         )
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Set-up waits, for durable commits: the harness's patience.
+    let deadline = Instant::now() + PATIENCE;
     let mut frames = Vec::new();
     while !(has(&frames, 0x40, 1) && !runtime.held_results.is_empty()) && Instant::now() < deadline
     {
@@ -105,12 +106,9 @@ pub(super) fn at_pubrec(
         super::settled_wait::connected(runtime, client_id, expiry);
     let session = runtime.sessions[client_id].id;
     runtime.packet(releaser, 0x34, publish_body(7)).unwrap();
-    let frames = serve_frames(
-        runtime,
-        &mut [&mut releaser_client],
-        Duration::from_secs(5),
-        |frames| has(&frames[0], 0x50, 7),
-    );
+    let frames = serve_frames(runtime, &mut [&mut releaser_client], PATIENCE, |frames| {
+        has(&frames[0], 0x50, 7)
+    });
     assert!(has(&frames[0], 0x50, 7), "{mode:?}: no PUBREC");
     (releaser, releaser_client, session)
 }

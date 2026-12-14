@@ -133,12 +133,11 @@ fn a_successor_waits_for_an_unbound_incumbent(mode: Mode, incumbent: Incumbent) 
         successor_held(runtime, directory, session, b, &mut b_client, &label);
         assert!(!runtime.peers.contains_key(&a), "{label}: A still open");
         release_the_room(runtime);
-        let frames = serve_frames(
-            runtime,
-            &mut [&mut b_client],
-            Duration::from_secs(5),
-            |frames| connack(&frames[0]).is_some(),
-        );
+        // A wait, not a window: the release's commit, then B's open, two
+        // durable commits a loaded disk stretches past seconds.
+        let frames = serve_frames(runtime, &mut [&mut b_client], PATIENCE, |frames| {
+            connack(&frames[0]).is_some()
+        });
         assert_eq!(
             connack(&frames[0]).map(|body| body[..2].to_vec()),
             Some(vec![1, 0]),
