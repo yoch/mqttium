@@ -158,7 +158,7 @@ fn maintenance_refused_at_the_log_cap_is_completed_by_the_same_broker() {
             until(runtime, |r| {
                 !r.expiry_timers.is_empty()
                     && !r.owner.session_status().lifecycle_pending
-                    && r.closing_inputs.is_empty()
+                    && r.closing_facts() == 0
                     && r.lifecycle_inflight.is_empty()
             });
             let (generation, mut socket) = peer(runtime);

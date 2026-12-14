@@ -407,7 +407,7 @@ fn the_old_will_once_and_the_replacement_intact(
             .any(|w| w == b"offline-private")
     );
     until_timed(runtime, |r| {
-        !r.owner.session_status().lifecycle_pending && r.closing_inputs.is_empty()
+        !r.owner.session_status().lifecycle_pending && r.closing_facts() == 0
     });
 
     let mut replacement = will_connect(b"will-racer", SessionExpiry::Never);
@@ -1179,7 +1179,7 @@ fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() 
                 until_timed(runtime, |r| {
                     !r.owner.session_status().lifecycle_pending
                         && r.lifecycle_inflight.is_empty()
-                        && r.closing_inputs.is_empty()
+                        && r.closing_facts() == 0
                         && !r.peers.contains_key(&g)
                 });
             }
@@ -1309,7 +1309,7 @@ fn a_same_client_id_reconnect_during_will_open_reconciliation_keeps_replacement_
         until_timed(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
                 && r.lifecycle_inflight.is_empty()
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
         });
         assert!(stays_silent(runtime, &mut watching), "the old Will once");
         assert!(runtime.peers[&new].connected);

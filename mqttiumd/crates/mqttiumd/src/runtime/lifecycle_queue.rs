@@ -41,7 +41,9 @@
 //! and clears `Turn::bg_next` once the background class is empty
 //! (`Turn::background_emptied`).
 //!
-//! None is wired into the runtime yet: they are verified first.
+//! `plan` is the runtime's: `waiting::LifecycleQueue` walks the same
+//! rules over its real containers, and every test build recomputes each
+//! of its decisions with `plan` (`LifecycleQueue::check_decision`).
 
 /// The class of a waiting operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -841,6 +843,9 @@ pub(super) fn reissued(
         _ => turn,
     }
 }
+
+#[path = "lifecycle_queue/waiting.rs"]
+pub(super) mod waiting;
 
 #[cfg(test)]
 #[path = "lifecycle_queue/tests.rs"]

@@ -44,11 +44,6 @@ impl SessionRequests {
         self.by_sequence.is_empty()
     }
 
-    /// The requests with their sequence, in the order of their CONNECTs.
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&u64, &PendingSession)> {
-        self.by_sequence.iter()
-    }
-
     pub(super) fn values(&self) -> impl Iterator<Item = &PendingSession> {
         self.by_sequence.values()
     }
@@ -83,6 +78,34 @@ impl SessionRequests {
         self.visits.set(self.visits.get() + 1);
         let (sequence, _) = self.earliest.get(client_id)?;
         self.by_sequence.get(sequence)
+    }
+
+    /// The sequence of the earliest outstanding request of `client_id`.
+    #[inline]
+    pub(super) fn earliest_sequence_of(&self, client_id: &[u8]) -> Option<u64> {
+        self.earliest.get(client_id).map(|(sequence, _)| *sequence)
+    }
+
+    /// The sequence of the request of `connection`, which is the earliest
+    /// of its Client Identifier when its open is queued (a later CONNECT
+    /// waits for every earlier one); otherwise looked for among them.
+    pub(super) fn sequence_of(
+        &self,
+        client_id: &[u8],
+        connection: mqttiumd_contract::ids::ConnectionGeneration,
+    ) -> Option<u64> {
+        let (first, _) = self.earliest.get(client_id)?;
+        if self
+            .by_sequence
+            .get(first)
+            .is_some_and(|request| request.connection == connection)
+        {
+            return Some(*first);
+        }
+        self.by_sequence
+            .range(first..)
+            .find(|(_, request)| request.connection == connection)
+            .map(|(sequence, _)| *sequence)
     }
 
     /// Keeps the requests `keep` keeps; the index follows. A Client

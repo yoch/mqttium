@@ -82,7 +82,7 @@ fn queued_for(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> usize 
     runtime
         .inputs
         .iter()
-        .chain(runtime.closing_inputs.iter())
+        .chain(runtime.closing_facts_iter())
         .chain(runtime.terminal_inputs.iter())
         .filter(|input| input_connection(input) == Some(generation))
         .count()

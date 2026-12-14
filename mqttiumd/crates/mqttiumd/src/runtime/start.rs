@@ -1926,7 +1926,7 @@ pub(super) fn runtime_on_boot<'a>(
         checkpoint_degraded: false,
         session_deadlines: SessionDeadlines::restored(&expiry_timers),
         expiry_timers,
-        expiry_inputs: Lane::default(),
+        lifecycle: super::lifecycle_queue::waiting::LifecycleQueue::default(),
         last_expiry_inventory: None,
         owner,
         _authority: authority,
@@ -2034,6 +2034,9 @@ pub(super) fn runtime_on_boot<'a>(
         reply_pools: crate::writer::permits::ReplyPools::new(),
         answer_permits: Vec::new(),
         lifecycle_room_waits: false,
+        lifecycle_settle_due: false,
+        #[cfg(test)]
+        lifecycle_plans: Vec::new(),
         reply_room_waits: false,
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),

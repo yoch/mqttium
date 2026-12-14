@@ -238,7 +238,7 @@ fn a_fifth_due_session_is_queued_for_expiry_before_a_wait() {
             runtime.close(generation, "test_lost").unwrap();
             until(runtime, |r| {
                 !r.owner.session_status().lifecycle_pending
-                    && r.closing_inputs.is_empty()
+                    && r.closing_facts() == 0
                     && r.lifecycle_inflight.is_empty()
             });
         }
@@ -252,10 +252,10 @@ fn a_fifth_due_session_is_queued_for_expiry_before_a_wait() {
         // Every due session is expired, or its expiry is queued: neither
         // has a producer that would end the wait.
         assert!(
-            runtime.expiry_timers.is_empty() && runtime.expiry_inputs.is_empty(),
+            runtime.expiry_timers.is_empty() && runtime.lifecycle.expiries_waiting() == 0,
             "a wait after {passes} passes left {} session(s) alive, {} expiry input(s) queued",
             runtime.expiry_timers.len(),
-            runtime.expiry_inputs.len()
+            runtime.lifecycle.expiries_waiting()
         );
     });
 }
@@ -421,12 +421,12 @@ fn a_close_behind_a_packet_refused_after_the_seal_goes_once_it_is_discarded() {
             .packet(generation, 0x30, unmatched_publication(0))
             .unwrap();
         runtime.close(generation, "test_lost").unwrap();
-        assert!(!runtime.closing_inputs.is_empty(), "the close was queued");
+        assert!(!(runtime.closing_facts() == 0), "the close was queued");
         runtime.selection_trace = Some(Vec::new());
         let passes = passes_until_wait(runtime);
         let trace = runtime.selection_trace.take().unwrap_or_default();
         assert!(
-            runtime.closing_inputs.is_empty() && runtime.deferred_inputs.is_empty(),
+            runtime.closing_facts() == 0 && runtime.deferred_inputs.is_empty(),
             "a wait after {passes} passes left the packet or the close: {}",
             runtime.rest_report()
         );

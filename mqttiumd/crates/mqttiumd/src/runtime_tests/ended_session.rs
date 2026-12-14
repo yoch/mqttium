@@ -218,7 +218,7 @@ fn successor_behind_an_open(
         runtime.close(stored, "test_lost").unwrap();
         let deadline = Instant::now() + PATIENCE;
         while runtime.peers.contains_key(&stored)
-            || !runtime.closing_inputs.is_empty()
+            || !(runtime.closing_facts() == 0)
             || runtime.owner.lifecycle_count() != 0
         {
             assert!(
@@ -621,8 +621,8 @@ fn a_definitive_refusal_of_an_end_stops_before_a_nested_drain_submits_the_succes
 /// queued close intent does: B is not a pending CONNECT. On the batched
 /// lifecycle (record 0069, section 3) A's detach is itself a live flight,
 /// beside C's open, and the core admits no flight sharing a Client
-/// Identifier or a session with a live one: B's open is stepped, handed
-/// back and parked in the core behind the one group that holds the detach.
+/// Identifier or a session with a live one: B's open waits in the
+/// lifecycle queue behind the one group that holds the detach.
 /// It is submitted as soon as that group's answers are applied, not behind
 /// an unrelated open that arrived after it, and B resumes the session,
 /// which persists, with Session Present 1, and with it A's subscription,
@@ -635,8 +635,8 @@ fn the_successor_of_an_unchanged_detach_waits_for_the_detachs_group_and_no_longe
         // B's CONNECT was the helper's last step.
         let created = Instant::now();
         let parked = |r: &Runtime<'_>| {
-            r.inputs.aside().iter().any(|(input, _)| {
-                matches!(input, Input::OpenSessionWillAt { connection, .. } if *connection == b)
+            r.lifecycle.all().any(|waiting| {
+                matches!(waiting.input, Input::OpenSessionWillAt { connection, .. } if connection == b)
             })
         };
         let detach_live = |r: &Runtime<'_>| {
@@ -648,7 +648,7 @@ fn the_successor_of_an_unchanged_detach_waits_for_the_detachs_group_and_no_longe
         while !parked(runtime) {
             assert!(
                 Instant::now() < deadline,
-                "B's open was never parked in the core; {}",
+                "B's open never waited in the lifecycle queue; {}",
                 runtime.rest_report()
             );
             round(runtime);
@@ -973,7 +973,7 @@ fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
         drop(a_client);
         runtime.drain_inputs().unwrap();
         assert!(
-            runtime.closing_inputs.iter().any(|input| matches!(
+            runtime.closing_facts_iter().any(|input| matches!(
                 input,
                 Input::DetachSession { connection, .. } if connection.generation == a
             )),
@@ -1018,20 +1018,21 @@ fn a_successor_waits_behind_a_finite_detach_refused_for_a_non_open_place() {
     });
 }
 
-/// The second order of a successor and an unchanged detach (record 0074,
-/// note of 13 December 2026): the successor joins the lifecycle first. A's
-/// session never expires and its DISCONNECT keeps that: its detach changes
-/// nothing, and no runtime gate holds a successor behind it. Twelve
-/// unrelated detachments fill the non-open places, held: A's detach is
-/// refused there and waits in the closing lane, while its transport's
-/// close unbinds the session. B requests A's Client Identifier with Clean
-/// Start false: a resume takes a place kept for opens, ahead of A's
-/// detach. Once the commands go, B resumes the session (Session Present 1,
-/// its subscription delivering), and A's detach, refused while B's open
-/// was live, is refused as out of date after it: the session stays B's,
-/// nothing lost.
+/// A successor and an unchanged detach of its session (record 0074, note
+/// of 13 December 2026), on the lifecycle choice (record 0069): the
+/// successor's open waits behind the close of its session. A's session
+/// never expires and its DISCONNECT keeps that: its detach changes
+/// nothing, and no runtime gate holds a successor's CONNECT behind it.
+/// Twelve unrelated detachments fill the non-open places, held: A's
+/// detach waits in the lifecycle queue, while its transport's close
+/// unbinds the session. B requests A's Client Identifier with Clean
+/// Start false: its open waits, parked behind A's detach, although a
+/// place kept for opens is free (before the choice, it took that place
+/// ahead of the detach). Once the commands go, A's detach is admitted,
+/// then B resumes the session (Session Present 1, its subscription
+/// delivering): the session is B's, nothing lost.
 #[test]
-fn a_successor_that_joins_before_an_unchanged_detach_keeps_the_session() {
+fn a_successor_waits_behind_an_unchanged_detach_of_its_session_and_keeps_it() {
     with_runtime(128, |runtime, _| {
         let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS
             - mqttiumd_core::owner::LIFECYCLE_OPEN_RESERVE;
@@ -1115,29 +1116,33 @@ fn a_successor_that_joins_before_an_unchanged_detach_keeps_the_session() {
             runtime.drain_inputs().unwrap();
         }
         assert!(
-            runtime.closing_inputs.iter().any(|input| matches!(
+            runtime.closing_facts_iter().any(|input| matches!(
                 input,
                 Input::DetachSession { connection, .. } if connection.generation == a
             )),
             "A's detach is not waiting in the closing lane; {}",
             runtime.rest_report()
         );
-        // B joins the lifecycle first, on a place kept for opens.
+        // B's open waits behind A's detach, a place kept for opens free.
         let (b, mut b_client) = peer(runtime);
         runtime.connect(b, connect_packet(b"second-a")).unwrap();
         let deadline = Instant::now() + PATIENCE;
-        while runtime.owner.lifecycle_op_for_connection(b).is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "B's open did not join ahead of A's detach; {}",
-                runtime.rest_report()
-            );
+        while runtime.will_connects.contains_key(&b) {
+            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
             runtime.writer_results().unwrap();
             runtime.drain_inputs().unwrap();
             thread::sleep(Duration::from_millis(1));
         }
+        for _ in 0..5 {
+            runtime.drain_inputs().unwrap();
+        }
         assert!(
-            runtime.closing_inputs.iter().any(|input| matches!(
+            runtime.owner.lifecycle_op_for_connection(b).is_none(),
+            "B's open joined ahead of A's detach; {}",
+            runtime.rest_report()
+        );
+        assert!(
+            runtime.closing_facts_iter().any(|input| matches!(
                 input,
                 Input::DetachSession { connection, .. } if connection.generation == a
             )),
@@ -1157,7 +1162,7 @@ fn a_successor_that_joins_before_an_unchanged_detach_keeps_the_session() {
             runtime.rest_report()
         );
         let deadline = Instant::now() + PATIENCE;
-        while !(runtime.closing_inputs.is_empty() && runtime.owner.lifecycle_count() == 0) {
+        while !(runtime.closing_facts() == 0 && runtime.owner.lifecycle_count() == 0) {
             assert!(Instant::now() < deadline, "{}", runtime.rest_report());
             round(runtime);
             thread::sleep(Duration::from_millis(1));
@@ -1165,7 +1170,7 @@ fn a_successor_that_joins_before_an_unchanged_detach_keeps_the_session() {
         assert_eq!(
             runtime.owner.connection_of(session),
             Some(b),
-            "the session is not B's after A's detach was decided"
+            "the session is not B's after A's detach"
         );
         runtime.packet(c, 0x30, vec![0, 1, b't', 0, b'x']).unwrap();
         let frames = serve(runtime, &mut [&mut b_client], PATIENCE, |frames| {

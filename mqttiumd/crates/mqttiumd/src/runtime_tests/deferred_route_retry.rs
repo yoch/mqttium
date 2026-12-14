@@ -57,11 +57,11 @@ fn one_due_expiry(runtime: &mut Runtime<'_>, clock: &FakeClock) {
     runtime.close(generation, "test_lost").unwrap();
     until(runtime, |r| {
         !r.owner.session_status().lifecycle_pending
-            && r.closing_inputs.is_empty()
+            && r.closing_facts() == 0
             && r.lifecycle_inflight.is_empty()
     });
     clock.set(sample(1_000_000_000));
-    while runtime.expiry_inputs.is_empty() {
+    while runtime.lifecycle.expiries_waiting() == 0 {
         runtime.expire_sessions().unwrap();
     }
 }

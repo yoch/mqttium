@@ -174,7 +174,7 @@ fn sharded_retained_qos0_waits_for_its_subscriber_and_stays_with_its_generation(
             held.shutdown(std::net::Shutdown::Both).unwrap();
             until(runtime, |r| {
                 !r.peers.contains_key(&slow)
-                    && r.closing_inputs.is_empty()
+                    && r.closing_facts() == 0
                     && r.lifecycle_inflight.is_empty()
                     && !r.owner.session_status().lifecycle_pending
             });

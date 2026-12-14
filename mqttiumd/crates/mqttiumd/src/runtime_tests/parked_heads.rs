@@ -311,7 +311,7 @@ fn a_close_behind_a_parked_acknowledgement_waits_for_its_release() {
         runtime.close(generation, "test_lost").unwrap();
         let passes = passes_until_wait(runtime);
         assert!(
-            !runtime.closing_inputs.is_empty() && runtime.ack_inputs.len() == 1,
+            !(runtime.closing_facts() == 0) && runtime.ack_inputs.len() == 1,
             "a wait after {passes} passes: the close or the acknowledgement left early: {}",
             runtime.rest_report()
         );
@@ -319,9 +319,7 @@ fn a_close_behind_a_parked_acknowledgement_waits_for_its_release() {
         runtime.release_for_test(Resource::ReceiptSlots);
         runtime.selection_trace = Some(Vec::new());
         until(runtime, |r| {
-            r.closing_inputs.is_empty()
-                && r.ack_inputs.is_empty()
-                && !r.peers.contains_key(&generation)
+            r.closing_facts() == 0 && r.ack_inputs.is_empty() && !r.peers.contains_key(&generation)
         });
         let trace = runtime.selection_trace.take().unwrap_or_default();
         let selected = |what: &str| {

@@ -92,7 +92,7 @@ fn detached(runtime: &mut Runtime<'_>, client: &[u8], seconds: u32) -> SessionId
     until(runtime, |r| {
         r.expiry_timers.contains_key(&session)
             && !r.owner.session_status().lifecycle_pending
-            && r.closing_inputs.is_empty()
+            && r.closing_facts() == 0
             && r.lifecycle_inflight.is_empty()
     });
     session
@@ -311,7 +311,7 @@ fn a_suspend_in_the_fallback_is_served_in(state: State, expected: Fallback, owne
                     .is_some_and(|bound| bound <= TIMER_FALLBACK_RECHECK)),
             "{state:?}, owner {owner}: a wait not bounded by the re-check: {waits:?}"
         );
-        runtime.expiry_inputs.clear();
+        runtime.lifecycle.cancel_all_expiries();
     });
 }
 
@@ -498,6 +498,6 @@ fn a_healthy_timer_fires_and_wakes_the_coordinator() {
             "the pass after the fire left the expiry"
         );
         assert_eq!(runtime.session_deadlines.fallback(&*runtime.clock), None);
-        runtime.expiry_inputs.clear();
+        runtime.lifecycle.cancel_all_expiries();
     });
 }

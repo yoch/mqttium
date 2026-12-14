@@ -78,7 +78,7 @@ fn detached(runtime: &mut Runtime<'_>, client: &[u8], seconds: u32) -> SessionId
     until(runtime, |r| {
         r.expiry_timers.contains_key(&session)
             && !r.owner.session_status().lifecycle_pending
-            && r.closing_inputs.is_empty()
+            && r.closing_facts() == 0
             && r.lifecycle_inflight.is_empty()
     });
     session
@@ -703,7 +703,7 @@ fn overdue_deadlines_recovered_at_start_up_are_queued_at_once() {
         );
         runtime.expire_sessions().unwrap();
         assert!(sessions.iter().all(|s| queued(runtime, *s)));
-        runtime.expiry_inputs.clear();
+        runtime.lifecycle.cancel_all_expiries();
     });
 }
 

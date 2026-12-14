@@ -848,7 +848,7 @@ fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
         runtime.close(first, "test_lost").unwrap();
         until(runtime, |r| {
             !r.peers.contains_key(&first)
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && r.owner.lifecycle_count() == 0
         });
         let (g0, mut c0) = connected(runtime, b"cap-g0");

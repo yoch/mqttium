@@ -34,7 +34,7 @@ fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) {
         runtime.close(generation, "test_lost").unwrap();
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && r.lifecycle_inflight.is_empty()
         });
     }
@@ -44,10 +44,10 @@ fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) {
 /// by `detach_expiring_sessions`: their expiries are queued.
 fn make_due(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize) {
     clock.set(sample(1_000_000_000));
-    while runtime.expiry_inputs.len() < count {
+    while runtime.lifecycle.expiries_waiting() < count {
         runtime.expire_sessions().unwrap();
     }
-    assert_eq!(runtime.expiry_inputs.len(), count);
+    assert_eq!(runtime.lifecycle.expiries_waiting(), count);
 }
 
 /// `progress-released`: due expiries are queued and an unrelated client
@@ -83,7 +83,7 @@ fn an_unrelated_open_joins_the_groups_of_queued_expiries() {
         assert_eq!(runtime.owner.lifecycle_count(), places - reserve + 1);
         until(runtime, |r| {
             r.session_requests.is_empty()
-                && r.expiry_inputs.is_empty()
+                && r.lifecycle.expiries_waiting() == 0
                 && r.lifecycle_inflight.is_empty()
                 && !r.owner.session_status().lifecycle_pending
         });
@@ -143,7 +143,7 @@ fn a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains
         );
         assert!(held_group <= first_group);
         until(runtime, |r| {
-            r.expiry_inputs.is_empty()
+            r.lifecycle.expiries_waiting() == 0
                 && r.lifecycle_inflight.is_empty()
                 && !r.owner.session_status().lifecycle_pending
         });
@@ -219,7 +219,7 @@ fn a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_
         assert!(left > 0, "the reconnect waited for the whole expiry");
         assert_eq!(served_frame(runtime, &mut client).0, 0x20);
         until(runtime, |r| {
-            r.expiry_inputs.is_empty()
+            r.lifecycle.expiries_waiting() == 0
                 && r.lifecycle_inflight.is_empty()
                 && !r.owner.session_status().lifecycle_pending
         });

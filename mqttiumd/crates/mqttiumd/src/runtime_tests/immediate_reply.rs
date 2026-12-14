@@ -63,7 +63,11 @@ impl Runtime<'_> {
         let _ = writeln!(out, "control {:?}", self.control_inputs);
         let _ = writeln!(out, "closing {:?}", self.closing_inputs);
         let _ = writeln!(out, "terminal {:?}", self.terminal_inputs);
-        let _ = writeln!(out, "expiry {:?}", self.expiry_inputs);
+        let _ = writeln!(
+            out,
+            "lifecycle {:?}",
+            self.lifecycle.all().map(|w| &w.input).collect::<Vec<_>>()
+        );
         let _ = writeln!(out, "message_expiry {:?}", self.message_expiry_input);
         let _ = writeln!(
             out,

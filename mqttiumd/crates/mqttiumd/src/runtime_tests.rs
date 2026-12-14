@@ -255,7 +255,7 @@ fn with_runtime_at(
         checkpoint_degraded: false,
         expiry_timers: BTreeMap::new(),
         session_deadlines: SessionDeadlines::default(),
-        expiry_inputs: Lane::default(),
+        lifecycle: super::lifecycle_queue::waiting::LifecycleQueue::default(),
         last_expiry_inventory: None,
         owner,
         _authority: authority,
@@ -359,6 +359,8 @@ fn with_runtime_at(
         reply_pools: crate::writer::permits::ReplyPools::new(),
         answer_permits: Vec::new(),
         lifecycle_room_waits: false,
+        lifecycle_settle_due: false,
+        lifecycle_plans: Vec::new(),
         reply_room_waits: false,
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),
@@ -1487,7 +1489,7 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
             && r.will_connects.is_empty()
             && r.lifecycle_inflight.is_empty()
             && !r.owner.session_status().lifecycle_pending
-            && r.closing_inputs.is_empty()
+            && r.closing_facts() == 0
             && r.owner.outbox_is_empty()
     }
     let capacity = crate::writer::SESSIONS;
@@ -4630,14 +4632,14 @@ fn concatenated_subscription_waits_for_connack(known: bool) {
             .write_all(&connect_then_subscribe(client_id))
             .unwrap();
         let deadline = Instant::now() + PATIENCE;
-        while !runtime.inputs.iter().any(|input| matches!(input, Input::OpenSessionWillAt { connection, .. } | Input::OpenSession { connection, .. } | Input::OpenSessionAt {connection,..} if *connection == generation))
+        while !runtime.lifecycle.all().any(|waiting| matches!(&waiting.input, Input::OpenSessionWillAt { connection, .. } | Input::OpenSession { connection, .. } | Input::OpenSessionAt {connection,..} if *connection == generation))
             && Instant::now() < deadline
         {
             runtime.writer_results().unwrap();
             runtime.connections().unwrap();
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(runtime.inputs.iter().any(|input| matches!(input, Input::OpenSessionWillAt { connection, .. } | Input::OpenSession { connection, .. } | Input::OpenSessionAt {connection,..} if *connection == generation)), "every fresh or known CONNECT reaches the correlated owner lifecycle path");
+        assert!(runtime.lifecycle.all().any(|waiting| matches!(&waiting.input, Input::OpenSessionWillAt { connection, .. } | Input::OpenSession { connection, .. } | Input::OpenSessionAt {connection,..} if *connection == generation)), "every fresh or known CONNECT reaches the correlated owner lifecycle path");
         assert!(runtime.peers[&generation].pending);
         assert!(
             !runtime.peers[&generation].connected,
@@ -7274,7 +7276,7 @@ fn ephemeral_sessions_return_owner_cache_and_durable_capacity() {
                     && status.outgoing == 0
                     && status.retired_flights == 0
                     && !status.lifecycle_pending
-                    && r.closing_inputs.is_empty()
+                    && r.closing_facts() == 0
                     && r.lifecycle_inflight.is_empty()
                     && r.work_reads.is_empty()
                     && r.frames.is_empty()
@@ -7331,7 +7333,7 @@ fn zero_expiry_reconnect_first_resumes_then_ends_the_existing_incarnation() {
         until(runtime, |r| {
             r.sessions.is_empty()
                 && !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
         });
         let durable =
             mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
@@ -7377,7 +7379,7 @@ fn a_real_duplicated_message_expiry_reply_cannot_reapply_removed_deliveries() {
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         assert_eq!(read_frame(&mut receiver).0, 0x90);
         runtime.close(subscriber, "test_offline").unwrap();
-        until(runtime, |r| r.closing_inputs.is_empty());
+        until(runtime, |r| r.closing_facts() == 0);
 
         let (publisher, mut sender) = peer(runtime);
         runtime
@@ -7758,7 +7760,7 @@ fn disconnect_zero_applies_open_already_relayed_during_its_own_drain() {
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
                 && r.lifecycle_inflight.is_empty()
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
         });
         let state =
             mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
@@ -7826,7 +7828,7 @@ fn disconnect_zero_before_connack_ends_the_exact_committed_infinite_open() {
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
                 && r.lifecycle_inflight.is_empty()
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
         });
         assert!(
             mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
@@ -7892,7 +7894,7 @@ fn closing_an_ephemeral_transport_keeps_accepted_frame_facts_under_input_pressur
         until(runtime, |r| {
             r.sessions.is_empty()
                 && !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && r.frames.is_empty()
         });
         let durable =
@@ -8013,7 +8015,7 @@ fn real_accept_reserves_both_future_close_facts_behind_a_held_lifecycle() {
         for generation in &confirmed[1..8] {
             runtime.close(*generation, "test_closing_backlog").unwrap();
         }
-        assert_eq!(runtime.closing_inputs.len(), 14);
+        assert_eq!(runtime.closing_facts(), 14);
         let deadline = Instant::now() + PATIENCE;
         while !runtime.retiring.is_empty() && Instant::now() < deadline {
             runtime.connections().unwrap();
@@ -8030,9 +8032,9 @@ fn real_accept_reserves_both_future_close_facts_behind_a_held_lifecycle() {
                 clients.push(client);
             }
             assert!(
-                runtime.closing_inputs.len() + 2 * runtime.peers.len() <= CLOSING_INPUTS,
+                runtime.closing_facts() + 2 * runtime.peers.len() <= CLOSING_INPUTS,
                 "session_close_reservation_overcommitted: queued={} peers={} reserve={}",
-                runtime.closing_inputs.len(),
+                runtime.closing_facts(),
                 runtime.peers.len(),
                 CLOSING_INPUTS
             );
@@ -8051,7 +8053,7 @@ fn real_accept_reserves_both_future_close_facts_behind_a_held_lifecycle() {
         );
         relay_control_reply(runtime, committed);
         until(runtime, |r| {
-            r.closing_inputs.is_empty() && !r.owner.session_status().lifecycle_pending
+            r.closing_facts() == 0 && !r.owner.session_status().lifecycle_pending
         });
         drop(clients);
     });
@@ -8114,7 +8116,7 @@ fn a_newcomer_waits_in_the_accept_lane_for_close_credit_behind_a_held_lifecycle(
         for generation in &confirmed[1..8] {
             runtime.close(*generation, "test_closing_backlog").unwrap();
         }
-        assert_eq!(runtime.closing_inputs.len(), 14);
+        assert_eq!(runtime.closing_facts(), 14);
         let deadline = Instant::now() + PATIENCE;
         while !runtime.retiring.is_empty() && Instant::now() < deadline {
             runtime.connections().unwrap();
@@ -8144,7 +8146,7 @@ fn a_newcomer_waits_in_the_accept_lane_for_close_credit_behind_a_held_lifecycle(
             Some(true),
             "a transport waiting for close credit does not keep the loop busy"
         );
-        assert!(runtime.closing_inputs.len() + 2 * runtime.peers.len() <= CLOSING_INPUTS);
+        assert!(runtime.closing_facts() + 2 * runtime.peers.len() <= CLOSING_INPUTS);
         assert!(runtime.accept_waits_for_close_credit());
         let independent = confirmed[8];
         runtime.packet(independent, 0xc0, vec![]).unwrap();
@@ -8156,7 +8158,7 @@ fn a_newcomer_waits_in_the_accept_lane_for_close_credit_behind_a_held_lifecycle(
         );
         relay_control_reply(runtime, committed);
         until(runtime, |r| {
-            r.closing_inputs.is_empty() && !r.owner.session_status().lifecycle_pending
+            r.closing_facts() == 0 && !r.owner.session_status().lifecycle_pending
         });
         // What the serving loops read after the pass that returned it.
         assert!(
@@ -8218,7 +8220,7 @@ fn a_departed_peer_keeps_its_close_credit_until_its_late_open_commit() {
         );
         drop(client);
         until(runtime, |r| {
-            !r.peers.contains_key(&departed) && r.closing_inputs.is_empty()
+            !r.peers.contains_key(&departed) && r.closing_facts() == 0
         });
         let deadline = Instant::now() + PATIENCE;
         while !runtime.retiring.is_empty() && Instant::now() < deadline {
@@ -8264,12 +8266,12 @@ fn a_departed_peer_keeps_its_close_credit_until_its_late_open_commit() {
             assert!(
                 closed.is_ok(),
                 "late_open_commit_overflowed_the_closing_lane: {closed:?} queued={}",
-                runtime.closing_inputs.len()
+                runtime.closing_facts()
             );
         }
-        assert!(runtime.closing_inputs.len() <= CLOSING_INPUTS);
+        assert!(runtime.closing_facts() <= CLOSING_INPUTS);
         until(runtime, |r| {
-            r.closing_inputs.is_empty() && !r.owner.session_status().lifecycle_pending
+            r.closing_facts() == 0 && !r.owner.session_status().lifecycle_pending
         });
         let _ = super::start::accept_some(runtime, &acceptor, &cancel).unwrap();
         assert_eq!(runtime.peers.len(), 1, "the returned credit admits it");
@@ -8573,14 +8575,17 @@ fn finite_expiry_uses_exact_clock_boundary_and_never_expires_an_active_transport
         runtime.close(generation, "test_lost").unwrap();
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && r.lifecycle_inflight.is_empty()
         });
         let timer = runtime.expiry_timers.values().next().unwrap();
         assert_eq!(timer.detached.deadline, Some(3_000_000_000));
         clock.set(sample(3_000_000_099));
         runtime.expire_sessions().unwrap();
-        assert!(runtime.expiry_inputs.is_empty(), "expiry_before_deadline");
+        assert!(
+            runtime.lifecycle.expiries_waiting() == 0,
+            "expiry_before_deadline"
+        );
         clock.set(sample(3_000_000_100));
         runtime.expire_sessions().unwrap();
         until(runtime, |r| {
@@ -8615,7 +8620,7 @@ fn due_connect_cannot_resume_while_the_expiration_timer_is_deliberately_unpolled
         runtime.close(old, "test_lost").unwrap();
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && r.lifecycle_inflight.is_empty()
         });
         assert_eq!(runtime.expiry_timers.len(), 1);
@@ -8662,7 +8667,7 @@ fn expired_session_replacement_waits_for_pending_route_admission() {
         runtime.close(sub, "test_lost").unwrap();
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && r.lifecycle_inflight.is_empty()
         });
         assert_eq!(runtime.expiry_timers.len(), 1);
@@ -9050,7 +9055,7 @@ fn early_finite_disconnect_keeps_observed_time_when_open_result_is_already_relay
         clock.set(sample(9_000_000_000));
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && r.lifecycle_inflight.is_empty()
         });
         let state =
@@ -9085,7 +9090,7 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
         runtime.close(old, "test_lost").unwrap();
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && r.lifecycle_inflight.is_empty()
         });
         // A detached session of another client, whose destructive clean
@@ -9101,7 +9106,7 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
         runtime.close(third, "test_lost").unwrap();
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && r.lifecycle_inflight.is_empty()
         });
         let (opening, _other) = peer(runtime);
@@ -9126,13 +9131,13 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
         ));
         clock.set(sample(1_000_000_000));
         runtime.expire_sessions().unwrap();
-        assert_eq!(runtime.expiry_inputs.len(), 1);
+        assert_eq!(runtime.lifecycle.expiries_waiting(), 1);
         for _ in 0..ORDINARY_INPUTS {
             runtime.queue(Input::WorkAvailable { session }).unwrap();
         }
         runtime.drain_inputs().unwrap();
         assert_eq!(
-            runtime.expiry_inputs.len(),
+            runtime.lifecycle.expiries_waiting(),
             1,
             "blocked_expiry_escaped_its_reserved_lane"
         );
@@ -9148,7 +9153,7 @@ fn blocked_expiration_keeps_its_reserved_lane_when_ordinary_inputs_are_full() {
         // another client, whose session it replaced.
         until(runtime, |r| !r.sessions.values().any(|s| s.id == session));
         assert!(runtime.sessions.contains_key(b"lane-other".as_slice()));
-        assert!(runtime.expiry_inputs.is_empty());
+        assert_eq!(runtime.lifecycle.expiries_waiting(), 0);
     });
 }
 
@@ -9171,7 +9176,7 @@ fn coalesced_clock_cas_reply_does_not_hide_an_uncheckpointed_interval() {
         runtime.close(generation, "test_lost").unwrap();
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && r.lifecycle_inflight.is_empty()
         });
         assert_eq!(
@@ -9233,16 +9238,24 @@ fn simultaneous_expiration_is_batched_while_an_independent_connection_pings() {
             runtime.close(generation, "test_lost").unwrap();
             until(runtime, |r| {
                 !r.owner.session_status().lifecycle_pending
-                    && r.closing_inputs.is_empty()
+                    && r.closing_facts() == 0
                     && r.lifecycle_inflight.is_empty()
             });
         }
         assert_eq!(runtime.expiry_timers.len(), 8);
         clock.set(sample(1_000_000_000));
         runtime.expire_sessions().unwrap();
-        assert_eq!(runtime.expiry_inputs.len(), 8, "expiry_turn_below_sixteen");
+        assert_eq!(
+            runtime.lifecycle.expiries_waiting(),
+            8,
+            "expiry_turn_below_sixteen"
+        );
         runtime.expire_sessions().unwrap();
-        assert_eq!(runtime.expiry_inputs.len(), 8, "duplicate_expiry_wakeups");
+        assert_eq!(
+            runtime.lifecycle.expiries_waiting(),
+            8,
+            "duplicate_expiry_wakeups"
+        );
         assert_eq!(
             runtime.sessions.len(),
             9,
@@ -9256,7 +9269,9 @@ fn simultaneous_expiration_is_batched_while_an_independent_connection_pings() {
             "expiry_batch_starved_control"
         );
         until(runtime, |r| {
-            r.sessions.len() == 1 && r.expiry_inputs.is_empty() && r.lifecycle_inflight.is_empty()
+            r.sessions.len() == 1
+                && r.lifecycle.expiries_waiting() == 0
+                && r.lifecycle_inflight.is_empty()
         });
         assert!(runtime.expiry_timers.is_empty());
         assert_eq!(runtime.peers[&witness].session, Some(retained));
@@ -9307,7 +9322,7 @@ fn normal_disconnect_during_real_will_open_result_drain_cancels_exact_intention(
         until(runtime, |r| {
             !r.owner.session_status().lifecycle_pending
                 && r.lifecycle_inflight.is_empty()
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
         });
         let after =
             mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
@@ -9374,7 +9389,7 @@ fn disconnect_four_before_real_open_reply_survives_source_cleanup_and_admits_onc
         until(runtime, |r| {
             r.sessions.is_empty()
                 && !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
         });
         runtime.queue(Input::DiscoverWills).unwrap();
         runtime.drain_inputs().unwrap();
@@ -9484,7 +9499,7 @@ fn disconnect_with_zero_expiry_ends_the_session(reason: u8, expected_wills: usiz
             !r.peers.contains_key(&generation)
                 && !r.owner.session_status().lifecycle_pending
                 && r.lifecycle_inflight.is_empty()
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
         });
         let after = inspect(directory);
         assert!(
@@ -9637,7 +9652,7 @@ fn a_disconnect_cannot_raise_a_zero_session_expiry_whatever_its_reason() {
                 !r.peers.contains_key(&generation)
                     && !r.owner.session_status().lifecycle_pending
                     && r.lifecycle_inflight.is_empty()
-                    && r.closing_inputs.is_empty()
+                    && r.closing_facts() == 0
             });
             let durable =
                 mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
@@ -10132,7 +10147,7 @@ fn takeover_waits_for_old_will_admission_and_old_close_cannot_publish_new_will()
         );
         runtime.packet(new, 0xe0, vec![]).unwrap();
         until(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending && r.closing_inputs.is_empty()
+            !r.owner.session_status().lifecycle_pending && r.closing_facts() == 0
         });
         let state =
             mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
@@ -10175,7 +10190,7 @@ fn overlapping_same_client_will_connects_leave_the_replacement_connected() {
             r.session_requests.is_empty()
                 && r.lifecycle_inflight.is_empty()
                 && !r.owner.session_status().lifecycle_pending
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
         });
         let initial = read_frame(&mut first_client);
         assert!(
@@ -10557,7 +10572,7 @@ fn tls_terminal_writer_cannot_discard_an_already_decoded_normal_disconnect() {
         });
         until(runtime, |r| {
             !r.peers.contains_key(&generation)
-                && r.closing_inputs.is_empty()
+                && r.closing_facts() == 0
                 && !r.owner.session_status().lifecycle_pending
                 && r.lifecycle_inflight.is_empty()
         });
@@ -10590,7 +10605,7 @@ fn tls_end_of_stream(
 ) -> TlsEnd {
     until(runtime, |r| {
         !r.peers.contains_key(&generation)
-            && r.closing_inputs.is_empty()
+            && r.closing_facts() == 0
             && !r.owner.session_status().lifecycle_pending
             && r.lifecycle_inflight.is_empty()
     });
@@ -10937,7 +10952,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
             );
             receiver_a.shutdown(std::net::Shutdown::Both).unwrap();
             until(runtime, |state| {
-                !state.peers.contains_key(&slow) && state.closing_inputs.is_empty()
+                !state.peers.contains_key(&slow) && state.closing_facts() == 0
             });
             assert_eq!(held.try_iter().count(), net::OUTPUT_SLOTS);
             let offline = mqttiumd_store_sqlite::SqliteStore::inspect(&sqlite).unwrap();
@@ -11137,7 +11152,7 @@ fn direct_runtime<'a>(
         checkpoint_degraded: false,
         expiry_timers: BTreeMap::new(),
         session_deadlines: SessionDeadlines::default(),
-        expiry_inputs: Lane::default(),
+        lifecycle: super::lifecycle_queue::waiting::LifecycleQueue::default(),
         last_expiry_inventory: None,
         owner,
         _authority: authority,
@@ -11241,6 +11256,8 @@ fn direct_runtime<'a>(
         reply_pools: crate::writer::permits::ReplyPools::new(),
         answer_permits: Vec::new(),
         lifecycle_room_waits: false,
+        lifecycle_settle_due: false,
+        lifecycle_plans: Vec::new(),
         reply_room_waits: false,
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),
@@ -11662,6 +11679,10 @@ mod inline_notifications;
 mod input_end_flush;
 #[path = "runtime_tests/lifecycle_batch.rs"]
 mod lifecycle_batch;
+#[path = "runtime_tests/lifecycle_plan.rs"]
+mod lifecycle_plan;
+#[path = "runtime_tests/lifecycle_tables.rs"]
+mod lifecycle_tables;
 #[path = "runtime_tests/local_tallies.rs"]
 mod local_tallies;
 #[cfg(feature = "test-hooks")]
@@ -11680,8 +11701,6 @@ mod output_end;
 mod page_admission;
 #[path = "runtime_tests/parked_heads.rs"]
 mod parked_heads;
-#[path = "runtime_tests/parked_open_fairness.rs"]
-mod parked_open_fairness;
 #[path = "runtime_tests/peer_deadlines.rs"]
 mod peer_deadlines;
 #[path = "runtime_tests/per_pass.rs"]

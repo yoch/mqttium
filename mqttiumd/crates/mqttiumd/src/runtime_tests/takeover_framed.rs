@@ -89,7 +89,7 @@ fn after_connack(
             && !r.owner.session_status().lifecycle_pending
             && r.owner.will_dispatch().is_none()
             && r.inputs.is_empty()
-            && r.closing_inputs.is_empty()
+            && r.closing_facts() == 0
     });
     client
         .set_read_timeout(Some(Duration::from_millis(2)))
@@ -244,7 +244,7 @@ fn a_framed_disconnect_is_applied_before_a_takeover_with_one_ordinary_place() {
             .is_some_and(|cold| {
                 cold.closing.and_then(|facts| facts.expiry) == Some(SessionExpiry::After(100))
             })
-            || runtime.closing_inputs.iter().any(|input| {
+            || runtime.closing_facts_iter().any(|input| {
                 matches!(input,
                     Input::EndSessionWill {
                         connection,
