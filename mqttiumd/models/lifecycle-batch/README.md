@@ -63,8 +63,8 @@ the Will's publication, not a client.
 | `BarrierOnRoute` | `Runtime::route_admission_deferred`, passed to `Owner::set_lifecycle_barrier` before each lifecycle step | yes |
 | `BarrierOnWillConnect` | `Runtime::will_connect_waits` (a CONNECT in `will_connects` whose Will check answered pending), passed to `Owner::set_lifecycle_barrier` with the above | yes |
 | `PromptWillRead` | `Owner::set_will_read_first` (set with the barrier): no operation joins the idle lifecycle while the owed read could start; `Runtime::ask_will_read_for_connect` asks for it after the answer that emptied the lifecycle | yes |
-| `OpenReserve` | `LIFECYCLE_OPEN_RESERVE` (4 of 16) in `Owner::lifecycle_joins` | yes |
-| `ExpiryPerPass` | `SESSION_EXPIRY_PER_TURN` (16) | yes |
+| `OpenReserve` | `LIFECYCLE_OPEN_RESERVE` (4 of 16) in `Owner::lifecycle_joins`, and in the set the runtime's lifecycle choice forms (`LifecycleQueue::decide`) | yes |
+| `ExpiryPerPass` | none since the lifecycle choice: no budget of expiries is offered per pass. `SESSION_EXPIRY_PER_TURN` (16) now bounds only how many due expiries `Runtime::expire_sessions` queues per pass; they are admitted by the choice (below) | no |
 | `BarrierOnOpen` | none: a waiting open raising the barrier, explored and not kept | no |
 
 The owner applies the answers it has in any order, merges the route
@@ -190,7 +190,61 @@ the runtime tests in `crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
 - Bounds: 3 clients, 2 concurrent flights, fenced bound 1 for safety; the
   product runs 4096 sessions, 16 flights and 16 fenced ends.
 - Progress has no faults and one unrelated open; the runtime pass is
-  abstracted to "expiries first, up to a budget, then the open".
+  abstracted to "expiries first, up to a budget, then the open", which is
+  no longer how the runtime selects (next section).
+
+## What the model covers since the lifecycle choice
+
+The runtime no longer offers queued expiries ahead of session opens. Every
+waiting lifecycle operation (session opens; close, Will-end and detach
+intents; due expiries) waits in one queue
+(`crates/mqttiumd/src/runtime/lifecycle_queue/waiting.rs`), and one
+planning function forms each admitted set
+(`crates/mqttiumd/src/runtime/lifecycle_queue.rs`, `plan`): a set is formed
+when the lifecycle is empty, led alternately by the interactive class
+(opens and intents, by arrival) and the background class (expiries, by due
+order) while both wait, and nothing joins a live set while the other class
+has an eligible operation.
+
+Still covered by this model, unchanged: the owner's admission of an
+operation beside the live flights (disjointness, exclusivity, capacity,
+the fenced-end bound, route quiescence), the drain barrier, the prompt
+Will read and the places reserved for opens, with every safety invariant
+and each safety mutant's counterexample; the store's group commit, faults,
+resolution and reissue; the route revision merge. The plan only adds
+conditions to an admission the owner makes, so the safety configurations
+cover it.
+
+No longer described: the `Pass` action and the `ExpiryPerPass` constant.
+The progress configurations hold or fail under an adversarial pass
+("expiries first, up to a budget, then the open"); they still show what
+the barrier, the reserve and the prompt Will read each prevent under that
+pass, but say nothing about the plan's own order or its bound on waiting.
+
+Where the selection is now verified:
+
+- the exhaustive small-scope exploration of the pure function in the
+  module's tests (`crates/mqttiumd/src/runtime/lifecycle_queue/tests.rs`
+  and `lifecycle_queue/detail.rs`): 3 places with 1 kept for opens, 3
+  clients, 1 to 2 waiting operations per class, every choice of every
+  state, every sequence of events to a bounded depth, and a search for a
+  reachable cycle in which an eligible operation waits for ever; `detail.rs`
+  adds unsettled closes, parking behind a waiting close, connection
+  identity and a room of a few operations;
+- the checks of every test build of the runtime: each decision recomputed
+  by the pure function from the real queue, the owner's live flights and
+  the same external conditions (`LifecycleQueue::check_decision`), the two
+  kept bits checked at every step (`Runtime::check_lifecycle_bits`) and
+  the queue at the end of every drain (`Runtime::check_lifecycle_idle`);
+- the runtime tests `runtime_tests/lifecycle_plan.rs`,
+  `runtime_tests/lifecycle_tables.rs` (how long the oldest eligible
+  operation waits, as a function of its competitors, checked against the
+  plan's claims) and `runtime_tests/lifecycle_wiring.rs`.
+
+The runtime tests that replay the progress counterexamples (the sidecar's
+`counterexample_tests`) were kept, with their assertions, when the
+selection changed: they now exercise the barrier, the reserve and the
+prompt Will read through the plan.
 
 ## Running
 
@@ -216,7 +270,7 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `SubscribeStart` | a SUBSCRIBE admitted with no lifecycle flight live | see the sidecar's `replays` |
 | `SubscribeEnd` | its route change committed | see the sidecar's `replays` |
 | `Done` | quiescence | see the sidecar's `replays` |
-| `Pass` | `Runtime::pop_selected_input`: expiries before session opens | see the sidecar's `replays` |
+| `Pass` | none since the lifecycle choice (see "What the model covers since the lifecycle choice"); the runtime's selection is `Runtime::lifecycle_plan` over `LifecycleQueue::decide`, its set taken first by `Runtime::pop_selected_input` | see the sidecar's `replays` |
 | `PublicationArrives` | a PUBLISH tried with the lifecycle live: held, deferred (`Runtime::retain_deferred`) | see the sidecar's `replays` |
 | `WillOwed` | an end stores a pending Will: `Owner::will_discovery_owed` | see the sidecar's `replays` |
 | `ReconnectArrives` | a CONNECT whose Will check answers pending waits in the runtime's `will_connects` (`Runtime::will_connect_waits`) | see the sidecar's `replays` |

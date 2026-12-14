@@ -417,8 +417,23 @@ TCP and closes nothing; the store worker commits the commands waiting in
 its queue as one transaction (record 0045). Maintenance and up to sixteen
 session lifecycle operations in flight share the writer's reserved control
 lanes of 32 places; consecutive lifecycle commands are committed as one
-transaction (record 0069). Maintenance has four owner control inputs; closure
-has a separate bounded two-facts-per-transport lane. Known terminal operation
+transaction (record 0069). The lifecycle operations that wait for a place
+(session opens, the close, Will-end and detach intents, due session
+expiries) wait in one queue: the connections' operations in the order their
+CONNECT or intent arrived, the expiries in the order they fell due. The
+coordinator admits a set of them when the lifecycle is empty, the kind that
+leads it first: while both kinds wait, a set led by the connections'
+operations is followed by one led by the expiries, and the reverse.
+Operations other than opens take at most twelve of the sixteen places.
+While a set is in flight, nothing joins it if an operation of the other
+kind could be admitted. No two operations of one Client Identifier,
+session or connection are in flight together; among the connections'
+operations a later one sharing any of them with an earlier one waits
+behind it, and an expiry waits behind a waiting close, Will end or detach
+of its session. Maintenance has four owner control inputs. Closure facts
+are bounded at two per transport: a transport's close waits in a lane of
+its own, its end, Will end or detach in the lifecycle queue, both under
+that one bound. Known terminal operation
 timers are removed only after their corresponding owner transition applies.
 
 There are 32,768 incoming exchange entries, eight for each session the
@@ -917,7 +932,10 @@ with its `cause` (`timer_unavailable`, `arm_failed`, `timer_ended`,
 detached session with a finite deadline has one entry in the session expiry
 timer map, bounded by the 4,096 live sessions. Each reactor turn queues at
 most sixteen due sessions, as many as the lifecycle has places (record 0069), and marks them queued to avoid duplicate expiry
-inputs. The separate message expiry scan is described below.
+inputs; the rest wait for the next turn. A queued expiry is admitted from
+the one queue of waiting lifecycle operations, not by a budget of its own:
+see [Bounds and transport](#bounds-and-transport). The separate message
+expiry scan is described below.
 Unknown lifecycle commands retain their OperationId. A session end (Detach,
 Expire, Close, the Will end) whose resolution fences it never executed and is
 still owed: the core keeps the exact end and issues it again under a fresh
