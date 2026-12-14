@@ -1290,12 +1290,13 @@
           "$ref": "primitives.schema.json#/$defs/packet_id"
         },
         "reason": {
-          "description": "The outcome the frame carries, in the vocabulary of the subset. A PUBREC that refuses an admission carries QuotaExceeded when a capacity is the cause and ImplementationSpecificError otherwise.",
+          "description": "The outcome the frame carries, in the vocabulary of the subset. A PUBREC that refuses an admission carries QuotaExceeded when a capacity is the cause and ImplementationSpecificError otherwise; one that refuses a PUBLISH without the write right carries NotAuthorized.",
           "enum": [
             "Success",
             "PacketIdentifierNotFound",
             "QuotaExceeded",
-            "ImplementationSpecificError"
+            "ImplementationSpecificError",
+            "NotAuthorized"
           ]
         },
         "session_present": {

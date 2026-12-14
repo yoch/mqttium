@@ -521,6 +521,7 @@ pub mod transport {
             AckReason::PacketIdentifierNotFound => 0x92,
             AckReason::QuotaExceeded => 0x97,
             AckReason::ImplementationSpecificError => 0x83,
+            AckReason::NotAuthorized => 0x87,
         }
     }
 

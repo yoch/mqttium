@@ -257,6 +257,11 @@ pub enum AckReason {
     /// in which no quota is involved: `Fenced`, `PreconditionFailed` and
     /// `EpochClosed`.
     ImplementationSpecificError,
+    /// PUBREC refusing a PUBLISH its client may not write on that topic
+    /// (MQTT 5 section 3.5.2.1, reason code 0x87). Nothing was admitted and
+    /// the exchange ends. MQTT 3.1.1 has no reason code: the PUBREC is the
+    /// plain one and the publication is routed nowhere.
+    NotAuthorized,
 }
 
 impl AckReason {
@@ -289,6 +294,10 @@ pub enum PubackReason {
     NoMatchingSubscribers,
     QuotaExceeded,
     ImplementationSpecificError,
+    /// The client may not write on that topic (MQTT 5 section 3.4.2.1,
+    /// reason code 0x87): the publication is routed nowhere. MQTT 3.1.1 has
+    /// no reason code: the PUBACK is the plain one.
+    NotAuthorized,
 }
 
 impl PubackReason {
@@ -320,6 +329,7 @@ impl PubackReason {
             Self::NoMatchingSubscribers => 0x10,
             Self::QuotaExceeded => 0x97,
             Self::ImplementationSpecificError => 0x83,
+            Self::NotAuthorized => 0x87,
         }
     }
 }
@@ -392,6 +402,17 @@ mod tests {
                 "{rejection:?}: no quota is involved"
             );
         }
+    }
+
+    // Record 0081: a PUBLISH without the write right is refused with 0x87,
+    // a reason both acknowledgements may carry, and never a success.
+    #[test]
+    fn not_authorized_is_a_refusal_with_0x87() {
+        assert_eq!(PubackReason::NotAuthorized.to_wire(), 0x87);
+        assert!(!PubackReason::NotAuthorized.is_success());
+        assert!(Qos2Ack::Pubrec.accepts(0x87));
+        assert!(!Qos2Ack::Pubcomp.accepts(0x87));
+        assert_ne!(AckReason::NotAuthorized, AckReason::ImplementationSpecificError);
     }
 
     // Record 0049: 0x10 is a success of the PUBACK, and no refusal maps to
