@@ -61,6 +61,18 @@ impl State {
         self.check(ReceiptClass::Control).is_ok()
     }
 
+    /// The control receipts that can still be issued: one per lifecycle
+    /// or Will command (`check`), `usize::MAX` without receipts.
+    pub(super) fn control_free(&self) -> usize {
+        if !self.enabled {
+            return usize::MAX;
+        }
+        if !self.registered {
+            return 0;
+        }
+        RECEIPT_WINDOW.saturating_sub(self.entries.len())
+    }
+
     fn check(&self, class: ReceiptClass) -> Result<(), Stop> {
         if !self.enabled {
             return Ok(());

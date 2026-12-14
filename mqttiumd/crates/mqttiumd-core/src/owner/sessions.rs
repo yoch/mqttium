@@ -106,6 +106,41 @@ impl PersistRoom {
     pub const UNBOUNDED: Self = Self { free: usize::MAX };
 }
 
+/// A lifecycle operation as the adapter's choice of what to admit reads
+/// it (`Owner::lifecycle_profile`): the identities by which it collides
+/// with a live flight, and what it needs of the live flights.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LifecycleProfile {
+    pub client_id: SharedBytes,
+    /// The stored session it acts on, if any.
+    pub session: Option<SessionId>,
+    /// Its connection; `None` for an expiry.
+    pub connection: Option<ConnectionGeneration>,
+    /// A session open, of any form.
+    pub opens: bool,
+    /// A live takeover, a destructive clean start or an expired
+    /// replacement: it runs alone.
+    pub exclusive: bool,
+    /// A fresh open: it needs a place among the sessions.
+    pub creates_session: bool,
+    /// It may leave a fenced end.
+    pub may_fence: bool,
+}
+
+/// What bounds the lifecycle operations admitted before a dispatch
+/// (`Owner::lifecycle_room`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LifecycleRoom {
+    /// Lifecycle `Persist`s the room admits beside those in the box.
+    pub persist: usize,
+    /// Control receipts that can still be issued.
+    pub control_receipts: usize,
+    /// Sessions that can still be created.
+    pub fresh_sessions: usize,
+    /// A subscription change holds every lifecycle command.
+    pub control_pending: bool,
+}
+
 /// A step whose lifecycle or Will `Persist` finds no room for its answer:
 /// it waits for an answer to be disposed of.
 pub(super) fn no_persist_room() -> Stop {
@@ -653,6 +688,182 @@ impl Owner {
             !self.fenced_ends_full()
         };
         fenced_room && self.lifecycle_joins(joining)
+    }
+    /// What the adapter's choice of the lifecycle operations to admit
+    /// reads of a waiting lifecycle input (ADR 0069): the identities and
+    /// the needs its step would present to the admission of the live
+    /// flights (`lifecycle_admits`), judged now; an open as of `now`.
+    /// `None` for an input that is no lifecycle operation, or whose step
+    /// would find nothing to act on (an end of a session no longer held):
+    /// it joins nothing.
+    #[must_use]
+    pub fn lifecycle_profile(&self, input: &Input, now: Option<u64>) -> Option<LifecycleProfile> {
+        let end = |session: SessionId, connection: Option<ConnectionGeneration>| {
+            let held = self
+                .session_by_id
+                .get(&session)
+                .and_then(|&idx| self.sessions.as_slice().get(idx))?;
+            Some(LifecycleProfile {
+                client_id: held.client_id.clone(),
+                session: Some(held.id),
+                connection,
+                opens: false,
+                exclusive: false,
+                creates_session: false,
+                may_fence: true,
+            })
+        };
+        match input {
+            Input::OpenSession {
+                connection,
+                client_id,
+                clean_start,
+                expiry,
+            } => Some(self.open_profile(*connection, client_id, *clean_start, *expiry, now, false)),
+            Input::OpenSessionAt {
+                connection,
+                client_id,
+                clean_start,
+                expiry,
+                now: at,
+            } => Some(self.open_profile(
+                *connection,
+                client_id,
+                *clean_start,
+                *expiry,
+                Some(now.unwrap_or(*at)),
+                false,
+            )),
+            Input::OpenSessionWillAt {
+                connection,
+                client_id,
+                clean_start,
+                expiry,
+                now: at,
+                ..
+            } => Some(self.open_profile(
+                *connection,
+                client_id,
+                *clean_start,
+                *expiry,
+                Some(now.unwrap_or(*at)),
+                true,
+            )),
+            Input::EndSessionWill { connection, .. }
+            | Input::EndSession { connection, .. }
+            | Input::DetachSession { connection, .. } => {
+                end(connection.session, Some(connection.generation))
+            }
+            Input::ExpireSession { guard, .. } => end(guard.session, None),
+            _ => None,
+        }
+    }
+    /// The client of the stored session `session`, if it is held.
+    #[must_use]
+    pub fn session_client(&self, session: SessionId) -> Option<&SharedBytes> {
+        self.session_by_id
+            .get(&session)
+            .and_then(|&idx| self.sessions.as_slice().get(idx))
+            .map(|held| &held.client_id)
+    }
+    /// `lifecycle_profile` of an open, as `plan_session_open` judges it.
+    fn open_profile(
+        &self,
+        connection: ConnectionGeneration,
+        client_id: &SharedBytes,
+        clean_start: bool,
+        expiry: SessionExpiry,
+        now: Option<u64>,
+        with_will: bool,
+    ) -> LifecycleProfile {
+        let known = self
+            .session_by_client
+            .get(client_id)
+            .and_then(|&idx| self.sessions.as_slice().get(idx));
+        let creates_session = known.is_none();
+        let non_destructive_resume = known.is_some_and(|s| {
+            !clean_start
+                && s.connection.is_none()
+                && s.expiry != SessionExpiry::OnDisconnect
+                && !s
+                    .detached()
+                    .and_then(|d| d.deadline)
+                    .is_some_and(|deadline| now.is_some_and(|now| now >= deadline))
+        });
+        let exclusive = !(creates_session || non_destructive_resume);
+        LifecycleProfile {
+            client_id: client_id.clone(),
+            session: known.map(|s| s.id),
+            connection: Some(connection),
+            opens: true,
+            exclusive,
+            creates_session,
+            may_fence: exclusive || (!with_will && expiry == SessionExpiry::OnDisconnect),
+        }
+    }
+    /// The live lifecycle flights as `lifecycle_profile` presents a
+    /// waiting operation, in their order: the session each acts on, and no
+    /// connection for an expiry.
+    pub fn lifecycle_profiles(&self) -> impl Iterator<Item = LifecycleProfile> + '_ {
+        self.lifecycle.iter().map(|f| LifecycleProfile {
+            client_id: f.client_id.clone(),
+            session: Self::target_session(&f.command.action),
+            connection: (!matches!(f.command.action, SessionAction::Expire { .. }))
+                .then_some(f.connection),
+            opens: f.opens(),
+            exclusive: f.exclusive,
+            creates_session: f.creates_session,
+            may_fence: f.may_fence,
+        })
+    }
+    /// The session each fenced end guards, if any, in their order.
+    pub fn fenced_end_sessions(&self) -> impl Iterator<Item = Option<SessionId>> + '_ {
+        self.fenced_ends
+            .iter()
+            .map(|end| end.guard().map(|g| g.session))
+    }
+    /// The number of fenced ends kept.
+    #[must_use]
+    pub fn fenced_end_count(&self) -> usize {
+        self.fenced_ends.len()
+    }
+    /// What bounds the number of lifecycle operations that can be
+    /// admitted one after the other before a dispatch (ADR 0069): the
+    /// `Persist`s the room set before the step admits beside those
+    /// waiting in the box (`persist_admitted`), the control receipts, the
+    /// sessions that can still be created, and whether a subscription
+    /// change holds every lifecycle command.
+    #[must_use]
+    pub fn lifecycle_room(&self) -> LifecycleRoom {
+        let persist = if self.persist_room.free == usize::MAX {
+            usize::MAX
+        } else {
+            self.persist_room
+                .free
+                .saturating_sub(self.outbox.control_persists())
+        };
+        LifecycleRoom {
+            persist,
+            control_receipts: self.receipts.control_free(),
+            fresh_sessions: self.sessions.capacity().saturating_sub(self.sessions.len()),
+            control_pending: self.pubsub.control_pending(),
+        }
+    }
+    /// A digest of the live lifecycle flights and fenced ends: it changes
+    /// whenever one joins or leaves, a follow-up replacing its flight in
+    /// place included.
+    #[must_use]
+    pub fn lifecycle_digest(&self) -> u64 {
+        let mut digest = ((self.lifecycle.len() as u64) << 32) | self.fenced_ends.len() as u64;
+        for flight in &self.lifecycle {
+            digest = digest
+                .rotate_left(7)
+                .wrapping_add(flight.in_flight.operation.sequence().get());
+        }
+        for end in &self.fenced_ends {
+            digest = digest.rotate_left(5).wrapping_add(end.deadline.get());
+        }
+        digest
     }
     #[must_use]
     pub fn session_status(&self) -> SessionStatus {
