@@ -352,7 +352,8 @@ impl Owner {
             &self.session_by_id,
             Some(intent.client_id.as_slice()),
             intent.spec.topic.as_slice(),
-            Qos::AtLeastOnce,
+            // The Will is published at the QoS its client asked for.
+            intent.spec.qos,
             limits.max_targets.min(super::routing::MAX_TARGETS as u32),
         ) {
             Ok(selected) => selected,
