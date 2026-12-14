@@ -499,3 +499,111 @@ fn a_deferred_publication_is_not_retried_while_the_lifecycle_stays_live() {
     let refused = DEFERRED_RETRIES_REFUSED.with(std::cell::Cell::get);
     assert_eq!(refused, 0, "retries refused again: {found:?}");
 }
+
+/// `count` sessions named `prefix-n` of `seconds` expiry, detached by
+/// their transport's loss.
+fn detached_named(runtime: &mut Runtime<'_>, prefix: &str, count: usize, seconds: u32) {
+    for n in 0..count {
+        let (generation, mut client) = peer(runtime);
+        let mut connect = quiet_connect(format!("{prefix}-{n}").as_bytes());
+        connect.expiry = SessionExpiry::After(seconds);
+        runtime.connect(generation, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        read_frame(&mut client);
+        runtime.close(generation, "test_lost").unwrap();
+        settle(runtime);
+    }
+}
+
+/// Claim 2: the oldest eligible interactive operation (an exclusive open)
+/// arrives while an interactive group is live and sixteen expiries wait:
+/// it is admitted after that group and one background group.
+fn exclusive_open_behind_its_class_with_expiries_waiting() -> Waited {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    let mut found = None;
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        detached_named(runtime, "due", 16, 1);
+        detached_subject(runtime);
+        runtime.hold_effects = true;
+        let (lead, _lead_socket) = patient_peer(runtime);
+        runtime.connect(lead, quiet_connect(b"lead")).unwrap();
+        read_will_checks(runtime);
+        runtime.drain_inputs().unwrap();
+        assert!(runtime.owner.lifecycle_op_for_connection(lead).is_some());
+        queue_expiries(runtime, &clock, 16);
+        let (subject, _client) = patient_peer(runtime);
+        runtime
+            .connect(subject, subject_connect(true, SessionExpiry::After(600)))
+            .unwrap();
+        read_will_checks(runtime);
+        runtime.drain_inputs().unwrap();
+        runtime.hold_effects = false;
+        found = Some(waited(runtime, open_live(subject), is_expiry, |_| {}));
+        settle(runtime);
+    });
+    found.unwrap()
+}
+
+/// Claim 4: the oldest eligible expiry falls due while a background group
+/// is live and sixteen opens wait: it is admitted after that group and
+/// one interactive group.
+fn expiry_behind_its_class_with_opens_waiting() -> Waited {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    let mut found = None;
+    with_runtime_sessions(
+        128,
+        256,
+        TestWriter::Single(clock.clone()),
+        Hooks::default(),
+        |runtime, _| {
+            runtime.set_limits(Limits::new(128));
+            detached_named(runtime, "lead", 12, 1);
+            detached_named(runtime, "late", 1, 2);
+            queue_expiries(runtime, &clock, 12);
+            runtime.hold_effects = true;
+            runtime.drain_inputs().unwrap();
+            assert_eq!(runtime.owner.lifecycle_count(), 12);
+            let mut sockets = Vec::new();
+            for n in 0..16 {
+                let (generation, socket) = patient_peer(runtime);
+                runtime
+                    .connect(generation, quiet_connect(format!("open-{n}").as_bytes()))
+                    .unwrap();
+                sockets.push(socket);
+            }
+            read_will_checks(runtime);
+            runtime.drain_inputs().unwrap();
+            clock.set(sample(2_000_000_000));
+            while expiries_waiting(runtime) == 0 {
+                runtime.expire_sessions().unwrap();
+            }
+            runtime.hold_effects = false;
+            found = Some(waited(
+                runtime,
+                |r| expiries_waiting(r) == 0,
+                is_interactive,
+                |_| {},
+            ));
+            settle(runtime);
+        },
+    );
+    found.unwrap()
+}
+
+/// Claims 2 and 4 at the runtime's sizes: two groups, and at most twelve
+/// expiries or sixteen interactive operations admitted after its arrival.
+#[test]
+fn the_oldest_eligible_operation_behind_its_own_class_waits_two_groups() {
+    let interactive = exclusive_open_behind_its_class_with_expiries_waiting();
+    let background = expiry_behind_its_class_with_opens_waiting();
+    println!("TABLE claim 2 (exclusive open): {interactive:?}");
+    println!("TABLE claim 4 (expiry): {background:?}");
+    assert!(
+        interactive.groups <= 2 && interactive.admissions <= 12,
+        "claim 2: {interactive:?}"
+    );
+    assert!(
+        background.groups <= 2 && background.admissions <= 16,
+        "claim 4: {background:?}"
+    );
+}

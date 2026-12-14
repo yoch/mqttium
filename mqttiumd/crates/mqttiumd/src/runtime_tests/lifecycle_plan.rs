@@ -215,43 +215,6 @@ fn room_below_the_set_size_admits_what_fits() {
     });
 }
 
-/// Property: a member the owner refuses goes back to its key with the
-/// members behind it, the set stops, and no plan is made again until an
-/// answer of the store or a dispatch (the refusal latch): the
-/// drain does not spin on it. The test refuses every expiry for want of
-/// result slots, then lets them go.
-#[test]
-fn a_refused_member_latches_the_choice_until_an_answer_or_a_dispatch() {
-    let clock = Arc::new(FakeClock::new(sample(0)));
-    with_runtime_clock(128, clock.clone(), |runtime, _| {
-        detached_expiring(runtime, "due", 3);
-        queue_expiries(runtime, &clock, 3);
-        runtime.force_result_slots = Some(|input| matches!(input, Input::ExpireSession { .. }));
-        runtime.lifecycle_plans.clear();
-        runtime.drain_inputs().unwrap();
-        assert_eq!(
-            runtime.lifecycle_plans.len(),
-            1,
-            "planned again while latched"
-        );
-        assert!(runtime.lifecycle.latched());
-        assert_eq!(runtime.lifecycle.expiries_waiting(), 3, "a member was lost");
-        assert_eq!(runtime.owner.lifecycle_count(), 0);
-        // Nothing changes: no plan, and the pass waits.
-        runtime.drain_inputs().unwrap();
-        assert_eq!(runtime.lifecycle_plans.len(), 1);
-        assert_eq!(runtime.lifecycle_untried(), 0);
-        runtime.force_result_slots = None;
-        runtime.lifecycle.clear_latch();
-        runtime.drain_inputs().unwrap();
-        assert_eq!(runtime.owner.lifecycle_count(), 3);
-        group(runtime);
-        until(runtime, |r| {
-            r.lifecycle.is_empty() && r.lifecycle_inflight.is_empty()
-        });
-    });
-}
-
 /// Property: an ordinary PUBLISH with nothing waiting in the lifecycle
 /// queue gains no check of it: no plan, no signature, no walk. A hundred
 /// QoS 1 publications.
@@ -266,10 +229,15 @@ fn a_publication_with_nothing_waiting_costs_no_lifecycle_choice() {
         assert_eq!(read_frame(&mut publishing).0, 0x20);
         runtime.lifecycle_plans.clear();
         runtime.lifecycle.walked = (0, 0);
+        // Each publication waits for its PUBACK, as a client within its
+        // Receive Maximum: handed on faster than the window the broker
+        // grants is released (a PUBACK released once its write is seen),
+        // the ninth would find the window full and be deferred.
         for n in 1..=100u16 {
             runtime.packet(publisher, 0x32, publish_body(n)).unwrap();
             runtime.drain_inputs().unwrap();
             group(runtime);
+            assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
         }
         assert!(runtime.lifecycle.is_empty());
         assert!(runtime.lifecycle_plans.is_empty(), "a plan was made");

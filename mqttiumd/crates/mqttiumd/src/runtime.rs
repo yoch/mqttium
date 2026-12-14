@@ -1764,6 +1764,9 @@ struct Runtime<'a> {
     /// the unsettled lifecycle closes were last looked at
     /// (`settle_lifecycle_closes`).
     lifecycle_settle_due: bool,
+    /// The members of the set just admitted after its first: steps the
+    /// drain's budget grows by (`drain_inputs`).
+    lifecycle_extra_steps: usize,
     /// Every decision of the lifecycle choice, in order (tests).
     #[cfg(test)]
     lifecycle_plans: Vec<lifecycle_queue::waiting::Decision>,
@@ -3503,8 +3506,8 @@ impl Runtime<'_> {
     }
 
     /// The unsettled lifecycle closes whose close condition now holds
-    /// become candidates: read at every plan opportunity while one waits,
-    /// as the closing lane read it at every drain.
+    /// become candidates: read once after each release that may settle
+    /// them (`closes_may_settle`), not at every plan.
     fn settle_lifecycle_closes(&mut self) {
         self.lifecycle_settle_due = false;
         let generations = &self.closing_generations;
@@ -3530,7 +3533,11 @@ impl Runtime<'_> {
                 self.lifecycle.planned_len() == 0
                     && (self.lifecycle_settle_due
                         || (self.lifecycle.has_candidates()
-                            && self.lifecycle.plan_owed(&self.lifecycle_signature()))),
+                            && self.lifecycle.plan_owed(
+                                &self.lifecycle_signature(),
+                                &self.owner,
+                                self.session_now().ok(),
+                            ))),
             )
     }
 
@@ -3579,12 +3586,15 @@ impl Runtime<'_> {
     /// lifecycle is empty and lacks room for a whole set; a set is never
     /// held for room: what fits is admitted.
     fn lifecycle_plan(&mut self) -> Result<bool, Failure> {
-        self.settle_lifecycle_closes();
+        if self.lifecycle_settle_due {
+            self.settle_lifecycle_closes();
+        }
         if !self.lifecycle.has_candidates() {
             return Ok(false);
         }
         let signature = self.lifecycle_signature();
-        if !self.lifecycle.plan_owed(&signature) {
+        let now = self.session_now()?;
+        if !self.lifecycle.plan_owed(&signature, &self.owner, Some(now)) {
             return Ok(false);
         }
         if self.owner.lifecycle_count() == 0
@@ -3606,10 +3616,9 @@ impl Runtime<'_> {
         self.owner.set_persist_room(self.persist_room(None));
         let signature = self.lifecycle_signature();
         let ext = signature.external;
-        let now = self.session_now()?;
-        let (decision, walked) =
-            self.lifecycle
-                .decide(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS);
+        let decided = self
+            .lifecycle
+            .decide(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS);
         #[cfg(test)]
         {
             self.lifecycle.check_consistent();
@@ -3618,12 +3627,16 @@ impl Runtime<'_> {
                 &ext,
                 Some(now),
                 LIFECYCLE_LIMITS,
-                &decision,
+                &decided.decision,
             );
-            self.lifecycle_plans.push(decision.clone());
+            self.lifecycle_plans.push(decided.decision.clone());
         }
-        let planned = self.lifecycle.adopt(decision, walked, signature);
-        if let lifecycle_queue::waiting::Planned::Admit(_) = planned {
+        let planned = self.lifecycle.adopt(decided, signature);
+        if let lifecycle_queue::waiting::Planned::Admit(admitted) = planned {
+            // The members after the first take their steps of the drain's
+            // budget too, which grows by them: the inputs already counted
+            // keep their places (`drain_inputs`).
+            self.lifecycle_extra_steps = admitted.saturating_sub(1);
             for input in self.lifecycle.planned_inputs_mut() {
                 if let Input::OpenSessionWillAt { now: at, .. }
                 | Input::OpenSessionAt { now: at, .. } = input
@@ -3767,6 +3780,8 @@ impl Runtime<'_> {
     #[cfg(test)]
     fn check_lifecycle_idle(&mut self) {
         self.lifecycle.check_consistent();
+        // Every expiry waiting (not one being stepped) has its session's
+        // timer: an expiry outliving its timer is stale.
         // No close settled without a release that says so: otherwise it
         // would wait unsettled with nothing to look at it again.
         if !self.lifecycle_settle_due {
@@ -3787,9 +3802,8 @@ impl Runtime<'_> {
     }
 
     /// After every step outside the data plane and at every drain's end
-    /// (tests): an expiry waits only with its session's timer, and a
-    /// decision that held is still a hold unless a plan is owed: nothing it
-    /// read changed without changing its signature.
+    /// (tests): a decision that held is still a hold unless a plan is owed:
+    /// nothing it read changed without changing its signature.
     #[cfg(test)]
     fn check_lifecycle_held(&mut self) {
         // Every expiry waiting (not one being stepped) has its session's
@@ -3814,13 +3828,14 @@ impl Runtime<'_> {
             return;
         }
         let signature = self.lifecycle_signature();
-        if self.lifecycle.plan_owed(&signature) {
+        let now = self.session_now().ok();
+        if self.lifecycle.plan_owed(&signature, &self.owner, now) {
             return;
         }
-        let now = self.session_now().ok();
-        let (decision, _) =
-            self.lifecycle
-                .decide(&self.owner, &signature.external, now, LIFECYCLE_LIMITS);
+        let decision = self
+            .lifecycle
+            .decide(&self.owner, &signature.external, now, LIFECYCLE_LIMITS)
+            .decision;
         assert!(
             !matches!(decision, lifecycle_queue::waiting::Decision::Admit(_)),
             "lifecycle_idle_with_admission: the choice would admit {decision:?} and no plan is owed"
@@ -6795,16 +6810,19 @@ impl Runtime<'_> {
     }
 
     /// Drops the expiry timer of `session`, if any, and its deadline.
+    /// Its expiry waiting in the lifecycle queue, if any, goes with it:
+    /// one left would be stale, and expiries of one session would
+    /// accumulate.
     fn forget_expiry(&mut self, session: SessionId) {
         if self.expiry_timers.remove(&session).is_some() {
             self.session_deadlines.prune(&self.expiry_timers);
         }
+        self.lifecycle.cancel_expiries(session);
     }
 
     fn retire_session(&mut self, retired: SessionId) -> Result<(), Failure> {
         self.bindings_dirty = true;
         self.forget_expiry(retired);
-        self.lifecycle.cancel_expiries(retired);
         self.session_cardinality_dirty = true;
         self.sessions.retain(|_, cached| cached.id != retired);
         self.session_ids.remove(&retired);
@@ -6991,11 +7009,7 @@ impl Runtime<'_> {
             // by member, before any dispatch (ADR 0069): the budget does
             // not cut it.
             while steps_taken < step_budget || self.lifecycle.planned_len() != 0 {
-                // The members of a set after its first take no step of the
-                // budget: the plan that admitted the set took one.
-                if self.lifecycle.planned_len() == 0 {
-                    steps_taken += 1;
-                }
+                steps_taken += 1;
                 // The input is popped once, straight into the slot the core
                 // steps in place: every check below borrows it there.
                 let mut from_retry = false;
@@ -7008,13 +7022,22 @@ impl Runtime<'_> {
                 {
                     self.pop_ordinary_input()
                 } else {
-                    self.pop_selected_input(
+                    let selected = self.pop_selected_input(
                         &mut from_retry,
                         &mut control_budget,
                         &mut closing_budget,
                         &mut terminal_budget,
                         &mut expiry_turn,
-                    )?
+                    )?;
+                    // A set admitted: its other members take steps of the
+                    // budget, which grows by them, never past the drain's
+                    // bound and the rest of one set.
+                    if self.lifecycle_extra_steps != 0 {
+                        step_budget = step_budget
+                            .saturating_add(std::mem::take(&mut self.lifecycle_extra_steps))
+                            .min(self.limits.drain_steps);
+                    }
+                    selected
                 };
                 let Some(input) = input_slot.as_mut() else {
                     break;
@@ -7387,6 +7410,12 @@ impl Runtime<'_> {
                         applied = true;
                         if facts.other {
                             self.applied_other_first(&facts)?;
+                            // An answer, a deadline or a lifecycle step may
+                            // resolve a session's release: a close waiting
+                            // unsettled may now hold its condition.
+                            if self.lifecycle.has_unsettled() {
+                                self.lifecycle_settle_due = true;
+                            }
                         }
                         if facts.stepped_release && self.owner.release_wake_owed() {
                             self.release_requested();
@@ -7592,8 +7621,13 @@ impl Runtime<'_> {
                 } else {
                     // While members of a planned set remain, nothing is
                     // dispatched: the set goes to the writer whole.
+                    // A set ended is dispatched at once, whatever its
+                    // members: no other input steps between them and the
+                    // dispatch.
+                    let set_ends = self.lifecycle.take_set_end();
                     let must_dispatch = (!applied || self.lifecycle.planned_len() == 0)
-                        && (!applied
+                        && (set_ends
+                            || !applied
                             || !facts.fast_batch_step
                             || self.single_step_hooks()
                             || self.owner.outbox().free_slots() < 16
@@ -8000,6 +8034,9 @@ impl Runtime<'_> {
                     .is_some()
                 {
                     let open = slot.take().expect("taken above");
+                    // It leaves the planned set first: closing its
+                    // incumbent may drain the inputs again.
+                    self.lifecycle.member_disposed();
                     self.open_blocked_again(open)?;
                     return Ok(false);
                 }

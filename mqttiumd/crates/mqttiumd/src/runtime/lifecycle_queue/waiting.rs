@@ -134,7 +134,7 @@ impl From<LifecycleProfile> for Sim {
 /// What the choice reads of a waiting operation now: its needs, from the
 /// owner's view of its step (`Owner::lifecycle_profile`), its identities
 /// as queued.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct Needs {
     pub(in crate::runtime) opens: bool,
     pub(in crate::runtime) exclusive: bool,
@@ -217,6 +217,18 @@ pub(in crate::runtime) struct LifecycleQueue {
     held: Option<Signature>,
     /// Every change of the containers a plan reads.
     mutations: u64,
+    /// The operations in the queue, wherever they wait, the member being
+    /// stepped included: kept where they enter and leave, so that the step
+    /// loop's emptiness test is one read (checked against the containers
+    /// in test builds).
+    occupied: usize,
+    /// The last member of a planned set was taken: the set is dispatched
+    /// after its step (`take_set_end`).
+    set_ended: bool,
+    /// What the last decision that held read of the owner's view of each
+    /// waiting operation it looked at (`needs_of`): a hold stands only
+    /// while each still reads the same (`held_reads_changed`).
+    held_reads: Vec<(Place, Needs)>,
     /// The waiting operations a plan inspected, the last one, and the
     /// most of any. Tests.
     #[cfg(test)]
@@ -230,13 +242,18 @@ impl LifecycleQueue {
     /// Nothing waits, nothing planned: one test of the hot path.
     #[inline]
     pub(in crate::runtime) fn is_empty(&self) -> bool {
-        self.opens.is_empty()
-            && self.closes.is_empty()
-            && self.unsettled.is_empty()
-            && self.expiries.is_empty()
-            && self.parked_count == 0
-            && self.planned.is_empty()
-            && self.current.is_none()
+        self.occupied == 0
+    }
+
+    /// Whether a close waits unsettled.
+    pub(in crate::runtime) fn has_unsettled(&self) -> bool {
+        !self.unsettled.is_empty()
+    }
+
+    /// Whether the member just stepped was the last of its set (once).
+    #[inline]
+    pub(in crate::runtime) fn take_set_end(&mut self) -> bool {
+        std::mem::take(&mut self.set_ended)
     }
 
     /// Every waiting operation, planned ones included.
@@ -373,6 +390,7 @@ impl LifecycleQueue {
             seq: self.seq(),
         };
         self.mutations += 1;
+        self.occupied += 1;
         if self.blocked(w.session) {
             self.park(Place::Open(key), w);
             return;
@@ -396,6 +414,7 @@ impl LifecycleQueue {
             seq: self.seq(),
         };
         self.mutations += 1;
+        self.occupied += 1;
         self.close_of.insert(generation, key);
         self.index(key, &w);
         if let Some(session) = w.session {
@@ -417,6 +436,7 @@ impl LifecycleQueue {
         self.next_due += 1;
         let due = self.next_due;
         self.mutations += 1;
+        self.occupied += 1;
         if let Some(session) = w.session {
             self.expiry_of.insert((session, due));
         }
@@ -551,6 +571,7 @@ impl LifecycleQueue {
         for due in dues {
             if self.expiries.remove(&due).is_some() {
                 self.expiry_of.remove(&(session, due));
+                self.occupied -= 1;
                 removed = true;
             } else if let Some(parked) = self.parked.get_mut(&session) {
                 let before = parked.len();
@@ -558,6 +579,7 @@ impl LifecycleQueue {
                 if parked.len() < before {
                     self.parked_count -= 1;
                     self.parked_expiries -= 1;
+                    self.occupied -= 1;
                     self.expiry_of.remove(&(session, due));
                 }
                 if parked.is_empty() {
@@ -584,6 +606,7 @@ impl LifecycleQueue {
             let w = self.opens.remove(&key).expect("an open of the connection");
             self.unindex(key, &w.identity());
             self.mutations += 1;
+            self.occupied -= 1;
         }
         // A parked open of the connection.
         let mut emptied = Vec::new();
@@ -595,6 +618,7 @@ impl LifecycleQueue {
             let gone = before - parked.len();
             if gone > 0 {
                 self.parked_count -= gone;
+                self.occupied -= gone;
                 self.mutations += 1;
             }
             if parked.is_empty() {
@@ -612,6 +636,7 @@ impl LifecycleQueue {
     pub(in crate::runtime) fn take_planned(&mut self) -> Option<Input> {
         let (place, w) = self.planned.pop_front()?;
         debug_assert!(self.current.is_none(), "one member at a time");
+        self.set_ended = self.planned.is_empty();
         let id = w.identity();
         self.current = Some((place, id));
         Some(w.input)
@@ -638,6 +663,7 @@ impl LifecycleQueue {
 
     fn depart(&mut self, place: Place, id: &Identity) {
         self.mutations += 1;
+        self.occupied -= 1;
         match place {
             Place::Open(key) => self.unindex(key, id),
             Place::Close(key) | Place::Unsettled(key) => {
@@ -726,13 +752,34 @@ impl LifecycleQueue {
 
     /// Whether a plan may admit something that the last one did not:
     /// operations wait, no refused member waits for an answer, and the
-    /// signature changed since the last plan that held.
+    /// signature changed since the last plan that held, or what it read of
+    /// a waiting operation did.
     #[inline]
-    pub(in crate::runtime) fn plan_owed(&self, signature: &Signature) -> bool {
+    pub(in crate::runtime) fn plan_owed(
+        &self,
+        signature: &Signature,
+        owner: &Owner,
+        now: Option<u64>,
+    ) -> bool {
         self.planned.is_empty()
             && self.current.is_none()
             && !self.latched
-            && self.held.as_ref() != Some(signature)
+            && (self.held.as_ref() != Some(signature) || self.held_reads_changed(owner, now))
+    }
+
+    /// Whether what the last hold read of a waiting operation reads
+    /// otherwise now (a session bound or unbound, created or retired): the
+    /// hold no longer stands. Bounded by what that decision inspected.
+    pub(in crate::runtime) fn held_reads_changed(&self, owner: &Owner, now: Option<u64>) -> bool {
+        self.held_reads.iter().any(|(place, needs)| {
+            let waiting = match place {
+                Place::Open(key) => self.opens.get(key),
+                Place::Close(key) => self.closes.get(key),
+                Place::Unsettled(key) => self.unsettled.get(key),
+                Place::Expiry(due) => self.expiries.get(due),
+            };
+            waiting.is_none_or(|w| needs_of(owner, &w.input, now) != *needs)
+        })
     }
 
     /// The containers' change count, for the signature.
@@ -855,10 +902,11 @@ impl LifecycleQueue {
         ext: &External,
         now: Option<u64>,
         limits: Limits,
-    ) -> (Decision, usize) {
+    ) -> Decided {
         let mut walked = 0usize;
+        let mut reads: Vec<(Place, Needs)> = Vec::new();
         if !self.has_candidates() {
-            return (Decision::Nothing, walked);
+            return Decided::new(Decision::Nothing, walked, reads);
         }
         let live: Vec<Sim> = owner.lifecycle_profiles().map(Sim::from).collect();
         let fenced: Vec<Option<SessionId>> = owner.fenced_end_sessions().collect();
@@ -868,14 +916,14 @@ impl LifecycleQueue {
             || ext.room == 0
             || fenced.len() >= limits.places
         {
-            return (Decision::Hold, walked);
+            return Decided::new(Decision::Hold, walked, reads);
         }
         if empty && ((ext.will_connect_waits && ext.will_read_startable) || ext.route_retry_ready) {
-            return (Decision::Hold, walked);
+            return Decided::new(Decision::Hold, walked, reads);
         }
         let barrier = ext.route_deferred || ext.will_connect_waits;
         if !empty && (barrier || live.len() >= limits.places || live.iter().any(|f| f.exclusive)) {
-            return (Decision::Hold, walked);
+            return Decided::new(Decision::Hold, walked, reads);
         }
         if !empty {
             let other_bg = !self.turn.cohort_bg;
@@ -890,7 +938,7 @@ impl LifecycleQueue {
                 let Some((place, w)) = next else { break };
                 Self::walk(&mut walked);
                 if self.eligible(place, w, &live, &fenced) {
-                    return (Decision::Hold, walked);
+                    return Decided::new(Decision::Hold, walked, reads);
                 }
                 match place {
                     Place::Expiry(due) => cursor_b = Some(due),
@@ -911,9 +959,17 @@ impl LifecycleQueue {
         let mut cursor_i: Option<Key> = None;
         let mut cursor_b: Option<u64> = None;
         let end_places = limits.places - limits.open_reserve;
+        // Beside live flights the other class has no eligible operation
+        // (the hold above): flights only join, so it has none in the whole
+        // set and is not walked again.
+        let classes: &[bool] = if empty {
+            &[bg_leads, !bg_leads]
+        } else {
+            std::slice::from_ref(&bg_leads)
+        };
         'set: while out.len() < cap {
             let ends_full = sim.iter().filter(|f| !f.opens).count() >= end_places;
-            for bg in [bg_leads, !bg_leads] {
+            for &bg in classes {
                 if bg && ends_full {
                     continue;
                 }
@@ -935,18 +991,17 @@ impl LifecycleQueue {
                         continue;
                     }
                     let needs = needs_of(owner, &w.input, now);
+                    reads.push((place, needs));
                     // One that needs an empty lifecycle joins only an empty
                     // one: otherwise the set ends, or holds when empty.
                     if Self::needs_empty(needs, &sim, fenced.len(), ext, limits) && !sim.is_empty()
                     {
-                        return (
-                            if out.is_empty() {
-                                Decision::Hold
-                            } else {
-                                Decision::Admit(out)
-                            },
-                            walked,
-                        );
+                        let decision = if out.is_empty() {
+                            Decision::Hold
+                        } else {
+                            Decision::Admit(out)
+                        };
+                        return Decided::new(decision, walked, reads);
                     }
                     sim.push(Sim {
                         client: w.client.clone(),
@@ -966,27 +1021,29 @@ impl LifecycleQueue {
             }
             break;
         }
-        if out.is_empty() {
-            (Decision::Nothing, walked)
+        let decision = if out.is_empty() {
+            Decision::Nothing
         } else {
-            (Decision::Admit(out), walked)
-        }
+            Decision::Admit(out)
+        };
+        Decided::new(decision, walked, reads)
     }
 
     /// Adopts a decision of `decide` (`walked`: the operations it
     /// inspected): the members admitted move to the planned set, in their
     /// order; a hold or nothing records `signature`.
-    pub(in crate::runtime) fn adopt(
-        &mut self,
-        decision: Decision,
-        walked: usize,
-        signature: Signature,
-    ) -> Planned {
+    pub(in crate::runtime) fn adopt(&mut self, decided: Decided, signature: Signature) -> Planned {
+        let Decided {
+            decision,
+            walked,
+            reads,
+        } = decided;
         #[cfg(test)]
         {
             self.walked = (walked, self.walked.1.max(walked));
         }
         let _ = walked;
+        self.held_reads = reads;
         match decision {
             Decision::Admit(members) => {
                 self.held = None;
@@ -1174,6 +1231,11 @@ impl LifecycleQueue {
         assert_eq!(self.expiry_of, expiry_of, "expiry index out of step");
         assert_eq!(self.parked_count, parked, "parked count out of step");
         assert_eq!(
+            self.occupied,
+            self.len() + usize::from(self.current.is_some()),
+            "occupancy out of step"
+        );
+        assert_eq!(
             self.parked_expiries, parked_expiries,
             "parked expiries out of step"
         );
@@ -1322,6 +1384,24 @@ impl LifecycleQueue {
 
 /// Waiting operations with their places, in key order.
 pub(in crate::runtime) type Members<'a> = Vec<(Place, &'a Waiting)>;
+
+/// A decision of `LifecycleQueue::decide`, the entries it inspected and
+/// what it read of the owner's view of each it judged.
+pub(in crate::runtime) struct Decided {
+    pub(in crate::runtime) decision: Decision,
+    pub(in crate::runtime) walked: usize,
+    reads: Vec<(Place, Needs)>,
+}
+
+impl Decided {
+    fn new(decision: Decision, walked: usize, reads: Vec<(Place, Needs)>) -> Self {
+        Self {
+            decision,
+            walked,
+            reads,
+        }
+    }
+}
 
 /// The decision of `LifecycleQueue::decide`.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -416,7 +416,7 @@ fn an_open_blocked_again_leaves_the_set_before_its_incumbent_is_closed() {
 /// Property: a set is dispatched at its end, whatever its members: two
 /// fresh opens (steps of the fast batch) admitted as one set, a PINGREQ
 /// queued behind them: the trace shows the two opens, one dispatch, then
-/// the PINGREQ.
+/// the inputs behind them.
 #[test]
 fn a_set_is_dispatched_at_its_end_before_any_other_input() {
     with_runtime(128, |runtime, _| {
@@ -454,12 +454,9 @@ fn a_set_is_dispatched_at_its_end_before_any_other_input() {
             trace[opened[1] + 1].starts_with("dispatch"),
             "no dispatch at the end of the set: {trace:#?}"
         );
-        let dispatches = trace[opened[0]..]
-            .iter()
-            .take_while(|line| !line.contains("Pingreq"))
-            .filter(|line| line.starts_with("dispatch"))
-            .count();
-        assert_eq!(dispatches, 1, "{trace:#?}");
+        // One dispatch, then the next input: the set went to the writer
+        // whole, before anything else stepped.
+        assert!(trace[opened[1] + 2].starts_with("select"), "{trace:#?}");
         settle(runtime);
     });
 }

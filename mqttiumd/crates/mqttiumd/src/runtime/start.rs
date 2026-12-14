@@ -2035,6 +2035,7 @@ pub(super) fn runtime_on_boot<'a>(
         answer_permits: Vec::new(),
         lifecycle_room_waits: false,
         lifecycle_settle_due: false,
+        lifecycle_extra_steps: 0,
         #[cfg(test)]
         lifecycle_plans: Vec::new(),
         reply_room_waits: false,
