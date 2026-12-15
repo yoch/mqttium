@@ -214,3 +214,23 @@ fn a_split_publish_completed_during_a_broker_stall_is_acknowledged() {
         }
     }
 }
+
+/// A PINGREQ sent in time, while the broker is stopped past one and a half
+/// Keep Alive, is answered: the peer was not silent.
+#[test]
+fn a_pingreq_sent_during_a_broker_stall_is_answered() {
+    for mode in MODES {
+        let broker = Broker::start(mode);
+        let mut stream = client(&broker);
+        stream.write_all(&connect(b"late-ping", 1)).unwrap();
+        let (first, body) = read_packet(&mut stream).unwrap();
+        assert!(first == 0x20 && body[1] == 0, "{mode:?}: CONNACK");
+        broker.stalled(|| stream.write_all(&[0xc0, 0]).unwrap());
+        let answer = read_packet(&mut stream);
+        assert!(
+            matches!(&answer, Ok((0xd0, _))),
+            "{mode:?}: {answer:?}, closes {:?}",
+            broker.closed()
+        );
+    }
+}
