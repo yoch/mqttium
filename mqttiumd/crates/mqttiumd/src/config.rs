@@ -361,6 +361,11 @@ struct Accumulator {
     io_threads: Option<usize>,
     delivery_shards: Option<usize>,
     reports: Vec<DirectiveReport>,
+    /// Each `allow_anonymous false` line: its report, and the listener it
+    /// follows under `per_listener_settings true` (`None`: the broker's
+    /// scope). Its reason says who can connect once the listeners are
+    /// resolved (`resolve_listeners`).
+    anonymous_off: Vec<(usize, Option<usize>)>,
     errors: Vec<String>,
     total_lines: usize,
     included_files: usize,
@@ -975,6 +980,10 @@ fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
         "allow_anonymous" => match parse_bool(rest) {
             Some(v) => {
                 acc.scope().allow_anonymous = Some(v);
+                if !v {
+                    let listener = acc.per_listener_settings.then(|| acc.listeners.len() - 1);
+                    acc.anonymous_off.push((acc.reports.len(), listener));
+                }
                 acc.record(
                     path,
                     line_no,
@@ -987,7 +996,7 @@ fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     if v {
                         "anonymous plain access permitted only on loopback without TLS (SEC-005)"
                     } else {
-                        "anonymous access disabled; requires mTLS + mqttiumd_identities"
+                        "anonymous clients refused"
                     },
                 );
             }
@@ -1911,6 +1920,7 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
         }
     }
     let mut parsed = Vec::new();
+    let mut admitted_by: Vec<(usize, &str)> = Vec::new();
     for index in 0..acc.listeners.len() {
         if index == 0 && !default_used && !local_only {
             continue;
@@ -1936,6 +1946,14 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
         security
             .auto_id_prefix
             .get_or_insert_with(|| DEFAULT_AUTO_ID_PREFIX.to_owned());
+        let admitted = match (&transport, security.password_file.is_some()) {
+            (ListenerTransport::Pinned(_), _) => {
+                "clients identified by their pinned certificate connect"
+            }
+            (_, true) => "the users of the password file connect",
+            (_, false) => "no client can connect on this listener (no password_file)",
+        };
+        admitted_by.push((index, admitted));
         parsed.push(ParsedListener {
             port,
             bind,
@@ -1943,6 +1961,24 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             security,
             max_connections: acc.listeners[index].max_connections,
         });
+    }
+    // Who an `allow_anonymous false` leaves able to connect, on the
+    // listeners its scope covers.
+    for (report, listener) in std::mem::take(&mut acc.anonymous_off) {
+        let mut cases: Vec<&str> = Vec::new();
+        for (_, admitted) in admitted_by
+            .iter()
+            .filter(|(index, _)| listener.is_none_or(|l| l == *index))
+        {
+            if !cases.contains(admitted) {
+                cases.push(admitted);
+            }
+        }
+        if let Some(report) = acc.reports.get_mut(report)
+            && !cases.is_empty()
+        {
+            report.reason = format!("anonymous clients refused; {}", cases.join("; "));
+        }
     }
     let pinned = parsed
         .iter()
