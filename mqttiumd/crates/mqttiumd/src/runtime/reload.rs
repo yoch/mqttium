@@ -959,13 +959,23 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         "log_dest",
     );
     check(old.event_level != new.event_level, "log_type");
-    check(old.limits != new.limits, "max_connections");
+    // The broker's bound, or a listener's own.
+    check(
+        old.limits != new.limits
+            || !old
+                .listeners
+                .iter()
+                .map(|l| l.max_connections)
+                .eq(new.listeners.iter().map(|l| l.max_connections)),
+        "max_connections",
+    );
     check(old.io_threads != new.io_threads, "mqttiumd_io_threads");
     check(
         old.delivery_shards != new.delivery_shards,
         "mqttiumd_delivery_shards",
     );
     check(ids(old) != ids(new), "allow_zero_length_clientid");
+    check(old.user != new.user, "user");
     let (s, t) = (&old.settings, &new.settings);
     // `log_dest none` is a setting named with `log_dest` above.
     let mut named = log_dest_none;
