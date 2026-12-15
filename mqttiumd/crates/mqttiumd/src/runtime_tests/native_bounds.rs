@@ -25,8 +25,10 @@ fn stepped(
 
 /// `limits` with the run's time bounds replaced by `bounds`.
 fn with_bounds(bounds: crate::settings::Bounds) -> Limits {
-    let mut settings = crate::settings::Settings::default();
-    settings.bounds = bounds;
+    let settings = crate::settings::Settings {
+        bounds,
+        ..crate::settings::Settings::default()
+    };
     Limits::BOUNDED.with_settings(settings.applied())
 }
 
