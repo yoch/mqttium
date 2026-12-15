@@ -552,7 +552,7 @@ pub fn policy_of(config: &crate::config::ParsedConfig) -> Result<Option<SharedAc
     let names: Vec<String> = config
         .listeners
         .iter()
-        .map(|listener| listener.listen.to_string())
+        .map(|listener| format!("port {} ({})", listener.port, listener.bind.describe()))
         .collect();
     let scopes: Vec<(&str, Option<&std::path::Path>)> = names
         .iter()
