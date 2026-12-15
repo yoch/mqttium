@@ -24,10 +24,8 @@
 //! The strict checks (`now - base > span`) fire at `base + span + 1 ns`
 //! (`fire_instant`): on the nanosecond clock of `Instant` the two are the
 //! same condition, and a wake at exactly `base + span` does not spin.
-use super::{
-    CAPACITY_WAIT, CLOSE_FLUSH_FALLBACK, CONNECT_DEADLINE, ConnectionGeneration, Peer, PeerTable,
-    keep_alive_ms,
-};
+use super::{CLOSE_FLUSH_FALLBACK, ConnectionGeneration, Peer, PeerTable, keep_alive_ms};
+use crate::settings::Bounds;
 use mqttiumd_contract::packet::InboundPacket;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -140,6 +138,7 @@ pub(super) fn deadline_of(
     kind: PeerDeadline,
     started: Instant,
     credit_progress: Instant,
+    bounds: &Bounds,
 ) -> Option<Instant> {
     let cold = peer.cold.as_deref();
     if cold.is_some_and(|c| c.retire_code.is_some()) {
@@ -164,11 +163,11 @@ pub(super) fn deadline_of(
             .and_then(|d| fire_instant(d.since, WIRE_PROGRESS, true)),
         _ if closing.is_some() => None,
         PeerDeadline::Connect => (peer.pending || !peer.connected)
-            .then(|| fire_instant(peer.created_instant(started), CONNECT_DEADLINE, true))
+            .then(|| fire_instant(peer.created_instant(started), bounds.connect, true))
             .flatten(),
         PeerDeadline::CapacityWait => cold
             .and_then(|c| c.capacity_wait)
-            .and_then(|since| fire_instant(since.max(credit_progress), CAPACITY_WAIT, true)),
+            .and_then(|since| fire_instant(since.max(credit_progress), bounds.credit, true)),
         PeerDeadline::KeepAlive => (peer.keep_alive != 0)
             .then(|| {
                 fire_instant(
@@ -274,9 +273,19 @@ pub(super) struct PeerDeadlines {
     /// came after it (tests): only then is the earliest entry exact.
     #[cfg(test)]
     pub(super) settled: Option<Instant>,
+    /// The CONNECT deadline and the credit wait of the run.
+    pub(super) bounds: Bounds,
 }
 
 impl PeerDeadlines {
+    /// No deadline yet, under the run's `bounds`.
+    pub(super) fn with_bounds(bounds: Bounds) -> Self {
+        Self {
+            bounds,
+            ..Self::default()
+        }
+    }
+
     /// The earliest entry: no later than the earliest deadline owed, and,
     /// after `prune`, either later than the pass or due.
     #[inline]
@@ -372,7 +381,7 @@ impl PeerDeadlines {
             if planted_unarmed(peer, kind) {
                 continue;
             }
-            if let Some(at) = deadline_of(peer, kind, started, credit_progress) {
+            if let Some(at) = deadline_of(peer, kind, started, credit_progress, &self.bounds) {
                 peer.armed |= kind.bit();
                 self.push(at, generation, kind);
             }
@@ -526,7 +535,7 @@ impl PeerDeadlines {
                 continue;
             };
             let heard = peer.io.heard_mark();
-            match deadline_of(peer, kind, started, credit_progress) {
+            match deadline_of(peer, kind, started, credit_progress, &self.bounds) {
                 Some(actual) if actual <= at => return Some(heard),
                 // Still in the entry's cell: a lower bound less than
                 // `SETTLE_GRID` early, kept as it is (activity slides a
@@ -589,7 +598,7 @@ impl PeerDeadlines {
                 peers.dead_entries = peers.dead_entries.saturating_sub(1);
                 continue;
             };
-            match deadline_of(peer, kind, started, credit_progress) {
+            match deadline_of(peer, kind, started, credit_progress, &self.bounds) {
                 #[cfg(test)]
                 None if PLANTED.with(std::cell::Cell::get) == Planted::NoRevalidation => {
                     later.push((at, generation, kind));

@@ -81,6 +81,13 @@ impl Machine {
             eof_reported: false,
         }
     }
+
+    /// This machine, its started packets given `timeout`.
+    #[must_use]
+    pub fn with_partial_timeout(mut self, timeout: Duration) -> Self {
+        self.parser = Parser::with_partial_timeout(timeout);
+        self
+    }
 }
 
 /// The plaintext rustls already decrypted.
@@ -1055,11 +1062,14 @@ impl Task {
         let mut short = false;
         while scratch.incoming_batch.len() < limit && iterations < BURST {
             iterations += 1;
-            match self.machine.parser.packet(
+            let starved_before = self.machine.parser.starved_partial();
+            let parsed = self.machine.parser.packet(
                 &mut Plaintext(&mut self.state),
                 self.clock.as_ref(),
                 &mut cached_fixed,
-            ) {
+            );
+            self.machine.parser.rebase_starved(starved_before);
+            match parsed {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
                         heard_packet = true;

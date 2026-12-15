@@ -150,12 +150,22 @@ pub(crate) const MAINTENANCE_DEFERRED: Duration = Duration::from_millis(100);
 /// How long the owner waits for the answer to a session open before its
 /// one prompt resolution (ADR 0071): a third of [`CONNECT_DEADLINE`], so a
 /// resolution answered at once still reaches the client in time.
+#[cfg(test)]
 pub(crate) const OPEN_RESOLUTION_DELAY: Duration =
     Duration::from_millis(CONNECT_DEADLINE.as_millis() as u64 / 3);
 
 /// [`OPEN_RESOLUTION_DELAY`] as the owner counts it, in milliseconds.
+#[cfg(test)]
 pub(crate) fn open_resolution_delay() -> LogicalDuration {
     LogicalDuration::new(u64::try_from(OPEN_RESOLUTION_DELAY.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The delay before the one prompt resolution of a session open under a
+/// CONNECT deadline of `connect` (`mqttiumd_connect_timeout`): a third of
+/// it, so a resolution answered at once still reaches the client in time
+/// (one second under the default [`CONNECT_DEADLINE`]).
+pub(crate) fn open_resolution_delay_for(connect: Duration) -> LogicalDuration {
+    LogicalDuration::new(u64::try_from(connect.as_millis() / 3).unwrap_or(u64::MAX))
 }
 /// The observed acknowledgements selected in a row while an ordinary
 /// input waits to be selected too (`Runtime::pop_ordinary_input`): the
@@ -296,7 +306,7 @@ pub(crate) enum Blocked {
 /// How long a packet may wait for a credit while the broker returns none
 /// and applies no answer of the store, before its connection is closed
 /// with `input_capacity`: as long as the budget of a partial packet.
-const CAPACITY_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const CAPACITY_WAIT: Duration = Duration::from_secs(5);
 /// A summary of the observations counted is written this long after the
 /// first pass that found one unwritten.
 const COUNTERS_INTERVAL: Duration = Duration::from_secs(1);
@@ -4545,13 +4555,21 @@ impl Runtime<'_> {
         if peer.pending || !peer.connected {
             owe(
                 PeerDeadline::Connect,
-                fire_instant(peer.created_instant(self.started), CONNECT_DEADLINE, true),
+                fire_instant(
+                    peer.created_instant(self.started),
+                    self.limits.settings.bounds.connect,
+                    true,
+                ),
             );
         }
         if let Some(since) = cold.and_then(|c| c.capacity_wait) {
             owe(
                 PeerDeadline::CapacityWait,
-                fire_instant(since.max(self.credit_progress), CAPACITY_WAIT, true),
+                fire_instant(
+                    since.max(self.credit_progress),
+                    self.limits.settings.bounds.credit,
+                    true,
+                ),
             );
         }
         if peer.keep_alive != 0 {
@@ -4776,6 +4794,7 @@ impl Runtime<'_> {
                     .filter(|_| on.mode.is_pinned())
                     .map(|security| security.policy.clone()),
                 on.min_tls_version,
+                self.limits.settings.bounds.partial_packet,
                 self.clock.clone(),
                 self.wake.clone(),
                 Some(ready),
@@ -4788,6 +4807,7 @@ impl Runtime<'_> {
                 self.wake.clone(),
                 ready,
                 self.system_clock,
+                self.limits.settings.bounds.partial_packet,
             ),
         }
         .map_err(|_| Failure::plain("socket_spawn"))?;
@@ -10516,7 +10536,7 @@ impl Runtime<'_> {
             return Ok(());
         };
         let (listener, source) = (peer.listener.index(), peer.source);
-        let deadline = peer.created_instant(self.started) + CONNECT_DEADLINE;
+        let deadline = peer.created_instant(self.started) + self.limits.settings.bounds.connect;
         match self
             .auth
             .submit(generation, listener, connect, source, deadline, &self.wake)
@@ -13030,11 +13050,13 @@ impl Runtime<'_> {
         let expired = if let Some((code, since)) = closing {
             (now.saturating_duration_since(since) > CLOSE_FLUSH_FALLBACK).then_some(code)
         } else if (p.pending || !p.connected)
-            && now.saturating_duration_since(p.created_instant(self.started)) > CONNECT_DEADLINE
+            && now.saturating_duration_since(p.created_instant(self.started))
+                > self.limits.settings.bounds.connect
         {
             Some("connect_deadline")
         } else if capacity_wait.is_some_and(|since| {
-            now.saturating_duration_since(since.max(self.credit_progress)) > CAPACITY_WAIT
+            now.saturating_duration_since(since.max(self.credit_progress))
+                > self.limits.settings.bounds.credit
         }) {
             Some("input_capacity")
         } else if p.keep_alive != 0
@@ -14372,6 +14394,7 @@ use peer_deadlines::PeerDeadlines;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
 pub use start::run;
+pub(crate) use start::{STARTUP_BOUND, WRITER_STOP_BUDGET_DEFAULT};
 
 #[cfg(all(test, not(loom)))]
 #[path = "runtime_tests/replay/mod.rs"]

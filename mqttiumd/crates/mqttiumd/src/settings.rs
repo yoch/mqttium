@@ -1,6 +1,7 @@
 //! The operator settings of the common `mosquitto.conf` directives that the
 //! runtime applies: Mosquitto's defaults unless a directive sets them.
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Mosquitto's default `max_queued_messages`.
 pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
@@ -44,6 +45,8 @@ pub struct Settings {
     /// `mqttiumd_log_checkpoint_bytes`: the size of a `log` store's log
     /// before a checkpoint compacts it.
     pub log_checkpoint_bytes: u64,
+    /// The time bounds of the run (`mqttiumd_*_timeout`).
+    pub bounds: Bounds,
 }
 
 /// The start-up report's warnings. Not a setting: two settings compare
@@ -74,7 +77,44 @@ impl Default for Settings {
             check_retain_source: true,
             events_max_bytes: crate::events::MAX_LOG as u64,
             log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
+            bounds: Bounds::DEFAULT,
         }
+    }
+}
+
+/// The time bounds of the run that native settings open, each defaulting
+/// to the value this version fixed before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    /// How long the coordinator waits for the writer's start-up (its store
+    /// opened and its epoch written) before `startup_deadline`.
+    pub startup: Duration,
+    /// How long the coordinator waits for the writer to stop before it
+    /// reports the stop incomplete (`writer_deadline`).
+    pub stop: Duration,
+    /// The time a connection has from its acceptance to its CONNACK.
+    pub connect: Duration,
+    /// How long a packet may wait for a credit while the broker returns
+    /// none before its connection is closed with `input_capacity`.
+    pub credit: Duration,
+    /// The time a peer may take to finish a packet it started, once no
+    /// more of its bytes are there to read.
+    pub partial_packet: Duration,
+}
+
+impl Bounds {
+    pub const DEFAULT: Self = Self {
+        startup: crate::runtime::STARTUP_BOUND,
+        stop: crate::runtime::WRITER_STOP_BUDGET_DEFAULT,
+        connect: crate::runtime::CONNECT_DEADLINE,
+        credit: crate::runtime::CAPACITY_WAIT,
+        partial_packet: crate::net::PARTIAL_PACKET_TIMEOUT,
+    };
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -112,6 +152,51 @@ pub const NATIVE: &[Native] = &[
         set: |settings, value| settings.log_checkpoint_bytes = value,
         get: |settings| settings.log_checkpoint_bytes,
     },
+    Native {
+        directive: "mqttiumd_startup_timeout",
+        min: 10,
+        max: 600,
+        unit: "seconds",
+        bounds: "wait for the store to open and the broker epoch to be written before `startup_deadline`",
+        set: |settings, value| settings.bounds.startup = Duration::from_secs(value),
+        get: |settings| settings.bounds.startup.as_secs(),
+    },
+    Native {
+        directive: "mqttiumd_stop_timeout",
+        min: 5,
+        max: 600,
+        unit: "seconds",
+        bounds: "wait for the store to stop before `shutdown_incomplete`",
+        set: |settings, value| settings.bounds.stop = Duration::from_secs(value),
+        get: |settings| settings.bounds.stop.as_secs(),
+    },
+    Native {
+        directive: "mqttiumd_connect_timeout",
+        min: 1,
+        max: 60,
+        unit: "seconds",
+        bounds: "time from a connection's acceptance to its CONNACK before it is closed",
+        set: |settings, value| settings.bounds.connect = Duration::from_secs(value),
+        get: |settings| settings.bounds.connect.as_secs(),
+    },
+    Native {
+        directive: "mqttiumd_credit_timeout",
+        min: 1,
+        max: 60,
+        unit: "seconds",
+        bounds: "wait of a packet for a credit, the broker returning none, before `input_capacity` closes its connection",
+        set: |settings, value| settings.bounds.credit = Duration::from_secs(value),
+        get: |settings| settings.bounds.credit.as_secs(),
+    },
+    Native {
+        directive: "mqttiumd_partial_packet_timeout",
+        min: 1,
+        max: 120,
+        unit: "seconds",
+        bounds: "time a peer may take to finish a packet it started before `partial_packet_timeout` closes its connection",
+        set: |settings, value| settings.bounds.partial_packet = Duration::from_secs(value),
+        get: |settings| settings.bounds.partial_packet.as_secs(),
+    },
 ];
 
 /// The native setting named `directive`, if any.
@@ -130,6 +215,7 @@ impl Settings {
             message_size_limit: self.message_size_limit,
             connection_messages: self.connection_messages,
             max_packet_size: self.max_packet_size,
+            bounds: self.bounds,
         }
     }
 }
@@ -145,6 +231,7 @@ pub struct Applied {
     /// `max_packet_size`: the Maximum Packet Size announced to MQTT 5
     /// clients and applied to what they send; `None`: the broker's own.
     pub max_packet_size: Option<u32>,
+    pub bounds: Bounds,
 }
 
 impl Applied {
@@ -155,6 +242,7 @@ impl Applied {
         message_size_limit: None,
         connection_messages: true,
         max_packet_size: None,
+        bounds: Bounds::DEFAULT,
     };
 
     /// Whether a packet of `size` bytes on the wire is refused: above the

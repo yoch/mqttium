@@ -21,7 +21,15 @@ fn owed(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> Option<Insta
     let peer = &runtime.peers[&generation];
     PeerDeadline::ALL
         .into_iter()
-        .filter_map(|kind| deadline_of(peer, kind, runtime.started, runtime.credit_progress))
+        .filter_map(|kind| {
+            deadline_of(
+                peer,
+                kind,
+                runtime.started,
+                runtime.credit_progress,
+                &runtime.peer_deadlines.bounds,
+            )
+        })
         .min()
 }
 

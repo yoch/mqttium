@@ -1,0 +1,196 @@
+//! The native settings that bound the run (`mqttiumd_*`, `settings.rs`)
+//! take effect: each test runs with a value other than the default and
+//! observes the bound at that value.
+use super::*;
+
+/// A stepped writer for `path`, its thread not yet started.
+fn stepped(
+    path: &Path,
+    events: &Events,
+    cancel: &Arc<AtomicBool>,
+) -> (Writer, crate::writer::WriterStart) {
+    Writer::stepped(
+        path.to_owned(),
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+        Arc::new(crate::session_time::SystemClock::new().unwrap()),
+        None,
+        false,
+        crate::writer::StorageMode::Durable,
+        0,
+    )
+    .unwrap()
+}
+
+/// `limits` with the run's time bounds replaced by `bounds`.
+fn with_bounds(bounds: crate::settings::Bounds) -> Limits {
+    let mut settings = crate::settings::Settings::default();
+    settings.bounds = bounds;
+    Limits::BOUNDED.with_settings(settings.applied())
+}
+
+/// `mqttiumd_startup_timeout`: a writer whose start-up does not end is
+/// refused at the configured bound (11 s), not at the default (10 s).
+#[test]
+fn the_startup_timeout_bounds_the_wait_for_the_writer() {
+    let directory = Directory::new();
+    let events = Events::open_at(
+        &directory.0.join("events.jsonl"),
+        crate::events::Level::Audit,
+    )
+    .unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (mut writer, start) = stepped(&directory.0.join("store.sqlite"), &events, &cancel);
+    // Held before it opens its store: its boot never comes in time.
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let held = thread::spawn(move || {
+        let _ = gate.recv_timeout(PATIENCE);
+        drop(start);
+    });
+    let bound = Duration::from_secs(11);
+    let started = Instant::now();
+    let result = run_inner(
+        &"127.0.0.1:0".parse().unwrap(),
+        Hooks::default(),
+        &events,
+        cancel.clone(),
+        StoreHandle::Threaded(&mut writer),
+        None,
+        None,
+        with_bounds(crate::settings::Bounds {
+            startup: bound,
+            ..crate::settings::Bounds::DEFAULT
+        }),
+        0,
+    );
+    let took = started.elapsed();
+    drop(open);
+    held.join().unwrap();
+    assert_eq!(
+        result.as_ref().err().map(|failure| failure.code),
+        Some("startup_deadline")
+    );
+    assert!(
+        took >= bound && took < bound + Duration::from_secs(1),
+        "refused after {took:?}, not at the configured {bound:?}"
+    );
+}
+
+/// `mqttiumd_stop_timeout`: a writer that does not answer its Stop is
+/// reported incomplete at the configured budget (6 s), not at the default
+/// (5 s).
+#[test]
+fn the_stop_timeout_bounds_the_wait_for_the_writer_to_stop() {
+    let directory = Directory::new();
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (mut writer, start) = stepped(&directory.0.join("store.sqlite"), &events, &cancel);
+    // Its store opened, its loop held: the Stop is never answered in time.
+    let writer_loop = start.boot().expect("the store opens");
+    writer.boot.try_recv().unwrap().unwrap();
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let held = thread::spawn(move || {
+        let _ = gate.recv_timeout(PATIENCE);
+        drop(writer_loop);
+    });
+    let budget = Duration::from_secs(6);
+    let started = Instant::now();
+    let run =
+        super::super::start::finish_threaded_within(&mut writer, &events, &cancel, Ok(()), budget);
+    let took = started.elapsed();
+    drop(open);
+    held.join().unwrap();
+    assert!(
+        matches!(&run, Err(failure) if failure.code == "writer_shutdown_deadline"),
+        "{run:?}"
+    );
+    assert!(
+        took >= budget && took < budget + Duration::from_secs(1),
+        "reported after {took:?}, not at the configured {budget:?}"
+    );
+}
+
+/// Whether the connection is closed or closing for a reason.
+fn ended(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
+    runtime
+        .peers
+        .get(&generation)
+        .is_none_or(|peer| peer.retire_code().is_some())
+}
+
+/// `runtime` under the time bounds `bounds`, as a run configured with them.
+fn bounded(runtime: &mut Runtime<'_>, bounds: crate::settings::Bounds) {
+    runtime.limits.settings.bounds = bounds;
+    runtime.peer_deadlines.bounds = bounds;
+}
+
+/// `mqttiumd_connect_timeout`: a connection that sends no CONNECT is
+/// closed one nanosecond past the configured deadline (1 s), not at the
+/// default (3 s).
+#[test]
+fn the_connect_timeout_closes_a_connection_without_connect() {
+    with_runtime(128, |runtime, _| {
+        let connect = Duration::from_secs(1);
+        bounded(
+            runtime,
+            crate::settings::Bounds {
+                connect,
+                ..crate::settings::Bounds::DEFAULT
+            },
+        );
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, _socket) = accepted_peer(runtime);
+        let created = runtime.peers[&generation].created_instant(runtime.started);
+        runtime.turn_at(clock.now()).unwrap();
+        clock.advance(created + connect - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(!ended(runtime, generation), "closed before its deadline");
+        clock.advance(Duration::from_nanos(1));
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(
+            ended(runtime, generation),
+            "a connection silent past the configured CONNECT deadline is still open"
+        );
+    });
+}
+
+/// `mqttiumd_credit_timeout`: a packet waiting for a credit closes its
+/// connection one nanosecond past the configured wait (1 s), not at the
+/// default (5 s).
+#[test]
+fn the_credit_timeout_closes_a_connection_waiting_for_a_credit() {
+    with_runtime(128, |runtime, _| {
+        let credit = Duration::from_secs(1);
+        bounded(
+            runtime,
+            crate::settings::Bounds {
+                credit,
+                ..crate::settings::Bounds::DEFAULT
+            },
+        );
+        let clock = crate::mono::Frozen::at(Instant::now());
+        // Its CONNECT deadline is the test's patience, far past the wait.
+        let (generation, _socket) = peer(runtime);
+        runtime.turn_at(clock.now()).unwrap();
+        let since = clock.now();
+        runtime
+            .peers
+            .get_mut(&generation)
+            .unwrap()
+            .cold_mut()
+            .capacity_wait = Some(since);
+        runtime.capacity_waiters += 1;
+        runtime.pending_peers.insert(generation);
+        clock.advance(credit);
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(!ended(runtime, generation), "closed before its wait ended");
+        clock.advance(Duration::from_nanos(1));
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(
+            ended(runtime, generation),
+            "a connection waiting past the configured credit wait is still open"
+        );
+    });
+}

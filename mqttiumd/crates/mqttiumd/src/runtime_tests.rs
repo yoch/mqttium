@@ -630,6 +630,7 @@ fn peer_with_budget(
                 runtime.wake.clone(),
                 ready,
                 runtime.system_clock,
+                runtime.limits.settings.bounds.partial_packet,
             )
             .unwrap(),
             created_ns,
@@ -10294,6 +10295,7 @@ fn tls_test_peer(
         security.tls,
         Some(security.policy),
         rustls::ProtocolVersion::TLSv1_3,
+        crate::net::PARTIAL_PACKET_TIMEOUT,
         runtime.clock.clone(),
         runtime.wake.clone(),
         Some((runtime.ready_peers.clone(), generation.get())),
@@ -11726,6 +11728,8 @@ mod log_cap_maintenance;
 mod log_checkpoint_stall;
 #[path = "runtime_tests/message_clock_retry.rs"]
 mod message_clock_retry;
+#[path = "runtime_tests/native_bounds.rs"]
+mod native_bounds;
 #[path = "runtime_tests/open_resolution.rs"]
 mod open_resolution;
 #[path = "runtime_tests/output_end.rs"]
