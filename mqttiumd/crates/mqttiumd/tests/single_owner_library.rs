@@ -128,9 +128,20 @@ fn detach_a_session(address: SocketAddr) {
     assert_eq!((header[0], connack[1]), (0x20, 0), "CONNACK");
 }
 
+/// Whether the calling thread blocks SIGINT, SIGTERM or SIGHUP.
+fn blocks_a_stop_signal() -> bool {
+    use nix::sys::signal::{SigSet, Signal};
+    let mask = SigSet::thread_get_mask().unwrap();
+    [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]
+        .into_iter()
+        .any(|signal| mask.contains(signal))
+}
+
 /// A library caller that keeps its thread after a single-owner run
 /// returns keeps no boot-time timer: the timer a detached session's expiry
-/// opened on the owner's loop is released before `run` returns.
+/// opened on the owner's loop is released before `run` returns. The run
+/// leaves the caller's signal mask as it found it, and a SIGTERM sent to
+/// the process, whichever of its threads takes it, stops the run cleanly.
 #[test]
 fn a_single_owner_run_releases_its_boot_timer_before_it_returns() {
     let dir: PathBuf = std::env::temp_dir().join(format!(
@@ -144,9 +155,14 @@ fn a_single_owner_run_releases_its_boot_timer_before_it_returns() {
     let served = config(&dir, "served");
     let events = served.events.clone().unwrap();
     let runner = std::thread::spawn(move || {
+        assert!(!blocks_a_stop_signal());
         let result = run(served);
         // The thread lives on, as a library caller's does.
-        (result.map_err(|failure| failure.code), timer_descriptors())
+        (
+            result.map_err(|failure| failure.code),
+            timer_descriptors(),
+            blocks_a_stop_signal(),
+        )
     });
     let address = ready_address(&events, Duration::from_secs(20));
     detach_a_session(address);
@@ -160,8 +176,9 @@ fn a_single_owner_run_releases_its_boot_timer_before_it_returns() {
         .status()
         .unwrap();
     assert!(status.success());
-    let (result, left) = runner.join().unwrap();
+    let (result, left, masked) = runner.join().unwrap();
     assert_eq!(result, Ok(()));
+    assert!(!masked, "the run changed its caller's signal mask");
     assert_eq!(
         left, 0,
         "the boot-time timer outlived the run on its thread"
