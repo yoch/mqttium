@@ -3,7 +3,7 @@
 Written by `tests/compat/run.py`: regenerate it with the command in
 `tests/compat/README.md` and copy `matrix.md` here; do not edit it by hand.
 
-- broker: `mqttiumd` built from commit `813365e318924bc461fd23b0e9950baabeab7854`, with `--delivery-shards 0`
+- broker: `mqttiumd` built from commit `86886a3b88e3df19ad60231b31f75f943c521bbf`, with `--delivery-shards 0`
 - reference: Mosquitto 2.1.4, the version `tests/compat/build-reference.sh` builds
 - scenarios played: 137
 
@@ -108,8 +108,8 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `connect/duplicate-connect-v4` | 3.1.1 | same | A second CONNECT on an established connection is a protocol violation: the connection is closed. |
 | `connect/duplicate-connect-v5` | 5.0 | same | A second CONNECT on an established connection is a protocol violation: the connection is closed. |
 | `connect/empty-clientid-nonclean-v4` | 3.1.1 | same | MQTT 3.1.1: a zero-length ClientID with Clean Session 0 is refused with return code 2. |
-| `connect/empty-clientid-v4` | 3.1.1 | profile-refused | Mosquitto accepts a zero-length ClientID with Clean Session 1 (CONNACK 0); mqttiumd refuses it with return code 2 (Identifier rejected) and closes. |
-| `connect/empty-clientid-v5` | 5.0 | profile-refused | Mosquitto accepts a zero-length ClientID and returns an Assigned Client Identifier; mqttiumd refuses it with CONNACK 0x85 (Client Identifier not valid) and closes. |
+| `connect/empty-clientid-v4` | 3.1.1 | profile-refused | Mosquitto accepts a zero-length ClientID with Clean Session 1 (CONNACK 0); mqttiumd refuses it with return code 2 (Identifier rejected) and closes. The bench starts mqttiumd from its command line, whose listener refuses an empty ClientID; a listener of a configuration file assigns one as Mosquitto does (`allow_zero_length_clientid`, true by default). |
+| `connect/empty-clientid-v5` | 5.0 | profile-refused | Mosquitto accepts a zero-length ClientID and returns an Assigned Client Identifier; mqttiumd refuses it with CONNACK 0x85 (Client Identifier not valid) and closes. The bench starts mqttiumd from its command line, whose listener refuses an empty ClientID; a listener of a configuration file assigns one as Mosquitto does (`allow_zero_length_clientid`, true by default). |
 | `connect/keepalive-timeout-v4` | 3.1.1 | same | Keep Alive 1 and then silence: the broker closes the connection (observed within 10 s, not timed: Mosquitto 2.1.4 checks Keep Alive on a coarse period and closes after about six seconds). |
 | `connect/keepalive-zero-v4` | 3.1.1 | same | Keep Alive 0 turns the keep alive timeout off: a silent client is still served after 1.5 s. |
 | `connect/legacy-mqtt31` | 3.1 | profile-refused | Mosquitto accepts a MQTT 3.1 CONNECT (protocol name MQIsdp, level 3) with CONNACK 0; mqttiumd closes the connection without CONNACK. |
@@ -120,8 +120,8 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `connect/takeover-v5` | 5.0 | same | A second connection presents the ClientID of a connected client: the first connection is closed and the second stays usable. |
 | `connect/twenty-connections-v4` | 3.1.1 | same | Twenty clients connected at the same time are all accepted and the last one is served. |
 | `connect/user-property-v5` | 5.0 | same | A CONNECT carrying a User Property is accepted like one without. |
-| `connect/username-password-v4` | 3.1.1 | profile-refused | Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with return code 4 (Bad user name or password) and closes. |
-| `connect/username-password-v5` | 5.0 | profile-refused | Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with CONNACK 0x83 (Implementation specific error) and closes. |
+| `connect/username-password-v4` | 3.1.1 | profile-refused | Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with return code 4 (Bad user name or password) and closes. The bench starts mqttiumd from its command line, whose listener offers no credentials; a listener of a configuration file checks them against its `password_file`, or ignores them without one, as Mosquitto does. |
+| `connect/username-password-v5` | 5.0 | profile-refused | Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with CONNACK 0x83 (Implementation specific error) and closes. The bench starts mqttiumd from its command line, whose listener offers no credentials; a listener of a configuration file checks them against its `password_file`, or ignores them without one, as Mosquitto does. |
 | `errors/malformed-remaining-length-v4` | 3.1.1 | same | A fixed header whose Remaining Length runs over a fifth byte: the connection is closed. |
 | `errors/malformed-remaining-length-v5` | 5.0 | unspecified | Both close the connection on a Remaining Length of five bytes; Mosquitto without a packet, mqttiumd after DISCONNECT 0x81 (Malformed Packet). |
 | `errors/oversized-packet-v4` | 3.1.1 | same | A QoS 1 PUBLISH of 70 000 bytes with each broker's default limits: both brokers accept it within their advertised packet limits. |
@@ -238,18 +238,14 @@ this run and may differ in the next: where a broker may lawfully shed messages
 
 - `connect/connack-capabilities-v5` (MQTT 5.0): Mosquitto announces Receive Maximum 20, Topic Alias Maximum 10 and Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Receive Maximum 8, Maximum Packet Size 1 048 584, Topic Alias Maximum 0, and shared subscriptions and Subscription Identifiers not available.
   - Lot: The capabilities of the v0.1 profile: Topic Alias from client to server (Topic Alias Maximum above 0); Shared subscriptions (CMP-002); Subscription Identifiers; Receive Maximum and Maximum Packet Size of the runtime profile
-- `connect/empty-clientid-v4` (MQTT 3.1.1): Mosquitto accepts a zero-length ClientID with Clean Session 1 (CONNACK 0); mqttiumd refuses it with return code 2 (Identifier rejected) and closes.
+- `connect/empty-clientid-v4` (MQTT 3.1.1): Mosquitto accepts a zero-length ClientID with Clean Session 1 (CONNACK 0); mqttiumd refuses it with return code 2 (Identifier rejected) and closes. The bench starts mqttiumd from its command line, whose listener refuses an empty ClientID; a listener of a configuration file assigns one as Mosquitto does (`allow_zero_length_clientid`, true by default).
   - Statement: MQTT-3.1.3-6 makes accepting it optional; MQTT-3.1.3-9 is how mqttiumd refuses
-  - Lot: Server-assigned Client Identifier for a zero-length ClientID
-- `connect/empty-clientid-v5` (MQTT 5.0): Mosquitto accepts a zero-length ClientID and returns an Assigned Client Identifier; mqttiumd refuses it with CONNACK 0x85 (Client Identifier not valid) and closes.
+- `connect/empty-clientid-v5` (MQTT 5.0): Mosquitto accepts a zero-length ClientID and returns an Assigned Client Identifier; mqttiumd refuses it with CONNACK 0x85 (Client Identifier not valid) and closes. The bench starts mqttiumd from its command line, whose listener refuses an empty ClientID; a listener of a configuration file assigns one as Mosquitto does (`allow_zero_length_clientid`, true by default).
   - Statement: MQTT-3.1.3-6 makes accepting it optional
-  - Lot: Server-assigned Client Identifier for a zero-length ClientID
 - `connect/legacy-mqtt31` (MQTT 3.1): Mosquitto accepts a MQTT 3.1 CONNECT (protocol name MQIsdp, level 3) with CONNACK 0; mqttiumd closes the connection without CONNACK.
   - Lot: MQTT 3.1 (MQIsdp): a separate extension, outside the v0.1 profile (chapter 1, section 3)
-- `connect/username-password-v4` (MQTT 3.1.1): Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with return code 4 (Bad user name or password) and closes.
-  - Lot: Authentication: user name and password checked against a password file (chapter 1, section 3, row Authentification; CFG-004, CFG-005)
-- `connect/username-password-v5` (MQTT 5.0): Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with CONNACK 0x83 (Implementation specific error) and closes.
-  - Lot: Authentication: user name and password checked against a password file (chapter 1, section 3, row Authentification; CFG-004, CFG-005)
+- `connect/username-password-v4` (MQTT 3.1.1): Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with return code 4 (Bad user name or password) and closes. The bench starts mqttiumd from its command line, whose listener offers no credentials; a listener of a configuration file checks them against its `password_file`, or ignores them without one, as Mosquitto does.
+- `connect/username-password-v5` (MQTT 5.0): Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with CONNACK 0x83 (Implementation specific error) and closes. The bench starts mqttiumd from its command line, whose listener offers no credentials; a listener of a configuration file checks them against its `password_file`, or ignores them without one, as Mosquitto does.
 - `properties/topic-alias-v5` (MQTT 5.0): Mosquitto (Topic Alias Maximum 10) resolves the alias and delivers both messages; mqttiumd (Topic Alias Maximum 0) answers the first PUBLISH with DISCONNECT 0x94 (Topic Alias invalid) and closes.
   - Statement: MQTT-3.2.2-18: with Topic Alias Maximum 0 the client is the one at fault
   - Lot: Topic Alias from client to server (Topic Alias Maximum above 0)
@@ -266,7 +262,7 @@ this run and may differ in the next: where a broker may lawfully shed messages
 - `subscribe/sys-explicit-filter-v4` (MQTT 3.1.1): Mosquitto sends its retained `$SYS/broker/version` message; mqttiumd grants the subscription and publishes nothing under `$SYS`.
   - Lot: Operations: metrics published under `$SYS` (chapter 1, section 3, row Exploitation)
 - `will/delay-interval-v5` (MQTT 5.0): Mosquitto accepts Will Delay Interval 1 and publishes the Will after the delay; mqttiumd refuses the CONNECT with CONNACK 0x83 (Implementation specific error).
-  - Lot: Will messages beyond QoS 1 without delay: Will QoS 0 and 2, Will Delay Interval
+  - Lot: Will Delay Interval
 
 ## reference-nonconformant (7)
 
