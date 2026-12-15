@@ -535,3 +535,88 @@ fn startup_pass_erases_removed_owners_sessions_once() {
     );
     assert_eq!(ack, PRESENT, "an admitted user's session was erased");
 }
+
+/// Subscribes to `filter` at QoS 1 (MQTT 3.1.1) and reads the SUBACK.
+fn subscribe_qos1(stream: &mut TcpStream, filter: &str) {
+    let mut body = vec![0, 1];
+    field(filter.as_bytes(), &mut body);
+    body.push(1);
+    stream.write_all(&packet(0x82, &body)).unwrap();
+    let (first, _) = read_packet(stream).expect("a SUBACK");
+    assert_eq!(first, 0x90);
+}
+
+/// Publishes `payload` on `topic` at QoS 1 (MQTT 3.1.1) and reads the
+/// PUBACK.
+fn publish_qos1(stream: &mut TcpStream, topic: &str, id: u16, payload: &[u8]) {
+    let mut body = Vec::new();
+    field(topic.as_bytes(), &mut body);
+    body.extend_from_slice(&id.to_be_bytes());
+    body.extend_from_slice(payload);
+    stream.write_all(&packet(0x32, &body)).unwrap();
+    let (first, _) = read_packet(stream).expect("a PUBACK");
+    assert_eq!(first, 0x40);
+}
+
+/// A copy queued under the rules in force is not delivered after a restart
+/// under rules that deny it: a persistent subscriber offline, two QoS 1
+/// messages queued for it, the broker stopped, a `deny` added for one
+/// topic, the broker started again: the subscriber resumes and receives
+/// the other message only. The start-up pass judges every queued copy
+/// against the rules in force before any delivery resumes.
+#[test]
+fn a_copy_queued_before_a_restart_is_judged_under_the_new_rules() {
+    let users = [("sub", "s-pw", 1), ("pub", "p-pw", 2)];
+    let mut broker = Broker::start_with(true, TAIL, &users);
+    let acl = broker.dir.join("acl");
+    std::fs::write(
+        &acl,
+        "user sub\ntopic read t/#\nuser pub\ntopic write t/#\n",
+    )
+    .unwrap();
+    let tail = format!("{TAIL}acl_file {}\n", acl.display());
+    broker.restart(&tail);
+    let (mut sub, ack) = open(
+        broker.addr,
+        &connect("s", false, None, Some(("sub", "s-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+    subscribe_qos1(&mut sub, "t/#");
+    sub.write_all(&[0xe0, 0]).unwrap();
+    assert!(closed_within(&mut sub, Duration::from_secs(2)));
+    let (mut publisher, _) = open(
+        broker.addr,
+        &connect("p", true, None, Some(("pub", "p-pw"))),
+    );
+    publish_qos1(&mut publisher, "t/x", 1, b"denied");
+    publish_qos1(&mut publisher, "t/y", 2, b"allowed");
+    drop(publisher);
+    std::fs::write(
+        &acl,
+        "user sub\ntopic deny t/x\ntopic read t/#\nuser pub\ntopic write t/#\n",
+    )
+    .unwrap();
+    broker.restart(&tail);
+    let pass = broker.wait_for("policy_startup_pass", 1);
+    assert!(pass.contains("\"purged_obligations\":1"), "{pass}");
+    let (mut sub, ack) = open(
+        broker.addr,
+        &connect("s", false, None, Some(("sub", "s-pw"))),
+    );
+    assert_eq!(ack, PRESENT);
+    let mut received = Vec::new();
+    sub.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    while let Some((first, body)) = read_packet(&mut sub) {
+        if first & 0xf0 == 0x30 {
+            let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+            received.push(String::from_utf8(body[2..2 + topic_len].to_vec()).unwrap());
+            sub.write_all(&[0x40, 2, body[2 + topic_len], body[3 + topic_len]])
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        received,
+        ["t/y"],
+        "a denied copy was delivered after the restart"
+    );
+}
