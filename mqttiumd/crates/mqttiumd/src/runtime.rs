@@ -4671,7 +4671,7 @@ impl Runtime<'_> {
                 .chain(self.retiring.iter())
                 .filter(|io| io.is_authenticating())
                 .count()
-                < security::MAX_UNAUTHENTICATED
+                < self.limits.settings.tls_max_handshakes
     }
 
     /// Whether the next accepted transport waits in the acceptor's lane
@@ -4741,7 +4741,7 @@ impl Runtime<'_> {
                 .chain(self.retiring.iter())
                 .filter(|io| io.is_authenticating())
                 .count()
-                >= security::MAX_UNAUTHENTICATED
+                >= self.limits.settings.tls_max_handshakes
         {
             Some("tls_handshake_limit")
         } else {
@@ -4772,6 +4772,7 @@ impl Runtime<'_> {
                     .filter(|_| on.mode.is_pinned())
                     .map(|security| security.policy.clone()),
                 on.min_tls_version,
+                self.limits.settings.bounds.tls_handshake,
                 self.limits.settings.bounds.partial_packet,
                 self.clock.clone(),
                 self.wake.clone(),

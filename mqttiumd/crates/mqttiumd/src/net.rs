@@ -3964,6 +3964,7 @@ pub(crate) fn spawn_tls(
     config: Arc<rustls::ServerConfig>,
     policy: Option<Arc<Policy>>,
     min_version: rustls::ProtocolVersion,
+    handshake_timeout: Duration,
     partial_timeout: Duration,
     clock: Arc<dyn SessionClock>,
     wake: Wake,
@@ -3979,7 +3980,9 @@ pub(crate) fn spawn_tls(
         policy,
         min_version,
         stalled: None,
-        machine: tls::Machine::new().with_partial_timeout(partial_timeout),
+        machine: tls::Machine::new()
+            .with_handshake_timeout(handshake_timeout)
+            .with_partial_timeout(partial_timeout),
         #[cfg(feature = "test-hooks")]
         trace,
     };

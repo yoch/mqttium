@@ -187,7 +187,9 @@ pub fn run(config: Config) -> Result<(), Failure> {
         return Err(failure);
     }
     let security = match &config.tls {
-        Some(files) => Security::load(files).map(Some).map_err(Failure::plain),
+        Some(files) => Security::load_with(files, config.settings.client_chain)
+            .map(Some)
+            .map_err(Failure::plain),
         None if config.listen.ip().is_loopback() => Ok(None),
         None => Err(Failure::plain("cleartext_requires_loopback")),
     };
@@ -1782,12 +1784,12 @@ pub(super) fn run_inner_with(
                             "version": "TLS1.3",
                             "client_certificate": "required",
                             "policy_fingerprint": hex_domain(security.policy.storage().fingerprint),
-                            "max_handshakes": security::MAX_UNAUTHENTICATED,
-                            "handshake_ms": security::HANDSHAKE_TIMEOUT.as_millis() as u64,
+                            "max_handshakes": limits.settings.tls_max_handshakes,
+                            "handshake_ms": limits.settings.bounds.tls_handshake.as_millis() as u64,
                             "handshake_bytes": security::HANDSHAKE_BYTES,
-                            "certificate_bytes": security::CERT_BYTES,
+                            "certificate_bytes": limits.settings.client_chain.certificate_bytes,
                             "chain_bytes": security::CHAIN_BYTES,
-                            "chain_certificates": security::CHAIN_CERTS,
+                            "chain_certificates": limits.settings.client_chain.certificates,
                             "tls_buffer_bytes": security::TLS_BUFFER_BYTES,
                             "resumption": false,
                             "early_data": false,

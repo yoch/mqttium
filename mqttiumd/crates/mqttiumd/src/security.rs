@@ -80,6 +80,34 @@ pub struct Security {
     pub policy: Arc<Policy>,
 }
 
+/// The bounds of a client's certificate chain: at most `certificates`
+/// (the leaf included) of at most `certificate_bytes` each, and
+/// [`CHAIN_BYTES`] in all (`mqttiumd_tls_chain_certificates`,
+/// `mqttiumd_tls_certificate_bytes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientChain {
+    pub certificates: usize,
+    pub certificate_bytes: usize,
+}
+
+impl ClientChain {
+    pub const DEFAULT: Self = Self {
+        certificates: CHAIN_CERTS,
+        certificate_bytes: CERT_BYTES,
+    };
+
+    /// Whether the chain of `leaf` and `rest` is within these bounds.
+    fn admits(self, leaf: &CertificateDer<'_>, rest: &[CertificateDer<'_>]) -> bool {
+        rest.len() < self.certificates
+            && !leaf.is_empty()
+            && leaf.len() <= self.certificate_bytes
+            && rest
+                .iter()
+                .all(|cert| !cert.is_empty() && cert.len() <= self.certificate_bytes)
+            && leaf.len() + rest.iter().map(|cert| cert.len()).sum::<usize>() <= CHAIN_BYTES
+    }
+}
+
 /// The listener a transport came through, an index into the listeners the
 /// coordinator holds. One listener today: `ListenerId(0)`.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -620,6 +648,7 @@ fn private_key(path: &Path) -> Result<PrivateKeyDer<'static>, &'static str> {
 struct AllowedClients {
     standard: Arc<dyn ClientCertVerifier>,
     pins: Arc<BTreeMap<[u8; 32], Principal>>,
+    chain: ClientChain,
 }
 
 impl ClientCertVerifier for AllowedClients {
@@ -633,14 +662,7 @@ impl ClientCertVerifier for AllowedClients {
         rest: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        if rest.len() >= CHAIN_CERTS
-            || leaf.is_empty()
-            || leaf.len() > CERT_BYTES
-            || rest
-                .iter()
-                .any(|cert| cert.is_empty() || cert.len() > CERT_BYTES)
-            || leaf.len() + rest.iter().map(|cert| cert.len()).sum::<usize>() > CHAIN_BYTES
-        {
+        if !self.chain.admits(leaf, rest) {
             return Err(rustls::Error::InvalidCertificate(
                 CertificateError::BadEncoding,
             ));
@@ -678,7 +700,14 @@ impl ClientCertVerifier for AllowedClients {
 }
 
 impl Security {
+    /// [`Security::load_with`] under the default client chain bounds.
     pub fn load(files: &TlsFiles) -> Result<Self, &'static str> {
+        Self::load_with(files, ClientChain::DEFAULT)
+    }
+
+    /// The listener's TLS configuration and policy from `files`, a client's
+    /// chain bounded by `chain`.
+    pub fn load_with(files: &TlsFiles, client_chain: ClientChain) -> Result<Self, &'static str> {
         let policy = Arc::new(Policy::read(&files.identities)?);
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore::empty();
@@ -704,6 +733,7 @@ impl Security {
         let verifier = Arc::new(AllowedClients {
             standard,
             pins: policy.by_cert.clone(),
+            chain: client_chain,
         });
         let mut config = ServerConfig::builder_with_details(provider, Arc::new(CertificateClock))
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -747,6 +777,94 @@ mod tests {
             "name":"reader","certificates":["ab".repeat(32)],"client_ids":["scope-reader"],
             "publish":[],"subscribe":["atelier/capteur-1","$SYS/node","café/"]
         }]})
+    }
+
+    /// A verifier that accepts every chain: what remains is the bound.
+    #[derive(Debug)]
+    struct AcceptAll;
+
+    impl ClientCertVerifier for AcceptAll {
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: UnixTime,
+        ) -> Result<ClientCertVerified, rustls::Error> {
+            Ok(ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            Vec::new()
+        }
+    }
+
+    /// `mqttiumd_tls_chain_certificates` and `mqttiumd_tls_certificate_bytes`:
+    /// the verifier admits a chain of five certificates, and one of 12 KiB,
+    /// only under configured bounds that allow them; the defaults (four,
+    /// 8 KiB) refuse both.
+    #[test]
+    fn a_configured_client_chain_bound_admits_a_longer_chain() {
+        let leaf = CertificateDer::from(vec![1u8; 1_024]);
+        let intermediate = CertificateDer::from(vec![2u8; 1_024]);
+        let large = CertificateDer::from(vec![3u8; 12 * 1_024]);
+        let verifier = |chain: ClientChain| AllowedClients {
+            standard: Arc::new(AcceptAll),
+            pins: Arc::new(BTreeMap::from([(fingerprint(&leaf), Principal(0))])),
+            chain,
+        };
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1));
+        let deep = vec![intermediate.clone(); 4];
+        let wide = [large];
+        for (rest, configured) in [
+            (
+                &deep[..],
+                ClientChain {
+                    certificates: 5,
+                    ..ClientChain::DEFAULT
+                },
+            ),
+            (
+                &wide[..],
+                ClientChain {
+                    certificate_bytes: 16 * 1_024,
+                    ..ClientChain::DEFAULT
+                },
+            ),
+        ] {
+            assert!(matches!(
+                verifier(ClientChain::DEFAULT).verify_client_cert(&leaf, rest, now),
+                Err(rustls::Error::InvalidCertificate(
+                    CertificateError::BadEncoding
+                ))
+            ));
+            assert!(
+                verifier(configured)
+                    .verify_client_cert(&leaf, rest, now)
+                    .is_ok()
+            );
+        }
     }
 
     #[test]

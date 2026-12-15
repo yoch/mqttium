@@ -45,6 +45,12 @@ pub struct Settings {
     pub log_checkpoint_bytes: u64,
     /// The time bounds of the run (`mqttiumd_*_timeout`).
     pub bounds: Bounds,
+    /// `mqttiumd_tls_max_handshakes`: TLS handshakes in progress at once;
+    /// the next transports wait in the listener's backlog.
+    pub tls_max_handshakes: usize,
+    /// `mqttiumd_tls_chain_certificates` and
+    /// `mqttiumd_tls_certificate_bytes`: the bounds of a client's chain.
+    pub client_chain: crate::security::ClientChain,
 }
 
 impl Default for Settings {
@@ -61,6 +67,8 @@ impl Default for Settings {
             events_max_bytes: crate::events::MAX_LOG as u64,
             log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             bounds: Bounds::DEFAULT,
+            tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
+            client_chain: crate::security::ClientChain::DEFAULT,
         }
     }
 }
@@ -80,6 +88,8 @@ pub struct Bounds {
     /// How long a packet may wait for a credit while the broker returns
     /// none before its connection is closed with `input_capacity`.
     pub credit: Duration,
+    /// The time a TLS handshake may take.
+    pub tls_handshake: Duration,
     /// The time a peer may take to finish a packet it started, once no
     /// more of its bytes are there to read.
     pub partial_packet: Duration,
@@ -91,6 +101,7 @@ impl Bounds {
         stop: crate::runtime::WRITER_STOP_BUDGET_DEFAULT,
         connect: crate::runtime::CONNECT_DEADLINE,
         credit: crate::runtime::CAPACITY_WAIT,
+        tls_handshake: crate::security::HANDSHAKE_TIMEOUT,
         partial_packet: crate::net::PARTIAL_PACKET_TIMEOUT,
     };
 }
@@ -180,6 +191,48 @@ pub const NATIVE: &[Native] = &[
         set: |settings, value| settings.bounds.partial_packet = Duration::from_secs(value),
         get: |settings| settings.bounds.partial_packet.as_secs(),
     },
+    Native {
+        directive: "mqttiumd_tls_handshake_timeout",
+        min: 1,
+        max: 30,
+        unit: "seconds",
+        bounds: "time a TLS handshake may take before `tls_handshake_deadline` closes it",
+        set: |settings, value| settings.bounds.tls_handshake = Duration::from_secs(value),
+        get: |settings| settings.bounds.tls_handshake.as_secs(),
+    },
+    Native {
+        directive: "mqttiumd_tls_max_handshakes",
+        min: 8,
+        max: 1_024,
+        unit: "handshakes",
+        bounds: "TLS handshakes in progress at once (the next connections wait in the listener's backlog)",
+        set: |settings, value| {
+            settings.tls_max_handshakes = usize::try_from(value).unwrap_or(usize::MAX);
+        },
+        get: |settings| settings.tls_max_handshakes as u64,
+    },
+    Native {
+        directive: "mqttiumd_tls_chain_certificates",
+        min: 4,
+        max: 10,
+        unit: "certificates",
+        bounds: "certificates of a client's chain, its leaf included (32,768 bytes in all)",
+        set: |settings, value| {
+            settings.client_chain.certificates = usize::try_from(value).unwrap_or(usize::MAX);
+        },
+        get: |settings| settings.client_chain.certificates as u64,
+    },
+    Native {
+        directive: "mqttiumd_tls_certificate_bytes",
+        min: 8_192,
+        max: 16_384,
+        unit: "bytes",
+        bounds: "size of each certificate of a client's chain (32,768 bytes in all)",
+        set: |settings, value| {
+            settings.client_chain.certificate_bytes = usize::try_from(value).unwrap_or(usize::MAX);
+        },
+        get: |settings| settings.client_chain.certificate_bytes as u64,
+    },
 ];
 
 /// The native setting named `directive`, if any.
@@ -198,6 +251,8 @@ impl Settings {
             message_size_limit: self.message_size_limit,
             connection_messages: self.connection_messages,
             bounds: self.bounds,
+            tls_max_handshakes: self.tls_max_handshakes,
+            client_chain: self.client_chain,
         }
     }
 }
@@ -211,6 +266,8 @@ pub struct Applied {
     pub message_size_limit: Option<u32>,
     pub connection_messages: bool,
     pub bounds: Bounds,
+    pub tls_max_handshakes: usize,
+    pub client_chain: crate::security::ClientChain,
 }
 
 impl Applied {
@@ -221,6 +278,8 @@ impl Applied {
         message_size_limit: None,
         connection_messages: true,
         bounds: Bounds::DEFAULT,
+        tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
+        client_chain: crate::security::ClientChain::DEFAULT,
     };
 
     /// The outgoing window of a connection whose CONNECT gave

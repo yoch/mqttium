@@ -59,6 +59,8 @@ pub(super) struct Machine {
     /// reported the end of the stream, an error or TCP urgent data clears it
     /// for the rest of the task's life (`Driven::readable`).
     short_rests: bool,
+    /// The time the handshake may take (`mqttiumd_tls_handshake_timeout`).
+    handshake_timeout: Duration,
 }
 
 impl Machine {
@@ -79,6 +81,7 @@ impl Machine {
             eof: false,
             tls_failed: false,
             eof_reported: false,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -86,6 +89,13 @@ impl Machine {
     #[must_use]
     pub fn with_partial_timeout(mut self, timeout: Duration) -> Self {
         self.parser = Parser::with_partial_timeout(timeout);
+        self
+    }
+
+    /// This machine, its handshake given `timeout`.
+    #[must_use]
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
         self
     }
 }
@@ -598,7 +608,7 @@ impl Task {
                 Flush::Interrupted => {
                     return Ok(Turn {
                         progress: true,
-                        deadline: Some(start + HANDSHAKE_TIMEOUT),
+                        deadline: Some(start + self.machine.handshake_timeout),
                         settled: false,
                     });
                 }
@@ -611,7 +621,7 @@ impl Task {
                 CipherRead::Retry => {
                     return Ok(Turn {
                         progress: true,
-                        deadline: Some(start + HANDSHAKE_TIMEOUT),
+                        deadline: Some(start + self.machine.handshake_timeout),
                         settled: false,
                     });
                 }
@@ -619,12 +629,12 @@ impl Task {
             received += read;
             self.machine.phase = Phase::Handshake { start, received };
             if sent == 0 && read == 0 {
-                if start.elapsed() >= HANDSHAKE_TIMEOUT {
+                if start.elapsed() >= self.machine.handshake_timeout {
                     return Err("tls_handshake_deadline");
                 }
                 return Ok(Turn {
                     progress,
-                    deadline: Some(start + HANDSHAKE_TIMEOUT),
+                    deadline: Some(start + self.machine.handshake_timeout),
                     settled: false,
                 });
             }
@@ -1394,6 +1404,24 @@ mod tests {
         clock: Arc<dyn SessionClock>,
         budget: Duration,
     ) -> Connection {
+        let machine = Machine {
+            phase: Phase::Handshake {
+                start: Instant::now() + budget.saturating_sub(HANDSHAKE_TIMEOUT),
+                received: 0,
+            },
+            ..Machine::new()
+        };
+        spawn_with_machine(pool, pki, server, clock, machine)
+    }
+
+    /// A TLS transport of `pool` on `server` whose task starts as `machine`.
+    fn spawn_with_machine(
+        pool: &Reactors,
+        pki: &Pki,
+        server: TcpStream,
+        clock: Arc<dyn SessionClock>,
+        machine: Machine,
+    ) -> Connection {
         let security = Security::load(&TlsFiles {
             cert: pki.0.join("server.crt"),
             key: pki.0.join("server.key"),
@@ -1409,13 +1437,7 @@ mod tests {
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
             stalled: None,
-            machine: Machine {
-                phase: Phase::Handshake {
-                    start: Instant::now() + budget.saturating_sub(HANDSHAKE_TIMEOUT),
-                    received: 0,
-                },
-                ..Machine::new()
-            },
+            machine,
             #[cfg(feature = "test-hooks")]
             trace: (
                 crate::writer::Hooks::default(),
@@ -1654,6 +1676,32 @@ mod tests {
         assert!(
             timed <= 2,
             "{timed} timed wake-ups for one handshake deadline"
+        );
+    }
+
+    /// `mqttiumd_tls_handshake_timeout`: a client that sends nothing is
+    /// closed at the configured handshake time (1 s), not at the default
+    /// (2 s).
+    #[test]
+    fn a_configured_handshake_timeout_ends_a_silent_handshake_at_its_value() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (server, _client) = socket_pair();
+        let timeout = Duration::from_secs(1);
+        let before = pool.timed_wakes_for_test();
+        let started = Instant::now();
+        let connection = spawn_with_machine(
+            &pool,
+            &pki,
+            server,
+            shared_clock(),
+            Machine::new().with_handshake_timeout(timeout),
+        );
+        let (reason, took, _) = ended(&pool, &connection, started, before);
+        assert_eq!(reason, Some("tls_handshake_deadline"));
+        assert!(
+            took >= timeout && took < HANDSHAKE_TIMEOUT,
+            "closed after {took:?}"
         );
     }
 
