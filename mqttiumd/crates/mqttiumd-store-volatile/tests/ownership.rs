@@ -8,7 +8,7 @@ use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::conformance::World;
 use mqttiumd_lab::store::ownership_conformance::{self, DenyTopic, limits, purge_all, will_rows};
 use mqttiumd_store_api::{DurableStore, Limits, PurgeScope};
-use mqttiumd_store_volatile::{LogStore, VolatileStore};
+use mqttiumd_store_volatile::{LogStore, VolatileHandle, VolatileStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -46,6 +46,15 @@ fn log_store(directory: &Directory) -> impl Fn(StoreIncarnation, Limits) -> LogS
 #[test]
 fn ownership_conformance_on_the_volatile_store() {
     ownership_conformance::all(&VolatileStore::create);
+}
+
+/// Through the handle the writer holds in volatile mode: the purge and the
+/// recovery count reach the store.
+#[test]
+fn ownership_conformance_through_the_volatile_handle() {
+    ownership_conformance::all(&|incarnation, limits| {
+        VolatileHandle::in_memory(incarnation, limits, None).unwrap()
+    });
 }
 
 #[test]
