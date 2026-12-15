@@ -4565,6 +4565,31 @@ impl Connection {
         self.core.input_ended.load(Ordering::Acquire)
     }
 
+    /// Whether the output queue refused a frame of the core for want of
+    /// room and has written none since (the flag that wakes the core).
+    #[inline]
+    pub fn output_refused(&self) -> bool {
+        #[cfg(test)]
+        if let OutboundTx::Std(_) = &self.outgoing.sender {
+            return false;
+        }
+        self.core.coordinator_waiter.load(Ordering::Acquire)
+    }
+
+    /// The frames the output queue can take now, read under its lock;
+    /// `None` for a test's own channel, whose room is not known.
+    pub fn output_room(&self) -> Option<usize> {
+        #[cfg(test)]
+        if let OutboundTx::Std(_) = &self.outgoing.sender {
+            return None;
+        }
+        self.core
+            .outgoing
+            .lock()
+            .ok()
+            .map(|state| OUTPUT_SLOTS.saturating_sub(state.queue.len()))
+    }
+
     pub fn terminal_reason(&self) -> Option<&'static str> {
         self.core
             .to_core
