@@ -382,7 +382,7 @@ pub(super) fn subscribe(
             }
         }
     }
-    let facts = state.stage_updates(update)?;
+    let mut facts = state.stage_updates(update)?;
     state.charge(Accounts {
         references: References::new(plans.len() as u64),
         ..Accounts::default()
@@ -411,6 +411,12 @@ pub(super) fn subscribe(
         payload.references = payload.references.checked_add(1).ok_or(failed)?;
         if state.publications.insert(publication, source).is_some() {
             return Err(failed);
+        }
+        // The QoS 1/2 copies the replay queues (the per-session queue bound).
+        if qos != Qos::AtMostOnce
+            && let CommitFacts::SubscriptionsChanged { replayed, .. } = &mut facts
+        {
+            *replayed = replayed.checked_add(1).ok_or(failed)?;
         }
         if state
             .obligations

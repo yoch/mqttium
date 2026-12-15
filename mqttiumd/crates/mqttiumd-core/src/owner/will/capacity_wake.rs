@@ -467,6 +467,7 @@ fn an_expired_delivery_reads_again_a_will_refused_for_message_references() {
     let delivery = queued(&mut owner);
     let expired = crate::contract::message_expiry::ExpiredDelivery {
         payload_len: 0,
+        qos: crate::contract::packet::Qos::AtLeastOnce,
         delivery,
         target: TARGET,
     };

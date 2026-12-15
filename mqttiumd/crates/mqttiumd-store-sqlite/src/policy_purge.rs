@@ -18,7 +18,7 @@ use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, Qu
 /// policy question needs: the target's owner and ClientID, the topic, the
 /// payload length, and whether a claim holds the copy.
 const PAGE: &str = "SELECT o.publication,o.idx,o.target,s.id,s.owner,s.client_id,p.topic,y.length,\
-                    c.publication IS NOT NULL \
+                    c.publication IS NOT NULL,o.qos \
                     FROM obligations o \
                     LEFT JOIN sessions s ON s.id=o.target \
                     LEFT JOIN publications p ON p.id=o.publication \
@@ -96,6 +96,7 @@ pub(super) fn purge(
                 delivery,
                 target,
                 payload_len,
+                qos: crate::codec::code_qos(row.get(9)?).map_err(|_| Corrupt)?,
             });
         }
     }

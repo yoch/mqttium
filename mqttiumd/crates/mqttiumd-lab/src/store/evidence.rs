@@ -216,10 +216,12 @@ fn facts(facts: CommitFacts) -> Value {
         CommitFacts::SubscriptionsChanged {
             session: id,
             route_revision,
+            replayed,
         } => json!({
             "kind": "SubscriptionsChanged",
             "session": session(id),
             "route_revision": decimal(route_revision.get()),
+            "replayed": decimal(u64::from(replayed)),
         }),
         CommitFacts::DeliveryClaimed {
             delivery,

@@ -2399,7 +2399,7 @@ def product_operation(sequence, kind, body, facts):
 
 subscription_operation = product_operation(
     20, 3, be(2) + be(1) + be(2) + be(1, 1) + be(1, 1) + be(10, 2) + b"p1/example".hex(),
-    {"kind": "SubscriptionsChanged", "session": "2", "route_revision": "3"},
+    {"kind": "SubscriptionsChanged", "session": "2", "route_revision": "3", "replayed": "0"},
 )
 subscription_snapshot = copy.deepcopy(snapshot)
 subscription_snapshot["operations"].append(subscription_operation)
@@ -2437,7 +2437,7 @@ ok("store-snapshot-delivery-finish-receipt.json", finished_snapshot)
 granted_snapshot = copy.deepcopy(snapshot)
 granted_snapshot["operations"].append(product_operation(
     24, 7, be(2) + be(1) + be(2) + be(1, 1) + be(1, 1) + be(10, 2) + b"p1/example".hex(),
-    {"kind": "SubscriptionsChanged", "session": "2", "route_revision": "3"},
+    {"kind": "SubscriptionsChanged", "session": "2", "route_revision": "3", "replayed": "0"},
 ))
 granted_snapshot["route_table"]["revision"] = "3"
 granted_snapshot["route_table"]["routes"][0]["targets"][0]["qos"] = 0
@@ -3804,7 +3804,7 @@ options_snapshot = copy.deepcopy(snapshot)
 options_snapshot["operations"].append(product_operation(
     31, 9, be(2) + be(1) + be(2) + be(1, 1) + be(2, 1) + be(44, 1)
     + be(6, 2) + b"p1/+/#".hex(),
-    {"kind": "SubscriptionsChanged", "session": "2", "route_revision": "3"},
+    {"kind": "SubscriptionsChanged", "session": "2", "route_revision": "3", "replayed": "0"},
 ))
 options_snapshot["route_table"]["revision"] = "3"
 options_snapshot["route_table"]["routes"].insert(0, {

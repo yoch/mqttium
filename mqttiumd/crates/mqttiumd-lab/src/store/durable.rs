@@ -1192,6 +1192,7 @@ impl Staging for DurableState {
         Ok(CommitFacts::SubscriptionsChanged {
             session,
             route_revision: self.route_revision,
+            replayed: 0,
         })
     }
 
@@ -2153,17 +2154,18 @@ impl DurableStore for MemoryStore {
                     ) {
                         if !staged.outbound.contains_key(delivery) {
                             deliveries
-                                .try_push((*delivery, record.target))
+                                .try_push((*delivery, record.target, record.qos))
                                 .map_err(|_| ReadError::LimitExceeded)?;
                         }
                     }
-                    for &(delivery, target) in deliveries.as_slice() {
+                    for &(delivery, target, qos) in deliveries.as_slice() {
                         result
                             .removed
                             .try_push(ExpiredDelivery {
                                 delivery,
                                 target,
                                 payload_len: 0,
+                                qos,
                             })
                             .map_err(|_| ReadError::LimitExceeded)?;
                         staged
@@ -2238,6 +2240,7 @@ impl DurableStore for MemoryStore {
                     delivery: *delivery,
                     target: record.target,
                     payload_len: payload.bytes.len() as u64,
+                    qos: record.qos,
                 });
             }
         }

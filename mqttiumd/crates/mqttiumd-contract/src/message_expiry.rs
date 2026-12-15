@@ -163,6 +163,9 @@ pub struct ExpiredDelivery {
     /// Payload bytes this copy held for its target (the per-session queue
     /// bound releases them); 0 where the store does not report it.
     pub payload_len: u64,
+    /// The QoS of the copy for its target: the per-session queue bound
+    /// counts the QoS 1/2 copies only.
+    pub qos: crate::packet::Qos,
 }
 
 impl ExpiringPublication {

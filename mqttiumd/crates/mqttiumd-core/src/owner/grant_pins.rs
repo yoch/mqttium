@@ -406,6 +406,7 @@ fn session_work_and_expiry_inputs_are_charged_the_reviewed_figures() {
         let removed: Vec<ExpiredDelivery> = (0..count)
             .map(|n| ExpiredDelivery {
                 payload_len: 0,
+                qos: crate::contract::packet::Qos::AtLeastOnce,
                 delivery: delivery_id(n),
                 target: SessionId::new(2),
             })

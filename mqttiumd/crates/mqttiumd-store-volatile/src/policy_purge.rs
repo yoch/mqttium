@@ -91,6 +91,7 @@ impl VolatileStore {
                 delivery,
                 target: record.target,
                 payload_len: payload.bytes.len() as u64,
+                qos: record.qos,
             });
         }
         Ok(PurgeSelection {

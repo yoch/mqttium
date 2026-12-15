@@ -1912,6 +1912,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
                 CommitFacts::SubscriptionsChanged {
                     session: TARGET,
                     route_revision: Revision::new(1),
+                    replayed: 0,
                 },
             )),
         },
@@ -1938,6 +1939,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
                     CommitFacts::SubscriptionsChanged {
                         session: TARGET,
                         route_revision: Revision::new(revision),
+                        replayed: 0,
                     },
                 )),
             },
@@ -3807,6 +3809,7 @@ fn message_expiry_sweep_retires_exact_unclaimed_metadata_and_unknown_claim_recei
     let before = owner.leases.account().used();
     let expired = crate::contract::message_expiry::ExpiredDelivery {
         payload_len: 0,
+        qos: crate::contract::packet::Qos::AtLeastOnce,
         delivery: delivery(0),
         target: TARGET,
     };
@@ -4135,6 +4138,7 @@ fn message_expiry_of_a_claimed_copy_reports_its_session_ready_for_the_next_row()
         message_clock(&mut owner, 12);
         let expired = crate::contract::message_expiry::ExpiredDelivery {
             payload_len: 0,
+            qos: crate::contract::packet::Qos::AtLeastOnce,
             delivery: delivery(0),
             target: TARGET,
         };
@@ -4925,6 +4929,7 @@ fn message_expiry_receipt_frontier_tracks_tag13_payload_and_tag14_complete_repla
                 CommitFacts::SubscriptionsChanged {
                     session: TARGET,
                     route_revision: Revision::new(1),
+                    replayed: 0,
                 },
             )),
         },
@@ -5855,6 +5860,7 @@ fn inline_claim_commits_emits_rejects_and_handles_toolarge_and_retire() {
                 CommitFacts::SubscriptionsChanged {
                     session: TARGET,
                     route_revision: Revision::new(1),
+                    replayed: 0,
                 },
             )),
         },
@@ -6186,6 +6192,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
                         CommitFacts::SubscriptionsChanged {
                             session: sess,
                             route_revision: Revision::new(rev),
+                            replayed: 0,
                         },
                     )),
                 },
@@ -6407,6 +6414,7 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
                 CommitFacts::SubscriptionsChanged {
                     session: TARGET,
                     route_revision: Revision::new(1),
+                    replayed: 0,
                 },
             )),
         },
@@ -6670,6 +6678,7 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
                 CommitFacts::SubscriptionsChanged {
                     session: sub_session,
                     route_revision: Revision::new(1),
+                    replayed: 0,
                 },
             )),
         },
@@ -7482,6 +7491,7 @@ fn a_late_commit_marks_no_retired_session() {
                 CommitFacts::SubscriptionsChanged {
                     session: other,
                     route_revision: Revision::new(1),
+                    replayed: 0,
                 },
             )),
         },

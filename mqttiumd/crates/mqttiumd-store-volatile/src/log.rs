@@ -3409,6 +3409,7 @@ fn encode_end_deliveries_record(
         buf.extend_from_slice(&item.delivery.index.to_be_bytes());
         buf.extend_from_slice(&item.target.get().to_be_bytes());
         buf.extend_from_slice(&item.payload_len.to_be_bytes());
+        buf.push(item.qos as u8);
     }
 }
 
@@ -4161,6 +4162,12 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                         delivery: DeliveryId { publication, index },
                         target: SessionId::new(cur.take_u64()?),
                         payload_len: cur.take_u64()?,
+                        qos: match cur.take_u8()? {
+                            0 => Qos::AtMostOnce,
+                            1 => Qos::AtLeastOnce,
+                            2 => Qos::ExactlyOnce,
+                            _ => return Err(OpenError::Corrupt),
+                        },
                     });
                 }
                 store.end_unclaimed(&removed).map_err(OpenError::Read)?;
