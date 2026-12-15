@@ -788,8 +788,11 @@ impl EffectSink for Sink<'_, '_> {
                     });
                     return offer.accept_mut(|_| {});
                 }
-                let bytes = match codec::encode_frame_bytes(peer.version.unwrap_or_default(), frame)
-                {
+                let bytes = match codec::encode_frame_bytes_announcing(
+                    peer.version.unwrap_or_default(),
+                    frame,
+                    self.limits.settings.announced_packet_bytes(),
+                ) {
                     #[cfg(feature = "mutants")]
                     Ok(bytes)
                         if bytes.len() > peer.max_packet_bytes()
