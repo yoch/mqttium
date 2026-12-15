@@ -111,13 +111,16 @@ fn prepare_process(config: &Config) -> Result<Option<crate::privileges::PidFile>
 
 /// The listener with pinned client certificates is the only listener of
 /// its run and offers no other way in: no anonymous access, no password
-/// file, no credentials. Checked where the listeners of a run are
-/// prepared, so that every way of starting one passes it: a configuration
-/// file, the command line that secures a file's listener, a library
-/// caller. The refusal names each conflict.
+/// file, no credentials; and no access rules (`access`): its sessions have
+/// no user name, so the rules' anonymous section would apply to every
+/// certificate. Checked where the listeners of a run are prepared, so that
+/// every way of starting one passes it: a configuration file, the command
+/// line that secures a file's listener, a library caller. The refusal
+/// names each conflict.
 fn pinned_alone(
     listeners: &[crate::config::ParsedListener],
     auth: &[crate::auth::gate::ListenerAuth],
+    access: bool,
 ) -> Result<(), String> {
     let Some(index) = listeners.iter().position(|listener| {
         matches!(
@@ -141,6 +144,9 @@ fn pinned_alone(
     }
     if scope.is_some_and(|s| s.offered) {
         conflicts.push("credentials offered".to_owned());
+    }
+    if listener.security.acl_file.is_some() || access {
+        conflicts.push("`acl_file` (access rules)".to_owned());
     }
     if conflicts.is_empty() {
         Ok(())
@@ -202,11 +208,12 @@ impl Endpoint {
 fn prepare_listeners(
     listeners: &[crate::config::ParsedListener],
     auth: &[crate::auth::gate::ListenerAuth],
+    access: bool,
     client_chain: security::ClientChain,
 ) -> Result<(Vec<Endpoint>, Option<Security>), Failure> {
     use crate::config::{BindTo, ListenerTransport, TlsFloor};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
-    if let Err(reason) = pinned_alone(listeners, auth) {
+    if let Err(reason) = pinned_alone(listeners, auth, access) {
         eprintln!("mqttiumd: {reason}");
         return Err(Failure::plain("pinned_listener_not_alone"));
     }
@@ -484,6 +491,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
     let (endpoints, security) = match prepare_listeners(
         &config.listeners,
         &config.auth,
+        config.access.is_some(),
         config.settings.client_chain,
     ) {
         Ok(prepared) => prepared,

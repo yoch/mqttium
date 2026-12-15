@@ -1,6 +1,6 @@
 //! The listener with pinned client certificates is the only listener of its
 //! run and offers no other way in: no anonymous access, no password file,
-//! no credentials. The command line that turns a configuration file's
+//! no credentials, no access file. The command line that turns a configuration file's
 //! listener into that listener, and a library caller that hands one to
 //! `run` among others, are refused before anything is bound; the file's
 //! own checks are not the only gate.

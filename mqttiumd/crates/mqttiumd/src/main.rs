@@ -50,8 +50,8 @@ fn serving_mode(
 /// `--listen` and the TLS options then apply only to a file with one
 /// listener, which they readdress or secure. A listener they secure becomes
 /// the pinned-certificate listener, which offers no credentials (`auth`):
-/// one that allows anonymous access or reads a password file is refused,
-/// naming the directive, as the file itself would be.
+/// one that allows anonymous access, reads a password file or an access
+/// file is refused, naming the directive, as the file itself would be.
 fn command_line_listeners(
     file: Option<Vec<config::ParsedListener>>,
     listen: Option<std::net::SocketAddr>,
@@ -99,6 +99,9 @@ fn command_line_listeners(
         }
         if single.security.password_file.is_some() {
             conflicts.push("`password_file`");
+        }
+        if single.security.acl_file.is_some() {
+            conflicts.push("`acl_file`");
         }
         if !conflicts.is_empty() {
             return Err(format!(

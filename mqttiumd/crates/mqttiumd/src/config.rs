@@ -1997,6 +1997,13 @@ fn resolve_transport(acc: &mut Accumulator, index: usize, name: &str) -> Listene
                 "{name}: `password_file` cannot be combined with pinned client certificates"
             ));
         }
+        // Its sessions have no user name: the file's anonymous rules would
+        // apply to every certificate, beside the pinned topic policy.
+        if acc.effective_scope(index).acl_file.is_some() {
+            acc.errors.push(format!(
+                "{name}: `acl_file` cannot be combined with pinned client certificates (they carry their own topic policy, `mqttiumd_identities`)"
+            ));
+        }
         if floor == Some(TlsFloor::Tls12)
             && let Some(report) = floor_report.and_then(|report| acc.reports.get_mut(report))
         {
