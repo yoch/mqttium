@@ -5,7 +5,7 @@ use crate::{
     events::{Events, operation},
     net,
     receiving::Terminal,
-    security::{self, ListenerId, ListenerRuntime, Security, SecurityMode, TlsFiles},
+    security::{self, ListenerId, ListenerRuntime, Security, SecurityMode},
     writer::{
         Boot, ControlRequest, ControlResponse, DirectWriter, Failure, Hooks, Request, Response,
         Session, StoreHandle, Writer,
@@ -574,7 +574,10 @@ pub struct Config {
     pub db: PathBuf,
     pub require_existing_db: bool,
     pub storage_mode: crate::writer::StorageMode,
-    pub listen: SocketAddr,
+    /// The listeners, in the order of the configuration.
+    pub listeners: Vec<crate::config::ParsedListener>,
+    /// `user`: the account the broker drops to when started as root.
+    pub user: Option<String>,
     /// The journal file, if any; without one and without `sinks`, the
     /// journal goes to standard error.
     pub events: Option<PathBuf>,
@@ -583,7 +586,6 @@ pub struct Config {
     pub event_level: crate::events::Level,
     pub limits: Limits,
     pub hooks: Hooks,
-    pub tls: Option<TlsFiles>,
     pub delivery_shards: usize,
     /// The operator settings of the common directives.
     pub settings: crate::settings::Settings,
@@ -667,6 +669,9 @@ struct PeerCold {
     blocked_output: Option<EffectId>,
     retire_code: Option<&'static str>,
     shard_detached: Option<Arc<AtomicBool>>,
+    /// The ClientID assigned to an MQTT 5 CONNECT that sent none, until
+    /// its CONNACK carries it (property 0x12).
+    assigned_client_id: Option<mqttiumd_contract::packet::SharedBytes>,
     /// The connection entered its TLS terminal grace (`connections_at`)
     /// and the grace has not fired yet.
     tls_grace: bool,
@@ -704,6 +709,7 @@ impl PeerCold {
             && self.blocked_output.is_none()
             && self.retire_code.is_none()
             && self.shard_detached.is_none()
+            && self.assigned_client_id.is_none()
     }
 
     #[inline]
@@ -4630,19 +4636,30 @@ impl Runtime<'_> {
         until
     }
 
-    /// Whether another transport may start its handshake now. While the
-    /// handshake budget is spent, pending transports wait in the listener's
-    /// backlog instead of being closed.
-    fn admits_handshake(&self) -> bool {
-        self.listeners.iter().all(|listener| listener.tls.is_none())
-            || self
-                .peers
-                .values()
-                .map(|peer| &peer.io)
-                .chain(self.retiring.iter())
-                .filter(|io| io.is_authenticating())
-                .count()
-                < security::MAX_UNAUTHENTICATED
+    /// Whether another transport of `listener` may start its handshake now.
+    /// The bound counts the handshakes of each TLS listener apart, so that
+    /// stalled handshakes on one listener never hold another; a plain
+    /// listener has none. A retiring transport still in its handshake no
+    /// longer knows its listener: it counts against every TLS listener
+    /// until its thread ends. While the budget is spent, pending transports
+    /// wait in the listener's backlog instead of being closed.
+    fn admits_handshake(&self, listener: ListenerId) -> bool {
+        self.listeners
+            .get(listener.index())
+            .is_none_or(|on| on.tls.is_none())
+            || self.handshakes(listener) < security::MAX_UNAUTHENTICATED
+    }
+
+    /// The transports of `listener` in their TLS handshake, the retiring
+    /// ones in theirs included.
+    fn handshakes(&self, listener: ListenerId) -> usize {
+        self.peers
+            .values()
+            .filter(|peer| peer.listener == listener)
+            .map(|peer| &peer.io)
+            .chain(self.retiring.iter())
+            .filter(|io| io.is_authenticating())
+            .count()
     }
 
     /// Whether the next accepted transport waits in the acceptor's lane
@@ -4705,14 +4722,7 @@ impl Runtime<'_> {
             .listeners
             .get(listener.index())
             .is_some_and(|listener| listener.tls.is_some())
-            && self
-                .peers
-                .values()
-                .map(|peer| &peer.io)
-                .chain(self.retiring.iter())
-                .filter(|io| io.is_authenticating())
-                .count()
-                >= security::MAX_UNAUTHENTICATED
+            && self.handshakes(listener) >= security::MAX_UNAUTHENTICATED
         {
             Some("tls_handshake_limit")
         } else {
@@ -10520,8 +10530,103 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: &mut codec::Connect,
     ) -> Result<bool, Failure> {
-        let _ = (generation, connect);
-        Ok(true)
+        if !connect.client_id.is_empty() {
+            return Ok(true);
+        }
+        // The listener's setting decides; the pinned-certificate mode binds
+        // ClientIDs to certificates and assigns none.
+        let listener = self
+            .peers
+            .get(&generation)
+            .and_then(|peer| self.listeners.get(peer.listener.index()));
+        let allowed = listener.is_some_and(|listener| {
+            !listener.mode.is_pinned() && listener.scope.allow_zero_length_clientid != Some(false)
+        });
+        let prefix = listener
+            .and_then(|listener| listener.scope.auto_id_prefix.clone())
+            .unwrap_or_else(|| crate::config::DEFAULT_AUTO_ID_PREFIX.to_owned());
+        if let Err(error) = codec::check_client_id(
+            connect.version,
+            connect.clean_start,
+            allowed,
+            connect.max_packet_size,
+        ) {
+            self.connect_refused(generation, error)?;
+            return Ok(false);
+        }
+        // 128 random bits; an identifier held by a live or detached
+        // session, or by a pending session request, is drawn again, at most
+        // four times: an assigned identifier never takes over a session.
+        for _ in 0..5 {
+            let id = assigned_client_id(&prefix)?;
+            let taken = self.owner.holds_client(id.as_bytes())
+                || self.session_requests.earliest_of(id.as_bytes()).is_some()
+                || self
+                    .will_connects
+                    .values()
+                    .any(|pending| pending.connect.client_id.as_slice() == id.as_bytes());
+            if taken {
+                continue;
+            }
+            connect.client_id = mqttiumd_contract::packet::SharedBytes::copy_from(
+                id.as_bytes(),
+                crate::writer::MAX_CLIENT,
+            )
+            .map_err(|_| Failure::plain("assigned_client_id_bound"))?;
+            if connect.version == codec::Version::V5
+                && let Some(peer) = self.peers.get_mut(&generation)
+            {
+                peer.cold_mut().assigned_client_id = Some(connect.client_id.clone());
+            }
+            return Ok(true);
+        }
+        self.connect_refused(
+            generation,
+            codec::client_id_unassigned(connect.max_packet_size),
+        )?;
+        Ok(false)
+    }
+
+    /// Refuses a CONNECT the codec read whole: the CONNACK refusal of
+    /// `error` when it fits the client's Maximum Packet Size, then the
+    /// close, as a refusal the codec decides.
+    fn connect_refused(
+        &mut self,
+        generation: ConnectionGeneration,
+        error: codec::Error,
+    ) -> Result<(), Failure> {
+        self.events
+            .emit(
+                "packet_refused",
+                json!({
+                    "connection": generation.get().to_string(),
+                    "details": {"code": error.code(), "reason": error.reason_code()},
+                }),
+            )
+            .map_err(event_failure)?;
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            let version = peer.version.unwrap_or_default();
+            if let Some(bytes) = codec::refusal_for(version, error, true)
+                && error
+                    .peer_maximum()
+                    .is_some_and(|cap| bytes.len() <= cap as usize)
+                && peer
+                    .io
+                    .try_send_outgoing(net::Write {
+                        expiry: None,
+                        correlation: None,
+                        bytes: net::FrameBytes::from(bytes),
+                        payload: None,
+                        report: net::WriteReport::Complete,
+                    })
+                    .is_ok()
+            {
+                peer.set_closing(("packet_refused", crate::mono::now()));
+                self.pending_peers.insert(generation);
+                return Ok(());
+            }
+        }
+        self.close(generation, "packet_refused")
     }
 
     /// Decides whether the connection's principal may connect with this
@@ -10631,8 +10736,32 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: &codec::Connect,
     ) -> Result<bool, Failure> {
-        let _ = (generation, connect);
-        Ok(true)
+        let assigned = self
+            .peers
+            .get(&generation)
+            .and_then(|peer| peer.cold.as_ref())
+            .and_then(|cold| cold.assigned_client_id.clone());
+        let Some(assigned) = assigned else {
+            return Ok(true);
+        };
+        // The largest success CONNACK this CONNECT can receive: Session
+        // Present takes no byte of its own.
+        let size = codec::connack_wire_size(
+            connect.version,
+            &codec::ConnackInfo {
+                session_present: false,
+                assigned_client_id: Some(assigned.as_slice()),
+            },
+        )
+        .map_err(|_| Failure::plain("connack_encoding"))?;
+        if size <= connect.max_packet_size as usize {
+            return Ok(true);
+        }
+        self.connect_refused(
+            generation,
+            codec::connack_too_large(connect.max_packet_size),
+        )?;
+        Ok(false)
     }
 
     /// Replaces the coordinator's access policy: its one swap entry point.
@@ -14493,4 +14622,40 @@ fn keep_alive_ms(keep_alive: u16) -> u64 {
         return u64::from(keep_alive) * 3000;
     }
     u64::from(keep_alive) * 1500
+}
+
+/// An assigned ClientID: `prefix`, then 128 random bits written as
+/// Mosquitto writes them (8-4-4-4-12 uppercase hexadecimal digits).
+fn assigned_client_id(prefix: &str) -> Result<String, Failure> {
+    use std::fmt::Write as _;
+    let mut bits = [0u8; 16];
+    #[cfg(test)]
+    let drawn =
+        ASSIGNED_ID_BITS.with(|seam| seam.borrow_mut().as_mut().map(|draw| draw(&mut bits)));
+    #[cfg(not(test))]
+    let drawn: Option<()> = None;
+    if drawn.is_none() {
+        getrandom::fill(&mut bits).map_err(|_| Failure::plain("random_unavailable"))?;
+    }
+    let mut id = String::with_capacity(prefix.len() + 36);
+    id.push_str(prefix);
+    for (index, byte) in bits.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        let _ = write!(id, "{byte:02X}");
+    }
+    Ok(id)
+}
+
+/// A draw of the bits of an assigned ClientID (tests of collisions).
+#[cfg(test)]
+pub(crate) type AssignedIdDraw = Box<dyn FnMut(&mut [u8; 16])>;
+
+#[cfg(test)]
+thread_local! {
+    /// Draws the bits of the next assigned ClientIDs in place of the
+    /// system's random source (tests of collisions).
+    pub(crate) static ASSIGNED_ID_BITS: std::cell::RefCell<Option<AssignedIdDraw>> =
+        const { std::cell::RefCell::new(None) };
 }
