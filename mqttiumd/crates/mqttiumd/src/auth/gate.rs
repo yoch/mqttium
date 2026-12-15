@@ -1,0 +1,418 @@
+//! Who may connect on a listener: the decision on a CONNECT's credentials,
+//! as Mosquitto 2.1.4 takes it.
+//!
+//! Measured on Mosquitto 2.1.4 (the CONNECT fields read as `Credentials`
+//! reads them: an empty User Name is none, an empty Password is none):
+//! - without a password file on the listener, credentials are ignored and
+//!   the client is admitted when anonymous access is allowed there;
+//! - with a password file, a CONNECT without a User Name is anonymous (a v5
+//!   Password alone is ignored); a User Name without a Password is refused,
+//!   anonymous access or not; a User Name with a Password is admitted only
+//!   when the file verifies it;
+//! - every refusal is the same answer (`REFUSAL`): it never tells an
+//!   unknown user from a wrong password.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use mqttiumd_contract::ids::ConnectionGeneration;
+
+use super::passwd::{self, PasswordFile};
+use super::pool::{self, Job, Pool, ResultLane, SourceCounts, Verdict};
+use crate::codec::{Connect, Credentials};
+use crate::security::PeerAuth;
+
+/// The reason code of every credential refusal: MQTT 5 Not authorized
+/// (0x87), MQTT 3.1.1 return code 5, as Mosquitto 2.1.4 answers.
+pub const REFUSAL: u8 = 0x87;
+
+/// The reason code of a CONNECT whose check cannot start in time: MQTT 5
+/// Server busy (0x89), MQTT 3.1.1 return code 3 (Server unavailable).
+pub const BUSY: u8 = 0x89;
+
+/// The authentication settings of one listener scope.
+#[derive(Clone, Debug, Default)]
+pub struct ListenerAuth {
+    /// Credentials are part of the listener's profile: a listener of a
+    /// `mosquitto.conf`. A broker started from its command line, and the
+    /// pinned-certificate listener, do not offer them: a CONNECT that sets
+    /// the User Name or Password Flag is refused as outside the profile
+    /// (MQTT 5 0x83, MQTT 3.1.1 return code 4), as before.
+    pub offered: bool,
+    /// `allow_anonymous` as it applies to this listener.
+    pub allow_anonymous: bool,
+    /// `password_file` as it applies to this listener, read.
+    pub passwords: Option<Arc<PasswordFile>>,
+}
+
+impl ListenerAuth {
+    /// The listener of a broker started from its command line: anonymous,
+    /// no credentials offered.
+    #[must_use]
+    pub fn native() -> Self {
+        Self {
+            offered: false,
+            allow_anonymous: true,
+            passwords: None,
+        }
+    }
+}
+
+/// What a CONNECT's credentials decide before any hash.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Decision {
+    /// Admitted as this principal.
+    Admit(PeerAuth),
+    /// Refused with `REFUSAL`.
+    Refuse,
+    /// Credentials on a listener that does not offer them: refused as
+    /// outside the profile.
+    OutsideProfile,
+    /// The password must be checked against the listener's file (off the
+    /// coordinator).
+    Check,
+}
+
+/// Whether a user name that no password file verified is the client's
+/// principal (for the access rules and session ownership), as in
+/// Mosquitto. The one place this choice is made: `false` makes every such
+/// client the anonymous principal.
+#[must_use]
+pub const fn claimed_name_is_principal() -> bool {
+    true
+}
+
+/// The decision on `credentials` under `scope`.
+#[must_use]
+pub fn decide(scope: &ListenerAuth, credentials: &Credentials) -> Decision {
+    if !scope.offered {
+        return if credentials.flagged {
+            Decision::OutsideProfile
+        } else {
+            Decision::Admit(PeerAuth::Anonymous)
+        };
+    }
+    let anonymous = || {
+        if scope.allow_anonymous {
+            Decision::Admit(PeerAuth::Anonymous)
+        } else {
+            Decision::Refuse
+        }
+    };
+    match (&scope.passwords, &credentials.user_name, &credentials.password) {
+        (None, Some(name), _) if claimed_name_is_principal() => match anonymous() {
+            Decision::Admit(_) => admit(name),
+            refused => refused,
+        },
+        (None, _, _) | (Some(_), None, _) => anonymous(),
+        (Some(_), Some(_), None) => Decision::Refuse,
+        (Some(_), Some(_), Some(_)) => Decision::Check,
+    }
+}
+
+/// Admits the principal of a verified (or, per
+/// `claimed_name_is_principal`, claimed) user name. A name longer than a
+/// session owner may be (`MAX_SESSION_OWNER_BYTES`) is refused: it could
+/// not own the session it opens.
+fn admit(name: &str) -> Decision {
+    mqttiumd_contract::packet::SharedBytes::copy_from(
+        name.as_bytes(),
+        mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES,
+    )
+    .map_or(Decision::Refuse, |name| Decision::Admit(PeerAuth::User(name)))
+}
+
+/// The decision once the listener's file has answered `verified`.
+#[must_use]
+pub fn after_check(credentials: &Credentials, verified: bool) -> Decision {
+    match (&credentials.user_name, verified) {
+        (Some(name), true) => admit(name),
+        _ => Decision::Refuse,
+    }
+}
+
+/// A CONNECT whose password is being checked.
+pub struct Waiting {
+    pub connect: Connect,
+    pub listener: usize,
+    pub source: Option<IpAddr>,
+    pub deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    /// Sent again once already, under a table a reload installed.
+    resubmitted: bool,
+}
+
+/// Why a CONNECT could not be queued for its check: it is answered
+/// `BUSY` at once.
+pub struct Busy(pub Box<Connect>);
+
+/// What a verdict decides, once read on the coordinator.
+pub enum Settled {
+    /// The connection's CONNECT and its decision.
+    Decided(ConnectionGeneration, Box<Connect>, Decision),
+    /// The verdict came from a table a reload replaced: the check runs
+    /// again under the current one, or the CONNECT is answered busy.
+    Retry(ConnectionGeneration),
+}
+
+/// The coordinator's side of authentication: the listeners' settings, the
+/// hashing pool (started with the first password file), the CONNECTs
+/// waiting for a verdict and the per-source count of pending hashes.
+pub struct AuthState {
+    scopes: Vec<ListenerAuth>,
+    /// Incremented by every reload that installs new tables.
+    table_generation: u64,
+    pool: Option<(Pool<PasswordFile>, ResultLane)>,
+    sources: SourceCounts,
+    waiting: HashMap<ConnectionGeneration, Waiting>,
+    /// The decisions of finished checks, read by `connect_authorize`.
+    decided: HashMap<ConnectionGeneration, Decision>,
+    /// The cost of one PBKDF2 iteration, measured once by one hash.
+    per_iteration: Duration,
+    /// The CONNECT deadline: the queue holds what drains inside it.
+    deadline: Duration,
+}
+
+impl AuthState {
+    /// The settings of each listener, by listener index. With a password
+    /// file, one hash at its costliest count calibrates the queue depth.
+    #[must_use]
+    pub fn new(scopes: Vec<ListenerAuth>, deadline: Duration) -> Self {
+        let mut state = Self {
+            scopes: Vec::new(),
+            table_generation: 0,
+            pool: None,
+            sources: SourceCounts::default(),
+            waiting: HashMap::new(),
+            decided: HashMap::new(),
+            per_iteration: Duration::ZERO,
+            deadline,
+        };
+        state.install(scopes);
+        state
+    }
+
+    /// Installs the settings of a (re)load: a new table generation, the
+    /// queue depth recomputed from the new costliest count.
+    pub fn install(&mut self, scopes: Vec<ListenerAuth>) {
+        let iterations = max_iterations(&scopes);
+        if self.per_iteration.is_zero() && scopes.iter().any(|s| s.passwords.is_some()) {
+            self.per_iteration = passwd::calibrate(iterations);
+        }
+        self.scopes = scopes;
+        self.table_generation = self.table_generation.wrapping_add(1);
+        if let Some((pool, _)) = &self.pool {
+            pool.set_depth(self.depth());
+        }
+    }
+
+    /// The queue depth in force: what two workers drain inside the CONNECT
+    /// deadline at the costliest count of every listener's file.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        pool::depth_for(self.deadline, self.per_iteration, max_iterations(&self.scopes))
+    }
+
+    /// The per-iteration cost measured at start.
+    #[must_use]
+    pub fn per_iteration(&self) -> Duration {
+        self.per_iteration
+    }
+
+    /// The settings of `listener` (a listener without its own: the first).
+    #[must_use]
+    pub fn scope(&self, listener: usize) -> &ListenerAuth {
+        static OPEN: std::sync::OnceLock<ListenerAuth> = std::sync::OnceLock::new();
+        self.scopes
+            .get(listener)
+            .or_else(|| self.scopes.first())
+            .unwrap_or_else(|| OPEN.get_or_init(ListenerAuth::native))
+    }
+
+    /// The decision on a CONNECT before any hash.
+    #[must_use]
+    pub fn decide(&self, listener: usize, credentials: &Credentials) -> Decision {
+        decide(self.scope(listener), credentials)
+    }
+
+    /// Queues `connect`'s password check.
+    ///
+    /// # Errors
+    /// `Busy` when its source already has `PER_SOURCE` checks pending, the
+    /// queue is full, or the pool cannot start.
+    pub fn submit(
+        &mut self,
+        connection: ConnectionGeneration,
+        listener: usize,
+        connect: Connect,
+        source: Option<IpAddr>,
+        deadline: Instant,
+        wake: &crate::wake::Wake,
+    ) -> Result<(), Busy> {
+        if source.is_some_and(|source| !self.sources.try_take(source)) {
+            return Err(Busy(Box::new(connect)));
+        }
+        let waiting = Waiting {
+            connect,
+            listener,
+            source,
+            deadline,
+            cancel: Arc::new(AtomicBool::new(false)),
+            resubmitted: false,
+        };
+        match self.enqueue(connection, &waiting, wake) {
+            Ok(()) => {
+                self.waiting.insert(connection, waiting);
+                Ok(())
+            }
+            Err(()) => {
+                if let Some(source) = waiting.source {
+                    self.sources.release(source);
+                }
+                Err(Busy(Box::new(waiting.connect)))
+            }
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        connection: ConnectionGeneration,
+        waiting: &Waiting,
+        wake: &crate::wake::Wake,
+    ) -> Result<(), ()> {
+        let (Some(table), Some(user), Some(password)) = (
+            self.scope(waiting.listener).passwords.clone(),
+            waiting.connect.credentials.user_name.clone(),
+            waiting.connect.credentials.password.clone(),
+        ) else {
+            return Err(());
+        };
+        if self.pool.is_none() {
+            let (results, lane) = pool::result_lane(pool::MAX_DEPTH + pool::WORKERS, wake.clone());
+            let started = Pool::start(self.depth(), results).map_err(|_| ())?;
+            self.pool = Some((started, lane));
+        }
+        let (pool, _) = self.pool.as_ref().ok_or(())?;
+        pool.submit(Job {
+            connection,
+            table_generation: self.table_generation,
+            table,
+            user,
+            password,
+            deadline: waiting.deadline,
+            cancel: Arc::clone(&waiting.cancel),
+        })
+        // `Full` or `Stopped`: the CONNECT is answered busy.
+        .map_err(|_| ())
+    }
+
+    /// Reads the verdicts that came back.
+    ///
+    /// # Errors
+    /// Every worker has gone.
+    pub fn settle(&mut self) -> Result<Vec<Settled>, ()> {
+        let mut settled = Vec::new();
+        let Some((_, lane)) = &self.pool else {
+            return Ok(settled);
+        };
+        let mut verdicts: Vec<Verdict> = Vec::new();
+        while let Some(verdict) = lane.try_next().map_err(|_| ())? {
+            verdicts.push(verdict);
+        }
+        for verdict in verdicts {
+            let Some(waiting) = self.waiting.remove(&verdict.connection) else {
+                // The connection has gone since.
+                continue;
+            };
+            if verdict.table_generation != self.table_generation && !waiting.resubmitted {
+                self.waiting.insert(verdict.connection, waiting);
+                settled.push(Settled::Retry(verdict.connection));
+                continue;
+            }
+            if let Some(source) = waiting.source {
+                self.sources.release(source);
+            }
+            let decision = after_check(&waiting.connect.credentials, verdict.accepted);
+            settled.push(Settled::Decided(
+                verdict.connection,
+                Box::new(waiting.connect),
+                decision,
+            ));
+        }
+        Ok(settled)
+    }
+
+    /// Checks `connection`'s CONNECT again under the current table, once.
+    ///
+    /// # Errors
+    /// `Busy` when it cannot be queued.
+    pub fn retry(
+        &mut self,
+        connection: ConnectionGeneration,
+        wake: &crate::wake::Wake,
+    ) -> Result<(), Busy> {
+        let Some(mut waiting) = self.waiting.remove(&connection) else {
+            return Ok(());
+        };
+        waiting.resubmitted = true;
+        if self.enqueue(connection, &waiting, wake).is_ok() {
+            self.waiting.insert(connection, waiting);
+            return Ok(());
+        }
+        if let Some(source) = waiting.source {
+            self.sources.release(source);
+        }
+        Err(Busy(Box::new(waiting.connect)))
+    }
+
+    /// Keeps a finished check's decision for `connect_authorize`.
+    pub fn decided(&mut self, connection: ConnectionGeneration, decision: Decision) {
+        self.decided.insert(connection, decision);
+    }
+
+    /// The decision a finished check left for `connection`, taken.
+    pub fn take_decided(&mut self, connection: ConnectionGeneration) -> Option<Decision> {
+        self.decided.remove(&connection)
+    }
+
+    /// Whether `connection` waits for a verdict.
+    #[must_use]
+    pub fn is_waiting(&self, connection: ConnectionGeneration) -> bool {
+        self.waiting.contains_key(&connection)
+    }
+
+    /// The connection has gone: its check is cancelled (dropped unhashed if
+    /// not started) and its source's slot released.
+    pub fn forget(&mut self, connection: ConnectionGeneration) {
+        self.decided.remove(&connection);
+        if let Some(waiting) = self.waiting.remove(&connection) {
+            waiting.cancel.store(true, Ordering::Release);
+            if let Some(source) = waiting.source {
+                self.sources.release(source);
+            }
+        }
+    }
+
+    /// Checks computed and jobs dropped unhashed since the start.
+    #[must_use]
+    pub fn pool_counts(&self) -> (u64, u64) {
+        self.pool
+            .as_ref()
+            .map_or((0, 0), |(pool, _)| (pool.hashed(), pool.dropped()))
+    }
+}
+
+fn max_iterations(scopes: &[ListenerAuth]) -> u32 {
+    scopes
+        .iter()
+        .filter_map(|s| s.passwords.as_ref())
+        .map(|p| p.max_iterations())
+        .max()
+        .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests;

@@ -323,6 +323,7 @@ fn connect(version: Version, expiry: SessionExpiry, max: bool, flags: bool) -> C
         receive_maximum: if max { u16::MAX } else { 1 },
         topic_alias_maximum: if max { u16::MAX } else { 0 },
         request_problem_information: !flags,
+        credentials: Default::default(),
     }
 }
 

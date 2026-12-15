@@ -48,6 +48,7 @@ fn a_stop_raised_after_the_last_cancel_check_signals_the_coordinator() {
         Limits::BOUNDED,
         0,
         &stop,
+        Vec::new(),
     );
     super::super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| seam.borrow_mut().take());
     finish_startup_writer(&mut writer);

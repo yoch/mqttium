@@ -67,6 +67,74 @@ pub struct Connect {
     pub receive_maximum: u16,
     pub topic_alias_maximum: u16,
     pub request_problem_information: bool,
+    /// The User Name and Password as sent; the runtime decides what they
+    /// are worth on the listener (`Runtime::connect_authorize`).
+    pub credentials: Credentials,
+}
+
+/// The User Name and Password of a CONNECT. An empty field counts as
+/// absent, as Mosquitto counts it: an empty User Name is no User Name, an
+/// empty Password no Password. The Password is wiped when dropped and never
+/// printed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Credentials {
+    pub user_name: Option<Box<str>>,
+    pub password: Option<zeroize::Zeroizing<Vec<u8>>>,
+    /// The User Name or Password Flag was set, whatever the fields held.
+    pub flagged: bool,
+}
+
+impl Credentials {
+    /// The fields as read from the payload: the User Name is already a
+    /// valid UTF-8 string (MQTT-3.1.3-11 / MQTT-3.1.3-12).
+    fn read(user_name: Option<&[u8]>, password: Option<&[u8]>) -> Self {
+        Self {
+            flagged: user_name.is_some() || password.is_some(),
+            user_name: user_name
+                .filter(|name| !name.is_empty())
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .map(Box::from),
+            password: password
+                .filter(|password| !password.is_empty())
+                .map(|password| zeroize::Zeroizing::new(password.to_vec())),
+        }
+    }
+}
+
+thread_local! {
+    /// Whether the listener of the CONNECT being decoded offers credentials
+    /// (`offer_credentials`): the decoder runs on the coordinator, which
+    /// sets it before each packet. False by default: today's profile.
+    static CREDENTIALS_OFFERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets whether the next CONNECT decoded on this thread comes through a
+/// listener that offers credentials (a listener of a `mosquitto.conf`).
+/// Elsewhere (the command line's listener, the pinned-certificate one) a
+/// CONNECT that sets the User Name or Password Flag is refused as outside
+/// the profile: MQTT 5 0x83, MQTT 3.1.1 return code 4.
+pub fn offer_credentials(offered: bool) {
+    CREDENTIALS_OFFERED.with(|cell| cell.set(offered));
+}
+
+/// The CONNECT flags the profile checks: the credential flags count only
+/// where credentials are not offered.
+fn credential_flags_checked(flags: u8) -> u8 {
+    if CREDENTIALS_OFFERED.with(std::cell::Cell::get) {
+        flags & !0xc0
+    } else {
+        flags
+    }
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("user_name", &self.user_name.as_ref().map(|_| "<set>"))
+            .field("password", &self.password.as_ref().map(|_| "<set>"))
+            .field("flagged", &self.flagged)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -611,6 +679,47 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
     Ok(result)
 }
 
+/// The User Name of a CONNECT whose User Name Flag is set: a UTF-8
+/// Encoded String (MQTT-3.1.2-17, MQTT-3.1.3-12).
+fn connect_user_name<'a>(
+    input: &mut Cursor<'a>,
+    version: Version,
+) -> Result<Option<&'a [u8]>, Error> {
+    #[cfg(feature = "mutants")]
+    if crate::mutant::active(match version {
+        Version::V5 => crate::mutant::Mutant::UserNameFlagIgnored,
+        Version::V311 => crate::mutant::Mutant::LegacyUserNameFlagIgnored,
+    }) {
+        return Ok(None);
+    }
+    #[cfg(feature = "mutants")]
+    if crate::mutant::active(match version {
+        Version::V5 => crate::mutant::Mutant::UserNameUtf8Unchecked,
+        Version::V311 => crate::mutant::Mutant::LegacyUserNameUtf8Unchecked,
+    }) {
+        return input.binary().map(Some);
+    }
+    let _ = version;
+    input.string().map(Some)
+}
+
+/// The Password of a CONNECT whose Password Flag is set: Binary Data
+/// (MQTT-3.1.2-19).
+fn connect_password<'a>(
+    input: &mut Cursor<'a>,
+    version: Version,
+) -> Result<Option<&'a [u8]>, Error> {
+    #[cfg(feature = "mutants")]
+    if crate::mutant::active(match version {
+        Version::V5 => crate::mutant::Mutant::PasswordFlagIgnored,
+        Version::V311 => crate::mutant::Mutant::LegacyPasswordFlagIgnored,
+    }) {
+        return Ok(None);
+    }
+    let _ = version;
+    input.binary().map(Some)
+}
+
 fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     let mut input = Cursor::new(body);
     if input.string()? != b"MQTT" {
@@ -687,9 +796,11 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     } else {
         None
     };
-    if flags & 0x80 != 0 {
-        input.string()?;
-    }
+    let user_name = if flags & 0x80 != 0 {
+        connect_user_name(&mut input, version)?
+    } else {
+        None
+    };
     #[cfg(feature = "mutants")]
     if flags & 0x80 == 0
         && !input.is_empty()
@@ -697,9 +808,11 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     {
         input.string()?;
     }
-    if flags & 0x40 != 0 {
-        input.binary()?;
-    }
+    let password = if flags & 0x40 != 0 {
+        connect_password(&mut input, version)?
+    } else {
+        None
+    };
     #[cfg(feature = "mutants")]
     if flags & 0x40 == 0
         && !input.is_empty()
@@ -737,6 +850,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     };
     #[cfg(feature = "mutants")]
     let (clean_start, expiry) = crate::mutant::legacy_clean_session(version, clean_start, expiry);
+    let flags = credential_flags_checked(flags);
     if version == Version::V311 && flags & 0xc0 != 0 {
         return Err(Error {
             reason: 0x86,
@@ -874,6 +988,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         receive_maximum: props.receive_maximum.unwrap_or(u16::MAX),
         topic_alias_maximum: props.alias_maximum.unwrap_or(0),
         request_problem_information: props.problem_information.unwrap_or(true),
+        credentials: Credentials::read(user_name, password),
     }))
 }
 

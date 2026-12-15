@@ -226,6 +226,10 @@ fn with_runtime_at(
         listeners: crate::security::ListenerRuntime::single(None),
         security: None,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
+        auth: crate::auth::gate::AuthState::new(
+            vec![crate::auth::gate::ListenerAuth::native()],
+            super::CONNECT_DEADLINE,
+        ),
         message_expiry_request: None,
         message_expiry_retry: false,
         message_expiry_retry_attempts: 0,
@@ -646,6 +650,9 @@ fn peer_with_budget(
             armed: 0,
             deadline_due: false,
             active_ns: now_ns,
+            listener: crate::security::ListenerId(0),
+            source: None,
+            auth: crate::security::PeerAuth::Anonymous,
         },
     );
     if let Some(peer) = runtime.peers.get_mut(&generation) {
@@ -668,6 +675,7 @@ fn connect_packet(client: &[u8]) -> codec::Connect {
         receive_maximum: 8,
         topic_alias_maximum: 0,
         request_problem_information: true,
+        credentials: codec::Credentials::default(),
     }
 }
 
@@ -11131,6 +11139,10 @@ fn direct_runtime<'a>(
         listeners: crate::security::ListenerRuntime::single(None),
         security: None,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
+        auth: crate::auth::gate::AuthState::new(
+            vec![crate::auth::gate::ListenerAuth::native()],
+            super::CONNECT_DEADLINE,
+        ),
         message_expiry_request: None,
         message_expiry_retry: false,
         message_expiry_retry_attempts: 0,

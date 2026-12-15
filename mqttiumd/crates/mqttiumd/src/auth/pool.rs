@@ -1,16 +1,306 @@
 //! The workers that check credentials off the coordinator, and the lane
 //! their verdicts come back by.
+//!
+//! The coordinator submits one job per CONNECT that carries a user name and
+//! a password; it never hashes. The queue is bounded by what the workers
+//! drain inside the CONNECT deadline at the table's costliest check, so a
+//! job that is accepted can be answered in time: a full queue is refused at
+//! once and the coordinator answers "busy". A job whose connection has gone
+//! (its cancel flag) or whose deadline has passed is dropped unhashed. The
+//! verdict names the connection generation and the table generation it was
+//! judged under; the coordinator resubmits once a verdict from a table that
+//! a reload has replaced.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use mqttiumd_contract::ids::ConnectionGeneration;
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use zeroize::Zeroizing;
 
+use super::passwd::PasswordFile;
 use crate::wake::Wake;
+
+/// Two workers: a flood of costly CONNECTs takes two cores at most.
+pub const WORKERS: usize = 2;
+/// The most hashes one source address may have waiting or running.
+pub const PER_SOURCE: u8 = 4;
+/// The queue is never deeper than this, whatever the calibration says.
+pub const MAX_DEPTH: usize = 4_096;
+
+/// What decides a user's password; the tests count calls.
+pub trait Verifier: Send + Sync + 'static {
+    /// Whether `password` is `user`'s; an unknown user costs the work of a
+    /// known one. `None` when abandoned because `stop` answered true.
+    fn check(&self, user: &str, password: &[u8], stop: &dyn Fn() -> bool) -> Option<bool>;
+}
+
+impl Verifier for PasswordFile {
+    fn check(&self, user: &str, password: &[u8], stop: &dyn Fn() -> bool) -> Option<bool> {
+        self.check_unless(user, password, stop)
+    }
+}
+
+/// One CONNECT's credentials to check.
+pub struct Job<V> {
+    pub connection: ConnectionGeneration,
+    /// The generation of `table`: a reload increments it.
+    pub table_generation: u64,
+    pub table: Arc<V>,
+    pub user: Box<str>,
+    pub password: Zeroizing<Vec<u8>>,
+    /// The CONNECT deadline: past it the job is dropped unhashed.
+    pub deadline: Instant,
+    /// Set by the coordinator when the connection has gone.
+    pub cancel: Arc<AtomicBool>,
+}
 
 /// A worker's verdict on the credentials of one CONNECT.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Verdict {
     pub connection: ConnectionGeneration,
+    pub table_generation: u64,
     pub accepted: bool,
+}
+
+/// Why a job was not queued.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refused {
+    /// The queue holds what the workers can drain inside the deadline.
+    Full,
+    /// The pool has stopped.
+    Stopped,
+}
+
+struct Queue<V> {
+    jobs: VecDeque<Job<V>>,
+    depth: usize,
+    stopped: bool,
+}
+
+struct Shared<V> {
+    queue: Mutex<Queue<V>>,
+    ready: Condvar,
+    /// Hashes computed, for the tests and the statistics.
+    hashed: std::sync::atomic::AtomicU64,
+    /// Jobs dropped unhashed (connection gone or deadline passed).
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+impl<V> Shared<V> {
+    fn lock(&self) -> MutexGuard<'_, Queue<V>> {
+        // A worker never panics while holding the lock; a poisoned lock
+        // still guards a consistent queue.
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The hashing workers and their bounded queue.
+pub struct Pool<V: Verifier> {
+    shared: Arc<Shared<V>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+/// The queue depth two workers drain inside `deadline` when each check
+/// costs `max_iterations` at `per_iteration`; at least one job per worker,
+/// at most `MAX_DEPTH`.
+#[must_use]
+pub fn depth_for(deadline: Duration, per_iteration: Duration, max_iterations: u32) -> usize {
+    let per_check = per_iteration.saturating_mul(max_iterations.max(1));
+    let per_worker = if per_check.is_zero() {
+        MAX_DEPTH
+    } else {
+        usize::try_from(deadline.as_nanos() / per_check.as_nanos()).unwrap_or(MAX_DEPTH)
+    };
+    per_worker
+        .saturating_mul(WORKERS)
+        .clamp(WORKERS, MAX_DEPTH)
+}
+
+impl<V: Verifier> Pool<V> {
+    /// Starts `WORKERS` threads; each verdict goes to `results`.
+    ///
+    /// # Errors
+    /// A worker thread that could not be started.
+    pub fn start(depth: usize, results: ResultSender) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                jobs: VecDeque::new(),
+                depth: depth.clamp(1, MAX_DEPTH),
+                stopped: false,
+            }),
+            ready: Condvar::new(),
+            hashed: std::sync::atomic::AtomicU64::new(0),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        });
+        let mut pool = Self {
+            shared,
+            workers: Vec::with_capacity(WORKERS),
+        };
+        for index in 0..WORKERS {
+            let shared = Arc::clone(&pool.shared);
+            let results = results.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("mqttiumd-auth-{index}"))
+                .spawn(move || work(&shared, &results))?;
+            pool.workers.push(handle);
+        }
+        Ok(pool)
+    }
+
+    /// Queues `job`, or hands it back with the reason at once.
+    ///
+    /// # Errors
+    /// `Full` when the queue holds `depth` jobs; `Stopped` after `stop`.
+    pub fn submit(&self, job: Job<V>) -> Result<(), (Refused, Job<V>)> {
+        let mut queue = self.shared.lock();
+        if queue.stopped {
+            return Err((Refused::Stopped, job));
+        }
+        if queue.jobs.len() >= queue.depth {
+            return Err((Refused::Full, job));
+        }
+        queue.jobs.push_back(job);
+        drop(queue);
+        self.shared.ready.notify_one();
+        Ok(())
+    }
+
+    /// Sets the queue depth (a reload recomputes it). Jobs already queued
+    /// stay.
+    pub fn set_depth(&self, depth: usize) {
+        self.shared.lock().depth = depth.clamp(1, MAX_DEPTH);
+    }
+
+    /// The queue depth in force.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.shared.lock().depth
+    }
+
+    /// Jobs waiting for a worker.
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        self.shared.lock().jobs.len()
+    }
+
+    /// Hashes computed since the start.
+    #[must_use]
+    pub fn hashed(&self) -> u64 {
+        self.shared.hashed.load(Ordering::Relaxed)
+    }
+
+    /// Jobs dropped unhashed since the start.
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.shared.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Stops the workers after the check each one is running; queued jobs
+    /// are dropped unhashed.
+    pub fn stop(&mut self) {
+        {
+            let mut queue = self.shared.lock();
+            queue.stopped = true;
+            queue.jobs.clear();
+        }
+        self.shared.ready.notify_all();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<V: Verifier> Drop for Pool<V> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
+    loop {
+        let job = {
+            let mut queue = shared.lock();
+            loop {
+                if queue.stopped {
+                    return;
+                }
+                if let Some(job) = queue.jobs.pop_front() {
+                    break job;
+                }
+                queue = shared
+                    .ready
+                    .wait(queue)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        };
+        if job.cancel.load(Ordering::Acquire) || crate::mono::now() >= job.deadline {
+            shared.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        // The connection may go while its check runs: the check stops.
+        let cancel = Arc::clone(&job.cancel);
+        let stop = move || cancel.load(Ordering::Acquire);
+        let Some(accepted) = job.table.check(&job.user, &job.password, &stop) else {
+            shared.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        shared.hashed.fetch_add(1, Ordering::Relaxed);
+        if job.cancel.load(Ordering::Acquire) {
+            continue;
+        }
+        let verdict = Verdict {
+            connection: job.connection,
+            table_generation: job.table_generation,
+            accepted,
+        };
+        drop(job);
+        if results.send(verdict).is_err() {
+            // The coordinator has gone: the broker is stopping.
+            return;
+        }
+    }
+}
+
+/// The hashes each source address has waiting or running, kept by the
+/// coordinator: a source at `PER_SOURCE` is answered "busy" without a job.
+#[derive(Debug, Default)]
+pub struct SourceCounts {
+    counts: std::collections::HashMap<std::net::IpAddr, u8>,
+}
+
+impl SourceCounts {
+    /// Takes one slot for `source`, or answers false at the cap.
+    pub fn try_take(&mut self, source: std::net::IpAddr) -> bool {
+        let count = self.counts.entry(source).or_insert(0);
+        if *count >= PER_SOURCE {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    /// Gives back a slot of `source` (its verdict came, or its connection
+    /// went).
+    pub fn release(&mut self, source: std::net::IpAddr) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.counts.entry(source) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+
+    /// The slots `source` holds.
+    #[must_use]
+    pub fn held(&self, source: std::net::IpAddr) -> u8 {
+        self.counts.get(&source).copied().unwrap_or(0)
+    }
 }
 
 /// The coordinator's end of the lane: `Runtime::drain_auth_results` reads it.
@@ -25,7 +315,9 @@ pub struct ResultSender {
     wake: Wake,
 }
 
-/// A bounded lane of `capacity` verdicts that wakes `wake` on each one.
+/// A lane of `capacity` verdicts that wakes `wake` on each one. A worker
+/// waits while the lane is full, so no verdict is lost; with `capacity` at
+/// least `MAX_DEPTH + WORKERS` it never waits.
 #[must_use]
 pub fn result_lane(capacity: usize, wake: Wake) -> (ResultSender, ResultLane) {
     let (sender, receiver) = sync_channel(capacity);
@@ -33,10 +325,12 @@ pub fn result_lane(capacity: usize, wake: Wake) -> (ResultSender, ResultLane) {
 }
 
 impl ResultSender {
-    /// Hands a verdict to the coordinator and wakes it; a full lane hands
-    /// the verdict back.
-    pub fn send(&self, verdict: Verdict) -> Result<(), TrySendError<Verdict>> {
-        self.sender.try_send(verdict)?;
+    /// Hands a verdict to the coordinator and wakes it.
+    ///
+    /// # Errors
+    /// The coordinator's end has been dropped.
+    pub fn send(&self, verdict: Verdict) -> Result<(), Verdict> {
+        self.sender.send(verdict).map_err(|e| e.0)?;
         self.wake.wake();
         Ok(())
     }
@@ -44,6 +338,9 @@ impl ResultSender {
 
 impl ResultLane {
     /// The next verdict, if one is waiting.
+    ///
+    /// # Errors
+    /// Every worker has gone.
     pub fn try_next(&self) -> Result<Option<Verdict>, TryRecvError> {
         match self.receiver.try_recv() {
             Ok(verdict) => Ok(Some(verdict)),
@@ -52,3 +349,6 @@ impl ResultLane {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

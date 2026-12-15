@@ -587,6 +587,9 @@ pub struct Config {
     pub delivery_shards: usize,
     /// The operator settings of the common directives.
     pub settings: crate::settings::Settings,
+    /// The authentication settings of each listener; empty for a broker
+    /// started from its command line (`ListenerAuth::native`).
+    pub auth: Vec<crate::auth::gate::ListenerAuth>,
 }
 /// The facts of a connection's close, latched once, at the first decision to
 /// close it (`Runtime::latch_close_facts`): neither the length of the flush
@@ -626,6 +629,10 @@ struct PeerCold {
     /// yet given to the core: a packet behind a CONNECT that is still
     /// being opened, or a business packet the lane has no place for.
     held_packet: Option<(u8, net::FrameBytes, net::FrameObservation)>,
+    /// The CONNECT's password is being checked off the coordinator
+    /// (`Runtime::wait_for_credentials`): the packets behind it are held
+    /// as behind a CONNECT whose session is being opened.
+    authenticating: bool,
     /// Since when a packet of this connection waits for a credit that
     /// other work holds.
     capacity_wait: Option<Instant>,
@@ -672,6 +679,7 @@ impl PeerCold {
             && self.input_end.is_none()
             && self.closing.is_none()
             && self.held_packet.is_none()
+            && !self.authenticating
             && self.capacity_wait.is_none()
             && self.requests.is_none()
             && self.flush_target.is_none()
@@ -733,6 +741,13 @@ struct Peer {
     /// The last visit that found the connection active, in nanoseconds
     /// since `Runtime::started`.
     active_ns: u64,
+    /// The listener that accepted the connection.
+    listener: ListenerId,
+    /// The address the connection came from (the per-source bound of
+    /// pending password checks).
+    source: Option<std::net::IpAddr>,
+    /// The principal its CONNECT established (`connect_authorize`).
+    auth: security::PeerAuth,
 }
 /// The packets kept behind a waiting publication: one more lane of them,
 /// and no more bytes than one packet of the largest size.
@@ -832,6 +847,12 @@ fn raw_publish_id(first: u8, body: &[u8]) -> Option<u16> {
 }
 
 impl Peer {
+    /// The packets behind its CONNECT wait: its session is being opened,
+    /// or its password checked.
+    fn input_held(&self) -> bool {
+        self.pending || self.cold.as_deref().is_some_and(|c| c.authenticating)
+    }
+
     #[inline]
     fn cold_mut(&mut self) -> &mut PeerCold {
         self.cold.get_or_insert_with(Default::default)
@@ -1503,6 +1524,9 @@ struct Runtime<'a> {
     /// coordinator replaces it only through `swap_access`.
     #[allow(dead_code)]
     access: mqttiumd_contract::access::SharedAccess,
+    /// The listeners' authentication settings, the password checks in
+    /// flight and their pool.
+    auth: crate::auth::gate::AuthState,
     message_expiry_request: Option<(MessageTime, Option<PublicationId>)>,
     message_expiry_retry: bool,
     message_expiry_retry_attempts: u8,
@@ -4639,6 +4663,7 @@ impl Runtime<'_> {
             .checked_next()
             .map_err(|_| Failure::plain("generation_exhausted"))?;
         let ready = (self.ready_peers.clone(), self.generation.get());
+        let source = stream.peer_addr().ok().map(|address| address.ip());
         let tls = self
             .listeners
             .get(listener.index())
@@ -4694,6 +4719,9 @@ impl Runtime<'_> {
                 armed: 0,
                 deadline_due: false,
                 active_ns: now_ns,
+                listener,
+                source,
+                auth: security::PeerAuth::Anonymous,
             },
         );
         if let Some(peer) = self.peers.get_mut(&self.generation) {
@@ -6086,8 +6114,10 @@ impl Runtime<'_> {
         let code = self
             .latch_close_facts(generation, code, None)?
             .map_or(code, |facts| facts.code);
+        self.auth.forget(generation);
         let peer = self.peers.get_mut(&generation).expect("live peer");
         let cold = peer.cold_mut();
+        cold.authenticating = false;
         cold.retire_code = Some(code);
         cold.flush_target = None;
         peer.io.mark_closing();
@@ -6222,6 +6252,7 @@ impl Runtime<'_> {
         let origin = self.origin();
         if let Some(peer) = self.peers.remove(&generation) {
             self.pending_peers.remove(&generation);
+            self.auth.forget(generation);
             let (capacity_wait, close_observed_at, disconnect_expiry, will_disconnect) =
                 match peer.cold.as_deref() {
                     Some(c) => (
@@ -10285,22 +10316,133 @@ impl Runtime<'_> {
         }
     }
     /// Whether a CONNECT can be served now, before `connect`: `Pending`
-    /// while its credentials are checked off the coordinator (the verdict
-    /// comes back through `drain_auth_results`).
+    /// when its password must be checked off the coordinator (the verdict
+    /// comes back through `drain_auth_results`). A second CONNECT is served
+    /// at once: `connect` refuses it.
+    #[allow(clippy::unnecessary_wraps)]
     fn admit_connect(
         &mut self,
         generation: ConnectionGeneration,
         connect: &codec::Connect,
     ) -> Result<ConnectAdmission, Failure> {
-        let _ = (generation, connect);
-        Ok(ConnectAdmission::Ready)
+        let Some(peer) = self.peers.get(&generation) else {
+            return Ok(ConnectAdmission::Ready);
+        };
+        if peer.version.is_some() || self.auth.is_waiting(generation) {
+            return Ok(ConnectAdmission::Ready);
+        }
+        Ok(
+            match self
+                .auth
+                .decide(peer.listener.index(), &connect.credentials)
+            {
+                crate::auth::gate::Decision::Check => ConnectAdmission::Pending,
+                _ => ConnectAdmission::Ready,
+            },
+        )
+    }
+
+    /// Queues the password check of `connect`, holding the packets behind
+    /// it; a CONNECT that cannot be queued (its address at the bound of
+    /// pending checks, or the queue full) is answered busy at once.
+    fn wait_for_credentials(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: codec::Connect,
+    ) -> Result<(), Failure> {
+        let Some(peer) = self.peers.get(&generation) else {
+            return Ok(());
+        };
+        let (listener, source) = (peer.listener.index(), peer.source);
+        let deadline = peer.created_instant(self.started) + CONNECT_DEADLINE;
+        match self
+            .auth
+            .submit(generation, listener, connect, source, deadline, &self.wake)
+        {
+            Ok(()) => {
+                if let Some(peer) = self.peers.get_mut(&generation) {
+                    peer.cold_mut().authenticating = true;
+                }
+                Ok(())
+            }
+            Err(crate::auth::gate::Busy(connect)) => self.connect_busy(generation, &connect),
+        }
+    }
+
+    /// Answers a CONNECT whose password check cannot start in time: MQTT 5
+    /// Server busy, MQTT 3.1.1 return code 3; then the connection closes.
+    fn connect_busy(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &codec::Connect,
+    ) -> Result<(), Failure> {
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            peer.version = Some(connect.version);
+        }
+        self.connect_refusal(
+            generation,
+            "busy",
+            crate::auth::gate::BUSY,
+            connect.max_packet_size as usize,
+        )
     }
 
     /// Reads the verdicts of the credential workers; every turn
-    /// (`turn_from`) drains it. Nothing is checked off the coordinator yet.
-    #[allow(clippy::unnecessary_wraps)]
+    /// (`turn_from`) drains it. A verdict serves its CONNECT under the
+    /// decision it gives; one judged under a table a reload has replaced is
+    /// checked once more.
     fn drain_auth_results(&mut self) -> Result<(), Failure> {
+        let settled = self
+            .auth
+            .settle()
+            .map_err(|()| Failure::plain("auth_workers_gone"))?;
+        for verdict in settled {
+            self.progress = self.progress.wrapping_add(1);
+            match verdict {
+                crate::auth::gate::Settled::Retry(generation) => {
+                    if let Err(crate::auth::gate::Busy(connect)) =
+                        self.auth.retry(generation, &self.wake)
+                    {
+                        self.end_authenticating(generation);
+                        self.connect_busy(generation, &connect)?;
+                    }
+                }
+                crate::auth::gate::Settled::Decided(generation, connect, decision) => {
+                    if !self.end_authenticating(generation) {
+                        continue;
+                    }
+                    self.auth.decided(generation, decision);
+                    self.connect(generation, *connect)?;
+                    self.auth.take_decided(generation);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Whether the listener of `generation` offers credentials
+    /// (`ListenerAuth::offered`).
+    fn credentials_offered(&self, generation: ConnectionGeneration) -> bool {
+        self.peers
+            .get(&generation)
+            .is_some_and(|peer| self.auth.scope(peer.listener.index()).offered)
+    }
+
+    /// The connection no longer waits for a password check: the packets
+    /// held behind its CONNECT are read on its next visit. False when it
+    /// has gone or is closing.
+    fn end_authenticating(&mut self, generation: ConnectionGeneration) -> bool {
+        let Some(peer) = self.peers.get_mut(&generation) else {
+            return false;
+        };
+        if let Some(cold) = peer.cold.as_deref_mut() {
+            cold.authenticating = false;
+        }
+        if peer.closing().is_some() || peer.retire_code().is_some() {
+            return false;
+        }
+        self.pending_peers.insert(generation);
+        true
     }
 
     /// Settles the Client Identifier of a CONNECT (an assigned one for an
@@ -10322,6 +10464,47 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: &codec::Connect,
     ) -> Result<bool, Failure> {
+        let listener = self
+            .peers
+            .get(&generation)
+            .map_or(0, |peer| peer.listener.index());
+        let decision = match self.auth.take_decided(generation) {
+            Some(decision) => decision,
+            None => self.auth.decide(listener, &connect.credentials),
+        };
+        match decision {
+            crate::auth::gate::Decision::Admit(principal) => {
+                if let Some(peer) = self.peers.get_mut(&generation) {
+                    peer.auth = principal;
+                }
+            }
+            // Outside the profile, as before credentials were offered: MQTT 5
+            // 0x83, MQTT 3.1.1 return code 4.
+            crate::auth::gate::Decision::OutsideProfile => {
+                let reason = if connect.version == Version::V5 {
+                    0x83
+                } else {
+                    0x86
+                };
+                self.connect_refusal(
+                    generation,
+                    "credentials",
+                    reason,
+                    connect.max_packet_size as usize,
+                )?;
+                return Ok(false);
+            }
+            // A password not checked here (no verdict) is refused too.
+            crate::auth::gate::Decision::Refuse | crate::auth::gate::Decision::Check => {
+                self.connect_refusal(
+                    generation,
+                    "credentials",
+                    crate::auth::gate::REFUSAL,
+                    connect.max_packet_size as usize,
+                )?;
+                return Ok(false);
+            }
+        }
         if let Some(security) = &self.security {
             let principal = self
                 .peers
@@ -10716,6 +10899,7 @@ impl Runtime<'_> {
             receive_maximum: peer.receive_maximum,
             topic_alias_maximum: 0,
             request_problem_information: true,
+            credentials: codec::Credentials::default(),
         };
         if let Some(old) = self.live_incumbent(connect.client_id.as_slice(), connection) {
             self.ensure_takeover_closing(old)?;
@@ -10904,6 +11088,53 @@ impl Runtime<'_> {
         self.close(generation, "not_authorized")
     }
 
+    /// Refuses a CONNECT on its credentials with `reason` (`REFUSAL`, or
+    /// `BUSY` for a check that cannot start in time, or 0x83 outside the
+    /// profile): the refusal CONNACK, then the close. The journal names the
+    /// stage, never a credential.
+    fn connect_refusal(
+        &mut self,
+        generation: ConnectionGeneration,
+        stage: &'static str,
+        reason: u8,
+        max_packet: usize,
+    ) -> Result<(), Failure> {
+        let (kind, code) = if reason == crate::auth::gate::BUSY {
+            ("connect_busy", "server_busy")
+        } else {
+            ("credentials_refused", "not_authorized")
+        };
+        self.events
+            .emit(
+                kind,
+                json!({"connection":generation.get().to_string(),
+                    "details":{"stage":stage,"reason":reason}}),
+            )
+            .map_err(event_failure)?;
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            let version = peer.version.unwrap_or_default();
+            let bytes = codec::session_refusal_for(version, reason)
+                .map_err(|_| Failure::plain("connack_credentials_reason"))?;
+            if bytes.len() <= max_packet
+                && peer
+                    .io
+                    .try_send_outgoing(net::Write {
+                        correlation: None,
+                        bytes: net::FrameBytes::from(bytes),
+                        payload: None,
+                        expiry: None,
+                        report: net::WriteReport::Complete,
+                    })
+                    .is_ok()
+            {
+                peer.set_closing((code, crate::mono::now()));
+                self.pending_peers.insert(generation);
+                return Ok(());
+            }
+        }
+        self.close(generation, code)
+    }
+
     /// A fixed header the transport refused: the transport reads no
     /// further packet. An MQTT 5 client that holds its CONNACK is told why
     /// before the close. A refused first header names no protocol version
@@ -11013,6 +11244,9 @@ impl Runtime<'_> {
         {
             return self.header_refused(generation, "packet_too_large");
         }
+        // A CONNECT's credentials are read only on a listener that offers
+        // them; elsewhere the decoder refuses them as outside the profile.
+        codec::offer_credentials(self.credentials_offered(generation));
         let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),
             first,
@@ -11238,7 +11472,7 @@ impl Runtime<'_> {
             Packet::Connect(connect) => match self.admit_connect(generation, &connect)? {
                 ConnectAdmission::Ready => self.connect(generation, connect),
                 // The CONNECT waits for its verdict (`drain_auth_results`).
-                ConnectAdmission::Pending => Ok(()),
+                ConnectAdmission::Pending => self.wait_for_credentials(generation, connect),
             },
             Packet::Requests {
                 packet_id,
@@ -11936,7 +12170,7 @@ impl Runtime<'_> {
                                     break;
                                 }
                                 Some(p)
-                                    if p.pending
+                                    if p.input_held()
                                         && p.cold
                                             .as_deref()
                                             .is_some_and(|c| c.held_packet.is_some()) =>
@@ -12067,7 +12301,10 @@ impl Runtime<'_> {
                                         continue;
                                     }
                                     let held = first >> 4 != 14
-                                        && self.peers.get(&generation).is_some_and(|p| p.pending);
+                                        && self
+                                            .peers
+                                            .get(&generation)
+                                            .is_some_and(Peer::input_held);
                                     if held {
                                         self.peers
                                             .get_mut(&generation)

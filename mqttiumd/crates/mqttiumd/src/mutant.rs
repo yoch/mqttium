@@ -522,6 +522,18 @@ mutants! {
     // --- L17 slice A ---
     // --- L17 slice B ---
     // --- L17 slice C ---
+    UserNameFlagIgnored => "user-name-flag-ignored",
+        "With the User Name Flag set, an MQTT 5 CONNECT is read as if its payload held no User Name (MQTT-3.1.2-17).";
+    PasswordFlagIgnored => "password-flag-ignored",
+        "With the Password Flag set, an MQTT 5 CONNECT is read as if its payload held no Password (MQTT-3.1.2-19).";
+    UserNameUtf8Unchecked => "user-name-utf8-unchecked",
+        "An MQTT 5 CONNECT User Name is read as Binary Data, its UTF-8 unchecked (MQTT-3.1.3-12).";
+    LegacyUserNameFlagIgnored => "legacy-user-name-flag-ignored",
+        "With the User Name Flag set, an MQTT 3.1.1 CONNECT is read as if its payload held no User Name (MQTT 3.1.1 MQTT-3.1.2-19).";
+    LegacyPasswordFlagIgnored => "legacy-password-flag-ignored",
+        "With the Password Flag set, an MQTT 3.1.1 CONNECT is read as if its payload held no Password (MQTT 3.1.1 MQTT-3.1.2-21).";
+    LegacyUserNameUtf8Unchecked => "legacy-user-name-utf8-unchecked",
+        "An MQTT 3.1.1 CONNECT User Name is read as Binary Data, its UTF-8 unchecked (MQTT 3.1.1 MQTT-3.1.3-11).";
     // --- L17 slice D ---
     // --- L17 slice E ---
 }
