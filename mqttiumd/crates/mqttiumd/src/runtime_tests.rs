@@ -11961,6 +11961,8 @@ mod scalar_waits;
 mod scalar_will_barrier;
 #[path = "runtime_tests/scalar_will_discovery.rs"]
 mod scalar_will_discovery;
+#[path = "runtime_tests/session_bounds.rs"]
+mod session_bounds;
 #[path = "runtime_tests/session_deadlines.rs"]
 mod session_deadlines;
 #[path = "runtime_tests/session_debt.rs"]

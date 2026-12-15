@@ -823,30 +823,36 @@ impl EffectSink for Sink<'_, '_> {
                         return offer.refuse(SubmitBlock::Closed);
                     }
                 };
-                // The CONNACK of an assigned ClientID carries it (0x12); the
-                // CONNECT was refused if the client's Maximum Packet Size
-                // could not hold it (`Runtime::connack_size`).
+                // The CONNACK of an assigned ClientID carries it (0x12), and
+                // the values the broker uses in place of the client's (0x11,
+                // 0x13); the CONNECT was refused if the client's Maximum
+                // Packet Size could not hold them (`Runtime::connack_size`).
                 let bytes = match frame {
                     OutboundFrame::Connack { session_present } => {
-                        match peer
-                            .cold
-                            .as_mut()
-                            .and_then(|cold| cold.assigned_client_id.take())
-                        {
-                            Some(assigned) => match codec::encode_connack(
+                        let (assigned, values) = peer.cold.as_mut().map_or((None, None), |cold| {
+                            (cold.assigned_client_id.take(), cold.connack_values.take())
+                        });
+                        let values = values.unwrap_or_default();
+                        if assigned.is_none() && values == super::ConnackValues::default() {
+                            bytes
+                        } else {
+                            match codec::encode_connack(
                                 peer.version.unwrap_or_default(),
                                 &codec::ConnackInfo {
                                     session_present,
-                                    assigned_client_id: Some(assigned.as_slice()),
+                                    assigned_client_id: assigned.as_ref().map(SharedBytes::as_slice),
+                                    session_expiry: values.session_expiry,
+                                    server_keep_alive: values.server_keep_alive,
                                 },
                             ) {
-                                Ok(with_id) if with_id.len() <= peer.max_packet_bytes() => with_id,
+                                Ok(with_values) if with_values.len() <= peer.max_packet_bytes() => {
+                                    with_values
+                                }
                                 _ => {
                                     self.close.push((generation, "outgoing_queue_full"));
                                     return offer.refuse(SubmitBlock::Closed);
                                 }
-                            },
-                            None => bytes,
+                            }
                         }
                     }
                     _ => bytes,

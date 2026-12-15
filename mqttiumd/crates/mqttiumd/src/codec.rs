@@ -1412,6 +1412,12 @@ pub struct ConnackInfo<'a> {
     /// The Assigned Client Identifier (MQTT 5 property 0x12,
     /// MQTT-3.2.2-16): the ClientID given to a CONNECT that sent none.
     pub assigned_client_id: Option<&'a [u8]>,
+    /// The Session Expiry Interval the broker uses, when it is not the
+    /// client's (MQTT 5 property 0x11).
+    pub session_expiry: Option<u32>,
+    /// The Keep Alive the broker uses, when it is not the client's (MQTT 5
+    /// Server Keep Alive, property 0x13).
+    pub server_keep_alive: Option<u16>,
 }
 
 /// Whether a CONNECT with an empty ClientID is served: with `allowed`
@@ -1455,6 +1461,19 @@ pub fn connack_too_large(peer_maximum: u32) -> Error {
     }
 }
 
+/// The refusal of an MQTT 3.1.1 CONNECT whose Keep Alive is above
+/// `max_keepalive`, or 0 while it is set: Identifier rejected (return code
+/// 2), as Mosquitto refuses it (MQTT 3.1.1 has no means to tell the client
+/// another Keep Alive).
+#[must_use]
+pub fn keep_alive_rejected(peer_maximum: u32) -> Error {
+    Error {
+        reason: 0x85,
+        peer_maximum: Some(peer_maximum),
+        ..unsupported("KeepAliveAboveMaximum")
+    }
+}
+
 /// The refusal of a CONNECT for which no identifier could be assigned:
 /// Server unavailable (MQTT 3.1.1 return code 3).
 #[must_use]
@@ -1466,20 +1485,31 @@ pub fn client_id_unassigned(peer_maximum: u32) -> Error {
     }
 }
 
-/// The success CONNACK of `info`. Without an assigned identifier it is the
-/// frame of `encode_frame_bytes`; with one, MQTT 5 carries it after the
-/// broker's fixed properties (MQTT 3.1.1 has no property).
+/// The success CONNACK of `info`. Without an assigned identifier nor a
+/// value of the broker's it is the frame of `encode_frame_bytes`; with
+/// them, MQTT 5 carries them after the broker's fixed properties (MQTT
+/// 3.1.1 has no property).
 pub fn encode_connack(version: Version, info: &ConnackInfo<'_>) -> Result<FrameBytes, Error> {
     let frame = OutboundFrame::Connack {
         session_present: info.session_present,
     };
-    let Some(assigned) = info.assigned_client_id.filter(|_| version == Version::V5) else {
+    if version != Version::V5
+        || (info.assigned_client_id.is_none()
+            && info.session_expiry.is_none()
+            && info.server_keep_alive.is_none())
+    {
         return encode_frame_bytes(version, frame);
-    };
+    }
     let fixed = connack_properties(info);
+    let assigned = info.assigned_client_id.unwrap_or_default();
     let assigned_len = u16::try_from(assigned.len()).map_err(|_| oversized("ClientIdTooLarge"))?;
-    // The fixed properties without their length byte, then 0x12.
-    let properties = fixed.len() - 1 + 3 + assigned.len();
+    // The fixed properties without their length byte, then 0x11, 0x13 and
+    // 0x12.
+    let properties = fixed.len()
+        - 1
+        + info.session_expiry.map_or(0, |_| 5)
+        + info.server_keep_alive.map_or(0, |_| 3)
+        + info.assigned_client_id.map_or(0, |id| 3 + id.len());
     // `wire_size` counts one byte before the length: the flags and reason
     // take that byte and one more.
     let remaining = 1 + wire_size(properties);
@@ -1491,9 +1521,19 @@ pub fn encode_connack(version: Version, info: &ConnackInfo<'_>) -> Result<FrameB
     bytes.push(connack_success_reason());
     push_varint_frame(&mut bytes, properties);
     bytes.extend_from_slice(&fixed[1..]);
-    bytes.push(0x12);
-    bytes.extend_from_slice(&assigned_len.to_be_bytes());
-    bytes.extend_from_slice(assigned);
+    if let Some(expiry) = info.session_expiry {
+        bytes.push(0x11);
+        bytes.extend_from_slice(&expiry.to_be_bytes());
+    }
+    if let Some(keep_alive) = info.server_keep_alive {
+        bytes.push(0x13);
+        bytes.extend_from_slice(&keep_alive.to_be_bytes());
+    }
+    if info.assigned_client_id.is_some() {
+        bytes.push(0x12);
+        bytes.extend_from_slice(&assigned_len.to_be_bytes());
+        bytes.extend_from_slice(assigned);
+    }
     Ok(bytes)
 }
 
@@ -1590,29 +1630,41 @@ pub const ANNOUNCED_PACKET_BYTES: u32 = 1_048_576 + 8;
 const ANNOUNCED: [u8; 4] = ANNOUNCED_PACKET_BYTES.to_be_bytes();
 
 /// An MQTT 5 success CONNACK as `encode_frame_bytes` or `encode_connack`
-/// writes it (with or without an Assigned Client Identifier after the
-/// fixed properties), announcing `max_packet` (`max_packet_size`) instead
+/// writes it (the fixed properties first, then any Session Expiry
+/// Interval, Server Keep Alive or Assigned Client Identifier, with lengths
+/// of any size), announcing `max_packet` (`max_packet_size`) instead
 /// of the broker's own Maximum Packet Size; `None` for any other frame.
 #[must_use]
 pub fn announcing_maximum_packet(bytes: &[u8], max_packet: u32) -> Option<crate::net::FrameBytes> {
-    // Header and a one-byte Remaining Length, flags and reason, the
-    // properties' one-byte length and Receive Maximum (three bytes), then
-    // Maximum Packet Size: identifier and four bytes. Both CONNACKs fit
-    // one-byte lengths: an assigned identifier is at most 100 bytes.
-    if bytes.len() < 4 + CONNACK_PROPERTIES
-        || bytes[0] != 0x20
-        || bytes[1] >= 0x80
-        || usize::from(bytes[1]) != bytes.len() - 2
-        || bytes[3] != 0
-        || bytes[4] >= 0x80
-        || bytes[5] != 0x21
-        || bytes[8] != 0x27
+    // The fixed header and its Remaining Length, the flags, the reason
+    // (success), the properties' length, Receive Maximum (3 bytes), then
+    // Maximum Packet Size: identifier and four bytes.
+    if bytes.first() != Some(&0x20) {
+        return None;
+    }
+    let flags = 1 + leading_varint_bytes(bytes.get(1..)?)?;
+    let properties = flags + 2 + leading_varint_bytes(bytes.get(flags + 2..)?)?;
+    let at = properties + 3;
+    if bytes.get(flags + 1) != Some(&0)
+        || bytes.get(properties) != Some(&0x21)
+        || bytes.get(at) != Some(&0x27)
+        || bytes.len() < at + 5
     {
         return None;
     }
     let mut copy = crate::net::FrameBytes::from_slice(bytes);
-    copy.as_mut_slice()[9..13].copy_from_slice(&max_packet.to_be_bytes());
+    copy.as_mut_slice()[at + 1..at + 5].copy_from_slice(&max_packet.to_be_bytes());
     Some(copy)
+}
+
+/// The number of bytes of the Variable Byte Integer at the start of
+/// `bytes`.
+fn leading_varint_bytes(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .iter()
+        .take(4)
+        .position(|byte| byte & 0x80 == 0)
+        .map(|last| last + 1)
 }
 
 /// The size of a packet on the wire: its first byte, the bytes of its
@@ -2167,6 +2219,8 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
             bytes.extend_from_slice(&connack_properties(&ConnackInfo {
                 session_present,
                 assigned_client_id: None,
+                session_expiry: None,
+                server_keep_alive: None,
             }));
             Ok(bytes)
         }
@@ -2287,6 +2341,8 @@ pub fn encode_frame_bytes(
                 let properties = connack_properties(&ConnackInfo {
                     session_present,
                     assigned_client_id: None,
+                    session_expiry: None,
+                    server_keep_alive: None,
                 });
                 let mut bytes = [0; 4 + CONNACK_PROPERTIES];
                 bytes[..4].copy_from_slice(&[

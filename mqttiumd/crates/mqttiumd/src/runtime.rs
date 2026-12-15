@@ -685,6 +685,9 @@ struct PeerCold {
     /// The ClientID assigned to an MQTT 5 CONNECT that sent none, until
     /// its CONNACK carries it (property 0x12).
     assigned_client_id: Option<mqttiumd_contract::packet::SharedBytes>,
+    /// The values of the broker's that the CONNACK announces, until it
+    /// carries them (`Runtime::connect_settings`).
+    connack_values: Option<ConnackValues>,
     /// The connection entered its TLS terminal grace (`connections_at`)
     /// and the grace has not fired yet.
     tls_grace: bool,
@@ -695,6 +698,17 @@ struct PeerCold {
     /// did since (tests: the oracle's own observation of the grace).
     #[cfg(test)]
     grace_entered: bool,
+}
+
+/// What an MQTT 5 success CONNACK tells the client of the values the
+/// broker uses in place of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ConnackValues {
+    /// The Session Expiry Interval (0x11), bounded by
+    /// `persistent_client_expiration`.
+    session_expiry: Option<u32>,
+    /// The Server Keep Alive (0x13), set by `max_keepalive`.
+    server_keep_alive: Option<u16>,
 }
 
 impl PeerCold {
@@ -723,6 +737,7 @@ impl PeerCold {
             && self.retire_code.is_none()
             && self.shard_detached.is_none()
             && self.assigned_client_id.is_none()
+            && self.connack_values.is_none()
     }
 
     #[inline]
@@ -6287,6 +6302,8 @@ impl Runtime<'_> {
         expiry: Option<SessionExpiry>,
         publish_will: bool,
     ) -> Result<(), Failure> {
+        // `persistent_client_expiration` bounds the new interval too.
+        let expiry = expiry.map(|expiry| self.limits.settings.session_expiry(expiry));
         let observed_at = self.session_now()?;
         let p = self
             .peers
@@ -10939,9 +10956,34 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: &mut codec::Connect,
     ) -> Result<bool, Failure> {
-        let _ = generation;
-        let given = (connect.version == codec::Version::V5).then_some(connect.receive_maximum);
-        connect.receive_maximum = self.limits.settings.outgoing_window(given);
+        let settings = self.limits.settings;
+        let v5 = connect.version == codec::Version::V5;
+        connect.receive_maximum = settings.outgoing_window(v5.then_some(connect.receive_maximum));
+        let server_keep_alive = match settings.keep_alive(v5, connect.keep_alive) {
+            crate::settings::KeepAlive::Asked(_) => None,
+            crate::settings::KeepAlive::Server(keep_alive) => {
+                connect.keep_alive = keep_alive;
+                Some(keep_alive)
+            }
+            crate::settings::KeepAlive::Refused => {
+                self.connect_refused(
+                    generation,
+                    codec::keep_alive_rejected(connect.max_packet_size),
+                )?;
+                return Ok(false);
+            }
+        };
+        let asked = connect.expiry;
+        connect.expiry = settings.session_expiry(asked);
+        let values = ConnackValues {
+            session_expiry: (v5 && connect.expiry != asked).then_some(connect.expiry.to_wire()),
+            server_keep_alive,
+        };
+        if values != ConnackValues::default()
+            && let Some(peer) = self.peers.get_mut(&generation)
+        {
+            peer.cold_mut().connack_values = Some(values);
+        }
         Ok(true)
     }
 
@@ -10953,21 +10995,27 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: &codec::Connect,
     ) -> Result<bool, Failure> {
-        let assigned = self
+        let Some(cold) = self
             .peers
             .get(&generation)
             .and_then(|peer| peer.cold.as_ref())
-            .and_then(|cold| cold.assigned_client_id.clone());
-        let Some(assigned) = assigned else {
+        else {
             return Ok(true);
         };
+        let assigned = cold.assigned_client_id.clone();
+        let values = cold.connack_values.unwrap_or_default();
+        if assigned.is_none() && values == ConnackValues::default() {
+            return Ok(true);
+        }
         // The largest success CONNACK this CONNECT can receive: Session
         // Present takes no byte of its own.
         let size = codec::connack_wire_size(
             connect.version,
             &codec::ConnackInfo {
                 session_present: false,
-                assigned_client_id: Some(assigned.as_slice()),
+                assigned_client_id: assigned.as_ref().map(SharedBytes::as_slice),
+                session_expiry: values.session_expiry,
+                server_keep_alive: values.server_keep_alive,
             },
         )
         .map_err(|_| Failure::plain("connack_encoding"))?;
