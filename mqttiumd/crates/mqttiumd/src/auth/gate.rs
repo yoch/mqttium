@@ -168,8 +168,6 @@ pub struct Waiting {
     pub source: Option<IpAddr>,
     pub deadline: Instant,
     cancel: Arc<AtomicBool>,
-    /// Sent again once already, under a table a reload installed.
-    resubmitted: bool,
 }
 
 /// Why a CONNECT could not be queued for its check: it is answered
@@ -312,7 +310,6 @@ impl AuthState {
             source,
             deadline,
             cancel: Arc::new(AtomicBool::new(false)),
-            resubmitted: false,
         };
         match self.enqueue(connection, &waiting, wake) {
             Ok(()) => {
@@ -378,7 +375,12 @@ impl AuthState {
                 // The connection has gone since.
                 continue;
             };
-            if verdict.table_generation != self.table_generation && !waiting.resubmitted {
+            // A verdict counts only under the table it was computed
+            // against: after any reload it is checked again, as many
+            // times as reloads require. The CONNECT's own deadline bounds
+            // the wait (a job past it is dropped unhashed, and the CONNECT
+            // is answered busy).
+            if verdict.table_generation != self.table_generation {
                 self.waiting.insert(verdict.connection, waiting);
                 settled.push(Settled::Retry(verdict.connection));
                 continue;
@@ -396,11 +398,11 @@ impl AuthState {
         Ok(settled)
     }
 
-    /// Checks `connection`'s CONNECT again under the current settings,
-    /// once: a reload may have replaced its listener's table, or removed
+    /// Checks `connection`'s CONNECT again under the current settings: a
+    /// reload may have replaced its listener's table, or removed
     /// it, in which case the CONNECT is decided without a hash.
     pub fn retry(&mut self, connection: ConnectionGeneration, wake: &crate::wake::Wake) -> Retried {
-        let Some(mut waiting) = self.waiting.remove(&connection) else {
+        let Some(waiting) = self.waiting.remove(&connection) else {
             return Retried::Queued;
         };
         let decision = self.decide(waiting.listener, &waiting.connect.credentials);
@@ -410,7 +412,6 @@ impl AuthState {
             }
             return Retried::Decided(Box::new(waiting.connect), decision);
         }
-        waiting.resubmitted = true;
         if self.enqueue(connection, &waiting, wake).is_ok() {
             self.waiting.insert(connection, waiting);
             return Retried::Queued;
