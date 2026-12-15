@@ -375,11 +375,16 @@ mod tests {
     #[test]
     fn stderr_sink_never_blocks() {
         let (mut reader, mut sink) = pipe_sink();
-        // Far more than the pipe (64 KiB) and the queue together hold.
-        let offered = QUEUE_LINES * 20;
+        // Far more than the pipe (64 KiB) and the queue together hold, and
+        // on until the last offer is dropped: the thread may still have
+        // been writing when the first lines ran out, and a last line the
+        // queue accepted would have made every drop owed already, leaving
+        // nothing for the reader's return to make owed.
+        let mut offered = 0;
         let started = Instant::now();
-        for index in 0..offered {
-            sink.offer(SEVERITY_INFO, line(index));
+        while offered < QUEUE_LINES * 20 || sink.counts.pending.load(Ordering::Relaxed) == 0 {
+            sink.offer(SEVERITY_INFO, line(offered));
+            offered += 1;
         }
         assert!(
             started.elapsed() < Duration::from_secs(5),
