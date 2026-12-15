@@ -712,6 +712,12 @@ impl Owner {
     /// Whether `principal` (with ClientID `client`) may publish on `topic`
     /// now: never on a topic reserved for the broker, otherwise as the
     /// policy in force says. A PUBLISH and a Will at its firing both ask.
+    /// Whether `principal` is still admitted on some listener under the
+    /// policy in force (`AccessCheck::admits`).
+    pub(super) fn admits(&self, principal: Option<&[u8]>) -> bool {
+        self.route_index.access.0.admits(principal)
+    }
+
     pub(super) fn may_write(&self, principal: Option<&[u8]>, client: &[u8], topic: &[u8]) -> bool {
         !reserved_for_broker(topic)
             && self
