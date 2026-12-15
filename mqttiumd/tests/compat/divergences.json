@@ -17,17 +17,15 @@
   {
     "id": "connect/empty-clientid-v4",
     "class": "profile-refused",
-    "difference": "Mosquitto accepts a zero-length ClientID with Clean Session 1 (CONNACK 0); mqttiumd refuses it with return code 2 (Identifier rejected) and closes.",
+    "difference": "Mosquitto accepts a zero-length ClientID with Clean Session 1 (CONNACK 0); mqttiumd refuses it with return code 2 (Identifier rejected) and closes. The bench starts mqttiumd from its command line, whose listener refuses an empty ClientID; a listener of a configuration file assigns one as Mosquitto does (`allow_zero_length_clientid`, true by default).",
     "statement": "MQTT-3.1.3-6 makes accepting it optional; MQTT-3.1.3-9 is how mqttiumd refuses",
-    "lot": "Server-assigned Client Identifier for a zero-length ClientID",
     "fingerprint": "fe2dce2e4484b2b2"
   },
   {
     "id": "connect/empty-clientid-v5",
     "class": "profile-refused",
-    "difference": "Mosquitto accepts a zero-length ClientID and returns an Assigned Client Identifier; mqttiumd refuses it with CONNACK 0x85 (Client Identifier not valid) and closes.",
+    "difference": "Mosquitto accepts a zero-length ClientID and returns an Assigned Client Identifier; mqttiumd refuses it with CONNACK 0x85 (Client Identifier not valid) and closes. The bench starts mqttiumd from its command line, whose listener refuses an empty ClientID; a listener of a configuration file assigns one as Mosquitto does (`allow_zero_length_clientid`, true by default).",
     "statement": "MQTT-3.1.3-6 makes accepting it optional",
-    "lot": "Server-assigned Client Identifier for a zero-length ClientID",
     "fingerprint": "2affe3825567206a"
   },
   {
@@ -40,15 +38,13 @@
   {
     "id": "connect/username-password-v4",
     "class": "profile-refused",
-    "difference": "Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with return code 4 (Bad user name or password) and closes.",
-    "lot": "Authentication: user name and password checked against a password file (chapter 1, section 3, row Authentification; CFG-004, CFG-005)",
+    "difference": "Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with return code 4 (Bad user name or password) and closes. The bench starts mqttiumd from its command line, whose listener offers no credentials; a listener of a configuration file checks them against its `password_file`, or ignores them without one, as Mosquitto does.",
     "fingerprint": "9551f31d70c05831"
   },
   {
     "id": "connect/username-password-v5",
     "class": "profile-refused",
-    "difference": "Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with CONNACK 0x83 (Implementation specific error) and closes.",
-    "lot": "Authentication: user name and password checked against a password file (chapter 1, section 3, row Authentification; CFG-004, CFG-005)",
+    "difference": "Mosquitto, which accepts anonymous clients here, accepts a CONNECT with User Name and Password; mqttiumd refuses any credentials with CONNACK 0x83 (Implementation specific error) and closes. The bench starts mqttiumd from its command line, whose listener offers no credentials; a listener of a configuration file checks them against its `password_file`, or ignores them without one, as Mosquitto does.",
     "fingerprint": "551665967d28f40f"
   },
   {
@@ -210,7 +206,7 @@
     "id": "will/delay-interval-v5",
     "class": "profile-refused",
     "difference": "Mosquitto accepts Will Delay Interval 1 and publishes the Will after the delay; mqttiumd refuses the CONNECT with CONNACK 0x83 (Implementation specific error).",
-    "lot": "Will messages beyond QoS 1 without delay: Will QoS 0 and 2, Will Delay Interval",
+    "lot": "Will Delay Interval",
     "fingerprint": "d099e2268f9c64c9"
   },
   {
