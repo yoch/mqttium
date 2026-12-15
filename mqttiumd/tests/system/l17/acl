@@ -1,5 +1,6 @@
 user ha
 topic readwrite home/#
+topic deny home/private/#
 user sensor
 topic write home/+/temp
 pattern readwrite devices/%u/#
