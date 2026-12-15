@@ -481,7 +481,13 @@ recorded. Separate
 reader/writer tasks serve each connection. SQLite runs on its exclusive worker,
 never in the owner reactor. Partial packets have a 5-second deadline, CONNECT
 3 seconds, and each entire write an absolute 250 ms budget even if partial
-writes progress. Cancellation closes both socket halves. A started frame
+writes progress. A deadline charged to the peer (partial packet, Keep
+Alive, TLS handshake) is judged only after the bytes that have already
+arrived are read: a broker that stalled past it (a slow disk, a stopped
+process, a coordinator busy in the single-owner mode) reads what the peer
+sent in time and does not close the connection for its own lateness. The
+CONNECT deadline, 3 s from acceptance, is not yet judged that way: a CONNECT
+sent during a broker stall of 3 s or more can be closed without a CONNACK. Cancellation closes both socket halves. A started frame
 completes or its transport closes.
 
 The bounded Outbox retains effects with the same identity until acceptance or

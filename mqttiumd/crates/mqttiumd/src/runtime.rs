@@ -12500,6 +12500,17 @@ impl Runtime<'_> {
             }
             None
         };
+        // Keep Alive is judged only once what the peer sent has been read:
+        // bytes still in its socket are read first (the transport is asked
+        // to run), and the deadline is checked again on a later pass
+        // (`Connection::holds_unread_bytes`).
+        let expired = expired.filter(|&code| {
+            code != "keep_alive"
+                || !self
+                    .peers
+                    .get(&generation)
+                    .is_some_and(|p| p.io.holds_unread_bytes())
+        });
         if let Some(code) = expired {
             self.close_decided(generation, code)?;
         }
