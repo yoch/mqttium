@@ -1161,7 +1161,13 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes losing matching QoS 1 or QoS 2 publications received while the persistent subscriber is offline, so they are absent on resume."
+      "excludes": "Excludes losing matching QoS 1 or QoS 2 publications received while the persistent subscriber is offline, so they are absent on resume.",
+      "reviewed": {
+        "by": "independent review, l17-r2",
+        "at": "883d6a99",
+        "witness": "7ba201d3f7700a12e9997ed702383b7e13ab88c319596acb52df56ade086efec",
+        "mutant": "efb074a979c4b8826777857b54394bc601d0e7cc76647ebe10431d98cd1155a6"
+      }
     },
     {
       "version": "3.1.1",
@@ -5132,7 +5138,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes replaying the previously confirmed retained value through the marker after a QoS 0 retained publication on the same topic."
+      "excludes": "Excludes replaying the previously confirmed retained value through the marker after a QoS 0 retained publication on the same topic.",
+      "reviewed": {
+        "by": "independent review, l17-r2",
+        "at": "883d6a99",
+        "witness": "f6c358f093a76ad4c61e10c4c5041f275ae4d8ec1d20a5c42f3ba2ba3f2c467d",
+        "mutant": "c7ba623a957ef2839c8fbf345155412762ea9807cffba04c45162278b574a146"
+      }
     },
     {
       "version": "3.1.1",
@@ -7951,7 +7963,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes forwarding at the higher QoS when publication QoS and granted QoS differ, whichever is lower."
+      "excludes": "Excludes forwarding at the higher QoS when publication QoS and granted QoS differ, whichever is lower.",
+      "reviewed": {
+        "by": "independent review, l17-r2",
+        "at": "883d6a99",
+        "witness": "7fb824af61a6841b4c605cf4ecc9bca26697e0450652e05f633fbb3905006c7c",
+        "mutant": "08bb3e10e8230837bf36f585898ca87305509996df4a21ac5f428b3eee1c248a"
+      }
     },
     {
       "version": "3.1.1",
@@ -7973,7 +7991,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes forwarding to the 3.1.1 subscriber at the higher QoS when publication QoS and granted QoS differ, whichever is lower."
+      "excludes": "Excludes forwarding to the 3.1.1 subscriber at the higher QoS when publication QoS and granted QoS differ, whichever is lower.",
+      "reviewed": {
+        "by": "independent review, l17-r2",
+        "at": "883d6a99",
+        "witness": "482adf3463834d71b3563308edd0c4070d88fa772fe97a09d58f3b1650286382",
+        "mutant": "4331d3106931f8ad5a2a4be043eb38d018e9896ee347ad8f304d3b4b43e7ec6c"
+      }
     },
     {
       "version": "5.0",
@@ -8259,7 +8283,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "A broker that omits an accepted QoS 1 publication from the matching disconnected session so it is missing on resume would fail this."
+      "excludes": "A broker that omits an accepted QoS 1 publication from the matching disconnected session so it is missing on resume would fail this.",
+      "reviewed": {
+        "by": "independent review, l17-r2",
+        "at": "883d6a99",
+        "witness": "1b563e98bbc3eaf66ab40f2ce88c78ca5bbed3fbca5d0ad86bc1443e9abf693a",
+        "mutant": "6d102a919c3f829f7024afc8055666594d0d9b40e2caacdd1cf9f4f4a62d47ca"
+      }
     },
     {
       "version": "5.0",
@@ -8452,7 +8482,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes acknowledging a 3.1.1 publication while omitting its stored copy from either of two matching offline sessions, or failing to deliver either copy on resume."
+      "excludes": "Excludes acknowledging a 3.1.1 publication while omitting its stored copy from either of two matching offline sessions, or failing to deliver either copy on resume.",
+      "reviewed": {
+        "by": "independent review, l17-r2",
+        "at": "883d6a99",
+        "witness": "a7cd4307b9f6e107f40dd6c3640c09af48e682598e88f45df9f8e8080af0bd5a",
+        "mutant": "77bfb87294c8d236ba9ee1cdfcfaa86868c9f0fbf43f15d12ef4622553c59bd6"
+      }
     },
     {
       "version": "3.1.1",
