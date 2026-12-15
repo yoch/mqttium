@@ -1480,6 +1480,29 @@ pub(super) fn run_inner_with(
             }
         }
         recovery.finish(&runtime)?;
+        // The per-session queue bound starts from what the store holds.
+        let response = match runtime.writer.exec_queued_counts()? {
+            Some(reply) => reply,
+            None => {
+                let StoreHandle::Threaded(w) = &runtime.writer else {
+                    return Err(Failure::plain("queued_counts_protocol"));
+                };
+                startup_reply(
+                    &w.receiver,
+                    &cancel,
+                    Instant::now() + Duration::from_secs(10),
+                    "queued_counts_deadline",
+                )?
+            }
+        };
+        let Response::QueuedCounts(counts) = response else {
+            return Err(Failure::plain("queued_counts_protocol"));
+        };
+        let counts = counts.map_err(|e| Failure::read(e, ReadPhase::Recovery))?;
+        runtime
+            .owner
+            .seed_queued_counts(counts.iter().map(|c| (c.target, c.messages)))
+            .map_err(|_| Failure::plain("queued_counts_unknown_session"))?;
         if collect_closed {
             let collection = closed_collection(epoch)?;
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -1934,6 +1957,7 @@ pub(super) fn runtime_on_boot<'a>(
     .map_err(|_| Failure::plain("owner_creation"))?;
     owner.set_open_resolution_delay(open_resolution_delay());
     owner.set_message_size_limit(limits.settings.message_size_limit);
+    owner.set_queue_limit(limits.settings.max_queued_messages);
     // The direct writer applies a business Persist when the sink accepts it
     // and queues its answer before any later input: no deadline can fire
     // before that answer (record 0001).
@@ -2059,6 +2083,7 @@ pub(super) fn runtime_on_boot<'a>(
         scratch_written: Vec::new(),
         scratch_progress: Vec::new(),
         scratch_responses: Vec::new(),
+        queue_dropped: super::QueueDroppedJournal::default(),
         sink_close: Vec::new(),
         sink_output_ended: Vec::new(),
         sink_mark_pending: Vec::new(),
