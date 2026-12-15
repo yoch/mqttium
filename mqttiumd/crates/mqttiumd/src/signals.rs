@@ -140,6 +140,19 @@ pub fn install(
 ) -> Result<Routed, &'static str> {
     let mask = SigSet::thread_get_mask().map_err(|_| "signal_mask")?;
     let waited = answered().iter().all(|signal| mask.contains(signal));
+    // The route exists before anything can take a signal: one that was
+    // pending while the caller blocked it, taken by the waiting thread the
+    // moment it starts, finds this run. Dropped on an error below.
+    let number = NEXT_ROUTE.fetch_add(1, Ordering::Relaxed);
+    ROUTES.lock().unwrap_or_else(PoisonError::into_inner).push((
+        number,
+        Route {
+            cancel: cancel.clone(),
+            stop: stop.clone(),
+            reload: reload.clone(),
+        },
+    ));
+    let routed = Routed(number);
     if waited {
         let started = WAITER.get_or_init(|| {
             std::thread::Builder::new()
@@ -161,16 +174,7 @@ pub fn install(
             HANDLER.get_or_init(|| ctrlc::set_handler(|| deliver(Signal::SIGTERM)).map_err(drop));
         handled.map_err(|()| "signal_handler")?;
     }
-    let number = NEXT_ROUTE.fetch_add(1, Ordering::Relaxed);
-    ROUTES.lock().unwrap_or_else(PoisonError::into_inner).push((
-        number,
-        Route {
-            cancel: cancel.clone(),
-            stop: stop.clone(),
-            reload: reload.clone(),
-        },
-    ));
-    Ok(Routed(number))
+    Ok(routed)
 }
 
 #[cfg(test)]
