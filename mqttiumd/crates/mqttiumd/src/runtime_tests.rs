@@ -11927,6 +11927,8 @@ mod peer_deadlines;
 mod per_pass;
 #[path = "runtime_tests/ping_wakes.rs"]
 mod ping_wakes;
+#[path = "runtime_tests/purge_claim_fence.rs"]
+mod purge_claim_fence;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
 #[path = "runtime_tests/reconcile_schedules.rs"]
