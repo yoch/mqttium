@@ -186,8 +186,7 @@ fn claim_readable(
     let Some(row) = rows.next()? else {
         return Err(Abort::Fault);
     };
-    let owner =
-        reader::optional_blob(row, 0, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES)?;
+    let owner = reader::optional_blob(row, 0, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES)?;
     let client = reader::borrow_blob(row, 1, MAX_CLIENT_ID_BYTES)?;
     let topic = reader::borrow_blob(row, 2, meta.limits.max_topic_bytes)?;
     Ok(policy.can_read(owner.as_deref(), client, topic))

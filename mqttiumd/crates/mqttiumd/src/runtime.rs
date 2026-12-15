@@ -12835,8 +12835,12 @@ impl Runtime<'_> {
                                         }
                                         break;
                                     }
-                                    if self.answer_held(generation, first, answers, &mut output_room)
-                                        && let Some(peer) = self.peers.get_mut(&generation)
+                                    if self.answer_held(
+                                        generation,
+                                        first,
+                                        answers,
+                                        &mut output_room,
+                                    ) && let Some(peer) = self.peers.get_mut(&generation)
                                     {
                                         let cold = peer.cold_mut();
                                         if from_behind {
