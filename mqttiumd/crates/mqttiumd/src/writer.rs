@@ -7960,32 +7960,72 @@ mod tests {
             .collect()
     }
 
-    /// A one-second failure of the image at the cap, whose retry succeeds:
-    /// the clock checkpoints met meanwhile are deferred, never failed (the
+    /// A failure of the image at the cap, whose retry succeeds: the clock
+    /// checkpoints met meanwhile are deferred, never failed (the
     /// coordinator would not stop), one completes once the image is
     /// installed, the failure is reported with its cause and the recovery
     /// once; no episode is reported as recovering by itself while the
-    /// failure is its cause.
+    /// failure is its cause: the retry's image, held at a gate while writes
+    /// reach the cap, refuses them unreported. Independent of the speed of
+    /// the medium: no write meets an image the test does not hold (an
+    /// image slower than a turn of the loop is a true stall, reported, and
+    /// a first image slower than the failure would never meet it), and the
+    /// failure ends when the retry is held, not after a time.
     #[cfg(feature = "test-hooks")]
     #[test]
     fn a_transient_image_failure_at_the_cap_defers_maintenance_and_is_recovered() {
         let failing = Arc::new(AtomicBool::new(true));
         let (dir, journal, events, mut store, mut anchor) =
             failing_image_store("cap-transient", Arc::clone(&failing));
+        // Bounded, so that no run can hang on it.
+        let hold = Arc::new(AtomicBool::new(false));
+        if let StoreBackend::Log(log) = &mut store {
+            let hold = Arc::clone(&hold);
+            log.set_image_gate(Some(Arc::new(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while hold.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })));
+        }
+        let in_progress = |store: &StoreBackend| matches!(store, StoreBackend::Log(log) if log.image_in_progress());
+        let cap_stalls = |store: &StoreBackend| match store {
+            StoreBackend::Log(log) => log.checkpoint_stats().cap_stalls,
+            _ => 0,
+        };
+        // Every write but those meant to meet the held retry waits for the
+        // image in progress, if any, to be written.
+        let settle = |store: &StoreBackend, hold: &AtomicBool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while in_progress(store) && !hold.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "the image is written");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let mut state = BusinessState::default();
         let (mut tick, mut n, mut completed_after) = (2u64, 0u8, false);
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(20);
+        let (mut deferred, mut held_passes) = (0u32, 0u32);
+        // A guard against a hang only: a commit can wait seconds for a
+        // loaded medium.
+        let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             assert!(Instant::now() < deadline, "the clock checkpoint completes");
-            if started.elapsed() > Duration::from_secs(1) {
-                failing.store(false, Ordering::SeqCst);
+            if hold.load(Ordering::SeqCst) && cap_stalls(&store) > 0 {
+                // Writes met the held retry: a few passes of the report,
+                // then the failure ends and the retry is let go.
+                held_passes += 1;
+                if held_passes > 3 {
+                    failing.store(false, Ordering::SeqCst);
+                    hold.store(false, Ordering::SeqCst);
+                }
             }
+            settle(&store, &hold);
             n = n.wrapping_add(1);
             let _ = store.admin(mqttiumd_store_api::AdminCommand::CreateSession {
                 client_id: vec![b't', n],
             });
+            settle(&store, &hold);
             let reply = control_response(
                 &mut store,
                 ControlRequest::ClockCheckpoint {
@@ -8008,10 +8048,17 @@ mod tests {
                 ControlResponse::ClockCheckpoint { result: Err(e), .. } => {
                     panic!("a clock checkpoint failed at the cap: {e:?}")
                 }
+                ControlResponse::ClockCheckpointDeferred { .. } => deferred += 1,
                 _ => {}
             }
             assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
             let rows = journal_rows(&journal);
+            if failing.load(Ordering::SeqCst)
+                && rows.iter().any(|r| r["kind"] == "log_checkpoint_failed")
+            {
+                // The failure is reported: its retry, a second later, is held.
+                hold.store(true, Ordering::SeqCst);
+            }
             if completed_after && rows.iter().any(|r| r["kind"] == "log_checkpoint_saved") {
                 break;
             }
@@ -8019,7 +8066,18 @@ mod tests {
         }
         let rows = journal_rows(&journal);
         let count = |kind: &str| rows.iter().filter(|row| row["kind"] == kind).count();
+        assert!(deferred >= 1, "a clock checkpoint at the cap is deferred");
+        assert!(
+            cap_stalls(&store) >= 1,
+            "writes at the cap met the retry's image being written"
+        );
         assert!(count("log_checkpoint_failed") >= 1, "the failure reported");
+        assert!(
+            rows.iter()
+                .filter(|row| row["kind"] == "log_checkpoint_failed")
+                .all(|row| row["details"]["cause"] == "Io"),
+            "the failure reported with its cause: {rows:?}"
+        );
         assert_eq!(
             count("log_checkpoint_saved"),
             1,
@@ -8031,7 +8089,7 @@ mod tests {
                 .map(|row| row["details"].clone()),
             Some(json!({"forced": false}))
         );
-        assert_eq!(count("log_checkpoint_stalled"), 0);
+        assert_eq!(count("log_checkpoint_stalled"), 0, "{rows:?}");
         assert_eq!(store.snapshot_due(), None, "no deadline once recovered");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
