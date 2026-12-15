@@ -45,6 +45,10 @@ impl DurableStore for TwoRecipes {
         self.inner.set_access_policy(policy);
     }
 
+    fn begin_policy_purge(&mut self) {
+        self.inner.begin_policy_purge();
+    }
+
     fn purge_unreadable(
         &mut self,
         policy: &dyn mqttiumd_contract::access::AccessCheck,

@@ -3073,6 +3073,18 @@ impl LogStore {
         }
         Ok(replies)
     }
+
+    /// The fence of a purge (`begin_policy_purge`) stays up until a page
+    /// answers that none follow; a refused page leaves it as it is.
+    fn fenced_until_last(
+        &mut self,
+        page: Result<mqttiumd_store_api::PolicyPurgePage, ReadError>,
+    ) -> Result<mqttiumd_store_api::PolicyPurgePage, ReadError> {
+        if let Ok(page) = &page {
+            self.store.purging = page.more;
+        }
+        page
+    }
 }
 
 impl Drop for LogStore {
@@ -3088,6 +3100,10 @@ impl DurableStore for LogStore {
     /// The in-memory store under the log holds the policy.
     fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
         self.store.set_access_policy(policy);
+    }
+
+    fn begin_policy_purge(&mut self) {
+        self.store.begin_policy_purge();
     }
 
     fn read_wills(
@@ -3381,7 +3397,7 @@ impl DurableStore for LogStore {
     ) -> Result<mqttiumd_store_api::PolicyPurgePage, ReadError> {
         let selection = self.store.purge_selection(policy, scope, after, limit)?;
         if selection.removed.is_empty() {
-            return crate::policy_purge::page(selection);
+            return self.fenced_until_last(crate::policy_purge::page(selection));
         }
         if self.durability == Durability::Failing {
             return Err(ReadError::Unavailable);
@@ -3395,7 +3411,7 @@ impl DurableStore for LogStore {
         match self.store.end_unclaimed(&selection.removed) {
             Ok(()) => {
                 self.maybe_compact();
-                crate::policy_purge::page(selection)
+                self.fenced_until_last(crate::policy_purge::page(selection))
             }
             Err(error) => {
                 self.rollback_wal_to(prev_len);

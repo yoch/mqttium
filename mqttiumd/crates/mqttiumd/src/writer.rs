@@ -606,6 +606,14 @@ impl DurableStore for StoreBackend {
         }
     }
 
+    fn begin_policy_purge(&mut self) {
+        match self {
+            Self::Durable(s) => s.begin_policy_purge(),
+            Self::Log(s) => s.begin_policy_purge(),
+            Self::Volatile { handle, .. } => handle.begin_policy_purge(),
+        }
+    }
+
     fn purge_unreadable(
         &mut self,
         policy: &dyn mqttiumd_contract::access::AccessCheck,
@@ -855,8 +863,8 @@ pub struct PolicyReconcile {
     pub scope: PurgeScope,
     /// The cursor of the purge.
     pub after: Option<mqttiumd_contract::ids::DeliveryId>,
-    /// Tests: this page answers `ReadError::Unavailable` without touching
-    /// the store (a deferred page).
+    /// Tests: this page answers `ReadError::Unavailable` after the swap and
+    /// the purge's begin, before the store runs it (a deferred page).
     #[cfg(test)]
     pub defer: bool,
     /// Tests: the page's size in place of `POLICY_PURGE_PAGE_ROWS`.
@@ -3267,6 +3275,16 @@ fn business_response(
             effect_response(store, effect, work, events, hooks, cancel, state)
         }
         Request::PolicyReconcile(reconcile) => {
+            swap_access(store, &reconcile.policy);
+            let purges = !matches!(
+                &reconcile.scope,
+                PurgeScope::Principals(principals) if principals.is_empty()
+            );
+            // The fence goes up before the page runs: a page deferred or
+            // failed leaves it up until the last page is answered.
+            if purges {
+                store.begin_policy_purge();
+            }
             #[cfg(test)]
             if reconcile.defer {
                 return Response::PolicyReconcileDone {
@@ -3279,17 +3297,15 @@ fn business_response(
             let page_rows = reconcile.page_rows.unwrap_or(POLICY_PURGE_PAGE_ROWS);
             #[cfg(not(test))]
             let page_rows = POLICY_PURGE_PAGE_ROWS;
-            swap_access(store, &reconcile.policy);
-            let result = match &reconcile.scope {
-                PurgeScope::Principals(principals) if principals.is_empty() => {
-                    Ok(PolicyPurgePage::default())
-                }
-                scope => store.purge_unreadable(
+            let result = if purges {
+                store.purge_unreadable(
                     reconcile.policy.as_ref(),
-                    scope,
+                    &reconcile.scope,
                     reconcile.after,
                     page_rows,
-                ),
+                )
+            } else {
+                Ok(PolicyPurgePage::default())
             };
             Response::PolicyReconcileDone {
                 generation: reconcile.generation,

@@ -61,6 +61,11 @@ pub struct MemoryStore {
     /// The access policy of the retained replay (`set_access_policy`);
     /// never part of the durable state.
     access: ReplayAccess,
+    /// A purge of a policy reconcile is under way: it began
+    /// (`begin_policy_purge`) and no page of it answered that none follow.
+    /// Meanwhile a claim of a copy its target may no longer read under
+    /// `access` is refused as fenced (`stage_claim`).
+    purging: bool,
 }
 
 /// The access policy of the retained replay: allow-all until one is set.
@@ -177,6 +182,7 @@ impl MemoryStore {
             },
             durability: Durability::Available,
             access: ReplayAccess::default(),
+            purging: false,
         }
     }
 
@@ -188,6 +194,7 @@ impl MemoryStore {
             committed: durable,
             durability: Durability::Available,
             access: ReplayAccess::default(),
+            purging: false,
         }
     }
 
@@ -750,7 +757,11 @@ trait Staging {
         route_revision: Revision,
         changes: impl Iterator<Item = (&'a SharedBytes, Option<Qos>, SubscriptionOptions)>,
     ) -> Guard<CommitFacts>;
-    fn stage_claim(&mut self, command: &ClaimDelivery) -> Guard<CommitFacts>;
+    fn stage_claim(
+        &mut self,
+        command: &ClaimDelivery,
+        fence: Option<&dyn mqttiumd_contract::access::AccessCheck>,
+    ) -> Guard<CommitFacts>;
     fn stage_finish(&mut self, command: &FinishDelivery) -> Guard<CommitFacts>;
     fn stage_pubrel(&mut self, command: &FinishDelivery) -> Guard<CommitFacts>;
     fn stage_started(&mut self, command: &MarkDeliveryStarted) -> Guard<CommitFacts>;
@@ -1215,7 +1226,11 @@ impl Staging for DurableState {
         })
     }
 
-    fn stage_claim(&mut self, command: &ClaimDelivery) -> Guard<CommitFacts> {
+    fn stage_claim(
+        &mut self,
+        command: &ClaimDelivery,
+        fence: Option<&dyn mqttiumd_contract::access::AccessCheck>,
+    ) -> Guard<CommitFacts> {
         let failed = RejectReason::PreconditionFailed;
         self.active_session(command.target, command.target_revision)?;
         let record = self.obligations.get(&command.delivery).ok_or(failed)?;
@@ -1230,6 +1245,19 @@ impl Staging for DurableState {
                 .any(|slot| slot.target == command.target && slot.packet_id == command.packet_id)
         {
             return Err(failed);
+        }
+        // While a policy purge is under way, a copy its target may no
+        // longer read is not claimed: the claimant keeps the delivery.
+        if let Some(policy) = fence
+            && let Some(target) = self.sessions.get(&command.target)
+            && let Some(publication) = self.publications.get(&command.delivery.publication)
+            && !policy.can_read(
+                target.owner.as_deref(),
+                &target.client_id,
+                &publication.topic,
+            )
+        {
+            return Err(RejectReason::Fenced);
         }
         self.charge(Accounts {
             exchange_slots: ExchangeSlots::new(1),
@@ -2210,6 +2238,10 @@ impl DurableStore for MemoryStore {
         self.access = ReplayAccess(Some(policy));
     }
 
+    fn begin_policy_purge(&mut self) {
+        self.purging = true;
+    }
+
     /// The oracle of the policy purge: key order, `limit` deliveries
     /// visited, a claimed copy kept, the unreadable rest ended.
     fn purge_unreadable(
@@ -2277,6 +2309,7 @@ impl DurableStore for MemoryStore {
             next: if more { last } else { None },
         };
         if removed.is_empty() {
+            self.purging = more;
             return Ok(page);
         }
         let mut staged = self.committed.clone();
@@ -2289,6 +2322,7 @@ impl DurableStore for MemoryStore {
                 .map_err(|_| ReadError::LimitExceeded)?;
         }
         if self.commit(staged).is_ok() {
+            self.purging = more;
             Ok(page)
         } else {
             Err(ReadError::Unavailable)
@@ -2624,7 +2658,13 @@ impl DurableStore for MemoryStore {
             Recipe::ExpireDelivery(command) => staged.stage_expired(command),
             Recipe::ReleaseInbound(release) => staged.stage_release(release),
             Recipe::ChangeSubscriptions(command) => staged.stage_subscriptions(command),
-            Recipe::ClaimDelivery(command) => staged.stage_claim(command),
+            Recipe::ClaimDelivery(command) => {
+                let fence = self.access.0.as_deref().filter(|_| self.purging);
+                staged.stage_claim(
+                    command,
+                    fence.map(|policy| policy as &dyn mqttiumd_contract::access::AccessCheck),
+                )
+            }
             Recipe::FinishDelivery(command) => staged.stage_finish(command),
             Recipe::PreparePubrel(command) => staged.stage_pubrel(command),
             Recipe::ConsumeDelivery(command) => staged.stage_consume(command),

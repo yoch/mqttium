@@ -158,6 +158,10 @@ impl DurableStore for VolatileHandle {
         self.store.set_access_policy(policy);
     }
 
+    fn begin_policy_purge(&mut self) {
+        self.store.begin_policy_purge();
+    }
+
     #[inline]
     fn read_wills(
         &self,

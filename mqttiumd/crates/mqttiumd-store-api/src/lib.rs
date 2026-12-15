@@ -975,6 +975,13 @@ pub trait DurableStore {
     /// would otherwise compile and do nothing.
     fn set_access_policy(&mut self, policy: SharedAccess);
 
+    /// A purge under the policy last installed begins, before its first
+    /// page runs. From here until a page of `purge_unreadable` answers
+    /// that none follow, a claim of a copy its target may no longer read
+    /// under that policy is refused as fenced: a page the store defers or
+    /// fails leaves the fence up. Required, like the one above.
+    fn begin_policy_purge(&mut self);
+
     /// One page of the purge of a policy reconcile, after `after` in key
     /// order, at most `limit` (1..=POLICY_PURGE_PAGE_ROWS) deliveries visited.
     /// Receiptless and idempotent; no time guard.

@@ -389,9 +389,10 @@ pub struct VolatileStore {
     /// The access policy the retained replay serves under, installed by
     /// `DurableStore::set_access_policy`; never part of durable state.
     pub(crate) access: ReplayAccess,
-    /// A purge of a policy reconcile is under way: a page of it answered
-    /// that more follow, the last not yet. Meanwhile a claim of a copy its
-    /// target may no longer read under `access` is refused (`exec_claim`).
+    /// A purge of a policy reconcile is under way: it began
+    /// (`begin_policy_purge`) and no page of it answered that none follow.
+    /// Meanwhile a claim of a copy its target may no longer read under
+    /// `access` is refused (`exec_claim`).
     pub(crate) purging: bool,
 }
 
@@ -3918,6 +3919,10 @@ impl DurableStore for VolatileStore {
 
     fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
         self.access = ReplayAccess(Some(policy));
+    }
+
+    fn begin_policy_purge(&mut self) {
+        self.purging = true;
     }
 
     fn purge_unreadable(

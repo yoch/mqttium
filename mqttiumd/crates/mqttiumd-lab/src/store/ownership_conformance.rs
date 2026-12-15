@@ -13,7 +13,10 @@
 //!   and publishes no Will of its user: the armed one and the user's
 //!   Pending ones are deleted, never promoted;
 //! - the purge ends only unclaimed copies the policy no longer lets their
-//!   target read; a claimed copy finishes; a second run changes nothing.
+//!   target read; a claimed copy finishes; a second run changes nothing;
+//! - from the purge's begin until a page answers that none follow, a claim
+//!   of a copy its target may no longer read is refused as fenced, while no
+//!   page has run (a deferred first page) and between two pages.
 use super::conformance::{World, accounts_match_what_is_held, fixture_limits, operation_id};
 use super::durable::*;
 use mqttiumd_contract::access::{AccessCheck, AllowAll};
@@ -542,6 +545,93 @@ pub fn policy_revoked_erases_detached_without_will<S: DurableStore>(
     );
 }
 
+/// The claim of `delivery` for `target` (revision 1) as `sequence`.
+fn claim_of(
+    w: &World<impl DurableStore>,
+    sequence: u64,
+    delivery: DeliveryId,
+    target: SessionId,
+    packet: u16,
+) -> Command {
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
+            operation: operation_id(w.epoch, sequence),
+            delivery,
+            target,
+            target_revision: Revision::new(1),
+            packet_id: OutboundPacketId::new(packet).expect("non-zero"),
+        }))
+        .expect("well formed"),
+        payload: None,
+    }
+}
+
+/// The life of the purge's claim fence. Three copies queued for `b`, the
+/// policy narrowed so `b` may no longer read them, a purge of one copy a
+/// page. Begun, before any page runs (as when the store defers the first
+/// page and the begin is repeated with it), a claim is refused as fenced;
+/// after a page that answers more follow, still; after the last page the
+/// fence is down: a copy queued afterwards is claimed, the narrowing
+/// policy still installed.
+pub fn purge_fences_claims_until_its_last_page<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    let mut w = World::with_limits(make, limits());
+    for sequence in 100..103 {
+        let admission = w.admission(sequence, sequence as u16, b"x", &[w.b]);
+        assert!(w.store.apply(&admission).committed_now());
+    }
+    let copy = |sequence| DeliveryId {
+        publication: super::conformance::publication_id(w.epoch, sequence),
+        index: 0,
+    };
+    let narrowed: mqttiumd_contract::access::SharedAccess =
+        std::sync::Arc::new(DenyTopic(super::conformance::TOPIC));
+    w.store.set_access_policy(narrowed.clone());
+    w.store.begin_policy_purge();
+    let fenced = refused(RejectReason::Fenced);
+    assert_eq!(
+        w.store.apply(&claim_of(&w, 110, copy(100), w.b, 1)).reply(),
+        fenced,
+        "claimed after the begin, no page run"
+    );
+    w.store.begin_policy_purge();
+    assert_eq!(
+        w.store.apply(&claim_of(&w, 111, copy(102), w.b, 1)).reply(),
+        fenced,
+        "claimed while the first page is deferred"
+    );
+    let first = w
+        .store
+        .purge_unreadable(narrowed.as_ref(), &PurgeScope::All, None, 1)
+        .expect("first page");
+    assert!(first.more);
+    assert_eq!(
+        w.store.apply(&claim_of(&w, 112, copy(102), w.b, 1)).reply(),
+        fenced,
+        "claimed between two pages"
+    );
+    let mut after = first.next;
+    loop {
+        let page = w
+            .store
+            .purge_unreadable(narrowed.as_ref(), &PurgeScope::All, after, 1)
+            .expect("page");
+        if !page.more {
+            break;
+        }
+        after = page.next;
+    }
+    let late = w.admission(120, 120, b"x", &[w.b]);
+    assert!(w.store.apply(&late).committed_now());
+    assert!(
+        w.store
+            .apply(&claim_of(&w, 121, copy(120), w.b, 1))
+            .committed_now(),
+        "the fence stayed up after the last page"
+    );
+}
+
 /// A policy that lets nobody read `topic`, and everything else.
 pub struct DenyTopic(pub &'static [u8]);
 
@@ -861,6 +951,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     anonymous_is_one_principal(make);
     policy_revoked_erases_detached_without_will(make);
     reconcile_purge_skips_started_and_is_idempotent(make);
+    purge_fences_claims_until_its_last_page(make);
     super::retained_conformance::retained_records_producer_owner(make);
     retained_will_refused_at_fire(&mut World::with_limits(make, limits()));
     super::retained_conformance::retained_replay_follows_current_rights(make);
