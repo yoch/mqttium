@@ -16,6 +16,7 @@ use mqttiumd_contract::ids::{
 use mqttiumd_contract::outcome::Knowledge;
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
+use mqttiumd_contract::retained::MAX_REPLAYS;
 use serde_json::Value;
 
 use crate::diagnostic::{Diagnostic, MAX_DIAGNOSTICS, Report, code};
@@ -2007,7 +2008,18 @@ const COMPONENTS: [&str; 51] = [
 /// Names of the members that hold a 32-bit quantity as a decimal string.
 /// The schema-walk test holds this list to the members that refer to the
 /// `u32` primitive.
-const U32_COMPONENTS: [&str; 2] = ["max_targets_per_admission", "max_topic_bytes"];
+const U32_COMPONENTS: [&str; 3] = ["max_targets_per_admission", "max_topic_bytes", "replayed"];
+
+/// The bound of a 32-bit member: `u32::MAX`, or the member's own tighter
+/// bound. `replayed` counts the copies one retained replay queued, and a
+/// replay holds at most `MAX_REPLAYS` copies.
+fn u32_bound(key: &str) -> u64 {
+    if key == "replayed" {
+        MAX_REPLAYS as u64
+    } else {
+        u64::from(u32::MAX)
+    }
+}
 
 /// Checks every decimal-looking identity component below `value`. Payload
 /// members that hold 64-bit components are objects of decimal strings.
@@ -2027,12 +2039,12 @@ fn decimal_strings(value: Option<&Value>, pointer: &str, out: &mut Vec<Diagnosti
         let child = format!("{pointer}/{key}");
         match member {
             Value::String(raw) if U32_COMPONENTS.contains(&key.as_str()) => match parse_u64(raw) {
-                Ok(value) if value <= u64::from(u32::MAX) => {}
+                Ok(value) if value <= u32_bound(key) => {}
                 Ok(_) | Err(DecimalError::Overflow | DecimalError::TooLong) => {
                     out.push(Diagnostic::new(
                         code::U32_OUT_OF_RANGE,
                         child,
-                        format!("{raw:?} exceeds 4294967295"),
+                        format!("{raw:?} exceeds {}", u32_bound(key)),
                     ));
                 }
                 Err(error) => out.push(Diagnostic::new(

@@ -26,7 +26,7 @@ pub mod code {
     /// A decimal string denotes a value above `u64::MAX`.
     pub const U64_OUT_OF_RANGE: &str = "u64-out-of-range";
     /// A decimal string of a 32-bit quantity denotes a value above
-    /// `u32::MAX`.
+    /// `u32::MAX`, or above the member's own tighter bound.
     pub const U32_OUT_OF_RANGE: &str = "u32-out-of-range";
     /// A decimal string is not the canonical spelling of its value.
     pub const U64_NOT_CANONICAL: &str = "u64-not-canonical";

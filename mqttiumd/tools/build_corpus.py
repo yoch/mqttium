@@ -2406,6 +2406,14 @@ subscription_snapshot["operations"].append(subscription_operation)
 subscription_snapshot["route_table"]["revision"] = "3"
 subscription_snapshot["account"]["used"]["receipt_slots"] = "2"
 ok("store-snapshot-subscription-receipt.json", subscription_snapshot)
+bad(
+    "store-snapshot-subscription-replayed-over-bound.json",
+    "u32-out-of-range",
+    f"/operations/{len(subscription_snapshot['operations']) - 1}/decision/facts/replayed",
+    "A retained replay queues at most 8 filters times 4,096 retained topics: 32,768 copies.",
+    edited(subscription_snapshot,
+           lambda v: v["operations"][-1]["decision"]["facts"].update(replayed="32769")),
+)
 delivery_body = scoped(1) + be(0, 4) + be(2) + be(1) + be(5, 2)
 claim_operation = product_operation(21, 4, delivery_body, {
     "kind": "DeliveryClaimed", "delivery_id": OUTBOUND_SLOT["delivery_id"],

@@ -250,7 +250,9 @@ one `Route` per target of a topic. Every quantity is a decimal string;
 the two 32-bit bounds of an admission (`max_targets_per_admission`,
 `max_topic_bytes`) refer to the `u32` primitive, in a trace, a snapshot
 and a fixture alike, and the semantic pass refuses a value above
-4294967295 (`u32-out-of-range`). The facts of a page follow the order
+4294967295 (`u32-out-of-range`). The `replayed` count of a
+`SubscriptionsChanged` fact is also a `u32`, bounded tighter by the replay
+itself: a value above `MAX_REPLAYS` (32,768) is refused the same way. The facts of a page follow the order
 of an inventory, which is the rule of `RecoveryOrder::admit`: `Epoch`,
 `Limits`, `RouteTable`, `Route`, `Session`, `InboundExchange`,
 `OutboundDelivery`, `ReceiptFrontier`, `Operation`, ranks never decreasing; the first three at most once

@@ -1327,6 +1327,12 @@
       "why": "Outgoing claim rows retain bounded identities, unique DeliveryIds and valid packet identifiers."
     },
     {
+      "file": "contracts/examples/v1/invalid/store-snapshot-subscription-replayed-over-bound.json",
+      "code": "u32-out-of-range",
+      "pointer": "/operations/1/decision/facts/replayed",
+      "why": "A retained replay queues at most 8 filters times 4,096 retained topics: 32,768 copies."
+    },
+    {
       "file": "contracts/examples/v1/invalid/store-snapshot-session-policy-invalid.json",
       "code": "schema-violation",
       "pointer": "/sessions/3/expiry",
