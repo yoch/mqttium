@@ -94,7 +94,7 @@ corresponding decision changes it.
 | - | - | - |
 | Session expiry override | MQTT 5 follows the negotiated interval. No `persistent_client_expiration` directive | [#673](https://github.com/yoch/mqttium/issues/673) |
 | MQTT 3.1 clients | Listeners accept MQTT 3.1.1 and 5.0 | [#674](https://github.com/yoch/mqttium/issues/674) |
-| Per-client byte budgets and retained scale | No `max_queued_bytes` or `max_inflight_bytes`. The retained inventory allows 4,096 topics and 64 MiB | [#675](https://github.com/yoch/mqttium/issues/675) |
+| Per-client byte budgets and retained scale | `max_queued_bytes` other than 0 refuses to start: this version bounds the number of messages a session queues (`max_queued_messages`), not their payload bytes, which Mosquitto bounds by a rule of its own that is not built here. `max_queued_bytes 0`, Mosquitto's default, is accepted. `max_inflight_bytes` is not read and refuses to start. The retained inventory allows 4,096 topics and 64 MiB | [#675](https://github.com/yoch/mqttium/issues/675) |
 | SIGHUP reload | Reloads the access directives; the others need a restart (see Operation) | [#676](https://github.com/yoch/mqttium/issues/676) |
 | Configurable TLS suites | TLS 1.3 with the library's suites | [#677](https://github.com/yoch/mqttium/issues/677) |
 | HTTP service and distributed image inventory | No HTTP listener. The release inventory requires an identified image digest | [#678](https://github.com/yoch/mqttium/issues/678) |
