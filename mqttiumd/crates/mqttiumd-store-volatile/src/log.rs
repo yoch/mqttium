@@ -3079,6 +3079,11 @@ impl Drop for LogStore {
 }
 
 impl DurableStore for LogStore {
+    /// The in-memory store under the log holds the policy.
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.store.set_access_policy(policy);
+    }
+
     fn read_wills(
         &self,
         after: Option<OperationId>,
@@ -3359,10 +3364,6 @@ impl DurableStore for LogStore {
     }
 
     /// The retained replay of the store it wraps serves under the policy.
-    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
-        self.store.set_access_policy(policy);
-    }
-
     /// The policy is not logged: the page is selected first, then the
     /// identities it ends are, and the replay ends exactly them.
     fn purge_unreadable(

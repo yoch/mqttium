@@ -2047,6 +2047,11 @@ fn check_message_observation(state: &DurableState, now: MessageTime) -> Result<(
 }
 
 impl DurableStore for MemoryStore {
+    /// No read of the oracle consults a policy yet: the retained replay filter, which will, is not built; the policy is dropped.
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        let _ = policy;
+    }
+
     fn read_wills(
         &self,
         after: Option<OperationId>,
