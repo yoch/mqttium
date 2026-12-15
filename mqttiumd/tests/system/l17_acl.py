@@ -61,20 +61,27 @@ class Run:
         self.processes = processes
         self.port = port
         self.directory = directory
+        self.clients = 0
 
-    def who(self, user: str | None) -> list[str]:
+    def who(self, user: str | None, *args: str) -> list[str]:
+        """Where to connect and as whom. Every client names its ClientID
+        (`-i`), unless `args` already does: the matrix judges access rules,
+        not the assignment of a ClientID to an empty one."""
         base = ["-h", "127.0.0.1", "-p", str(self.port)]
+        if "-i" not in args:
+            self.clients += 1
+            base += ["-i", f"l17acl-{self.clients}"]
         return base if user is None else [*base, "-u", user, "-P", PASSWORD]
 
     def subscriber(self, user: str | None, *args: str, wait: int = 4):
-        return self.processes.spawn(["mosquitto_sub", *self.who(user), "-W", str(wait), "-v", *args])
+        return self.processes.spawn(["mosquitto_sub", *self.who(user, *args), "-W", str(wait), "-v", *args])
 
     def received(self, process) -> list[str]:
         _, out, _ = self.processes.reap(process, timeout=12)
         return sorted(line for line in out.splitlines() if line and not line.startswith("Client "))
 
     def pub(self, user: str | None, *args: str, lines: str | None = None) -> str:
-        argv = ["mosquitto_pub", *self.who(user), "-d", *args]
+        argv = ["mosquitto_pub", *self.who(user, *args), "-d", *args]
         if lines is None:
             _, out, err = mc.run(argv)
             return out + err
