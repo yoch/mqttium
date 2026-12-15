@@ -3264,10 +3264,15 @@
       "mutant_does": "The input of a refused MQTT 5 connection is still read",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5",
-        "note": "Awaiting an independent reading again: its mutant changed mechanically: the function it reads the refused level from (mutant::note_refused_connect) gained a caller, Runtime::connect_refused, the refusals checked after the decoding of the CONNECT; its own witness's refusal (a Will Delay Interval) is still decided while decoding and the deviation is unchanged. The claim was reviewed sound at 883d6a99."
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "1d2c6b5fa3d4015dd2e5798f4e2d66f257694df24d7de166c4588870cb2c714c",
+        "mutant": "05151af1ddb94c7c2cf2125eef44a1b465f26b38ed1a4684ff9c104892d64527"
+      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -3520,7 +3525,7 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-DRIFT5",
-        "note": "Awaiting an independent reading again: its mutant was no longer reached: the witness's refusal (an empty ClientId, return code 2) moved in Lot 17 from the decoding of the CONNECT to a check after it (Runtime::connect_refused), which did not record the refused level the mutant reads; the new site there (mutant::note_refused_connect) records it as the decoding path does. The claim was reviewed sound at 0b9bd364."
+        "note": "Awaiting an independent reading again: its mutant was no longer reached, because the witness's refusal (an empty ClientId) moved in Lot 17 from the decoding of the CONNECT to a check after it (Runtime::connect_refused), where the refused level the mutant reads is not recorded; the witness now refuses a 1,025-byte ClientId (return code 2), still decided while the CONNECT is decoded, and the mutant is unchanged. The claim was reviewed sound at 0b9bd364."
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT."
     },
