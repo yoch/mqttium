@@ -102,6 +102,10 @@ bounds, and the start refuses the file). A valid value is reported
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance to its CONNACK; a connection still pending then is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and a CONNECT that waits for a password check or a reload is answered Server busy at it | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
 | `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner |
+| `mqttiumd_tls_handshake_timeout` | Time a TLS handshake may take from the accept before `tls_handshake_deadline` closes it | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a handshake place longer for a client that never finishes; lowering frees places sooner |
+| `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once; the next connections wait in the listener's backlog | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait in the backlog |
+| `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
+| `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 
 **Serving modes.** When neither the command line nor the configuration
 file sets the I/O threads, a plain TCP listener without delivery shards is
@@ -427,13 +431,14 @@ with it, at sixteen connections.
 | Timers | 512 | 512 per sixteen connections |
 | Physical receipts | 8,192 | 65,536 |
 | Closed generations remembered | 8 | 8 |
-| TLS handshakes in progress at once | 8 | 64 |
+| TLS handshakes in progress at once | 8 | 64 (`mqttiumd_tls_max_handshakes`) |
 
 On the mTLS listener, a connection is authenticating from its accept until
 its handshake completes, and at most 64 are at once. While 64 are, the
 listener takes no further connection: the next ones wait in its TCP backlog,
 neither refused nor answered, and are taken in order as handshakes complete,
-fail or reach their 2-second deadline (`connection_closed` with
+fail or reach their 2-second deadline (`mqttiumd_tls_handshake_timeout`;
+`connection_closed` with
 `tls_handshake_deadline`); connections already established are served
 meanwhile. The frozen reception profile refused such a connection
 (`connection_refused` with `tls_handshake_limit`); since commit `bf7d72ee`

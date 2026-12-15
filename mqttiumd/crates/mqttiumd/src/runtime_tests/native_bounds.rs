@@ -194,3 +194,80 @@ fn the_credit_timeout_closes_a_connection_waiting_for_a_credit() {
         );
     });
 }
+
+/// `mqttiumd_tls_max_handshakes`: with the configured count (8) of TLS
+/// handshakes in progress on a listener, the next transport of that
+/// listener is held back, while another TLS listener still admits one;
+/// the default (64) would admit it.
+#[test]
+fn the_tls_max_handshakes_holds_back_the_next_handshake() {
+    with_runtime(128, |runtime, directory| {
+        let pki = directory.join("pki");
+        let status = std::process::Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+            .arg(&pki)
+            .output()
+            .expect("local demo credential generator");
+        assert!(
+            status.status.success(),
+            "local TLS fixture generation failed"
+        );
+        let security = Security::load(&crate::security::TlsFiles {
+            cert: pki.join("server.crt"),
+            key: pki.join("server.key"),
+            client_ca: pki.join("ca.crt"),
+            identities: pki.join("identities.json"),
+        })
+        .unwrap();
+        // Two TLS listeners: the bound counts each apart.
+        runtime.listeners = ListenerRuntime::single(Some(&security));
+        let mut second = ListenerRuntime::single(Some(&security)).remove(0);
+        second.id = crate::security::ListenerId(1);
+        runtime.listeners.push(second);
+        let (first, other) = (
+            crate::security::ListenerId(0),
+            crate::security::ListenerId(1),
+        );
+        runtime.limits.settings.tls_max_handshakes = 8;
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            assert!(
+                runtime.admits_handshake(first),
+                "held back before the count"
+            );
+            let (generation, previous_client) = peer(runtime);
+            drop(previous_client);
+            let (client, server) = test_connection();
+            // Silent clients: their handshakes stay in progress.
+            let io = net::spawn_tls(
+                server,
+                security.tls.clone(),
+                Some(security.policy.clone()),
+                rustls::ProtocolVersion::TLSv1_3,
+                PATIENCE,
+                crate::net::PARTIAL_PACKET_TIMEOUT,
+                runtime.clock.clone(),
+                runtime.wake.clone(),
+                Some((runtime.ready_peers.clone(), generation.get())),
+                #[cfg(feature = "test-hooks")]
+                (runtime.hooks.clone(), runtime.events.clone()),
+            )
+            .unwrap();
+            let previous =
+                std::mem::replace(&mut runtime.peers.get_mut(&generation).unwrap().io, io);
+            previous.close();
+            runtime.retiring.push(previous);
+            clients.push(client);
+        }
+        assert!(
+            !runtime.admits_handshake(first),
+            "a ninth handshake admitted past the configured count"
+        );
+        assert!(
+            runtime.admits_handshake(other),
+            "the handshakes of one listener held another"
+        );
+        runtime.limits.settings.tls_max_handshakes = crate::security::MAX_UNAUTHENTICATED;
+        assert!(runtime.admits_handshake(first));
+    });
+}

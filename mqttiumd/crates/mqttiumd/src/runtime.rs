@@ -4676,7 +4676,7 @@ impl Runtime<'_> {
         self.listeners
             .get(listener.index())
             .is_none_or(|on| on.tls.is_none())
-            || self.handshakes(listener) < security::MAX_UNAUTHENTICATED
+            || self.handshakes(listener) < self.limits.settings.tls_max_handshakes
     }
 
     /// The transports of `listener` in their TLS handshake, the retiring
@@ -4763,7 +4763,7 @@ impl Runtime<'_> {
             .listeners
             .get(listener.index())
             .is_some_and(|listener| listener.tls.is_some())
-            && self.handshakes(listener) >= security::MAX_UNAUTHENTICATED
+            && self.handshakes(listener) >= self.limits.settings.tls_max_handshakes
         {
             Some("tls_handshake_limit")
         } else {
@@ -4794,6 +4794,7 @@ impl Runtime<'_> {
                     .filter(|_| on.mode.is_pinned())
                     .map(|security| security.policy.clone()),
                 on.min_tls_version,
+                self.limits.settings.bounds.tls_handshake,
                 self.limits.settings.bounds.partial_packet,
                 self.clock.clone(),
                 self.wake.clone(),
