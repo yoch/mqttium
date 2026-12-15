@@ -438,6 +438,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A reload that changes a native setting names it in its
+    /// `restart_required` record, each by its directive.
+    #[test]
+    fn a_reload_names_each_changed_native_setting() {
+        let dir = directory("native-reload");
+        let parsed = |lines: &str| {
+            let conf = dir.join("mosquitto.conf");
+            std::fs::write(
+                &conf,
+                format!("listener 1884 127.0.0.1\nallow_anonymous true\n{lines}"),
+            )
+            .unwrap();
+            crate::config::check_file(&conf).unwrap().1.unwrap()
+        };
+        let old = parsed("");
+        for native in NATIVE {
+            let value = if (native.get)(&Settings::default()) == native.max {
+                native.min
+            } else {
+                native.max
+            };
+            let new = parsed(&format!("{} {value}\n", native.directive));
+            assert_eq!(
+                crate::runtime::reload::restart_required(&old, &new),
+                vec![native.directive]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `mqttiumd_events_max_bytes` rotates the journal's file at its value.
     #[test]
     fn events_max_bytes_rotates_the_journal_at_its_value() {

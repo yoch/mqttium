@@ -423,13 +423,14 @@ pub fn run(config: Config) -> Result<(), Failure> {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
         return Err(failure);
     }
-    let (endpoints, security) = match prepare_listeners(&config.listeners, config.settings.client_chain) {
-        Ok(prepared) => prepared,
-        Err(failure) => {
-            let _ = events.emit("startup_or_runtime_refused", failure.fields());
-            return Err(failure);
-        }
-    };
+    let (endpoints, security) =
+        match prepare_listeners(&config.listeners, config.settings.client_chain) {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                let _ = events.emit("startup_or_runtime_refused", failure.fields());
+                return Err(failure);
+            }
+        };
     events
         .emit(
             "starting",
