@@ -76,6 +76,20 @@ pub trait InlineClaimOracle {
     /// refused before applying or whose store admission returned
     /// `RejectedCertain`.
     fn rollback(&mut self, session: SessionId, packet_id: OutboundPacketId);
+
+    /// The deliveries of `session` its shard finished and the coordinator
+    /// has not settled yet (the per-session queue bound): read where a
+    /// receiver would be skipped at its bound.
+    fn completed(&self, session: SessionId) -> u32 {
+        let _ = session;
+        0
+    }
+
+    /// Settles `count` completions of `session` read by `Self::completed`,
+    /// when the change that read them is applied.
+    fn consume_completed(&mut self, session: SessionId, count: u32) {
+        let _ = (session, count);
+    }
 }
 
 /// One inline-claimed delivery handed from the Coordinator owner to the
@@ -155,6 +169,7 @@ impl Owner {
         owner.limits = Some(limits);
         owner.route_revision = Some(Revision::new(0));
         owner.inline_claim_enabled = true;
+        owner.report_queue_completions();
         Ok(owner)
     }
 

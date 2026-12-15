@@ -64,6 +64,7 @@ use crate::slab::{BoundedSlab, SmallIndexSet, UnorderedIndexSet};
 mod connections;
 mod deliveries;
 mod pubsub;
+mod queue_bound;
 mod receipts;
 mod routing;
 mod sessions;
@@ -1051,6 +1052,8 @@ enum Change {
         in_flight: InFlight,
         inline_claims: InlineClaimPlans,
         dirty_targets: Option<alloc::boxed::Box<[SessionId]>>,
+        /// What choosing the receivers did to the queue bound.
+        queue: Option<alloc::boxed::Box<queue_bound::QueuePlan>>,
     },
     /// The admission of the exchange is known committed.
     Committed {
@@ -1182,6 +1185,9 @@ struct Draft {
     inline_outcome: Option<InlineOutcome>,
     delegated_inline_resolved: Option<(OperationId, bool)>,
     non_inline_resolved: Option<(OperationId, bool)>,
+    /// An admission whose reservations of the queue bound are settled:
+    /// committed or refused.
+    queue_resolved: Option<(OperationId, bool)>,
 }
 
 impl Draft {
@@ -1508,6 +1514,8 @@ pub struct Owner {
     last_finished_delivery: Option<(SessionId, Option<OutboundPacketId>)>,
     non_inline_targets_by_op:
         ScopedSeqMap<OperationId, (PublicationId, alloc::vec::Vec<SessionId>)>,
+    /// The per-session bound on queued messages (`queue_bound.rs`).
+    queue: queue_bound::QueueBound,
     message_now: Option<MessageTime>,
     release_continuation: Option<ContinuationId>,
     release_continuations_started: bool,
@@ -1760,6 +1768,7 @@ impl Owner {
                 id.epoch(),
                 id.owner(),
             )),
+            queue: queue_bound::QueueBound::default(),
             message_now: None,
             release_continuation: None,
             release_continuations_started: false,
@@ -2851,6 +2860,7 @@ impl Owner {
             inline_outcome: None,
             delegated_inline_resolved: None,
             non_inline_resolved: None,
+            queue_resolved: None,
         }
     }
 
@@ -4110,6 +4120,13 @@ impl Owner {
             Err(routing::Refusal::Capacity) => return never(draft),
             Err(routing::Refusal::Revision) => return Err(IMPOSSIBLE),
         }
+        // A QoS 1/2 receiver at its queue bound is skipped; the others
+        // receive the publication and its publisher is answered as usual:
+        // a publication that matched receivers is not "unmatched", even
+        // when the bound skipped every one of them.
+        let matched = selected.len();
+        let queue = self.plan_queue(&mut selected, oracle.as_deref());
+        let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let targets = selected.len();
         if !fits(topic.len(), limits.max_topic_bytes)
             || length > limits.max_payload_bytes.get()
@@ -4328,12 +4345,13 @@ impl Owner {
             publication,
             qos,
             publish_origin,
-            unmatched: targets == 0,
+            unmatched: matched == 0,
             retain: *retain,
             cost,
             in_flight,
             inline_claims,
             dirty_targets,
+            queue,
         })
     }
 
@@ -5016,6 +5034,7 @@ impl Owner {
                     }
                 };
                 if admission {
+                    draft.queue_resolved = Some((operation, true));
                     draft.inline_outcome = self.plan_inline_claim_result(operation, true, draft)?;
                     if self.delegated_deliveries
                         && self.delegated_inline_by_op.contains_key(&operation)
@@ -5035,6 +5054,7 @@ impl Owner {
                 draft.receipt_consumed = Some(operation);
                 let finished = finished(CommandPhase::RejectedCertain, None);
                 if admission {
+                    draft.queue_resolved = Some((operation, false));
                     draft.inline_outcome =
                         self.plan_inline_claim_result(operation, false, draft)?;
                     if self.delegated_deliveries
@@ -5640,6 +5660,9 @@ impl Owner {
         if after && let Some(released) = draft.released {
             self.apply_release(released)?;
         }
+        if let Some((operation, committed)) = draft.queue_resolved {
+            self.settle_queue(operation, committed);
+        }
         self.receipts.apply_issued(draft.receipt_issued)?;
         self.receipts.consume(draft.receipt_consumed)?;
         if let Some(connection) = draft.closed {
@@ -5684,6 +5707,7 @@ impl Owner {
             Change::Pubsub(change) => {
                 let input_ref = input.as_mut().ok_or(STALE)?;
                 self.apply_pubsub(change, input_ref)?;
+                self.queue_input_applied(input_ref);
                 // What the store released may let a refused Will in
                 // (record 0071); with no Will waiting, one flag is read.
                 if self.will_waits_for_stored() && Self::returns_stored(input_ref) {
@@ -5744,10 +5768,14 @@ impl Owner {
                 in_flight,
                 inline_claims,
                 dirty_targets,
+                queue,
             } => {
                 // The plan checked the account and the table.
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                 let op = in_flight.operation;
+                if let Some(queue) = queue {
+                    self.apply_queue(op, *queue, oracle);
+                }
                 self.push_slot(|| Slot {
                     session,
                     packet_id,

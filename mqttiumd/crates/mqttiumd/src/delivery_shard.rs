@@ -89,6 +89,11 @@ pub(crate) struct InlineClaimLease {
     in_flight: SyncAtomicU32,
     preclaim_cap: SyncAtomicU32,
     used_pi: [SyncAtomicU64; 8],
+    /// Deliveries of the session its shard finished or expired that the
+    /// coordinator has not yet taken off the session's count (the
+    /// per-session queue bound): the shard only adds, the coordinator only
+    /// subtracts what it read.
+    completed: SyncAtomicU32,
 }
 
 #[cfg(all(loom, test))]
@@ -110,6 +115,7 @@ impl InlineClaimLease {
             in_flight: SyncAtomicU32::new(0),
             preclaim_cap: SyncAtomicU32::new(0),
             used_pi: std::array::from_fn(|_| SyncAtomicU64::new(0)),
+            completed: SyncAtomicU32::new(0),
         })
     }
 
@@ -1834,6 +1840,18 @@ impl InlineClaimOracle for ShardPool {
         }
     }
 
+    fn completed(&self, session: SessionId) -> u32 {
+        self.leases
+            .get(&session)
+            .map_or(0, |lease| lease.completed.load(SyncOrdering::Acquire))
+    }
+
+    fn consume_completed(&mut self, session: SessionId, count: u32) {
+        if let Some(lease) = self.leases.get(&session) {
+            lease.completed.fetch_sub(count, SyncOrdering::AcqRel);
+        }
+    }
+
     fn rollback(&mut self, session: SessionId, packet_id: OutboundPacketId) {
         if let Some(lease) = self.leases.get(&session) {
             lease.release_pi(packet_id);
@@ -1958,6 +1976,8 @@ struct DeliveryShardWorker {
     pending_inline: VecDeque<PendingInlineItem>,
     pending_qos0: VecDeque<PendingQos0Item>,
     io_scratch: VecDeque<ShardIoEvent>,
+    /// The owner's completions of a pass, moved to the sessions' leases.
+    completions: Vec<(SessionId, u32)>,
 
     message_last_time: Option<MessageTime>,
     last_message_clock_sync: Instant,
@@ -2034,6 +2054,7 @@ impl DeliveryShardWorker {
             pending_inline: VecDeque::new(),
             pending_qos0: VecDeque::new(),
             io_scratch: VecDeque::new(),
+            completions: Vec::new(),
             message_last_time: None,
             last_message_clock_sync: now,
             message_clock_needed: true,
@@ -2134,6 +2155,7 @@ impl DeliveryShardWorker {
             self.drain_inputs()?;
             self.dispatch()?;
             self.schedule_maintenance();
+            self.report_completions();
         }
         #[cfg(test)]
         {
@@ -2185,6 +2207,17 @@ impl DeliveryShardWorker {
             return Ok(ShardPass::Wait(wait));
         }
         Ok(ShardPass::Again)
+    }
+
+    /// Hands the deliveries this pass finished or expired to the
+    /// coordinator, through each session's lease.
+    fn report_completions(&mut self) {
+        self.owner.take_completions(&mut self.completions);
+        for (session, count) in self.completions.drain(..) {
+            if let Some(held) = self.sessions.get(&session) {
+                held.lease.completed.fetch_add(count, SyncOrdering::Release);
+            }
+        }
     }
 
     fn idle_wait(&self, now: Instant) -> Duration {
