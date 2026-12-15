@@ -48,11 +48,15 @@ fn serving_mode(
 /// `--listen` (127.0.0.1:1883 by default), anonymous plain TCP or the
 /// pinned-certificate TLS of the command line. With a file: its listeners;
 /// `--listen` and the TLS options then apply only to a file with one
-/// listener, which they readdress or secure.
+/// listener, which they readdress or secure. A listener they secure becomes
+/// the pinned-certificate listener, which offers no credentials (`auth`):
+/// one that allows anonymous access or reads a password file is refused,
+/// naming the directive, as the file itself would be.
 fn command_line_listeners(
     file: Option<Vec<config::ParsedListener>>,
     listen: Option<std::net::SocketAddr>,
     pinned: Option<TlsFiles>,
+    auth: &mut [mqttiumd::auth::gate::ListenerAuth],
 ) -> Result<Vec<config::ParsedListener>, String> {
     let Some(mut listeners) = file else {
         let listen = listen
@@ -89,7 +93,23 @@ fn command_line_listeners(
         single.bind = config::BindTo::Address(listen.ip());
     }
     if let Some(files) = pinned {
+        let mut conflicts = Vec::new();
+        if single.security.allow_anonymous == Some(true) {
+            conflicts.push("`allow_anonymous true`");
+        }
+        if single.security.password_file.is_some() {
+            conflicts.push("`password_file`");
+        }
+        if !conflicts.is_empty() {
+            return Err(format!(
+                "the TLS options make the file's listener the pinned-certificate listener, which offers no other way in; the file gives it {}",
+                conflicts.join(" and ")
+            ));
+        }
         single.transport = config::ListenerTransport::Pinned(files);
+        for scope in auth.iter_mut() {
+            scope.offered = false;
+        }
     }
     Ok(listeners)
 }
@@ -189,7 +209,7 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
     let mut delivery_shards = loaded.as_ref().and_then(|c| c.delivery_shards).unwrap_or(0);
     // A configuration file's listener offers credentials; the command
     // line's does not (`auth::gate::ListenerAuth`).
-    let auth = loaded
+    let mut auth = loaded
         .as_ref()
         .map(|parsed| parsed.auth.clone())
         .unwrap_or_default();
@@ -364,7 +384,7 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
             );
         }
     };
-    let listeners = command_line_listeners(file_listeners, listen, pinned)?;
+    let listeners = command_line_listeners(file_listeners, listen, pinned, &mut auth)?;
     let tls = listeners
         .iter()
         .any(|listener| !matches!(listener.transport, config::ListenerTransport::Plain));
