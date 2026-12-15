@@ -81,7 +81,7 @@ behind it. Each refusal is quoted under [refusals to start](#refusals-to-start).
 | WebSocket | `protocol websockets`, `websockets_*`, `http_dir` | Refuses to start |
 | Bridges | `connection`, `address`, `topic`, `bridge_*` | Refuses to start |
 | argon2id password lines | Read when built with argon2 (the Debian build of 2.1.4 is not) | Refuses to start, naming the line; rewrite the user with `mosquitto_passwd -H sha512-pbkdf2`. A `$7$` line above 300,000 iterations, the cost one CONNECT check may take, is refused too |
-| Access files that differ across listeners | Each listener's own `acl_file` under `per_listener_settings true`; the rules of the listener a client last connected through apply | Refuses to start when the listeners do not all name the same `acl_file` (or none). `check-config` does not detect it |
+| Access files that differ across listeners | Each listener's own `acl_file` under `per_listener_settings true`; the rules of the listener a client last connected through apply | Refuses to start when the listeners do not all name the same `acl_file` (or none); `check-config` reports the same refusal |
 | `max_queued_bytes` other than 0 | Bounds the payload bytes a session queues | Refuses to start; only the number of messages is bounded ([#675](https://github.com/yoch/mqttium/issues/675)) |
 | Will Delay Interval other than 0 | The Will waits, and a reconnection cancels it | The CONNECT is refused with 0x83 |
 | Will properties | Carried with the Will | Any Will property other than a zero Will Delay Interval (Message Expiry, Content Type, User Property …) refuses the CONNECT with 0x83 |
@@ -139,6 +139,7 @@ File-level errors, printed after the directives:
 | A password file | `password_file PATH: line N: argon2id hashes are not supported; write this user with` `` `mosquitto_passwd -H sha512-pbkdf2` ``; `password_file PATH: line N: I iterations is above the ceiling of 300000 a single CONNECT check may cost`; `password_file PATH: line N: the user is already defined on an earlier line` (or `empty user name`, `no password hash`, `the hash is not base64` …) |
 | TLS settings of a listener | `NAME: TLS requires both` `` `certfile` and `keyfile` ``; ``NAME: `require_certificate true` requires `cafile` and `mqttiumd_identities` (pinned client certificates)``; ``NAME: `allow_anonymous true` / `password_file` / `acl_file` cannot be combined with pinned client certificates``; ``NAME: `OPTION true` identifies clients by their client certificate, which this listener does not ask for (only a listener with `require_certificate true` and `mqttiumd_identities` takes client certificates): remove the line or set it false``; ``NAME: `OPTION false` would identify clients by their User Name; on the pinned-certificate listener each client is identified by its certificate (`mqttiumd_identities`): remove the line or set it true`` (OPTION: `use_identity_as_username` or `use_subject_as_username`) |
 | The pinned-certificate listener with another | ``the pinned-certificate listener (`require_certificate true` with `mqttiumd_identities`) cannot be combined with another listener`` |
+| Access files that differ across listeners | `listener port P (BIND) has acl_file PATH and listener port Q (BIND) has no acl_file: every listener must have the same acl_file (or none has one); per-listener access rules are not supported` |
 | Settings before the first `listener` with no `port` | `` `NAME` before the first `listener` line applies to no listener (no `port` starts the default listener) `` |
 
 Refusals after the file is read print `mqttiumd: MESSAGE`, then
@@ -146,7 +147,6 @@ Refusals after the file is read print `mqttiumd: MESSAGE`, then
 
 | Cause | MESSAGE | CODE |
 | - | - | - |
-| Access files that differ | `listener port P (BIND) has acl_file PATH and listener port Q (BIND) has no acl_file: every listener must have the same acl_file (or none has one); per-listener access rules are not supported` (printed alone, without the second line) | — |
 | Root without `user` and no `mosquitto` account | ``started as root without `user`: the account `mosquitto` does not exist (create it, or name an existing account with `user`)`` | `privilege_drop_refused` |
 | Root, `user NAME` missing | ``started as root: the account `NAME` named by `user` does not exist`` | `privilege_drop_refused` |
 | A step of the privilege drop failed | `privilege drop: clearing the supplementary groups failed: …`, `… setting group G failed: …`, `` … setting user `NAME` failed: … ``, `privilege drop: root could be regained after the drop` | `privilege_drop_refused` |

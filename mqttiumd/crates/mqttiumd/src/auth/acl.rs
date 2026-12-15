@@ -513,21 +513,20 @@ pub fn load(path: &std::path::Path) -> Result<AclRules, String> {
     AclRules::parse(&text).map_err(|error| format!("acl_file {}: {error}", path.display()))
 }
 
-/// The broker's one access policy from the `acl_file` of each listener's
-/// security scope, each named as the start-up report names its listener
-/// (`None`: that scope names no file): no policy when no scope names one;
-/// one policy when every scope names the same file. Scopes that name
-/// different files, or that do not all name one, are refused: the
-/// coordinator holds one policy, while Mosquitto's per-listener rules follow
-/// the listener a client last connected through, which a session does not
-/// record.
+/// The one access file of the listeners' security scopes, each named as
+/// the start-up report names its listener (`None`: that scope names no
+/// file): none when no scope names one; that file when every scope names
+/// it. Scopes that name different files, or that do not all name one, are
+/// refused: the coordinator holds one policy, while Mosquitto's
+/// per-listener rules follow the listener a client last connected through,
+/// which a session does not record. `check-config`, the start and a reload
+/// all ask it.
 ///
 /// # Errors
-/// The two listeners that differ and what is supported, or a file [`load`]
-/// refuses.
-pub fn broker_policy(
-    scopes: &[(&str, Option<&std::path::Path>)],
-) -> Result<Option<SharedAccess>, String> {
+/// The two listeners that differ and what is supported.
+pub fn shared_access_file<'a>(
+    scopes: &[(&str, Option<&'a std::path::Path>)],
+) -> Result<Option<&'a std::path::Path>, String> {
     let Some(&(first_name, first)) = scopes.first() else {
         return Ok(None);
     };
@@ -546,30 +545,55 @@ pub fn broker_policy(
             shown(other)
         ));
     }
-    match first {
+    Ok(first)
+}
+
+/// The broker's one access policy from the `acl_file` of each listener's
+/// security scope ([`shared_access_file`]): no policy when no scope names
+/// one.
+///
+/// # Errors
+/// As [`shared_access_file`], or a file [`load`] refuses.
+pub fn broker_policy(
+    scopes: &[(&str, Option<&std::path::Path>)],
+) -> Result<Option<SharedAccess>, String> {
+    match shared_access_file(scopes)? {
         None => Ok(None),
         Some(path) => Ok(Some(std::sync::Arc::new(AclPolicy::new(load(path)?)))),
     }
 }
 
-/// The access policy of a parsed configuration: [`broker_policy`] over its
-/// listeners' scopes, each named by its address. The start-up and a reload
-/// both build the policy with it.
+/// The access file of `listeners`: [`shared_access_file`] over their
+/// scopes, each named by its address.
 ///
 /// # Errors
-/// As [`broker_policy`].
-pub fn policy_of(config: &crate::config::ParsedConfig) -> Result<Option<SharedAccess>, String> {
-    let names: Vec<String> = config
-        .listeners
+/// As [`shared_access_file`].
+pub fn listeners_access_file(
+    listeners: &[crate::config::ParsedListener],
+) -> Result<Option<&std::path::Path>, String> {
+    let names: Vec<String> = listeners
         .iter()
         .map(|listener| format!("port {} ({})", listener.port, listener.bind.describe()))
         .collect();
     let scopes: Vec<(&str, Option<&std::path::Path>)> = names
         .iter()
-        .zip(&config.listeners)
+        .zip(listeners)
         .map(|(name, listener)| (name.as_str(), listener.security.acl_file.as_deref()))
         .collect();
-    broker_policy(&scopes)
+    shared_access_file(&scopes)
+}
+
+/// The access policy of a parsed configuration: the policy of
+/// [`listeners_access_file`]. The start-up and a reload both build the
+/// policy with it.
+///
+/// # Errors
+/// As [`listeners_access_file`], or a file [`load`] refuses.
+pub fn policy_of(config: &crate::config::ParsedConfig) -> Result<Option<SharedAccess>, String> {
+    match listeners_access_file(&config.listeners)? {
+        None => Ok(None),
+        Some(path) => Ok(Some(std::sync::Arc::new(AclPolicy::new(load(path)?)))),
+    }
 }
 
 /// The policy the writer installs in its store, whose retained replay asks
