@@ -623,7 +623,7 @@ fn client_311(addr: SocketAddr, id: &str) -> TcpStream {
 /// Mosquitto 2.1.4 starts it: without a `persistence` line (Mosquitto's
 /// default, `persistence false`: the store in memory, no file), and with
 /// `persistence true` but no `persistence_location` (the store in the
-/// working directory, `mosquitto.db` with the store's suffix; a Mosquitto
+/// working directory, `mqttiumd.sqlite`, as in a location; a Mosquitto
 /// database found there is reported and not read). `check-config` asks
 /// for nothing more at launch; each serves a QoS 1 subscription.
 #[test]
@@ -637,7 +637,7 @@ fn a_configuration_naming_no_store_starts_as_mosquittos_does() {
         (
             "persistence-without-location",
             "listener 0 127.0.0.1\nallow_anonymous true\npersistence true\n",
-            Some("mosquitto.db.mqttiumd.sqlite"),
+            Some("mqttiumd.sqlite"),
         ),
     ] {
         let dir = temp_dir(name);

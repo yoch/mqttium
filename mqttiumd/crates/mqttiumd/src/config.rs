@@ -2338,18 +2338,22 @@ fn resolve_storage(acc: &mut Accumulator) -> (StorageMode, Option<PathBuf>) {
     // Resolve database path.
     let db = if let Some(explicit) = acc.explicit_db.clone() {
         Some(explicit)
-    } else if let Some(dir) = acc.persistence_location.clone() {
+    } else if acc.persistence_location.is_some()
+        || acc.persistence_file.is_some()
+        || acc.persistence == Some(true)
+    {
+        // One name: `mqttiumd.sqlite`, or `persistence_file` with the
+        // store's suffix, in `persistence_location` or, without one, in the
+        // working directory, as Mosquitto places its file.
         let file = acc.persistence_file.as_deref().map_or_else(
             || "mqttiumd.sqlite".to_owned(),
             |name| format!("{name}{STORE_SUFFIX}"),
         );
-        Some(dir.join(file))
-    } else if acc.persistence_file.is_some() || acc.persistence == Some(true) {
-        // Without `persistence_location`, the working directory, as
-        // Mosquitto: its file name (Mosquitto's default `mosquitto.db`)
-        // with the store's suffix.
-        let name = acc.persistence_file.as_deref().unwrap_or("mosquitto.db");
-        Some(PathBuf::from(format!("{name}{STORE_SUFFIX}")))
+        Some(
+            acc.persistence_location
+                .as_ref()
+                .map_or_else(|| PathBuf::from(&file), |dir| dir.join(&file)),
+        )
     } else {
         None
     };
