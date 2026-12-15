@@ -2273,11 +2273,8 @@ mod tests {
     /// from the ClientID.
     fn name_owners(owner: &mut Owner) {
         for session in owner.sessions.as_mut_slice() {
-            let name = alloc::format!(
-                "u{}",
-                core::str::from_utf8(session.client_id.as_slice()).unwrap()
-            );
-            session.owner = Some(bytes(name.as_bytes()));
+            let name = [b"u".as_slice(), session.client_id.as_slice()].concat();
+            session.owner = Some(bytes(&name));
         }
     }
     /// The sessions targeted by the one admission among `effects`.
