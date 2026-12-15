@@ -1,16 +1,26 @@
-//! The signals the broker answers, taken by one thread that waits for them
-//! (`sigwait`): SIGINT and SIGTERM stop the run; SIGHUP asks for a reload
-//! of the configuration, which the coordinator performs on its next turn.
+//! The signals the broker answers: SIGINT and SIGTERM stop the run; SIGHUP
+//! asks for a reload of the configuration, which the coordinator performs
+//! on its next turn.
 //!
-//! The three signals are blocked in the thread that starts the run before
-//! it starts any other (`install`), so every thread of the run inherits the
-//! mask and only the waiting thread receives them: no handler runs inside
-//! an arbitrary thread, and SIGHUP never takes its default action
-//! (terminate). A signal's disposition belongs to the process: there is one
-//! waiting thread per process, started by the first run, and each run
-//! installs where its signals go.
+//! A program that owns its process (the executable) calls `block` in its
+//! main thread before it starts any other: every thread inherits the mask,
+//! and one waiting thread takes the three signals (`sigwait`), so no
+//! handler runs inside an arbitrary thread and SIGHUP never takes its
+//! default action (terminate).
+//!
+//! A program that embeds the broker keeps its own threads' signal masks:
+//! a run never changes the mask of a thread it did not start. If the
+//! calling thread does not block the three signals, the run installs a
+//! process-wide handler instead, as the broker did before it reloaded: a
+//! signal taken by any thread of the process stops the run cleanly, SIGHUP
+//! included. Such a program gets the reload by blocking the three signals
+//! in all its threads before the run, as the executable does.
+//!
+//! A signal's disposition belongs to the process: the waiting thread or
+//! the handler is installed once, by the first run, and a signal reaches
+//! every run of the process that has not returned.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use nix::sys::signal::{SigSet, Signal};
@@ -63,62 +73,104 @@ impl ReloadRequest {
     }
 }
 
-/// Where the signals of the process go: the current run's stop and reload.
+/// Where the signals of the process go: a live run's stop and reload.
 struct Route {
     cancel: Arc<AtomicBool>,
     stop: StopWaiter,
     reload: ReloadRequest,
 }
 
-static ROUTE: Mutex<Option<Route>> = Mutex::new(None);
+/// The live runs of the process, by registration number: a signal reaches
+/// every one of them.
+static ROUTES: Mutex<Vec<(u64, Route)>> = Mutex::new(Vec::new());
+static NEXT_ROUTE: AtomicU64 = AtomicU64::new(0);
 static WAITER: OnceLock<std::io::Result<()>> = OnceLock::new();
+static HANDLER: OnceLock<Result<(), ()>> = OnceLock::new();
 
-/// What the waiting thread does with `signal`.
+/// Blocks the answered signals in the calling thread, and so in every
+/// thread it starts afterwards: called by a program's main thread before
+/// any other exists, it hands them all to the broker's waiting thread.
+///
+/// # Errors
+/// The mask cannot be set.
+pub fn block() -> Result<(), &'static str> {
+    answered().thread_block().map_err(|_| "signal_mask")
+}
+
+/// What the waiting thread or the handler does with `signal`.
 fn deliver(signal: Signal) {
-    let route = ROUTE.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(route) = route.as_ref() else {
-        return;
-    };
-    if signal == Signal::SIGHUP {
-        route.reload.raise();
-    } else {
-        route.stop.stop(&route.cancel);
+    let routes = ROUTES.lock().unwrap_or_else(PoisonError::into_inner);
+    for (_, route) in routes.iter() {
+        if signal == Signal::SIGHUP {
+            route.reload.raise();
+        } else {
+            route.stop.stop(&route.cancel);
+        }
     }
 }
 
-/// Blocks the answered signals in the calling thread (and so in every
-/// thread it starts afterwards), routes them to this run's `cancel`/`stop`
-/// and `reload`, and starts the process's waiting thread once.
+/// A run's registration for the signals: dropped when the run ends, so a
+/// run that ended (refused at start-up, or stopped) is never signalled in
+/// place of one that is serving.
+#[must_use]
+pub struct Routed(u64);
+
+impl Drop for Routed {
+    fn drop(&mut self) {
+        ROUTES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(number, _)| *number != self.0);
+    }
+}
+
+/// Routes the answered signals to this run's `cancel`/`stop` and
+/// `reload` while the returned registration lives. Where the calling
+/// thread blocks them (`block`), the process's waiting thread takes them;
+/// otherwise a process-wide handler stops the run on any of them. The
+/// calling thread's mask is never changed.
 ///
 /// # Errors
-/// The mask cannot be set, or the waiting thread cannot be started.
+/// The mask cannot be read, or the waiting thread or the handler cannot be
+/// installed.
 pub fn install(
     cancel: &Arc<AtomicBool>,
     stop: &StopWaiter,
     reload: &ReloadRequest,
-) -> Result<(), &'static str> {
-    answered().thread_block().map_err(|_| "signal_mask")?;
-    *ROUTE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Route {
-        cancel: cancel.clone(),
-        stop: stop.clone(),
-        reload: reload.clone(),
-    });
-    let started = WAITER.get_or_init(|| {
-        std::thread::Builder::new()
-            .name("mqttiumd-signals".into())
-            .spawn(|| {
-                let set = answered();
-                loop {
-                    // EINTR, or a signal outside the set: wait again.
-                    if let Ok(signal) = set.wait() {
-                        deliver(signal);
+) -> Result<Routed, &'static str> {
+    let mask = SigSet::thread_get_mask().map_err(|_| "signal_mask")?;
+    let waited = answered().iter().all(|signal| mask.contains(signal));
+    if waited {
+        let started = WAITER.get_or_init(|| {
+            std::thread::Builder::new()
+                .name("mqttiumd-signals".into())
+                .spawn(|| {
+                    let set = answered();
+                    loop {
+                        // EINTR, or a signal outside the set: wait again.
+                        if let Ok(signal) = set.wait() {
+                            deliver(signal);
+                        }
                     }
-                }
-            })
-            .map(drop)
-    });
-    started.as_ref().map_err(|_| "signal_handler")?;
-    Ok(())
+                })
+                .map(drop)
+        });
+        started.as_ref().map_err(|_| "signal_handler")?;
+    } else {
+        let handled =
+            HANDLER.get_or_init(|| ctrlc::set_handler(|| deliver(Signal::SIGTERM)).map_err(drop));
+        handled.map_err(|()| "signal_handler")?;
+    }
+    let number = NEXT_ROUTE.fetch_add(1, Ordering::Relaxed);
+    ROUTES.lock().unwrap_or_else(PoisonError::into_inner).push((
+        number,
+        Route {
+            cancel: cancel.clone(),
+            stop: stop.clone(),
+            reload: reload.clone(),
+        },
+    ));
+    Ok(Routed(number))
 }
 
 #[cfg(test)]
@@ -134,7 +186,8 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = StopWaiter::default();
         let reload = ReloadRequest::default();
-        install(&cancel, &stop, &reload).unwrap();
+        block().unwrap();
+        let _routed = install(&cancel, &stop, &reload).unwrap();
         deliver(Signal::SIGHUP);
         deliver(Signal::SIGHUP);
         assert!(!cancel.load(Ordering::SeqCst), "SIGHUP never stops");

@@ -534,6 +534,13 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // This process is the broker's: the signals it answers go to its
+    // waiting thread (SIGHUP reloads), blocked here before any other
+    // thread exists.
+    if let Err(reason) = mqttiumd::signals::block() {
+        eprintln!("mqttiumd refused: {reason}");
+        std::process::exit(2);
+    }
     // `pid_file` is written once the configuration is read, by the user
     // the broker runs as (after the privilege drop, where there is one);
     // a file that cannot be written refuses to start, naming it.

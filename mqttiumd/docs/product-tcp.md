@@ -699,7 +699,10 @@ are recycled after known durable Finish application; session capacity, active
 claims, checked causal identities and storage budgets remain finite.
 
 SIGINT and SIGTERM close sockets and drain accepted writer work before releasing
-the writer; SIGHUP reloads the configuration (see the migration guide). Accepted commands are not called certainly rejected. Shutdown has
+the writer; SIGHUP reloads the configuration (see the migration guide). A
+program that embeds the library entry point keeps its threads' signal masks:
+unless it blocks SIGINT, SIGTERM and SIGHUP in all its threads before the run,
+as the executable does, any of the three stops the run cleanly. Accepted commands are not called certainly rejected. Shutdown has
 a finite deadline; a stuck storage operation reports incomplete shutdown with
 unknown outcome. SIGKILL has no graceful drain and depends on SQLite recovery.
 Normal shutdown gives zero-policy session ends two seconds to complete while

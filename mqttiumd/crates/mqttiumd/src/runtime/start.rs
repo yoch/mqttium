@@ -101,13 +101,13 @@ fn prepare_process(config: &Config) -> Result<(), Failure> {
 }
 
 /// Routes the signals the broker answers to this run: SIGINT and SIGTERM
-/// stop it, SIGHUP reloads its configuration. Called before the run starts
-/// any thread, which inherit the blocked mask (`crate::signals`).
+/// stop it, SIGHUP reloads its configuration where the caller blocked the
+/// three signals (`crate::signals`).
 fn install_signals(
     cancel: &Arc<AtomicBool>,
     stop: &crate::wake::StopWaiter,
     reload: &crate::signals::ReloadRequest,
-) -> Result<(), Failure> {
+) -> Result<crate::signals::Routed, Failure> {
     crate::signals::install(cancel, stop, reload).map_err(Failure::plain)
 }
 
@@ -357,7 +357,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
     // The privilege drop comes first: before any thread (the signal waiter
     // below) and before anything is opened.
     prepare_process(&config)?;
-    // Before any thread of the run exists: they inherit the signal mask.
+    // Before any thread of the run exists.
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = crate::wake::StopWaiter::default();
     let reload = super::reload::Reload {
@@ -365,7 +365,8 @@ pub fn run(config: Config) -> Result<(), Failure> {
         retain_source_ignored: !config.settings.check_retain_source,
         ..Default::default()
     };
-    install_signals(&cancel, &stop, &reload.request)?;
+    // Signalled until the run returns.
+    let _routed = install_signals(&cancel, &stop, &reload.request)?;
     let disk_db_active = matches!(
         config.storage_mode,
         crate::writer::StorageMode::Durable
