@@ -259,4 +259,18 @@ impl DurableStore for VolatileHandle {
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError> {
         self.store.snapshot_with_budget(budget)
     }
+
+    fn purge_unreadable(
+        &mut self,
+        policy: &dyn mqttiumd_contract::access::AccessCheck,
+        scope: &mqttiumd_store_api::PurgeScope,
+        after: Option<mqttiumd_contract::ids::DeliveryId>,
+        limit: usize,
+    ) -> Result<mqttiumd_store_api::PolicyPurgePage, ReadError> {
+        self.store.purge_unreadable(policy, scope, after, limit)
+    }
+
+    fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
+        self.store.queued_counts()
+    }
 }
