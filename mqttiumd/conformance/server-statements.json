@@ -1012,23 +1012,33 @@
         "id": "MQTT-3.1.3-6",
         "feature": "client-id",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/listeners_wire.rs",
+            "test": "an_empty_client_id_is_assigned_or_refused"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/assigned_client_id.rs",
+            "test": "an_assigned_client_id_never_takes_a_held_or_pending_identifier"
+          }
         ],
-        "note": "A zero-length ClientID is not allowed: CONNACK 0x85, then the connection is closed. Nothing is assigned."
+        "note": "From a configuration file (`allow_zero_length_clientid` true by default, as Mosquitto), a zero-length ClientID is assigned `auto_id_prefix` (`auto-`) and 128 random bits, with Clean Start 1 and 0 (`tests/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`); an identifier held by a live or detached session or by a pending session request is drawn again, at most four times, then the CONNECT is refused with 0x88 (`src/runtime_tests/assigned_client_id.rs`). The command line without a file, and the pinned-certificate listener, refuse it with 0x85 (MQTT-3.1.3-8). Previous note: A zero-length ClientID is not allowed: CONNACK 0x85, then the connection is closed. Nothing is assigned.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-3.1.3-7",
         "feature": "client-id",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/listeners_wire.rs",
+            "test": "an_empty_client_id_is_assigned_or_refused"
+          }
         ],
-        "note": "A zero-length ClientID is not allowed: CONNACK 0x85, then the connection is closed. No Assigned Client Identifier is ever sent."
+        "note": "The assigned ClientID is returned in the CONNACK as the Assigned Client Identifier (0x12), and the session is opened under it (`tests/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`). Previous note: A zero-length ClientID is not allowed: CONNACK 0x85, then the connection is closed. No Assigned Client Identifier is ever sent.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-3.1.3-8",
@@ -1520,12 +1530,15 @@
         "id": "MQTT-3.2.2-16",
         "feature": "client-id",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/listeners_wire.rs",
+            "test": "an_empty_client_id_is_assigned_or_refused"
+          }
         ],
-        "note": "A zero-length ClientID is refused with CONNACK 0x85 and the connection is closed; no identifier is assigned."
+        "note": "A CONNECT with a zero-length ClientID that is served gets a CONNACK carrying the Assigned Client Identifier (0x12), `auto_id_prefix` followed by 8-4-4-4-12 uppercase hexadecimal digits; a client whose Maximum Packet Size cannot hold that CONNACK is refused with 0x95 before anything is opened (`tests/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`). Previous note: A zero-length ClientID is refused with CONNACK 0x85 and the connection is closed; no identifier is assigned.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-3.2.2-17",
@@ -5633,12 +5646,15 @@
         "id": "MQTT-3.1.3-6",
         "feature": "client-id",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/listeners_wire.rs",
+            "test": "an_empty_client_id_is_assigned_or_refused"
+          }
         ],
-        "note": "A zero-length ClientID is not allowed, whatever CleanSession says: return code 0x02, then the connection is closed. Nothing is assigned."
+        "note": "From a configuration file, a zero-length ClientID with CleanSession 1 is served under an assigned identifier (return code 0); with CleanSession 0 it gets return code 2 (MQTT-3.1.3-8), and `allow_zero_length_clientid false` refuses both with return code 2 (`tests/listeners_wire.rs::an_empty_client_id_is_assigned_or_refused`). The command line without a file refuses it with return code 2. Previous note: A zero-length ClientID is not allowed, whatever CleanSession says: return code 0x02, then the connection is closed. Nothing is assigned.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-3.1.3-7",
@@ -5665,7 +5681,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected`): a level-4 CONNECT with CleanSession 0 and a zero-byte ClientId is answered by exactly [0x00, 0x02] (`empty-id-code-2`), then the connection is closed (second CONNECT answered by EOF). Runtime mutant `empty-client-id-not-authorized`: return code 5. Previous note: A zero-length ClientID with CleanSession 0 is answered with return code 0x02, asserted on the encoder; the socket path that writes it and closes is asserted with an MQTT 5 refusal only."
       },
       {
@@ -5685,7 +5701,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_rejected_client_id_is_identifier_rejected`): a level-4 ClientId of 1025 bytes (the profile admits 1024) is answered by exactly [0x00, 0x02] (`rejected-id-code-2`), then the connection is closed. Runtime mutant `legacy-long-client-id-not-authorized`: return code 5. The empty ClientId is the 3.1.3-8 row's case. Previous note: A refused ClientID (empty, or above 1,024 bytes) maps to return code 0x02; the empty case is asserted on the encoder."
       },
       {
