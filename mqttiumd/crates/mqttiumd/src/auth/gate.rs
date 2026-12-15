@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 use mqttiumd_contract::ids::ConnectionGeneration;
 
 use super::passwd::{self, PasswordFile};
@@ -49,6 +50,26 @@ pub struct ListenerAuth {
 }
 
 impl ListenerAuth {
+    /// Whether this scope admits `principal` (`decide` read for a principal
+    /// rather than a CONNECT): a listener that does not offer credentials
+    /// admits only the anonymous principal; one that does admits it under
+    /// `allow_anonymous`, and a user name when its password file has a line
+    /// for it, or, without a password file, as a claimed name under
+    /// `allow_anonymous`.
+    #[must_use]
+    pub fn admits(&self, principal: Option<&[u8]>) -> bool {
+        let Some(name) = principal else {
+            return self.allow_anonymous;
+        };
+        if !self.offered {
+            return false;
+        }
+        match &self.passwords {
+            Some(file) => std::str::from_utf8(name).is_ok_and(|name| file.contains(name)),
+            None => self.allow_anonymous && claimed_name_is_principal(),
+        }
+    }
+
     /// The listener of a broker started from its command line: anonymous,
     /// no credentials offered.
     #[must_use]
@@ -236,6 +257,12 @@ impl AuthState {
         self.per_iteration
     }
 
+    /// The settings of every listener, by listener index.
+    #[must_use]
+    pub fn scopes(&self) -> &[ListenerAuth] {
+        &self.scopes
+    }
+
     /// The settings of `listener` (a listener without its own: the first).
     #[must_use]
     pub fn scope(&self, listener: usize) -> &ListenerAuth {
@@ -416,6 +443,46 @@ impl AuthState {
         self.pool
             .as_ref()
             .map_or((0, 0), |(pool, _)| (pool.hashed(), pool.dropped()))
+    }
+}
+
+/// The broker's access policy: the rules of its `acl_file` (`AllowAll`
+/// without one) and its listener scopes, which say who is admitted at all.
+/// One snapshot, installed at start-up and swapped whole by a reload.
+pub struct ScopedPolicy {
+    rules: SharedAccess,
+    scopes: Vec<ListenerAuth>,
+}
+
+impl ScopedPolicy {
+    /// No scope at all is the listener of a broker started from its
+    /// command line (`ListenerAuth::native`).
+    #[must_use]
+    pub fn new(rules: SharedAccess, scopes: Vec<ListenerAuth>) -> Self {
+        let scopes = if scopes.is_empty() {
+            vec![ListenerAuth::native()]
+        } else {
+            scopes
+        };
+        Self { rules, scopes }
+    }
+}
+
+impl AccessCheck for ScopedPolicy {
+    fn can_read(&self, principal: Option<&[u8]>, client: &[u8], topic: &[u8]) -> bool {
+        self.rules.can_read(principal, client, topic)
+    }
+
+    fn can_write(&self, principal: Option<&[u8]>, client: &[u8], topic: &[u8]) -> bool {
+        self.rules.can_write(principal, client, topic)
+    }
+
+    fn covers(&self, principal: Option<&[u8]>, client: &[u8], filter: &[u8]) -> bool {
+        self.rules.covers(principal, client, filter)
+    }
+
+    fn admits(&self, principal: Option<&[u8]>) -> bool {
+        self.scopes.iter().any(|scope| scope.admits(principal))
     }
 }
 

@@ -153,3 +153,41 @@ fn a_name_longer_than_an_owner_is_refused() {
     assert_eq!(decide(&open, &creds(Some(&at), None)), user(&at));
     assert_eq!(decide(&open, &creds(Some(&over), None)), Decision::Refuse);
 }
+
+/// The policy's `admits`: a user name is admitted where a password file
+/// has its line, or where names are claimed under anonymous access; the
+/// anonymous principal where anonymous access is allowed. Admitted on one
+/// listener is admitted. The access rules are not consulted.
+#[test]
+fn the_scoped_policy_admits_who_some_listener_admits() {
+    let scoped = |scopes: Vec<ListenerAuth>| {
+        ScopedPolicy::new(Arc::new(mqttiumd_contract::access::AllowAll), scopes)
+    };
+    let with_file = |anonymous| ListenerAuth {
+        offered: true,
+        allow_anonymous: anonymous,
+        passwords: Some(table()),
+    };
+    let claimed = |anonymous| ListenerAuth {
+        offered: true,
+        allow_anonymous: anonymous,
+        passwords: None,
+    };
+    let (alice, bob) = (Some(&b"alice"[..]), Some(&b"bob"[..]));
+    let policy = scoped(vec![with_file(false)]);
+    assert!(policy.admits(alice));
+    assert!(!policy.admits(bob), "a user with no line");
+    assert!(!policy.admits(None), "anonymous with anonymous access off");
+    let policy = scoped(vec![with_file(false), claimed(true)]);
+    assert!(policy.admits(bob), "a name claimed on the second listener");
+    assert!(policy.admits(None));
+    let policy = scoped(vec![claimed(false)]);
+    assert!(
+        !policy.admits(alice),
+        "names unverified, anonymous access off"
+    );
+    // No scope: the command line's listener, anonymous only.
+    let policy = scoped(Vec::new());
+    assert!(policy.admits(None));
+    assert!(!policy.admits(alice));
+}
