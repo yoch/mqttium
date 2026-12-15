@@ -5,7 +5,8 @@
 //! Access decisions these tests pin:
 //! - ownership is the store's authority: another user's Open of a ClientID
 //!   is refused (`OwnerMismatch`) before anything changes, Clean Start
-//!   included, whatever guard it presents;
+//!   included, whatever guard it presents; an expired session the sweep
+//!   has not ended yet keeps its owner;
 //! - the anonymous clients share one principal (`None`), distinct from
 //!   every user name, the empty one included;
 //! - `PolicyRevoked` ends a live or detached session whatever its expiry
@@ -291,6 +292,86 @@ pub fn open_by_other_user_refused_before_any_change<S: DurableStore>(
         panic!("the owner could not resume: {resumed:?}");
     };
     assert_eq!((session, session_present), (alice.session, true));
+}
+
+/// An expired session the sweep has not ended yet keeps its owner: Bob's
+/// Open of its ClientID, at an observation past its deadline, Clean Start
+/// 0 and 1, with or without its guard, is refused and changes nothing.
+pub fn expired_unswept_session_keeps_its_owner<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    let mut w = World::with_limits(make, limits());
+    w.store
+        .checkpoint_session_clock(
+            None,
+            mqttiumd_store_api::SessionClockReading {
+                domain: [7; 32],
+                tick: 0,
+            },
+        )
+        .expect("the first clock checkpoint");
+    let open_at = |w: &mut World<S>,
+                   sequence: u64,
+                   owner: &[u8],
+                   expected: Option<SessionGuard>,
+                   clean_start: bool,
+                   now: u64| {
+        w.store
+            .apply(&lifecycle(
+                operation_id(w.epoch, sequence),
+                SessionAction::OpenWillAt {
+                    client_id: bytes(b"shared"),
+                    expected,
+                    clean_start,
+                    expiry: SessionExpiry::After(1),
+                    now,
+                    will: None,
+                    owner: Some(bytes(owner)),
+                },
+            ))
+            .reply()
+    };
+    let alice = opened(open_at(&mut w, 100, b"alice", None, false, 0), w.epoch, 100);
+    let detached = w.store.apply(&lifecycle(
+        operation_id(w.epoch, 101),
+        SessionAction::Detach {
+            guard: alice,
+            expiry: SessionExpiry::After(1),
+            observed_at: 0,
+        },
+    ));
+    let StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+        SessionChange::Detached { detached, .. },
+    ))) = detached.reply()
+    else {
+        panic!("the detach did not commit: {:?}", detached.reply());
+    };
+    let deadline = detached.deadline.expect("a finite deadline");
+    let before = w.store.snapshot().expect("snapshot");
+    let mut sequence = 110;
+    for clean_start in [false, true] {
+        for expected in [Some(alice), None] {
+            let reply = open_at(
+                &mut w,
+                sequence,
+                b"bob",
+                expected,
+                clean_start,
+                deadline + 1,
+            );
+            assert_eq!(
+                reply,
+                refused(RejectReason::OwnerMismatch),
+                "clean_start={clean_start} expected={expected:?}"
+            );
+            sequence += 1;
+            assert_eq!(
+                owned_state(&w.store.snapshot().expect("snapshot")),
+                owned_state(&before),
+                "an Open of another user changed the expired session"
+            );
+        }
+    }
 }
 
 /// Anonymous clients share one principal: one resumes another's session.
@@ -776,6 +857,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     let mut world = World::with_limits(make, limits());
     wills_at_every_qos(&mut world);
     open_by_other_user_refused_before_any_change(make);
+    expired_unswept_session_keeps_its_owner(make);
     anonymous_is_one_principal(make);
     policy_revoked_erases_detached_without_will(make);
     reconcile_purge_skips_started_and_is_idempotent(make);
