@@ -573,10 +573,10 @@ impl Task {
         mut received: usize,
     ) -> Result<Turn, &'static str> {
         let mut progress = false;
+        // The deadline is judged once the bytes available have been read
+        // (`sent == 0 && read == 0` below): a handshake whose bytes arrived
+        // in time and are read late, after a stall of the broker, goes on.
         while self.state.is_handshaking() || self.state.wants_write() {
-            if start.elapsed() >= HANDSHAKE_TIMEOUT {
-                return Err("tls_handshake_deadline");
-            }
             if received >= HANDSHAKE_BYTES {
                 return Err("tls_handshake_bytes");
             }
@@ -608,6 +608,9 @@ impl Task {
             received += read;
             self.machine.phase = Phase::Handshake { start, received };
             if sent == 0 && read == 0 {
+                if start.elapsed() >= HANDSHAKE_TIMEOUT {
+                    return Err("tls_handshake_deadline");
+                }
                 return Ok(Turn {
                     progress,
                     deadline: Some(start + HANDSHAKE_TIMEOUT),
@@ -622,9 +625,6 @@ impl Task {
             return Err("tls_handshake_profile");
         }
         let elapsed = start.elapsed();
-        if elapsed >= HANDSHAKE_TIMEOUT {
-            return Err("tls_handshake_deadline");
-        }
         let principal = self
             .state
             .peer_certificates()
@@ -973,6 +973,17 @@ impl Task {
             return self
                 .core
                 .ended_input_turn(&mut self.stalled, probe, "tls_read_io");
+        }
+        // A partial packet at its deadline is judged only after a read
+        // (`net::Task::input_turn`).
+        if !self.machine.read_owed
+            && self
+                .machine
+                .parser
+                .deadline()
+                .is_some_and(|at| at <= Instant::now())
+        {
+            self.machine.read_owed = true;
         }
         let mut progressed = false;
         if let Some(st) = self.stalled.as_mut()
