@@ -30,6 +30,8 @@ pub struct Settings {
     /// A Mosquitto database found where the configuration places it: never
     /// opened; the start-up report and the journal say it was not read.
     pub mosquitto_db: Option<PathBuf>,
+    /// The start-up report's warnings, which the journal records too.
+    pub startup_warnings: Vec<String>,
     /// `max_packet_size`: the Maximum Packet Size announced in CONNACK, at
     /// most the broker's own ceiling; `None`: the ceiling.
     pub max_packet_size: Option<u32>,
@@ -47,6 +49,7 @@ impl Default for Settings {
             connection_messages: true,
             pid_file: None,
             mosquitto_db: None,
+            startup_warnings: Vec::new(),
             max_packet_size: None,
             check_retain_source: true,
         }
@@ -62,6 +65,7 @@ impl Settings {
             max_queued_messages: self.max_queued_messages,
             message_size_limit: self.message_size_limit,
             connection_messages: self.connection_messages,
+            max_packet_size: self.max_packet_size,
         }
     }
 }
@@ -74,6 +78,9 @@ pub struct Applied {
     pub max_queued_messages: u32,
     pub message_size_limit: Option<u32>,
     pub connection_messages: bool,
+    /// `max_packet_size`: the Maximum Packet Size announced to MQTT 5
+    /// clients and applied to what they send; `None`: the broker's own.
+    pub max_packet_size: Option<u32>,
 }
 
 impl Applied {
@@ -83,7 +90,26 @@ impl Applied {
         max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
         message_size_limit: None,
         connection_messages: true,
+        max_packet_size: None,
     };
+
+    /// Whether a packet of `size` bytes on the wire is refused: above the
+    /// announced Maximum Packet Size for an MQTT 5 client (MQTT-3.2.2-15),
+    /// and for any client once `max_packet_size` is set (as Mosquitto).
+    #[must_use]
+    pub const fn packet_too_large(&self, v5: bool, size: usize) -> bool {
+        (v5 || self.max_packet_size.is_some()) && size > self.announced_packet_bytes() as usize
+    }
+
+    /// The Maximum Packet Size announced in an MQTT 5 CONNACK: every later
+    /// packet of the client larger than it is refused (MQTT-3.2.2-15).
+    #[must_use]
+    pub const fn announced_packet_bytes(&self) -> u32 {
+        match self.max_packet_size {
+            Some(n) => n,
+            None => crate::codec::ANNOUNCED_PACKET_BYTES,
+        }
+    }
 
     /// The outgoing window of a connection whose CONNECT gave
     /// `receive_maximum` (MQTT 5) or none (`None`, MQTT 3.1.1).

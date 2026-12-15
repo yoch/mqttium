@@ -281,7 +281,8 @@ pub fn severity(kind: &str) -> u8 {
             || kind.ends_with("_dropped")
             || kind.ends_with("_degraded")
             || kind.ends_with("_undecided")
-            || kind.ends_with("_exhausted") =>
+            || kind.ends_with("_exhausted")
+            || kind.ends_with("_warning") =>
         {
             SEVERITY_WARNING
         }

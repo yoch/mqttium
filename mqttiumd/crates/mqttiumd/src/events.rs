@@ -124,6 +124,7 @@ const OPS_KINDS: &[&str] = &[
     "sqlite_configuration",
     "starting",
     "startup_or_runtime_refused",
+    "startup_warning",
     "stopped",
     "store_result_undecided",
     "tls_authenticated",
