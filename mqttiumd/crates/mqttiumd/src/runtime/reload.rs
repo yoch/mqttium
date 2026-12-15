@@ -126,7 +126,8 @@ impl Event {
         revoking_at_start: usize,
         closed_connections: usize,
     ) -> Self {
-        let purge = startup || rules.as_deref().map(AclPolicy::rules) != old_rules.as_deref().map(AclPolicy::rules);
+        let purge = startup
+            || rules.as_deref().map(AclPolicy::rules) != old_rules.as_deref().map(AclPolicy::rules);
         Self {
             generation,
             startup,

@@ -5023,20 +5023,21 @@ impl Runtime<'_> {
                 } if *connection == generation
             )
         };
-        self.peers.get(&generation).is_some_and(|peer| {
-            peer.io.terminal_reason().is_none() && !peer.io.input_ended()
-        }) && (self.inputs.all().any(pingreq)
-            || self.deferred_inputs.iter().any(pingreq)
-            || self.owner.outbox().pending().any(|pending| {
-                matches!(
-                    pending.effect(),
-                    Effect::EmitFrame {
-                        connection,
-                        frame: OutboundFrame::Pingresp,
-                        ..
-                    } if connection.generation == generation
-                )
-            }))
+        self.peers
+            .get(&generation)
+            .is_some_and(|peer| peer.io.terminal_reason().is_none() && !peer.io.input_ended())
+            && (self.inputs.all().any(pingreq)
+                || self.deferred_inputs.iter().any(pingreq)
+                || self.owner.outbox().pending().any(|pending| {
+                    matches!(
+                        pending.effect(),
+                        Effect::EmitFrame {
+                            connection,
+                            frame: OutboundFrame::Pingresp,
+                            ..
+                        } if connection.generation == generation
+                    )
+                }))
     }
 
     fn note_deferred_push(&mut self, input: &Input) {
