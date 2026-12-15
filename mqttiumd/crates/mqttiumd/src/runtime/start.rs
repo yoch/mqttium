@@ -88,14 +88,23 @@ fn paths_collide_with_db(events: &std::path::Path, db: &std::path::Path) -> bool
 /// Prepares the process right after the configuration is read and before
 /// anything is opened: started as root, the broker drops to `user` (by
 /// default `mosquitto`) in the fixed order of `privileges`; otherwise
-/// `user` has no effect.
-fn prepare_process(config: &Config) -> Result<(), Failure> {
-    match crate::privileges::drop_privileges(&mut crate::privileges::System, config.user.as_deref())
-    {
-        Ok(_) => Ok(()),
-        Err(reason) => {
+/// `user` has no effect. The `pid_file` is written next, as the user the
+/// drop left; the value returned removes it when the run ends.
+fn prepare_process(config: &Config) -> Result<Option<crate::privileges::PidFile>, Failure> {
+    use crate::privileges::{Refused, System, start_process};
+    match start_process(
+        &mut System,
+        config.user.as_deref(),
+        config.settings.pid_file.as_deref(),
+    ) {
+        Ok((_, pid_file)) => Ok(pid_file),
+        Err(Refused::Drop(reason)) => {
             eprintln!("mqttiumd: {reason}");
             Err(Failure::plain("privilege_drop_refused"))
+        }
+        Err(Refused::PidFile(reason)) => {
+            eprintln!("mqttiumd: {reason}");
+            Err(Failure::plain("pid_file_refused"))
         }
     }
 }
@@ -404,8 +413,9 @@ fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Resul
 
 pub fn run(config: Config) -> Result<(), Failure> {
     // The privilege drop comes first: before any thread (the signal waiter
-    // below) and before anything is opened.
-    prepare_process(&config)?;
+    // below) and before anything is opened. The `pid_file` follows it and
+    // lives as long as the run.
+    let _pid_file = prepare_process(&config)?;
     // Before any thread of the run exists.
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = crate::wake::StopWaiter::default();

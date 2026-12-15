@@ -567,40 +567,12 @@ fn main() {
         eprintln!("mqttiumd refused: {reason}");
         std::process::exit(2);
     }
-    // `pid_file` is written once the configuration is read, by the user
-    // the broker runs as (after the privilege drop, where there is one);
-    // a file that cannot be written refuses to start, naming it.
-    let pid_file = match config.settings.pid_file.as_deref().map(PidFile::write) {
-        None => None,
-        Some(Ok(file)) => Some(file),
-        Some(Err(reason)) => {
-            eprintln!("mqttiumd refused: {reason}");
-            std::process::exit(2);
-        }
-    };
+    // `run` writes `pid_file` after the privilege drop, as the user the
+    // broker runs as, and removes it when it returns.
     let result = run(config);
-    drop(pid_file);
     if let Err(failure) = result {
         eprintln!("mqttiumd refused: {}", failure.fields());
         std::process::exit(2);
-    }
-}
-
-/// The `pid_file` of a run: this process's identifier and a newline, as
-/// Mosquitto writes it; removed when the run ends.
-struct PidFile(PathBuf);
-
-impl PidFile {
-    fn write(path: &std::path::Path) -> Result<Self, String> {
-        std::fs::write(path, format!("{}\n", std::process::id()))
-            .map_err(|error| format!("pid_file {} cannot be written: {error}", path.display()))?;
-        Ok(Self(path.to_path_buf()))
-    }
-}
-
-impl Drop for PidFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
     }
 }
 
