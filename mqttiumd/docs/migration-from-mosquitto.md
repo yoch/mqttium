@@ -97,7 +97,7 @@ behind it. Each refusal is quoted under [refusals to start](#refusals-to-start).
 | `log_type` values `subscribe`, `unsubscribe`, `websockets`, `none`; `log_dest topic` or `dlt` | Accepted | Refuse to start |
 | `PUID` and `PGID` environment variables | Read by Mosquitto 2.1 | Not read |
 | Unix socket listeners | `listener 0 /path` | Refuse to start |
-| Plugins and Dynamic Security | Any plugin; `psk_file`, `psk_hint`, `auth_plugin` | Only the password-file and access-file plugins are read; any other refuses to start |
+| Plugins and Dynamic Security | Any plugin; `psk_file`, `psk_hint`, `auth_plugin` | Only the password-file and access-file plugins are read; any other plugin, and TLS with pre-shared keys, refuses to start, naming `password_file` and `acl_file` as what is read instead |
 | `max_qos` other than 2; `retain_available false` | Accepted | Refuse to start |
 | Command-line options | `-d`, `-p`, `-v` | Not read; only `-c` comes from Mosquitto's command line |
 | Every other directive | Accepted | Refuses to start (`unknown or unsupported directive`): `accept_protocol_versions`, `allow_duplicate_messages`, `auth_plugin_deny_special_chars`, `autosave_on_changes`, `bind_interface`, `capath`, `ciphers`, `ciphers_tls1.3`, `clientid_prefixes`, `crlfile`, `dhparamfile`, `disable_client_cert_date_checks`, `enable_control_api`, `enable_proxy_protocol`, `global_max_clients`, `global_max_connections`, `http_api`, `http_dir`, `listener_allow_anonymous`, `max_inflight_bytes`, `max_topic_alias`, `max_topic_alias_broker`, `memory_limit`, `mount_point`, `packet_buffer_size`, `proxy_protocol_v2_require_tls`, `queue_qos0_messages`, `retain_expiry_interval`, `set_tcp_nodelay`, `socket_domain`, `tls_engine`, `tls_engine_kpass_sha1`, `tls_keyform`, `upgrade_outgoing_qos`, `use_username_as_clientid`, `websockets_log_level`, `websockets_origin` |
@@ -117,7 +117,8 @@ joined by `; `, followed by the file-level errors. The reasons:
 | A directive this version does not know | ``CFG-001: unknown or unsupported directive `NAME` `` |
 | `protocol websockets` | ``protocol `websockets` is unsupported (only `mqtt` is supported)`` |
 | `connection`, `address`, `topic`, `bridge_protocol_version`, `bridge_cafile` | ``CFG-002: MQTT bridging directive `NAME` is not supported`` |
-| `plugin` (another plugin), `auth_plugin`, `psk_file`, `psk_hint` | ``CFG-002/SEC-005: `NAME` is not supported natively; migrate credentials/ACLs to TLS 1.3 mTLS + `mqttiumd_identities` `` |
+| `plugin` or `global_plugin` (another plugin), `auth_plugin` | ``CFG-002: `NAME VALUE`: only Mosquitto's password-file and access-file plugins are read (`mosquitto_password_file.so`, `mosquitto_acl_file.so`); use them, or `password_file` and `acl_file` `` |
+| `psk_file`, `psk_hint` | ``CFG-002: `NAME`: TLS with pre-shared keys is not supported; use TLS with a certificate (`certfile`, `keyfile`) and `password_file` `` |
 | `max_queued_bytes N` | `max_queued_bytes N: this version does not bound the payload bytes a session queues (only their number, max_queued_messages); set 0 or remove the line` |
 | `message_size_limit` above the ceiling | ``message_size_limit `N` is above the broker's payload ceiling (1048576 bytes, a fixed limit of this version)`` |
 | `max_packet_size` above the ceiling, or below 20 | `max_packet_size N is above the broker's packet ceiling (1048584 bytes, a fixed limit of this version)`; `max_packet_size must be >= 20 (as Mosquitto 2.1 requires)` |

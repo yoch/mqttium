@@ -1031,14 +1031,27 @@ fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 );
             }
         }
-        "psk_file" | "psk_hint" | "plugin" | "auth_plugin" => {
+        "psk_file" | "psk_hint" => {
             acc.record(
                 path,
                 line_no,
                 directive,
                 DirectiveStatus::Blocking,
                 format!(
-                    "CFG-002/SEC-005: `{directive}` is not supported natively; migrate credentials/ACLs to TLS 1.3 mTLS + `mqttiumd_identities`"
+                    "CFG-002: `{directive}`: TLS with pre-shared keys is not supported; use TLS with a certificate (`certfile`, `keyfile`) and `password_file`"
+                ),
+            );
+        }
+        // The password-file and access-file plugins are read by the plugin
+        // family first; any other plugin is refused here.
+        "plugin" | "global_plugin" | "auth_plugin" => {
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!(
+                    "CFG-002: `{directive} {rest}`: only Mosquitto's password-file and access-file plugins are read (`mosquitto_password_file.so`, `mosquitto_acl_file.so`); use them, or `password_file` and `acl_file`"
                 ),
             );
         }
@@ -3476,6 +3489,25 @@ log_dest file ./events.jsonl
         );
         assert!(said.contains("anonymous clients"), "{said}");
         assert!(!said.contains("loopback"), "{said}");
+    }
+
+    /// A refused plugin or pre-shared key names what the broker reads
+    /// instead: the password and access files.
+    #[test]
+    fn a_refused_plugin_or_psk_names_what_is_read_instead() {
+        for (directive, line) in [
+            ("plugin", "plugin /usr/lib/mosquitto_dynamic_security.so"),
+            ("global_plugin", "global_plugin /usr/lib/other.so"),
+            ("auth_plugin", "auth_plugin /usr/lib/auth.so"),
+            ("psk_file", "psk_file /etc/mosquitto/psk"),
+            ("psk_hint", "psk_hint hint"),
+        ] {
+            let body = format!("listener 1883\n{line}\n");
+            refused(directive, &body);
+            let said = reason(directive, &body, directive);
+            assert!(said.contains("password_file"), "{directive}: {said}");
+            assert!(!said.contains("mqttiumd_identities"), "{directive}: {said}");
+        }
     }
 
     /// `user` and the ClientID settings are read.
