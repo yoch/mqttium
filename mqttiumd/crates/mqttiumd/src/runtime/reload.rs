@@ -60,6 +60,12 @@ pub(super) struct Reload {
     /// A SIGHUP arrived during the event: the file is read again at its
     /// end (any number of them coalesce into one).
     pub(super) pending: bool,
+    /// Tests: the next pages the store is made to defer.
+    #[cfg(test)]
+    pub(super) test_deferrals: u32,
+    /// Tests: the size of a page of the purge.
+    #[cfg(test)]
+    pub(super) test_page_rows: Option<usize>,
 }
 
 /// A reload under way, from its parse to the end of its work; or the
@@ -471,9 +477,17 @@ impl Runtime<'_> {
             policy: event.store_policy.clone(),
             scope,
             after: cursor,
+            #[cfg(test)]
+            defer: self.reload.test_deferrals > 0,
+            #[cfg(test)]
+            page_rows: self.reload.test_page_rows,
         }));
         match self.writer.try_send(request) {
             Ok(()) => {
+                #[cfg(test)]
+                {
+                    self.reload.test_deferrals = self.reload.test_deferrals.saturating_sub(1);
+                }
                 let event = self.reload.event.as_deref_mut().expect("an event");
                 event.page_out = true;
                 event.retry_at = None;

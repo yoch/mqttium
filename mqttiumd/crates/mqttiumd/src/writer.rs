@@ -855,6 +855,13 @@ pub struct PolicyReconcile {
     pub scope: PurgeScope,
     /// The cursor of the purge.
     pub after: Option<mqttiumd_contract::ids::DeliveryId>,
+    /// Tests: this page answers `ReadError::Unavailable` without touching
+    /// the store (a deferred page).
+    #[cfg(test)]
+    pub defer: bool,
+    /// Tests: the page's size in place of `POLICY_PURGE_PAGE_ROWS`.
+    #[cfg(test)]
+    pub page_rows: Option<usize>,
 }
 
 /// The writer's one entry point that replaces its access policy.
@@ -3228,6 +3235,18 @@ fn business_response(
             effect_response(store, effect, work, events, hooks, cancel, state)
         }
         Request::PolicyReconcile(reconcile) => {
+            #[cfg(test)]
+            if reconcile.defer {
+                return Response::PolicyReconcileDone {
+                    generation: reconcile.generation,
+                    closed_sessions: 0,
+                    result: Err(ReadError::Unavailable),
+                };
+            }
+            #[cfg(test)]
+            let page_rows = reconcile.page_rows.unwrap_or(POLICY_PURGE_PAGE_ROWS);
+            #[cfg(not(test))]
+            let page_rows = POLICY_PURGE_PAGE_ROWS;
             swap_access(store, &reconcile.policy);
             let result = match &reconcile.scope {
                 PurgeScope::Principals(principals) if principals.is_empty() => {
@@ -3237,7 +3256,7 @@ fn business_response(
                     reconcile.policy.as_ref(),
                     scope,
                     reconcile.after,
-                    POLICY_PURGE_PAGE_ROWS,
+                    page_rows,
                 ),
             };
             Response::PolicyReconcileDone {
