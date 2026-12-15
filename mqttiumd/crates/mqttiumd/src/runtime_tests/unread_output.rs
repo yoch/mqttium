@@ -108,15 +108,10 @@ fn broker_serves_beside_clients_that_do_not_read(readers: usize, pings: usize) -
                 && r.frames.is_empty()
         });
         let (detached, _) = session(runtime).expect("the detached session");
-        // They stop reading: nothing drains their output from now on.
-        let mut _lanes = Vec::new();
+        // They stop reading: their output queue keeps what it holds, and
+        // its room is known as in production.
         for (connection, _) in &slow {
-            let (lane, held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
-            let original = std::mem::replace(
-                &mut runtime.peers.get_mut(connection).unwrap().io.outgoing,
-                lane.into(),
-            );
-            _lanes.push((held, original));
+            runtime.peers[connection].io.hold_output(true);
         }
         for index in 0..300u16 {
             let [high, low] = index.to_be_bytes();
@@ -192,6 +187,9 @@ fn broker_serves_beside_clients_that_do_not_read(readers: usize, pings: usize) -
                     .is_some_and(|p| p.closing().is_none()),
                 "a client that does not read was closed"
             );
+        }
+        for (connection, _) in &slow {
+            runtime.peers[connection].io.hold_output(false);
         }
     });
     owed
