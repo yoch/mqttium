@@ -123,7 +123,16 @@ impl Connect<'_> {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let flags = if self.clean { 0x02 } else { 0 };
-        let mut body = vec![0, 4, b'M', b'Q', b'T', b'T', if self.v5 { 5 } else { 4 }, flags];
+        let mut body = vec![
+            0,
+            4,
+            b'M',
+            b'Q',
+            b'T',
+            b'T',
+            if self.v5 { 5 } else { 4 },
+            flags,
+        ];
         body.extend_from_slice(&self.keep_alive.to_be_bytes());
         if self.v5 {
             match self.expiry {
@@ -231,7 +240,11 @@ fn persistent_client_expiration_ends_sessions_after_the_configured_time() {
         ..Connect::new(b"pce-pub", true)
     }
     .send(broker.addr);
-    send(&mut publisher, 0x32, &[0, 3, b'q', b'/', b'x', 0, 1, 0, b'm']);
+    send(
+        &mut publisher,
+        0x32,
+        &[0, 3, b'q', b'/', b'x', 0, 1, 0, b'm'],
+    );
     assert_eq!(read_packet(&mut publisher).unwrap().0, 0x40, "PUBACK");
     for client in [&v311, &v5] {
         let (mut stream, connack) = client.send(broker.addr);

@@ -840,7 +840,9 @@ impl EffectSink for Sink<'_, '_> {
                                 peer.version.unwrap_or_default(),
                                 &codec::ConnackInfo {
                                     session_present,
-                                    assigned_client_id: assigned.as_ref().map(SharedBytes::as_slice),
+                                    assigned_client_id: assigned
+                                        .as_ref()
+                                        .map(SharedBytes::as_slice),
                                     session_expiry: values.session_expiry,
                                     server_keep_alive: values.server_keep_alive,
                                 },

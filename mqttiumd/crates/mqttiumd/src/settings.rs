@@ -717,7 +717,16 @@ mod tests {
         }
         // Refused by Mosquitto 2.1.4.
         for text in [
-            "0s", "-1d", "10", "1H", "h", "xs", "2 h", "4294967296s", "never", "2x",
+            "0s",
+            "-1d",
+            "10",
+            "1H",
+            "h",
+            "xs",
+            "2 h",
+            "4294967296s",
+            "never",
+            "2x",
         ] {
             assert_eq!(parse_expiration(text), None, "{text}");
         }
@@ -821,7 +830,9 @@ mod tests {
             report
                 .warnings
                 .iter()
-                .filter(|w| w.starts_with("persistent_client_expiration") || w.starts_with("max_keepalive"))
+                .filter(|w| {
+                    w.starts_with("persistent_client_expiration") || w.starts_with("max_keepalive")
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -831,12 +842,20 @@ mod tests {
         assert_eq!(settings.max_keepalive, 60);
         let (status, reason) = row(&report, "persistent_client_expiration");
         assert_eq!(status, DirectiveStatus::Translated);
-        assert!(reason.starts_with("a session outlives its connection at most 1209600s:"), "{reason}");
+        assert!(
+            reason.starts_with("a session outlives its connection at most 1209600s:"),
+            "{reason}"
+        );
         let (status, reason) = row(&report, "max_keepalive");
         assert_eq!(status, DirectiveStatus::Equivalent);
-        assert!(reason.starts_with("a Keep Alive above 60 s, or 0, becomes 60 s"), "{reason}");
-        let (report, settings) =
-            configured(&dir, "persistent_client_expiration 1.5h\nmax_keepalive 010\n");
+        assert!(
+            reason.starts_with("a Keep Alive above 60 s, or 0, becomes 60 s"),
+            "{reason}"
+        );
+        let (report, settings) = configured(
+            &dir,
+            "persistent_client_expiration 1.5h\nmax_keepalive 010\n",
+        );
         assert!(report.ok, "{:?}", report.errors);
         assert_eq!(
             ours(&report),
@@ -849,14 +868,30 @@ mod tests {
         assert_eq!(settings.persistent_client_expiration, Some(3_600));
         assert_eq!(settings.max_keepalive, 8);
         let (report, settings) = configured(&dir, "persistent_client_expiration 99999999y\n");
-        assert_eq!(settings.unwrap().persistent_client_expiration, Some(MAX_FINITE_EXPIRY));
+        assert_eq!(
+            settings.unwrap().persistent_client_expiration,
+            Some(MAX_FINITE_EXPIRY)
+        );
         let (_, reason) = row(&report, "persistent_client_expiration");
-        assert!(reason.contains("(3153599968464000s is beyond the longest finite Session Expiry Interval)"), "{reason}");
-        for line in ["persistent_client_expiration 0s", "persistent_client_expiration 10", "max_keepalive 65536"] {
+        assert!(
+            reason.contains(
+                "(3153599968464000s is beyond the longest finite Session Expiry Interval)"
+            ),
+            "{reason}"
+        );
+        for line in [
+            "persistent_client_expiration 0s",
+            "persistent_client_expiration 10",
+            "max_keepalive 65536",
+        ] {
             let (report, settings) = configured(&dir, &format!("{line}\n"));
             assert!(!report.ok && settings.is_none(), "{line}");
             let directive = line.split(' ').next().unwrap();
-            assert_eq!(row(&report, directive).0, DirectiveStatus::Blocking, "{line}");
+            assert_eq!(
+                row(&report, directive).0,
+                DirectiveStatus::Blocking,
+                "{line}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1505,8 +1505,7 @@ pub fn encode_connack(version: Version, info: &ConnackInfo<'_>) -> Result<FrameB
     let assigned_len = u16::try_from(assigned.len()).map_err(|_| oversized("ClientIdTooLarge"))?;
     // The fixed properties without their length byte, then 0x11, 0x13 and
     // 0x12.
-    let properties = fixed.len()
-        - 1
+    let properties = fixed.len() - 1
         + info.session_expiry.map_or(0, |_| 5)
         + info.server_keep_alive.map_or(0, |_| 3)
         + info.assigned_client_id.map_or(0, |id| 3 + id.len());

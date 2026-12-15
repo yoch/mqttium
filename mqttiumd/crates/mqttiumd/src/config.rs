@@ -1389,7 +1389,6 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     true
 }
 
-
 /// `persistent_client_expiration` and `max_keepalive`: read as Mosquitto
 /// reads them; a value Mosquitto reads other than it shows starts with a
 /// warning that says the value read.
@@ -1446,7 +1445,10 @@ fn directive_session(acc: &mut Accumulator, line: &Line<'_>) {
     let seconds = expiration.seconds;
     acc.settings.persistent_client_expiration = Some(seconds);
     let saturated = if i64::from(seconds) < expiration.read {
-        format!(" ({}s is beyond the longest finite Session Expiry Interval)", expiration.read)
+        format!(
+            " ({}s is beyond the longest finite Session Expiry Interval)",
+            expiration.read
+        )
     } else {
         String::new()
     };

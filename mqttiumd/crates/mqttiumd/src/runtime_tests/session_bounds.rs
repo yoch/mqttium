@@ -55,7 +55,10 @@ fn properties(body: &[u8]) -> Vec<(u8, u64)> {
 
 /// The value of property `id`, if the CONNACK carries it.
 fn property(found: &[(u8, u64)], id: u8) -> Option<u64> {
-    found.iter().find(|(p, _)| *p == id).map(|(_, value)| *value)
+    found
+        .iter()
+        .find(|(p, _)| *p == id)
+        .map(|(_, value)| *value)
 }
 
 /// Sends `connect` on a new connection: the connection, its client end
@@ -115,7 +118,10 @@ fn ended(runtime: &mut Runtime<'_>, sessions: Vec<SessionId>) {
         .iter()
         .any(|s| runtime.sessions.values().any(|cached| cached.id == *s))
     {
-        assert!(Instant::now() < deadline, "the expired sessions did not end");
+        assert!(
+            Instant::now() < deadline,
+            "the expired sessions did not end"
+        );
         runtime.turn_at(crate::mono::now()).unwrap();
         pump(runtime);
         thread::sleep(Duration::from_millis(1));
@@ -127,7 +133,12 @@ fn ended(runtime: &mut Runtime<'_>, sessions: Vec<SessionId>) {
 /// runtime starts with none.
 fn arm_recovered(runtime: &mut Runtime<'_>) {
     for s in runtime.sessions.values() {
-        if let Some(detached) = s.detached.as_deref().copied().filter(|d| d.deadline.is_some()) {
+        if let Some(detached) = s
+            .detached
+            .as_deref()
+            .copied()
+            .filter(|d| d.deadline.is_some())
+        {
             let guard = SessionGuard {
                 session: s.id,
                 opened_by: s.opened_by,
@@ -177,8 +188,18 @@ fn a_session_outlives_its_connection_at_most_the_configured_expiration() {
         bounded(runtime, Some(2), 0);
         let cases: [(&[u8], codec::Connect, Option<u64>, u64); 5] = [
             (b"v311", v311(b"v311"), None, 2),
-            (b"v5-100", v5(b"v5-100", SessionExpiry::After(100)), Some(2), 2),
-            (b"v5-never", v5(b"v5-never", SessionExpiry::Never), Some(2), 2),
+            (
+                b"v5-100",
+                v5(b"v5-100", SessionExpiry::After(100)),
+                Some(2),
+                2,
+            ),
+            (
+                b"v5-never",
+                v5(b"v5-never", SessionExpiry::Never),
+                Some(2),
+                2,
+            ),
             (b"v5-1", v5(b"v5-1", SessionExpiry::After(1)), None, 1),
             (b"v5-2", v5(b"v5-2", SessionExpiry::After(2)), None, 2),
         ];
@@ -209,12 +230,20 @@ fn a_session_outlives_its_connection_at_most_the_configured_expiration() {
         clock.set(reading(START + SECOND));
         runtime.turn_at(crate::mono::now()).unwrap();
         for (client, _, session, seconds) in &sessions {
-            assert_eq!(queued(runtime, *session), *seconds == 1, "{client:?} at 1 s");
+            assert_eq!(
+                queued(runtime, *session),
+                *seconds == 1,
+                "{client:?} at 1 s"
+            );
         }
         clock.set(reading(START + 2 * SECOND - 1));
         runtime.turn_at(crate::mono::now()).unwrap();
         for (client, _, session, seconds) in &sessions {
-            assert_eq!(queued(runtime, *session), *seconds == 1, "{client:?} at 2 s - 1 ns");
+            assert_eq!(
+                queued(runtime, *session),
+                *seconds == 1,
+                "{client:?} at 2 s - 1 ns"
+            );
         }
         clock.set(reading(START + 2 * SECOND));
         runtime.turn_at(crate::mono::now()).unwrap();
@@ -331,7 +360,11 @@ fn max_keepalive_announces_or_refuses_as_mosquitto() {
                 ..v311(client.as_bytes())
             };
             let (_, _socket, body) = connected(runtime, connect);
-            assert_eq!(body, [0, 0], "{client}: then accepted, with no session present");
+            assert_eq!(
+                body,
+                [0, 0],
+                "{client}: then accepted, with no session present"
+            );
         }
     });
 }
