@@ -133,6 +133,10 @@ pub struct ListenerRuntime {
     /// The security settings in force on this listener (its own with
     /// `per_listener_settings true`, the broker's otherwise).
     pub scope: crate::config::SecurityScope,
+    /// `max_connections` of this listener: a connection it accepts beyond
+    /// is refused at once, as Mosquitto refuses it. `None`: only the
+    /// broker's bound.
+    pub max_connections: Option<usize>,
 }
 
 impl ListenerRuntime {
@@ -146,6 +150,7 @@ impl ListenerRuntime {
             tls: security.map(|security| security.tls.clone()),
             min_tls_version: rustls::ProtocolVersion::TLSv1_3,
             scope: crate::config::SecurityScope::default(),
+            max_connections: None,
         }]
     }
 }

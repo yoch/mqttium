@@ -163,6 +163,12 @@ pub fn run(config: Config) -> Result<(), Failure> {
     let events = Events::start(&journal, config.event_level)
         .map_err(event_failure)?
         .with_connection_messages(limits.settings.connection_messages);
+    // The start-up report's warnings, in the journal as well.
+    for warning in &config.settings.startup_warnings {
+        events
+            .emit("startup_warning", json!({"details": {"warning": warning}}))
+            .map_err(event_failure)?;
+    }
     // A Mosquitto database where the configuration places it is never
     // opened: the journal says so.
     if let Some(found) = &config.settings.mosquitto_db {
