@@ -10752,9 +10752,11 @@ impl Runtime<'_> {
         self.close(generation, "packet_refused")
     }
 
-    /// Decides whether the connection's principal may connect with this
-    /// CONNECT: the pinned-certificate policy's ClientID and Will checks.
-    fn connect_authorize(
+    /// Decides the CONNECT's credentials and sets the connection's
+    /// principal: the first hook, so that nothing about the Client
+    /// Identifier (its validity, its assignment, whether its session
+    /// exists) is computed or told before the client is admitted.
+    fn connect_credentials(
         &mut self,
         generation: ConnectionGeneration,
         connect: &codec::Connect,
@@ -10800,6 +10802,16 @@ impl Runtime<'_> {
                 return Ok(false);
             }
         }
+        Ok(true)
+    }
+
+    /// Decides whether the connection's principal may connect with this
+    /// CONNECT: the pinned-certificate policy's ClientID and Will checks.
+    fn connect_authorize(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &codec::Connect,
+    ) -> Result<bool, Failure> {
         if let Some(security) = &self.security {
             let principal = self
                 .peers
@@ -10910,7 +10922,8 @@ impl Runtime<'_> {
         // The hooks run in this order; each returns false once it has
         // refused or closed the connection.
         let mut connect = connect;
-        if !self.connect_identify(generation, &mut connect)?
+        if !self.connect_credentials(generation, &connect)?
+            || !self.connect_identify(generation, &mut connect)?
             || !self.connect_authorize(generation, &connect)?
             || !self.connect_settings(generation, &mut connect)?
             || !self.connack_size(generation, &connect)?
