@@ -1688,23 +1688,19 @@
       "statement": "MQTT-3.1.3-8",
       "witness": {
         "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
-        "test": "a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected",
+        "file": "mqttiumd/crates/mqttiumd/tests/configured_connect_wire.rs",
+        "test": "a_legacy_empty_client_id_with_clean_session_0_is_refused_where_empty_ids_are_served",
         "package": "mqttiumd",
-        "target": "connect_wire",
-        "path": "a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected"
+        "target": "configured_connect_wire",
+        "path": "a_legacy_empty_client_id_with_clean_session_0_is_refused_where_empty_ids_are_served"
       },
       "assertion": "empty-id-code-2",
       "mutant": {
         "runtime": "empty-client-id-not-authorized"
       },
       "mutant_does": "A 3.1.1 CONNECT with an empty ClientId is refused with return code 5 instead of 2",
-      "review": {
-        "verdict": "sound",
-        "source": "audit:L15-DRIFT5",
-        "note": "Awaiting an independent reading again: the mutant changed mechanically (the site of crate::mutant::client_id_reason for an empty ClientID moved, unchanged, from codec.rs::client_connect into the new helper codec.rs::check_client_id, which the runtime calls with the listener's allow_zero_length_clientid); the claim was reviewed sound at 0b9bd364."
-      },
-      "excludes": "Excludes handling an empty ClientId with CleanSession=0 without sending CONNACK 0x02 followed by connection closure."
+      "needs": "review",
+      "excludes": "Excludes a broker that, on a listener serving zero-byte ClientIds with CleanSession 1, answers a zero-byte ClientId with CleanSession 0 otherwise than by return code 2 followed by closing the connection."
     },
     {
       "version": "3.1.1",
