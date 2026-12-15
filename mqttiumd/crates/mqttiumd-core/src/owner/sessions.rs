@@ -786,6 +786,11 @@ impl Owner {
             .and_then(|&idx| self.sessions.as_slice().get(idx))
             .map(|held| &held.client_id)
     }
+    /// Whether a session of `client_id` is held, live or detached.
+    #[must_use]
+    pub fn holds_client(&self, client_id: &[u8]) -> bool {
+        self.session_by_client.contains_key(client_id)
+    }
     /// `lifecycle_profile` of an open, as `plan_session_open` judges it.
     fn open_profile(
         &self,
