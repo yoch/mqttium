@@ -31,7 +31,7 @@ pub struct Settings {
     /// opened; the start-up report and the journal say it was not read.
     pub mosquitto_db: Option<PathBuf>,
     /// The start-up report's warnings, which the journal records too.
-    pub startup_warnings: Vec<String>,
+    pub startup_warnings: StartupWarnings,
     /// `max_packet_size`: the Maximum Packet Size announced in CONNACK, at
     /// most the broker's own ceiling; `None`: the ceiling.
     pub max_packet_size: Option<u32>,
@@ -39,6 +39,20 @@ pub struct Settings {
     /// producer may still write it.
     pub check_retain_source: bool,
 }
+
+/// The start-up report's warnings. Not a setting: two settings compare
+/// equal whatever their warnings, so that a reload names a changed
+/// setting, never a changed warning.
+#[derive(Clone, Debug, Default)]
+pub struct StartupWarnings(pub Vec<String>);
+
+impl PartialEq for StartupWarnings {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for StartupWarnings {}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -49,7 +63,7 @@ impl Default for Settings {
             connection_messages: true,
             pid_file: None,
             mosquitto_db: None,
-            startup_warnings: Vec::new(),
+            startup_warnings: StartupWarnings::default(),
             max_packet_size: None,
             check_retain_source: true,
         }
