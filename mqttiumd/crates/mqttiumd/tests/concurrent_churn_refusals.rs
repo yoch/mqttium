@@ -35,6 +35,9 @@ impl Broker {
             .arg(directory.join("events.jsonl"))
             .args(["--storage-mode", mode])
             .args(["--max-connections", "128"])
+            // The fan-in builds a backlog beyond the per-session bound of
+            // queued messages, which these tests do not measure.
+            .args(["--max-queued-messages", "0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         let mut child = cmd.spawn().unwrap();
