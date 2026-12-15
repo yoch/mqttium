@@ -1589,24 +1589,30 @@ fn legacy_connack_refusal(reason: u8) -> Vec<u8> {
 pub const ANNOUNCED_PACKET_BYTES: u32 = 1_048_576 + 8;
 const ANNOUNCED: [u8; 4] = ANNOUNCED_PACKET_BYTES.to_be_bytes();
 
-/// An MQTT 5 success CONNACK as `encode_frame_bytes` writes it, announcing
-/// `max_packet` (`max_packet_size`) instead of the broker's own Maximum
-/// Packet Size; `None` for any other frame.
+/// An MQTT 5 success CONNACK as `encode_frame_bytes` or `encode_connack`
+/// writes it (with or without an Assigned Client Identifier after the
+/// fixed properties), announcing `max_packet` (`max_packet_size`) instead
+/// of the broker's own Maximum Packet Size; `None` for any other frame.
 #[must_use]
 pub fn announcing_maximum_packet(bytes: &[u8], max_packet: u32) -> Option<crate::net::FrameBytes> {
-    // Header (4 bytes), then the properties' length and Receive Maximum
-    // (4 bytes), then Maximum Packet Size: identifier and four bytes.
-    if bytes.len() != 4 + CONNACK_PROPERTIES
+    // Header and a one-byte Remaining Length, flags and reason, the
+    // properties' one-byte length and Receive Maximum (three bytes), then
+    // Maximum Packet Size: identifier and four bytes. Both CONNACKs fit
+    // one-byte lengths: an assigned identifier is at most 100 bytes.
+    if bytes.len() < 4 + CONNACK_PROPERTIES
         || bytes[0] != 0x20
+        || bytes[1] >= 0x80
+        || usize::from(bytes[1]) != bytes.len() - 2
         || bytes[3] != 0
+        || bytes[4] >= 0x80
+        || bytes[5] != 0x21
         || bytes[8] != 0x27
     {
         return None;
     }
-    let mut copy = [0u8; 4 + CONNACK_PROPERTIES];
-    copy.copy_from_slice(bytes);
-    copy[9..13].copy_from_slice(&max_packet.to_be_bytes());
-    Some(crate::net::FrameBytes::from_slice(&copy))
+    let mut copy = crate::net::FrameBytes::from_slice(bytes);
+    copy.as_mut_slice()[9..13].copy_from_slice(&max_packet.to_be_bytes());
+    Some(copy)
 }
 
 /// The size of a packet on the wire: its first byte, the bytes of its
