@@ -3,7 +3,7 @@
 Written by `tests/compat/run.py`: regenerate it with the command in
 `tests/compat/README.md` and copy `matrix.md` here; do not edit it by hand.
 
-- broker: `mqttiumd` built from commit `61d4b23d7c86aa1bcc1f16481fb094ebe81fae6c`, with `--delivery-shards 0`
+- broker: `mqttiumd` built from commit `813365e318924bc461fd23b0e9950baabeab7854`, with `--delivery-shards 0`
 - reference: Mosquitto 2.1.4, the version `tests/compat/build-reference.sh` builds
 - scenarios played: 137
 
@@ -19,7 +19,7 @@ the oracle, the MQTT specification is. Each difference is classified in
 
 ## Summary
 
-137 scenarios: 105 `same`, 15 `profile-refused`, 7 `reference-nonconformant`, 10 `unspecified`.
+137 scenarios: 108 `same`, 12 `profile-refused`, 7 `reference-nonconformant`, 10 `unspecified`.
 
 | Area | same | profile-refused | reference-nonconformant | defect | unspecified | total |
 | - | -: | -: | -: | -: | -: | -: |
@@ -29,9 +29,9 @@ the oracle, the MQTT specification is. Each difference is classified in
 | publish | 22 | 0 | 1 | 0 | 3 | 26 |
 | retained | 14 | 0 | 0 | 0 | 0 | 14 |
 | properties | 8 | 1 | 0 | 0 | 0 | 9 |
-| will | 10 | 4 | 2 | 0 | 0 | 16 |
+| will | 13 | 1 | 2 | 0 | 0 | 16 |
 | errors | 5 | 0 | 0 | 0 | 1 | 6 |
-| **all** | 105 | 15 | 7 | 0 | 10 | 137 |
+| **all** | 108 | 12 | 7 | 0 | 10 | 137 |
 
 ## Expectations on mqttiumd's transcript
 
@@ -217,11 +217,11 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `subscribe/unsubscribe-v4` | 3.1.1 | same | UNSUBSCRIBE removes exactly the filter named, compared character by character: `unsub/#` goes, `unsub/a` stays; an unknown filter is acknowledged too. |
 | `subscribe/unsubscribe-v5` | 5.0 | same | An UNSUBSCRIBE with an existing and an unknown filter: one Reason Code each, in order, then no more delivery. |
 | `subscribe/user-property-v5` | 5.0 | same | A SUBSCRIBE carrying a User Property is accepted like one without. |
-| `will/abrupt-close-qos0-v4` | 3.1.1 | profile-refused | Mosquitto accepts a QoS 0 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with return code 3 (Server unavailable). |
+| `will/abrupt-close-qos0-v4` | 3.1.1 | same | A client with a QoS 0 Will closes its connection without DISCONNECT: the Will is published to a QoS 2 subscription at QoS 0. |
 | `will/abrupt-close-qos1-v4` | 3.1.1 | same | A client with a QoS 1 Will closes its connection without DISCONNECT: the Will is published to a QoS 2 subscription at QoS 1. |
 | `will/abrupt-close-qos1-v5` | 5.0 | same | A client with a QoS 1 Will closes its connection without DISCONNECT: the Will is published to a QoS 2 subscription at QoS 1. |
-| `will/abrupt-close-qos2-v4` | 3.1.1 | profile-refused | Mosquitto accepts a QoS 2 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with return code 3 (Server unavailable). |
-| `will/abrupt-close-qos2-v5` | 5.0 | profile-refused | Mosquitto accepts a QoS 2 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with CONNACK 0x9B (QoS not supported, the code MQTT-3.2.2-12 recommends). |
+| `will/abrupt-close-qos2-v4` | 3.1.1 | same | A client with a QoS 2 Will closes its connection without DISCONNECT: the Will is published to a QoS 2 subscription at QoS 2. |
+| `will/abrupt-close-qos2-v5` | 5.0 | same | A client with a QoS 2 Will closes its connection without DISCONNECT: the Will is published to a QoS 2 subscription at QoS 2. |
 | `will/delay-interval-v5` | 5.0 | profile-refused | Mosquitto accepts Will Delay Interval 1 and publishes the Will after the delay; mqttiumd refuses the CONNECT with CONNACK 0x83 (Implementation specific error). |
 | `will/disconnect-discards-will-v4` | 3.1.1 | same | A normal DISCONNECT discards the Will: the subscriber receives only a later marker message. |
 | `will/disconnect-discards-will-v5` | 5.0 | same | A normal DISCONNECT discards the Will: the subscriber receives only a later marker message. |
@@ -234,7 +234,7 @@ this run and may differ in the next: where a broker may lawfully shed messages
 | `will/retain-v5` | 5.0 | same | A QoS 1 Will with Will Retain 1 is published on abrupt close and kept as the retained message of its topic: a later subscriber receives it with RETAIN 1. |
 | `will/takeover-v5` | 5.0 | same | A client with a Will is taken over by a new connection with the same ClientID and Clean Start 1: the Will of the first connection is published. |
 
-## profile-refused (15)
+## profile-refused (12)
 
 - `connect/connack-capabilities-v5` (MQTT 5.0): Mosquitto announces Receive Maximum 20, Topic Alias Maximum 10 and Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Receive Maximum 8, Maximum Packet Size 1 048 584, Topic Alias Maximum 0, and shared subscriptions and Subscription Identifiers not available.
   - Lot: The capabilities of the v0.1 profile: Topic Alias from client to server (Topic Alias Maximum above 0); Shared subscriptions (CMP-002); Subscription Identifiers; Receive Maximum and Maximum Packet Size of the runtime profile
@@ -265,12 +265,6 @@ this run and may differ in the next: where a broker may lawfully shed messages
   - Lot: Subscription Identifiers
 - `subscribe/sys-explicit-filter-v4` (MQTT 3.1.1): Mosquitto sends its retained `$SYS/broker/version` message; mqttiumd grants the subscription and publishes nothing under `$SYS`.
   - Lot: Operations: metrics published under `$SYS` (chapter 1, section 3, row Exploitation)
-- `will/abrupt-close-qos0-v4` (MQTT 3.1.1): Mosquitto accepts a QoS 0 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with return code 3 (Server unavailable).
-  - Lot: Will messages beyond QoS 1 without delay: Will QoS 0 and 2, Will Delay Interval
-- `will/abrupt-close-qos2-v4` (MQTT 3.1.1): Mosquitto accepts a QoS 2 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with return code 3 (Server unavailable).
-  - Lot: Will messages beyond QoS 1 without delay: Will QoS 0 and 2, Will Delay Interval
-- `will/abrupt-close-qos2-v5` (MQTT 5.0): Mosquitto accepts a QoS 2 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with CONNACK 0x9B (QoS not supported, the code MQTT-3.2.2-12 recommends).
-  - Lot: Will messages beyond QoS 1 without delay: Will QoS 0 and 2, Will Delay Interval
 - `will/delay-interval-v5` (MQTT 5.0): Mosquitto accepts Will Delay Interval 1 and publishes the Will after the delay; mqttiumd refuses the CONNECT with CONNACK 0x83 (Implementation specific error).
   - Lot: Will messages beyond QoS 1 without delay: Will QoS 0 and 2, Will Delay Interval
 
