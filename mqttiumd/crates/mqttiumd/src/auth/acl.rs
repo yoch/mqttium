@@ -15,15 +15,17 @@
 //! 2. the patterns, if the first tier decided nothing: a matching `deny`
 //!    refuses; otherwise a matching grant allows.
 //!
-//! Anything neither tier allows is refused. A topic whose first level starts
-//! with `$` is never matched by a `+` or `#` first level.
+//! Anything neither tier allows is refused. A rule matches a topic that
+//! starts with `$` only when its own text starts with `$`, judged before any
+//! substitution: neither a `+` or `#` first level nor a `%u` or `%c` one
+//! reaches a `$` topic, as in Mosquitto.
 //!
 //! In a pattern, a level that is exactly `%u` or `%c` matches the one topic
 //! level equal to the user name or ClientID; elsewhere `%` is literal. A value
 //! that is empty or contains `/` matches no level, so it never reaches
 //! another identity's subtree. Patterns give nothing to a client whose user
-//! name or ClientID contains `+` or `#`. A `%u` pattern never applies to an
-//! anonymous client.
+//! name or ClientID contains `+` or `#`. A pattern that contains `%u`
+//! anywhere never applies to an anonymous client.
 //!
 //! Checks walk the rules in place and allocate nothing.
 
@@ -167,9 +169,10 @@ fn valid_rule_filter(filter: &[u8]) -> bool {
     separators <= MAX_SEPARATORS
 }
 
-/// Whether a rule has a level that is exactly `%u`.
-fn names_user(filter: &[u8]) -> bool {
-    filter.split(|&b| b == b'/').any(|level| level == b"%u")
+/// Whether a rule contains `%u` anywhere: Mosquitto never applies such a
+/// pattern to an anonymous client, even where `%u` is literal text.
+fn mentions_user(filter: &[u8]) -> bool {
+    filter.windows(2).any(|w| w == b"%u")
 }
 
 impl AclRules {
@@ -305,7 +308,7 @@ impl AclRules {
             user: principal,
             client,
         };
-        let applies = |filter: &[u8]| principal.is_some() || !names_user(filter);
+        let applies = |filter: &[u8]| principal.is_some() || !mentions_user(filter);
         if self
             .patterns
             .denies
@@ -329,7 +332,7 @@ impl AclRules {
             if section
                 .grants
                 .iter()
-                .any(|g| g.access & READ != 0 && covers(&g.filter, filter, None, false))
+                .any(|g| g.access & READ != 0 && covers(&g.filter, filter, None))
             {
                 return true;
             }
@@ -341,7 +344,7 @@ impl AclRules {
             user: principal,
             client,
         };
-        let applies = |f: &[u8]| principal.is_some() || !names_user(f);
+        let applies = |f: &[u8]| principal.is_some() || !mentions_user(f);
         self.patterns
             .denies
             .iter()
@@ -349,7 +352,7 @@ impl AclRules {
             && self.patterns.grants.iter().any(|g| {
                 g.access & READ != 0
                     && applies(&g.filter)
-                    && covers(&g.filter, filter, Some(subst), false)
+                    && covers(&g.filter, filter, Some(subst))
             })
     }
 }
@@ -366,10 +369,12 @@ fn level_eq(rule: &[u8], other: &[u8], subst: Option<Subst<'_>>) -> bool {
     value.is_some_and(|v| !v.is_empty() && !v.contains(&b'/') && v == other)
 }
 
-/// Whether a literal level may start with `$` once substituted. In raw mode
-/// (`raw`, no values known) a token level may.
-fn dollar_level(level: &[u8], raw: bool) -> bool {
-    level.first() == Some(&b'$') || (raw && (level == b"%u" || level == b"%c"))
+/// Whether a rule text, a topic or a filter starts with `$`. A rule and a
+/// topic match only when both do or neither does, judged on the rule's text
+/// before substitution (Mosquitto's `topic_matches_sub`). A filter's topics
+/// all start with `$` when its text does, and none does otherwise.
+fn dollar(text: &[u8]) -> bool {
+    text.first() == Some(&b'$')
 }
 
 fn is_wild(level: &[u8]) -> bool {
@@ -378,7 +383,7 @@ fn is_wild(level: &[u8]) -> bool {
 
 /// Whether `topic` matches the rule `filter`, allocation-free.
 fn filter_matches(filter: &[u8], topic: &[u8], subst: Option<Subst<'_>>) -> bool {
-    if topic.first() == Some(&b'$') && matches!(filter.first(), Some(b'+' | b'#')) {
+    if dollar(filter) != dollar(topic) {
         return false;
     }
     let mut rule = filter.split(|&b| b == b'/');
@@ -399,24 +404,22 @@ fn filter_matches(filter: &[u8], topic: &[u8], subst: Option<Subst<'_>>) -> bool
 }
 
 /// Whether every topic `filter` matches is matched by `rule`. Conservative:
-/// false when unsure. In `raw` mode both sides are rule texts compared
-/// without values; a level holding a token is then a literal of its own.
-fn covers(rule: &[u8], filter: &[u8], subst: Option<Subst<'_>>, raw: bool) -> bool {
+/// false when unsure. With no values (`subst` `None`), `filter` may itself be
+/// a rule text: a level holding a token is then a literal of its own, and
+/// the `$` test, made on the texts, holds for every identity.
+fn covers(rule: &[u8], filter: &[u8], subst: Option<Subst<'_>>) -> bool {
+    if dollar(rule) != dollar(filter) {
+        return false;
+    }
     let mut r_levels = rule.split(|&b| b == b'/');
     let mut f_levels = filter.split(|&b| b == b'/');
-    let mut first = true;
     loop {
         match (r_levels.next(), f_levels.next()) {
-            // `#` takes the rest; at the first level it does not take `$` topics.
-            (Some(b"#"), Some(f)) => return !(first && !is_wild(f) && dollar_level(f, raw)),
-            // The filter ended: its topics end here, and `x/#` matches `x`.
-            (Some(b"#"), None) => return true,
+            // `#` takes the rest; the filter ended: its topics end here, and
+            // `x/#` matches `x`.
+            (Some(b"#"), _) => return true,
             (Some(_), Some(b"#")) => return false,
-            (Some(b"+"), Some(f)) => {
-                if first && !is_wild(f) && dollar_level(f, raw) {
-                    return false;
-                }
-            }
+            (Some(b"+"), Some(_)) => {}
             (Some(_), Some(b"+")) => return false,
             (Some(r), Some(f)) => {
                 if !level_eq(r, f, subst) {
@@ -426,24 +429,20 @@ fn covers(rule: &[u8], filter: &[u8], subst: Option<Subst<'_>>, raw: bool) -> bo
             (None, None) => return true,
             _ => return false,
         }
-        first = false;
     }
 }
 
 /// Whether no topic matches both `rule` and `filter`. Conservative: false
 /// when unsure.
 fn disjoint(rule: &[u8], filter: &[u8], subst: Option<Subst<'_>>) -> bool {
+    if dollar(rule) != dollar(filter) {
+        return true;
+    }
     let mut r_levels = rule.split(|&b| b == b'/');
     let mut f_levels = filter.split(|&b| b == b'/');
-    let mut first = true;
     loop {
         match (r_levels.next(), f_levels.next()) {
             (Some(r), Some(f)) if is_wild(r) || is_wild(f) => {
-                // A wildcard first level never meets a `$` literal.
-                let literal = if is_wild(r) { f } else { r };
-                if first && !is_wild(literal) && literal.first() == Some(&b'$') {
-                    return true;
-                }
                 if r == b"#" || f == b"#" {
                     return false;
                 }
@@ -456,7 +455,6 @@ fn disjoint(rule: &[u8], filter: &[u8], subst: Option<Subst<'_>>) -> bool {
             (Some(b"#"), None) | (None, Some(b"#")) | (None, None) => return false,
             _ => return true,
         }
-        first = false;
     }
 }
 
@@ -608,7 +606,7 @@ fn tier_narrowed<'a>(
             !new.clone().flat_map(|s| &s.grants).any(|n| {
                 keep(&n.filter[..])
                     && n.access & g.access == g.access
-                    && covers(&n.filter, &g.filter, None, true)
+                    && covers(&n.filter, &g.filter, None)
             })
         });
     lost_grant
@@ -618,7 +616,7 @@ fn tier_narrowed<'a>(
             .any(|d| {
                 !old.clone()
                     .flat_map(|s| &s.denies)
-                    .any(|o| keep(&o[..]) && covers(o, d, None, true))
+                    .any(|o| keep(&o[..]) && covers(o, d, None))
             })
 }
 
@@ -641,7 +639,7 @@ pub fn narrowed(old: Option<&AclRules>, new: Option<&AclRules>, principal: Optio
     ) {
         return true;
     }
-    let for_principal = |f: &[u8]| principal.is_some() || !names_user(f);
+    let for_principal = |f: &[u8]| principal.is_some() || !mentions_user(f);
     tier_narrowed(
         core::iter::once(&old.patterns),
         core::iter::once(&new.patterns),
