@@ -3016,6 +3016,7 @@ impl Runtime<'_> {
                 | Input::EndSession { .. }
                 | Input::DetachSession { .. }
                 | Input::ExpireSession { .. }
+                | Input::RevokeSession { .. }
                 | Input::ConnectionClosed { .. }
                 | Input::WillPage { .. }
                 | Input::Deadline { .. }
@@ -3473,6 +3474,7 @@ impl Runtime<'_> {
                 | Input::EndSession { .. }
                 | Input::DetachSession { .. }
                 | Input::ExpireSession { .. }
+                | Input::RevokeSession { .. }
         )
     }
 
@@ -3529,10 +3531,11 @@ impl Runtime<'_> {
         self.owner.session_client(session).cloned()
     }
 
-    /// Queues a due expiry in the lifecycle queue's background class.
+    /// Queues a due expiry, or a revocation, in the lifecycle queue's
+    /// background class.
     fn queue_expiry(&mut self, input: Input) {
-        let Input::ExpireSession { guard, .. } = &input else {
-            unreachable!("an expiry");
+        let (Input::ExpireSession { guard, .. } | Input::RevokeSession { guard }) = &input else {
+            unreachable!("an expiry or a revocation");
         };
         let session = guard.session;
         let client = self.client_of_session(session);
@@ -4820,6 +4823,23 @@ impl Runtime<'_> {
                 }
         ) {
             self.message_clock_needed = true;
+        }
+        if let Input::RevokeSession { guard } = &input {
+            if !self.lifecycle.holds(&input) {
+                // The revocation supersedes a waiting expiry of its
+                // session: the waiting expiries stay within their bound,
+                // and none is left stale behind it. The expiry timer stays
+                // marked queued: the session's end retires it.
+                self.lifecycle.cancel_expiries(guard.session);
+                if self.lifecycle.expiries_waiting() >= crate::writer::SESSIONS {
+                    return Err(Failure::plain("expiry_input_budget"));
+                }
+                if let Some(timer) = self.expiry_timers.get_mut(&guard.session) {
+                    timer.queued = true;
+                }
+                self.queue_expiry(input);
+            }
+            return Ok(());
         }
         if matches!(input, Input::ExpireSession { .. }) {
             if !self.lifecycle.holds(&input) {
@@ -8480,7 +8500,7 @@ impl Runtime<'_> {
                     facts.ready_work = Some((*session, true));
                 }
             }
-            Input::ExpireSession { .. } => {
+            Input::ExpireSession { .. } | Input::RevokeSession { .. } => {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {

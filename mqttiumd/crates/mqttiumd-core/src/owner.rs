@@ -3463,6 +3463,7 @@ impl Owner {
                 detached,
                 now,
             } => self.plan_session_expire(*guard, *detached, *now, draft),
+            Input::RevokeSession { guard } => self.plan_session_revoke(*guard, draft),
             Input::EndSession {
                 connection,
                 opened_by,
