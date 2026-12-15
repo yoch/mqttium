@@ -1690,15 +1690,10 @@
       "mutant_does": "A 3.1.1 CONNECT with an empty ClientId is refused with return code 5 instead of 2",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
+        "source": "audit:L15-DRIFT5",
+        "note": "Awaiting an independent reading again: the mutant changed mechanically (the site of crate::mutant::client_id_reason for an empty ClientID moved, unchanged, from codec.rs::client_connect into the new helper codec.rs::check_client_id, which the runtime calls with the listener's allow_zero_length_clientid); the claim was reviewed sound at 0b9bd364."
       },
-      "excludes": "Excludes handling an empty ClientId with CleanSession=0 without sending CONNACK 0x02 followed by connection closure.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "ace12ad00dfc7fd0420dfd2225c6fa88ee3a938a2a2dc2646919f55c5dd6a334",
-        "mutant": "0702229f387cca65fedb68aaa1ed0c68bf8b5396d50a540887466f88a8255646"
-      }
+      "excludes": "Excludes handling an empty ClientId with CleanSession=0 without sending CONNACK 0x02 followed by connection closure."
     },
     {
       "version": "3.1.1",
@@ -1718,15 +1713,10 @@
       "mutant_does": "A 3.1.1 ClientId longer than the profile is refused with return code 5 instead of 2",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
+        "source": "audit:L15-DRIFT5",
+        "note": "Awaiting an independent reading again: the mutant changed mechanically (its function crate::mutant::client_id_reason, shared with the empty-ClientID mutant, gained a caller: the new helper codec.rs::check_client_id, where the empty-ClientID site moved unchanged; this claim's own site in codec.rs::client_connect, the oversized ClientID, is unchanged); the claim was reviewed sound at 0b9bd364."
       },
       "excludes": "Excludes rejecting a 1,025-byte ClientId without sending CONNACK 0x02 followed by connection closure.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "b2f3ed7909828bf56a68db02f2625b696ea3f5ce691ed71b8da7c9bc2a06b18e",
-        "mutant": "8327f178be0f6e1ca0aba5cbf80ca047cebb1c2e8f75824745647caedb6238e6"
-      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
