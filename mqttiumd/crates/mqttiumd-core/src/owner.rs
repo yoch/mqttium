@@ -1052,8 +1052,6 @@ enum Change {
         in_flight: InFlight,
         inline_claims: InlineClaimPlans,
         dirty_targets: Option<alloc::boxed::Box<[SessionId]>>,
-        /// What choosing the receivers did to the queue bound.
-        queue: Option<alloc::boxed::Box<queue_bound::QueuePlan>>,
     },
     /// The admission of the exchange is known committed.
     Committed {
@@ -1188,6 +1186,10 @@ struct Draft {
     /// An admission whose reservations of the queue bound are settled:
     /// committed or refused.
     queue_resolved: Option<(OperationId, bool)>,
+    /// What choosing an admission's receivers did to the queue bound,
+    /// applied with it. Kept here, not in `Change`, whose size the
+    /// publication path pays.
+    queue_planned: Option<(OperationId, alloc::boxed::Box<queue_bound::QueuePlan>)>,
 }
 
 impl Draft {
@@ -2861,6 +2863,7 @@ impl Owner {
             delegated_inline_resolved: None,
             non_inline_resolved: None,
             queue_resolved: None,
+            queue_planned: None,
         }
     }
 
@@ -4127,7 +4130,6 @@ impl Owner {
         // when the bound skipped every one of them.
         let matched = selected.len();
         let queue = self.plan_queue(&mut selected, oracle.as_deref());
-        let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let targets = selected.len();
         if !fits(topic.len(), limits.max_topic_bytes)
             || length > limits.max_payload_bytes.get()
@@ -4199,6 +4201,9 @@ impl Owner {
             generation,
         };
         let operation = self.operation(draft)?;
+        if !queue.is_empty() {
+            draft.queue_planned = Some((operation, alloc::boxed::Box::new(queue)));
+        }
         let (incarnation, epoch, owner) = (self.incarnation, self.epoch, self.id);
         let request = RequestId::new(
             incarnation,
@@ -4352,7 +4357,6 @@ impl Owner {
             in_flight,
             inline_claims,
             dirty_targets,
-            queue,
         })
     }
 
@@ -5575,6 +5579,9 @@ impl Owner {
             Self::lend_admitted_payload(draft, persist, input, false)?;
         }
         self.apply_change(change, input, oracle)?;
+        if let Some((operation, queue)) = draft.queue_planned.take() {
+            self.apply_queue(operation, *queue, oracle);
+        }
         if let Some((effect, connection, origin)) = lent {
             Self::emit_lent_qos0(draft, effect, connection, origin, input)?;
         }
@@ -5769,14 +5776,10 @@ impl Owner {
                 in_flight,
                 inline_claims,
                 dirty_targets,
-                queue,
             } => {
                 // The plan checked the account and the table.
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                 let op = in_flight.operation;
-                if let Some(queue) = queue {
-                    self.apply_queue(op, *queue, oracle);
-                }
                 self.push_slot(|| Slot {
                     session,
                     packet_id,
