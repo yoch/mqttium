@@ -1607,15 +1607,21 @@ fn reconcile_a_user_connecting_between_swap_and_purge_is_held() {
 }
 
 /// A connection that refuses every frame from now on: its client does not
-/// read, and its output has no room left.
+/// read, and its output queue, filled, keeps what it holds (its room is
+/// known, and none is left, as in production).
 fn stop_reading(runtime: &mut Runtime<'_>, connection: ConnectionGeneration) {
-    let (lane, held) = std::sync::mpsc::sync_channel(0);
-    let original = std::mem::replace(
-        &mut runtime.peers.get_mut(&connection).unwrap().io.outgoing,
-        lane.into(),
-    );
-    // Both ends live as long as the run: the lane stays full, not closed.
-    std::mem::forget((held, original));
+    let io = &runtime.peers[&connection].io;
+    io.hold_output(true);
+    while io
+        .try_send_outgoing(net::Write {
+            expiry: None,
+            correlation: None,
+            bytes: net::FrameBytes::from(vec![0xd0, 0]),
+            payload: None,
+            report: net::WriteReport::None,
+        })
+        .is_ok()
+    {}
 }
 
 /// The PINGRESPs owed to `connection` that wait in the owner's outbox.
@@ -2149,7 +2155,10 @@ fn open_waiting_at_sighup_waits_for_the_purge(at: OpenAt) {
             assert_eq!(runtime.owner.lifecycle_count(), 0, "the Open was planned");
         } else {
             assert!(
-                runtime.will_connects.get(&again).is_some_and(|w| w.awaiting),
+                runtime
+                    .will_connects
+                    .get(&again)
+                    .is_some_and(|w| w.awaiting),
                 "the Will barrier was not sent"
             );
         }
@@ -2163,7 +2172,11 @@ fn open_waiting_at_sighup_waits_for_the_purge(at: OpenAt) {
         until_reconciled(runtime, |r| r.reload.event.is_none());
         until(runtime, |r| r.session_requests.is_empty());
         let (first, body) = served_frame(runtime, &mut client);
-        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "released at the end");
+        assert_eq!(
+            (first, body.get(1)),
+            (0x20, Some(&0)),
+            "released at the end"
+        );
         assert!(
             silent_for(runtime, &mut client, Duration::from_millis(300)),
             "a purged copy was sent ({at:?})"
@@ -2292,11 +2305,7 @@ fn second_sighup_judges_the_connects_the_first_held(second: SecondFile) {
             SecondFile::Removes => &[BOB],
             SecondFile::Narrows => &[ALICE, BOB],
         };
-        write_config_of(
-            directory,
-            lines,
-            Some("user alice\ntopic read nothing/x\n"),
-        );
+        write_config_of(directory, lines, Some("user alice\ntopic read nothing/x\n"));
         runtime.reload.request.raise();
         runtime.turn_at(Instant::now()).unwrap();
         assert!(runtime.reload.pending, "the second SIGHUP was not kept");
@@ -2329,7 +2338,11 @@ fn second_sighup_judges_the_connects_the_first_held(second: SecondFile) {
             });
             client.set_read_timeout(Some(PATIENCE)).unwrap();
             let (first, body) = read_frame(&mut client);
-            assert_eq!((first, body.get(1)), (0x20, Some(&0)), "released at the end");
+            assert_eq!(
+                (first, body.get(1)),
+                (0x20, Some(&0)),
+                "released at the end"
+            );
         } else {
             runtime.reload.test_deferrals = 0;
             turns_until(runtime, Instant::now, |r| {
