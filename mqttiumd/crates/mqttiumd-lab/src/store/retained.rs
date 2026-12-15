@@ -291,7 +291,10 @@ pub(super) fn install(
 ) -> Guard<()> {
     // The producer's owner is copied here, at the retained write only.
     let (client, owner) = if let Some((client, owner)) = will_source {
-        (client.to_vec(), owner.map(|owner| owner.as_slice().to_vec()))
+        (
+            client.to_vec(),
+            owner.map(|owner| owner.as_slice().to_vec()),
+        )
     } else {
         let row = state
             .sessions

@@ -107,7 +107,10 @@ pub(super) fn purge(
                  OR (publication=?1 AND idx>?2))",
             )?
             .query_row(
-                params![last.publication.to_be_bytes().as_slice(), i64::from(last.index)],
+                params![
+                    last.publication.to_be_bytes().as_slice(),
+                    i64::from(last.index)
+                ],
                 |row| row.get(0),
             )?,
         _ => false,
@@ -152,8 +155,8 @@ pub(super) fn queued_counts(conn: &Connection, meta: &Meta) -> Result<Vec<Queued
          JOIN payloads y ON y.id=p.payload \
          WHERE o.qos>0 ORDER BY o.target LIMIT ?1",
     )?;
-    let mut rows = statement.query([i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1)
-        .map_err(|_| Corrupt)?])?;
+    let mut rows =
+        statement.query([i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Corrupt)?])?;
     let mut seen = 0usize;
     while let Some(row) = rows.next()? {
         seen += 1;

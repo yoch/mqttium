@@ -735,7 +735,16 @@ pub fn retained_records_producer_owner<S: DurableStore>(
     let mut w = World::with_limits(make, limits());
     let anonymous = w.producer;
     let alice = opened(
-        open_as(&mut w.store, w.epoch, 100, b"alice-c", Some(b"alice"), None, false, None),
+        open_as(
+            &mut w.store,
+            w.epoch,
+            100,
+            b"alice-c",
+            Some(b"alice"),
+            None,
+            false,
+            None,
+        ),
         w.epoch,
         100,
     );
@@ -747,9 +756,7 @@ pub fn retained_records_producer_owner<S: DurableStore>(
     w.producer = anonymous;
     let command = admitted(&w, 103, b"r/anon", b"23", Qos::ExactlyOnce, &[]);
     commit(&mut w.store, &command);
-    let owner = |state: &DurableState, topic: &[u8]| {
-        state.retained[topic].producer_owner.clone()
-    };
+    let owner = |state: &DurableState, topic: &[u8]| state.retained[topic].producer_owner.clone();
     let state = w.store.snapshot().unwrap();
     assert_eq!(owner(&state, b"r/a"), Some(b"alice".to_vec()));
     assert_eq!(owner(&state, b"r/q0"), Some(b"alice".to_vec()));
@@ -791,7 +798,12 @@ pub fn retained_records_producer_owner<S: DurableStore>(
     let seq = 107;
     let publication = publication_id(w.epoch, seq);
     let payload = PayloadRef {
-        id: PayloadId::new(INCARNATION, w.epoch, LogicalOwnerId::new(0), PayloadSeq::new(seq)),
+        id: PayloadId::new(
+            INCARNATION,
+            w.epoch,
+            LogicalOwnerId::new(0),
+            PayloadSeq::new(seq),
+        ),
         length: PayloadBytes::new(4),
     };
     let route_revision = w.store.snapshot().unwrap().route_revision;
@@ -820,7 +832,10 @@ pub fn retained_records_producer_owner<S: DurableStore>(
     let state = w.store.snapshot().unwrap();
     assert!(!state.sessions.contains_key(&bob.session));
     assert_eq!(owner(&state, b"r/will"), Some(b"bob".to_vec()));
-    assert_eq!(state.retained[b"r/will".as_slice()].producer_client_id, b"bob-c");
+    assert_eq!(
+        state.retained[b"r/will".as_slice()].producer_client_id,
+        b"bob-c"
+    );
     assert_eq!(
         state.publications[&publication].qos,
         Qos::ExactlyOnce,

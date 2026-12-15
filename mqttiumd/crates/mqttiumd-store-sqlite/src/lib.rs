@@ -3825,7 +3825,14 @@ impl SqliteStore {
                         reader::optional_blob(row, 5, 32)?.as_deref(),
                         meta,
                     )?,
-                    detached: sessions::detachment(row, 6, 7, sessions::decode_expiry(row.get(4)?)?, sessions::attachment(reader::optional_blob(row, 5, 32)?.as_deref(),meta)?, meta)?,
+                    detached: sessions::detachment(
+                        row,
+                        6,
+                        7,
+                        sessions::decode_expiry(row.get(4)?)?,
+                        sessions::attachment(reader::optional_blob(row, 5, 32)?.as_deref(), meta)?,
+                        meta,
+                    )?,
                 }))
             },
         )?;
@@ -4445,7 +4452,8 @@ impl DurableStore for SqliteStore {
             .unchecked_transaction()
             .map_err(|error| reader::sql_error(&error))?;
         let meta = read_meta(&read).map_err(|fault| fault.read_error())?;
-        let counts = policy_purge::queued_counts(&read, &meta).map_err(|fault| fault.read_error())?;
+        let counts =
+            policy_purge::queued_counts(&read, &meta).map_err(|fault| fault.read_error())?;
         read.commit().map_err(|error| reader::sql_error(&error))?;
         Ok(counts)
     }

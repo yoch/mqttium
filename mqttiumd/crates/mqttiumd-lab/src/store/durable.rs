@@ -1771,7 +1771,8 @@ impl Staging for DurableState {
                     let owner = row.owner.clone();
                     let session = guard.session;
                     self.wills.retain(|_, intent| {
-                        !((intent.session == session && intent.state == mqttiumd_contract::will::WillState::Armed)
+                        !((intent.session == session
+                            && intent.state == mqttiumd_contract::will::WillState::Armed)
                             || (intent.state == mqttiumd_contract::will::WillState::Pending
                                 && intent.owner.as_ref().map(SharedBytes::as_slice)
                                     == owner.as_deref()))
@@ -2290,13 +2291,17 @@ impl DurableStore for MemoryStore {
             entry.0 += 1;
             entry.1 += payload.bytes.len() as u64;
         }
-        out.extend(counts.into_iter().map(|(target, (messages, payload_bytes))| {
-            mqttiumd_store_api::QueuedCount {
-                target,
-                messages,
-                payload_bytes,
-            }
-        }));
+        out.extend(
+            counts
+                .into_iter()
+                .map(
+                    |(target, (messages, payload_bytes))| mqttiumd_store_api::QueuedCount {
+                        target,
+                        messages,
+                        payload_bytes,
+                    },
+                ),
+        );
         Ok(out)
     }
 

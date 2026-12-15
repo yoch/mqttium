@@ -1,8 +1,8 @@
 //! Schema-6 explicit retention, attachment guards and bounded atomic cleanup.
 use super::*;
 use mqttiumd_contract::session::{
-    MAX_SESSION_OWNER_BYTES, SessionAction, SessionCancellations, SessionChange,
-    SessionDetachment, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
+    MAX_SESSION_OWNER_BYTES, SessionAction, SessionCancellations, SessionChange, SessionDetachment,
+    SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
 
 pub(crate) fn expiry_code(expiry: SessionExpiry) -> i64 {
@@ -499,14 +499,16 @@ pub(super) fn stage_owned(
             {
                 return refused(failed);
             }
-            let replace = current.as_ref().is_some_and(|(_, _, previous, _, detached, _)| {
-                *clean_start
-                    || *previous == SessionExpiry::OnDisconnect
-                    || detached
-                        .and_then(|d| d.deadline)
-                        .zip(now)
-                        .is_some_and(|(deadline, now)| deadline <= now)
-            });
+            let replace = current
+                .as_ref()
+                .is_some_and(|(_, _, previous, _, detached, _)| {
+                    *clean_start
+                        || *previous == SessionExpiry::OnDisconnect
+                        || detached
+                            .and_then(|d| d.deadline)
+                            .zip(now)
+                            .is_some_and(|(deadline, now)| deadline <= now)
+                });
             let mut cancelled = SessionCancellations::default();
             let retired = if replace {
                 let old = current.as_ref().ok_or(Abort::Refused(failed))?.0;

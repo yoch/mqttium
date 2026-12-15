@@ -312,7 +312,10 @@ fn write_snapshot_file(
                 intent.spec.payload.as_slice(),
                 i64::from(intent.spec.retain),
                 i64::from(intent.spec.qos.to_wire()),
-                intent.owner.as_ref().map(mqttiumd_contract::packet::SharedBytes::as_slice),
+                intent
+                    .owner
+                    .as_ref()
+                    .map(mqttiumd_contract::packet::SharedBytes::as_slice),
             ])?;
         }
     }
