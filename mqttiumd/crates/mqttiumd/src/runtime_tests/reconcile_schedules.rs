@@ -1371,3 +1371,97 @@ fn reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table() {
         assert_eq!(runtime.auth.pool_counts().0, 4, "one check per table");
     });
 }
+
+/// Serves the run without the event's own step (`reload_progress`): a
+/// reload under way stays before its swap.
+fn served_before_swap(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !condition(runtime) {
+        assert!(Instant::now() < deadline, "the run did not progress");
+        runtime.drain_auth_results().unwrap();
+        pump(runtime);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A user with neither a connection nor a session when SIGHUP arrives,
+/// whose read right on `t` the new file removes, connects, subscribes to
+/// `t` and leaves between SIGHUP and the swap; a publication on `t`
+/// queues a copy for her offline session under the old rules in that
+/// window. When she reconnects after the event, no copy she may no
+/// longer read is delivered.
+#[test]
+#[ignore = "defect: the event's held set and purge scope are the principals holding a connection or a session at SIGHUP; one with neither is not held, and copies selected for her before the swap are not purged (runtime/reload.rs reload_begin)"]
+fn reconcile_a_user_with_nothing_at_sighup_gets_no_copy_she_may_no_longer_read() {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        let bob = |client: &[u8]| codec::Connect {
+            credentials: codec::Credentials {
+                user_name: Some("bob".into()),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                flagged: true,
+            },
+            ..connect_packet(client)
+        };
+        let (source, mut publisher) = peer(runtime);
+        runtime.wait_for_credentials(source, bob(b"publisher")).unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers[&source].connected
+        });
+        assert_eq!(read_frame(&mut publisher).1.get(1), Some(&0), "CONNACK");
+        // SIGHUP: alice may no longer read `t`; she holds nothing yet.
+        write_config_of(
+            directory,
+            &[ALICE, BOB],
+            Some("user alice\ntopic read nothing/#\nuser bob\ntopic readwrite t\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "the reload did not begin");
+        // Before the swap: she connects, subscribes and leaves.
+        let (reader, mut client) = peer(runtime);
+        runtime
+            .wait_for_credentials(reader, alice(b"a", codec::Version::V5))
+            .unwrap();
+        served_before_swap(runtime, |r| {
+            r.session_requests.is_empty()
+                && r.peers.get(&reader).is_some_and(|p| p.connected)
+        });
+        let (first, body) = read_frame(&mut client);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "CONNACK");
+        runtime
+            .packet(reader, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        served_before_swap(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        let (first, body) = read_frame(&mut client);
+        assert_eq!(
+            (first, body.last()),
+            (0x90, Some(&1)),
+            "SUBACK under the old rules"
+        );
+        runtime.close(reader, "test_offline").unwrap();
+        served_before_swap(runtime, |r| !r.peers.contains_key(&reader));
+        // A publication selects her offline session under the old rules.
+        runtime.packet(source, 0x32, publish_body(1)).unwrap();
+        served_before_swap(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut publisher).0, 0x40, "PUBACK");
+        assert_eq!(obligations(directory), 1, "no copy queued for her");
+        // The event goes on to its end.
+        turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
+        // She reconnects: the copy she may no longer read is not sent.
+        let (again, mut client) = peer(runtime);
+        runtime
+            .wait_for_credentials(again, alice(b"a", codec::Version::V5))
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers.get(&again).is_some_and(|p| p.connected)
+        });
+        let (first, body) = read_frame(&mut client);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "CONNACK again");
+        assert!(
+            silent_for(runtime, &mut client, Duration::from_millis(300)),
+            "a copy she may no longer read was delivered after the event"
+        );
+        assert_eq!(obligations(directory), 0, "the copy was kept");
+    });
+}
