@@ -1,0 +1,100 @@
+//! `log_dest none` as Mosquitto 2.1.4 reads it: it removes every log
+//! destination written before it, a destination written after it is
+//! used, and alone it leaves the broker writing no record anywhere (no
+//! standard error, no journal beside the store). The start-up report on
+//! standard error is not a log record and stays.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-log-dest-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+/// The broker started from `body` in `dir` until it is ready, then
+/// stopped: its standard output and standard error.
+fn run(dir: &Path, body: &str) -> (String, String) {
+    std::fs::write(dir.join("mosquitto.conf"), body).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+        .current_dir(dir)
+        .args(["-c", "mosquitto.conf"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mqttiumd -c");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    // The readiness line; journal records may come before it on stdout.
+    let mut first = String::new();
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).unwrap() == 0 || line.starts_with("mqttiumd ready ") {
+            first.push_str(&line);
+            break;
+        }
+        first.push_str(&line);
+    }
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+    let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(child.wait().unwrap().success(), "{body}: {first} {stderr}");
+    assert!(first.contains("mqttiumd ready "), "{body}: {first} {stderr}");
+    (first + &rest, stderr)
+}
+
+/// The journal records among `text`'s lines.
+fn records(text: &str) -> usize {
+    text.lines().filter(|line| line.starts_with('{')).count()
+}
+
+#[test]
+fn log_dest_none_removes_the_destinations_before_it() {
+    let head = "listener 0 127.0.0.1\nallow_anonymous true\n";
+    // Alone, with a store on disk: nothing anywhere, the start-up report
+    // on standard error kept.
+    let dir = temp_dir("alone");
+    let (stdout, stderr) = run(&dir, &format!("{head}persistence true\nlog_dest none\n"));
+    assert_eq!(records(&stdout) + records(&stderr), 0, "{stdout}\n{stderr}");
+    assert!(stderr.contains("mqttiumd: store:"), "{stderr}");
+    let journals: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.contains("events"))
+        .collect();
+    assert!(journals.is_empty(), "{journals:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // After another destination: that one is removed.
+    let dir = temp_dir("after");
+    let (stdout, stderr) = run(
+        &dir,
+        &format!("{head}log_dest stdout\nlog_dest file journal.jsonl\nlog_dest none\n"),
+    );
+    assert_eq!(records(&stdout) + records(&stderr), 0, "{stdout}\n{stderr}");
+    assert!(!dir.join("journal.jsonl").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Before another destination: that one is used, and only it.
+    let dir = temp_dir("before");
+    let (stdout, stderr) = run(&dir, &format!("{head}log_dest none\nlog_dest stdout\n"));
+    assert!(records(&stdout) > 0, "{stdout}");
+    assert_eq!(records(&stderr), 0, "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
