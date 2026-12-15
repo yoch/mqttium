@@ -389,6 +389,10 @@ pub struct VolatileStore {
     /// The access policy the retained replay serves under, installed by
     /// `DurableStore::set_access_policy`; never part of durable state.
     pub(crate) access: ReplayAccess,
+    /// A purge of a policy reconcile is under way: a page of it answered
+    /// that more follow, the last not yet. Meanwhile a claim of a copy its
+    /// target may no longer read under `access` is refused (`exec_claim`).
+    pub(crate) purging: bool,
 }
 
 /// The access policy of the retained replay: allow-all until one is set.
@@ -757,6 +761,7 @@ impl VolatileStore {
             durability: Durability::Available,
             paths: AdmissionPaths::default(),
             access: ReplayAccess::default(),
+            purging: false,
         }
     }
 
@@ -1060,6 +1065,7 @@ impl VolatileStore {
             durability: Durability::Available,
             paths: AdmissionPaths::default(),
             access: ReplayAccess::default(),
+            purging: false,
         };
         if !dup_active_client
             && !dup_retained_pub
@@ -2529,6 +2535,23 @@ impl VolatileStore {
         {
             return Err(failed);
         }
+        // While a policy purge is under way, a copy its target may no
+        // longer read is not claimed: only the copies claimed before the
+        // event finish. The claim is refused as fenced, so its claimant
+        // keeps the delivery and claims it again later, by when the purge
+        // has ended it.
+        if self.purging
+            && let Some(policy) = self.access.0.as_deref()
+            && let Some(target) = self.sessions.get(&command.target)
+            && let Some(publication) = self.publications.get(&command.delivery.publication)
+            && !policy.can_read(
+                target.owner.as_ref().map(SharedBytes::as_slice),
+                target.client_id.as_slice(),
+                publication.topic.as_slice(),
+            )
+        {
+            return Err(CommitErr::Refused(RejectReason::Fenced));
+        }
         let next_accounts = check_charge(
             self.accounts,
             self.limits,
@@ -3904,7 +3927,9 @@ impl DurableStore for VolatileStore {
         after: Option<DeliveryId>,
         limit: usize,
     ) -> Result<mqttiumd_store_api::PolicyPurgePage, ReadError> {
-        self.purge_page(policy, scope, after, limit)
+        let page = self.purge_page(policy, scope, after, limit)?;
+        self.purging = page.more;
+        Ok(page)
     }
 
     fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
