@@ -46,9 +46,11 @@ fn apply(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
     sink.0.into_iter().map(OwnedEffect::into_parts).collect()
 }
 
-/// A recovered owner; `sessions` are recovered persistent sessions, each
-/// `(id, client, owner)`.
-fn world(sessions: &[(u64, &[u8], Option<&[u8]>)]) -> Owner {
+/// A recovered persistent session: its id, ClientID and owner.
+type Recovered<'a> = (u64, &'a [u8], Option<&'a [u8]>);
+
+/// A recovered owner with the recovered persistent `sessions`.
+fn world(sessions: &[Recovered<'_>]) -> Owner {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
