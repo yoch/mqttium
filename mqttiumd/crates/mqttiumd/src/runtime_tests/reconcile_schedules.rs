@@ -1223,3 +1223,90 @@ fn reconcile_with_a_client_that_does_not_read(pings: usize) {
         assert!(records(directory, "policy_reload_completed").len() == 1);
     });
 }
+
+/// A `$7$` password-file line of `user` with `password`, at `iterations`.
+fn passwd_line(user: &str, password: &str, iterations: u32) -> String {
+    fn base64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n =
+                chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+    let salt: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(13)).collect();
+    let digest = crate::auth::passwd::pbkdf2_sha512(password.as_bytes(), &salt, iterations);
+    format!(
+        "{user}:$7${iterations}${}${}",
+        base64(&salt),
+        base64(&digest[..])
+    )
+}
+
+/// Two reloads close together while a password check is in flight: the
+/// first replaces the table (same lines), so the check is sent again; the
+/// second changes the user's password while that second check runs. The
+/// CONNECT is decided under the table in force when its verdict is read:
+/// the old password no longer admits the user.
+#[test]
+#[ignore = "defect: a verdict checked again once is accepted under a table a later reload replaced (auth/gate.rs settle)"]
+fn reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_ones_check() {
+    with_runtime(128, |runtime, directory| {
+        // A costly line: the check runs long enough to span two reloads.
+        let old = passwd_line("alice", "old-pw", 200_000);
+        configure(runtime, &write_config_of(directory, &[&old], None));
+        let (connection, mut client) = peer(runtime);
+        let connect = codec::Connect {
+            credentials: codec::Credentials {
+                user_name: Some("alice".into()),
+                password: Some(zeroize::Zeroizing::new(b"old-pw".to_vec())),
+                flagged: true,
+            },
+            ..connect_packet(b"a")
+        };
+        runtime.wait_for_credentials(connection, connect).unwrap();
+        // First SIGHUP: the same file, a new table.
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some());
+        // The first verdict comes back and is checked again.
+        turns_until(runtime, Instant::now, |r| r.auth.pool_counts().0 == 1);
+        for _ in 0..20 {
+            runtime.turn_at(Instant::now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
+        assert!(
+            runtime.auth.is_waiting(connection),
+            "the check is not under way"
+        );
+        assert_eq!(
+            runtime.auth.pool_counts().0,
+            1,
+            "the second check ended already"
+        );
+        // Second SIGHUP: alice's password changes.
+        let new = passwd_line("alice", "new-pw", 200_000);
+        write_config_of(directory, &[&new], None);
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some());
+        turns_until(runtime, Instant::now, |r| !r.auth.is_waiting(connection));
+        turns_until(runtime, Instant::now, |r| r.session_requests.is_empty());
+        let (first, body) = read_frame(&mut client);
+        assert_eq!(
+            (first, body.get(1)),
+            (0x20, Some(&0x87)),
+            "the old password admitted the user after the reload that changed it"
+        );
+    });
+}
