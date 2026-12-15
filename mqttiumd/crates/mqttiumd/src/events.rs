@@ -7,14 +7,41 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod lifecycle;
 mod line;
+pub mod sink;
 pub(crate) use line::Line;
+use sink::{Sink, Target};
+
+/// The mode of a journal file: the broker's records are its own.
+const FILE_MODE: u32 = 0o600;
+
+/// Where a run's records go: a file, the sinks of `log_dest`, or both.
+/// Without either, standard error (Mosquitto's default).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Journal {
+    pub file: Option<PathBuf>,
+    pub sinks: Vec<Target>,
+}
+
+impl Journal {
+    /// The sinks a run opens: those named, or standard error when neither a
+    /// file nor a sink is.
+    #[must_use]
+    pub fn effective_sinks(&self) -> Vec<Target> {
+        if self.file.is_none() && self.sinks.is_empty() {
+            vec![Target::Stderr]
+        } else {
+            self.sinks.clone()
+        }
+    }
+}
 
 /// Same Linux monotonic clock as the independent client measurements.
 pub(crate) fn monotonic_ns() -> Option<u64> {
@@ -66,6 +93,7 @@ const OPS_KINDS: &[&str] = &[
     "connection_refused",
     "core_fault",
     "counters",
+    "events_dropped",
     "expiry_inventory",
     "input_capacity_refused",
     "log_checkpoint_failed",
@@ -76,6 +104,7 @@ const OPS_KINDS: &[&str] = &[
     "log_store_stalled",
     "message_expiry_clock",
     "message_expiry_retry_exhausted",
+    "mosquitto_db_found",
     "packet_refused",
     "ready",
     "receipt_policy",
@@ -85,6 +114,7 @@ const OPS_KINDS: &[&str] = &[
     "session_clock_checkpoint",
     "session_clock_degraded",
     "session_established",
+    "session_queue_dropped",
     "session_refused",
     "session_shutdown_completed",
     "session_timer_fallback",
@@ -487,12 +517,35 @@ impl Counted<'_> {
 
 #[derive(Clone)]
 pub struct Events {
-    log: Arc<Mutex<Log>>,
+    out: Arc<Outputs>,
     tallies: crate::sync::Arc<Tallies>,
     level: Level,
+    /// `connection_messages false`: the connection records are counted,
+    /// not written.
+    mute_connections: bool,
     /// Set for good by the first record that could not be written.
     lost: Arc<AtomicBool>,
 }
+
+/// The records `connection_messages false` counts instead of writing.
+const CONNECTION_KINDS: [&str; 2] = ["connection_closed", "connection_opened"];
+
+/// The outputs of a journal. With a file, a record takes its sequence and
+/// is written under the file's lock, then handed to each sink in that
+/// order. Without one, it takes its sequence from `seq` and goes to the
+/// sinks with no lock at all.
+struct Outputs {
+    file: Option<Mutex<Log>>,
+    sinks: Vec<Sink>,
+    /// The last sequence of a journal without a file.
+    seq: AtomicU64,
+    /// The process identity every record carries.
+    pid: u32,
+    /// Keyed by cause and command kind, both finite types: the map holds at
+    /// most one entry for each pair.
+    undecided: Mutex<BTreeMap<(UndecidedCause, Option<CommandKind>), Coalesced>>,
+}
+
 struct Log {
     file: File,
     path: PathBuf,
@@ -500,9 +553,6 @@ struct Log {
     seq: u64,
     bytes: usize,
     first_seq: u64,
-    /// Keyed by cause and command kind, both finite types: the map holds at
-    /// most one entry for each pair.
-    undecided: BTreeMap<(UndecidedCause, Option<CommandKind>), Coalesced>,
     /// The process identity every record carries.
     pid: u32,
     /// The buffer each record is formatted into, kept between records.
@@ -515,7 +565,19 @@ impl Events {
     /// Makes the next write of a record of `kind` fail, once.
     #[cfg(test)]
     pub(crate) fn fail_next_write_for_test(&self, kind: &'static str) {
-        self.log.lock().unwrap().fail_next = Some(kind);
+        self.log_for_test().lock().unwrap().fail_next = Some(kind);
+    }
+
+    /// The file of a journal opened on one.
+    #[cfg(test)]
+    fn log_for_test(&self) -> &Mutex<Log> {
+        self.out.file.as_ref().expect("a journal with a file")
+    }
+
+    /// Records the sinks dropped since the run started.
+    #[must_use]
+    pub fn dropped_by_sinks(&self) -> u64 {
+        self.out.sinks.iter().map(Sink::dropped).sum()
     }
 
     /// This journal, recording at `level`: a producer on another thread
@@ -536,6 +598,9 @@ impl Events {
     #[inline]
     #[must_use]
     pub fn records(&self, kind: &str) -> bool {
+        if self.muted(kind) {
+            return false;
+        }
         if self.level == Level::Audit {
             return true;
         }
@@ -587,12 +652,12 @@ impl Events {
         fields: impl FnOnce(u64) -> Value,
     ) -> io::Result<()> {
         let suppressed = {
-            let mut log = self
-                .log
+            let mut undecided = self
+                .out
+                .undecided
                 .lock()
                 .map_err(|_| io::Error::other("event lock"))?;
-            let log = &mut *log;
-            match log.undecided.get_mut(&(cause, kind)) {
+            match undecided.get_mut(&(cause, kind)) {
                 Some(last) if now.saturating_duration_since(last.written) < UNDECIDED_INTERVAL => {
                     last.suppressed = last.suppressed.saturating_add(1);
                     self.tallies.slow("store_result_undecided_suppressed");
@@ -603,7 +668,7 @@ impl Events {
                     std::mem::take(&mut last.suppressed)
                 }
                 None => {
-                    log.undecided.insert(
+                    undecided.insert(
                         (cause, kind),
                         Coalesced {
                             written: now,
@@ -664,6 +729,55 @@ impl Events {
     }
 
     pub fn open_at(path: &Path, level: Level) -> io::Result<Self> {
+        Ok(Self::from_outputs(
+            Some(Self::open_file(path)?),
+            Vec::new(),
+            level,
+        ))
+    }
+
+    /// The journal of a run: its file, if any, and its sinks, standard
+    /// error when it names neither ([`Journal::effective_sinks`]).
+    pub fn start(journal: &Journal, level: Level) -> io::Result<Self> {
+        let file = journal.file.as_deref().map(Self::open_file).transpose()?;
+        let sinks = journal
+            .effective_sinks()
+            .into_iter()
+            .map(Sink::spawn)
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(Self::from_outputs(file, sinks, level))
+    }
+
+    fn from_outputs(file: Option<Log>, sinks: Vec<Sink>, level: Level) -> Self {
+        Self {
+            out: Arc::new(Outputs {
+                file: file.map(Mutex::new),
+                sinks,
+                seq: AtomicU64::new(0),
+                pid: std::process::id(),
+                undecided: Mutex::new(BTreeMap::new()),
+            }),
+            tallies: crate::sync::Arc::new(Tallies::new()),
+            level,
+            mute_connections: false,
+            lost: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// This journal, counting the connection records instead of writing
+    /// them when `messages` is false (`connection_messages`).
+    #[must_use]
+    pub fn with_connection_messages(mut self, messages: bool) -> Self {
+        self.mute_connections = !messages;
+        self
+    }
+
+    #[inline]
+    fn muted(&self, kind: &str) -> bool {
+        self.mute_connections && CONNECTION_KINDS.contains(&kind)
+    }
+
+    fn open_file(path: &Path) -> io::Result<Log> {
         let mut name = path.as_os_str().to_owned();
         name.push(".previous");
         let previous = PathBuf::from(name);
@@ -704,7 +818,11 @@ impl Events {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(path)?;
         file.try_lock().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -712,27 +830,25 @@ impl Events {
             )
         })?;
         drop(held_prior);
-        Ok(Self {
-            log: Arc::new(Mutex::new(Log {
-                file,
-                path: path.to_owned(),
-                previous,
-                seq: 0,
-                bytes: 0,
-                first_seq: 1,
-                undecided: BTreeMap::new(),
-                pid: std::process::id(),
-                line: Vec::with_capacity(MAX_RECORD),
-                #[cfg(test)]
-                fail_next: None,
-            })),
-            tallies: crate::sync::Arc::new(Tallies::new()),
-            level,
-            lost: Arc::new(AtomicBool::new(false)),
+        Ok(Log {
+            file,
+            path: path.to_owned(),
+            previous,
+            seq: 0,
+            bytes: 0,
+            first_seq: 1,
+            pid: std::process::id(),
+            line: Vec::with_capacity(MAX_RECORD),
+            #[cfg(test)]
+            fail_next: None,
         })
     }
     #[inline]
     pub fn emit(&self, kind: &str, fields: Value) -> io::Result<()> {
+        if self.muted(kind) {
+            self.tally_slow(kind);
+            return Ok(());
+        }
         if self.level == Level::Ops {
             if let Some(index) = fast_tally_index(kind) {
                 self.tallies.fast(index);
@@ -748,6 +864,10 @@ impl Events {
     /// Lazily builds the JSON fields only when `kind` is actually recorded.
     #[inline]
     pub fn emit_with(&self, kind: &str, fields: impl FnOnce() -> Value) -> io::Result<()> {
+        if self.muted(kind) {
+            self.tally_slow(kind);
+            return Ok(());
+        }
         if self.level == Level::Ops {
             if let Some(index) = fast_tally_index(kind) {
                 self.tallies.fast(index);
@@ -767,6 +887,10 @@ impl Events {
     /// new file.
     #[inline]
     pub(crate) fn emit_fields(&self, kind: &str, fields: impl Fn(&mut Line<'_>)) -> io::Result<()> {
+        if self.muted(kind) {
+            self.tally_slow(kind);
+            return Ok(());
+        }
         if self.level == Level::Ops {
             if let Some(index) = fast_tally_index(kind) {
                 self.tallies.fast(index);
@@ -804,14 +928,41 @@ impl Events {
         if written.is_err() {
             self.lost.store(true, Ordering::Release);
         }
+        if !self.out.sinks.is_empty() {
+            self.announce_drops();
+        }
         written
     }
 
+    /// One `events_dropped` record for each sink whose writes resumed after
+    /// it dropped records (`Sink::take_owed`). Its own drop, if any, is
+    /// announced by a later record.
+    #[cold]
+    fn announce_drops(&self) {
+        let now = monotonic_ns().unwrap_or(0);
+        for sink in &self.out.sinks {
+            let dropped = sink.take_owed(now);
+            if dropped == 0 {
+                continue;
+            }
+            let name = sink.name();
+            let written = self.write_record("events_dropped", &|line| {
+                line.object("details", |details| {
+                    details.u64_text("dropped", dropped);
+                    details.str("sink", name);
+                });
+            });
+            if written.is_err() {
+                self.lost.store(true, Ordering::Release);
+            }
+        }
+    }
+
     fn write_record(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
-        let mut log = self
-            .log
-            .lock()
-            .map_err(|_| io::Error::other("event lock"))?;
+        let Some(file) = &self.out.file else {
+            return self.write_to_sinks(kind, fields);
+        };
+        let mut log = file.lock().map_err(|_| io::Error::other("event lock"))?;
         #[cfg(test)]
         if log.fail_next == Some(kind) {
             log.fail_next = None;
@@ -820,11 +971,52 @@ impl Events {
         let log = &mut *log;
         let mut line = std::mem::take(&mut log.line);
         let written = Self::write_locked(log, &mut line, kind, fields);
+        if written.is_ok() {
+            // Under the lock: the sinks receive the records in sequence.
+            self.offer(kind, &line);
+        }
         if line.capacity() > LINE_CAPACITY {
             line = Vec::with_capacity(MAX_RECORD);
         }
         log.line = line;
         written
+    }
+
+    /// A journal without a file: the record takes the next sequence and is
+    /// formatted into a line of its own, which the sinks take, without a
+    /// lock. A record refused for its size keeps its sequence: the gap
+    /// shows it.
+    fn write_to_sinks(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
+        let seq = self
+            .out
+            .seq
+            .fetch_add(1, Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("event counter"))?;
+        let mut line = Vec::new();
+        event_bytes(&mut line, seq, kind, self.out.pid, fields)?;
+        let severity = sink::severity(kind);
+        let (last, others) = self
+            .out
+            .sinks
+            .split_last()
+            .ok_or_else(|| io::Error::other("journal without output"))?;
+        for sink in others {
+            sink.offer(severity, line.clone());
+        }
+        last.offer(severity, line);
+        Ok(())
+    }
+
+    /// Hands a copy of a record written to the file to every sink.
+    fn offer(&self, kind: &str, line: &[u8]) {
+        if self.out.sinks.is_empty() {
+            return;
+        }
+        let severity = sink::severity(kind);
+        for sink in &self.out.sinks {
+            sink.offer(severity, line.to_vec());
+        }
     }
 
     fn write_locked(
@@ -864,6 +1056,7 @@ impl Events {
             let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(FILE_MODE)
                 .open(&log.path)?;
             file.try_lock().map_err(|_| {
                 io::Error::new(
@@ -933,6 +1126,7 @@ pub fn operation(id: OperationId) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     struct Directory(std::path::PathBuf);
@@ -1080,7 +1274,7 @@ mod tests {
             })
             .unwrap();
         {
-            let mut log = events.log.lock().unwrap();
+            let mut log = events.log_for_test().lock().unwrap();
             log.seq = 9_998;
             // The record does not fit in the current file: it rotates.
             log.bytes = MAX_LOG - MAX_RECORD + 1;
@@ -1278,6 +1472,125 @@ mod tests {
         let cur_rows = read(&path);
         assert_eq!(cur_rows[0]["details"]["run"], 3);
     }
+
+    #[test]
+    fn a_journal_file_is_readable_by_the_broker_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        drop(Events::open(&path).unwrap());
+        // The next run rotates it and opens a new one.
+        let events = Events::open(&path).unwrap();
+        events.emit("starting", json!({})).unwrap();
+        for file in [&path, &directory.0.join("events.jsonl.previous")] {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
+    }
+
+    /// A journal with no file and no sink writes to standard error, as
+    /// Mosquitto does without `log_dest`.
+    #[test]
+    fn without_a_file_or_a_sink_the_journal_goes_to_standard_error() {
+        assert_eq!(Journal::default().effective_sinks(), [Target::Stderr]);
+        let file_only = Journal {
+            file: Some(PathBuf::from("events.jsonl")),
+            sinks: Vec::new(),
+        };
+        assert!(file_only.effective_sinks().is_empty());
+        let stdout = Journal {
+            file: None,
+            sinks: vec![Target::Stdout],
+        };
+        assert_eq!(stdout.effective_sinks(), [Target::Stdout]);
+    }
+
+    fn pipe_journal(file: Option<&Path>) -> (io::PipeReader, Events) {
+        let (reader, writer) = io::pipe().unwrap();
+        let sink = Sink::to_writer("stderr", Box::new(writer)).unwrap();
+        let file = file.map(|path| Events::open_file(path).unwrap());
+        let events = Events::from_outputs(file, vec![sink], Level::Audit);
+        (reader, events)
+    }
+
+    fn rows(text: &str) -> Vec<Value> {
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The file and a sink receive the same records, in the same order.
+    #[test]
+    fn a_sink_receives_what_the_file_receives() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let (mut reader, events) = pipe_journal(Some(&path));
+        events.emit("starting", json!({})).unwrap();
+        events
+            .emit("connection_opened", json!({"details":{"n":"1"}}))
+            .unwrap();
+        events.emit("stopped", json!({})).unwrap();
+        drop(events);
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(rows(&text), read(&path));
+    }
+
+    /// Without a file the records go to the sink in sequence, without a
+    /// lock. A reader that never reads holds nothing up; once it reads,
+    /// the next record is followed by one `events_dropped` record that
+    /// counts what was dropped, and the sequence shows where.
+    #[test]
+    fn drops_are_counted_and_announced_when_writes_resume() {
+        let (mut reader, events) = pipe_journal(None);
+        let offered = sink::QUEUE_LINES * 20;
+        let started = Instant::now();
+        for index in 0..offered {
+            events
+                .emit(
+                    "frame_queued",
+                    json!({"details":{"index":index.to_string()}}),
+                )
+                .unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(events.dropped_by_sinks() > 0);
+        assert!(!events.lost_records(), "a drop is not a lost record");
+        let reading = std::thread::spawn(move || {
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            text
+        });
+        // Once the reader drains the pipe, records are taken again, and a
+        // record past the announcement interval announces the count.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while events.out.sinks[0].unannounced() != 0 {
+            assert!(Instant::now() < deadline, "never announced");
+            events.emit("stopped", json!({})).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let dropped = events.dropped_by_sinks();
+        drop(events);
+        let rows = rows(&reading.join().unwrap());
+        let announced: u64 = rows
+            .iter()
+            .filter(|row| row["kind"] == "events_dropped")
+            .map(|row| {
+                assert_eq!(row["details"]["sink"], "stderr");
+                row["details"]["dropped"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(announced, dropped);
+        // Every record kept, in sequence; the gaps are the drops.
+        let seqs: Vec<u64> = rows.iter().map(sequence).collect();
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+        let total = *seqs.last().unwrap();
+        assert_eq!(total, rows.len() as u64 + dropped);
+    }
 }
 
 /// Loom harnesses of the counters summary (ADR 0072). The coordinator
@@ -1305,23 +1618,18 @@ mod loom_tests {
     /// coordinator's signal and the planted omission, if any.
     fn journal(wake: &Wake, planted: u8) -> Events {
         let file = OpenOptions::new().write(true).open("/dev/null").unwrap();
-        let events = Events {
-            log: Arc::new(Mutex::new(Log {
-                file,
-                path: PathBuf::from("/dev/null"),
-                previous: PathBuf::from("/dev/null"),
-                seq: 0,
-                bytes: 0,
-                first_seq: 1,
-                undecided: BTreeMap::new(),
-                pid: std::process::id(),
-                line: Vec::new(),
-                fail_next: None,
-            })),
-            tallies: crate::sync::Arc::new(Tallies::new()),
-            level: Level::Ops,
-            lost: Arc::new(AtomicBool::new(false)),
+        let log = Log {
+            file,
+            path: PathBuf::from("/dev/null"),
+            previous: PathBuf::from("/dev/null"),
+            seq: 0,
+            bytes: 0,
+            first_seq: 1,
+            pid: std::process::id(),
+            line: Vec::new(),
+            fail_next: None,
         };
+        let events = Events::from_outputs(Some(log), Vec::new(), Level::Ops);
         events.tallies.planted.store(planted, Ordering::Relaxed);
         events.notify(wake);
         events
