@@ -1,9 +1,9 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-index 324497d5..dd6f5b85 100644
+index c2f335943..25ed6502f 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-@@ -321,7 +321,8 @@ impl RouteIndex {
-                 if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
+@@ -428,7 +428,8 @@ impl RouteIndex {
+                 {
                      continue;
                  }
 -                let effective = route.max_qos.min(qos);
@@ -12,7 +12,7 @@ index 324497d5..dd6f5b85 100644
                  let existing = if let Some(positions) = &wide_positions {
                      positions.get(&route.target).copied()
                  } else {
-@@ -458,7 +459,8 @@ mod reference {
+@@ -565,7 +566,8 @@ mod reference {
              if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
                  continue;
              }
