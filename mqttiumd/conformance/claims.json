@@ -1589,40 +1589,6 @@
     },
     {
       "version": "5.0",
-      "statement": "MQTT-3.2.2-12",
-      "witness": {
-        "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
-        "test": "a_will_qos_beyond_the_profile_is_refused_then_closed",
-        "package": "mqttiumd",
-        "target": "connect_wire",
-        "path": "a_will_qos_beyond_the_profile_is_refused_then_closed"
-      },
-      "assertion": "will-qos-refused",
-      "mutant": {
-        "runtime": "will-qos2-accepted"
-      },
-      "mutant_does": "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted",
-      "review": {
-        "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
-      },
-      "excludes": "Excludes accepting a CONNECT whose Will QoS 2 exceeds the server\u2019s capability or keeping the connection open after refusal.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "50a04fc740c34e0d8ea38ab2a8eba8a2355052096147659c5f199e62a36b8dde",
-        "mutant": "a8b8146d77dd4e63906ebcc248545f36ff8f6a032cd894e4b5a1c00d35e2e758"
-      },
-      "reference": {
-        "mosquitto": "2.1.4",
-        "result": "failed-at-assertion",
-        "class": "witness-encodes-broker-choice",
-        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
-      }
-    },
-    {
-      "version": "5.0",
       "statement": "MQTT-3.1.4-1",
       "witness": {
         "kind": "native",
@@ -2549,40 +2515,6 @@
         "at": "cb04a51e",
         "witness": "200df8eaa516f3a20c2b6dceb041d2e87944b2e87e719893af534e46c3c0c8eb",
         "mutant": "ccb5af0484bc6b93cb7451799e7651ef899ce56c1ef057e8c33e4692f86097a5"
-      }
-    },
-    {
-      "version": "5.0",
-      "statement": "MQTT-3.2.2-12",
-      "witness": {
-        "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
-        "test": "a_will_qos_beyond_the_profile_is_refused_then_closed",
-        "package": "mqttiumd",
-        "target": "connect_wire",
-        "path": "a_will_qos_beyond_the_profile_is_refused_then_closed"
-      },
-      "assertion": "will-qos-not-supported",
-      "mutant": {
-        "runtime": "will-qos-reason-unspecific"
-      },
-      "mutant_does": "A CONNECT with Will QoS 2 is refused with 0x83 instead of 0x9B",
-      "review": {
-        "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
-      },
-      "excludes": "Excludes refusing unsupported Will QoS 2 with a reason other than 0x9B or leaving the connection open afterward.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "cc5e028a1fa01766c0bf7578ac62941303d42c55bf516845b54b26fcb56c09a4",
-        "mutant": "6fdda13563c973c61dacc821760e140cebc4a3817aae2b012ba8c46a3c2575a6"
-      },
-      "reference": {
-        "mosquitto": "2.1.4",
-        "result": "unrelated-failure",
-        "class": "witness-encodes-broker-choice",
-        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
       }
     },
     {
@@ -5712,13 +5644,7 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session or on the 0x97 session-quota refusal.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "89d192f4d2d71813274975f469c7850ea50174068b3f3683c10250cc251fbabe",
-        "mutant": "e37b4cce10510bc5a1b2325d70be9efdc0b516877cbf8d261f374e4a317a0505"
-      }
+      "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session or on the 0x97 session-quota refusal."
     },
     {
       "version": "5.0",
@@ -5740,13 +5666,7 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes setting Session Present on the 0x80 CONNACK returned when session open encounters a full Will table.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "334348b708307c19df99f7c6f32898dd9f363f247083d2598c0e9857a3025e42",
-        "mutant": "cdfaf7e30d94fb0cebcdda4b44dbf5c05c48053199e182844c56517b88693d85"
-      }
+      "excludes": "Excludes setting Session Present on the 0x80 CONNACK returned when session open encounters a full Will table."
     },
     {
       "version": "3.1.1",
@@ -5769,12 +5689,6 @@
         "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes setting Session Present in a refusal CONNACK for a ClientId independently shown to have a resumable session.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "2936010d5f067b97e917031e8ee0f118a69fb3dcc0874513e7ab8723da235ebc",
-        "mutant": "31fe5a14e14d22d197765793c92853a3b95aa7ab0c407521a270dec39adfac23"
-      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -6380,13 +6294,7 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes sending DISCONNECT before a successful CONNACK when the initial CONNECT has a reserved flag set or requests unsupported Will QoS.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "e2ce2f69dbacd091a65a0bce16253f06298394f59668728ffef5e90b8edb2a0c",
-        "mutant": "60ecbd626d2c1ff4188ce543143b8df2117eb50a3d1be081b354866ca3d44f6f"
-      }
+      "excludes": "Excludes sending DISCONNECT before a successful CONNACK when the initial CONNECT has a reserved flag set or requests unsupported Will QoS."
     },
     {
       "version": "5.0",
@@ -7662,24 +7570,18 @@
       "mutant": {
         "runtime": "will-qos-refusal-kept-open"
       },
-      "mutant_does": "A CONNACK 0x9B refusal is not followed by the close",
+      "mutant_does": "An MQTT 5 CONNECT refused for its Will Delay Interval (CONNACK 0x83) is not closed by the refusal",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
-        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+        "note": "Mosquitto 2.1.4 accepts a Will Delay Interval, which this profile refuses, so the refusal this witness reads never comes from it; the statement binds the refusing server."
       },
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes leaving the connection open after the 0x9B CONNECT refusal with its CONNACK sent or suppressed, or after sending DISCONNECT 0x81 or 0x82 to the established client.",
-      "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "adff9f53",
-        "witness": "228d2011084ae31c94a8316f2de4f1549c0d4e36870862150be9cc5d5b7ede4e",
-        "mutant": "3683ccb2d599a83ffc69a1e811ca8243a0278c208b7f840af66a729bd78c4d31"
-      }
+      "excludes": "Excludes leaving the connection open after a CONNACK 0x83 refusing a Will Delay Interval, written or suppressed by Maximum Packet Size 4."
     },
     {
       "version": "5.0",
@@ -7701,13 +7603,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x80 is sent or when Maximum Packet Size 4 suppresses it.",
-      "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "adff9f53",
-        "witness": "bb3ad8d89b4220c482795785e11645780c6ed26a7717cc385b441b747b4bb071",
-        "mutant": "2b1e8bab868f19b7238336ba66549b1a5bd74cc4e6f6e84e021f52afe10660ae"
-      }
+      "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x80 is sent or when Maximum Packet Size 4 suppresses it."
     },
     {
       "version": "5.0",
@@ -8756,13 +8652,7 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83, 0x85, 0x8C or 0x9B.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "80863a2b325ff3b759e338fc38b0caad43405e6772a1be8cfd57ae29e78e2abd",
-        "mutant": "364312082d6e04cb2cc5889be40495b2ec74b6d74fba4fa9e74ca9bdad6390e0"
-      }
+      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83, 0x85, 0x8C or 0x9B."
     },
     {
       "version": "5.0",
@@ -8784,13 +8674,7 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying the boundary reason 0x80.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "8b0e66c0e52abde0dbb06cffbff0ab56883d037873217059e32299ec84ec35ec",
-        "mutant": "8701a87294868aa3e3cd305ad98ed530d208151ccec3abfa6dac25c6dc889fcf"
-      }
+      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying the boundary reason 0x80."
     },
     {
       "version": "5.0",
