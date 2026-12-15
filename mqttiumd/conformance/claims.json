@@ -8731,6 +8731,120 @@
         "mutant": "abfbd026c9b28e2ad7f38335c0e223bfcdd27ac49ab14cdd4b6c2c4abdb8b049"
       },
       "excludes": "Excludes retiring the resumed QoS 1 delivery on a wrong-identifier PUBACK or retaining it after the matching PUBACK."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-17",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+        "test": "a_flagged_user_name_is_read",
+        "package": "mqttiumd",
+        "target": "credentials_wire",
+        "path": "a_flagged_user_name_is_read"
+      },
+      "assertion": "user-name-read",
+      "mutant": {
+        "runtime": "user-name-flag-ignored"
+      },
+      "mutant_does": "With the User Name Flag set, the CONNECT is read as if no User Name were present",
+      "needs": "review",
+      "excludes": "Excludes a broker that, with the User Name Flag set, does not take the next field of the payload as the User Name: its CONNECT with a User Name and a Password would not be admitted by the password file."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-19",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+        "test": "a_flagged_password_is_read",
+        "package": "mqttiumd",
+        "target": "credentials_wire",
+        "path": "a_flagged_password_is_read"
+      },
+      "assertion": "password-read",
+      "mutant": {
+        "runtime": "password-flag-ignored"
+      },
+      "mutant_does": "With the Password Flag set, the CONNECT is read as if no Password were present",
+      "needs": "review",
+      "excludes": "Excludes a broker that, with the Password Flag set, does not take the field after the User Name as the Password: the right Password would not admit the user."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.3-12",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+        "test": "an_ill_formed_user_name_is_refused",
+        "package": "mqttiumd",
+        "target": "credentials_wire",
+        "path": "an_ill_formed_user_name_is_refused"
+      },
+      "assertion": "user-name-utf8-refused",
+      "mutant": {
+        "runtime": "user-name-utf8-unchecked"
+      },
+      "mutant_does": "The CONNECT User Name is read as Binary Data, its UTF-8 unchecked",
+      "needs": "review",
+      "excludes": "Excludes a broker that admits a CONNECT whose User Name is not well-formed UTF-8 (an overlong encoding of '/', or a surrogate), even where anonymous access is allowed."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-19",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+        "test": "a_legacy_flagged_user_name_is_read",
+        "package": "mqttiumd",
+        "target": "credentials_wire",
+        "path": "a_legacy_flagged_user_name_is_read"
+      },
+      "assertion": "legacy-user-name-read",
+      "mutant": {
+        "runtime": "legacy-user-name-flag-ignored"
+      },
+      "mutant_does": "With the User Name Flag set, the MQTT 3.1.1 CONNECT is read as if no User Name were present",
+      "needs": "review",
+      "excludes": "Excludes a broker that, with the User Name Flag set, does not take the next field of an MQTT 3.1.1 payload as the User Name."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-21",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+        "test": "a_legacy_flagged_password_is_read",
+        "package": "mqttiumd",
+        "target": "credentials_wire",
+        "path": "a_legacy_flagged_password_is_read"
+      },
+      "assertion": "legacy-password-read",
+      "mutant": {
+        "runtime": "legacy-password-flag-ignored"
+      },
+      "mutant_does": "With the Password Flag set, the MQTT 3.1.1 CONNECT is read as if no Password were present",
+      "needs": "review",
+      "excludes": "Excludes a broker that, with the Password Flag set, does not take the field after the User Name of an MQTT 3.1.1 payload as the Password."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.3-11",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+        "test": "a_legacy_ill_formed_user_name_is_closed_without_connack",
+        "package": "mqttiumd",
+        "target": "credentials_wire",
+        "path": "a_legacy_ill_formed_user_name_is_closed_without_connack"
+      },
+      "assertion": "legacy-user-name-utf8-closed",
+      "mutant": {
+        "runtime": "legacy-user-name-utf8-unchecked"
+      },
+      "mutant_does": "The MQTT 3.1.1 CONNECT User Name is read as Binary Data, its UTF-8 unchecked",
+      "needs": "review",
+      "excludes": "Excludes a broker that admits an MQTT 3.1.1 CONNECT whose User Name is not well-formed UTF-8."
     }
   ]
 }

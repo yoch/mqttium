@@ -102,6 +102,35 @@ stores), `ownership` in the core, `will_qos_wire`.
 
 ### C
 
+Part 1, passwords. `auth::passwd` reads the file `mosquitto_passwd` writes,
+as Mosquitto 2.1.4 reads it (measured line by line): `$7$` (PBKDF2-HMAC-SHA512)
+and `$6$` lines, salts of 12 or 64 bytes, canonical base64; comments, blank
+lines and lines without `:` are ignored; any other line it cannot decode, a
+duplicate user, an `argon2id` line (refused by the installed Mosquitto build
+too) and a `$7$` count above `MAX_ITERATIONS` (300,000: a single hash of
+about 241 ms on the target board) refuse the start, naming the line and never
+its content. `auth::gate` decides a CONNECT as Mosquitto: an empty User Name
+or Password counts as absent; without a password file, credentials are
+ignored and `allow_anonymous` decides; with one, no User Name is anonymous, a
+User Name without a Password is refused, and a User Name with a Password is
+checked. Every refusal is one answer, MQTT 5 0x87 / MQTT 3.1.1 return code 5,
+whether the user is unknown or the password wrong. A name nobody verified is
+still the principal where no password file applies
+(`gate::claimed_name_is_principal`, the one place of that choice).
+
+Checks run off the coordinator in `auth::pool`: two workers, a queue as deep
+as they drain inside the CONNECT deadline at the costliest count (one hash
+calibrates the cost per iteration at start), at most four pending checks per
+source address; a CONNECT that cannot be queued is answered busy at once
+(0x89 / return code 3). A check whose connection has gone stops within 1,024
+iterations; an unknown user costs a hash at the costliest count of the file.
+The packets behind a CONNECT wait as behind one whose session opens. The
+journal records `credentials_refused` (stage, reason) and `connect_busy`;
+it never holds a user name or a password. The listener of a broker started
+from its command line, and the pinned-certificate listener, do not offer
+credentials: a CONNECT that sets either flag is refused as before (0x83 /
+return code 4).
+
 ### D
 
 ### E

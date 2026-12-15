@@ -3,5 +3,6 @@
 //! rules.
 
 pub mod acl;
+pub mod gate;
 pub mod passwd;
 pub mod pool;

@@ -29,6 +29,7 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
         tls: None,
         delivery_shards: 0,
         settings: mqttiumd::settings::Settings::default(),
+        auth: Vec::new(),
     }
 }
 

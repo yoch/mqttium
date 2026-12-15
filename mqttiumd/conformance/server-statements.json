@@ -660,12 +660,20 @@
         "id": "MQTT-3.1.2-17",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+            "test": "a_flagged_user_name_is_read",
+            "assertion": "user-name-read"
+          }
+        ],
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Not offered: a CONNECT with the User Name or Password flag is parsed, then refused with CONNACK 0x83 and closed."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_user_name_is_read`: on a listener with `password_file` and `allow_anonymous false`, an MQTT 5 CONNECT with the User Name Flag, the User Name `alice` and her Password is admitted (CONNACK 0) while the same Password under another User Name is refused (0x87, the guard): the User Name is read from the payload (`user-name-read`). Runtime mutant `user-name-flag-ignored` (`codec::connect_user_name`) reads no User Name: the Password is taken for it and the trailing field makes the CONNECT malformed."
       },
       {
         "id": "MQTT-3.1.2-18",
@@ -687,12 +695,20 @@
         "id": "MQTT-3.1.2-19",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+            "test": "a_flagged_password_is_read",
+            "assertion": "password-read"
+          }
+        ],
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Not offered: a CONNECT with the User Name or Password flag is parsed, then refused with CONNACK 0x83 and closed."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_password_is_read`: on a listener with `password_file`, an MQTT 5 CONNECT with the Password Flag and the right Password is admitted while a wrong one is refused (0x87, the guard) (`password-read`). Runtime mutant `password-flag-ignored` (`codec::connect_password`) reads no Password: the trailing field makes the CONNECT malformed."
       },
       {
         "id": "MQTT-3.1.2-20",
@@ -1072,12 +1088,20 @@
         "id": "MQTT-3.1.3-12",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+            "test": "an_ill_formed_user_name_is_refused",
+            "assertion": "user-name-utf8-refused"
+          }
+        ],
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Not offered: a CONNECT with the User Name or Password flag is parsed, then refused with CONNACK 0x83 and closed."
+        "note": "Witnessed on the wire by `credentials_wire.rs::an_ill_formed_user_name_is_refused`: on a listener with `allow_anonymous true` and no password file, a User Name holding C0 AF or ED A0 80 makes the MQTT 5 CONNECT malformed (CONNACK 0x81 or the close, never an admission), a well-formed one is admitted (the guard) (`user-name-utf8-refused`). Runtime mutant `user-name-utf8-unchecked` (`codec::connect_user_name`) reads it as Binary Data: the client is admitted anonymously."
       },
       {
         "id": "MQTT-3.1.4-1",
@@ -4432,7 +4456,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::matching_does_not_normalize_a_topic_name`): a subscriber of n/U+00E9 (composed) reads, before a fence, only the publication on the composed name, not the one on n/e U+0301 (decomposed, canonically equivalent) (`no-normalization`). Runtime mutant `topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `\u00e9/#` the topic `e/x`."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::matching_does_not_normalize_a_topic_name`): a subscriber of n/U+00E9 (composed) reads, before a fence, only the publication on the composed name, not the one on n/e U+0301 (decomposed, canonically equivalent) (`no-normalization`). Runtime mutant `topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `é/#` the topic `e/x`."
       },
       {
         "id": "MQTT-4.8.2-1",
@@ -5434,12 +5458,20 @@
         "id": "MQTT-3.1.2-19",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+            "test": "a_legacy_flagged_user_name_is_read",
+            "assertion": "legacy-user-name-read"
+          }
+        ],
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Not offered: a CONNECT with the User Name or Password flag is parsed, then refused with CONNACK return code 0x04 and closed."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_flagged_user_name_is_read`: the MQTT 3.1.1 form of the MQTT 5 claim of MQTT-3.1.2-17 (admitted with return code 0; another User Name refused with return code 5) (`legacy-user-name-read`). Runtime mutant `legacy-user-name-flag-ignored`."
       },
       {
         "id": "MQTT-3.1.2-20",
@@ -5461,12 +5493,20 @@
         "id": "MQTT-3.1.2-21",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+            "test": "a_legacy_flagged_password_is_read",
+            "assertion": "legacy-password-read"
+          }
+        ],
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Not offered: a CONNECT with the User Name or Password flag is parsed, then refused with CONNACK return code 0x04 and closed."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_flagged_password_is_read`: the MQTT 3.1.1 form of the MQTT 5 claim of MQTT-3.1.2-19 (`legacy-password-read`). Runtime mutant `legacy-password-flag-ignored`."
       },
       {
         "id": "MQTT-3.1.2-22",
@@ -5668,12 +5708,20 @@
         "id": "MQTT-3.1.3-11",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+            "test": "a_legacy_ill_formed_user_name_is_closed_without_connack",
+            "assertion": "legacy-user-name-utf8-closed"
+          }
+        ],
+        "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Not offered: a CONNECT with the User Name or Password flag is parsed, then refused with CONNACK return code 0x04 and closed."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_ill_formed_user_name_is_closed_without_connack`: an MQTT 3.1.1 User Name holding C0 AF or ED A0 80 closes the connection without a CONNACK; a well-formed one is admitted (the guard) (`legacy-user-name-utf8-closed`). Runtime mutant `legacy-user-name-utf8-unchecked`."
       },
       {
         "id": "MQTT-3.1.4-1",
@@ -7398,7 +7446,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::legacy_matching_does_not_normalize_a_topic_name`, level 4): as the 5.0 row (`legacy-no-normalization`). Runtime mutant `legacy-topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `\u00e9/#` the topic `e/x`."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::legacy_matching_does_not_normalize_a_topic_name`, level 4): as the 5.0 row (`legacy-no-normalization`). Runtime mutant `legacy-topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `é/#` the topic `e/x`."
       },
       {
         "id": "MQTT-4.8.0-1",

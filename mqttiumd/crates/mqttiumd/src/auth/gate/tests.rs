@@ -1,0 +1,115 @@
+use super::*;
+use crate::auth::passwd::{MAX_ITERATIONS, PasswordFile};
+
+/// `alice` / `alice-pw`, one PBKDF2 iteration (made up for the tests).
+fn table() -> Arc<PasswordFile> {
+    let digest = crate::auth::passwd::pbkdf2_sha512(b"alice-pw", &[1; 12], 1);
+    let b64 = |bytes: &[u8]| {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(A[(n >> (18 - 6 * i)) as usize & 63] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    };
+    let line = format!("alice:$7$1${}${}", b64(&[1; 12]), b64(&digest[..]));
+    Arc::new(PasswordFile::parse(line.as_bytes(), MAX_ITERATIONS).unwrap())
+}
+
+fn creds(user: Option<&str>, password: Option<&[u8]>) -> Credentials {
+    Credentials {
+        user_name: user.map(Box::from),
+        password: password.map(|p| zeroize::Zeroizing::new(p.to_vec())),
+        flagged: user.is_some() || password.is_some(),
+    }
+}
+
+fn user(name: &str) -> Decision {
+    Decision::Admit(PeerAuth::User(
+        mqttiumd_contract::packet::SharedBytes::copy_from(name.as_bytes(), name.len()).unwrap(),
+    ))
+}
+
+/// The matrix of the Mosquitto 2.1.4 runs: (user, password) by the
+/// listener's password file and `allow_anonymous`. "Check" then decides by
+/// the file. Pins who is anonymous and that every refusal is the same.
+#[test]
+fn credential_matrix_as_mosquitto() {
+    let anonymous = Decision::Admit(PeerAuth::Anonymous);
+    let cases: [(Option<&str>, Option<&[u8]>); 5] = [
+        (None, None),
+        (None, Some(b"x")),
+        (Some("alice"), None),
+        (Some("alice"), Some(b"alice-pw")),
+        (Some("zed"), Some(b"x")),
+    ];
+    let with_file = |allow_anonymous| ListenerAuth {
+        offered: true,
+        allow_anonymous,
+        passwords: Some(table()),
+    };
+    let without_file = |allow_anonymous| ListenerAuth {
+        offered: true,
+        allow_anonymous,
+        passwords: None,
+    };
+    let expect = [
+        // file, anonymous false
+        [Decision::Refuse, Decision::Refuse, Decision::Refuse, Decision::Check, Decision::Check],
+        // file, anonymous true: no fallback for a refused user
+        [anonymous.clone(), anonymous.clone(), Decision::Refuse, Decision::Check, Decision::Check],
+        // no file, anonymous false: everybody refused
+        [Decision::Refuse, Decision::Refuse, Decision::Refuse, Decision::Refuse, Decision::Refuse],
+        // no file, anonymous true: credentials ignored, the claimed name is
+        // the principal (`claimed_name_is_principal`)
+        [anonymous.clone(), anonymous.clone(), user("alice"), user("alice"), user("zed")],
+    ];
+    let scopes = [with_file(false), with_file(true), without_file(false), without_file(true)];
+    for (scope, row) in scopes.iter().zip(expect) {
+        for ((name, password), want) in cases.iter().zip(row) {
+            assert_eq!(decide(scope, &creds(*name, *password)), want, "{scope:?} {name:?}");
+        }
+    }
+    let file = table();
+    for ((name, password), want) in [
+        ((Some("alice"), Some(&b"alice-pw"[..])), user("alice")),
+        ((Some("alice"), Some(&b"wrong"[..])), Decision::Refuse),
+        ((Some("zed"), Some(&b"alice-pw"[..])), Decision::Refuse),
+    ] {
+        let c = creds(name, password);
+        let verified = file.check(c.user_name.as_deref().unwrap(), c.password.as_deref().unwrap());
+        assert_eq!(after_check(&c, verified), want);
+    }
+    assert_eq!((REFUSAL, BUSY), (0x87, 0x89));
+    // A listener that does not offer credentials refuses any that are
+    // flagged, empty ones included, and admits the rest as anonymous.
+    let native = ListenerAuth::native();
+    let mut empty = creds(None, None);
+    empty.flagged = true;
+    assert_eq!(decide(&native, &empty), Decision::OutsideProfile);
+    assert_eq!(decide(&native, &creds(Some("alice"), None)), Decision::OutsideProfile);
+    assert_eq!(decide(&native, &creds(None, None)), anonymous);
+}
+
+/// A user name longer than a session owner may be cannot own its session:
+/// refused (a difference from Mosquitto, which has no owner).
+#[test]
+fn a_name_longer_than_an_owner_is_refused() {
+    let open = ListenerAuth {
+        offered: true,
+        allow_anonymous: true,
+        passwords: None,
+    };
+    let limit = mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES;
+    let at = "u".repeat(limit);
+    let over = "u".repeat(limit + 1);
+    assert_eq!(decide(&open, &creds(Some(&at), None)), user(&at));
+    assert_eq!(decide(&open, &creds(Some(&over), None)), Decision::Refuse);
+}
