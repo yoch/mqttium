@@ -3418,7 +3418,7 @@ impl Owner {
                 effect,
                 items,
                 next,
-            } => self.plan_will_page(*effect, items.as_slice(), *next, draft),
+            } => self.plan_will_page(*effect, items.as_slice(), *next, draft, oracle.as_deref()),
             Input::MessageClock { .. } => Err(IMPOSSIBLE),
             Input::MessagesExpired { deliveries } => {
                 self.plan_messages_expired(deliveries.as_slice())
@@ -5722,7 +5722,7 @@ impl Owner {
                     self.will_stored_released();
                 }
             }
-            Change::Will(change) => self.apply_will(*change)?,
+            Change::Will(change) => self.apply_will(*change, oracle)?,
             Change::Nothing => {
                 self.last_step_may_unblock_work = false;
                 self.last_step_absorbed = true;

@@ -297,6 +297,7 @@ impl Owner {
         items: &[WillIntent],
         next: Option<OperationId>,
         draft: &mut Draft,
+        oracle: Option<&dyn InlineClaimOracle>,
     ) -> Result<super::Change, Stop> {
         let Some(read) = self.wills.read.filter(|read| read.effect == effect) else {
             return Ok(super::Change::Nothing);
@@ -406,8 +407,9 @@ impl Owner {
             }
         };
         // A QoS 1/2 receiver at its queue bound is skipped, as for any
-        // publication; the Will goes to the others.
-        let queue = self.plan_queue(&mut selected, None);
+        // publication, after the completions its delivery shard reported
+        // (`oracle`) are counted; the Will goes to the others.
+        let queue = self.plan_queue(&mut selected, oracle);
         let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let retain = intent.spec.retain && !refused;
         // No room for the answer of its `Persist`: the page waits for an
@@ -618,7 +620,11 @@ impl Owner {
             resolution: Some((deadline, effect)),
         })))
     }
-    pub(super) fn apply_will(&mut self, change: Change) -> Result<(), CoreFault> {
+    pub(super) fn apply_will<'o>(
+        &mut self,
+        change: Change,
+        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
+    ) -> Result<(), CoreFault> {
         match change {
             Change::Scan(read) => {
                 if read.after.is_none() {
@@ -649,7 +655,7 @@ impl Owner {
             Change::Submit(mut flight) => {
                 self.wills.read = None;
                 if let Some(queue) = flight.queue.take() {
-                    self.apply_queue(flight.in_flight.operation, *queue, &mut None);
+                    self.apply_queue(flight.in_flight.operation, *queue, oracle);
                 }
                 self.wills.flight = Some(flight);
                 self.wills.deferred = None;
