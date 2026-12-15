@@ -11821,10 +11821,10 @@ mod takeover_trace;
 mod timer_fallback;
 #[path = "runtime_tests/unemitted_refusal.rs"]
 mod unemitted_refusal;
-#[path = "runtime_tests/unread_output.rs"]
-mod unread_output;
 #[path = "runtime_tests/unread_answers.rs"]
 mod unread_answers;
+#[path = "runtime_tests/unread_output.rs"]
+mod unread_output;
 #[path = "runtime_tests/wait_bound_oracle.rs"]
 mod wait_bound_oracle;
 #[path = "runtime_tests/will_barrier_quiet.rs"]
