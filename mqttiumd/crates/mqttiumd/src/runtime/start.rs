@@ -390,7 +390,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         .map_err(event_failure)?
         .with_connection_messages(limits.settings.connection_messages);
     // The start-up report's warnings, in the journal as well.
-    for warning in &config.settings.startup_warnings {
+    for warning in &config.settings.startup_warnings.0 {
         events
             .emit("startup_warning", json!({"details": {"warning": warning}}))
             .map_err(event_failure)?;

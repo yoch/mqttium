@@ -2165,6 +2165,7 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool, listeners: &[ParsedListener]
 /// read (Mosquitto warns and starts; so does this).
 fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut acls: Vec<PathBuf> = Vec::new();
     for listener in listeners {
         let pinned = matches!(listener.transport, ListenerTransport::Pinned(_));
         let scope = &listener.security;
@@ -2182,6 +2183,11 @@ fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
                 listener.bind.describe()
             ));
         }
+        if let Some(file) = &scope.acl_file
+            && !acls.contains(file)
+        {
+            acls.push(file.clone());
+        }
         for file in [scope.password_file.clone(), scope.acl_file.clone()]
             .into_iter()
             .flatten()
@@ -2194,6 +2200,15 @@ fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
     for file in files {
         if let Some(warning) = readable_by_others(&file) {
             acc.warnings.push(warning);
+        }
+    }
+    // The access file's own warnings, as Mosquitto prints them: a pattern
+    // that substitutes neither `%u` nor `%c`.
+    for file in acls {
+        if let Ok(rules) = crate::auth::acl::load(&file) {
+            for warning in rules.warnings() {
+                acc.warnings.push(format!("{}: {warning}", file.display()));
+            }
         }
     }
 }
@@ -2280,7 +2295,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     let limits = resolve_limits(&mut acc, any_tls, &listeners);
     let auth = resolve_auth(&mut acc, &listeners);
     resolve_warnings(&mut acc, &listeners);
-    acc.settings.startup_warnings = acc.warnings.clone();
+    acc.settings.startup_warnings = crate::settings::StartupWarnings(acc.warnings.clone());
 
     if let Some(facility) = acc.log_facility {
         for sink in &mut acc.sinks {
@@ -2759,6 +2774,23 @@ log_dest file ./events.jsonl
     fn the_report_warns_of_unverified_names_and_world_readable_files() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("warnings");
+        let acl = dir.join("acl");
+        fs::write(&acl, "pattern read sensors/#\npattern read %u/#\n").unwrap();
+        let (report, _) = check(
+            &dir,
+            "acl.conf",
+            &format!(
+                "listener 1883 127.0.0.1\nallow_anonymous true\nacl_file {}\n",
+                acl.display()
+            ),
+        );
+        let patterns: Vec<_> = report
+            .warnings
+            .iter()
+            .filter(|w| w.contains("does not contain '%c' or '%u'"))
+            .collect();
+        assert_eq!(patterns.len(), 1, "{:?}", report.warnings);
+        assert!(patterns[0].contains("sensors/#"));
         let (report, _) = check(
             &dir,
             "a.conf",
