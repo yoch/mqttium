@@ -5003,42 +5003,82 @@ impl Runtime<'_> {
                 >= crate::receiving::MAXIMUM
     }
 
-    /// Whether a PINGREQ of this connection waits with its transport: the
-    /// answer to an earlier one is still owed, its PINGREQ in a lane of
-    /// the core, or its PINGRESP in the effect box (where a full output
-    /// keeps it). A client that does not read is then owed at most one
-    /// PINGRESP in the shared box, whatever it sends; one that reads is
-    /// answered before its next PINGREQ is taken. A connection whose input
-    /// ended is read to its end. Asked only when a PINGREQ is about to be
-    /// taken: no other packet pays for it.
+    /// Whether a packet of this connection that its broker answers with a
+    /// frame to it (`answered_with_frame`) waits with its transport, as
+    /// the `answers`-th such packet of this visit: a client that does not
+    /// read is owed at most one frame beyond what its output can take, so
+    /// a few of them cannot fill the shared effect box (whose slots every
+    /// open, admission, revocation and Will needs). Asked only once the
+    /// output refused a frame or a frame of this visit is owed: the first
+    /// such packet of a visit waits only when the output refused and a
+    /// frame of the connection is still owed (in the effect box, or a
+    /// packet of it in a lane of the core); each further one once the
+    /// visit owes as many frames as the output can take (`room`, read
+    /// once a visit). A client that reads keeps its room and never waits.
+    /// A connection whose input ended is read to its end.
     #[cold]
     #[inline(never)]
-    fn pingreq_waits(&self, generation: ConnectionGeneration) -> bool {
-        let pingreq = |input: &Input| {
-            matches!(
-                input,
-                Input::Packet {
-                    connection,
-                    packet: InboundPacket::Pingreq,
-                    ..
-                } if *connection == generation
-            )
-        };
-        self.peers
+    fn answer_waits(
+        &self,
+        generation: ConnectionGeneration,
+        answers: usize,
+        room: &mut Option<usize>,
+    ) -> bool {
+        let Some(peer) = self
+            .peers
             .get(&generation)
-            .is_some_and(|peer| peer.io.terminal_reason().is_none() && !peer.io.input_ended())
-            && (self.inputs.all().any(pingreq)
-                || self.deferred_inputs.iter().any(pingreq)
+            .filter(|peer| peer.io.terminal_reason().is_none() && !peer.io.input_ended())
+        else {
+            return false;
+        };
+        if answers == 0 {
+            let of = |input: &Input| input_connection(input) == Some(generation);
+            return self.inputs.all().any(of)
+                || self.ack_inputs.iter().any(of)
+                || self.deferred_inputs.iter().any(of)
                 || self.owner.outbox().pending().any(|pending| {
                     matches!(
                         pending.effect(),
-                        Effect::EmitFrame {
-                            connection,
-                            frame: OutboundFrame::Pingresp,
-                            ..
-                        } if connection.generation == generation
+                        Effect::EmitFrame { connection, .. } if connection.generation == generation
                     )
-                }))
+                });
+        }
+        answers >= *room.get_or_insert_with(|| peer.io.output_room().unwrap_or(usize::MAX))
+    }
+
+    /// Whether the broker answers the packet of first byte `first` with a
+    /// frame to its sender (`answer_waits`): a PINGREQ, a PUBREL (known or
+    /// not), a QoS 1 or 2 PUBLISH (admitted, refused or repeated), a PUBREC
+    /// (a PUBREL, again for each copy), a SUBSCRIBE or an UNSUBSCRIBE. A
+    /// PUBACK, a PUBCOMP, a QoS 0 PUBLISH and a DISCONNECT are not: what
+    /// they free may send a delivery, which its window bounds.
+    #[inline]
+    fn answered_with_frame(first: u8) -> bool {
+        match first >> 4 {
+            3 => first & 0x06 != 0,
+            5 | 6 | 8 | 10 | 12 => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the `answers`-th packet of this visit answered with a frame
+    /// waits (`answer_waits`); the first of a visit costs one atomic load
+    /// unless the output already refused.
+    #[inline]
+    fn answer_held(
+        &self,
+        generation: ConnectionGeneration,
+        first: u8,
+        answers: usize,
+        room: &mut Option<usize>,
+    ) -> bool {
+        Self::answered_with_frame(first)
+            && (answers != 0
+                || self
+                    .peers
+                    .get(&generation)
+                    .is_some_and(|peer| peer.io.output_refused()))
+            && self.answer_waits(generation, answers, room)
     }
 
     fn note_deferred_push(&mut self, input: &Input) {
@@ -12349,6 +12389,10 @@ impl Runtime<'_> {
                         let mut total_drained = 0usize;
                         let mut non_ack_drained = 0usize;
                         let mut saw_ack = false;
+                        // The packets of this visit answered with a frame,
+                        // and the room of the output once asked.
+                        let mut answers = 0usize;
+                        let mut output_room = None;
                         let max_non_ack = max_non_ack_per_peer;
                         const MAX_TOTAL_FAST: usize = 256;
                         loop {
@@ -12481,15 +12525,19 @@ impl Runtime<'_> {
                                             stopped_early = true;
                                             break;
                                         }
-                                        if first >> 4 == 12
-                                            && self.pingreq_waits(generation)
-                                            && let Some(peer) = self.peers.get_mut(&generation)
+                                        if self.answer_held(
+                                            generation,
+                                            first,
+                                            answers,
+                                            &mut output_room,
+                                        ) && let Some(peer) = self.peers.get_mut(&generation)
                                         {
                                             peer.cold_mut().held_packet =
                                                 Some((first, body, observed));
                                             stopped_early = true;
                                             break;
                                         }
+                                        answers += usize::from(Self::answered_with_frame(first));
                                         self.packet_at(generation, first, body, observed)?;
                                     }
                                     net::Incoming::Refused { code } => {
@@ -12552,6 +12600,8 @@ impl Runtime<'_> {
                     } else {
                         let mut one = std::mem::take(&mut self.scratch_incoming);
                         one.clear();
+                        let mut answers = 0usize;
+                        let mut output_room = None;
                         for _ in 0..max_non_ack_per_peer {
                             // A CONNECT can use one slot now and reserve one for Open.
                             // Leave the bytes with their socket reader until both fit.
@@ -12771,8 +12821,7 @@ impl Runtime<'_> {
                                         }
                                         break;
                                     }
-                                    if first >> 4 == 12
-                                        && self.pingreq_waits(generation)
+                                    if self.answer_held(generation, first, answers, &mut output_room)
                                         && let Some(peer) = self.peers.get_mut(&generation)
                                     {
                                         let cold = peer.cold_mut();
@@ -12784,6 +12833,7 @@ impl Runtime<'_> {
                                         }
                                         break;
                                     }
+                                    answers += usize::from(Self::answered_with_frame(first));
                                     self.packet_at(generation, first, body, observed)?
                                 }
                                 Ok(net::Incoming::Refused { code }) => {
@@ -13024,7 +13074,8 @@ impl Runtime<'_> {
 
     /// The cold state of an active connection before its input is read:
     /// a blocked output still waiting, deferred publications, requests, a
-    /// held prefix and a held PINGREQ whose earlier answer is still owed.
+    /// held prefix and a held packet answered with a frame while its output
+    /// refused one and a frame of it is still owed (`answer_waits`).
     /// `Some(backpressured)`, or `None` when it closed (cold: a plain
     /// connection has no cold state).
     #[cold]
@@ -13075,14 +13126,13 @@ impl Runtime<'_> {
             self.close_decided(generation, "receive_lookahead_capacity")?;
             return Ok(None);
         }
-        let ping_held = self
+        let answer_held = self
             .peers
             .get(&generation)
             .and_then(|peer| peer.cold.as_deref())
             .and_then(|cold| cold.held_packet.as_ref())
-            .is_some_and(|(first, ..)| first >> 4 == 12)
-            && self.pingreq_waits(generation);
-        Ok(Some(backpressured || blocked_prefix || ping_held))
+            .is_some_and(|&(first, ..)| self.answer_held(generation, first, 0, &mut None));
+        Ok(Some(backpressured || blocked_prefix || answer_held))
     }
 
     /// Closes `generation` when its waiting publication is past its wire
