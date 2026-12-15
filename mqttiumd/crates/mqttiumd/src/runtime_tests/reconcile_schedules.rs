@@ -650,3 +650,158 @@ fn reconcile_crash_mid_event_startup_total() {
         assert_eq!(runtime.owner.session_owners().count(), 3);
     });
 }
+
+/// A password-file line as `mosquitto_passwd` 2.1.4 writes it (`$7$`,
+/// 20,000 iterations): the made-up user `alice`, password `alice-pw`.
+const ALICE: &str = "alice:$7$20000$Oifmzs3wOfsje4ifDGqqMqvKt08nzIlJGNuhfrNdgMHMynERxI3VTW7iWQnQBDbuVdRAa+2iugKTZQAs/WXXSg==$tnf2AkZpiMRTtHxKEOgcC1Yh55bElsczUbivDMSCvER3GhBTgKGlQU4IPB7ckAgTwZuBXtAkPveBZdIfiLriqA==";
+
+/// The configuration file of a run that reloads: one listener, anonymous
+/// access off, `alice` in the password file, and `acl` (access rules) as
+/// its `acl_file` when given. Returns the file.
+fn write_config(directory: &Path, acl: Option<&str>) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let passwd = directory.join("passwd");
+    std::fs::write(&passwd, format!("{ALICE}\n")).unwrap();
+    std::fs::set_permissions(&passwd, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut text = format!(
+        "listener 1883 127.0.0.1\nallow_anonymous false\npassword_file {}\n",
+        passwd.display()
+    );
+    if let Some(rules) = acl {
+        let path = directory.join("acl");
+        std::fs::write(&path, rules).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        text.push_str(&format!("acl_file {}\n", path.display()));
+    }
+    let conf = directory.join("mosquitto.conf");
+    std::fs::write(&conf, text).unwrap();
+    conf
+}
+
+/// Gives the run the configuration of `conf` as the one in force, and the
+/// file a SIGHUP reads again.
+fn configure(runtime: &mut Runtime<'_>, conf: &Path) {
+    let (report, parsed) = crate::config::check_file(conf).unwrap();
+    let parsed = parsed.unwrap_or_else(|| panic!("{:?}", report.errors));
+    runtime.auth = crate::auth::gate::AuthState::new(parsed.auth.clone(), CONNECT_DEADLINE);
+    runtime.reload.source = Some(crate::runtime::reload::Source {
+        path: conf.to_owned(),
+        loaded: parsed,
+    });
+}
+
+/// `alice`'s CONNECT of `client`, with her password, at `version`.
+fn alice(client: &[u8], version: codec::Version) -> codec::Connect {
+    codec::Connect {
+        version,
+        credentials: codec::Credentials {
+            user_name: Some("alice".into()),
+            password: Some(zeroize::Zeroizing::new(b"alice-pw".to_vec())),
+            flagged: true,
+        },
+        ..connect_packet(client)
+    }
+}
+
+/// Full turns of the run at `now()` until `condition`.
+#[track_caller]
+fn turns_until(
+    runtime: &mut Runtime<'_>,
+    now: impl Fn() -> Instant,
+    condition: impl Fn(&Runtime<'_>) -> bool,
+) {
+    let deadline = Instant::now() + PATIENCE;
+    while !condition(runtime) {
+        assert!(Instant::now() < deadline, "the run did not progress");
+        runtime.turn_at(now()).unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A password check in flight when SIGHUP arrives: its verdict, judged
+/// under the table the reload replaced, is checked again under the new
+/// one; the CONNECT of the user the reload narrows is then held by the
+/// event, and goes on at its end (CONNACK accepted) — or, the event
+/// stalled, is answered busy at its CONNECT deadline (MQTT 5 0x89, MQTT
+/// 3.1.1 return code 3), never closed silently.
+#[test]
+fn reconcile_hash_in_flight_across_sighup_retry_hold_busy() {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config(directory, None));
+        let (first, mut socket) = peer(runtime);
+        runtime
+            .wait_for_credentials(first, alice(b"a1", codec::Version::V5))
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers[&first].connected
+        });
+        assert_eq!(read_frame(&mut socket).1.get(1), Some(&0), "CONNACK");
+        assert_eq!(runtime.auth.pool_counts().0, 1);
+        // The event cannot end while the check is under way.
+        runtime.reload.test_deferrals = u32::MAX;
+        let (second, mut client) = peer(runtime);
+        runtime
+            .wait_for_credentials(second, alice(b"a2", codec::Version::V5))
+            .unwrap();
+        write_config(directory, Some("user alice\ntopic read nothing/#\n"));
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "the reload did not begin");
+        turns_until(runtime, Instant::now, |r| r.reload_holds(second));
+        assert_eq!(
+            runtime.auth.pool_counts().0,
+            3,
+            "the verdict of the replaced table was not checked again"
+        );
+        // The event ends: the held CONNECT goes on.
+        runtime.reload.test_deferrals = 0;
+        turns_until(runtime, Instant::now, |r| {
+            r.reload.event.is_none() && r.session_requests.is_empty()
+        });
+        let (first_byte, body) = read_frame(&mut client);
+        assert_eq!((first_byte, body.get(1)), (0x20, Some(&0)), "not released");
+        // A stalled event: the held CONNECTs are answered busy at their
+        // deadline, MQTT 5 and MQTT 3.1.1.
+        runtime.reload.test_deferrals = u32::MAX;
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (v5, mut client5) = accepted_peer(runtime);
+        runtime
+            .wait_for_credentials(v5, alice(b"a3", codec::Version::V5))
+            .unwrap();
+        let (v311, mut client311) = accepted_peer(runtime);
+        runtime
+            .wait_for_credentials(v311, alice(b"a4", codec::Version::V311))
+            .unwrap();
+        write_config(
+            directory,
+            Some("user alice\ntopic read nothing/#\ntopic deny nothing/x\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(
+            runtime.reload.event.is_some(),
+            "the second reload did not begin"
+        );
+        turns_until(
+            runtime,
+            || clock.now(),
+            |r| r.reload_holds(v5) && r.reload_holds(v311),
+        );
+        assert_eq!(runtime.auth.pool_counts().0, 7);
+        let created = runtime.peers[&v5].created_instant(runtime.started);
+        clock.advance(created + CONNECT_DEADLINE - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(runtime.reload_holds(v5), "answered before its deadline");
+        clock.advance(Duration::from_millis(1));
+        runtime.turn_at(clock.now()).unwrap();
+        let (first_byte, body) = read_frame(&mut client5);
+        assert_eq!((first_byte, body.get(1)), (0x20, Some(&0x89)), "MQTT 5");
+        let (first_byte, body) = read_frame(&mut client311);
+        assert_eq!((first_byte, body.get(1)), (0x20, Some(&3)), "MQTT 3.1.1");
+        assert!(runtime.reload.event.is_some());
+        assert!(
+            runtime.peers[&first].connected,
+            "an unchanged user was closed"
+        );
+    });
+}
