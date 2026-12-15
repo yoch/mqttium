@@ -155,11 +155,15 @@ impl Client {
 
     fn read(&mut self) -> (u8, Vec<u8>) {
         let mut first = [0u8; 1];
-        self.stream.read_exact(&mut first).expect("read packet type");
+        self.stream
+            .read_exact(&mut first)
+            .expect("read packet type");
         let mut length = Vec::new();
         loop {
             let mut byte = [0u8; 1];
-            self.stream.read_exact(&mut byte).expect("read remaining length");
+            self.stream
+                .read_exact(&mut byte)
+                .expect("read remaining length");
             length.push(byte[0]);
             if byte[0] & 0x80 == 0 {
                 break;
@@ -237,7 +241,11 @@ fn mqtt5_publish_on_broker_topics_refused_with_0x87_connection_kept() {
     for (id, topic) in [(1u16, "$SYS/x"), (2, "$share/g/t")] {
         client.publish(id, topic, 1);
         let (first, puback) = client.read();
-        assert_eq!((first, puback.as_slice()), (0x40, &[0, id as u8, 0x87][..]), "{topic}");
+        assert_eq!(
+            (first, puback.as_slice()),
+            (0x40, &[0, id as u8, 0x87][..]),
+            "{topic}"
+        );
         client.alive();
     }
     client.publish(3, "$SYS/y", 2);
@@ -248,7 +256,11 @@ fn mqtt5_publish_on_broker_topics_refused_with_0x87_connection_kept() {
     client.alive();
     client.publish(3, "$SYS/z", 2);
     let (first, pubrec) = client.read();
-    assert_eq!((first, pubrec.as_slice()), (0x50, &[0, 3, 0x87][..]), "identifier reused");
+    assert_eq!(
+        (first, pubrec.as_slice()),
+        (0x50, &[0, 3, 0x87][..]),
+        "identifier reused"
+    );
     client.publish(0, "$SYS/q0", 0);
     client.alive();
     only_the_marker(&mut observer, &mut client);
@@ -267,7 +279,11 @@ fn mqtt311_publish_on_broker_topics_answered_plainly_not_routed() {
     assert_eq!((first, pubrec.as_slice()), (0x50, &[0, 2][..]));
     client.send(&packet(0x62, &2u16.to_be_bytes()));
     let (first, pubcomp) = client.read();
-    assert_eq!((first, pubcomp.as_slice()), (0x70, &[0, 2][..]), "the normal flow ends");
+    assert_eq!(
+        (first, pubcomp.as_slice()),
+        (0x70, &[0, 2][..]),
+        "the normal flow ends"
+    );
     client.publish(0, "$SYS/q0", 0);
     client.alive();
     only_the_marker(&mut observer, &mut client);

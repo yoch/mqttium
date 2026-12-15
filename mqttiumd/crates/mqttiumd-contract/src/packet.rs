@@ -412,7 +412,10 @@ mod tests {
         assert!(!PubackReason::NotAuthorized.is_success());
         assert!(Qos2Ack::Pubrec.accepts(0x87));
         assert!(!Qos2Ack::Pubcomp.accepts(0x87));
-        assert_ne!(AckReason::NotAuthorized, AckReason::ImplementationSpecificError);
+        assert_ne!(
+            AckReason::NotAuthorized,
+            AckReason::ImplementationSpecificError
+        );
     }
 
     // Record 0049: 0x10 is a success of the PUBACK, and no refusal maps to

@@ -100,7 +100,9 @@ impl fmt::Display for AclError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let what = match self.reason {
             AclErrorReason::Nul => "a NUL byte",
-            AclErrorReason::UnknownLine => "a line that is not `topic`, `pattern`, `user` or a comment",
+            AclErrorReason::UnknownLine => {
+                "a line that is not `topic`, `pattern`, `user` or a comment"
+            }
             AclErrorReason::MissingTopic => "`topic` or `pattern` without a topic",
             AclErrorReason::UnknownAccess => {
                 "an access that is not `read`, `write`, `readwrite` or `deny`"
@@ -281,7 +283,11 @@ impl AclRules {
 
     fn allowed(&self, principal: Option<&[u8]>, client: &[u8], topic: &[u8], want: u8) -> bool {
         if let Some(section) = self.section(principal) {
-            if section.denies.iter().any(|d| filter_matches(d, topic, None)) {
+            if section
+                .denies
+                .iter()
+                .any(|d| filter_matches(d, topic, None))
+            {
                 return false;
             }
             if section
@@ -309,7 +315,9 @@ impl AclRules {
             return false;
         }
         self.patterns.grants.iter().any(|g| {
-            g.access & want != 0 && applies(&g.filter) && filter_matches(&g.filter, topic, Some(subst))
+            g.access & want != 0
+                && applies(&g.filter)
+                && filter_matches(&g.filter, topic, Some(subst))
         })
     }
 
@@ -339,7 +347,9 @@ impl AclRules {
             .iter()
             .all(|d| !applies(d) || disjoint(d, filter, Some(subst)))
             && self.patterns.grants.iter().any(|g| {
-                g.access & READ != 0 && applies(&g.filter) && covers(&g.filter, filter, Some(subst), false)
+                g.access & READ != 0
+                    && applies(&g.filter)
+                    && covers(&g.filter, filter, Some(subst), false)
             })
     }
 }
@@ -489,15 +499,26 @@ fn tier_narrowed<'a>(
     new: impl Iterator<Item = &'a Section> + Clone,
     keep: impl Fn(&[u8]) -> bool + Copy,
 ) -> bool {
-    let lost_grant = old.clone().flat_map(|s| &s.grants).filter(|g| keep(&g.filter[..])).any(|g| {
-        !new.clone().flat_map(|s| &s.grants).any(|n| {
-            keep(&n.filter[..]) && n.access & g.access == g.access && covers(&n.filter, &g.filter, None, true)
-        })
-    });
+    let lost_grant = old
+        .clone()
+        .flat_map(|s| &s.grants)
+        .filter(|g| keep(&g.filter[..]))
+        .any(|g| {
+            !new.clone().flat_map(|s| &s.grants).any(|n| {
+                keep(&n.filter[..])
+                    && n.access & g.access == g.access
+                    && covers(&n.filter, &g.filter, None, true)
+            })
+        });
     lost_grant
-        || new.flat_map(|s| &s.denies).filter(|d| keep(&d[..])).any(|d| {
-            !old.clone().flat_map(|s| &s.denies).any(|o| keep(&o[..]) && covers(o, d, None, true))
-        })
+        || new
+            .flat_map(|s| &s.denies)
+            .filter(|d| keep(&d[..]))
+            .any(|d| {
+                !old.clone()
+                    .flat_map(|s| &s.denies)
+                    .any(|o| keep(&o[..]) && covers(o, d, None, true))
+            })
 }
 
 /// Whether `principal` may have lost a right going from `old` to `new`

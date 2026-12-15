@@ -21,7 +21,11 @@ fn write(p: &AclPolicy, user: Option<&str>, client: &str, topic: &str) -> bool {
 }
 
 fn covered(p: &AclPolicy, user: Option<&str>, client: &str, filter: &str) -> bool {
-    p.covers(user.map(str::as_bytes), client.as_bytes(), filter.as_bytes())
+    p.covers(
+        user.map(str::as_bytes),
+        client.as_bytes(),
+        filter.as_bytes(),
+    )
 }
 
 // --- 1. The file format ---
@@ -93,7 +97,11 @@ fn parser_skips_leading_spaces_before_a_keyword() {
 fn parser_refuses_bad_lines_with_their_number() {
     for (text, line, reason) in [
         ("foo bar\n", 1, AclErrorReason::UnknownLine),
-        ("topic read a\n  # indented comment\n", 2, AclErrorReason::UnknownLine),
+        (
+            "topic read a\n  # indented comment\n",
+            2,
+            AclErrorReason::UnknownLine,
+        ),
         ("topic\tread a\n", 1, AclErrorReason::UnknownLine),
         ("\ttopic read a\n", 1, AclErrorReason::UnknownLine),
         ("\n\ntopic\n", 3, AclErrorReason::MissingTopic),
@@ -104,7 +112,11 @@ fn parser_refuses_bad_lines_with_their_number() {
         ("topic read a/#/b\n", 1, AclErrorReason::InvalidTopic),
         ("topic read a/b#\n", 1, AclErrorReason::InvalidTopic),
         ("topic read a+/b\n", 1, AclErrorReason::InvalidTopic),
-        ("pattern read devices/%u+\n", 1, AclErrorReason::InvalidTopic),
+        (
+            "pattern read devices/%u+\n",
+            1,
+            AclErrorReason::InvalidTopic,
+        ),
         ("topic read a\0b\n", 1, AclErrorReason::Nul),
     ] {
         let e = err(text);
@@ -116,7 +128,10 @@ fn parser_refuses_bad_lines_with_their_number() {
 #[test]
 fn a_pattern_without_a_substitution_is_warned_of() {
     let r = rules("topic read t\npattern read pub/#\npattern deny a/%u\npattern read x-%c/y\n");
-    assert_eq!(r.warnings(), ["ACL pattern 'pub/#' does not contain '%c' or '%u'"]);
+    assert_eq!(
+        r.warnings(),
+        ["ACL pattern 'pub/#' does not contain '%c' or '%u'"]
+    );
     assert!(rules("topic read a\n").warnings().is_empty());
 }
 
@@ -132,7 +147,10 @@ fn parser_bounds_the_levels_of_a_rule() {
     let deep = "a/".repeat(MAX_SEPARATORS) + "a";
     assert!(AclRules::parse(format!("topic read {deep}\n").as_bytes()).is_ok());
     let deeper = "a/".repeat(MAX_SEPARATORS + 1) + "a";
-    assert_eq!(err(&format!("topic read {deeper}\n")).reason, AclErrorReason::InvalidTopic);
+    assert_eq!(
+        err(&format!("topic read {deeper}\n")).reason,
+        AclErrorReason::InvalidTopic
+    );
 }
 
 #[test]
@@ -189,8 +207,14 @@ fn deny_wins_over_a_grant_of_the_same_section_whatever_the_order() {
         let p = policy(text);
         assert!(read(&p, Some("bob"), "c", "home/a"));
         assert!(!read(&p, Some("bob"), "c", "home/secret"));
-        assert!(read(&p, Some("bob"), "c", "home/secret/x"), "deny `home/secret` is exact");
-        assert!(!write(&p, Some("bob"), "c", "home/a"), "read gives no write");
+        assert!(
+            read(&p, Some("bob"), "c", "home/secret/x"),
+            "deny `home/secret` is exact"
+        );
+        assert!(
+            !write(&p, Some("bob"), "c", "home/a"),
+            "read gives no write"
+        );
     }
 }
 
@@ -257,12 +281,21 @@ fn a_wildcard_identity_gets_nothing_from_patterns() {
     let p = policy("pattern read devices/%u/#\npattern read clients/%c/#\n");
     for user in ["+", "#", "a+", "b#c"] {
         assert!(!read(&p, Some(user), "c", "devices/a/x"), "{user}");
-        assert!(!read(&p, Some(user), "c", "clients/c/x"), "{user}: every pattern");
-        assert!(!read(&p, Some(user), "c", &format!("devices/{user}/x")), "{user}");
+        assert!(
+            !read(&p, Some(user), "c", "clients/c/x"),
+            "{user}: every pattern"
+        );
+        assert!(
+            !read(&p, Some(user), "c", &format!("devices/{user}/x")),
+            "{user}"
+        );
     }
     for client in ["+", "#", "x+y"] {
         assert!(!read(&p, Some("u"), client, "clients/a/x"), "{client}");
-        assert!(!read(&p, Some("u"), client, "devices/u/x"), "{client}: every pattern");
+        assert!(
+            !read(&p, Some("u"), client, "devices/u/x"),
+            "{client}: every pattern"
+        );
     }
     // Even a pattern that substitutes neither (Mosquitto refuses them all).
     let q = policy("pattern read pub/#\n");
@@ -306,7 +339,10 @@ fn a_dollar_first_level_never_matches_a_wildcard() {
     assert!(read(&p, Some("u"), "c", "a$/x"));
     let q = policy("user u\ntopic readwrite $SYS/#\ntopic read a/+/#\n");
     assert!(read(&q, Some("u"), "c", "$SYS/x"));
-    assert!(read(&q, Some("u"), "c", "a/$x/y"), "only the first level is special");
+    assert!(
+        read(&q, Some("u"), "c", "a/$x/y"),
+        "only the first level is special"
+    );
     let r = policy("pattern read +/%u\n");
     assert!(!read(&r, Some("u"), "c", "$SYS/u"));
 }
@@ -448,8 +484,26 @@ fn covers_never_skips_a_check_it_needs() {
         "topic read a/#\ntopic deny a/b\npattern read a/b/%c\n",
     ];
     let filters = [
-        "#", "+", "a", "a/#", "a/+", "a/b", "a/b/#", "a/+/secret", "a/secret", "a/u/#", "a/u/secret",
-        "a/u/+", "+/b", "a/b/c", "$SYS/#", "$SYS/a", "c/c/#", "u/#", "u/a", "+/+/+",
+        "#",
+        "+",
+        "a",
+        "a/#",
+        "a/+",
+        "a/b",
+        "a/b/#",
+        "a/+/secret",
+        "a/secret",
+        "a/u/#",
+        "a/u/secret",
+        "a/u/+",
+        "+/b",
+        "a/b/c",
+        "$SYS/#",
+        "$SYS/a",
+        "c/c/#",
+        "u/#",
+        "u/a",
+        "+/+/+",
     ];
     for file in files {
         let p = policy(file);
@@ -505,7 +559,11 @@ fn covers_for_a_wildcard_or_multi_level_identity_is_no() {
 // --- 12. `narrowed` ---
 
 fn narrowed_between(old: &str, new: &str, user: Option<&str>) -> bool {
-    narrowed(Some(&rules(old)), Some(&rules(new)), user.map(str::as_bytes))
+    narrowed(
+        Some(&rules(old)),
+        Some(&rules(new)),
+        user.map(str::as_bytes),
+    )
 }
 
 #[test]
@@ -627,8 +685,16 @@ fn narrowed_between_no_file_and_a_file() {
 #[test]
 fn narrowed_raw_comparison_keeps_dollar_users_safe() {
     // For a user named `$x`, `%u/#` grants `$x/...`; `+/#` does not.
-    assert!(narrowed_between("pattern read %u/#\n", "pattern read +/#\n", Some("$x")));
-    assert!(!narrowed_between("pattern read a/%u/#\n", "pattern read a/+/#\n", Some("u")));
+    assert!(narrowed_between(
+        "pattern read %u/#\n",
+        "pattern read +/#\n",
+        Some("$x")
+    ));
+    assert!(!narrowed_between(
+        "pattern read a/%u/#\n",
+        "pattern read a/+/#\n",
+        Some("u")
+    ));
 }
 
 #[test]

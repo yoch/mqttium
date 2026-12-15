@@ -651,7 +651,11 @@ impl Owner {
     /// The refusal of a PUBLISH of `session` on `topic`, decided against the
     /// client's current rights when the PUBLISH arrives. The one decision
     /// point of a refusal before admission.
-    pub(super) fn publish_refusal(&self, session: &Session, topic: &[u8]) -> Option<PublishRefusal> {
+    pub(super) fn publish_refusal(
+        &self,
+        session: &Session,
+        topic: &[u8],
+    ) -> Option<PublishRefusal> {
         let denied = reserved_for_broker(topic)
             || !self.route_index.access.0.can_write(
                 session.owner.as_ref().map(SharedBytes::as_slice),
@@ -830,10 +834,23 @@ mod tests {
 
     #[test]
     fn a_client_never_publishes_on_broker_topics() {
-        for topic in ["$SYS/x", "$SYS", "$SYSTEM/x", "$SYS/broker/version", "$share/g/t", "$sharex"] {
+        for topic in [
+            "$SYS/x",
+            "$SYS",
+            "$SYSTEM/x",
+            "$SYS/broker/version",
+            "$share/g/t",
+            "$sharex",
+        ] {
             assert!(reserved_for_broker(topic.as_bytes()), "{topic}");
         }
-        for topic in ["$SYS/broker/connection/b1/state", "$SY", "a/$SYS", "$x/y", "share/x"] {
+        for topic in [
+            "$SYS/broker/connection/b1/state",
+            "$SY",
+            "a/$SYS",
+            "$x/y",
+            "share/x",
+        ] {
             assert!(!reserved_for_broker(topic.as_bytes()), "{topic}");
         }
     }
@@ -2128,7 +2145,9 @@ mod tests {
             topic.starts_with(self.read)
         }
         fn can_write(&self, _: Option<&[u8]>, _: &[u8], topic: &[u8]) -> bool {
-            !self.unwritable.is_some_and(|prefix| topic.starts_with(prefix))
+            !self
+                .unwritable
+                .is_some_and(|prefix| topic.starts_with(prefix))
         }
         fn covers(&self, _: Option<&[u8]>, _: &[u8], filter: &[u8]) -> bool {
             self.covered.contains(&filter)
@@ -2185,7 +2204,12 @@ mod tests {
             .collect()
     }
     fn covered_flags(owner: &Owner) -> Vec<bool> {
-        owner.routes.as_slice().iter().map(|r| r.fully_covered).collect()
+        owner
+            .routes
+            .as_slice()
+            .iter()
+            .map(|r| r.fully_covered)
+            .collect()
     }
 
     #[test]
@@ -2271,12 +2295,18 @@ mod tests {
         assert_eq!(covered_flags(&owner), [true, false]);
         assert_eq!(owner.route_index.uncovered(), 1);
         // A SUBSCRIBE computes its route under the policy in force.
-        owner.push_route(route(b"a/#", 1, Qos::AtLeastOnce, false)).unwrap();
-        owner.push_route(route(b"y", 1, Qos::AtLeastOnce, false)).unwrap();
+        owner
+            .push_route(route(b"a/#", 1, Qos::AtLeastOnce, false))
+            .unwrap();
+        owner
+            .push_route(route(b"y", 1, Qos::AtLeastOnce, false))
+            .unwrap();
         assert_eq!(covered_flags(&owner), [true, false, true, false]);
         assert_eq!(owner.route_index.uncovered(), 2);
         // A route whose target is unknown is checked per message.
-        owner.push_route(route(b"a/#", 9, Qos::AtLeastOnce, false)).unwrap();
+        owner
+            .push_route(route(b"a/#", 9, Qos::AtLeastOnce, false))
+            .unwrap();
         assert_eq!(owner.route_index.uncovered(), 3);
         // Removing routes recounts; swapping back covers everything known.
         owner.remove_routes_of(SessionId::new(9));
@@ -2308,7 +2338,10 @@ mod tests {
         let policy = rules(b"a/", &[], None);
         wide.set_access(policy.clone());
         connect_source(&mut wide, 1, 1);
-        let (before, after) = (allow.routing_work_bound(&probe), wide.routing_work_bound(&probe));
+        let (before, after) = (
+            allow.routing_work_bound(&probe),
+            wide.routing_work_bound(&probe),
+        );
         assert!(after >= before + 64 * 4, "before {before}, after {after}");
         let outcome = wide.step(
             probe,
@@ -2316,7 +2349,10 @@ mod tests {
                 work_limit: WorkUnits::new(after + 1_000),
             },
         );
-        assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
         assert!(policy.reads.load(Relaxed) <= 64);
         assert_eq!(admitted_targets(&drain(&mut wide)), 1);
     }
@@ -2332,7 +2368,9 @@ mod tests {
             let id = InboundPacketId::new(7).unwrap();
             // Nothing admitted, stored or routed, and no close.
             assert!(
-                effects.iter().all(|(_, e)| matches!(e, Effect::EmitFrame { .. })),
+                effects
+                    .iter()
+                    .all(|(_, e)| matches!(e, Effect::EmitFrame { .. })),
                 "{qos:?}: {effects:?}"
             );
             assert!(owner.pubsub.volatile.is_empty());
@@ -2416,7 +2454,10 @@ mod tests {
         // client sends again is the same exchange, not a new refusal.
         owner.set_access(rules(b"", &[b"#"], Some(b"b/")));
         let outcome = owner.step_checked(publish_on(b"b/x", Qos::ExactlyOnce, 1, 2), TURN);
-        assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
         let effects = drain(&mut owner);
         assert!(!frames(&effects).iter().any(|f| matches!(
             f,
@@ -2425,6 +2466,10 @@ mod tests {
                 ..
             }
         )));
-        assert!(owner.slot_of(SessionId::new(1), InboundPacketId::new(1).unwrap()).is_some());
+        assert!(
+            owner
+                .slot_of(SessionId::new(1), InboundPacketId::new(1).unwrap())
+                .is_some()
+        );
     }
 }
