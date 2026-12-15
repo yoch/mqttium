@@ -41,8 +41,16 @@ fn clean_session_translates_to_fresh_or_persistent_without_properties() {
         codec::refusal_for(V311, error, true),
         Some(vec![0x20, 2, 0, 1])
     );
+    // An empty ClientID is read by the codec and decided once the CONNECT
+    // is read: with Clean Session 0 it is refused with return code 2 even
+    // where the listener allows empty ClientIDs.
     let empty = b"\0\x04MQTT\x04\0\0\0\0\0";
-    let error = codec::decode(0x10, empty, BOUNDS).unwrap_err();
+    let Packet::Connect(connect) = codec::decode(0x10, empty, BOUNDS).unwrap() else {
+        panic!("expected CONNECT");
+    };
+    assert!(connect.client_id.is_empty() && !connect.clean_start);
+    assert!(codec::check_client_id(V311, true, true, connect.max_packet_size).is_ok());
+    let error = codec::check_client_id(V311, false, true, connect.max_packet_size).unwrap_err();
     assert_eq!(
         codec::refusal_for(V311, error, true),
         Some(vec![0x20, 2, 0, 2])
