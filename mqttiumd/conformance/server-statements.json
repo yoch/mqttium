@@ -1240,8 +1240,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::data_after_a_refused_connect_is_not_processed`): a CONNECT refused with an error CONNACK (Will QoS 2), written together with a valid CONNECT (Clean Start 1) of a ClientID held by a connected client and a PINGREQ: after the refusal the connection is closed, the CONNECT and PINGREQ get no answer and the holder still answers three PINGREQ rounds (no take-over) (`refused-input-ignored`). Runtime mutant `refused-input-read` (the closing check of the read loops in `runtime.rs`). AUTH after a refusal is not exercised (enhanced authentication is refused by the profile). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connections) A refused connection is marked closing and its input is no longer read. No test sends data after a refused CONNECT."
+        "certification": "killed-unreviewed",
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83); its claims await an independent review. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::data_after_a_refused_connect_is_not_processed`): a CONNECT refused with an error CONNACK (Will QoS 2), written together with a valid CONNECT (Clean Start 1) of a ClientID held by a connected client and a PINGREQ: after the refusal the connection is closed, the CONNECT and PINGREQ get no answer and the holder still answers three PINGREQ rounds (no take-over) (`refused-input-ignored`). Runtime mutant `refused-input-read` (the closing check of the read loops in `runtime.rs`). AUTH after a refusal is not exercised (enhanced authentication is refused by the profile). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connections) A refused connection is marked closing and its input is no longer read. No test sends data after a refused CONNECT."
       },
       {
         "id": "MQTT-3.2.0-1",
