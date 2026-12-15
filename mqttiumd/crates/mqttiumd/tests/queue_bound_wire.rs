@@ -229,6 +229,25 @@ impl Client {
         got
     }
 
+    /// `receive`, waiting up to `bound` for at least `count` PUBLISHes
+    /// before the quiet window that catches any extra one: a slow commit
+    /// delays the expected deliveries without ending the read early.
+    fn receive_at_least(
+        &mut self,
+        count: usize,
+        bound: Duration,
+        quiet: Duration,
+        ack: bool,
+    ) -> Vec<Vec<u8>> {
+        let deadline = Instant::now() + bound;
+        let mut got = Vec::new();
+        while got.len() < count && Instant::now() < deadline {
+            got.extend(self.receive(Duration::from_millis(200), ack));
+        }
+        got.extend(self.receive(quiet, ack));
+        got
+    }
+
     fn disconnect(mut self) {
         let _ = self.stream.write_all(&[0xe0, 0]);
     }
@@ -301,8 +320,9 @@ fn slow_online_client(shards: usize) {
     for (n, payload) in payloads(1..=10).iter().enumerate() {
         assert_eq!(publisher.publish(n as u16 + 1, b"q/x", payload), 0);
     }
+    let (bound, quiet) = (Duration::from_secs(20), Duration::from_millis(800));
     assert_eq!(
-        sub.receive(Duration::from_millis(800), false),
+        sub.receive_at_least(2, bound, quiet, false),
         payloads(1..=2)
     );
     // Acknowledged at last, the client receives the rest it was kept.
@@ -312,12 +332,12 @@ fn slow_online_client(shards: usize) {
             .write_all(&packet(0x40, &id.to_be_bytes()))
             .unwrap();
     }
-    all.extend(sub.receive(Duration::from_millis(1_500), true));
+    all.extend(sub.receive_at_least(5, bound, quiet, true));
     assert_eq!(all, payloads(1..=7));
     // Everything acknowledged: the session has room again.
     assert_eq!(publisher.publish(11, b"q/x", b"m11"), 0);
     assert_eq!(
-        sub.receive(Duration::from_millis(800), true),
+        sub.receive_at_least(1, bound, quiet, true),
         [b"m11".to_vec()]
     );
     broker.stop();
