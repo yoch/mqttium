@@ -10844,11 +10844,16 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: codec::Connect,
     ) -> Result<(), Failure> {
-        if !self.peers.contains_key(&generation) {
+        // The session's owner: the principal its CONNECT established
+        // (`connect_authorize`); None is the anonymous principal.
+        let Some(owner) = self.peers.get(&generation).map(|peer| match &peer.auth {
+            security::PeerAuth::Anonymous => None,
+            security::PeerAuth::User(name) => Some(name.clone()),
+        }) else {
             return Ok(());
-        }
+        };
         self.queue(Input::OpenSessionWillAt {
-            owner: None,
+            owner,
             now: self.session_now()?,
             connection: generation,
             client_id: connect.client_id,

@@ -686,3 +686,38 @@ fn a_legacy_ill_formed_user_name_is_closed_without_connack() {
         );
     }
 }
+
+/// A persistent MQTT 5 CONNECT (Clean Start 0, Session Expiry 60 s) of
+/// `user`.
+fn persistent(client: &str, user: &str, password: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    field(b"MQTT", &mut body);
+    body.extend_from_slice(&[V5, 0x80 | 0x40, 0, 60]);
+    body.extend_from_slice(&[5, 0x11, 0, 0, 0, 60]);
+    field(client.as_bytes(), &mut body);
+    field(user.as_bytes(), &mut body);
+    field(password, &mut body);
+    let mut packet = vec![0x10];
+    varint(body.len(), &mut packet);
+    packet.extend_from_slice(&body);
+    packet
+}
+
+/// The session a user opened carries that user as its owner: another user
+/// presenting its ClientID is refused (0x87) and the owner resumes it.
+#[test]
+fn a_session_belongs_to_the_user_who_opened_it() {
+    let broker = start(
+        "password_file @PASSWD@\nallow_anonymous false\n",
+        &[("alice", "alice-pw", 1_000), ("bob", "bob-pw", 1_000)],
+    );
+    let first = ask(broker.addr, &persistent("shared-id", "alice", b"alice-pw"));
+    assert!(accepted(&first), "{first:?}");
+    let other = ask(broker.addr, &persistent("shared-id", "bob", b"bob-pw"));
+    assert_eq!(other, refused(V5), "another user takes the session");
+    let again = ask(broker.addr, &persistent("shared-id", "alice", b"alice-pw"));
+    assert!(
+        matches!(&again, Answer::Accepted(body) if body.first() == Some(&1)),
+        "the owner resumes its session: {again:?}"
+    );
+}
