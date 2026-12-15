@@ -3929,6 +3929,7 @@ fn spawn_with_ready_on(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_plain_on_pool(
     pool: &Reactors,
     stream: TcpStream,
