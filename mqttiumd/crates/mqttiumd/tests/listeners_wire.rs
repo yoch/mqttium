@@ -371,7 +371,7 @@ fn stalled_tls_handshakes_do_not_block_other_listener() {
     let broker = Broker::start_in(
         dir.clone(),
         &format!(
-            "max_connections 256\nlistener 0 127.0.0.1\nallow_anonymous true\nlistener 0 127.0.0.1\ncertfile {0}/server.crt\nkeyfile {0}/server.key\n",
+            "listener 0 127.0.0.1\nmax_connections 256\nallow_anonymous true\nlistener 0 127.0.0.1\nmax_connections 256\ncertfile {0}/server.crt\nkeyfile {0}/server.key\n",
             dir.display()
         ),
         2,
