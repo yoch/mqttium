@@ -1274,11 +1274,13 @@ impl Writer {
             storage_mode,
             extra_owners,
             None,
+            mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
         )
     }
 
     /// [`Writer::spawn_configured_sharded`] whose store serves its retained
-    /// replay under `access` from its first command (`None`: allow-all).
+    /// replay under `access` from its first command (`None`: allow-all),
+    /// a `log` store checkpointing at `log_checkpoint_bytes`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_access(
         path: PathBuf,
@@ -1290,6 +1292,7 @@ impl Writer {
         storage_mode: StorageMode,
         extra_owners: usize,
         access: Option<mqttiumd_contract::access::SharedAccess>,
+        log_checkpoint_bytes: u64,
     ) -> Result<Self, Failure> {
         let clock = Arc::new(SystemClock::new().map_err(|error| Failure::plain(error.code()))?);
         Self::spawn_bound_with(
@@ -1304,6 +1307,7 @@ impl Writer {
             storage_mode,
             extra_owners,
             access,
+            log_checkpoint_bytes,
         )
     }
 
@@ -1385,6 +1389,7 @@ impl Writer {
             storage_mode,
             extra_owners,
             None,
+            mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
         )
     }
 
@@ -1401,6 +1406,7 @@ impl Writer {
         storage_mode: StorageMode,
         extra_owners: usize,
         access: Option<mqttiumd_contract::access::SharedAccess>,
+        log_checkpoint_bytes: u64,
     ) -> Result<Self, Failure> {
         let (mut writer, mut start) = Self::unspawned(
             path,
@@ -1415,6 +1421,7 @@ impl Writer {
             extra_owners,
         )?;
         start.access = access;
+        start.log_checkpoint_bytes = log_checkpoint_bytes;
         let handle = thread::Builder::new()
             .name(match storage_mode {
                 StorageMode::Durable => "sqlite-writer".into(),
@@ -1587,6 +1594,7 @@ impl Writer {
                 worker_entered,
                 idle,
                 access: None,
+                log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             },
         ))
     }
@@ -1645,9 +1653,18 @@ pub(crate) struct WriterStart {
     /// The access policy the store's retained replay serves under from its
     /// first command (`None`: allow-all until a reconcile installs one).
     access: Option<mqttiumd_contract::access::SharedAccess>,
+    /// A `log` store's checkpoint threshold (`mqttiumd_log_checkpoint_bytes`).
+    log_checkpoint_bytes: u64,
 }
 
 impl WriterStart {
+    /// This start-up, its `log` store checkpointing at `bytes`.
+    #[cfg(test)]
+    pub(crate) fn with_log_checkpoint_bytes(mut self, bytes: u64) -> Self {
+        self.log_checkpoint_bytes = bytes;
+        self
+    }
+
     /// The writer thread's body.
     fn run(self) -> Result<(), Failure> {
         let Some(mut writer) = self.boot() else {
@@ -1695,6 +1712,7 @@ impl WriterStart {
             worker_entered,
             idle,
             access,
+            log_checkpoint_bytes,
         } = self;
         let (store, boot) = match bootstrap_bound(
             &path,
@@ -1713,6 +1731,11 @@ impl WriterStart {
         let mut store = store;
         if let Some(access) = access {
             store.set_access_policy(access);
+        }
+        if log_checkpoint_bytes != mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES
+            && let StoreBackend::Log(log) = &mut store
+        {
+            log.set_checkpoint_bytes(log_checkpoint_bytes);
         }
         #[cfg(feature = "test-hooks")]
         log_test_controls(&mut store, &hooks);
@@ -1928,6 +1951,15 @@ impl WriterLoop {
     #[cfg(test)]
     pub(crate) fn stopping(&self) -> bool {
         self.stopping
+    }
+
+    /// The checkpoint threshold of the writer's store when it is a log store.
+    #[cfg(test)]
+    pub(crate) fn log_checkpoint_bytes_for_test(&self) -> Option<u64> {
+        match &self.store {
+            StoreBackend::Log(log) => Some(log.checkpoint_bytes()),
+            _ => None,
+        }
     }
 
     /// The writer's store when it is a log store, as a test instruments it.

@@ -1932,6 +1932,12 @@ impl LogStore {
         self.teardown_gate = gate;
     }
 
+    /// The automatic checkpoint compaction threshold in bytes.
+    #[must_use]
+    pub fn checkpoint_bytes(&self) -> u64 {
+        self.checkpoint_bytes
+    }
+
     /// Configures the automatic checkpoint compaction threshold in bytes.
     pub fn set_checkpoint_bytes(&mut self, bytes: u64) {
         self.checkpoint_bytes = bytes.max(WAL_HEADER_LEN);

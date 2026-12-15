@@ -159,6 +159,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
     let journal = crate::events::Journal {
         file: config.events.clone(),
         sinks: config.sinks.clone(),
+        max_bytes: usize::try_from(config.settings.events_max_bytes).unwrap_or(usize::MAX),
     };
     let events = Events::start(&journal, config.event_level)
         .map_err(event_failure)?
@@ -281,6 +282,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         config.storage_mode,
         delivery_shards,
         store_access,
+        config.settings.log_checkpoint_bytes,
     )?;
     let result = run_inner_with(
         &config.listen,

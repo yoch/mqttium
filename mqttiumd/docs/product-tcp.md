@@ -87,6 +87,17 @@ and 0066):
 | `--max-connections N` | 1 to 4,096, the number of durable sessions; another value is refused | 4,096; 16 in a build with `test-hooks`, the profile of the earlier receptions |
 | `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record | `ops`; `audit` in a build with `test-hooks` |
 
+Native settings with explicit bounds open values this version fixed
+before. Each defaults to the value it had; a value outside its bounds
+refuses the configuration (`check-config` names the setting and its
+bounds, and the start refuses the file). A valid value is reported
+`equivalent`.
+
+| Setting | What it bounds | Default | Bounds | Raising or lowering it |
+| - | - | - | - | - |
+| `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
+| `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
+
 **Serving modes.** When neither the command line nor the configuration
 file sets the I/O threads, a plain TCP listener without delivery shards is
 served in the single-owner mode, and a TLS listener or a run with delivery
@@ -751,7 +762,8 @@ origins register empty before accepting business. Legacy epoch-zero fixtures
 remain outside this live-origin protocol. No incompatible database is reset.
 
 The optional product event log retains at most a 16 MiB active segment and one
-16 MiB `.previous` segment, with continuous sequence numbers and explicit
+16 MiB `.previous` segment (`mqttiumd_events_max_bytes` sets the size of
+each), with continuous sequence numbers and explicit
 rotation. A receiver requiring a complete long-run history must drain it during
 the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in

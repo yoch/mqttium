@@ -24,10 +24,22 @@ const FILE_MODE: u32 = 0o600;
 
 /// Where a run's records go: a file, the sinks of `log_dest`, or both.
 /// Without either, standard error (Mosquitto's default).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Journal {
     pub file: Option<PathBuf>,
     pub sinks: Vec<Target>,
+    /// The size of the file before it rotates to `.previous`.
+    pub max_bytes: usize,
+}
+
+impl Default for Journal {
+    fn default() -> Self {
+        Self {
+            file: None,
+            sinks: Vec::new(),
+            max_bytes: MAX_LOG,
+        }
+    }
 }
 
 impl Journal {
@@ -56,7 +68,9 @@ const MAX_RECORD: usize = 2048;
 /// The capacity the reusable line buffer keeps: a buffer grown past it by
 /// an oversized record is released.
 const LINE_CAPACITY: usize = 2 * MAX_RECORD;
-const MAX_LOG: usize = 16 * 1024 * 1024;
+/// The default size of the journal file before it rotates
+/// (`mqttiumd_events_max_bytes`).
+pub(crate) const MAX_LOG: usize = 16 * 1024 * 1024;
 /// What the event file records.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Level {
@@ -559,6 +573,8 @@ struct Log {
     previous: PathBuf,
     seq: u64,
     bytes: usize,
+    /// The size of the file before it rotates.
+    max_bytes: usize,
     first_seq: u64,
     /// The process identity every record carries.
     pid: u32,
@@ -737,7 +753,7 @@ impl Events {
 
     pub fn open_at(path: &Path, level: Level) -> io::Result<Self> {
         Ok(Self::from_outputs(
-            Some(Self::open_file(path)?),
+            Some(Self::open_file(path, MAX_LOG)?),
             Vec::new(),
             level,
         ))
@@ -746,7 +762,11 @@ impl Events {
     /// The journal of a run: its file, if any, and its sinks, standard
     /// error when it names neither ([`Journal::effective_sinks`]).
     pub fn start(journal: &Journal, level: Level) -> io::Result<Self> {
-        let file = journal.file.as_deref().map(Self::open_file).transpose()?;
+        let file = journal
+            .file
+            .as_deref()
+            .map(|path| Self::open_file(path, journal.max_bytes))
+            .transpose()?;
         let sinks = journal
             .effective_sinks()
             .into_iter()
@@ -784,7 +804,7 @@ impl Events {
         self.mute_connections && CONNECTION_KINDS.contains(&kind)
     }
 
-    fn open_file(path: &Path) -> io::Result<Log> {
+    fn open_file(path: &Path, max_bytes: usize) -> io::Result<Log> {
         let mut name = path.as_os_str().to_owned();
         name.push(".previous");
         let previous = PathBuf::from(name);
@@ -843,6 +863,7 @@ impl Events {
             previous,
             seq: 0,
             bytes: 0,
+            max_bytes,
             first_seq: 1,
             pid: std::process::id(),
             line: Vec::with_capacity(MAX_RECORD),
@@ -1040,7 +1061,7 @@ impl Events {
         if log
             .bytes
             .checked_add(bytes.len())
-            .is_none_or(|total| total > MAX_LOG)
+            .is_none_or(|total| total > log.max_bytes)
         {
             // Reserve both sequence values before changing files. A rotation
             // marker is a real observation with its own continuous sequence.
@@ -1502,12 +1523,12 @@ mod tests {
         assert_eq!(Journal::default().effective_sinks(), [Target::Stderr]);
         let file_only = Journal {
             file: Some(PathBuf::from("events.jsonl")),
-            sinks: Vec::new(),
+            ..Journal::default()
         };
         assert!(file_only.effective_sinks().is_empty());
         let stdout = Journal {
-            file: None,
             sinks: vec![Target::Stdout],
+            ..Journal::default()
         };
         assert_eq!(stdout.effective_sinks(), [Target::Stdout]);
     }
@@ -1515,7 +1536,7 @@ mod tests {
     fn pipe_journal(file: Option<&Path>) -> (io::PipeReader, Events) {
         let (reader, writer) = io::pipe().unwrap();
         let sink = Sink::to_writer("stderr", Box::new(writer)).unwrap();
-        let file = file.map(|path| Events::open_file(path).unwrap());
+        let file = file.map(|path| Events::open_file(path, MAX_LOG).unwrap());
         let events = Events::from_outputs(file, vec![sink], Level::Audit);
         (reader, events)
     }
@@ -1631,6 +1652,7 @@ mod loom_tests {
             previous: PathBuf::from("/dev/null"),
             seq: 0,
             bytes: 0,
+            max_bytes: MAX_LOG,
             first_seq: 1,
             pid: std::process::id(),
             line: Vec::new(),
