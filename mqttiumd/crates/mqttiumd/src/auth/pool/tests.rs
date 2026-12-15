@@ -89,7 +89,9 @@ fn verdicts_name_connection_and_table() {
     let table = Arc::new(Counting::open());
     let (results, lane) = result_lane(MAX_DEPTH + WORKERS, Wake::new());
     let pool = Pool::start(8, results).unwrap();
-    pool.submit(job(&table, 1, "good", later())).map_err(|e| e.0).unwrap();
+    pool.submit(job(&table, 1, "good", later()))
+        .map_err(|e| e.0)
+        .unwrap();
     let mut bad = job(&table, 2, "bad", later());
     bad.table_generation = 7;
     pool.submit(bad).map_err(|e| e.0).unwrap();
@@ -98,8 +100,16 @@ fn verdicts_name_connection_and_table() {
     assert_eq!(
         got,
         vec![
-            Verdict { connection: generation(1), table_generation: 1, accepted: true },
-            Verdict { connection: generation(2), table_generation: 7, accepted: false },
+            Verdict {
+                connection: generation(1),
+                table_generation: 1,
+                accepted: true
+            },
+            Verdict {
+                connection: generation(2),
+                table_generation: 7,
+                accepted: false
+            },
         ]
     );
 }
@@ -109,18 +119,32 @@ fn expired_jobs_dropped_unhashed() {
     let table = Arc::new(Counting::open());
     let (results, lane) = result_lane(MAX_DEPTH + WORKERS, Wake::new());
     let pool = Pool::start(8, results).unwrap();
-    let expired = job(&table, 1, "good", crate::mono::now() - Duration::from_millis(1));
+    let expired = job(
+        &table,
+        1,
+        "good",
+        crate::mono::now() - Duration::from_millis(1),
+    );
     let cancelled = job(&table, 2, "good", later());
     cancelled.cancel.store(true, Ordering::Release);
     pool.submit(expired).map_err(|e| e.0).unwrap();
     pool.submit(cancelled).map_err(|e| e.0).unwrap();
     wait_for("two drops", || pool.dropped() == 2);
-    pool.submit(job(&table, 3, "good", later())).map_err(|e| e.0).unwrap();
+    pool.submit(job(&table, 3, "good", later()))
+        .map_err(|e| e.0)
+        .unwrap();
     let got = verdicts(&lane, 1);
     assert_eq!(got[0].connection, generation(3));
-    assert_eq!(table.checks.load(Ordering::SeqCst), 1, "only the live job is hashed");
+    assert_eq!(
+        table.checks.load(Ordering::SeqCst),
+        1,
+        "only the live job is hashed"
+    );
     assert_eq!(pool.hashed(), 1);
-    assert!(lane.try_next().unwrap().is_none(), "a dropped job has no verdict");
+    assert!(
+        lane.try_next().unwrap().is_none(),
+        "a dropped job has no verdict"
+    );
 }
 
 #[test]
@@ -129,16 +153,25 @@ fn full_queue_answers_busy() {
     let (results, lane) = result_lane(MAX_DEPTH + WORKERS, Wake::new());
     let pool = Pool::start(2, results).unwrap();
     for n in 1..=2 {
-        pool.submit(job(&table, n, "good", later())).map_err(|e| e.0).unwrap();
+        pool.submit(job(&table, n, "good", later()))
+            .map_err(|e| e.0)
+            .unwrap();
     }
     // Both workers hold a job; the queue is empty again.
-    wait_for("both workers busy", || table.running.load(Ordering::SeqCst) == 2);
+    wait_for("both workers busy", || {
+        table.running.load(Ordering::SeqCst) == 2
+    });
     for n in 3..=4 {
-        pool.submit(job(&table, n, "good", later())).map_err(|e| e.0).unwrap();
+        pool.submit(job(&table, n, "good", later()))
+            .map_err(|e| e.0)
+            .unwrap();
     }
     let started = Instant::now();
     let refused = pool.submit(job(&table, 5, "good", later()));
-    assert!(started.elapsed() < Duration::from_millis(100), "refused at once");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "refused at once"
+    );
     assert_eq!(refused.err().map(|e| e.0), Some(Refused::Full));
     table.release();
     assert_eq!(verdicts(&lane, 4).len(), 4);
@@ -163,7 +196,10 @@ fn per_source_cap() {
     for _ in 0..PER_SOURCE {
         assert!(counts.try_take(a));
     }
-    assert!(!counts.try_take(a), "a fifth pending hash from one address is refused");
+    assert!(
+        !counts.try_take(a),
+        "a fifth pending hash from one address is refused"
+    );
     assert!(counts.try_take(b), "another address is not affected");
     counts.release(a);
     assert!(counts.try_take(a), "a released slot is taken again");
@@ -181,7 +217,10 @@ fn depth_drains_inside_the_deadline() {
     // 20,000 iterations at 1 us: 20 ms a check, 150 a worker.
     assert_eq!(depth_for(deadline, Duration::from_micros(1), 20_000), 300);
     // A check longer than the deadline still lets each worker hold one.
-    assert_eq!(depth_for(deadline, Duration::from_millis(1), 200_000), WORKERS);
+    assert_eq!(
+        depth_for(deadline, Duration::from_millis(1), 200_000),
+        WORKERS
+    );
     // Free checks are bounded.
     assert_eq!(depth_for(deadline, Duration::ZERO, 1), MAX_DEPTH);
     assert_eq!(depth_for(deadline, Duration::from_nanos(1), 1), MAX_DEPTH);

@@ -8,7 +8,8 @@ fn table() -> Arc<PasswordFile> {
         const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
         for chunk in bytes.chunks(3) {
-            let n = chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+            let n =
+                chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
             for i in 0..4 {
                 if i <= chunk.len() {
                     out.push(A[(n >> (18 - 6 * i)) as usize & 63] as char);
@@ -62,19 +63,52 @@ fn credential_matrix_as_mosquitto() {
     };
     let expect = [
         // file, anonymous false
-        [Decision::Refuse, Decision::Refuse, Decision::Refuse, Decision::Check, Decision::Check],
+        [
+            Decision::Refuse,
+            Decision::Refuse,
+            Decision::Refuse,
+            Decision::Check,
+            Decision::Check,
+        ],
         // file, anonymous true: no fallback for a refused user
-        [anonymous.clone(), anonymous.clone(), Decision::Refuse, Decision::Check, Decision::Check],
+        [
+            anonymous.clone(),
+            anonymous.clone(),
+            Decision::Refuse,
+            Decision::Check,
+            Decision::Check,
+        ],
         // no file, anonymous false: everybody refused
-        [Decision::Refuse, Decision::Refuse, Decision::Refuse, Decision::Refuse, Decision::Refuse],
+        [
+            Decision::Refuse,
+            Decision::Refuse,
+            Decision::Refuse,
+            Decision::Refuse,
+            Decision::Refuse,
+        ],
         // no file, anonymous true: credentials ignored, the claimed name is
         // the principal (`claimed_name_is_principal`)
-        [anonymous.clone(), anonymous.clone(), user("alice"), user("alice"), user("zed")],
+        [
+            anonymous.clone(),
+            anonymous.clone(),
+            user("alice"),
+            user("alice"),
+            user("zed"),
+        ],
     ];
-    let scopes = [with_file(false), with_file(true), without_file(false), without_file(true)];
+    let scopes = [
+        with_file(false),
+        with_file(true),
+        without_file(false),
+        without_file(true),
+    ];
     for (scope, row) in scopes.iter().zip(expect) {
         for ((name, password), want) in cases.iter().zip(row) {
-            assert_eq!(decide(scope, &creds(*name, *password)), want, "{scope:?} {name:?}");
+            assert_eq!(
+                decide(scope, &creds(*name, *password)),
+                want,
+                "{scope:?} {name:?}"
+            );
         }
     }
     let file = table();
@@ -84,7 +118,10 @@ fn credential_matrix_as_mosquitto() {
         ((Some("zed"), Some(&b"alice-pw"[..])), Decision::Refuse),
     ] {
         let c = creds(name, password);
-        let verified = file.check(c.user_name.as_deref().unwrap(), c.password.as_deref().unwrap());
+        let verified = file.check(
+            c.user_name.as_deref().unwrap(),
+            c.password.as_deref().unwrap(),
+        );
         assert_eq!(after_check(&c, verified), want);
     }
     assert_eq!((REFUSAL, BUSY), (0x87, 0x89));
@@ -94,7 +131,10 @@ fn credential_matrix_as_mosquitto() {
     let mut empty = creds(None, None);
     empty.flagged = true;
     assert_eq!(decide(&native, &empty), Decision::OutsideProfile);
-    assert_eq!(decide(&native, &creds(Some("alice"), None)), Decision::OutsideProfile);
+    assert_eq!(
+        decide(&native, &creds(Some("alice"), None)),
+        Decision::OutsideProfile
+    );
     assert_eq!(decide(&native, &creds(None, None)), anonymous);
 }
 

@@ -59,9 +59,15 @@ fn base64(bytes: &[u8]) -> String {
 
 /// A `$7$` line as `mosquitto_passwd` writes it (64-byte salt).
 fn passwd_line(user: &str, password: &str, iterations: u32) -> String {
-    let salt: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(7).wrapping_add(user.len() as u8)).collect();
+    let salt: Vec<u8> = (0..64u8)
+        .map(|i| i.wrapping_mul(7).wrapping_add(user.len() as u8))
+        .collect();
     let digest = pbkdf2_sha512(password.as_bytes(), &salt, iterations);
-    format!("{user}:$7${iterations}${}${}", base64(&salt), base64(&digest[..]))
+    format!(
+        "{user}:$7${iterations}${}${}",
+        base64(&salt),
+        base64(&digest[..])
+    )
 }
 
 /// Starts the broker on `conf_tail` after a loopback listener, the password
@@ -209,7 +215,9 @@ fn closed_within(stream: &mut TcpStream, limit: Duration) -> bool {
 
 fn ask(addr: SocketAddr, packet: &[u8]) -> Answer {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     stream.write_all(packet).unwrap();
     match read_packet(&mut stream) {
         None => Answer::Closed,
@@ -225,7 +233,11 @@ fn ask(addr: SocketAddr, packet: &[u8]) -> Answer {
 }
 
 fn refused(version: u8) -> Answer {
-    Answer::Refused(if version == V5 { vec![0, 0x87, 0] } else { vec![0, 5] })
+    Answer::Refused(if version == V5 {
+        vec![0, 0x87, 0]
+    } else {
+        vec![0, 5]
+    })
 }
 
 fn accepted(answer: &Answer) -> bool {
@@ -253,7 +265,13 @@ fn credential_matrix_as_mosquitto() {
     let cases: [(&str, Option<&str>, Option<&[u8]>, Want, Want); 9] = [
         ("none", None, None, No, Ok),
         ("empty user", Some(""), None, No, Ok),
-        ("password alone", None, Some(b"x"), LegacyClosed(false), LegacyClosed(true)),
+        (
+            "password alone",
+            None,
+            Some(b"x"),
+            LegacyClosed(false),
+            LegacyClosed(true),
+        ),
         ("good", Some("alice"), Some(b"alice-pw"), Ok, Ok),
         ("bad password", Some("alice"), Some(b"wrong"), No, No),
         ("unknown user", Some("zed"), Some(b"x"), No, No),
@@ -271,13 +289,23 @@ fn credential_matrix_as_mosquitto() {
                 let want = if anonymous { with } else { without };
                 let answer = ask(broker.addr, &connect(version, "matrix", user, password));
                 match want {
-                    Ok => assert!(accepted(&answer), "{label} v{version} anonymous {anonymous}: {answer:?}"),
-                    No => assert_eq!(answer, refused(version), "{label} v{version} anonymous {anonymous}"),
+                    Ok => assert!(
+                        accepted(&answer),
+                        "{label} v{version} anonymous {anonymous}: {answer:?}"
+                    ),
+                    No => assert_eq!(
+                        answer,
+                        refused(version),
+                        "{label} v{version} anonymous {anonymous}"
+                    ),
                     LegacyClosed(v5_ok) => {
                         if version == V311 {
                             assert_eq!(answer, Answer::Closed, "{label} anonymous {anonymous}");
                         } else if v5_ok {
-                            assert!(accepted(&answer), "{label} anonymous {anonymous}: {answer:?}");
+                            assert!(
+                                accepted(&answer),
+                                "{label} anonymous {anonymous}: {answer:?}"
+                            );
                         } else {
                             assert_eq!(answer, refused(version), "{label} anonymous {anonymous}");
                         }
@@ -294,7 +322,10 @@ fn credential_matrix_as_mosquitto() {
 fn without_a_password_file_credentials_are_ignored() {
     let open = start("allow_anonymous true\n", &[]);
     for version in [V5, V311] {
-        let answer = ask(open.addr, &connect(version, "ignored", Some("nobody"), Some(b"x")));
+        let answer = ask(
+            open.addr,
+            &connect(version, "ignored", Some("nobody"), Some(b"x")),
+        );
         assert!(accepted(&answer), "v{version}: {answer:?}");
     }
 }
@@ -303,7 +334,10 @@ fn without_a_password_file_credentials_are_ignored() {
 #[test]
 fn the_password_is_every_byte_sent() {
     let broker = start("password_file @PASSWD@\nallow_anonymous false\n", USERS);
-    let answer = ask(broker.addr, &connect(V5, "nul", Some("alice"), Some(b"alice-pw\0junk")));
+    let answer = ask(
+        broker.addr,
+        &connect(V5, "nul", Some("alice"), Some(b"alice-pw\0junk")),
+    );
     assert_eq!(answer, refused(V5));
 }
 
@@ -331,21 +365,31 @@ fn per_source_bound_answers_busy() {
     for n in 0..4 {
         let mut stream = from(source, broker.addr);
         stream
-            .write_all(&connect(V5, &format!("slow-{n}"), Some("slow"), Some(b"bad")))
+            .write_all(&connect(
+                V5,
+                &format!("slow-{n}"),
+                Some("slow"),
+                Some(b"bad"),
+            ))
             .unwrap();
         pending.push(stream);
     }
     std::thread::sleep(Duration::from_millis(50));
     for (version, busy) in [(V5, vec![0, 0x89, 0]), (V311, vec![0, 3])] {
         let mut fifth = from(source, broker.addr);
-        fifth.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        fifth
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let started = Instant::now();
         fifth
             .write_all(&connect(version, "fifth", Some("alice"), Some(b"alice-pw")))
             .unwrap();
         let (first, body) = read_packet(&mut fifth).expect("an answer");
         assert_eq!((first, body), (0x20, busy), "v{version}");
-        assert!(started.elapsed() < Duration::from_millis(500), "busy is answered at once");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "busy is answered at once"
+        );
     }
     // Once its connections have gone, their checks stop and the address
     // connects again (as soon as the broker has read their ends).
@@ -353,7 +397,9 @@ fn per_source_bound_answers_busy() {
     let until = Instant::now() + Duration::from_secs(3);
     loop {
         let mut again = from(source, broker.addr);
-        again.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        again
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         again
             .write_all(&connect(V5, "again", Some("alice"), Some(b"alice-pw")))
             .unwrap();
@@ -361,8 +407,15 @@ fn per_source_bound_answers_busy() {
         if code == Some(Some(0)) {
             break;
         }
-        assert_eq!(code, Some(Some(0x89)), "only busy until the slots are released");
-        assert!(Instant::now() < until, "the address's slots were never released");
+        assert_eq!(
+            code,
+            Some(Some(0x89)),
+            "only busy until the slots are released"
+        );
+        assert!(
+            Instant::now() < until,
+            "the address's slots were never released"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -374,13 +427,21 @@ fn per_source_bound_answers_busy() {
 fn a_flood_of_costly_connects_does_not_starve_a_good_one() {
     let broker = start(
         "password_file @PASSWD@\nallow_anonymous false\n",
-        &[("slow", "slow-secret-pw", 200_000), ("alice", "alice-secret-pw", 1_000)],
+        &[
+            ("slow", "slow-secret-pw", 200_000),
+            ("alice", "alice-secret-pw", 1_000),
+        ],
     );
     let mut flood = Vec::new();
     for n in 0..64u8 {
         let mut stream = from(Ipv4Addr::new(127, 0, 1, n + 1), broker.addr);
         stream
-            .write_all(&connect(V5, &format!("flood-{n}"), Some("slow"), Some(b"bad-secret")))
+            .write_all(&connect(
+                V5,
+                &format!("flood-{n}"),
+                Some("slow"),
+                Some(b"bad-secret"),
+            ))
             .unwrap();
         flood.push((Instant::now(), stream));
     }
@@ -417,17 +478,27 @@ fn a_flood_of_bad_connects_does_not_stall_delivery() {
         &[("slow", "slow-pw", 200_000)],
     );
     let mut subscriber = TcpStream::connect(broker.addr).unwrap();
-    subscriber.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    subscriber.write_all(&connect(V5, "sub", None, None)).unwrap();
+    subscriber
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    subscriber
+        .write_all(&connect(V5, "sub", None, None))
+        .unwrap();
     assert_eq!(read_packet(&mut subscriber).unwrap().0, 0x20);
     // SUBSCRIBE 1 "t" QoS 0.
-    subscriber.write_all(&[0x82, 7, 0, 1, 0, 0, 1, b't', 0]).unwrap();
+    subscriber
+        .write_all(&[0x82, 7, 0, 1, 0, 0, 1, b't', 0])
+        .unwrap();
     assert_eq!(read_packet(&mut subscriber).unwrap().0, 0x90);
     let publisher_addr = broker.addr;
     let publisher = std::thread::spawn(move || {
         let mut publisher = TcpStream::connect(publisher_addr).unwrap();
-        publisher.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        publisher.write_all(&connect(V5, "pub", None, None)).unwrap();
+        publisher
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        publisher
+            .write_all(&connect(V5, "pub", None, None))
+            .unwrap();
         assert_eq!(read_packet(&mut publisher).unwrap().0, 0x20);
         for n in 0..150u8 {
             // PUBLISH QoS 0 "t" with an empty property set.
@@ -456,7 +527,10 @@ fn a_flood_of_bad_connects_does_not_stall_delivery() {
     }
     publisher.join().unwrap();
     flood.join().unwrap();
-    assert!(worst < Duration::from_millis(500), "a publication waited {worst:?}");
+    assert!(
+        worst < Duration::from_millis(500),
+        "a publication waited {worst:?}"
+    );
 }
 
 // -- The conformance statements on the credential fields of CONNECT --------
@@ -467,39 +541,72 @@ fn a_flood_of_bad_connects_does_not_stall_delivery() {
 /// The answer to the right pair.
 fn flagged_user_name(version: u8) -> Answer {
     let broker = start("password_file @PASSWD@\nallow_anonymous false\n", USERS);
-    let wrong = ask(broker.addr, &connect(version, "flagged-user-wrong", Some("zed"), Some(b"alice-pw")));
+    let wrong = ask(
+        broker.addr,
+        &connect(
+            version,
+            "flagged-user-wrong",
+            Some("zed"),
+            Some(b"alice-pw"),
+        ),
+    );
     assert_eq!(
         wrong,
         refused(version),
         "conformance-guard: another user name is refused ({wrong:?})"
     );
-    ask(broker.addr, &connect(version, "flagged-user", Some("alice"), Some(b"alice-pw")))
+    ask(
+        broker.addr,
+        &connect(version, "flagged-user", Some("alice"), Some(b"alice-pw")),
+    )
 }
 
 /// With its flag set, the Password is read from the payload. The answer to
 /// the right Password.
 fn flagged_password(version: u8) -> Answer {
     let broker = start("password_file @PASSWD@\nallow_anonymous false\n", USERS);
-    let wrong = ask(broker.addr, &connect(version, "flagged-password-wrong", Some("alice"), Some(b"wrong")));
+    let wrong = ask(
+        broker.addr,
+        &connect(
+            version,
+            "flagged-password-wrong",
+            Some("alice"),
+            Some(b"wrong"),
+        ),
+    );
     assert_eq!(
         wrong,
         refused(version),
         "conformance-guard: another password is refused ({wrong:?})"
     );
-    ask(broker.addr, &connect(version, "flagged-password", Some("alice"), Some(b"alice-pw")))
+    ask(
+        broker.addr,
+        &connect(
+            version,
+            "flagged-password",
+            Some("alice"),
+            Some(b"alice-pw"),
+        ),
+    )
 }
 
 /// The answers to CONNECTs whose User Name is not well-formed UTF-8 (an
 /// overlong '/', a surrogate), where any client may connect anonymously.
 fn ill_formed_user_names(version: u8) -> Vec<(&'static str, Answer)> {
     let broker = start("allow_anonymous true\n", &[]);
-    let control = ask(broker.addr, &connect(version, "well-formed-user", Some("caf\u{e9}"), None));
+    let control = ask(
+        broker.addr,
+        &connect(version, "well-formed-user", Some("caf\u{e9}"), None),
+    );
     assert!(
         accepted(&control),
         "conformance-guard: a well-formed User Name is admitted ({control:?})"
     );
     let mut answers = Vec::new();
-    for (label, user) in [("overlong", &b"a\xc0\xafb"[..]), ("surrogate", &b"a\xed\xa0\x80b"[..])] {
+    for (label, user) in [
+        ("overlong", &b"a\xc0\xafb"[..]),
+        ("surrogate", &b"a\xed\xa0\x80b"[..]),
+    ] {
         let mut body = Vec::new();
         field(b"MQTT", &mut body);
         body.extend_from_slice(&[version, 0x02 | 0x80, 0, 60]);

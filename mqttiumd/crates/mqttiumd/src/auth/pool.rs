@@ -117,9 +117,7 @@ pub fn depth_for(deadline: Duration, per_iteration: Duration, max_iterations: u3
     } else {
         usize::try_from(deadline.as_nanos() / per_check.as_nanos()).unwrap_or(MAX_DEPTH)
     };
-    per_worker
-        .saturating_mul(WORKERS)
-        .clamp(WORKERS, MAX_DEPTH)
+    per_worker.saturating_mul(WORKERS).clamp(WORKERS, MAX_DEPTH)
 }
 
 impl<V: Verifier> Pool<V> {
