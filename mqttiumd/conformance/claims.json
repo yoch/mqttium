@@ -1156,13 +1156,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes losing matching QoS 1 or QoS 2 publications received while the persistent subscriber is offline, so they are absent on resume.",
-      "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "adff9f53",
-        "witness": "7ba201d3f7700a12e9997ed702383b7e13ab88c319596acb52df56ade086efec",
-        "mutant": "092f9d5a5186644b5880071f042762863b285024df1b3777a259337bfb0b2e57"
-      }
+      "excludes": "Excludes losing matching QoS 1 or QoS 2 publications received while the persistent subscriber is offline, so they are absent on resume."
     },
     {
       "version": "3.1.1",
@@ -5196,13 +5190,7 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes replaying the previously confirmed retained value through the marker after a QoS 0 retained publication on the same topic.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "f6c358f093a76ad4c61e10c4c5041f275ae4d8ec1d20a5c42f3ba2ba3f2c467d",
-        "mutant": "3ccb4faf2af88b063e85a3cbbe07586cdebcf9c6cff9f1755a379ea90fab1842"
-      }
+      "excludes": "Excludes replaying the previously confirmed retained value through the marker after a QoS 0 retained publication on the same topic."
     },
     {
       "version": "3.1.1",
@@ -8021,12 +8009,6 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "7fb824af61a6841b4c605cf4ecc9bca26697e0450652e05f633fbb3905006c7c",
-        "mutant": "6b144ec548a34f1f53450efa90c603d02f2c5c41ca00d55f4e8544925f5c4701"
-      },
       "excludes": "Excludes forwarding at the higher QoS when publication QoS and granted QoS differ, whichever is lower."
     },
     {
@@ -8048,12 +8030,6 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
-      },
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "482adf3463834d71b3563308edd0c4070d88fa772fe97a09d58f3b1650286382",
-        "mutant": "ceee2060798f329c2d7659826e588a72f37f1bfdccab0b8120106faeff255537"
       },
       "excludes": "Excludes forwarding to the 3.1.1 subscriber at the higher QoS when publication QoS and granted QoS differ, whichever is lower."
     },
@@ -8341,13 +8317,7 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "A broker that omits an accepted QoS 1 publication from the matching disconnected session so it is missing on resume would fail this.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "1b563e98bbc3eaf66ab40f2ce88c78ca5bbed3fbca5d0ad86bc1443e9abf693a",
-        "mutant": "aa99d221bdf91d8c8453e2aad49af1b8ad51e3907931d7ac6f93a288addd9f50"
-      }
+      "excludes": "A broker that omits an accepted QoS 1 publication from the matching disconnected session so it is missing on resume would fail this."
     },
     {
       "version": "5.0",
@@ -8539,12 +8509,6 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
-      },
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "a7cd4307b9f6e107f40dd6c3640c09af48e682598e88f45df9f8e8080af0bd5a",
-        "mutant": "470ae05649d24e0dfce22508f3903e885fe5908e52d6e38a6a575b4ca75bdf26"
       },
       "excludes": "Excludes acknowledging a 3.1.1 publication while omitting its stored copy from either of two matching offline sessions, or failing to deliver either copy on resume."
     },

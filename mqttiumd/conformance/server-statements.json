@@ -2989,7 +2989,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_delivery_has_the_minimum_of_the_publication_and_subscription_qos`): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 3.1.1 MQTT-3.8.4-6). Previous note: Core and store level: a live or retained delivery has the minimum of the published and granted QoS. Regrade wave of lot 13: the witness also asserts the other direction (a QoS 0 publication to a QoS 2 grant is delivered at QoS 0); a mutant giving every delivery the granted QoS survived, since QoS 0 publications do not take the minimum computation of the route index, so that half has no claim."
       },
       {
@@ -4184,7 +4184,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_message_is_added_to_an_offline_matching_session`): a session (expiry 300 s) subscribed at QoS 1 and left by DISCONNECT 0x00; a QoS 1 publication taken meanwhile (PUBACK) is delivered after the Clean Start 0 reconnection, within 40 marker rounds (`offline-session-gets-message`). Core diff mutant `MQTT-4.5.0-1.mutant` (route selection skips a session without a connection, at both selection sites). The connected case is every live-delivery witness. Previous note: A QoS 1 publication is stored for the matching offline session before its PUBACK and delivered at reconnection."
       },
       {
@@ -5180,7 +5180,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Witness (`crates/mqttiumd/tests/offline_detached_wire.rs`, level 4): a persistent QoS 2 subscriber disconnects and the broker is stopped cleanly and started again on the same store, so that no connection of the session exists in the process that admits A (QoS 1), B and C (QoS 2), each acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker. Claim `offline-messages-stored`; diff mutant `MQTT-3.1.2-5.mutant`: no QoS 1/2 target for a session without a connection. Earlier witness of the same observation, without the restart (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `offline-messages-stored` (the QoS 1 and both QoS 2 messages published while the session had no connection are delivered on resume); diff mutant `MQTT-3.1.2-5.mutant`: no QoS 1/2 target for a session without a connection. Previous note: Twelve QoS 1 messages are stored for an offline session and delivered at reconnection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -6054,7 +6054,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_qos0_retained_publish_discards_the_retained_message`, level 4): after a retained QoS 1 \"old\", a QoS 0 retained \"new\" then a SUBSCRIBE of the topic on the same connection: the first PUBLISH it reads is not \"old\" (`legacy-qos0-retained-discards`). Diff mutant `MQTT-3.3.1-7-both-layers.mutant`. Two layers: the dispatcher sends a retained QoS 0 PUBLISH to `plan_retained_qos0`, and `plan_qos0_packet` admits only `retain: false` (its precondition, closing as a Protocol Error otherwise). The mutant changes both; the dispatcher alone made the broker close the connection. The SHOULD (store the QoS 0 message) is not asserted. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_retained_qos0) A QoS 0 retained publication takes a durable command of its own (`plan_retained_qos0`, asserted by `a_retained_qos0_occurrence_has_a_durable_command_without_an_mqtt_identifier`) that replaces the retained value of its topic. No test replaces an existing retained message with a QoS 0 one that has a payload: `retained_survives_without_targets_and_producer` stores each QoS in an empty store, `retained_replacement_clear_and_replay_freeze` replaces with QoS 2 then QoS 1, and the only QoS 0 publication onto an existing retained value is the zero-length one of `collected_retained_identities_never_execute_again`, after which nothing is retained (independent audit of 8e4303d, 21 November 2026)."
       },
       {
@@ -6520,7 +6520,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos`, level 4): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`legacy-delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 5.0 MQTT-3.8.4-8). Previous note: Core and store level: a delivery has the minimum of the published and granted QoS; the granted QoS is the requested one. Regrade wave of lot 13: the witness also asserts the other direction (a QoS 0 publication to a QoS 2 grant is delivered at QoS 0); a mutant giving every delivery the granted QoS survived, since QoS 0 publications do not take the minimum computation of the route index, so that half has no claim."
       },
       {
@@ -7073,7 +7073,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_message_is_added_to_a_legacy_offline_session`, level 4): a CleanSession 0 session subscribed at QoS 1 and left by DISCONNECT; a QoS 1 publication taken meanwhile is delivered after the reconnection, within 40 marker rounds (`legacy-offline-session-gets-message`). Core diff mutant `MQTT-4.5.0-1.mutant` (shared with 5.0). Previous note: A QoS 1 publication is stored for the matching offline session and delivered at reconnection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
