@@ -266,12 +266,12 @@ impl ParsedConfig {
     }
 
     /// The journal file: the one named, or one beside the store
-    /// (`<db>` with the extension `events.jsonl`). Neither: the journal
-    /// goes to its sinks, standard error by default.
+    /// (`<db>` with the extension `events.jsonl`) unless `log_dest none`.
+    /// Neither: the journal goes to its sinks, standard error by default.
     #[must_use]
     pub fn journal_file(&self) -> Option<PathBuf> {
         self.events.clone().or_else(|| {
-            self.needs_db()
+            (self.needs_db() && !self.settings.log_dest_none)
                 .then(|| self.db.as_ref().map(|db| db.with_extension("events.jsonl")))
                 .flatten()
         })
@@ -1548,12 +1548,17 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     ),
                 );
             } else if kind == "none" && target.is_empty() {
+                // As Mosquitto: the destinations written before it are
+                // removed; those written after it are used.
+                acc.events = None;
+                acc.sinks.clear();
+                acc.settings.log_dest_none = true;
                 acc.record(
                     path,
                     line_no,
                     directive,
-                    DirectiveStatus::Translated,
-                    "no log stream; the journal beside the store, if any, is kept",
+                    DirectiveStatus::Equivalent,
+                    "no log destination: the destinations written before it are removed, those written after it are used; without one, the journal is written nowhere (neither beside the store nor to standard error)",
                 );
             } else {
                 acc.record(

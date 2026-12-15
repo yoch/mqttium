@@ -953,8 +953,9 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
             || old.require_existing_db != new.require_existing_db,
         "persistence",
     );
+    let log_dest_none = old.settings.log_dest_none != new.settings.log_dest_none;
     check(
-        old.events != new.events || old.sinks != new.sinks,
+        old.events != new.events || old.sinks != new.sinks || log_dest_none,
         "log_dest",
     );
     check(old.event_level != new.event_level, "log_type");
@@ -966,7 +967,8 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     );
     check(ids(old) != ids(new), "allow_zero_length_clientid");
     let (s, t) = (&old.settings, &new.settings);
-    let mut named = false;
+    // `log_dest none` is a setting named with `log_dest` above.
+    let mut named = log_dest_none;
     named |= check(s.inflight_311 != t.inflight_311, "max_inflight_messages");
     named |= check(
         s.max_queued_messages != t.max_queued_messages,
