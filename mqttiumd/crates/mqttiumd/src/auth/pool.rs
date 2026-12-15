@@ -161,6 +161,17 @@ impl<V: Verifier> Pool<V> {
             return Err((Refused::Stopped, job));
         }
         if queue.jobs.len() >= queue.depth {
+            // A job whose connection has gone holds no place.
+            let before = queue.jobs.len();
+            queue
+                .jobs
+                .retain(|queued| !queued.cancel.load(Ordering::Acquire));
+            let dropped = before - queue.jobs.len();
+            self.shared
+                .dropped
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+        if queue.jobs.len() >= queue.depth {
             return Err((Refused::Full, job));
         }
         queue.jobs.push_back(job);

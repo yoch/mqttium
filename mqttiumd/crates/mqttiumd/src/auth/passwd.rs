@@ -99,7 +99,7 @@ impl StoredHash {
                 digest,
             ),
         };
-        Some(constant_time_eq(&*computed, expected))
+        Some(constant_time_eq(&computed, expected))
     }
 
     /// Whether two entries are the same line's hash (kind, count, salt and
@@ -449,7 +449,7 @@ fn decode_exact<const N: usize>(text: &str) -> Option<[u8; N]> {
 /// Standard base64 with padding, in canonical form.
 fn decode(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
