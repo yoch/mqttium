@@ -5,10 +5,26 @@ associated with MQTTium. Its central contract: in Durable mode, a positive
 acknowledgement becomes eligible only after every responsibility it stands
 for is durably committed.
 
-**Status: local MQTT 5 hierarchical pub/sub, durable retained, Message Expiry and zero-delay Will preview, plus the S0 validation lab.** Incoming QoS 0/1/2 feeds subscriptions granted 0/1 and outgoing QoS 0/1. Non-retained QoS 0 follows a bounded volatile path; retained QoS 0 and QoS 1/2 admissions retain durable responsibilities. Message Expiry preserves the original lifetime through offline work and replay; unknown clock continuity suspends fresh delivery instead of renewing that lifetime. The pure Rust core runs
+**Status: an MQTT 3.1.1 and 5 broker that starts from an ordinary `mosquitto.conf`, with durable retained messages, Message Expiry and zero-delay Wills, plus the S0 validation lab.** Incoming QoS 0/1/2 feeds subscriptions granted 0/1/2 and outgoing QoS 0/1/2. Non-retained QoS 0 follows a bounded volatile path; retained QoS 0 and QoS 1/2 admissions retain durable responsibilities. Message Expiry preserves the original lifetime through offline work and replay; unknown clock continuity suspends fresh delivery instead of renewing that lifetime. The pure Rust core runs
 against a deterministic store and SQLite. The lab and independent Python
 oracle receive bounded scenarios, including real process kills. This is
 a bounded product, not a complete MQTT broker or a conformance or performance claim. Live receipt retirement recovers command capacity without restarting the broker, and outgoing QoS 1 Packet Identifiers are reused after known durable Finish application. The Will preview reports unexpected sensor loss through durable non-retained QoS1 publication. See [the Will decision](docs/decisions/0034-durable-will.md), [the normal package guide](preview/README.md), [Message Expiry reception](docs/reports/0017-message-expiry-preview.md), [CI follow-up](docs/reception/message-expiry-ci-reception.md), [Message Expiry decision](docs/decisions/0033-message-expiry.md), [retained reception](docs/reports/0016-durable-retained-preview.md), [the product profile and commands](docs/product-tcp.md), [QoS 0 reception](docs/reports/0010-qos0-product.md), [receipt retirement reception](docs/reports/0011-live-receipt-retirement.md) and [protected identifier reuse](docs/reports/0012-outgoing-pi-reuse.md).
+
+## Quick start
+
+From this directory, with the toolchain `rust-toolchain.toml` pins:
+
+```bash
+cargo build -p mqttiumd --profile dist --locked
+./target/dist/mqttiumd check-config /etc/mosquitto/mosquitto.conf
+./target/dist/mqttiumd -c /etc/mosquitto/mosquitto.conf
+```
+
+`check-config` classifies every directive and names what refuses the start.
+What the broker reads of the file, how it differs from Mosquitto 2.1.4 and
+what it refuses are in the [migration guide](docs/migration-from-mosquitto.md);
+the protocol profile, the command-line options and the bounds are in the
+[product guide](docs/product-tcp.md).
 
 ## Runtime since record 0044
 
@@ -20,7 +36,7 @@ waiting in its lane as one transaction
 ([0044](docs/decisions/0044-reactor-runtime-and-evidence-tiers.md),
 [0045](docs/decisions/0045-group-commit.md),
 [0046](docs/decisions/0046-input-backpressure.md)). The connection limit
-is an option (`--max-connections`, up to 128), and input pressure slows a
+is an option (`--max-connections`, up to 4,096), and input pressure slows a
 peer instead of disconnecting it. The first measurements on that runtime
 are in [report 0027](docs/reports/0027-reactor-runtime-load.md): they
 replace the figures of report 0024 for the current executable, which
