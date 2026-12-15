@@ -4698,6 +4698,13 @@ impl Runtime<'_> {
             || self.session_requests.len() >= self.limits.connections
         {
             Some("connection_limit")
+        } else if let Some(max) = self
+            .listeners
+            .get(listener.index())
+            .and_then(|held| held.max_connections)
+            && self.peers.values().filter(|peer| peer.listener == listener).count() >= max
+        {
+            Some("listener_connection_limit")
         } else if self
             .listeners
             .get(listener.index())
@@ -5890,8 +5897,10 @@ impl Runtime<'_> {
             if first >> 4 == 1 {
                 return refused("second_connect");
             }
-            if version == codec::Version::V5
-                && codec::wire_size(body.len()) > codec::ANNOUNCED_PACKET_BYTES as usize
+            if self
+                .limits
+                .settings
+                .packet_too_large(version == codec::Version::V5, codec::wire_size(body.len()))
             {
                 return refused("packet_too_large");
             }
@@ -11308,9 +11317,10 @@ impl Runtime<'_> {
         // The Maximum Packet Size of the CONNACK binds every later packet
         // of an MQTT 5 client, not only a PUBLISH whose payload is too
         // large (MQTT-3.2.2-15). The CONNECT came before any announcement.
-        if version == Some(codec::Version::V5)
-            && codec::wire_size(body.len()) > codec::ANNOUNCED_PACKET_BYTES as usize
-        {
+        if self.limits.settings.packet_too_large(
+            version == Some(codec::Version::V5),
+            codec::wire_size(body.len()),
+        ) {
             return self.header_refused(generation, "packet_too_large");
         }
         // A CONNECT's credentials are read only on a listener that offers
