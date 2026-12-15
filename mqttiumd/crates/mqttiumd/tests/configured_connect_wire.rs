@@ -186,32 +186,105 @@ fn a_legacy_empty_client_id_with_clean_session_0_is_refused_where_empty_ids_are_
 }
 
 /// MQTT-3.1.2-22 with the Keep Alive of the broker: under `max_keepalive
-/// 1`, an MQTT 5 client that asks for 60 s, and one that asks for 0 (no
-/// Keep Alive), are told 1 s in the CONNACK (the guard), and the broker
-/// then closes each silent connection after one and a half times that
-/// value, not before 1.4 s and within 2 s of its CONNACK.
+/// 1`, then `max_keepalive 2`, an MQTT 5 client that asks for 60 s, and one
+/// that asks for 0 (no Keep Alive), each with a retained Will, are told the
+/// maximum in the CONNACK (the guard). The broker then closes each silent
+/// connection one and a half times that value after its CONNECT and less
+/// than 1 s later: at or after 1.5 s and before 2.5 s, then at or after 3 s
+/// and before 4 s, timed from before the TCP connect (so never earlier than
+/// the broker's own count). A broker that waits twice the value closes the
+/// second pair at 4 s or later. The close is that of a failed network: the
+/// Will is published, as a later subscriber to its topic reads.
 #[test]
 fn the_server_keep_alive_is_the_one_enforced() {
-    let broker = Broker::start("server-keep-alive", "max_keepalive 1\n");
-    for asked in [60, 0] {
-        let id = format!("server-ka-{asked}");
-        let (mut stream, (first, connack)) = connect(broker.addr, 5, id.as_bytes(), true, asked);
-        let connected = Instant::now();
-        assert!(
-            first == 0x20 && connack[1] == 0 && server_keep_alive(&connack) == Some(1),
-            "conformance-guard: server-keep-alive-announced ({id}: {first:02x} {connack:02x?})"
+    for maximum in [1u16, 2] {
+        let broker = Broker::start(
+            &format!("server-keep-alive-{maximum}"),
+            &format!("max_keepalive {maximum}\n"),
         );
-        let (closed, after) = closure(&mut stream, Duration::from_secs(2));
-        let at = closed.map(|_| connected.elapsed());
-        assert!(
-            after.is_empty() && at.is_some_and(|at| at >= Duration::from_millis(1_400)),
-            "conformance-assert: server-keep-alive-enforced ({id}: read {after:02x?}, closed at {at:?})"
-        );
+        let earliest = Duration::from_millis(1_500) * u32::from(maximum);
+        let latest = earliest + Duration::from_secs(1);
+        for asked in [60u16, 0] {
+            let id = format!("server-ka-{maximum}-{asked}");
+            let topic = format!("will/{id}");
+            // CONNECT: Clean Start, Will Flag, Will Retain, Will QoS 0.
+            let mut body = vec![0, 4, b'M', b'Q', b'T', b'T', 5, 0x02 | 0x04 | 0x20];
+            body.extend_from_slice(&asked.to_be_bytes());
+            let field = |body: &mut Vec<u8>, bytes: &[u8]| {
+                body.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_be_bytes());
+                body.extend_from_slice(bytes);
+            };
+            // No CONNECT properties; the ClientID; no Will properties; the
+            // Will Topic and Payload.
+            body.push(0);
+            field(&mut body, id.as_bytes());
+            body.push(0);
+            field(&mut body, topic.as_bytes());
+            field(&mut body, b"gone");
+            let mut packet = vec![0x10, u8::try_from(body.len()).unwrap()];
+            packet.extend_from_slice(&body);
+            // A sample whose CONNACK came late is taken again: the client's
+            // own delay would then widen the measured time.
+            let mut late = Vec::new();
+            let (mut stream, connack, before) = loop {
+                assert!(
+                    late.len() < 5,
+                    "conformance-guard: connack-in-time ({id}: {late:?})"
+                );
+                let before = Instant::now();
+                let mut stream = TcpStream::connect(broker.addr).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream.write_all(&packet).unwrap();
+                let (first, connack) = read_packet(&mut stream).expect("the broker's first answer");
+                assert!(
+                    first == 0x20
+                        && connack[1] == 0
+                        && server_keep_alive(&connack) == Some(maximum),
+                    "conformance-guard: server-keep-alive-announced ({id}: {first:02x} {connack:02x?})"
+                );
+                if before.elapsed() < Duration::from_millis(200) {
+                    break (stream, connack, before);
+                }
+                late.push(before.elapsed());
+            };
+            let (closed, after) = closure(&mut stream, latest.saturating_sub(before.elapsed()));
+            let at = closed.map(|_| before.elapsed());
+            assert!(
+                after.is_empty() && at.is_some_and(|at| at >= earliest && at < latest),
+                "conformance-assert: server-keep-alive-enforced ({id}: CONNACK {connack:02x?}, read {after:02x?}, closed at {at:?}, want [{earliest:?}, {latest:?}))"
+            );
+            // A later subscriber to the Will topic reads the retained Will.
+            let (mut reader, (first, _)) =
+                connect(broker.addr, 5, format!("{id}-reader").as_bytes(), true, 0);
+            assert_eq!(first, 0x20, "the reader's CONNACK");
+            // SUBSCRIBE: Packet Identifier 1, no properties, the topic at QoS 0.
+            let mut subscribe = vec![0, 1, 0];
+            field(&mut subscribe, topic.as_bytes());
+            subscribe.push(0);
+            let mut packet = vec![0x82, u8::try_from(subscribe.len()).unwrap()];
+            packet.extend_from_slice(&subscribe);
+            reader.write_all(&packet).unwrap();
+            let suback = read_packet(&mut reader).map(|(first, _)| first);
+            let will = read_packet(&mut reader);
+            let mut expected = Vec::new();
+            field(&mut expected, topic.as_bytes());
+            expected.push(0);
+            expected.extend_from_slice(b"gone");
+            assert!(
+                suback.as_ref().is_ok_and(|first| *first == 0x90)
+                    && will
+                        .as_ref()
+                        .is_ok_and(|(first, body)| *first == 0x31 && *body == expected),
+                "conformance-assert: server-keep-alive-enforced ({id}: the Will after the close: SUBACK {suback:?}, then {will:02x?})"
+            );
+        }
     }
 }
 
 /// MQTT-3.2.2-22 under `max_keepalive 1`: an MQTT 5 client that asks for
-/// 60 s, and one that asks for 0, are closed when silent within 2 s (the
+/// 60 s, and one that asks for 0, are closed when silent within 2.5 s (the
 /// guard: the broker uses another Keep Alive than theirs); the CONNACK
 /// each received announced that value as the Server Keep Alive, since a
 /// broker that sends none must use the client's own.
@@ -225,10 +298,10 @@ fn a_keep_alive_other_than_the_clients_is_announced() {
             first == 0x20 && connack[1] == 0,
             "conformance-guard: keep-alive-connack ({id}: {first:02x} {connack:02x?})"
         );
-        let (closed, _) = closure(&mut stream, Duration::from_secs(2));
+        let (closed, _) = closure(&mut stream, Duration::from_millis(2_500));
         assert!(
             closed.is_some(),
-            "conformance-guard: keep-alive-other-than-the-clients ({id}: open 2 s after its CONNACK)"
+            "conformance-guard: keep-alive-other-than-the-clients ({id}: open 2.5 s after its CONNACK)"
         );
         let announced = server_keep_alive(&connack);
         assert!(
