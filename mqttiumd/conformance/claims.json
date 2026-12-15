@@ -120,13 +120,14 @@
       "mutant_does": "After a negative PUBREC the owner keeps the refused exchange, so the next PUBLISH with its identifier is taken for its copy",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L17-CLAIMS",
+        "note": "Re-read at the stated commit: the only change to the witness since the previous reading is a field initialiser of the shared test helper's draft (queue_planned), with no effect on what the helper plans or applies."
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP.",
       "reviewed": {
-        "by": "independent review, l17-r1",
-        "at": "883d6a99",
-        "witness": "1474c8413f4ff9f1e98f52a25622ccbe1027e343a423ec33245a1634541fd8ad",
+        "by": "independent review, L17-CLAIMS",
+        "at": "ddddfae4",
+        "witness": "8dd9614263e0933a229e1da617ddb030d18698ea396cdf3441a8a72011436a41",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       }
     },
@@ -1699,8 +1700,17 @@
         "runtime": "empty-client-id-not-authorized"
       },
       "mutant_does": "A 3.1.1 CONNECT with an empty ClientId is refused with return code 5 instead of 2",
-      "needs": "review",
-      "excludes": "Excludes a broker that, on a listener serving zero-byte ClientIds with CleanSession 1, answers a zero-byte ClientId with CleanSession 0 otherwise than by return code 2 followed by closing the connection."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L17-CLAIMS"
+      },
+      "excludes": "Excludes a broker that, on a listener serving zero-byte ClientIds with CleanSession 1, answers a zero-byte ClientId with CleanSession 0 otherwise than by return code 2 followed by closing the connection.",
+      "reviewed": {
+        "by": "independent review, L17-CLAIMS",
+        "at": "ddddfae4",
+        "witness": "8f4bc8fd0ed6c4bd08ead8092402b78b0b70dd1697096d1f88f7325fcfc7fe76",
+        "mutant": "6a55bd4196fecd66bf8d0a1a901176e0cac28830ac3a9f2094e58de20dd5ddc6"
+      }
     },
     {
       "version": "3.1.1",
@@ -1720,10 +1730,15 @@
       "mutant_does": "A 3.1.1 ClientId longer than the profile is refused with return code 5 instead of 2",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5",
-        "note": "Awaiting an independent reading again: the mutant changed mechanically (its function crate::mutant::client_id_reason, shared with the empty-ClientID mutant, gained a caller: the new helper codec.rs::check_client_id, where the empty-ClientID site moved unchanged; this claim's own site in codec.rs::client_connect, the oversized ClientID, is unchanged); the claim was reviewed sound at 0b9bd364."
+        "source": "audit:L17-CLAIMS"
       },
       "excludes": "Excludes rejecting a 1,025-byte ClientId without sending CONNACK 0x02 followed by connection closure.",
+      "reviewed": {
+        "by": "independent review, L17-CLAIMS",
+        "at": "ddddfae4",
+        "witness": "b2f3ed7909828bf56a68db02f2625b696ea3f5ce691ed71b8da7c9bc2a06b18e",
+        "mutant": "e2eb7fb9e4853b7586e3b2e07bee22d901daeda5238ed89d16caa4d7eb460e42"
+      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
@@ -1749,10 +1764,16 @@
       "mutant_does": "A 3.1.1 CONNACK refusal is written but the connection stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5",
-        "note": "Awaiting an independent reading again: its mutant was no longer reached: the refusal of the witness's empty ClientId moved in Lot 17 from the decoding of the CONNECT to a check after it (Runtime::connect_refused), where the mutant had no site; the new site there (mutant::checked_refusal_kept_open) leaves a refused MQTT 3.1.1 connection open as the decoding path does. The claim was reviewed sound at 0b9bd364."
+        "source": "audit:L17-CLAIMS",
+        "note": "Two return codes, 1 (the lower boundary) and 2, on the decoding and the post-decoding refusal paths. Codes 3 to 5 (busy and the credential refusals, closed by Runtime::connect_refusal) are not exercised."
       },
       "excludes": "Excludes leaving the connection open after a CONNACK with return code 0x01 or 0x02.",
+      "reviewed": {
+        "by": "independent review, L17-CLAIMS",
+        "at": "ddddfae4",
+        "witness": "a917632a2909a322cadc078535ea1a06ad416741742e2f95183a14993c9f43ca",
+        "mutant": "1d235159f83e992ab5f71bbd318e04b45584be828efc92e251f27431f45f30f0"
+      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -3298,10 +3319,15 @@
       "mutant_does": "A connection whose empty ClientID was refused by CONNACK 0x85 stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5",
-        "note": "Awaiting an independent reading again: its mutant was no longer reached: the refusal of the empty ClientID moved in Lot 17 from the decoding of the CONNECT to a check after it (Runtime::connect_refused), where the mutant had no site; the new site there (mutant::checked_refusal_kept_open) leaves the connection open after the CONNACK 0x85 as the decoding path did. The claim was reviewed sound at 0b9bd364."
+        "source": "audit:L17-CLAIMS"
       },
       "excludes": "Excludes sending CONNACK 0x85 for the rejected empty ClientID and leaving the connection open.",
+      "reviewed": {
+        "by": "independent review, L17-CLAIMS",
+        "at": "ddddfae4",
+        "witness": "e78c5e7d3a1f00484b515be8a265284a2049745db41729614ec7cd9b8af25317",
+        "mutant": "cd2ac25c244416c990d7811a6db51d346eb34f18f6bb474c43aa127df1bcdb23"
+      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -3524,10 +3550,15 @@
       "mutant_does": "The input of a refused MQTT 3.1.1 connection is still read",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5",
-        "note": "Awaiting an independent reading again: its mutant was no longer reached, because the witness's refusal (an empty ClientId) moved in Lot 17 from the decoding of the CONNECT to a check after it (Runtime::connect_refused), where the refused level the mutant reads is not recorded; the witness now refuses a 1,025-byte ClientId (return code 2), still decided while the CONNECT is decoded, and the mutant is unchanged. The claim was reviewed sound at 0b9bd364."
+        "source": "audit:L17-CLAIMS"
       },
-      "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT."
+      "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
+      "reviewed": {
+        "by": "independent review, L17-CLAIMS",
+        "at": "ddddfae4",
+        "witness": "63311fe5fe3d22d5c45a8dcf0ba3c78538fbf6e7bec4a11e48aae7e99316f299",
+        "mutant": "614504a613ca95f96a7c1843631e4a00793157dfadef9368fa5b8bb059bf59f2"
+      }
     },
     {
       "version": "5.0",
@@ -6732,10 +6763,15 @@
       "mutant_does": "A taken-over MQTT 5 connection is sent DISCONNECT 0x8E and left open",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Awaiting an independent reading again: its mutant changed. It left the old connection open only in the step of the take-over: the connection, not closing, was then taken over again by every later pass of the pump of pending CONNECTs (`ensure_takeover_closing`), each queuing another DISCONNECT 0x8E until the output refused one and the connection was closed, so the witness could fail at `takeover-disconnect-0x8e` instead of its own assertion. The mutant now records the connection it leaves open (`mutant::takeover_kept_open`), and `start_takeover` leaves such a connection as it is on every later path (`mutant::taken_over_left_open`): one DISCONNECT 0x8E, and the connection stays open. The witness is unchanged. The claim was reviewed sound at cb04a51e."
+        "source": "audit:L17-CLAIMS"
       },
-      "excludes": "Excludes leaving the old MQTT 5 connection open after sending it DISCONNECT 0x8E on ClientId takeover."
+      "excludes": "Excludes leaving the old MQTT 5 connection open after sending it DISCONNECT 0x8E on ClientId takeover.",
+      "reviewed": {
+        "by": "independent review, L17-CLAIMS",
+        "at": "ddddfae4",
+        "witness": "07a32975d4b5a62637c39e2e0f43884e8fa65c7f37e2891e2ac2c8a2f27b151c",
+        "mutant": "8dc9186de18e0fac05dc837ab9e98308cf7253d02c4b3e7f15e94c3910023ac6"
+      }
     },
     {
       "version": "5.0",
@@ -8808,7 +8844,13 @@
         "runtime": "user-name-flag-ignored"
       },
       "mutant_does": "With the User Name Flag set, the CONNECT is read as if no User Name were present",
-      "needs": "review",
+      "review": {
+        "verdict": "different",
+        "source": "audit:L17-CLAIMS"
+      },
+      "needs": "A",
+      "finding": "A broker that admits a CONNECT whose User Name Flag is 1 but whose payload ends where the User Name should be (a lenient decoder that takes the missing field as absent) passes: every CONNECT of the witness carries the User Name, so the clause never bites and only the parsing of a present field is asserted => send a CONNECT with the User Name Flag set and the User Name missing, on a listener that would admit it were the field absent (allow_anonymous true, no password file), and assert it is not admitted: the close, after at most a CONNACK of reason 0x80 or above (4.13), as the certified witnesses of MQTT-3.1.2-16/-18 assert; the existing mutant admits it and is killed there.",
+      "severity": "S",
       "excludes": "Excludes a broker that, with the User Name Flag set, does not take the next field of the payload as the User Name: its CONNECT with a User Name and a Password would not be admitted by the password file."
     },
     {
@@ -8827,7 +8869,13 @@
         "runtime": "password-flag-ignored"
       },
       "mutant_does": "With the Password Flag set, the CONNECT is read as if no Password were present",
-      "needs": "review",
+      "review": {
+        "verdict": "different",
+        "source": "audit:L17-CLAIMS"
+      },
+      "needs": "A",
+      "finding": "A broker that admits a CONNECT whose Password Flag is 1 but whose payload ends where the Password should be (a lenient decoder that takes the missing field as absent) passes: every CONNECT of the witness carries the Password, so the clause never bites and only the parsing of a present field is asserted => send a CONNECT with the Password Flag set and the Password missing, on a listener that would admit it were the field absent (allow_anonymous true, no password file), and assert it is not admitted: the close, after at most a CONNACK of reason 0x80 or above (4.13), as the certified witnesses of MQTT-3.1.2-16/-18 assert; the existing mutant admits it and is killed there.",
+      "severity": "S",
       "excludes": "Excludes a broker that, with the Password Flag set, does not take the field after the User Name as the Password: the right Password would not admit the user."
     },
     {
@@ -8846,8 +8894,18 @@
         "runtime": "user-name-utf8-unchecked"
       },
       "mutant_does": "The CONNECT User Name is read as Binary Data, its UTF-8 unchecked",
-      "needs": "review",
-      "excludes": "Excludes a broker that admits a CONNECT whose User Name is not well-formed UTF-8 (an overlong encoding of '/', or a surrogate), even where anonymous access is allowed."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L17-CLAIMS",
+        "note": "Two ill-formed forms (overlong, surrogate); a User Name holding U+0000 (MQTT-1.5.4-2, part of section 1.5.4) is not sent."
+      },
+      "excludes": "Excludes a broker that admits a CONNECT whose User Name is not well-formed UTF-8 (an overlong encoding of '/', or a surrogate), even where anonymous access is allowed.",
+      "reviewed": {
+        "by": "independent review, L17-CLAIMS",
+        "at": "ddddfae4",
+        "witness": "c546c45512fc30c2e5caff248b19878110ebcd07c3ba1a0e6c7da14e7a447066",
+        "mutant": "72f4c96d62cffb1cf23b467dec5fba87ecded2c46639a7f82ad8701e2980154c"
+      }
     },
     {
       "version": "3.1.1",
@@ -8865,7 +8923,13 @@
         "runtime": "legacy-user-name-flag-ignored"
       },
       "mutant_does": "With the User Name Flag set, the MQTT 3.1.1 CONNECT is read as if no User Name were present",
-      "needs": "review",
+      "review": {
+        "verdict": "different",
+        "source": "audit:L17-CLAIMS"
+      },
+      "needs": "A",
+      "finding": "A broker that admits a CONNECT whose User Name Flag is 1 but whose payload ends where the User Name should be (a lenient decoder that takes the missing field as absent) passes: every CONNECT of the witness carries the User Name, so the clause never bites and only the parsing of a present field is asserted => send a CONNECT with the User Name Flag set and the User Name missing, on a listener that would admit it were the field absent (allow_anonymous true, no password file), and assert it is not admitted: the close without a CONNACK (MQTT-3.2.2-6), as the certified witnesses of MQTT 3.1.1 MQTT-3.1.2-18/-20 assert; the existing mutant admits it and is killed there.",
+      "severity": "S",
       "excludes": "Excludes a broker that, with the User Name Flag set, does not take the next field of an MQTT 3.1.1 payload as the User Name."
     },
     {
@@ -8884,7 +8948,13 @@
         "runtime": "legacy-password-flag-ignored"
       },
       "mutant_does": "With the Password Flag set, the MQTT 3.1.1 CONNECT is read as if no Password were present",
-      "needs": "review",
+      "review": {
+        "verdict": "different",
+        "source": "audit:L17-CLAIMS"
+      },
+      "needs": "A",
+      "finding": "A broker that admits a CONNECT whose Password Flag is 1 but whose payload ends where the Password should be (a lenient decoder that takes the missing field as absent) passes: every CONNECT of the witness carries the Password, so the clause never bites and only the parsing of a present field is asserted => send a CONNECT with the Password Flag set and the Password missing, on a listener that would admit it were the field absent (allow_anonymous true, no password file), and assert it is not admitted: the close without a CONNACK (MQTT-3.2.2-6), as the certified witnesses of MQTT 3.1.1 MQTT-3.1.2-18/-20 assert; the existing mutant admits it and is killed there.",
+      "severity": "S",
       "excludes": "Excludes a broker that, with the Password Flag set, does not take the field after the User Name of an MQTT 3.1.1 payload as the Password."
     },
     {
@@ -8903,8 +8973,17 @@
         "runtime": "legacy-user-name-utf8-unchecked"
       },
       "mutant_does": "The MQTT 3.1.1 CONNECT User Name is read as Binary Data, its UTF-8 unchecked",
-      "needs": "review",
-      "excludes": "Excludes a broker that admits an MQTT 3.1.1 CONNECT whose User Name is not well-formed UTF-8."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L17-CLAIMS"
+      },
+      "excludes": "Excludes a broker that, on a listener admitting anonymous clients, answers an MQTT 3.1.1 CONNECT whose User Name is not well-formed UTF-8 (an overlong encoding of '/', or a surrogate) otherwise than by closing the connection without a CONNACK.",
+      "reviewed": {
+        "by": "independent review, L17-CLAIMS",
+        "at": "ddddfae4",
+        "witness": "eca4b7cb6bf84c3c071396bfdc9babc527467025b14ae4f7b6fa8c57cb34b0b1",
+        "mutant": "7b2890c36235d0c8c2a6ea682543056f19a20c329e2e486594fac4e92be1fd58"
+      }
     },
     {
       "version": "5.0",
@@ -8922,7 +9001,13 @@
         "runtime": "server-keep-alive-not-enforced"
       },
       "mutant_does": "Under max_keepalive, a connection whose CONNACK announced a Server Keep Alive is held to the Keep Alive its CONNECT asked",
-      "needs": "review",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:L17-CLAIMS"
+      },
+      "needs": "A",
+      "finding": "A broker that closes a silent client at the expiry of the Server Keep Alive as a normal disconnection, discarding its Will, passes, and so does one that closes at twice the Keep Alive (2.0 s after it read the CONNECT is before 2 s after the CONNACK is read): the witness observes only a close in [1.4 s, 2 s] at the single Keep Alive of 1 s => give the silent clients a Will and assert it is published after the close (\"as if the network had failed\"), and play at least two values of max_keepalive (for example 1 and 2) with a window that separates one and a half times from twice the value in force.",
+      "severity": "L",
       "excludes": "Excludes a broker that announces a Server Keep Alive of 1 s and then leaves a silent client, which asked for 60 s or for 0, open for 2 s, or closes it before 1.4 s."
     },
     {
@@ -8941,8 +9026,17 @@
         "runtime": "server-keep-alive-unannounced"
       },
       "mutant_does": "Under max_keepalive, the CONNACK omits the Server Keep Alive while the connection is held to it",
-      "needs": "review",
-      "excludes": "Excludes a broker that sends no Server Keep Alive to a client that asked for 60 s or for 0 and still closes it after 2 s of silence, a Keep Alive other than the client's."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L17-CLAIMS"
+      },
+      "excludes": "Excludes a broker that, under max_keepalive 1, closes a silent MQTT 5 client that asked for a Keep Alive of 60 s or of 0 within 2 s of its CONNACK without having announced a Server Keep Alive of 1 in that CONNACK.",
+      "reviewed": {
+        "by": "independent review, L17-CLAIMS",
+        "at": "ddddfae4",
+        "witness": "eb2d099772df5510d41bbf707a3899bdf78442ca442a5acdb261eb8077fa542e",
+        "mutant": "7df1637673ccb936ce2b1907a62303e8df4a0016388f9f138a43cf46db2ce4bf"
+      }
     }
   ]
 }

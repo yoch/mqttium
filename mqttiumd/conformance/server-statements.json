@@ -1058,7 +1058,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Mutant site added in Lot 17, awaiting review: the refusal of the empty ClientID is now decided after the decoding (`codec::check_client_id`, `Runtime::connect_refused`), where `client-id-refusal-kept-open` now has a site too. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_empty_client_id_is_refused_then_closed`): an empty ClientID gets CONNACK 0x85 (guard) and the connection is then closed (`client-id-refused-closed`). Runtime mutant `client-id-refusal-kept-open`. Not exercised: a ClientID above the profile's 1,024 bytes is refused with 0x95 (Packet too large); the closing is the same path. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect, mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) An empty ClientID gets CONNACK 0x85 and one above 1,024 bytes CONNACK 0x95, then the connection is closed. The MQTT 5 bytes for these two causes are not asserted."
       },
       {
@@ -1112,7 +1112,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
@@ -1195,7 +1195,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Mutant changed in Lot 17, awaiting review: `takeover-kept-open` now leaves the old connection open on every later take-over path, not only in the take-over's own step (each later pass of the pump of pending CONNECTs queued another DISCONNECT 0x8E until the output refused one and closed the connection). The product closes the incumbent once: the take-over's step decides its close, and every later path leaves a closing incumbent alone (`runtime_tests.rs::a_closing_incumbent_is_taken_over_once_by_every_later_path`). Since Lot 17 a session belongs to the user who opened it: a CONNECT of another user presenting the ClientID of a connected client is refused by the authorization check (CONNACK 0x87, MQTT 3.1.1 return code 5, then the close) before any take-over, and the connected client is neither disconnected nor its Will published (`credentials_wire.rs::another_user_cannot_take_over_a_connected_session`); the take-over is the processing of an accepted CONNECT. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_taken_over_connection_gets_disconnect_0x8e`): a second CONNECT with the ClientID of a connected MQTT 5 client: the first connection reads DISCONNECT 0x8E, then the end of stream within 3 s, read passively (`takeover-old-connection-closed`, the MUST of the statement). Runtime mutant `takeover-kept-open` (the 0x8E is sent, the connection left open). Previous note: The previous connection of the ClientID reads DISCONNECT 0x8E and is closed before the new session opens."
       },
       {
@@ -1625,7 +1625,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Second claim, awaiting review (`configured_connect_wire.rs::a_keep_alive_other_than_the_clients_is_announced`, `other-keep-alive-announced`): under `max_keepalive 1`, an MQTT 5 client that asked for 60 s, and one that asked for 0, is closed after 2 s of silence (guard: a Keep Alive other than the client's is used) and its CONNACK announced it as the Server Keep Alive 1. Runtime mutant `server-keep-alive-unannounced`: the CONNACK omits it. A client that asks for at most `max_keepalive` (and not 0) is told nothing and keeps its value (`session_bounds_wire.rs::max_keepalive_announces_and_refuses_as_mosquitto`, without a timing). Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::the_client_keep_alive_is_the_one_enforced`): a CONNECT with Keep Alive 1 s gets a CONNACK without Server Keep Alive (guard); after a last PINGREQ the silent client is closed between 1.5 s and 2.5 s later (the bounds of the runtime Keep Alive tests, with margin) (`client-keep-alive-used`). Runtime mutant `keep-alive-factor-doubled`. (`runtime.rs:keep_alive_ms`, used by both the deadline queue and the deadline check). Exact deadlines are bucketed, per the mission. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connect, mqttiumd/crates/mqttiumd/src/runtime.rs:connections) No Server Keep Alive is sent and the client's value is the one enforced; the enforcement itself is not tested (MQTT-3.1.2-22)."
       },
       {
@@ -5719,7 +5719,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Witness moved, awaiting review: the command line refuses every zero-byte ClientId whatever CleanSession says, so its refusal no longer showed the rule of this statement; the witness is now a listener of a configuration file that serves them (`allow_zero_length_clientid` true, the default). On the wire (`crates/mqttiumd/tests/configured_connect_wire.rs::a_legacy_empty_client_id_with_clean_session_0_is_refused_where_empty_ids_are_served`): a level-4 zero-byte ClientId with CleanSession 1 is served with return code 0 (guard); with CleanSession 0 it is answered by exactly [0x00, 0x02], then the connection is closed with nothing written after the CONNECT (`empty-id-code-2`). Runtime mutant `empty-client-id-not-authorized` (in `codec::check_client_id`): return code 5. Previous note: Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected`): a level-4 CONNECT with CleanSession 0 and a zero-byte ClientId is answered by exactly [0x00, 0x02] (`empty-id-code-2`), then the connection is closed (second CONNECT answered by EOF). Runtime mutant `empty-client-id-not-authorized`: return code 5. Previous note: A zero-length ClientID with CleanSession 0 is answered with return code 0x02, asserted on the encoder; the socket path that writes it and closes is asserted with an MQTT 5 refusal only."
       },
       {
@@ -5739,7 +5739,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_rejected_client_id_is_identifier_rejected`): a level-4 ClientId of 1025 bytes (the profile admits 1024) is answered by exactly [0x00, 0x02] (`rejected-id-code-2`), then the connection is closed. Runtime mutant `legacy-long-client-id-not-authorized`: return code 5. The empty ClientId is the 3.1.3-8 row's case. Previous note: A refused ClientID (empty, or above 1,024 bytes) maps to return code 0x02; the empty case is asserted on the encoder."
       },
       {
@@ -5771,7 +5771,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
@@ -5870,7 +5870,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Witness changed in Lot 17, awaiting review: its refusal, an empty ClientId, is now decided after the decoding (`Runtime::connect_refused`), where `legacy-refused-input-read` has no site, so the mutant was no longer reached; the witness now refuses a 1,025-byte ClientId (return code 2), decided while the CONNECT is decoded. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::legacy_data_after_a_refused_connect_is_not_processed`, level 4): a CONNECT refused with return code 2, written together with a valid CONNECT of a ClientID held by a connected client and a PINGREQ: after the refusal the connection is closed, nothing else is read, and the holder still answers three PINGREQ rounds (no take-over) (`legacy-refused-input-ignored`). Runtime mutant `legacy-refused-input-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connections) A refused connection is marked closing and its input is no longer read. No test sends data after a refused CONNECT."
       },
       {
@@ -6012,7 +6012,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Mutant site added in Lot 17, awaiting review: the refusal of the witness's empty ClientId is now decided after the decoding (`Runtime::connect_refused`), where `legacy-refusal-kept-open` now has a site too. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_refusal_is_followed_by_a_close`): after the nonzero CONNACK of a refused level-4 CONNECT (empty ClientId, CleanSession 1, refused by this profile: return code 2), a second, valid CONNECT on the same socket is answered by EOF or a reset (`refusal-closed`), so the close is observed, not inferred from silence. Runtime mutant `legacy-refusal-kept-open`: the refusal is written, the connection stays open and the second CONNECT is accepted. Previous note: After a refusing CONNACK the connection is gone. The test refuses an MQTT 5 CONNECT; the same lines write and close for 3.1.1."
       },
       {
