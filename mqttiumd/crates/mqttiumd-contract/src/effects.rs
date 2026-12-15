@@ -956,6 +956,8 @@ struct ControlCounts {
     will: u32,
     /// The lifecycle and Will `Persist`s, of either kind above.
     persist: u32,
+    /// The other `Persist`s: the store commands of the ordinary lane.
+    business_persists: u32,
     /// The effects whose answer the business lane of the store adapter
     /// keeps: the other `Persist`s, the Will reads, and the resolutions
     /// (a lifecycle or Will resolution counted with them).
@@ -990,6 +992,7 @@ impl ControlCounts {
         self.session += u32::from(s);
         self.will += u32::from(w);
         self.persist += u32::from(p);
+        self.business_persists += u32::from(!p && matches!(effect, Effect::Persist { .. }));
         self.replies += u32::from(b);
         self.resolutions += u32::from(matches!(effect, Effect::ResolveAndFence { .. }));
     }
@@ -1000,6 +1003,7 @@ impl ControlCounts {
         self.session -= u32::from(s);
         self.will -= u32::from(w);
         self.persist -= u32::from(p);
+        self.business_persists -= u32::from(!p && matches!(effect, Effect::Persist { .. }));
         self.replies -= u32::from(b);
         self.resolutions -= u32::from(matches!(effect, Effect::ResolveAndFence { .. }));
     }
@@ -1076,6 +1080,14 @@ impl Outbox {
     #[must_use]
     pub fn control_persists(&self) -> usize {
         self.controls.persist as usize
+    }
+
+    /// The `Persist`s the box holds, not yet accepted by an adapter, that
+    /// travel on the store's ordinary lane: every one but the lifecycle
+    /// and Will `Persist`s. Frames are not counted.
+    #[must_use]
+    pub fn business_persists(&self) -> usize {
+        self.controls.business_persists as usize
     }
 
     /// The effects the box holds, not yet accepted by an adapter, whose
