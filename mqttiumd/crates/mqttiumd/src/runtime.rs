@@ -455,6 +455,8 @@ pub struct Limits {
     pass_facts: usize,
     /// Maximum step transitions applied by one pass over the inputs.
     pub(crate) drain_steps: usize,
+    /// The operator settings applied on the data path (`settings.rs`).
+    pub(crate) settings: crate::settings::Applied,
 }
 
 impl Limits {
@@ -526,7 +528,15 @@ impl Limits {
             in_flight,
             pass_facts,
             drain_steps,
+            settings: crate::settings::Applied::DEFAULT,
         }
+    }
+
+    /// These limits, applying the operator `settings`.
+    #[must_use]
+    pub const fn with_settings(mut self, settings: crate::settings::Applied) -> Self {
+        self.settings = settings;
+        self
     }
 }
 const BOUNDS: Bounds = Bounds {
@@ -565,12 +575,18 @@ pub struct Config {
     pub require_existing_db: bool,
     pub storage_mode: crate::writer::StorageMode,
     pub listen: SocketAddr,
-    pub events: PathBuf,
+    /// The journal file, if any; without one and without `sinks`, the
+    /// journal goes to standard error.
+    pub events: Option<PathBuf>,
+    /// The journal's outputs besides its file (`log_dest`).
+    pub sinks: Vec<crate::events::sink::Target>,
     pub event_level: crate::events::Level,
     pub limits: Limits,
     pub hooks: Hooks,
     pub tls: Option<TlsFiles>,
     pub delivery_shards: usize,
+    /// The operator settings of the common directives.
+    pub settings: crate::settings::Settings,
 }
 /// The facts of a connection's close, latched once, at the first decision to
 /// close it (`Runtime::latch_close_facts`): neither the length of the flush
@@ -10342,14 +10358,18 @@ impl Runtime<'_> {
     }
 
     /// Applies the broker's settings to a CONNECT (limits it lowers or
-    /// clamps). Today the CONNECT is taken as sent.
+    /// clamps): the outgoing window is an MQTT 5 client's own Receive
+    /// Maximum, an MQTT 3.1.1 client's `max_inflight_messages` (as
+    /// Mosquitto), at most the broker's maximum.
     #[allow(clippy::unnecessary_wraps)]
     fn connect_settings(
         &mut self,
         generation: ConnectionGeneration,
         connect: &mut codec::Connect,
     ) -> Result<bool, Failure> {
-        let _ = (generation, connect);
+        let _ = generation;
+        let given = (connect.version == codec::Version::V5).then_some(connect.receive_maximum);
+        connect.receive_maximum = self.limits.settings.outgoing_window(given);
         Ok(true)
     }
 
