@@ -1,0 +1,339 @@
+//! The per-session bound on queued messages (`max_queued_messages`), over
+//! loopback TCP against the real executable started from a
+//! `mosquitto.conf`, with a minimal MQTT 5 client written here.
+//!
+//! The bound is `max_queued_messages + 2 × W`, W the outgoing window of the
+//! session's current connection (0 offline), as Mosquitto 2.1.4's totals:
+//! - offline, `max_queued_messages 3`, five QoS 1 publications: the three
+//!   oldest are kept, whatever the Receive Maximum the client will bring;
+//! - a slow online client with Receive Maximum 2: 2 in flight + 5 = 7;
+//! - every publisher is answered Success, the skipped receivers counted in
+//!   one rate-limited `session_queue_dropped` record;
+//! - the counts are rebuilt from the store after a restart.
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
+struct Broker {
+    child: Option<Child>,
+    addr: SocketAddr,
+}
+
+impl Broker {
+    fn start(dir: &Path, limit: u32) -> Self {
+        Self::start_with(dir, limit, 0)
+    }
+
+    /// `start` with `shards` delivery shards.
+    fn start_with(dir: &Path, limit: u32, shards: usize) -> Self {
+        let conf = dir.join("mosquitto.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "listener 0 127.0.0.1\nallow_anonymous true\npersistence true\npersistence_location {}\nlog_dest file {}\nmax_queued_messages {limit}\nmqttiumd_delivery_shards {shards}\n",
+                dir.display(),
+                dir.join("events.jsonl").display()
+            ),
+        )
+        .unwrap();
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.args(["-c", conf.to_str().unwrap()]);
+        if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+            command.args(extra.split_whitespace());
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self {
+            child: Some(child),
+            addr,
+        }
+    }
+
+    fn stop(mut self) {
+        let mut child = self.child.take().expect("a running broker");
+        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "stopped cleanly ({status})");
+                return;
+            }
+            assert!(Instant::now() < deadline, "the broker stops");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-queue-bound-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn varint(mut n: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (n % 128) as u8;
+        n /= 128;
+        if n > 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if n == 0 {
+            return;
+        }
+    }
+}
+
+fn packet(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![first];
+    varint(body.len(), &mut out);
+    out.extend_from_slice(body);
+    out
+}
+
+fn utf8(s: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    out.extend_from_slice(s);
+}
+
+/// One received packet: its first byte and its body.
+fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first)?;
+    let (mut len, mut mult) = (0usize, 1usize);
+    loop {
+        let mut b = [0u8; 1];
+        stream.read_exact(&mut b)?;
+        len += usize::from(b[0] & 0x7f) * mult;
+        mult *= 128;
+        if b[0] & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    Ok((first[0], body))
+}
+
+struct Client {
+    stream: TcpStream,
+}
+
+impl Client {
+    /// An MQTT 5 connection; `clean` false resumes, a session kept an hour.
+    fn connect(addr: SocketAddr, id: &[u8], clean: bool, receive_maximum: u16) -> (Self, bool) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut body = Vec::new();
+        utf8(b"MQTT", &mut body);
+        body.extend_from_slice(&[5, if clean { 0x02 } else { 0 }, 0, 60]);
+        let mut props = vec![0x11];
+        props.extend_from_slice(&3600u32.to_be_bytes());
+        props.push(0x21);
+        props.extend_from_slice(&receive_maximum.to_be_bytes());
+        varint(props.len(), &mut body);
+        body.extend_from_slice(&props);
+        utf8(id, &mut body);
+        stream.write_all(&packet(0x10, &body)).unwrap();
+        let (first, connack) = read_packet(&mut stream).unwrap();
+        assert_eq!(first, 0x20, "CONNACK");
+        assert_eq!(connack[1], 0, "accepted");
+        (Self { stream }, connack[0] & 1 == 1)
+    }
+
+    fn subscribe(&mut self, filter: &[u8]) {
+        let mut body = vec![0, 1, 0];
+        utf8(filter, &mut body);
+        body.push(1);
+        self.stream.write_all(&packet(0x82, &body)).unwrap();
+        let (first, suback) = read_packet(&mut self.stream).unwrap();
+        assert_eq!(first, 0x90, "SUBACK");
+        assert_eq!(*suback.last().unwrap(), 1, "granted QoS 1");
+    }
+
+    /// A QoS 1 PUBLISH; the PUBACK's reason code.
+    fn publish(&mut self, id: u16, topic: &[u8], payload: &[u8]) -> u8 {
+        let mut body = Vec::new();
+        utf8(topic, &mut body);
+        body.extend_from_slice(&id.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(payload);
+        self.stream.write_all(&packet(0x32, &body)).unwrap();
+        let (first, ack) = read_packet(&mut self.stream).unwrap();
+        assert_eq!(first, 0x40, "PUBACK");
+        assert_eq!(&ack[..2], &id.to_be_bytes());
+        ack.get(2).copied().unwrap_or(0)
+    }
+
+    /// The payloads of the PUBLISHes received until `quiet` passes with
+    /// none, acknowledging each if `ack`.
+    fn receive(&mut self, quiet: Duration, ack: bool) -> Vec<Vec<u8>> {
+        self.stream.set_read_timeout(Some(quiet)).unwrap();
+        let mut got = Vec::new();
+        loop {
+            match read_packet(&mut self.stream) {
+                Ok((first, body)) if first & 0xf0 == 0x30 => {
+                    let tlen = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                    let mut i = 2 + tlen;
+                    let id = [body[i], body[i + 1]];
+                    i += 2;
+                    let plen = usize::from(body[i]);
+                    i += 1 + plen;
+                    got.push(body[i..].to_vec());
+                    if ack {
+                        self.stream.write_all(&packet(0x40, &id)).unwrap();
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        got
+    }
+
+    fn disconnect(mut self) {
+        let _ = self.stream.write_all(&[0xe0, 0]);
+    }
+}
+
+fn payloads(range: std::ops::RangeInclusive<u8>) -> Vec<Vec<u8>> {
+    range.map(|n| format!("m{n}").into_bytes()).collect()
+}
+
+fn dropped_records(dir: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| v["kind"] == "session_queue_dropped")
+        .collect()
+}
+
+/// An offline session keeps the three oldest of five QoS 1 messages with
+/// `max_queued_messages 3`, though the client will come back with Receive
+/// Maximum 20; every publisher is answered Success; one journal record.
+#[test]
+fn an_offline_session_keeps_the_three_oldest_of_five() {
+    let dir = temp_dir("offline");
+    let broker = Broker::start(&dir, 3);
+    let (sub, _) = Client::connect(broker.addr, b"slow", true, 20);
+    let mut sub = sub;
+    sub.subscribe(b"q/#");
+    sub.disconnect();
+    std::thread::sleep(Duration::from_millis(200));
+    let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
+    for (n, payload) in payloads(1..=5).iter().enumerate() {
+        assert_eq!(publisher.publish(n as u16 + 1, b"q/x", payload), 0, "Success");
+    }
+    let (mut sub, present) = Client::connect(broker.addr, b"slow", false, 20);
+    assert!(present);
+    assert_eq!(sub.receive(Duration::from_millis(800), true), payloads(1..=3));
+    // With room again, the next one arrives: what was read was the queue.
+    assert_eq!(publisher.publish(6, b"q/x", b"m6"), 0);
+    assert_eq!(sub.receive(Duration::from_millis(800), true), payloads(6..=6));
+    broker.stop();
+    let records = dropped_records(&dir);
+    assert_eq!(records.len(), 1, "one record within the interval: {records:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A slow online client with Receive Maximum 2 that acknowledges nothing
+/// holds 2 in flight and 3 + 2 × 2 in all: it ends with 2 + 5. With
+/// delivery shards, the completions reach the count through the shard.
+fn slow_online_client(shards: usize) {
+    let dir = temp_dir(&format!("online-{shards}"));
+    let broker = Broker::start_with(&dir, 3, shards);
+    let (mut sub, _) = Client::connect(broker.addr, b"slow", true, 2);
+    sub.subscribe(b"q/#");
+    let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
+    for (n, payload) in payloads(1..=10).iter().enumerate() {
+        assert_eq!(publisher.publish(n as u16 + 1, b"q/x", payload), 0);
+    }
+    assert_eq!(sub.receive(Duration::from_millis(800), false), payloads(1..=2));
+    // Acknowledged at last, the client receives the rest it was kept.
+    let mut all = payloads(1..=2);
+    for id in 1..=2u16 {
+        sub.stream.write_all(&packet(0x40, &id.to_be_bytes())).unwrap();
+    }
+    all.extend(sub.receive(Duration::from_millis(1_500), true));
+    assert_eq!(all, payloads(1..=7));
+    // Everything acknowledged: the session has room again.
+    assert_eq!(publisher.publish(11, b"q/x", b"m11"), 0);
+    assert_eq!(sub.receive(Duration::from_millis(800), true), [b"m11".to_vec()]);
+    broker.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_slow_online_client_holds_the_limit_plus_twice_its_window() {
+    slow_online_client(0);
+}
+
+#[test]
+fn a_slow_online_client_holds_the_limit_plus_twice_its_window_with_shards() {
+    slow_online_client(2);
+}
+
+/// The counts come back from the store: after a restart, an offline
+/// session that held its three is still full.
+#[test]
+fn a_restart_rebuilds_the_counts() {
+    let dir = temp_dir("restart");
+    let broker = Broker::start(&dir, 3);
+    let (mut sub, _) = Client::connect(broker.addr, b"slow", true, 20);
+    sub.subscribe(b"q/#");
+    sub.disconnect();
+    std::thread::sleep(Duration::from_millis(200));
+    let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
+    for (n, payload) in payloads(1..=3).iter().enumerate() {
+        assert_eq!(publisher.publish(n as u16 + 1, b"q/x", payload), 0);
+    }
+    publisher.disconnect();
+    broker.stop();
+    let broker = Broker::start(&dir, 3);
+    let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
+    assert_eq!(publisher.publish(4, b"q/x", b"m4"), 0, "Success");
+    let (mut sub, present) = Client::connect(broker.addr, b"slow", false, 20);
+    assert!(present);
+    assert_eq!(sub.receive(Duration::from_millis(800), true), payloads(1..=3));
+    broker.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
