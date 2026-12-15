@@ -59,6 +59,7 @@ impl Owner {
             inline_outcome: None,
             delegated_inline_resolved: None,
             non_inline_resolved: None,
+            queue_resolved: None,
         };
         let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
         let change = match if self.revision.checked_next().is_ok() {
