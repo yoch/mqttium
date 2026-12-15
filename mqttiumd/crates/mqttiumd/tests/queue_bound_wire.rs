@@ -261,17 +261,31 @@ fn an_offline_session_keeps_the_three_oldest_of_five() {
     std::thread::sleep(Duration::from_millis(200));
     let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
     for (n, payload) in payloads(1..=5).iter().enumerate() {
-        assert_eq!(publisher.publish(n as u16 + 1, b"q/x", payload), 0, "Success");
+        assert_eq!(
+            publisher.publish(n as u16 + 1, b"q/x", payload),
+            0,
+            "Success"
+        );
     }
     let (mut sub, present) = Client::connect(broker.addr, b"slow", false, 20);
     assert!(present);
-    assert_eq!(sub.receive(Duration::from_millis(800), true), payloads(1..=3));
+    assert_eq!(
+        sub.receive(Duration::from_millis(800), true),
+        payloads(1..=3)
+    );
     // With room again, the next one arrives: what was read was the queue.
     assert_eq!(publisher.publish(6, b"q/x", b"m6"), 0);
-    assert_eq!(sub.receive(Duration::from_millis(800), true), payloads(6..=6));
+    assert_eq!(
+        sub.receive(Duration::from_millis(800), true),
+        payloads(6..=6)
+    );
     broker.stop();
     let records = dropped_records(&dir);
-    assert_eq!(records.len(), 1, "one record within the interval: {records:?}");
+    assert_eq!(
+        records.len(),
+        1,
+        "one record within the interval: {records:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -287,17 +301,25 @@ fn slow_online_client(shards: usize) {
     for (n, payload) in payloads(1..=10).iter().enumerate() {
         assert_eq!(publisher.publish(n as u16 + 1, b"q/x", payload), 0);
     }
-    assert_eq!(sub.receive(Duration::from_millis(800), false), payloads(1..=2));
+    assert_eq!(
+        sub.receive(Duration::from_millis(800), false),
+        payloads(1..=2)
+    );
     // Acknowledged at last, the client receives the rest it was kept.
     let mut all = payloads(1..=2);
     for id in 1..=2u16 {
-        sub.stream.write_all(&packet(0x40, &id.to_be_bytes())).unwrap();
+        sub.stream
+            .write_all(&packet(0x40, &id.to_be_bytes()))
+            .unwrap();
     }
     all.extend(sub.receive(Duration::from_millis(1_500), true));
     assert_eq!(all, payloads(1..=7));
     // Everything acknowledged: the session has room again.
     assert_eq!(publisher.publish(11, b"q/x", b"m11"), 0);
-    assert_eq!(sub.receive(Duration::from_millis(800), true), [b"m11".to_vec()]);
+    assert_eq!(
+        sub.receive(Duration::from_millis(800), true),
+        [b"m11".to_vec()]
+    );
     broker.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -333,7 +355,10 @@ fn a_restart_rebuilds_the_counts() {
     assert_eq!(publisher.publish(4, b"q/x", b"m4"), 0, "Success");
     let (mut sub, present) = Client::connect(broker.addr, b"slow", false, 20);
     assert!(present);
-    assert_eq!(sub.receive(Duration::from_millis(800), true), payloads(1..=3));
+    assert_eq!(
+        sub.receive(Duration::from_millis(800), true),
+        payloads(1..=3)
+    );
     broker.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

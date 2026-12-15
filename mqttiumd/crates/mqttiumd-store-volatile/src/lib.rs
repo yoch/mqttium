@@ -3762,7 +3762,6 @@ impl VolatileStore {
 }
 
 impl DurableStore for VolatileStore {
-
     fn read_wills(
         &self,
         after: Option<OperationId>,

@@ -121,7 +121,11 @@ fn admitted(effects: &[(EffectId, Effect)]) -> Admitted {
         .unwrap_or_else(|| panic!("an admission is submitted: {effects:?}"))
 }
 
-fn answer(owner: &mut Owner, admitted: &Admitted, outcome: StoreOutcome) -> Vec<(EffectId, Effect)> {
+fn answer(
+    owner: &mut Owner,
+    admitted: &Admitted,
+    outcome: StoreOutcome,
+) -> Vec<(EffectId, Effect)> {
     apply(
         owner,
         Input::StoreResult {
@@ -170,10 +174,18 @@ fn two_selections_at_999_admit_one() {
     acks.extend(drain(&mut owner));
     assert_eq!(puback_reason(&acks, 2), Some(PubackReason::Success));
     assert_eq!(puback_reason(&acks, 1), Some(PubackReason::Success));
-    assert_eq!(owner.queued_count(TARGET), Some(1_000), "a commit keeps the count");
+    assert_eq!(
+        owner.queued_count(TARGET),
+        Some(1_000),
+        "a commit keeps the count"
+    );
     let mut dropped = Vec::new();
     owner.take_queue_dropped(&mut dropped);
-    assert_eq!(dropped, [(TARGET, 1)], "the skipped receiver is counted once");
+    assert_eq!(
+        dropped,
+        [(TARGET, 1)],
+        "the skipped receiver is counted once"
+    );
     owner.take_queue_dropped(&mut dropped);
     assert_eq!(dropped.len(), 1, "taken once");
 }
@@ -235,11 +247,20 @@ fn a_replay_counts_its_copies_and_the_next_publication_skips_a_full_session() {
 fn the_bound_counts_the_window_twice_and_zero_is_none() {
     let limit = 3;
     let mut owner = bounded(limit, u64::from(limit + 2 * WINDOW - 1));
-    assert!(admitted(&apply(&mut owner, publish(1))).names_target, "one place left");
-    assert!(!admitted(&apply(&mut owner, publish(2))).names_target, "at the bound");
+    assert!(
+        admitted(&apply(&mut owner, publish(1))).names_target,
+        "one place left"
+    );
+    assert!(
+        !admitted(&apply(&mut owner, publish(2))).names_target,
+        "at the bound"
+    );
 
     let mut unbounded = bounded(0, 1_000_000);
-    assert!(admitted(&apply(&mut unbounded, publish(1))).names_target, "no bound");
+    assert!(
+        admitted(&apply(&mut unbounded, publish(1))).names_target,
+        "no bound"
+    );
     let mut dropped = Vec::new();
     unbounded.take_queue_dropped(&mut dropped);
     assert!(dropped.is_empty());

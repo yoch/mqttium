@@ -2066,7 +2066,6 @@ fn check_message_observation(state: &DurableState, now: MessageTime) -> Result<(
 }
 
 impl DurableStore for MemoryStore {
-
     fn read_wills(
         &self,
         after: Option<OperationId>,

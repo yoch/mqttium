@@ -4373,7 +4373,6 @@ impl SqliteStore {
 }
 
 impl DurableStore for SqliteStore {
-
     fn read_wills(
         &self,
         after: Option<OperationId>,
