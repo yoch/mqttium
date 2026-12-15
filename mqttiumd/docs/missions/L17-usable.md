@@ -84,6 +84,20 @@ pinned-certificate schema 15 becomes 17, with the columns `wills.qos`,
 for the per-session count (rebuilt at recovery). Every earlier database is
 refused.
 
+Record [0080](../decisions/0080-session-owner-will-qos-and-revocation-in-the-stores.md).
+A session belongs to the user of the Open that created it (the anonymous
+clients share one principal); another user's Open of its ClientID is refused
+inside the store's Open transaction (`OwnerMismatch`) and, before any
+takeover, by the core (CONNACK 0x87, return code 5). A Will keeps the QoS
+its client asked for. A retained message records its producer's user.
+`PolicyRevoked` ends a session without any Will of its user; the receiptless
+policy purge ends the unclaimed copies a target may no longer read; the
+stores give the per-target count of durable QoS 1/2 obligations at recovery.
+Stated difference from Mosquitto 2.1.4, which lets another user resume or
+erase a stored session: conformity to the access rules a password file
+implies. Tests: `ownership_conformance` (oracle, SQLite, in-memory and log
+stores), `ownership` in the core, `will_qos_wire`.
+
 ### B
 
 ### C
