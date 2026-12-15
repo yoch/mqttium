@@ -4997,6 +4997,43 @@ impl Runtime<'_> {
                 >= crate::receiving::MAXIMUM
     }
 
+    /// Whether a PINGREQ of this connection waits with its transport: the
+    /// answer to an earlier one is still owed, its PINGREQ in a lane of
+    /// the core, or its PINGRESP in the effect box (where a full output
+    /// keeps it). A client that does not read is then owed at most one
+    /// PINGRESP in the shared box, whatever it sends; one that reads is
+    /// answered before its next PINGREQ is taken. A connection whose input
+    /// ended is read to its end. Asked only when a PINGREQ is about to be
+    /// taken: no other packet pays for it.
+    #[cold]
+    #[inline(never)]
+    fn pingreq_waits(&self, generation: ConnectionGeneration) -> bool {
+        let pingreq = |input: &Input| {
+            matches!(
+                input,
+                Input::Packet {
+                    connection,
+                    packet: InboundPacket::Pingreq,
+                    ..
+                } if *connection == generation
+            )
+        };
+        self.peers.get(&generation).is_some_and(|peer| {
+            peer.io.terminal_reason().is_none() && !peer.io.input_ended()
+        }) && (self.inputs.all().any(pingreq)
+            || self.deferred_inputs.iter().any(pingreq)
+            || self.owner.outbox().pending().any(|pending| {
+                matches!(
+                    pending.effect(),
+                    Effect::EmitFrame {
+                        connection,
+                        frame: OutboundFrame::Pingresp,
+                        ..
+                    } if connection.generation == generation
+                )
+            }))
+    }
+
     fn note_deferred_push(&mut self, input: &Input) {
         if let Some(conn) = deferral_connection(input) {
             *self.deferred_by_conn.get_or_insert_default(conn) += 1;
@@ -12437,6 +12474,15 @@ impl Runtime<'_> {
                                             stopped_early = true;
                                             break;
                                         }
+                                        if first >> 4 == 12
+                                            && self.pingreq_waits(generation)
+                                            && let Some(peer) = self.peers.get_mut(&generation)
+                                        {
+                                            peer.cold_mut().held_packet =
+                                                Some((first, body, observed));
+                                            stopped_early = true;
+                                            break;
+                                        }
                                         self.packet_at(generation, first, body, observed)?;
                                     }
                                     net::Incoming::Refused { code } => {
@@ -12718,6 +12764,19 @@ impl Runtime<'_> {
                                         }
                                         break;
                                     }
+                                    if first >> 4 == 12
+                                        && self.pingreq_waits(generation)
+                                        && let Some(peer) = self.peers.get_mut(&generation)
+                                    {
+                                        let cold = peer.cold_mut();
+                                        if from_behind {
+                                            cold.behind_bytes += body.len();
+                                            cold.behind.push_front((first, body, observed));
+                                        } else {
+                                            cold.held_packet = Some((first, body, observed));
+                                        }
+                                        break;
+                                    }
                                     self.packet_at(generation, first, body, observed)?
                                 }
                                 Ok(net::Incoming::Refused { code }) => {
@@ -12957,9 +13016,10 @@ impl Runtime<'_> {
     }
 
     /// The cold state of an active connection before its input is read:
-    /// a blocked output still waiting, deferred publications, requests and
-    /// a held prefix. `Some(backpressured)`, or `None` when it closed
-    /// (cold: a plain connection has no cold state).
+    /// a blocked output still waiting, deferred publications, requests, a
+    /// held prefix and a held PINGREQ whose earlier answer is still owed.
+    /// `Some(backpressured)`, or `None` when it closed (cold: a plain
+    /// connection has no cold state).
     #[cold]
     #[inline(never)]
     fn cold_peer_prelude(
@@ -13008,7 +13068,14 @@ impl Runtime<'_> {
             self.close_decided(generation, "receive_lookahead_capacity")?;
             return Ok(None);
         }
-        Ok(Some(backpressured || blocked_prefix))
+        let ping_held = self
+            .peers
+            .get(&generation)
+            .and_then(|peer| peer.cold.as_deref())
+            .and_then(|cold| cold.held_packet.as_ref())
+            .is_some_and(|(first, ..)| first >> 4 == 12)
+            && self.pingreq_waits(generation);
+        Ok(Some(backpressured || blocked_prefix || ping_held))
     }
 
     /// Closes `generation` when its waiting publication is past its wire
