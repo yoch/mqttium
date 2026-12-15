@@ -207,27 +207,6 @@
     "fingerprint": "7953345e71ed7efe"
   },
   {
-    "id": "will/abrupt-close-qos0-v4",
-    "class": "profile-refused",
-    "difference": "Mosquitto accepts a QoS 0 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with return code 3 (Server unavailable).",
-    "lot": "Will messages beyond QoS 1 without delay: Will QoS 0 and 2, Will Delay Interval",
-    "fingerprint": "8b26fd3480594a4d"
-  },
-  {
-    "id": "will/abrupt-close-qos2-v4",
-    "class": "profile-refused",
-    "difference": "Mosquitto accepts a QoS 2 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with return code 3 (Server unavailable).",
-    "lot": "Will messages beyond QoS 1 without delay: Will QoS 0 and 2, Will Delay Interval",
-    "fingerprint": "560bb8ddb7fd44fe"
-  },
-  {
-    "id": "will/abrupt-close-qos2-v5",
-    "class": "profile-refused",
-    "difference": "Mosquitto accepts a QoS 2 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with CONNACK 0x9B (QoS not supported, the code MQTT-3.2.2-12 recommends).",
-    "lot": "Will messages beyond QoS 1 without delay: Will QoS 0 and 2, Will Delay Interval",
-    "fingerprint": "2232222b27b95c82"
-  },
-  {
     "id": "will/delay-interval-v5",
     "class": "profile-refused",
     "difference": "Mosquitto accepts Will Delay Interval 1 and publishes the Will after the delay; mqttiumd refuses the CONNECT with CONNACK 0x83 (Implementation specific error).",
