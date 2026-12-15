@@ -8146,7 +8146,8 @@ fn a_newcomer_waits_in_the_accept_lane_for_close_credit_behind_a_held_lifecycle(
         let cancel = AtomicBool::new(false);
         let first = laned(&lane);
         let mut waiting = laned(&lane);
-        let drained = super::start::accept_some(runtime, &acceptor, &cancel).unwrap();
+        let drained =
+            super::start::accept_some(runtime, std::slice::from_ref(&acceptor), &cancel).unwrap();
         assert_eq!(
             runtime.peers.len(),
             9,
@@ -8181,7 +8182,8 @@ fn a_newcomer_waits_in_the_accept_lane_for_close_credit_behind_a_held_lifecycle(
             !runtime.accept_waits_for_close_credit(),
             "the consumed facts return the credit"
         );
-        let _ = super::start::accept_some(runtime, &acceptor, &cancel).unwrap();
+        let _ =
+            super::start::accept_some(runtime, std::slice::from_ref(&acceptor), &cancel).unwrap();
         assert_eq!(runtime.peers.len(), 10, "the returned credit admits it");
         let newcomer = runtime.generation;
         runtime
@@ -8256,7 +8258,8 @@ fn a_departed_peer_keeps_its_close_credit_until_its_late_open_commit() {
         let acceptor = super::start::Acceptor::from_lane(accepted);
         let cancel = AtomicBool::new(false);
         let mut newcomer = laned(&lane);
-        let _ = super::start::accept_some(runtime, &acceptor, &cancel).unwrap();
+        let _ =
+            super::start::accept_some(runtime, std::slice::from_ref(&acceptor), &cancel).unwrap();
         assert_eq!(refusals(directory), 0, "close_credit_refused_a_newcomer");
         // A newcomer the runtime took establishes its session: its close
         // then owes both of its facts.
@@ -8289,7 +8292,8 @@ fn a_departed_peer_keeps_its_close_credit_until_its_late_open_commit() {
         until(runtime, |r| {
             r.closing_facts() == 0 && !r.owner.session_status().lifecycle_pending
         });
-        let _ = super::start::accept_some(runtime, &acceptor, &cancel).unwrap();
+        let _ =
+            super::start::accept_some(runtime, std::slice::from_ref(&acceptor), &cancel).unwrap();
         assert_eq!(runtime.peers.len(), 1, "the returned credit admits it");
         let admitted = runtime.generation;
         runtime
@@ -10252,7 +10256,7 @@ fn tls_test_peer(
         status.status.success(),
         "local TLS fixture generation failed"
     );
-    let security = Security::load(&TlsFiles {
+    let security = Security::load(&crate::security::TlsFiles {
         cert: pki.join("server.crt"),
         key: pki.join("server.key"),
         client_ca: pki.join("ca.crt"),
@@ -11822,3 +11826,6 @@ mod will_fanout_reconnect;
 mod will_retained_reconnect;
 #[path = "runtime_tests/writer_budget.rs"]
 mod writer_budget;
+// --- L17 slice D ---
+#[path = "runtime_tests/assigned_client_id.rs"]
+mod assigned_client_id;

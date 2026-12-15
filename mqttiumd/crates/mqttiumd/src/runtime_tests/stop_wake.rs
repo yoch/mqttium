@@ -38,7 +38,7 @@ fn a_stop_raised_after_the_last_cancel_check_signals_the_coordinator() {
     });
     let started = Instant::now();
     let result = super::super::start::run_inner_with(
-        &"127.0.0.1:0".parse().unwrap(),
+        super::super::start::Endpoint::single("127.0.0.1:0".parse().unwrap(), None),
         Hooks::default(),
         &events,
         cancel.clone(),
