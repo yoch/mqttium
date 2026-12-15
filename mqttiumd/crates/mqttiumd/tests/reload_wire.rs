@@ -620,3 +620,97 @@ fn a_copy_queued_before_a_restart_is_judged_under_the_new_rules() {
         "a denied copy was delivered after the restart"
     );
 }
+
+/// An MQTT 3.1.1 CONNECT of a persistent session with a QoS 1 Will on
+/// `will` (payload "gone") and credentials.
+fn connect_will_qos1(client: &str, will: &str, user: (&str, &str)) -> Vec<u8> {
+    let mut body = Vec::new();
+    field(b"MQTT", &mut body);
+    body.extend_from_slice(&[4, 0xc0 | 0x08 | 0x04, 0, 60]);
+    field(client.as_bytes(), &mut body);
+    field(will.as_bytes(), &mut body);
+    field(b"gone", &mut body);
+    field(user.0.as_bytes(), &mut body);
+    field(user.1.as_bytes(), &mut body);
+    packet(0x10, &body)
+}
+
+impl Broker {
+    /// Kills the broker (no clean stop) and starts it again on `tail`,
+    /// with a new journal.
+    fn kill_and_restart(&mut self, tail: &str) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.run += 1;
+        self.write_conf(0, tail);
+        self.spawn();
+    }
+}
+
+/// The topics of the PUBLISH packets `stream` receives within `limit` of
+/// silence, each acknowledged (QoS 1).
+fn topics_received(stream: &mut TcpStream, limit: Duration) -> Vec<String> {
+    stream.set_read_timeout(Some(limit)).unwrap();
+    let mut topics = Vec::new();
+    while let Some((first, body)) = read_packet(stream) {
+        if first & 0xf0 == 0x30 {
+            let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+            topics.push(String::from_utf8(body[2..2 + length].to_vec()).unwrap());
+            if first & 0x06 != 0 {
+                stream
+                    .write_all(&[0x40, 2, body[2 + length], body[3 + length]])
+                    .unwrap();
+            }
+        }
+    }
+    topics
+}
+
+/// A Will left pending by a crash, of a user removed from the password
+/// file before the restart, is never published: the start-up pass ends
+/// the user's session, and a Will of an owner no listener admits is not
+/// published. An admitted user's pending Will is published as usual.
+#[test]
+fn removed_owner_pending_will_never_fires_after_a_crash() {
+    let users = [
+        ("alice", "a-pw", 1),
+        ("carol", "c-pw", 2),
+        ("watch", "w-pw", 3),
+    ];
+    let mut broker = Broker::start_with(true, TAIL, &users);
+    // The watcher's session keeps its QoS 1 subscription while offline.
+    let (mut watch, ack) = open(
+        broker.addr,
+        &connect("w", false, None, Some(("watch", "w-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+    subscribe_qos1(&mut watch, "will/#");
+    watch.write_all(&[0xe0, 0]).unwrap();
+    assert!(closed_within(&mut watch, Duration::from_secs(2)));
+    let (_alice, ack) = open(
+        broker.addr,
+        &connect_will_qos1("a", "will/a", ("alice", "a-pw")),
+    );
+    assert_eq!(ack, ACCEPTED);
+    let (_carol, ack) = open(
+        broker.addr,
+        &connect_will_qos1("c", "will/c", ("carol", "c-pw")),
+    );
+    assert_eq!(ack, ACCEPTED);
+    // The crash: both Wills are left pending in the store.
+    broker.write_users(&users[1..]);
+    broker.kill_and_restart(TAIL);
+    let pass = broker.wait_for("policy_startup_pass", 1);
+    assert!(pass.contains("\"closed_sessions\":1"), "{pass}");
+    let (mut watch, ack) = open(
+        broker.addr,
+        &connect("w", false, None, Some(("watch", "w-pw"))),
+    );
+    assert_eq!(ack, PRESENT);
+    let topics = topics_received(&mut watch, Duration::from_secs(3));
+    assert_eq!(
+        topics,
+        ["will/c"],
+        "a removed user's pending Will fired, or an admitted user's did not"
+    );
+}
