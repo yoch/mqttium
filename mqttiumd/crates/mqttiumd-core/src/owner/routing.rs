@@ -2231,6 +2231,75 @@ mod tests {
             reads: AtomicUsize::new(0),
         })
     }
+    /// A policy keyed on the whole identity: the principal `u<n>` with the
+    /// ClientID `<n>` reads (and covers) what starts with its prefix; any
+    /// other pair, the same principal with another ClientID included, reads
+    /// nothing. The publisher (session 1) may read everything; the targets 2
+    /// and 3 read different subtrees. Counts its read checks.
+    struct ByIdentity {
+        reads: AtomicUsize,
+    }
+    const IDENTITY_RIGHTS: [(&[u8], &[u8], &[u8]); 3] = [
+        (b"u1", b"1", b""),
+        (b"u2", b"2", b"a/two"),
+        (b"u3", b"3", b"a/three"),
+    ];
+    impl ByIdentity {
+        fn prefix(principal: Option<&[u8]>, client: &[u8]) -> Option<&'static [u8]> {
+            IDENTITY_RIGHTS
+                .iter()
+                .find(|(user, id, _)| principal == Some(*user) && client == *id)
+                .map(|(_, _, prefix)| *prefix)
+        }
+    }
+    impl AccessCheck for ByIdentity {
+        fn can_read(&self, principal: Option<&[u8]>, client: &[u8], topic: &[u8]) -> bool {
+            self.reads.fetch_add(1, Relaxed);
+            Self::prefix(principal, client).is_some_and(|p| topic.starts_with(p))
+        }
+        fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+            true
+        }
+        fn covers(&self, principal: Option<&[u8]>, client: &[u8], filter: &[u8]) -> bool {
+            Self::prefix(principal, client).is_some_and(|p| filter.starts_with(p))
+        }
+    }
+    fn by_identity() -> alloc::sync::Arc<ByIdentity> {
+        alloc::sync::Arc::new(ByIdentity {
+            reads: AtomicUsize::new(0),
+        })
+    }
+    /// Names the owner of each session `<n>` `u<n>`: the principal differs
+    /// from the ClientID.
+    fn name_owners(owner: &mut Owner) {
+        for session in owner.sessions.as_mut_slice() {
+            let name = alloc::format!(
+                "u{}",
+                core::str::from_utf8(session.client_id.as_slice()).unwrap()
+            );
+            session.owner = Some(bytes(name.as_bytes()));
+        }
+    }
+    /// The sessions targeted by the one admission among `effects`.
+    fn admitted_sessions(effects: &[(EffectId, Effect)]) -> Vec<u64> {
+        effects
+            .iter()
+            .find_map(|(_, e)| match e {
+                Effect::Persist { command } => match command.recipe.get() {
+                    Recipe::AdmitPublication(admission) => Some(
+                        admission
+                            .targets
+                            .as_slice()
+                            .iter()
+                            .map(|t| t.session.get())
+                            .collect(),
+                    ),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("an admission")
+    }
     fn publish_on(topic: &[u8], qos: Qos, id: u16, order: u64) -> Input {
         Input::Packet {
             connection: ConnectionGeneration::new(1),
@@ -2309,27 +2378,32 @@ mod tests {
             route(b"a/+", 3, Qos::AtLeastOnce, false),
         ];
         // QoS 1/2 admission and QoS 0 (whose delegated batch is built from
-        // the same selection): only readable topics reach the targets.
+        // the same selection): only readable topics reach the targets, each
+        // judged by its own principal and ClientID, never the publisher's
+        // (who may read everything).
+        let cases: [(&[u8], &[u64]); 3] = [(b"a/two", &[2]), (b"a/three", &[3]), (b"a/no", &[])];
         for qos in [Qos::AtLeastOnce, Qos::ExactlyOnce, Qos::AtMostOnce] {
-            for (topic, expected) in [(&b"a/ok"[..], 2), (&b"a/no"[..], 0)] {
+            for (topic, expected) in cases {
                 let mut owner = bounded_owner(&routes, 3);
-                let policy = rules(b"a/ok", &[], None);
+                name_owners(&mut owner);
+                let policy = by_identity();
                 owner.set_access(policy.clone());
+                assert_eq!(owner.route_index.uncovered(), 2);
                 connect_source(&mut owner, 1, 1);
                 let effects = apply(&mut owner, publish_on(topic, qos, 1, 1));
-                let targets = if qos == Qos::AtMostOnce {
-                    owner.pubsub.volatile.len()
+                if qos == Qos::AtMostOnce {
+                    assert_eq!(owner.pubsub.volatile.len(), expected.len(), "{topic:?}");
                 } else {
-                    admitted_targets(&effects)
-                };
-                assert_eq!(targets, expected, "{qos:?} {topic:?}");
+                    assert_eq!(admitted_sessions(&effects), expected, "{qos:?} {topic:?}");
+                }
                 assert_eq!(policy.reads.load(Relaxed), 2, "one check per matched route");
             }
         }
         // The Will's selection (by ClientID) passes the same check.
         let mut owner = bounded_owner(&routes, 3);
-        owner.set_access(rules(b"a/ok", &[], None));
-        for (topic, expected) in [(&b"a/ok"[..], 2), (&b"a/no"[..], 0)] {
+        name_owners(&mut owner);
+        owner.set_access(by_identity());
+        for (topic, expected) in cases {
             let selected = owner
                 .route_index
                 .select_client(
@@ -2342,43 +2416,52 @@ mod tests {
                     16,
                 )
                 .unwrap();
-            assert_eq!(selected.len(), expected, "{topic:?}");
+            let sessions: Vec<u64> = selected.iter().map(|s| s.session.get()).collect();
+            assert_eq!(sessions, expected, "{topic:?}");
         }
     }
 
     #[test]
     fn fully_covered_recomputed() {
+        // Two targets with different rights on the same filters.
         let routes = [
-            route(b"a/#", 2, Qos::AtLeastOnce, false),
-            route(b"x/#", 2, Qos::AtLeastOnce, false),
+            route(b"a/three/#", 2, Qos::AtLeastOnce, false),
+            route(b"a/three/#", 3, Qos::AtLeastOnce, false),
+            route(b"a/two/#", 2, Qos::AtLeastOnce, false),
+            route(b"a/two/#", 3, Qos::AtLeastOnce, false),
         ];
         // Recovery: routes come before their sessions; the end of recovery
         // computes them under the policy in force.
-        let mut owner = bounded_owner(&routes, 2);
-        assert_eq!(covered_flags(&owner), [true, true]);
-        // A swap recomputes every route.
-        owner.set_access(rules(b"", &[b"a/#"], None));
-        assert_eq!(covered_flags(&owner), [true, false]);
-        assert_eq!(owner.route_index.uncovered(), 1);
+        let mut owner = bounded_owner(&routes, 3);
+        name_owners(&mut owner);
+        assert_eq!(covered_flags(&owner), [true; 4]);
+        // A swap recomputes every route, each under its own target's
+        // principal and ClientID.
+        owner.set_access(by_identity());
+        assert_eq!(covered_flags(&owner), [false, true, true, false]);
+        assert_eq!(owner.route_index.uncovered(), 2);
         // A SUBSCRIBE computes its route under the policy in force.
         owner
-            .push_route(route(b"a/#", 1, Qos::AtLeastOnce, false))
+            .push_route(route(b"a/two/x", 3, Qos::AtLeastOnce, false))
             .unwrap();
         owner
-            .push_route(route(b"y", 1, Qos::AtLeastOnce, false))
+            .push_route(route(b"a/three/x", 3, Qos::AtLeastOnce, false))
             .unwrap();
-        assert_eq!(covered_flags(&owner), [true, false, true, false]);
-        assert_eq!(owner.route_index.uncovered(), 2);
+        assert_eq!(
+            covered_flags(&owner),
+            [false, true, true, false, false, true]
+        );
+        assert_eq!(owner.route_index.uncovered(), 3);
         // A route whose target is unknown is checked per message.
         owner
-            .push_route(route(b"a/#", 9, Qos::AtLeastOnce, false))
+            .push_route(route(b"a/two/#", 9, Qos::AtLeastOnce, false))
             .unwrap();
-        assert_eq!(owner.route_index.uncovered(), 3);
+        assert_eq!(owner.route_index.uncovered(), 4);
         // Removing routes recounts; swapping back covers everything known.
         owner.remove_routes_of(SessionId::new(9));
-        assert_eq!(owner.route_index.uncovered(), 2);
+        assert_eq!(owner.route_index.uncovered(), 3);
         owner.set_access(alloc::sync::Arc::new(AllowAll));
-        assert_eq!(covered_flags(&owner), [true; 4]);
+        assert_eq!(covered_flags(&owner), [true; 6]);
         assert_eq!(owner.route_index.uncovered(), 0);
     }
 
