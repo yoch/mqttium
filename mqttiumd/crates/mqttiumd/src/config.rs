@@ -1253,6 +1253,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             ),
         },
+        "persistent_client_expiration" | "max_keepalive" => directive_session(acc, line),
         "max_inflight_messages" => match rest.parse::<u16>() {
             Ok(n) => {
                 acc.settings.inflight_311 = n;
@@ -1388,6 +1389,75 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     true
 }
 
+
+/// `persistent_client_expiration` and `max_keepalive`: read as Mosquitto
+/// reads them; a value Mosquitto reads other than it shows starts with a
+/// warning that says the value read.
+fn directive_session(acc: &mut Accumulator, line: &Line<'_>) {
+    let Line {
+        path,
+        line_no,
+        directive,
+        rest,
+        ..
+    } = *line;
+    if directive == "max_keepalive" {
+        let Some((max, unplain)) = crate::settings::parse_max_keepalive(rest) else {
+            return acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!("max_keepalive `{rest}` expects 0..=65535 seconds"),
+            );
+        };
+        if unplain {
+            acc.warnings
+                .push(format!("max_keepalive {rest} is read as {max}"));
+        }
+        acc.settings.max_keepalive = max;
+        return acc.record(
+            path,
+            line_no,
+            directive,
+            DirectiveStatus::Equivalent,
+            if max == 0 {
+                "any Keep Alive, 0 included".to_owned()
+            } else {
+                format!("a Keep Alive above {max} s, or 0, becomes {max} s, announced as the Server Keep Alive to an MQTT 5 client; an MQTT 3.1.1 client is refused with return code 2 (as Mosquitto); not reloaded (as Mosquitto)")
+            },
+        );
+    }
+    let Some(expiration) = crate::settings::parse_expiration(rest) else {
+        return acc.record(
+            path,
+            line_no,
+            directive,
+            DirectiveStatus::Blocking,
+            format!("persistent_client_expiration `{rest}` expects a positive whole number and a unit (s, h, d, w, m = 30 days, y = 365 days)"),
+        );
+    };
+    if expiration.unplain {
+        acc.warnings.push(format!(
+            "persistent_client_expiration {rest} is read as {}s",
+            expiration.read
+        ));
+    }
+    let seconds = expiration.seconds;
+    acc.settings.persistent_client_expiration = Some(seconds);
+    let saturated = if i64::from(seconds) < expiration.read {
+        format!(" ({}s is beyond the longest finite Session Expiry Interval)", expiration.read)
+    } else {
+        String::new()
+    };
+    acc.record(
+        path,
+        line_no,
+        directive,
+        DirectiveStatus::Translated,
+        format!("a session outlives its connection at most {seconds}s{saturated}: an MQTT 3.1.1 Clean Session 0 session, and an MQTT 5 session whose Session Expiry Interval is longer, told in its CONNACK; the interval of a DISCONNECT is bounded too; counted while the broker is stopped within one boot, not across a reboot; restart required to change it"),
+    );
+}
 /// Operations: logging, journal, bridges. Whether `directive` belongs to this family.
 fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     let Line {

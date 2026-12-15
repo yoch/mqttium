@@ -986,6 +986,11 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         s.check_retain_source != t.check_retain_source,
         "check_retain_source",
     );
+    named |= check(
+        s.persistent_client_expiration != t.persistent_client_expiration,
+        "persistent_client_expiration",
+    );
+    named |= check(s.max_keepalive != t.max_keepalive, "max_keepalive");
     for native in crate::settings::NATIVE {
         named |= check((native.get)(s) != (native.get)(t), native.directive);
     }

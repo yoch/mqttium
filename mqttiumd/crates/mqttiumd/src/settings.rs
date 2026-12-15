@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use mqttiumd_contract::session::SessionExpiry;
+
 /// Mosquitto's default `max_queued_messages`.
 pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
 /// Mosquitto's default `max_inflight_messages`: the outgoing window of an
@@ -53,6 +55,12 @@ pub struct Settings {
     /// `mqttiumd_tls_chain_certificates` and
     /// `mqttiumd_tls_certificate_bytes`: the bounds of a client's chain.
     pub client_chain: crate::security::ClientChain,
+    /// `persistent_client_expiration`: the longest a session outlives its
+    /// connection, in seconds; `None`: as the client asked.
+    pub persistent_client_expiration: Option<u32>,
+    /// `max_keepalive`: the longest Keep Alive a client may use, in
+    /// seconds; 0: any.
+    pub max_keepalive: u16,
 }
 
 /// The start-up report's warnings. Not a setting: two settings compare
@@ -86,6 +94,8 @@ impl Default for Settings {
             bounds: Bounds::DEFAULT,
             tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
             client_chain: crate::security::ClientChain::DEFAULT,
+            persistent_client_expiration: None,
+            max_keepalive: 0,
         }
     }
 }
@@ -271,8 +281,129 @@ impl Settings {
             bounds: self.bounds,
             tls_max_handshakes: self.tls_max_handshakes,
             client_chain: self.client_chain,
+            persistent_client_expiration: self.persistent_client_expiration,
+            max_keepalive: self.max_keepalive,
         }
     }
+}
+
+/// A `persistent_client_expiration` value as Mosquitto reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expiration {
+    /// The seconds read, at most the longest finite Session Expiry
+    /// Interval.
+    pub seconds: u32,
+    /// The seconds Mosquitto reads, before that bound.
+    pub read: i64,
+    /// The text is not plainly `<digits><unit>` with the value it shows:
+    /// Mosquitto reads it as `read` all the same.
+    pub unplain: bool,
+}
+
+/// Reads a `persistent_client_expiration` value as Mosquitto does: the
+/// first word, whose last character is the unit (`s`, `h`, `d`, `w`, `m`
+/// for 30 days, `y` for 365 days) and whose other characters are read as
+/// C's `atoi` reads them (a leading sign, then the digits up to the first
+/// other character, as a 32-bit `int`). A value of zero or less, or an
+/// unknown unit, is refused (`None`), as Mosquitto refuses it.
+#[must_use]
+pub fn parse_expiration(text: &str) -> Option<Expiration> {
+    let word = text.split(' ').next().unwrap_or("");
+    let unit = word.chars().last()?;
+    let multiplier: i64 = match unit {
+        's' => 1,
+        'h' => 3_600,
+        'd' => 86_400,
+        'w' => 7 * 86_400,
+        'm' => 30 * 86_400,
+        'y' => 365 * 86_400,
+        _ => return None,
+    };
+    let number = &word[..word.len() - unit.len_utf8()];
+    let read = i64::from(atoi(number)) * multiplier;
+    if read <= 0 {
+        return None;
+    }
+    let plain = text == word
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number.parse::<i64>().ok() == Some(read / multiplier);
+    Some(Expiration {
+        seconds: u32::try_from(read).map_or(MAX_FINITE_EXPIRY, |s| s.min(MAX_FINITE_EXPIRY)),
+        read,
+        unplain: !plain,
+    })
+}
+
+/// The longest finite Session Expiry Interval (`0xFFFFFFFF` is "never").
+pub const MAX_FINITE_EXPIRY: u32 = u32::MAX - 1;
+
+/// C's `atoi` on glibc: `strtol` (saturated at the bounds of a 64-bit
+/// `long`) truncated to a 32-bit `int`.
+fn atoi(text: &str) -> i32 {
+    let text = text.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let mut value: i64 = 0;
+    for b in digits.bytes().take_while(u8::is_ascii_digit) {
+        let digit = i64::from(b - b'0');
+        value = if negative {
+            value.saturating_mul(10).saturating_sub(digit)
+        } else {
+            value.saturating_mul(10).saturating_add(digit)
+        };
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let int = value as i32;
+    int
+}
+
+/// Reads a `max_keepalive` value as Mosquitto does: the first word, a
+/// whole number in C's `strtol` base 0 (`0x` hexadecimal, a leading `0`
+/// octal), within 0..=65535; `None` otherwise. The flag says the text is
+/// not plainly the decimal digits of the value read.
+#[must_use]
+pub fn parse_max_keepalive(text: &str) -> Option<(u16, bool)> {
+    let word = text.split(' ').next().unwrap_or("");
+    let (negative, unsigned) = match word.as_bytes().first() {
+        Some(b'-') => (true, &word[1..]),
+        Some(b'+') => (false, &word[1..]),
+        _ => (false, word),
+    };
+    let (radix, digits) = if let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        (16, hex)
+    } else if unsigned.len() > 1 && unsigned.starts_with('0') {
+        (8, &unsigned[1..])
+    } else {
+        (10, unsigned)
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let value = i64::from_str_radix(digits, radix).ok()?;
+    let value = u16::try_from(if negative { -value } else { value }).ok()?;
+    let plain = text == word && radix == 10 && !word.starts_with('+');
+    Some((value, !plain))
+}
+
+/// What a CONNECT's Keep Alive becomes under `max_keepalive`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeepAlive {
+    /// The client's own value.
+    Asked(u16),
+    /// The broker's: an MQTT 5 CONNACK announces it as the Server Keep
+    /// Alive (MQTT-3.2.2-21).
+    Server(u16),
+    /// MQTT 3.1.1 has no means to tell the client another value: the
+    /// CONNECT is refused with return code 2 (Identifier rejected), as
+    /// Mosquitto refuses it.
+    Refused,
 }
 
 /// The settings the runtime applies on its data path, carried by its
@@ -289,6 +420,8 @@ pub struct Applied {
     pub bounds: Bounds,
     pub tls_max_handshakes: usize,
     pub client_chain: crate::security::ClientChain,
+    pub persistent_client_expiration: Option<u32>,
+    pub max_keepalive: u16,
 }
 
 impl Applied {
@@ -302,7 +435,36 @@ impl Applied {
         bounds: Bounds::DEFAULT,
         tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
         client_chain: crate::security::ClientChain::DEFAULT,
+        persistent_client_expiration: None,
+        max_keepalive: 0,
     };
+
+    /// The Session Expiry Interval the broker uses for one a client gave
+    /// (or the "never" of an MQTT 3.1.1 Clean Session 0): at most
+    /// `persistent_client_expiration`, as Mosquitto.
+    #[must_use]
+    pub fn session_expiry(&self, asked: SessionExpiry) -> SessionExpiry {
+        match (asked, self.persistent_client_expiration) {
+            (SessionExpiry::OnDisconnect, _) | (_, None) => asked,
+            (SessionExpiry::Never, Some(cap)) => SessionExpiry::After(cap),
+            (SessionExpiry::After(seconds), Some(cap)) => SessionExpiry::After(seconds.min(cap)),
+        }
+    }
+
+    /// The Keep Alive of a connection whose CONNECT asked `asked`: above
+    /// `max_keepalive`, or 0 (no limit) while it is set, the broker's, as
+    /// Mosquitto.
+    #[must_use]
+    pub const fn keep_alive(&self, v5: bool, asked: u16) -> KeepAlive {
+        let max = self.max_keepalive;
+        if max == 0 || (asked != 0 && asked <= max) {
+            KeepAlive::Asked(asked)
+        } else if v5 {
+            KeepAlive::Server(max)
+        } else {
+            KeepAlive::Refused
+        }
+    }
 
     /// Whether a packet of `size` bytes on the wire is refused: above the
     /// announced Maximum Packet Size for an MQTT 5 client (MQTT-3.2.2-15),
@@ -520,5 +682,182 @@ mod tests {
         }
         .applied();
         assert_eq!(unbounded.outgoing_window(None), MAX_OUTGOING_WINDOW);
+    }
+
+    /// `persistent_client_expiration` reads the manual's formats with
+    /// Mosquitto 2.1.4's values (`m` is a month of 30 days), refuses what
+    /// it refuses, reads what it reads from a text that is not plainly a
+    /// number and a unit as it does (flagged), and saturates past the
+    /// longest finite Session Expiry Interval.
+    #[test]
+    fn persistent_client_expiration_reads_as_mosquitto() {
+        let day = 86_400;
+        for (text, seconds) in [
+            ("2s", 2),
+            ("2m", 2 * 30 * day),
+            ("14d", 14 * day),
+            ("1h", 3_600),
+            ("1w", 7 * day),
+            ("1y", 365 * day),
+            ("02h", 7_200),
+        ] {
+            let read = parse_expiration(text).unwrap_or_else(|| panic!("{text} refused"));
+            assert_eq!((read.seconds, read.unplain), (seconds, false), "{text}");
+        }
+        // Started by Mosquitto 2.1.4 with these values; not plain.
+        for (text, read) in [
+            ("1.5h", 3_600),
+            ("+3s", 3),
+            ("3s5s", 3),
+            ("2h extra", 7_200),
+            ("4294967297s", 1),
+        ] {
+            let got = parse_expiration(text).unwrap_or_else(|| panic!("{text} refused"));
+            assert_eq!((got.read, got.unplain), (read, true), "{text}");
+        }
+        // Refused by Mosquitto 2.1.4.
+        for text in [
+            "0s", "-1d", "10", "1H", "h", "xs", "2 h", "4294967296s", "never", "2x",
+        ] {
+            assert_eq!(parse_expiration(text), None, "{text}");
+        }
+        // Started by Mosquitto (99999999 years): saturated here.
+        let far = parse_expiration("99999999y").unwrap();
+        assert_eq!(far.read, 99_999_999 * 365 * 86_400);
+        assert_eq!(far.seconds, MAX_FINITE_EXPIRY);
+        assert!(!far.unplain);
+    }
+
+    /// `max_keepalive` reads a whole number of 0..=65535 as C's `strtol`
+    /// in base 0 reads it, the first word only, as Mosquitto 2.1.4.
+    #[test]
+    fn max_keepalive_reads_as_mosquitto() {
+        for (text, read) in [
+            ("0", (0, false)),
+            ("1", (1, false)),
+            ("65535", (65_535, false)),
+            ("10 20", (10, true)),
+            ("0x10", (16, true)),
+            ("010", (8, true)),
+            ("+5", (5, true)),
+        ] {
+            assert_eq!(parse_max_keepalive(text), Some(read), "{text}");
+        }
+        for text in ["65536", "-1", "abc", "1.5", "10s", ""] {
+            assert_eq!(parse_max_keepalive(text), None, "{text}");
+        }
+    }
+
+    /// The Session Expiry Interval used is the client's, at most
+    /// `persistent_client_expiration`; 0 stays 0. The Keep Alive is the
+    /// client's up to `max_keepalive`; above it, or 0, it is the broker's
+    /// for MQTT 5 and a refusal for MQTT 3.1.1.
+    #[test]
+    fn the_session_bounds_apply_as_mosquitto() {
+        let free = Applied::DEFAULT;
+        for asked in [
+            SessionExpiry::OnDisconnect,
+            SessionExpiry::After(7),
+            SessionExpiry::Never,
+        ] {
+            assert_eq!(free.session_expiry(asked), asked);
+        }
+        let capped = Applied {
+            persistent_client_expiration: Some(60),
+            ..Applied::DEFAULT
+        };
+        assert_eq!(
+            capped.session_expiry(SessionExpiry::OnDisconnect),
+            SessionExpiry::OnDisconnect
+        );
+        assert_eq!(
+            capped.session_expiry(SessionExpiry::After(7)),
+            SessionExpiry::After(7)
+        );
+        assert_eq!(
+            capped.session_expiry(SessionExpiry::After(61)),
+            SessionExpiry::After(60)
+        );
+        assert_eq!(
+            capped.session_expiry(SessionExpiry::Never),
+            SessionExpiry::After(60)
+        );
+        for v5 in [false, true] {
+            assert_eq!(free.keep_alive(v5, 0), KeepAlive::Asked(0));
+            assert_eq!(free.keep_alive(v5, 65_535), KeepAlive::Asked(65_535));
+        }
+        let bounded = Applied {
+            max_keepalive: 10,
+            ..Applied::DEFAULT
+        };
+        for v5 in [false, true] {
+            assert_eq!(bounded.keep_alive(v5, 10), KeepAlive::Asked(10));
+            assert_eq!(bounded.keep_alive(v5, 1), KeepAlive::Asked(1));
+        }
+        for asked in [0, 11, 65_535] {
+            assert_eq!(bounded.keep_alive(true, asked), KeepAlive::Server(10));
+            assert_eq!(bounded.keep_alive(false, asked), KeepAlive::Refused);
+        }
+    }
+
+    /// The `check-config` rows of the two directives, the warning of a
+    /// value Mosquitto reads other than it shows, and the refusals.
+    #[test]
+    fn check_config_rows_of_the_session_bounds() {
+        use crate::config::DirectiveStatus;
+        let dir = directory("session-bounds");
+        let row = |report: &crate::config::ConfigReport, directive: &str| {
+            report
+                .reports
+                .iter()
+                .find(|row| row.directive == directive)
+                .map(|row| (row.status, row.reason.clone()))
+                .unwrap()
+        };
+        let (report, settings) =
+            configured(&dir, "persistent_client_expiration 14d\nmax_keepalive 60\n");
+        assert!(report.ok, "{:?}", report.errors);
+        let ours = |report: &crate::config::ConfigReport| {
+            report
+                .warnings
+                .iter()
+                .filter(|w| w.starts_with("persistent_client_expiration") || w.starts_with("max_keepalive"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(ours(&report).is_empty(), "{:?}", report.warnings);
+        let settings = settings.unwrap();
+        assert_eq!(settings.persistent_client_expiration, Some(14 * 86_400));
+        assert_eq!(settings.max_keepalive, 60);
+        let (status, reason) = row(&report, "persistent_client_expiration");
+        assert_eq!(status, DirectiveStatus::Translated);
+        assert!(reason.starts_with("a session outlives its connection at most 1209600s:"), "{reason}");
+        let (status, reason) = row(&report, "max_keepalive");
+        assert_eq!(status, DirectiveStatus::Equivalent);
+        assert!(reason.starts_with("a Keep Alive above 60 s, or 0, becomes 60 s"), "{reason}");
+        let (report, settings) =
+            configured(&dir, "persistent_client_expiration 1.5h\nmax_keepalive 010\n");
+        assert!(report.ok, "{:?}", report.errors);
+        assert_eq!(
+            ours(&report),
+            [
+                "persistent_client_expiration 1.5h is read as 3600s",
+                "max_keepalive 010 is read as 8"
+            ]
+        );
+        let settings = settings.unwrap();
+        assert_eq!(settings.persistent_client_expiration, Some(3_600));
+        assert_eq!(settings.max_keepalive, 8);
+        let (report, settings) = configured(&dir, "persistent_client_expiration 99999999y\n");
+        assert_eq!(settings.unwrap().persistent_client_expiration, Some(MAX_FINITE_EXPIRY));
+        let (_, reason) = row(&report, "persistent_client_expiration");
+        assert!(reason.contains("(3153599968464000s is beyond the longest finite Session Expiry Interval)"), "{reason}");
+        for line in ["persistent_client_expiration 0s", "persistent_client_expiration 10", "max_keepalive 65536"] {
+            let (report, settings) = configured(&dir, &format!("{line}\n"));
+            assert!(!report.ok && settings.is_none(), "{line}");
+            let directive = line.split(' ').next().unwrap();
+            assert_eq!(row(&report, directive).0, DirectiveStatus::Blocking, "{line}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

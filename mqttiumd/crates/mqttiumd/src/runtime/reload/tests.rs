@@ -173,5 +173,13 @@ fn non_reloadable_change_is_named() {
     assert_eq!(restart_required(&old, &moved), vec!["listener"]);
     let queued = parsed(&dir, &format!("{base}max_queued_messages 10\n"));
     assert_eq!(restart_required(&old, &queued), vec!["max_queued_messages"]);
+    let bounded = parsed(
+        &dir,
+        &format!("{base}persistent_client_expiration 1d\nmax_keepalive 60\n"),
+    );
+    assert_eq!(
+        restart_required(&old, &bounded),
+        vec!["persistent_client_expiration", "max_keepalive"]
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
