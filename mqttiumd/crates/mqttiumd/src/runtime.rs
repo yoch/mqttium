@@ -10850,8 +10850,6 @@ impl Runtime<'_> {
                 if !kept_open {
                     peer.set_closing(("packet_refused", crate::mono::now()));
                 }
-                #[cfg(feature = "mutants")]
-                crate::mutant::note_refused_connect(version);
                 self.pending_peers.insert(generation);
                 return Ok(());
             }

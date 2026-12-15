@@ -1448,7 +1448,9 @@ fn legacy_data_after_a_refused_connect_is_not_processed() {
         Read1::Packet(0x20, vec![0, 0]),
         "conformance-guard: connected"
     );
-    let reads = after_refusal(&broker, &legacy_connect(b"", true), V311);
+    // Refused while it is decoded: a ClientId longer than the profile
+    // admits (1024 bytes).
+    let reads = after_refusal(&broker, &legacy_connect(&[b'x'; 1025], false), V311);
     assert!(
         reads.first() == Some(&Read1::Packet(0x20, vec![0, 2])),
         "conformance-guard: connect-refused ({reads:02x?})"
