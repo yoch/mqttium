@@ -3188,6 +3188,43 @@ log_dest file ./events.jsonl
         refused("unix", "listener 0 /run/mosquitto.sock\n");
     }
 
+    /// An access file on the pinned-certificate listener is refused, in
+    /// the broker's scope or in the listener's own: its sessions have no
+    /// user name, so its rules would apply the anonymous ones to every
+    /// certificate.
+    #[test]
+    fn the_pinned_listener_refuses_an_access_file() {
+        let dir = temp_dir("pinned-acl-rules");
+        let rules = dir.join("acl");
+        fs::write(&rules, "topic read #\n").unwrap();
+        let pinned = "listener 8883\ncertfile s.pem\nkeyfile k.pem\ncafile ca.pem\nrequire_certificate true\nmqttiumd_identities ids.json\n";
+        for (name, body) in [
+            (
+                "pinned-acl-global",
+                format!("acl_file {}\n{pinned}", rules.display()),
+            ),
+            (
+                "pinned-acl-listener",
+                format!(
+                    "per_listener_settings true\n{pinned}acl_file {}\n",
+                    rules.display()
+                ),
+            ),
+        ] {
+            let report = refused(name, &body);
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e
+                        .contains("`acl_file` cannot be combined with pinned client certificates")),
+                "{name}: {:?}",
+                report.errors
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// `user` and the ClientID settings are read.
     #[test]
     fn user_and_client_id_settings_are_read() {

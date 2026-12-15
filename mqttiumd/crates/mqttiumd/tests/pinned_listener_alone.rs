@@ -106,7 +106,8 @@ fn launch(conf: &Path, files: &TlsFiles) -> Option<(Option<i32>, String)> {
 }
 
 /// `-c` with `--tls-*` on a file whose single listener allows anonymous
-/// access, or reads a password file, is refused and names the conflict;
+/// access, reads a password file or an access file, is refused and names
+/// the conflict;
 /// the same listener with neither becomes the pinned listener and serves.
 #[test]
 fn the_command_line_pins_only_a_listener_without_another_way_in() {
@@ -114,7 +115,14 @@ fn the_command_line_pins_only_a_listener_without_another_way_in() {
     let files = pki(&dir);
     let passwd = dir.join("passwd");
     std::fs::write(&passwd, password_line("alice")).unwrap();
+    let rules = dir.join("acl");
+    std::fs::write(&rules, "topic read #\n").unwrap();
     for (name, body, conflict) in [
+        (
+            "rules",
+            format!("allow_anonymous false\nacl_file {}\n", rules.display()),
+            "acl_file",
+        ),
         (
             "anonymous",
             "allow_anonymous true\n".to_owned(),
@@ -217,7 +225,8 @@ fn library_run(config: Config) -> Option<Result<(), &'static str>> {
 
 /// A library run whose listeners hold the pinned listener beside a plain
 /// one, or a pinned listener that allows anonymous access, names a
-/// password file or offers credentials, is refused before any bind.
+/// password file, offers credentials or comes with an access policy, is
+/// refused before any bind.
 #[test]
 fn a_library_run_refuses_the_pinned_listener_with_another_way_in() {
     let dir = scratch("library");
@@ -249,6 +258,14 @@ fn a_library_run_refuses_the_pinned_listener_with_another_way_in() {
         library_run(passwords),
         Some(Err("pinned_listener_not_alone")),
         "the pinned listener served with a password file"
+    );
+
+    let mut rules = library_config(&dir, "rules", vec![pinned()]);
+    rules.access = Some(std::sync::Arc::new(mqttiumd_contract::access::AllowAll));
+    assert_eq!(
+        library_run(rules),
+        Some(Err("pinned_listener_not_alone")),
+        "the pinned listener served under an access policy"
     );
 
     let mut offered = library_config(&dir, "offered", vec![pinned()]);
