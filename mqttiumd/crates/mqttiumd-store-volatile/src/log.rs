@@ -3079,6 +3079,11 @@ impl Drop for LogStore {
 }
 
 impl DurableStore for LogStore {
+    /// The in-memory store under the log holds the policy.
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.store.set_access_policy(policy);
+    }
+
     fn read_wills(
         &self,
         after: Option<OperationId>,

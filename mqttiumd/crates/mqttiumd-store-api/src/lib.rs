@@ -970,11 +970,10 @@ pub trait DurableStore {
     }
 
     /// Install the access policy the store consults on the writer thread
-    /// (the retained replay). Called only by the writer's swap entry point;
-    /// a store that consults no policy ignores it.
-    fn set_access_policy(&mut self, policy: SharedAccess) {
-        let _ = policy;
-    }
+    /// (the retained replay). Called only by the writer's swap entry point.
+    /// Required, like the two below: a wrapper that forgot to forward it
+    /// would otherwise compile and do nothing.
+    fn set_access_policy(&mut self, policy: SharedAccess);
 
     /// One page of the purge of a policy reconcile, after `after` in key
     /// order, at most `limit` (1..=POLICY_PURGE_PAGE_ROWS) deliveries visited.
@@ -985,17 +984,12 @@ pub trait DurableStore {
         scope: &PurgeScope,
         after: Option<DeliveryId>,
         limit: usize,
-    ) -> Result<PolicyPurgePage, ReadError> {
-        let _ = (policy, scope, after, limit);
-        Err(ReadError::Unavailable)
-    }
+    ) -> Result<PolicyPurgePage, ReadError>;
 
     /// Per target, the durable QoS 1/2 obligations and their payload bytes
     /// (one grouped read), ordered by target. Targets with none are absent.
     /// At most one entry per stored session.
-    fn queued_counts(&self) -> Result<Vec<QueuedCount>, ReadError> {
-        Err(ReadError::Unavailable)
-    }
+    fn queued_counts(&self) -> Result<Vec<QueuedCount>, ReadError>;
 
     /// The durable state, for inspection.
     fn snapshot(&self) -> Result<DurableState, ReadError> {

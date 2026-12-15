@@ -41,6 +41,26 @@ struct TwoRecipes {
 }
 
 impl DurableStore for TwoRecipes {
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.inner.set_access_policy(policy);
+    }
+
+    fn purge_unreadable(
+        &mut self,
+        policy: &dyn mqttiumd_contract::access::AccessCheck,
+        scope: &mqttiumd_store_api::PurgeScope,
+        after: Option<mqttiumd_contract::ids::DeliveryId>,
+        limit: usize,
+    ) -> Result<mqttiumd_store_api::PolicyPurgePage, mqttiumd_store_api::ReadError> {
+        self.inner.purge_unreadable(policy, scope, after, limit)
+    }
+
+    fn queued_counts(
+        &self,
+    ) -> Result<Vec<mqttiumd_store_api::QueuedCount>, mqttiumd_store_api::ReadError> {
+        self.inner.queued_counts()
+    }
+
     fn ledger(&self) -> Result<EpochLedger, ReadError> {
         self.inner.ledger()
     }

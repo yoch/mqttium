@@ -598,6 +598,14 @@ impl DurableStore for StoreBackend {
         }
     }
 
+    fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
+        match self {
+            Self::Durable(s) => s.queued_counts(),
+            Self::Log(s) => s.queued_counts(),
+            Self::Volatile { handle, .. } => handle.queued_counts(),
+        }
+    }
+
     fn purge_unreadable(
         &mut self,
         policy: &dyn mqttiumd_contract::access::AccessCheck,

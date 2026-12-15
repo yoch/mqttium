@@ -153,6 +153,11 @@ impl DerefMut for VolatileHandle {
 }
 
 impl DurableStore for VolatileHandle {
+    /// The store under the handle holds the policy.
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.store.set_access_policy(policy);
+    }
+
     #[inline]
     fn read_wills(
         &self,

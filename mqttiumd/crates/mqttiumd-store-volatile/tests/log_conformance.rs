@@ -66,6 +66,27 @@ impl Drop for TempLogStore {
 }
 
 impl DurableStore for TempLogStore {
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.store_mut().set_access_policy(policy);
+    }
+
+    fn purge_unreadable(
+        &mut self,
+        policy: &dyn mqttiumd_contract::access::AccessCheck,
+        scope: &mqttiumd_store_api::PurgeScope,
+        after: Option<mqttiumd_contract::ids::DeliveryId>,
+        limit: usize,
+    ) -> Result<mqttiumd_store_api::PolicyPurgePage, mqttiumd_store_api::ReadError> {
+        self.store_mut()
+            .purge_unreadable(policy, scope, after, limit)
+    }
+
+    fn queued_counts(
+        &self,
+    ) -> Result<Vec<mqttiumd_store_api::QueuedCount>, mqttiumd_store_api::ReadError> {
+        self.store().queued_counts()
+    }
+
     fn read_wills(
         &self,
         after: Option<mqttiumd_contract::ids::OperationId>,
