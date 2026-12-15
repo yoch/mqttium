@@ -433,9 +433,15 @@ fn covers_matrix() {
         ("+/+", "a/b", true),
         ("a/b/#", "a/b", true),
         ("a/b/#", "a/+/c", false),
+        // Rule texts compared before substitution: a token first level
+        // never reaches a `$` topic.
+        ("#", "%c/x", true),
+        ("+/#", "%u/x", true),
+        ("%u/#", "$u/#", false),
+        ("$u/#", "%u/#", false),
     ] {
         assert_eq!(
-            covers(rule.as_bytes(), filter.as_bytes(), None, false),
+            covers(rule.as_bytes(), filter.as_bytes(), None),
             yes,
             "{rule} covers {filter}"
         );
@@ -469,6 +475,9 @@ fn disjoint_matrix() {
         ("home/secret", "home/#", false),
         ("home/secret", "home/+", false),
         ("home/secret", "x/#", true),
+        ("%c/#", "$c/#", true),
+        ("%c/#", "#", false),
+        ("$c/#", "%c/x", true),
     ] {
         assert_eq!(
             disjoint(rule.as_bytes(), filter.as_bytes(), None),
