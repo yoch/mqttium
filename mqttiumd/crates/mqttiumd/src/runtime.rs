@@ -5334,6 +5334,48 @@ impl Runtime<'_> {
             .filter(|old| *old != successor)
     }
 
+    /// Whether `client_id`'s session belongs to another principal than the
+    /// one the CONNECT of `generation` established: the owner of the
+    /// session the coordinator holds, or the principal of the connection
+    /// that holds it now. Only the owner may take a session over; the
+    /// store's comparison at Open stays the authority.
+    fn foreign_session(&self, generation: ConnectionGeneration, client_id: &[u8]) -> bool {
+        let Some(principal) = self
+            .peers
+            .get(&generation)
+            .map(|peer| peer.auth.principal())
+        else {
+            return false;
+        };
+        let owner_differs = self
+            .sessions
+            .get(client_id)
+            .and_then(|cached| self.owner.session_owner(cached.id))
+            .is_some_and(|owner| owner.map(SharedBytes::as_slice) != principal);
+        owner_differs
+            || self
+                .live_incumbent(client_id, generation)
+                .and_then(|old| self.peers.get(&old))
+                .is_some_and(|incumbent| incumbent.auth.principal() != principal)
+    }
+
+    /// A CONNECT found, after it was admitted, that the session it would
+    /// take over belongs to another principal: it is refused, its incumbent
+    /// untouched.
+    fn refuse_foreign_takeover(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
+        self.will_connects.remove(&generation);
+        let max_packet = self
+            .peers
+            .get(&generation)
+            .map_or(usize::MAX, |peer| peer.max_packet as usize);
+        self.connect_refusal(
+            generation,
+            "session_owner",
+            crate::auth::gate::REFUSAL,
+            max_packet,
+        )
+    }
+
     /// The incumbent of `client_id`'s session whose peer is still in the
     /// table: a CONNECT taking the session over closes it.
     fn live_incumbent(
@@ -10729,6 +10771,18 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: codec::Connect,
     ) -> Result<(), Failure> {
+        // Another user's session, stored or connected now, is refused
+        // before anything happens to it (its credentials were checked
+        // first: nothing is told of a ClientID to an unauthenticated
+        // client).
+        if self.foreign_session(generation, connect.client_id.as_slice()) {
+            return self.connect_refusal(
+                generation,
+                "session_owner",
+                crate::auth::gate::REFUSAL,
+                connect.max_packet_size as usize,
+            );
+        }
         crate::events::lifecycle::connect_validated(&self.events, generation, &connect)
             .map_err(event_failure)?;
         let now_ns = self.elapsed_ns(crate::mono::now());
@@ -11040,6 +11094,9 @@ impl Runtime<'_> {
             request_problem_information: true,
             credentials: codec::Credentials::default(),
         };
+        if self.foreign_session(connection, connect.client_id.as_slice()) {
+            return self.refuse_foreign_takeover(connection);
+        }
         if let Some(old) = self.live_incumbent(connect.client_id.as_slice(), connection) {
             self.ensure_takeover_closing(old)?;
         }
@@ -11094,13 +11151,16 @@ impl Runtime<'_> {
         // In their order: a barrier to send, or an incumbent still open to
         // close first.
         let mut ready = Vec::new();
+        let mut foreign = Vec::new();
         let mut barriers = 0;
         for (connection, pending) in &self.will_connects {
             if pending.awaiting || pending.retry_at > now {
                 continue;
             }
             let client = pending.connect.client_id.as_slice();
-            if let Some(old) = self.live_incumbent(client, *connection) {
+            if self.foreign_session(*connection, client) {
+                foreign.push(*connection);
+            } else if let Some(old) = self.live_incumbent(client, *connection) {
                 ready.push((*connection, Some(old)));
             } else if barriers < LIFECYCLE_IN_FLIGHT
                 && self.takeover_blocked_by(client, *connection).is_none()
@@ -11117,6 +11177,10 @@ impl Runtime<'_> {
         // the coordinator pass after pass.
         self.will_barrier_blocked = false;
         let mut sent = false;
+        // Nothing is enqueued yet: a refusal here needs no signal.
+        for connection in foreign {
+            self.refuse_foreign_takeover(connection)?;
+        }
         let result = 'pump: {
             for (connection, incumbent) in ready {
                 if let Some(old) = incumbent {
