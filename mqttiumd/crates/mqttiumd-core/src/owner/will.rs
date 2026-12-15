@@ -34,6 +34,9 @@ pub(super) struct Flight {
     targets: alloc::boxed::Box<[(SessionId, Revision)]>,
     /// A retained Will: its commit clears or replaces a retained value.
     retain: bool,
+    /// What choosing its receivers did to the per-session queue bound;
+    /// applied with the submission.
+    queue: Option<alloc::boxed::Box<super::queue_bound::QueuePlan>>,
 }
 #[derive(Debug)]
 pub(super) struct State {
@@ -346,7 +349,7 @@ impl Owner {
         if !self.receipts.control_available() {
             return defer(WillDeferredReason::ReceiptCapacity);
         }
-        let selected = match self.route_index.select_client(
+        let mut selected = match self.route_index.select_client(
             self.routes.as_slice(),
             self.sessions.as_slice(),
             &self.session_by_id,
@@ -360,6 +363,10 @@ impl Owner {
             Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),
             Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
         };
+        // A QoS 1/2 receiver at its queue bound is skipped, as for any
+        // publication; the Will goes to the others.
+        let queue = self.plan_queue(&mut selected, None);
+        let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         // No room for the answer of its `Persist`: the page waits for an
         // answer of a lifecycle or Will operation to be disposed of.
         if !self.persist_admitted(draft) {
@@ -441,6 +448,7 @@ impl Owner {
                 .map(|target| (target.session, target.revision))
                 .collect(),
             retain: intent.spec.retain,
+            queue,
         })))
     }
     pub(super) fn plan_will_result(
@@ -595,8 +603,11 @@ impl Owner {
                     self.wills.retry = retry;
                 }
             }
-            Change::Submit(flight) => {
+            Change::Submit(mut flight) => {
                 self.wills.read = None;
+                if let Some(queue) = flight.queue.take() {
+                    self.apply_queue(flight.in_flight.operation, *queue, &mut None);
+                }
                 self.wills.flight = Some(flight);
                 self.wills.deferred = None;
             }
@@ -617,6 +628,7 @@ impl Owner {
                 retry,
             } => {
                 let flight = self.wills.flight.take().ok_or(CoreFault::StalePlan)?;
+                self.settle_queue(flight.in_flight.operation, !deferred);
                 match waits {
                     Some(Waits::Receipts) => self.wills.receipts = true,
                     Some(Waits::Stored) => self.wills.stored = true,
