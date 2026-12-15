@@ -1,128 +1,236 @@
-# Migrating a Mosquitto deployment: what is open
+# Migrating from Mosquitto 2.1.4
 
-`mqttiumd` replaces Mosquitto for one deployment profile: one or several
-listeners, plain TCP on any interface or TLS without client certificate
-(TLS 1.2 and 1.3), each with its own anonymous scope under
-`per_listener_settings`; or a single TLS 1.3 listener with pinned client
-certificates and explicit identities; MQTT 3.1.1 and 5.0, the features of
-record 0049. A deployment outside that profile needs work before it can
-move. This page lists that work as decisions to take. It commits to none of
-them.
+`mqttiumd` starts from an ordinary `mosquitto.conf`:
 
-The list comes from the external audit of `47e1d12` against Mosquitto 2.1.4
-(reports 0031 to 0034) and from the tests written after it. "Observed" is
-what the audit or a test of this repository saw; nothing here was measured
-on another deployment.
+```bash
+mqttiumd check-config /etc/mosquitto/mosquitto.conf   # every directive classified, in JSON
+mqttiumd -c /etc/mosquitto/mosquitto.conf
+```
 
-## How to read a row
+`check-config` gives each directive one status (`equivalent`, `translated`,
+`restart_required` or `blocking`) with its reason, the start-up warnings,
+and `launch_requires`, what the command line must still give
+([ADR 0054](decisions/0054-mosquitto-config-subset.md)). A `blocking`
+directive refuses the start. The reference is Mosquitto 2.1.4. Its
+behaviours below were observed on it, by `tests/system/l17_acceptance.sh`
+(`L17_BROKER=both` prints the two brokers side by side), the parity scripts
+`tests/system/l17_acl.py` and `tests/system/session_bounds_parity.py`, and
+the [compatibility matrix](../tests/compat/MATRIX.md), except where a row
+cites its manual.
 
-- **Today**: what the broker does, and where it is tested or recorded.
-- **Who needs it**: the configuration or the client that cannot move
-  without it.
-- **Decision**: the question to answer. A refusal that is a product choice
-  stays a refusal until someone decides otherwise.
+This page has six parts: what works unmodified, the stated differences
+(each with the requirement that forces it), the gaps (what Mosquitto does
+and this version does not), the refusals to start, the start-up report, and
+the known limits.
 
-## Configuration
+## What works unmodified
 
-| Feature | Today | Who needs it | Decision |
-| - | - | - | - |
-| `password_file`, usernames and passwords | Read as Mosquitto 2.1.4 reads it: `$7$` (PBKDF2-SHA512, the `mosquitto_passwd` default) and `$6$` lines; a line Mosquitto cannot decode refuses the start, naming the line. Two refusals of its own: an `argon2id` line (the installed Mosquitto build refuses it as well) and a `$7$` count above the ceiling one CONNECT check may cost. Every credential refusal answers CONNACK 5 (3.1.1) / 0x87 (5), as Mosquitto; a check that cannot start in time answers 3 / 0x89. Without a password file, credentials are ignored and `allow_anonymous` decides. When no listener has a password file, a User Name sent is the client's user for the access rules (`%u` included) and session ownership, as Mosquitto, and, where the access file gives a name rights (a `user` section or a `%u` pattern), the start-up report warns that any client can claim any name on each listener without a password file (Mosquitto prints no such warning). As soon as one listener verifies names, a CONNECT that carries a User Name (with or without a Password) on a listener without a password file is refused with the credentials refusal, 5 / 0x87; a CONNECT without a User Name there is anonymous as before; the start-up report names each such listener and says why. A reload that adds the first password file closes the live connections that sent a name on the other listeners. Mosquitto admits the name as that user there, session and rights included; the difference is stated, its requirement: an identity is never accepted where it cannot be verified once the broker verifies identities, and never silently downgraded to anonymous (`tests/identity_wire.rs`). To remove it: give that listener the password file, or send no User Name there. The credentials are decided before anything about the Client Identifier: a client not admitted is answered 5 / 0x87 whatever its identifier, empty included (Mosquitto judges an empty identifier first: 2 / 0x80); nothing about the identifier is computed or told to a client before it is admitted. The command line's listener and the pinned-certificate listener do not offer credentials (CONNACK 4 / 0x83, as before) | Deployments that hash with argon2id, or above the iteration ceiling | Rewrite those users with `mosquitto_passwd -H sha512-pbkdf2` |
-| `acl_file` | Blocking directive. Grants are native, per identity (record 0035); `preview/mosquitto-config.py` converts static per-user rules | Deployments with ACL files using patterns (`%u`, `%c`), roles or per-listener rules | Extend the converter, or read the file natively. Patterns need a grant model the broker does not have |
-| Several listeners, `per_listener_settings` | Served. A bare `listener PORT` binds every interface, IPv4 and IPv6 (two sockets); a host name binds every address it resolves to at start-up. `allow_anonymous`, `password_file`, `acl_file`, `allow_zero_length_clientid` and `auto_id_prefix` belong to the listener they follow under `per_listener_settings true`. Each TLS listener has its own bound of 64 handshakes. The start-up report prints one `mqttiumd listener ADDRESS: MODE` line per socket, naming "credentials in clear" where passwords cross plain TCP (`tests/listeners_wire.rs`) | — | Done. The pinned-certificate listener stays alone and offers no other way in: combined with another listener, with `allow_anonymous true`, with a `password_file`, offering credentials or with an `acl_file` (its sessions have no user name: the file's anonymous rules would apply to every certificate, beside the identities file's topic policy), it is refused at start, naming the conflict, whether it comes from the file, from `-c` with the TLS options, or from a library caller |
-| TLS without client certificate, `tls_version` | Served: TLS 1.3, and TLS 1.2 unless `tls_version tlsv1.3`. TLS 1.2 uses ECDHE AEAD suites only and resumes no session; Mosquitto also accepts CBC suites and resumes with tickets. A listener that requires client certificates accepts TLS 1.3 only (records 0035, 0036) | Clients limited to CBC suites | Kept: AEAD only and no resumption are the stronger profile |
-| `user`, start as root | Started as root, the broker clears its supplementary groups, sets the group, then the user, and checks that root cannot be regained, before it opens anything (as Mosquitto 2.0). Without `user` it becomes `mosquitto`; if that account is missing it refuses to start, where Mosquitto falls back to `nobody`. A port under 1024 then needs `CAP_NET_BIND_SERVICE`, and the refusal names it. The `PUID`/`PGID` variables of Mosquitto 2.1 are not read | Packages that run Mosquitto without a `mosquitto` account | Kept: `nobody` is shared with other daemons. `PUID`/`PGID`: open |
-| `persistent_client_expiration`, `max_keepalive` | Read as Mosquitto 2.1.4 reads them; a value it reads other than it shows (`1.5h` is 1 h) starts with a warning naming the value read, and a value beyond the longest finite Session Expiry Interval saturates there. `persistent_client_expiration` bounds how long a session outlives its connection: an MQTT 3.1.1 Clean Session 0 session, otherwise kept for ever, and an MQTT 5 session whose interval, from its CONNECT or a DISCONNECT, is longer; a shorter interval, or 0, is kept. Counted from the disconnection; the session and its queued messages then end by the ordinary expiry. Unlike Mosquitto, an MQTT 5 CONNACK whose interval was shortened says so (Session Expiry Interval, MQTT 5 3.2.2.3.2), and the time the broker was stopped counts within one boot of the host and not across a reboot, where Mosquitto counts wall-clock time (a clock step must not end a session early). Gap: a session stored before the directive was set gets the bound at its next connection; Mosquitto gives it the bound at start-up. A Will Delay Interval is refused (see Will), so no Will waits for a bounded session's end as in Mosquitto. `max_keepalive`: a Keep Alive above it, or 0, becomes it, announced to an MQTT 5 client as the Server Keep Alive and enforced; an MQTT 3.1.1 client, which has no means to be told, is refused with return code 2 and closed, as Mosquitto. Unlike Mosquitto, that refused CONNECT leaves no session. Neither reloads at SIGHUP (gap: Mosquitto reloads `persistent_client_expiration`, not `max_keepalive`) | Deployments that expire abandoned persistent sessions or bound Keep Alive | Decided. Reload of `persistent_client_expiration`: see SIGHUP reload below |
-| WebSocket | Not offered | Browser clients | A transport beside TCP and TLS |
-| Plugins, Dynamic Security | Not offered | Deployments that manage identities at run time | An administration surface. None exists |
-| Bridges | Not offered | Deployments that forward between brokers | Out of the profile unless a use is named |
-| `$SYS` topics | A filter on `$SYS` is granted and receives nothing | Monitoring built on `$SYS` | Publish a subset, or point monitoring at the event journal |
-| MQTT 3.1 (`MQIsdp`) | Closed before CONNACK | Old devices | Product decision [#674](https://github.com/yoch/mqttium/issues/674) |
+As Mosquitto 2.1.4 unless a row of [stated differences](#stated-differences)
+or [gaps](#gaps) is named.
 
-`mqttiumd check-config FILE` classifies every directive and names in
-`launch_requires` what the command line must still give
-([ADR 0054](decisions/0054-mosquitto-config-subset.md)).
-
-A file that names no store starts as Mosquitto's does. Without a
-`persistence` line (Mosquitto's default, `persistence false`) the store is
-in memory and no file is written; `persistence true` without
-`persistence_location` keeps the store in the working directory, under the
-name `persistence_file` gives (Mosquitto's default `mosquitto.db`) with the
-store's suffix `.mqttiumd.sqlite`; a Mosquitto database found there is
-reported and never read. `--db` and `--existing-db` on the command line
-name a durable store and take precedence. The start-up report says which
-store is in use and where (`tests/mosquitto_conf.rs`).
-
-The store creates its files private to the user the broker runs as, mode
-0600, as Mosquitto 2.1.4 creates `mosquitto.db`: the database, its
-write-ahead and shared-memory files, the writer's lock, the log store's
-segments and the images it saves. An existing file keeps its mode: one that
-others can read is named by a start-up warning, as an access or password
-file is. Mosquitto warns of a world-readable `mosquitto.db` and its next
-save writes the file again 0600; here the mode is never changed silently,
-so the warning stays until the operator changes it (`chmod 0600`)
-(`tests/store_file_modes.rs`).
-
-## MQTT 5 capabilities
-
-| Feature | Today | Who needs it | Decision |
-| - | - | - | - |
-| Shared subscriptions | Announced unavailable; `$share/…` from an MQTT 5 client is DISCONNECT 0x9E. In MQTT 3.1.1 it is an ordinary filter, refused in the SUBACK (0x80) | Consumers that share a load | A delivery policy among members and its durable state |
-| Subscription identifiers | Announced unavailable; DISCONNECT 0xA1 | Clients that route on the identifier | Store and return the identifier per subscription |
-| Topic aliases | Topic Alias Maximum 0; an alias is DISCONNECT 0x94 | Clients that send aliases without reading the CONNACK | Accept inbound aliases. The audit saw Mosquitto announce 10 |
-| Receive Maximum | 8, fixed; the audit saw Mosquitto announce 20 | A 3.1.1 client with many QoS 2 exchanges in flight: up to 41 small exchanges can complete in a single burst. At a saturated packet or byte budget, a connection waiting only for an unread PUBREL closes and its persistent session can resume (record 0060) | Raise the window, make it configurable, or keep it. It sizes the exchange table and bounds a session (record 0061) |
-| Maximum Packet Size | 1,048,584 bytes; the audit saw Mosquitto announce 2,000,000 | Publishers of payloads over 1 MiB | Raise `MAX_PAYLOAD` and what is sized from it |
-| Empty ClientID | From a configuration file, as Mosquitto: MQTT 5 is assigned `auto_id_prefix` (`auto-`) and 128 random bits, returned in the CONNACK (0x12), never an identifier held by a session or a pending CONNECT; MQTT 3.1.1 is served with Clean Session 1 and refused with return code 2 otherwise. `allow_zero_length_clientid false` refuses it with 0x85 (Mosquitto answers 0x80; 0x85 is the specification's code for a rejected identifier). The command line without a file, and the pinned-certificate listener, refuse it as before | — | Done |
-
-## Will
-
-| Feature | Today | Who needs it | Decision |
-| - | - | - | - |
-| Will QoS 0 and 2 | Refused at CONNECT: QoS 0 with 0x83, QoS 2 with 0x9B (QoS not supported); CONNACK 3 for both in 3.1.1. Only QoS 1 is stored (record 0034) | Clients whose library defaults to a QoS 0 Will | Admit QoS 0 as a volatile Will, QoS 2 as a durable one |
-| Will Delay Interval | A non-zero delay is refused | Clients that want a reconnection to cancel the Will | A durable timer per Will |
-| Will properties | Refused, Message Expiry included | Clients that set Content Type or User Properties on the Will | Carry them as record 0053 does for PUBLISH |
-
-## Operation
-
-| Matter | Today | Who needs it | Decision |
-| - | - | - | - |
-| SIGHUP | Reloads the configuration file, as Mosquitto. `allow_anonymous`, `password_file` and `acl_file` take effect; any other changed directive is left as it was and named in a `restart_required` journal record; a file that cannot be read changes nothing (`policy_reload_failed`). A user the new file removes (no password line where names are verified; the anonymous principal once anonymous access is off on every listener) is closed without its Will and its sessions and pending Wills are erased; Mosquitto keeps its session (a later namesake would inherit it). A reload that adds the first password file (names become verified) treats every name that owns a session as removed, the names the new file lists included: those sessions were stored under unverified claims, so they are erased and the CONNECTs of those users wait for the end of the reload; the anonymous sessions stay. Mosquitto lets the verified user resume the session stored under the claim. A start-up cannot do the same: the store does not record whether names were verified when a session was stored, so a session stored under a claimed name before a restart with a password file that lists the name is kept for that user. A connection whose listener no longer admits its principal, or whose user's password line changed, is closed without its Will and its session kept; a line written again with the same password and a new salt closes here (a verified password is not kept in memory), not in Mosquitto. A user whose access rules narrowed stays connected. When the access rules change, every queued message its target may no longer read is purged, whoever holds it; a reload that changes only passwords purges nothing. Messages already claimed for sending to a session, at most its outgoing window, are delivered as claimed, at a reload as after a restart; everything else is judged under the rules in force when it is delivered. A CONNECT whose user the reload removes or whose access rules may have narrowed (judged for each CONNECT that arrives while the reload lasts, whether or not that user held anything when it began) and new Will publications wait for the end of the reload, a CONNECT at most until its 3 s deadline, then answered 3 / 0x89 (Server busy). Start-up applies the same rules to every stored session | A supervisor or an operator who changes users or rules without a restart | Decided |
-| Durability of a DISCONNECT | Durable at the commit of the end of the session; the end of the stream is not an acknowledgement (record 0059) | Clients that rely on a Will not being published after a normal disconnection | Decided: keep. Record 0059 says what closing after the commit would cost |
-| QoS 0 in bursts | Paced per connection (record 0063): live QoS 0 deliveries are queued in order within the per-connection and aggregate budgets. A required retained replay waits for room on its original connection. Up to 1,024 messages wait for a subscriber; past that the newest is dropped and counted (`qos0_dropped`, `output_saturated`). Mosquitto queues up to `max_queued_messages`, 1,000 by default | Publishers of QoS 0 bursts larger than about a thousand messages towards one slow subscriber | Decided. Raise the bound if a deployment needs more, or use QoS 1 |
-| Bursts of connections on a slow disk | A CONNECT waits until the store has opened its session, and a connection without its CONNACK 3 s after it was accepted is closed (record 0022). Up to sixteen lifecycle operations of distinct clients and sessions are in flight at once, and the store commits consecutive ones as one transaction (record 0069); a take-over, a destructive Clean Start or the replacement of an expired session runs alone. Waiting openings and due session expiries take turns: while both wait, the groups are led alternately by the connections, in the order they arrived, and by the expiries, and expiries, detachments, closes and Will ends take at most twelve of the sixteen places. A CONNECT that arrives during a mass expiry therefore does not wait for the whole expiry. The durable and log stores synchronise the disk at each commit; the volatile store does not. Report 0048 measured the earlier rule, one opening at a time: at 10 ms per synchronisation, 128 clients that reconnect together needed about 2.6 s; with every `fsync` slowed to 80 ms, a burst of seventeen in log mode had two connections closed | Deployments where many clients reconnect at once, after a restart for instance, on storage that synchronises slowly | Decided: openings of distinct clients are grouped (record 0069). The time a burst needs under this rule is not stated here |
-| A session holds at most eight inbound QoS 2 exchanges | The MQTT 5 Receive Maximum applies per network connection. Record 0061 separately limits persistent session resources. A session that owes eight PUBREL and publishes a new QoS 2 message is closed with `capacity_exceeded`, MQTT 5 after DISCONNECT 0x97; the publication is not acknowledged. QoS 0 and 1 are served | A device that loses its state, keeps its session and never sends the PUBREL it owes: it publishes nothing at QoS 2 until the session ends | Keep. The bound is what stops one session from holding the exchanges of every client; a client that sends its PUBREL again on reconnection never meets it |
-
-## Policy differences a client can see
-
-These are not gaps. Both behaviours are allowed; a client written against
-one can be surprised by the other.
-
-| Situation | This broker | Mosquitto 2.1.4, as the audit saw it |
+| Family | Directives | Behaviour |
 | - | - | - |
-| A PUBLISH the policy forbids | Closes the connection in 3.1.1; DISCONNECT 0x87 in MQTT 5 | Acknowledges without distributing in 3.1.1; in MQTT 5 keeps the connection, ignores QoS 0, answers 0x87 to QoS 1 and 2 |
-| A subscription wider than the grants | Refused in the SUBACK | Can be granted, the deliveries filtered |
-| A Will the policy forbids | CONNECT refused (5 in 3.1.1, 0x87 in 5) | CONNECT accepted; the Will is not delivered |
-| Overlapping subscriptions | One copy, at the highest QoS that applies (record 0049) | Can deliver one copy per subscription |
-| A DISCONNECT with reason 0x80 or 0x83 | The Will is published (record 0058) | The Will is not published |
-| A PUBLISH without subscriber | PUBACK 0x10; PUBREC plain | Not compared |
+| Listeners | `listener PORT [ADDRESS\|HOST]`, `port`, `bind_address`, `protocol mqtt`, `per_listener_settings`, `max_connections` | No listener at all: 1883 on 127.0.0.1 and ::1, anonymous clients allowed. A bare `listener PORT` binds every interface, IPv4 and IPv6; a host name binds every address it resolves to at start-up. On a `listener`, anonymous clients need `allow_anonymous true`; a listener with neither a password file nor anonymous access starts and refuses everybody. `per_listener_settings true` scopes `allow_anonymous`, `password_file`, `acl_file`, `allow_zero_length_clientid` and `auto_id_prefix` to the listener they follow; it must precede them. `max_connections` belongs to its listener; `-1` is 4,096 |
+| TLS | `certfile`, `keyfile`, `cafile`, `tls_version`, `require_certificate false` | TLS 1.3, and TLS 1.2 unless `tls_version tlsv1.3`, without client certificate; clients authenticate in MQTT. See [TLS suites](#stated-differences) |
+| Passwords | `password_file`, `allow_anonymous`; the plugin form `plugin …/mosquitto_password_file.so` with `plugin_opt_password_file` | The file `mosquitto_passwd` writes: `$7$` (PBKDF2-SHA512, its default) and `$6$` lines. An empty User Name or Password counts as absent; without a password file, credentials are ignored and `allow_anonymous` decides; with one, a User Name without a Password is refused and a User Name with a Password is checked. Every credential refusal answers CONNACK 5 (3.1.1) / 0x87 (MQTT 5), unknown user and wrong password alike; a check that cannot be queued in time answers 3 / 0x89. When no listener has a password file, a User Name sent is a claim: it is the client's user for the access rules (`%u` included) and for session ownership |
+| Access rules | `acl_file`; the plugin form `plugin …/mosquitto_acl_file.so` with `plugin_opt_acl_file`; `check_retain_source` | The client's own section decides first, then the patterns (`%u`, `%c`), `deny` included. Every SUBSCRIBE is granted; the read right is checked for each message. A PUBLISH without the write right, or on `$SYS/…` (except `$SYS/broker/connection/+/state`) or `$share/…` with or without an access file, is not stored or routed and the connection stays: MQTT 5 PUBACK or PUBREC 0x87, MQTT 3.1.1 the plain acknowledgement. A Will its owner may not write is accepted at CONNECT and not published. The retained replay serves what the subscriber may read and, with `check_retain_source true` (the default), what its producer may still write. Record [0081](decisions/0081-access-rules.md) |
+| Client identifiers | `allow_zero_length_clientid`, `auto_id_prefix`, `listener_auto_id_prefix` | An empty ClientID: MQTT 5 is assigned `auto_id_prefix` (`auto-`) and 128 random bits, returned in the CONNACK, never an identifier held by a session or a pending CONNECT; MQTT 3.1.1 is served with Clean Session 1 and refused with return code 2 otherwise |
+| Sessions and queues | `max_queued_messages`, `max_queued_bytes 0`, `max_inflight_messages`, `persistent_client_expiration`, `max_keepalive`, `max_qos 2`, `retain_available true` | `max_queued_messages` (default 1,000; 0: no bound): a session holds at most that many QoS 1/2 messages plus twice its outgoing window (the limit alone while offline); the next ones for it are skipped, the publisher is answered as usual, and a `session_queue_dropped` record is written. `max_inflight_messages` is the outgoing window of MQTT 3.1.1 clients; an MQTT 5 client's own Receive Maximum is its window. `persistent_client_expiration` bounds how long a session outlives its connection (an MQTT 3.1.1 Clean Session 0 session, an MQTT 5 session whose interval, from its CONNECT or a DISCONNECT, is longer), counted from the disconnection; a value Mosquitto reads other than it shows (`1.5h` is 1 h) starts with a warning. `max_keepalive`: a Keep Alive above it, or 0, becomes it, sent to an MQTT 5 client as Server Keep Alive; an MQTT 3.1.1 client asking more, or 0, is refused with return code 2 |
+| Limits | `message_size_limit`, `max_packet_size` | `message_size_limit` (at most 1,048,576) is checked per PUBLISH and not announced: a larger message is answered (see [0x97](#stated-differences)), not routed, and the connection stays. `max_packet_size` (20 to 1,048,584) is announced in every MQTT 5 CONNACK, assigned ClientID included; a larger packet closes the connection (MQTT 5: DISCONNECT 0x95) |
+| Logging | `log_dest file\|stdout\|stderr\|syslog\|none`, `log_type`, `log_facility`, `log_timestamp`, `log_timestamp_format`, `connection_messages`, `sys_interval` | Without `log_dest`, standard error. `log_dest file PATH` is the journal file (created 0600); `stdout`, `stderr` and `syslog` (a datagram to `/dev/log`, facility `daemon`, or `local0` to `local7` from `log_facility`) receive it through a bounded queue of 4,096 lines that never makes the broker wait: what it cannot hold is dropped, counted and announced. `log_type error\|warning\|notice\|information` is the `ops` level, `debug\|all` the `audit` level. `connection_messages false` counts connections instead of writing them. The records are [JSON lines](#stated-differences) |
+| Process | `user`, `pid_file`, `include_dir` | Started as root, the broker clears its supplementary groups, sets the group, then the user (`user`, by default `mosquitto`), and checks that root cannot be regained, before it opens anything; not started as root, `user` has no effect. `pid_file` is written after that drop, as the user it left, and removed at exit; a directory that user cannot write refuses the start. `include_dir` reads the directory's `*.conf` files in lexicographic order (one level, at most 64 files); `per_listener_settings` scoping continues across them |
+| Persistence | `persistence`, `persistence_location`, `persistence_file`, `autosave_interval` | No `persistence` line (or `persistence false`): the store is in memory and no file is written. `persistence true`: a durable store that commits each change before it is acknowledged (`autosave_interval` is accepted and has no effect). Its file is `persistence_location/<persistence_file>.mqttiumd.sqlite`, `persistence_location/mqttiumd.sqlite` without `persistence_file`, or `<persistence_file, by default mosquitto.db>.mqttiumd.sqlite` in the working directory without `persistence_location`. The journal goes beside it (the store's name with `.events.jsonl` in place of `.sqlite`) unless `log_dest file` names one. `--db` and `--existing-db` on the command line name a durable store and take precedence. See [the store](#stated-differences) |
+| Reload | SIGHUP | The file is read again. `allow_anonymous`, `password_file` and `acl_file` take effect; a changed directive of any other family is left as it was and named in a `restart_required` journal record (see [gaps](#gaps)); a file that cannot be read changes nothing (`policy_reload_failed`). An added user connects. A removed user's connections close without their Will. A connection whose user's password line changed closes without its Will, its session kept. A user whose rules narrowed stays connected and no longer receives what it lost: when the rules change, every queued message its target may no longer read is purged, except those already claimed for sending (at most the session's outgoing window). A CONNECT whose user the reload removes or may narrow waits for the end of the reload, at most until its 3 s deadline, then is answered 3 / 0x89. Start-up applies the same rules to every stored session |
 
-## Migration decisions and current verification
+## Stated differences
 
-The integration owner requested a product decision on each of the following
-deployment requirements. The current broker profile applies until the
-corresponding decision changes it.
+Each row is a behaviour of this broker that differs from Mosquitto 2.1.4,
+with the requirement that forces it.
 
-| Deployment requirement | Current profile | Product decision |
+| Difference | Mosquitto 2.1.4 | This broker | Requirement | What the operator or client sees |
+| - | - | - | - | - |
+| Payload over `message_size_limit` | PUBACK/PUBREC 0x95; its own client reports a protocol error and disconnects | PUBACK/PUBREC 0x97 (Quota exceeded); QoS 0 dropped; not routed; the connection stays | Conformity: 0x95 is not a PUBACK or PUBREC reason code (MQTT 5 §3.4.2.1, §3.5.2.1) | `mosquitto_pub -d` prints `RC:151`; MQTT 3.1.1 gets the plain acknowledgement |
+| Session ownership | Another user who presents the ClientID resumes or erases the stored session | A session belongs to the user of the CONNECT that created it (anonymous clients share one owner); another user's CONNECT of that ClientID is refused before any change, Clean Start included | Conformity to the access rules a password file implies: no user reads or erases another user's queued messages | CONNACK 5 / 0x87 |
+| A removed user's sessions | A user removed at a reload is disconnected; its stored session is kept, and a later user of that name inherits it | Its connections close without their Will; its sessions and pending Wills are erased. Anonymous access turned off on every listener removes the anonymous sessions likewise | Higher standard: an account created again later inherits nothing, and no abandoned queue grows | `policy_reload_started` counts `revoked_sessions`; the session is gone (Session Present 0) |
+| A User Name where it cannot be verified | Admitted as that user, session and rights included | Once any listener has a password file, a CONNECT carrying a User Name on a listener without one is refused; without a User Name it is anonymous | Higher standard: an identity is never accepted where it cannot be verified, nor silently downgraded to anonymous | CONNACK 5 / 0x87; the start-up report names each such listener |
+| A reload that makes names verified | The verified user resumes the session stored under the claimed name | The first password file a reload adds treats every name that owns a session as removed, the names the new file lists included: those sessions are erased, the connections that sent a name on the other listeners close, anonymous sessions stay | Same requirement: a session stored under an unverified claim is never handed to a verified user | Session Present 0 for those users. A restart does not do the same: see [known limits](#known-limits) |
+| Session Expiry Interval shortened by `persistent_client_expiration` | Sends nothing | The MQTT 5 CONNACK carries the Session Expiry Interval used | Conformity: MQTT 5 §3.2.2.3.2 (the server tells the client the interval when it differs) | CONNACK property 0x11 |
+| A refused CONNECT | An MQTT 3.1.1 CONNECT refused by `max_keepalive` leaves a session | Leaves nothing | Conformity: MQTT 3.1.1 §3.1.4, the session is processed only after the CONNECT is accepted | The next CONNECT gets Session Present 0 |
+| Session deadlines across a stop | Counted in wall-clock time | The time the broker was stopped counts within one boot of the host, not across a reboot | Higher standard: a step of the wall clock never ends a session early | After a reboot a finite session lasts longer by the time the host was down |
+| Credentials before the ClientID | An empty ClientID is judged first (2 / 0x80) | A client not admitted is answered 5 / 0x87 whatever its ClientID, empty included | Higher standard: nothing about the ClientID is computed or told to a client that is not admitted | CONNACK 5 / 0x87 |
+| `allow_zero_length_clientid false` | MQTT 5 reason 0x80 | MQTT 5 reason 0x85 (Client Identifier not valid) | Conformity: the specification's code for a refused identifier (MQTT 5 §3.2.2.2) | MQTT 3.1.1: return code 2 on both |
+| A password line written again with the same password | The client stays connected | Its connections close without their Will, the session kept | Higher standard: a verified password is not kept in memory, so a new salt cannot be told from a new password | The client reconnects |
+| A NUL byte in the access file | The line is silently cut there | The file is refused | Higher standard: no access rule is shortened without notice | The start, or the reload, is refused naming the line |
+| DISCONNECT with reason 0x80 or 0x83 | The Will is not published | The Will is published | Conformity: MQTT-3.14.4-3, only reason 0x00 discards the Will (record [0058](decisions/0058-client-disconnect-reasons-and-tls-close-notify.md)) | The Will message |
+| Overlapping subscriptions | Can deliver one copy per matching subscription | One copy, at the highest QoS granted | Conformity: the delivery MQTT-3.3.4-2 / MQTT-3.3.5-1 require; further copies are optional (record [0049](decisions/0049-functional-compatibility.md)) | One message where Mosquitto may send several |
+| Retained messages at the queue bound | A SUBSCRIBE's retained messages beyond `max_queued_messages` are dropped | The retained replay is always complete; it may take a session past its bound by the replay's own size | Conformity: MQTT-3.3.1-9 (MQTT 5) and MQTT-3.3.1-6 (3.1.1), the matching retained messages must be sent | Every matching retained message |
+| Receive Maximum and Topic Alias Maximum announced | 20 and 10 | 8 and 0 | Conformity: the CONNACK announces the limits the broker enforces (MQTT 5 §3.2.2.3.3, §3.2.2.3.8); the values themselves are fixed limits of this version, listed under [gaps](#gaps) | An MQTT 5 client keeps at most 8 QoS 1/2 publications in flight and sends no alias |
+| TLS without client certificate | Also CBC suites; resumes sessions with tickets | ECDHE with AEAD suites only (AES-GCM, ChaCha20-Poly1305); no session resumption, no ticket, no early data | Higher standard: AEAD suites only, as RFC 9325 (BCP 195) recommends; no session state kept by the server | A client limited to CBC suites fails its handshake |
+| Started as root with no `mosquitto` account | Runs as `nobody` | Refuses to start | Higher standard: `nobody` is shared with other daemons, so the files the broker creates would not be its alone | The message under [refusals](#refusals-to-start) |
+| The store's files | `mosquitto.db`, made 0600 again at its next save | The store creates its files 0600 (database, write-ahead and shared-memory files, lock, log segments, images); an existing file's mode is never changed, and one others can read is named by a start-up warning until the operator changes it | Higher standard: the broker never changes an existing file's permissions on its own | `… has world readable permissions (mode 0644); to fix this, chmod 0600 it` |
+| The store is its own file | Reads and writes `mosquitto.db` | The store is `<name>.mqttiumd.sqlite` in its own format; a Mosquitto database found where Mosquitto would read it is never opened nor modified | Requirement: another program's data is never read in a format it does not define nor put at risk; an import is not part of this version | Sessions, subscriptions and retained messages start empty; a start-up warning and a `mosquitto_db_found` journal record say so |
+| Logs | Text lines, with a timestamp when `log_timestamp` is on | JSON lines, one typed record each, ordered by a sequence number and without wall-clock time; `log_timestamp` and `log_timestamp_format` are accepted and change nothing; `log_type all` writes every internal record | Requirement: the journal is the broker's typed event record (record [0067](decisions/0067-bounded-operational-event-details.md)), one format for every destination | Tools that parse Mosquitto's text lines need another parser |
+
+## Gaps
+
+What Mosquitto 2.1.4 does and this version does not, with no requirement
+behind it. Each refusal is quoted under [refusals to start](#refusals-to-start).
+
+| Gap | Mosquitto 2.1.4 | Here |
 | - | - | - |
-| Session expiry override | `persistent_client_expiration` bounds the interval of every session, MQTT 3.1.1 Clean Session 0 included, and an MQTT 5 CONNACK tells the interval used (see Configuration) | [#673](https://github.com/yoch/mqttium/issues/673) |
-| MQTT 3.1 clients | Listeners accept MQTT 3.1.1 and 5.0 | [#674](https://github.com/yoch/mqttium/issues/674) |
-| Per-client byte budgets and retained scale | `max_queued_bytes` other than 0 refuses to start: this version bounds the number of messages a session queues (`max_queued_messages`), not their payload bytes, which Mosquitto bounds by a rule of its own that is not built here. `max_queued_bytes 0`, Mosquitto's default, is accepted. `max_inflight_bytes` is not read and refuses to start. The retained inventory allows 4,096 topics and 64 MiB | [#675](https://github.com/yoch/mqttium/issues/675) |
-| SIGHUP reload | Reloads the access directives; the others need a restart (see Operation). Gap: `persistent_client_expiration`, which Mosquitto reloads (a session disconnected after the reload takes the new value); `max_keepalive` Mosquitto 2.1.4 does not reload either, whatever its manual says | [#676](https://github.com/yoch/mqttium/issues/676) |
-| Configurable TLS suites | TLS 1.3 with the library's suites | [#677](https://github.com/yoch/mqttium/issues/677) |
-| HTTP service and distributed image inventory | No HTTP listener. The release inventory requires an identified image digest | [#678](https://github.com/yoch/mqttium/issues/678) |
+| WebSocket | `protocol websockets`, `websockets_*`, `http_dir` | Refuses to start |
+| Bridges | `connection`, `address`, `topic`, `bridge_*` | Refuses to start |
+| argon2id password lines | Read when built with argon2 (the Debian build of 2.1.4 is not) | Refuses to start, naming the line; rewrite the user with `mosquitto_passwd -H sha512-pbkdf2`. A `$7$` line above 300,000 iterations, the cost one CONNECT check may take, is refused too |
+| Access files that differ across listeners | Each listener's own `acl_file` under `per_listener_settings true`; the rules of the listener a client last connected through apply | Refuses to start when the listeners do not all name the same `acl_file` (or none). `check-config` does not detect it |
+| `max_queued_bytes` other than 0 | Bounds the payload bytes a session queues | Refuses to start; only the number of messages is bounded ([#675](https://github.com/yoch/mqttium/issues/675)) |
+| Will Delay Interval other than 0 | The Will waits, and a reconnection cancels it | The CONNECT is refused with 0x83 |
+| Will properties | Carried with the Will | Any Will property other than a zero Will Delay Interval (Message Expiry, Content Type, User Property …) refuses the CONNECT with 0x83 |
+| Will size | Up to the packet limit | A Will payload over 32,768 bytes or a Will topic over 1,024 bytes refuses the CONNECT (MQTT 5 0x95, MQTT 3.1.1 return code 3) |
+| Client certificates | `require_certificate true` with `cafile`; `use_identity_as_username`, `use_subject_as_username`; beside other listeners, password files and access files | `require_certificate true` needs `mqttiumd_identities` (pinned certificates with their own topic grants, records [0035](decisions/0035-private-mtls-profile.md), [0036](decisions/0036-offline-monotone-policy.md)), TLS 1.3 only, and must be the only listener, without `allow_anonymous true`, `password_file` or `acl_file`. `use_identity_as_username true` is accepted there; `false`, Mosquitto's default, refuses to start; `use_subject_as_username` refuses to start |
+| Reload of other directives | Its manual marks these reloaded: `max_queued_messages`, `max_queued_bytes`, `message_size_limit`, `max_inflight_messages`, `persistent_client_expiration`, `connection_messages`, `log_type`, `log_dest`, `persistence*`, `autosave_interval`, `check_retain_source`, `retain_available`, `sys_interval`, and the certificate and key files | Only `allow_anonymous`, `password_file` and `acl_file` reload. Any other change waits for a restart and is named in `restart_required` by its family: `listener`, `certfile` (any TLS file), `persistence`, `log_dest`, `log_type`, `max_connections`, `allow_zero_length_clientid` (with `auto_id_prefix`), `max_inflight_messages`, `max_queued_messages`, `message_size_limit`, `connection_messages`, `pid_file`, `max_packet_size`, `check_retain_source`, `persistent_client_expiration`, `max_keepalive` (Mosquitto 2.1.4 does not reload it either, whatever its manual says), and every `mqttiumd_*` setting ([#676](https://github.com/yoch/mqttium/issues/676)) |
+| A session stored before `persistent_client_expiration` was set | Bounded at start-up | Bounded at its next connection |
+| Fixed limits | Configurable or larger | Payload 1,048,576 bytes (`message_size_limit` above it, or `max_packet_size` above 1,048,584, refuses to start); Receive Maximum 8 announced; an outgoing window of at most 256; Topic Alias Maximum 0 (an alias is DISCONNECT 0x94); 4,096 connections and sessions; 4,096 retained topics and 64 MiB ([#675](https://github.com/yoch/mqttium/issues/675)); 1,024 QoS 0 messages waiting for one subscriber (past that the newest is dropped and counted); eight inbound QoS 2 exchanges per session (record [0061](decisions/0061-session-exchange-bound.md)); 1,024 stored Wills and 32 MiB of Will payload, past which a CONNECT with a Will is refused |
+| Shared subscriptions | Served | MQTT 5 `$share/…`: DISCONNECT 0x9E (announced unavailable); MQTT 3.1.1: an ordinary filter, refused in the SUBACK (0x80) |
+| Subscription identifiers | Served | DISCONNECT 0xA1 (announced unavailable) |
+| `$SYS` tree | Published every `sys_interval` | Not published; `sys_interval` is accepted; a `$SYS` subscription is granted and receives nothing. The journal's `counters` records carry the statistics |
+| MQTT 3.1 (`MQIsdp`) | Served | Closed before CONNACK ([#674](https://github.com/yoch/mqttium/issues/674)) |
+| `log_type` values `subscribe`, `unsubscribe`, `websockets`, `none`; `log_dest topic` or `dlt` | Accepted | Refuse to start |
+| `PUID` and `PGID` environment variables | Read by Mosquitto 2.1 | Not read |
+| Unix socket listeners | `listener 0 /path` | Refuse to start |
+| Plugins and Dynamic Security | Any plugin; `psk_file`, `psk_hint`, `auth_plugin` | Only the password-file and access-file plugins are read; any other refuses to start |
+| `max_qos` other than 2; `retain_available false` | Accepted | Refuse to start |
+| Command-line options | `-d`, `-p`, `-v` | Not read; only `-c` comes from Mosquitto's command line |
+| Every other directive | Accepted | Refuses to start (`unknown or unsupported directive`): `accept_protocol_versions`, `allow_duplicate_messages`, `auth_plugin_deny_special_chars`, `autosave_on_changes`, `bind_interface`, `capath`, `ciphers`, `ciphers_tls1.3`, `clientid_prefixes`, `crlfile`, `dhparamfile`, `disable_client_cert_date_checks`, `enable_control_api`, `enable_proxy_protocol`, `global_max_clients`, `global_max_connections`, `http_api`, `http_dir`, `listener_allow_anonymous`, `max_inflight_bytes`, `max_topic_alias`, `max_topic_alias_broker`, `memory_limit`, `mount_point`, `packet_buffer_size`, `proxy_protocol_v2_require_tls`, `queue_qos0_messages`, `retain_expiry_interval`, `set_tcp_nodelay`, `socket_domain`, `tls_engine`, `tls_engine_kpass_sha1`, `tls_keyform`, `upgrade_outgoing_qos`, `use_username_as_clientid`, `websockets_log_level`, `websockets_origin` |
 
-The differential bench uses Mosquitto 2.1.4. Its restart cases preserve
-each broker's own data and exercise the reference's SQLite plugin.
-The listener checks use a shared certificate authority, static read/write
-grants and two application identities. Password-file authentication is
-exercised on Mosquitto. The same directive blocks migration to mqttiumd.
-[Compatibility matrix](../tests/compat/MATRIX.md) · [Listener checks](../tests/compat/listener_profiles.py)
+## Refusals to start
+
+A refusal exits with status 2 and prints its message on standard error,
+without the command line's usage text (that follows only an error of the
+command line itself).
+
+A refused directive is printed as
+`mqttiumd: configuration refused: FILE:LINE: \`DIRECTIVE\`: REASON`, several
+joined by `; `, followed by the file-level errors. The reasons:
+
+| Cause | REASON |
+| - | - |
+| A directive this version does not know | ``CFG-001: unknown or unsupported directive `NAME` `` |
+| `protocol websockets` | ``protocol `websockets` is unsupported (only `mqtt` is supported)`` |
+| `connection`, `address`, `topic`, `bridge_protocol_version`, `bridge_cafile` | ``CFG-002: MQTT bridging directive `NAME` is not supported`` |
+| `plugin` (another plugin), `auth_plugin`, `psk_file`, `psk_hint` | ``CFG-002/SEC-005: `NAME` is not supported natively; migrate credentials/ACLs to TLS 1.3 mTLS + `mqttiumd_identities` `` |
+| `max_queued_bytes N` | `max_queued_bytes N: this version does not bound the payload bytes a session queues (only their number, max_queued_messages); set 0 or remove the line` |
+| `message_size_limit` above the ceiling | ``message_size_limit `N` is above the broker's payload ceiling (1048576 bytes, a fixed limit of this version)`` |
+| `max_packet_size` above the ceiling, or below 20 | `max_packet_size N is above the broker's packet ceiling (1048584 bytes, a fixed limit of this version)`; `max_packet_size must be >= 20 (as Mosquitto 2.1 requires)` |
+| `max_connections` | `max_connections must be -1 or 1..=4096` |
+| `max_qos`, `retain_available false` | `only max_qos 2 is supported`; `disabling retained messages is not supported` |
+| `persistent_client_expiration`, `max_keepalive` | ``persistent_client_expiration `VALUE` expects a positive whole number and a unit (s, h, d, w, m = 30 days, y = 365 days)``; ``max_keepalive `VALUE` expects 0..=65535 seconds`` |
+| `log_dest`, `log_type` | ``log_dest `VALUE` is unsupported (supported: file PATH, stdout, stderr, syslog, none)``; ``unsupported log_type `VALUE` `` |
+| `tls_version` | ``tls_version `VALUE`: expected `tlsv1.2` or `tlsv1.3` `` |
+| `use_identity_as_username false` | `SEC-005: disabling certificate identity binding is forbidden` |
+| A Unix socket or an invalid bind | `Unix socket listeners are not supported`; `` `VALUE` is neither an IPv4 or IPv6 address nor a host name`` |
+| `per_listener_settings` after a security setting | `per_listener_settings must precede every security setting (allow_anonymous, password_file, acl_file, allow_zero_length_clientid, auto_id_prefix)` |
+| An access file it cannot read or parse | `acl_file PATH: line N: WHAT`, WHAT one of: `a NUL byte`; ``a line that is not `topic`, `pattern`, `user` or a comment``; ``an access that is not `read`, `write`, `readwrite` or `deny` ``; `an invalid topic filter`; ``` `user` without a name ```; ``` `topic` or `pattern` without a topic ``` |
+| `include_dir` | `nested include_dir exceeds maximum depth (1)`; `include_dir exceeds max included files (64)`; `include_dir PATH must be a regular directory` |
+
+File-level errors, printed after the directives:
+
+| Cause | Message |
+| - | - |
+| A password file | `password_file PATH: line N: argon2id hashes are not supported; write this user with` `` `mosquitto_passwd -H sha512-pbkdf2` ``; `password_file PATH: line N: I iterations is above the ceiling of 300000 a single CONNECT check may cost`; `password_file PATH: line N: the user is already defined on an earlier line` (or `empty user name`, `no password hash`, `the hash is not base64` …) |
+| TLS settings of a listener | `NAME: TLS requires both` `` `certfile` and `keyfile` ``; ``NAME: `require_certificate true` requires `cafile` and `mqttiumd_identities` (pinned client certificates)``; ``NAME: `allow_anonymous true` / `password_file` / `acl_file` cannot be combined with pinned client certificates`` |
+| The pinned-certificate listener with another | ``the pinned-certificate listener (`require_certificate true` with `mqttiumd_identities`) cannot be combined with another listener`` |
+| Settings before the first `listener` with no `port` | `` `NAME` before the first `listener` line applies to no listener (no `port` starts the default listener) `` |
+
+Refusals after the file is read print `mqttiumd: MESSAGE`, then
+`mqttiumd refused: {"details":{"code":"CODE"}}`:
+
+| Cause | MESSAGE | CODE |
+| - | - | - |
+| Access files that differ | `listener port P (BIND) has acl_file PATH and listener port Q (BIND) has no acl_file: every listener must have the same acl_file (or none has one); per-listener access rules are not supported` (printed alone, without the second line) | — |
+| Root without `user` and no `mosquitto` account | ``started as root without `user`: the account `mosquitto` does not exist (create it, or name an existing account with `user`)`` | `privilege_drop_refused` |
+| Root, `user NAME` missing | ``started as root: the account `NAME` named by `user` does not exist`` | `privilege_drop_refused` |
+| A step of the privilege drop failed | `privilege drop: clearing the supplementary groups failed: …`, `… setting group G failed: …`, `` … setting user `NAME` failed: … ``, `privilege drop: root could be regained after the drop` | `privilege_drop_refused` |
+| `pid_file` | `pid_file PATH cannot be written: ERROR` | `pid_file_refused` |
+| A port under 1024 without the capability | `listener ADDRESS: port P needs CAP_NET_BIND_SERVICE: the broker opens its listeners after dropping root` | `listen_port_needs_cap_net_bind_service` |
+| A host name that does not resolve | ``listener P: the host name `HOST` does not resolve`` | `listen_host_unresolved` |
+
+## Start-up report
+
+On standard error, before anything is bound: one line per warning, then the
+store.
+
+```text
+mqttiumd: warning: WARNING
+mqttiumd: store: durable at PATH          (or log, or volatile with snapshots)
+mqttiumd: store: volatile, in memory: nothing is kept across a restart
+```
+
+On standard output, once the broker serves: the readiness line, then one
+line per socket.
+
+```text
+mqttiumd ready ADDRESS (tcp-will-pubsub-v1, storage=volatile, durability=none_in_memory_only, io=single-owner experimental (default for plain TCP))
+mqttiumd listener 0.0.0.0:1883: plain TCP, passwords checked, credentials in clear
+mqttiumd listener [::]:8883: TLS 1.2 and 1.3, no client certificate, passwords checked
+```
+
+A socket's mode is its transport (`plain TCP`, `TLS 1.2 and 1.3, no client
+certificate`, `TLS 1.3, no client certificate`, `TLS 1.3, pinned client
+certificates`), who connects (`passwords checked`, `anonymous clients
+accepted`, `passwords checked, anonymous clients accepted`, `every client
+refused (no password_file, allow_anonymous false)`, `clients identified by
+their certificate`) and `credentials in clear` where passwords cross plain
+TCP.
+
+The warnings, each also journalled as `startup_warning`. None stops the
+start.
+
+| Warning | When |
+| - | - |
+| `listener P (BIND): a CONNECT that carries a user name is refused on this listener: it has no password_file and another listener verifies names (an identity is never accepted where it cannot be verified)` | Anonymous access on a listener without a password file, while another listener has one |
+| `listener P (BIND): user names are not verified on this listener scope (no password_file): any client can claim any name, and the rights the access file gives that name` | No listener has a password file, and the access file gives names rights (a `user` section or a `%u` pattern) |
+| `PATH has world readable permissions (mode MODE); to fix this, chmod 0600 it` | A password file, an access file or a file of the store that others can read |
+| `ACLFILE: ACL pattern 'PATTERN' does not contain '%c' or '%u'` | As Mosquitto |
+| `a Mosquitto database was found at PATH and is not read: sessions, subscriptions and retained messages start empty` | `mosquitto.db` (or `persistence_file`) in `persistence_location`, or in the working directory with `persistence true` |
+| `persistent_client_expiration VALUE is read as Ns`; `max_keepalive VALUE is read as N` | A value Mosquitto reads other than it shows |
+
+BIND is `every interface (IPv4 and IPv6)`, `address IP`, ``every address of
+`HOST` (resolved at start-up)`` or `the loopback addresses 127.0.0.1 and
+::1`.
+
+## Known limits
+
+- **Clients that do not read.** Such a client is owed at most one frame of
+  the shared effect box, with one residual: the packets of one visit (at
+  most 32, or 256 PUBRELs and PUBRECs) whose answers lose their room to
+  other frames in the same turn wait in the box, once per connection, until
+  the client reads or leaves. The exact statement is in the
+  [product guide](product-tcp.md#bounds-and-transport).
+- **The privilege drop.** The order (groups, group, user, the check that
+  root cannot be regained), the refusals of a missing account and of a
+  partial drop, the no-op when not root and the `pid_file` written after the
+  drop are tested through an injected interface (`privileges.rs`). A
+  broker started as an ordinary user is tested end to end: `user` is
+  ignored and a port under 1024 is refused naming `CAP_NET_BIND_SERVICE`.
+  The drop itself has not been run as root.
+- **Claimed names after a restart.** The store does not record whether a
+  session's owner was verified. A session stored under a claimed name
+  before a restart that adds a password file listing that name is kept for
+  that user, where a reload would erase it.
+- **The CONNECT deadline.** A CONNECT sent during a stall of the broker of
+  3 s or more can be closed without a CONNACK (see the
+  [product guide](product-tcp.md#bounds-and-transport)).
+- **A process lost before a commit.** A normal DISCONNECT is durable when
+  the end of its session commits, not when the stream ends; a process lost
+  before that commit resumes the session and publishes the Will the
+  DISCONNECT cancelled (record [0059](decisions/0059-disconnect-durability-boundary.md)).
+- **Reconnection bursts on a slow disk.** A CONNECT waits until the store
+  has opened its session and is closed without CONNACK 3 s after its
+  acceptance. Up to sixteen openings of distinct clients are committed
+  together (record [0069](decisions/0069-concurrent-distinct-session-open-batching.md)).
+- **`log_dest none`.** With neither a store on disk nor `log_dest file`, the
+  journal still goes to standard error.
+
+The broker's own protocol profile and bounds are in the
+[product guide](product-tcp.md); the scenario-by-scenario comparison with
+Mosquitto 2.1.4 is the [compatibility matrix](../tests/compat/MATRIX.md).
