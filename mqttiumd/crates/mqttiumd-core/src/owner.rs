@@ -3757,6 +3757,7 @@ impl Owner {
                 retain,
                 packet_id,
                 topic,
+                payload,
                 ..
             } => {
                 if *retain && !self.lifecycle_enabled {
@@ -3766,7 +3767,10 @@ impl Owner {
                 // admission; a copy of an exchange already open follows
                 // its exchange.
                 let open = packet_id.is_some_and(|id| self.slot_of(session.id, id).is_some());
-                if !open && let Some(reason) = self.publish_refusal(session, topic.as_slice()) {
+                if !open
+                    && let Some(reason) =
+                        self.publish_refusal(session, topic.as_slice(), payload.len())
+                {
                     return self.plan_refused_publish(
                         index,
                         (connection, ingress_order),

@@ -1908,6 +1908,7 @@ pub(super) fn runtime_on_boot<'a>(
     )
     .map_err(|_| Failure::plain("owner_creation"))?;
     owner.set_open_resolution_delay(open_resolution_delay());
+    owner.set_message_size_limit(limits.settings.message_size_limit);
     // The direct writer applies a business Persist when the sink accepts it
     // and queues its answer before any later input: no deadline can fire
     // before that answer (record 0001).
