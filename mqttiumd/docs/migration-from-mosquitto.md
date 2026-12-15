@@ -1,8 +1,10 @@
 # Migrating a Mosquitto deployment: what is open
 
-`mqttiumd` replaces Mosquitto for one deployment profile: a single listener,
-plain TCP on loopback with anonymous access or TLS 1.3 with client
-certificates and explicit identities, MQTT 3.1.1 and 5.0, the features of
+`mqttiumd` replaces Mosquitto for one deployment profile: one or several
+listeners, plain TCP on any interface or TLS without client certificate
+(TLS 1.2 and 1.3), each with its own anonymous scope under
+`per_listener_settings`; or a single TLS 1.3 listener with pinned client
+certificates and explicit identities; MQTT 3.1.1 and 5.0, the features of
 record 0049. A deployment outside that profile needs work before it can
 move. This page lists that work as decisions to take. It commits to none of
 them.
@@ -26,7 +28,9 @@ on another deployment.
 | - | - | - | - |
 | `password_file`, usernames and passwords | Read as Mosquitto 2.1.4 reads it: `$7$` (PBKDF2-SHA512, the `mosquitto_passwd` default) and `$6$` lines; a line Mosquitto cannot decode refuses the start, naming the line. Two refusals of its own: an `argon2id` line (the installed Mosquitto build refuses it as well) and a `$7$` count above the ceiling one CONNECT check may cost. Every credential refusal answers CONNACK 5 (3.1.1) / 0x87 (5), as Mosquitto; a check that cannot start in time answers 3 / 0x89. Without a password file, credentials are ignored and `allow_anonymous` decides. The command line's listener and the pinned-certificate listener do not offer credentials (CONNACK 4 / 0x83, as before) | Deployments that hash with argon2id, or above the iteration ceiling | Rewrite those users with `mosquitto_passwd -H sha512-pbkdf2` |
 | `acl_file` | Blocking directive. Grants are native, per identity (record 0035); `preview/mosquitto-config.py` converts static per-user rules | Deployments with ACL files using patterns (`%u`, `%c`), roles or per-listener rules | Extend the converter, or read the file natively. Patterns need a grant model the broker does not have |
-| Several listeners, `per_listener_settings` | One listener per broker; a second is refused | Deployments that serve plain and TLS, or several networks, from one broker | Several listeners with one policy, or one broker per listener |
+| Several listeners, `per_listener_settings` | Served. A bare `listener PORT` binds every interface, IPv4 and IPv6 (two sockets); a host name binds every address it resolves to at start-up. `allow_anonymous`, `password_file`, `acl_file`, `allow_zero_length_clientid` and `auto_id_prefix` belong to the listener they follow under `per_listener_settings true`. Each TLS listener has its own bound of 64 handshakes. The start-up report prints one `mqttiumd listener ADDRESS: MODE` line per socket, naming "credentials in clear" where passwords cross plain TCP (`tests/listeners_wire.rs`) | — | Done. The pinned-certificate listener stays alone: combined with another listener it is refused |
+| TLS without client certificate, `tls_version` | Served: TLS 1.3, and TLS 1.2 unless `tls_version tlsv1.3`. TLS 1.2 uses ECDHE AEAD suites only and resumes no session; Mosquitto also accepts CBC suites and resumes with tickets. A listener that requires client certificates accepts TLS 1.3 only (records 0035, 0036) | Clients limited to CBC suites | Kept: AEAD only and no resumption are the stronger profile |
+| `user`, start as root | Started as root, the broker clears its supplementary groups, sets the group, then the user, and checks that root cannot be regained, before it opens anything (as Mosquitto 2.0). Without `user` it becomes `mosquitto`; if that account is missing it refuses to start, where Mosquitto falls back to `nobody`. A port under 1024 then needs `CAP_NET_BIND_SERVICE`, and the refusal names it. The `PUID`/`PGID` variables of Mosquitto 2.1 are not read | Packages that run Mosquitto without a `mosquitto` account | Kept: `nobody` is shared with other daemons. `PUID`/`PGID`: open |
 | WebSocket | Not offered | Browser clients | A transport beside TCP and TLS |
 | Plugins, Dynamic Security | Not offered | Deployments that manage identities at run time | An administration surface. None exists |
 | Bridges | Not offered | Deployments that forward between brokers | Out of the profile unless a use is named |
@@ -46,7 +50,7 @@ on another deployment.
 | Topic aliases | Topic Alias Maximum 0; an alias is DISCONNECT 0x94 | Clients that send aliases without reading the CONNACK | Accept inbound aliases. The audit saw Mosquitto announce 10 |
 | Receive Maximum | 8, fixed; the audit saw Mosquitto announce 20 | A 3.1.1 client with many QoS 2 exchanges in flight: up to 41 small exchanges can complete in a single burst. At a saturated packet or byte budget, a connection waiting only for an unread PUBREL closes and its persistent session can resume (record 0060) | Raise the window, make it configurable, or keep it. It sizes the exchange table and bounds a session (record 0061) |
 | Maximum Packet Size | 1,048,584 bytes; the audit saw Mosquitto announce 2,000,000 | Publishers of payloads over 1 MiB | Raise `MAX_PAYLOAD` and what is sized from it |
-| Empty ClientID | Refused (CONNACK 2 in 3.1.1, 0x85 in 5); the Mosquitto command-line clients need `-i` | Clients that let the broker name them | Assign an identifier, as MQTT 5 allows |
+| Empty ClientID | From a configuration file, as Mosquitto: MQTT 5 is assigned `auto_id_prefix` (`auto-`) and 128 random bits, returned in the CONNACK (0x12), never an identifier held by a session or a pending CONNECT; MQTT 3.1.1 is served with Clean Session 1 and refused with return code 2 otherwise. `allow_zero_length_clientid false` refuses it with 0x85 (Mosquitto answers 0x80; 0x85 is the specification's code for a rejected identifier). The command line without a file, and the pinned-certificate listener, refuse it as before | — | Done |
 
 ## Will
 
