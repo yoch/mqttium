@@ -164,6 +164,7 @@ fn route_updates<'a>(
     Ok(CommitFacts::SubscriptionsChanged {
         session,
         route_revision: meta.route_revision,
+        replayed: 0,
     })
 }
 
@@ -531,9 +532,11 @@ pub(super) fn facts_blob(facts: CommitFacts) -> Option<(i64, Vec<u8>)> {
         CommitFacts::SubscriptionsChanged {
             session,
             route_revision,
+            replayed,
         } => {
             bytes.extend_from_slice(&session.to_be_bytes());
             bytes.extend_from_slice(&route_revision.to_be_bytes());
+            bytes.extend_from_slice(&replayed.to_be_bytes());
             4
         }
         CommitFacts::DeliveryClaimed {
@@ -609,10 +612,11 @@ pub(super) fn decode_facts(code: i64, bytes: &[u8]) -> Result<CommitFacts, Corru
             target: SessionId::from_be_slice(&bytes[36..44]).map_err(|_| Corrupt)?,
         });
     }
-    if code == 4 && bytes.len() == 16 {
+    if code == 4 && bytes.len() == 20 {
         return Ok(CommitFacts::SubscriptionsChanged {
             session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
-            route_revision: Revision::new(blob_u64(&bytes[8..])?),
+            route_revision: Revision::new(blob_u64(&bytes[8..16])?),
+            replayed: u32::from_be_bytes(bytes[16..20].try_into().map_err(|_| Corrupt)?),
         });
     }
     if !matches!(code, 5 | 6 | 10 | 11 | 13) || bytes.len() != 78 {
@@ -909,4 +913,28 @@ pub(super) fn work(
     };
     read.commit()?;
     Ok(WorkPage { items, next })
+}
+
+#[cfg(test)]
+mod facts_codec_tests {
+    use super::*;
+
+    /// The facts of a subscription change keep the number of QoS 1/2 copies
+    /// its retained replay queued (the per-session queue bound settles its
+    /// reservation from it) through the stored receipt; the shorter form
+    /// without it is refused.
+    #[test]
+    fn subscription_facts_round_trip_with_the_replayed_count() {
+        for replayed in [0, 1, u32::MAX] {
+            let facts = CommitFacts::SubscriptionsChanged {
+                session: SessionId::new(7),
+                route_revision: Revision::new(9),
+                replayed,
+            };
+            let (code, bytes) = facts_blob(facts).expect("stored");
+            assert_eq!((code, bytes.len()), (4, 20));
+            assert_eq!(decode_facts(code, &bytes), Ok(facts));
+            assert!(decode_facts(code, &bytes[..16]).is_err());
+        }
+    }
 }

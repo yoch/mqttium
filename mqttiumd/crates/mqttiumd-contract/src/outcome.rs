@@ -30,6 +30,10 @@ pub enum CommitFacts {
     SubscriptionsChanged {
         session: SessionId,
         route_revision: Revision,
+        /// The QoS 1/2 copies the retained replay of this change queued for
+        /// `session` (the per-session queue bound counts them); 0 without
+        /// a replay.
+        replayed: u32,
     },
     DeliveryClaimed {
         delivery: DeliveryId,

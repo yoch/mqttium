@@ -375,7 +375,7 @@ pub(super) fn sweep(
                     .map_err(|_| ReadError::AllocationFailed)?;
                 {
                     let mut statement = conn.prepare_cached(
-                        "SELECT o.idx,o.target FROM obligations o \
+                        "SELECT o.idx,o.target,o.qos FROM obligations o \
                          WHERE o.publication=?1 AND NOT EXISTS(SELECT 1 \
                          FROM outbound c WHERE c.publication=o.publication AND c.idx=o.idx) \
                          ORDER BY o.idx LIMIT ?2",
@@ -397,6 +397,8 @@ pub(super) fn sweep(
                                 delivery,
                                 target,
                                 payload_len: 0,
+                                qos: crate::codec::code_qos(row.get(2)?)
+                                    .map_err(|_| Fault::Corrupt)?,
                             })
                             .map_err(|_| ReadError::LimitExceeded)?;
                     }

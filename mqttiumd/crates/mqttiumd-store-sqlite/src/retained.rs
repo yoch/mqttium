@@ -1158,7 +1158,7 @@ pub(super) fn subscribe(
         }
     }
     // Route update and every replay reference are one rollback-able decision.
-    let facts = pubsub::updates(conn, meta, update)?;
+    let mut facts = pubsub::updates(conn, meta, update)?;
     #[cfg(test)]
     REPLAY_PLAN_TOPIC_BYTES.with(|cell| {
         // A plan borrows its topic: plans own no topic bytes.
@@ -1171,6 +1171,13 @@ pub(super) fn subscribe(
             ..Accounts::default()
         },
     )?;
+    let queued = plans
+        .iter()
+        .filter(|plan| plan.pub_qos.min(plan.granted) != Qos::AtMostOnce)
+        .count();
+    if let CommitFacts::SubscriptionsChanged { replayed, .. } = &mut facts {
+        *replayed = u32::try_from(queued).map_err(|_| Abort::Fault)?;
+    }
     for (index, plan) in plans.into_iter().enumerate() {
         let publication = PublicationId::new(
             first.incarnation(),

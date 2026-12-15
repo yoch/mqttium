@@ -167,6 +167,7 @@ fn commit(owner: &mut Owner, revision: u64) -> Vec<(EffectId, Effect)> {
                 CommitFacts::SubscriptionsChanged {
                     session: SessionId::new(1),
                     route_revision: Revision::new(revision),
+                    replayed: 0,
                 },
             )),
         },

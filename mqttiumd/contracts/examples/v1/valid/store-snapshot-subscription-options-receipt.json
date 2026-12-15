@@ -109,7 +109,8 @@
         "facts": {
           "kind": "SubscriptionsChanged",
           "session": "2",
-          "route_revision": "3"
+          "route_revision": "3",
+          "replayed": "0"
         }
       }
     }

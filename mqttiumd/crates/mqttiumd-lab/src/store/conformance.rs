@@ -2796,6 +2796,7 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
         StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
             session: world.b,
             route_revision: before.route_revision.checked_next().unwrap(),
+            replayed: 0,
         }));
     assert_eq!(
         reply.reply(),

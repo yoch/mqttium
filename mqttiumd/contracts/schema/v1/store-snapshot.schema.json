@@ -357,7 +357,8 @@
                             "required": [
                               "kind",
                               "session",
-                              "route_revision"
+                              "route_revision",
+                              "replayed"
                             ],
                             "properties": {
                               "kind": {
@@ -368,6 +369,9 @@
                               },
                               "route_revision": {
                                 "$ref": "primitives.schema.json#/$defs/u64"
+                              },
+                              "replayed": {
+                                "$ref": "primitives.schema.json#/$defs/u32"
                               }
                             }
                           }

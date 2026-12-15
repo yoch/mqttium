@@ -187,6 +187,7 @@ fn control_facts(recipe: &Recipe) -> Option<CommitFacts> {
             .route_revision
             .checked_next()
             .expect("a route revision far from exhaustion"),
+        replayed: 0,
     })
 }
 

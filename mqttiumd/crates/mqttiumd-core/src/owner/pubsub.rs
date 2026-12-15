@@ -3284,12 +3284,14 @@ impl Owner {
                         .ok_or(IMPOSSIBLE)?
                         .checked_next()
                         .map_err(|_| Stop::Exhausted(Exhaustion::IdentityCounter))?;
-                    if facts
-                        != (CommitFacts::SubscriptionsChanged {
-                            session: c.session,
-                            route_revision: revision,
-                        })
-                    {
+                    if !matches!(
+                        facts,
+                        CommitFacts::SubscriptionsChanged {
+                            session,
+                            route_revision,
+                            ..
+                        } if session == c.session && route_revision == revision
+                    ) {
                         return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
                     }
                     self.control_answer(c, c.results, draft)?;

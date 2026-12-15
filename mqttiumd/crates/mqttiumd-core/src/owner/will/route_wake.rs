@@ -225,6 +225,7 @@ fn change(owner: &mut Owner, packet: InboundPacket) {
                 CommitFacts::SubscriptionsChanged {
                     session: SessionId::new(1),
                     route_revision: Revision::new(2),
+                    replayed: 0,
                 },
             )),
         },

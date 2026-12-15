@@ -20,6 +20,7 @@ fn a_full_message_expiry_sweep_is_applied_and_starves_nothing() {
         let removed: Vec<ExpiredDelivery> = (1..=bound as u64)
             .map(|raw| ExpiredDelivery {
                 payload_len: 0,
+                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
                 delivery: DeliveryId {
                     publication: PublicationId::new(
                         StoreIncarnation::new(1),

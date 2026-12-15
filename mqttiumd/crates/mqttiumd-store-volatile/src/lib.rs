@@ -2403,6 +2403,11 @@ impl VolatileStore {
             }
         }
         let _next_rev = self.next_revision()?;
+        // The QoS 1/2 copies the replay queues (the per-session queue bound).
+        let replayed = replay_ids
+            .iter()
+            .filter(|(_, _, qos)| *qos != Qos::AtMostOnce)
+            .count() as u32;
 
         // --- Infallible mutation phase ---
         for (topic_slice, targets) in local_routes {
@@ -2470,6 +2475,7 @@ impl VolatileStore {
         Ok(CommitFacts::SubscriptionsChanged {
             session,
             route_revision: self.route_revision,
+            replayed,
         })
     }
 
@@ -3810,22 +3816,23 @@ impl DurableStore for VolatileStore {
                         retained_topics_to_release.push(topic);
                         result.retained_removed += 1;
                     }
-                    let mut pub_obligations: Vec<(DeliveryId, SessionId)> = self
+                    let mut pub_obligations: Vec<(DeliveryId, SessionId, Qos)> = self
                         .obligations
                         .iter()
                         .filter(|(delivery, _)| {
                             delivery.publication == id && !self.outbound.contains_key(delivery)
                         })
-                        .map(|(delivery, record)| (delivery, record.target))
+                        .map(|(delivery, record)| (delivery, record.target, record.qos))
                         .collect();
-                    pub_obligations.sort_unstable_by_key(|(d, _)| *d);
-                    for (delivery, target) in pub_obligations {
+                    pub_obligations.sort_unstable_by_key(|(d, _, _)| *d);
+                    for (delivery, target, qos) in pub_obligations {
                         result
                             .removed
                             .try_push(ExpiredDelivery {
                                 delivery,
                                 target,
                                 payload_len: 0,
+                                qos,
                             })
                             .map_err(|_| ReadError::LimitExceeded)?;
                         deliveries_to_end.push((delivery, target));

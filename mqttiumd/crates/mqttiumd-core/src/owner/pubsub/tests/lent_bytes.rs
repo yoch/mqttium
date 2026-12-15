@@ -63,6 +63,7 @@ fn subscribed(qos: Qos) -> Owner {
                 CommitFacts::SubscriptionsChanged {
                     session: TARGET,
                     route_revision: Revision::new(1),
+                    replayed: 0,
                 },
             )),
         },
