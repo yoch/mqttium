@@ -129,6 +129,20 @@ impl Broker {
         broker
     }
 
+    /// Writes the configuration again with `body`, as `start` wrote it.
+    fn rewrite(&self, body: &str) {
+        std::fs::write(
+            self.dir.join("mosquitto.conf"),
+            format!(
+                "mqttiumd_storage_mode volatile\nlog_dest file {}\n{}",
+                self.journal_path().display(),
+                body.replace("@PASSWD@", self.passwd().to_str().unwrap())
+                    .replace("@ACL@", self.dir.join("acl").to_str().unwrap())
+            ),
+        )
+        .unwrap();
+    }
+
     fn passwd(&self) -> PathBuf {
         self.dir.join("passwd")
     }
@@ -559,4 +573,35 @@ fn credentials_are_decided_before_the_client_identifier() {
         );
         assert_eq!((code, assigned), (0, version == V5), "v{version}");
     }
+}
+
+/// A session that a client stored under a claimed name while no listener
+/// verified names is not inherited by the user of that name once a reload
+/// adds a password file that verifies it: every session of a named owner
+/// stored before is erased at that SIGHUP (they were all unverified
+/// claims), and the anonymous sessions stay.
+#[test]
+fn a_claimed_session_is_not_inherited_when_names_become_verified() {
+    let claimed = "listener 0 127.0.0.1\nallow_anonymous true\n";
+    let broker = Broker::start(claimed, &USERS, 1);
+    let addr = broker.sockets[0];
+    for (client, user) in [("s1", Some("alice")), ("n1", None)] {
+        let (mut stream, ack) = open(addr, &connect(V311, client, false, user, None));
+        assert_eq!(ack, ACCEPTED);
+        subscribe_qos1(&mut stream, "t/#");
+        stream.write_all(&[0xe0, 0]).unwrap();
+        assert!(closed_within(&mut stream, Duration::from_secs(2)));
+    }
+    broker.rewrite(&format!("{claimed}password_file @PASSWD@\n"));
+    broker.hup_until_reloaded(1);
+    let (_, ack) = open(
+        addr,
+        &connect(V311, "s1", false, Some("alice"), Some("a-pw")),
+    );
+    assert_eq!(
+        ack, ACCEPTED,
+        "the verified user inherited a session stored under a claimed name"
+    );
+    let (_, ack) = open(addr, &connect(V311, "n1", false, None, None));
+    assert_eq!(ack, PRESENT, "an anonymous session was erased");
 }
