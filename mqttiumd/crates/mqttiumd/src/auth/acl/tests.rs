@@ -274,6 +274,19 @@ fn a_user_pattern_never_applies_to_an_anonymous_client() {
     // And a `%u` deny does not refuse an anonymous client.
     let q = policy("pattern read clients/%c/#\npattern deny clients/%c/%u\n");
     assert!(read(&q, None, "c", "clients/c/x"));
+    // Nor does a pattern with `%u` inside a level, where it is literal text
+    // for a named user: Mosquitto skips every pattern that contains `%u`.
+    let r = policy("pattern read d/x-%u-y/#\npattern read e/#\npattern deny e/x-%u-y/#\n");
+    assert!(!read(&r, None, "c", "d/x-%u-y/z"));
+    assert!(!covered(&r, None, "c", "d/x-%u-y/#"));
+    assert!(read(&r, None, "c", "e/x-%u-y/z"), "the deny is skipped too");
+    assert!(covered(&r, None, "c", "e/#"));
+    // A named user gets the literal text, as a grant and as a deny.
+    assert!(read(&r, Some("dave"), "c", "d/x-%u-y/z"));
+    assert!(!read(&r, Some("dave"), "c", "d/x-dave-y/z"));
+    assert!(!read(&r, Some("dave"), "c", "e/x-%u-y/z"));
+    assert!(read(&r, Some("dave"), "c", "e/x-dave-y/z"));
+    assert!(!covered(&r, Some("dave"), "c", "e/#"));
 }
 
 #[test]
@@ -345,6 +358,22 @@ fn a_dollar_first_level_never_matches_a_wildcard() {
     );
     let r = policy("pattern read +/%u\n");
     assert!(!read(&r, Some("u"), "c", "$SYS/u"));
+    // The rule text decides, before substitution: a `%u` or `%c` first level
+    // never matches a topic that starts with `$`, whatever the value, as a
+    // grant or as a deny (Mosquitto's `topic_matches_sub`).
+    let s = policy("pattern readwrite %c/#\npattern readwrite %u/#\n");
+    assert!(!write(&s, None, "$c", "$c/x"));
+    assert!(!read(&s, None, "$c", "$c/x"));
+    assert!(!covered(&s, None, "$c", "$c/#"));
+    assert!(!write(&s, Some("$u"), "c", "$u/x"));
+    assert!(!read(&s, Some("$u"), "c", "$u/x"));
+    assert!(!covered(&s, Some("$u"), "c", "$u/#"));
+    assert!(write(&s, Some("u"), "c", "c/x"));
+    assert!(read(&s, Some("u"), "c", "u/x"));
+    let t = policy("pattern read $c/#\npattern deny %c/#\n");
+    assert!(read(&t, None, "$c", "$c/x"));
+    assert!(covered(&t, None, "$c", "$c/#"));
+    assert!(!read(&t, None, "c", "c/x"));
 }
 
 #[test]
@@ -452,7 +481,7 @@ fn disjoint_matrix() {
 /// Every topic of a small universe that `filter` matches is readable, by brute
 /// force: `covers` must never be true where this is false.
 fn covered_by_brute_force(p: &AclPolicy, user: Option<&str>, client: &str, filter: &str) -> bool {
-    let levels = ["a", "b", "secret", "u", "c", "$SYS", ""];
+    let levels = ["a", "b", "secret", "u", "c", "$SYS", "", "$u", "$c"];
     let mut topics: Vec<String> = Vec::new();
     for x in levels {
         topics.push(x.to_owned());
@@ -482,6 +511,11 @@ fn covers_never_skips_a_check_it_needs() {
         "pattern read %u/#\n",
         "pattern read c/%c/#\npattern read a/#\npattern deny a/b/%c\n",
         "topic read a/#\ntopic deny a/b\npattern read a/b/%c\n",
+        "pattern read %c/#\npattern read %u/#\n",
+        "pattern read #\npattern deny %u/#\npattern deny %c/secret\n",
+        "pattern read $u/#\npattern read $c/#\npattern deny %u/#\npattern deny %c/#\n",
+        "user $u\ntopic read #\ntopic read $u/#\ntopic deny %u/a\n",
+        "pattern read +/#\npattern read a/%u/#\npattern deny +/%c\n",
     ];
     let filters = [
         "#",
@@ -504,15 +538,30 @@ fn covers_never_skips_a_check_it_needs() {
         "u/#",
         "u/a",
         "+/+/+",
+        "$u/#",
+        "$u/a",
+        "$c/#",
+        "$c/+",
+        "$c/secret",
+        "+/secret",
+    ];
+    let identities = [
+        (None, "c"),
+        (Some("u"), "c"),
+        (Some("bob"), "c"),
+        (Some("dave"), "c"),
+        (Some("$u"), "c"),
+        (Some("u"), "$c"),
+        (None, "$c"),
     ];
     for file in files {
         let p = policy(file);
-        for user in [None, Some("u"), Some("bob"), Some("dave")] {
+        for (user, client) in identities {
             for filter in filters {
-                if covered(&p, user, "c", filter) {
+                if covered(&p, user, client, filter) {
                     assert!(
-                        covered_by_brute_force(&p, user, "c", filter),
-                        "{file:?}: {user:?} {filter} marked covered, but a topic is not readable"
+                        covered_by_brute_force(&p, user, client, filter),
+                        "{file:?}: {user:?}/{client} {filter} marked covered, but a topic is not readable"
                     );
                 }
             }
@@ -684,8 +733,10 @@ fn narrowed_between_no_file_and_a_file() {
 
 #[test]
 fn narrowed_raw_comparison_keeps_dollar_users_safe() {
-    // For a user named `$x`, `%u/#` grants `$x/...`; `+/#` does not.
-    assert!(narrowed_between(
+    // `%u/#` never grants a topic that starts with `$`: its text does not
+    // start with `$`. For a user named `$x` it grants nothing, so `+/#` in
+    // its place loses nothing, as for any other user.
+    assert!(!narrowed_between(
         "pattern read %u/#\n",
         "pattern read +/#\n",
         Some("$x")
@@ -695,6 +746,16 @@ fn narrowed_raw_comparison_keeps_dollar_users_safe() {
         "pattern read a/+/#\n",
         Some("u")
     ));
+    // A rule whose text starts with `$` is never kept by a wildcard first
+    // level.
+    assert!(narrowed_between(
+        "pattern read $x/%u/#\n",
+        "pattern read +/%u/#\n",
+        Some("u")
+    ));
+    // A pattern with `%u` inside a level was never an anonymous client's.
+    assert!(!narrowed_between("pattern read d/x-%u-y/#\n", "", None));
+    assert!(narrowed_between("pattern read d/x-%u-y/#\n", "", Some("u")));
 }
 
 #[test]
@@ -711,9 +772,14 @@ fn narrowed_never_misses_a_lost_right() {
         "pattern read a/+/#\npattern deny a/%u\n",
         "user u\ntopic read a/b\npattern deny a/%u\npattern read a/#\n",
         "topic read a/#\nuser u\ntopic read a/u\n",
+        "pattern read %u/#\npattern readwrite %c/#\n",
+        "pattern read +/#\npattern deny %c/#\n",
+        "pattern read $u/#\npattern read $c/+\n",
+        "pattern read #\npattern deny %u/+\n",
+        "pattern read a/x-%u/#\npattern read a/#\npattern deny a/b-%u\n",
         "",
     ];
-    let levels = ["a", "b", "u", "$x"];
+    let levels = ["a", "b", "u", "$x", "$u", "$c", "a/x-%u", "b-%u"];
     let mut topics = Vec::new();
     for x in levels {
         topics.push(x.to_owned());
@@ -727,15 +793,21 @@ fn narrowed_never_misses_a_lost_right() {
     for old in files {
         for new in files {
             let (o, n) = (policy(old), policy(new));
-            for user in [None, Some("u")] {
+            for (user, client) in [
+                (None, "c"),
+                (Some("u"), "c"),
+                (Some("$u"), "c"),
+                (Some("u"), "$c"),
+                (None, "$c"),
+            ] {
                 let lost = topics.iter().any(|t| {
-                    (read(&o, user, "c", t) && !read(&n, user, "c", t))
-                        || (write(&o, user, "c", t) && !write(&n, user, "c", t))
+                    (read(&o, user, client, t) && !read(&n, user, client, t))
+                        || (write(&o, user, client, t) && !write(&n, user, client, t))
                 });
                 if lost {
                     assert!(
                         narrowed(Some(o.rules()), Some(n.rules()), user.map(str::as_bytes)),
-                        "{old:?} -> {new:?} for {user:?}"
+                        "{old:?} -> {new:?} for {user:?}/{client}"
                     );
                 }
             }
