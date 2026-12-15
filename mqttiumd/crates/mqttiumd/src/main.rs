@@ -68,6 +68,10 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
 
     let loaded = if let Some(path) = &config_path {
         let (report, parsed) = config::check_file(path)?;
+        // The start-up report: what starts without being read or honoured.
+        for warning in &report.warnings {
+            eprintln!("mqttiumd: warning: {warning}");
+        }
         let Some(parsed) = parsed else {
             let mut details = Vec::new();
             for r in report
@@ -100,7 +104,12 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         .as_ref()
         .map(|c| c.listen)
         .unwrap_or_else(|| "127.0.0.1:1883".parse().expect("valid default listen"));
-    let mut events = loaded.as_ref().and_then(|c| c.events.clone());
+    let mut events = loaded.as_ref().and_then(config::ParsedConfig::journal_file);
+    let sinks = loaded.as_ref().map(|c| c.sinks.clone()).unwrap_or_default();
+    let settings = loaded
+        .as_ref()
+        .map(|c| c.settings.clone())
+        .unwrap_or_default();
     let mut event_level = loaded.as_ref().map(|c| c.event_level).unwrap_or_else(|| {
         // The instrumented build serves receptions that read every record.
         if cfg!(feature = "test-hooks") {
@@ -345,12 +354,15 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
     } else {
         db.unwrap_or_default()
     };
+    // The journal goes beside the store unless a file is named.
+    let events = events.or_else(|| needs_db.then(|| db.with_extension("events.jsonl")));
     Ok(Config {
         db,
         require_existing_db,
         storage_mode,
         listen,
-        events: events.ok_or_else(|| "--events is required".to_owned())?,
+        events,
+        sinks,
         event_level,
         limits,
         hooks,
@@ -369,6 +381,7 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
             }
         },
         delivery_shards,
+        settings,
     })
 }
 
@@ -450,7 +463,7 @@ fn main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
-                "mqttiumd: {e}\nusage: mqttiumd [-c CONFIG_PATH] (--db PATH | --existing-db PATH) --listen ADDRESS --events NEW_JSONL_PATH [--storage-mode durable|log|volatile] [--snapshot-interval SECS] [--io-threads N (0: single-owner, experimental, plain TCP without delivery shards; default: single-owner for plain TCP without delivery shards, otherwise 2 to 4 reactor threads)] [--delivery-shards N (experimental when N >= 1)] [--max-connections N] [--event-level audit|ops] [--tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH]"
+                "mqttiumd: {e}\nusage: mqttiumd [-c CONFIG_PATH] (--db PATH | --existing-db PATH) --listen ADDRESS [--events NEW_JSONL_PATH (default: beside the store, or standard error)] [--storage-mode durable|log|volatile] [--snapshot-interval SECS] [--io-threads N (0: single-owner, experimental, plain TCP without delivery shards; default: single-owner for plain TCP without delivery shards, otherwise 2 to 4 reactor threads)] [--delivery-shards N (experimental when N >= 1)] [--max-connections N] [--event-level audit|ops] [--tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH]"
             );
             std::process::exit(2);
         }
