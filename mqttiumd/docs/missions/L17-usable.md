@@ -138,8 +138,9 @@ ignored and `allow_anonymous` decides; with one, no User Name is anonymous, a
 User Name without a Password is refused, and a User Name with a Password is
 checked. Every refusal is one answer, MQTT 5 0x87 / MQTT 3.1.1 return code 5,
 whether the user is unknown or the password wrong. A name nobody verified is
-still the principal where no password file applies
-(`gate::claimed_name_is_principal`, the one place of that choice).
+the principal only while no listener verifies names; once one does, a User
+Name sent on a listener without a password file is refused with that same
+answer (`gate::claimed_name_is_principal`, the one place of that choice).
 
 Checks run off the coordinator in `auth::pool`: two workers, a queue as deep
 as they drain inside the CONNECT deadline at the costliest count (one hash

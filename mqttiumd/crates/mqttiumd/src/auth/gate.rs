@@ -4,7 +4,9 @@
 //! Measured on Mosquitto 2.1.4 (the CONNECT fields read as `Credentials`
 //! reads them: an empty User Name is none, an empty Password is none):
 //! - without a password file on the listener, credentials are ignored and
-//!   the client is admitted when anonymous access is allowed there;
+//!   the client is admitted when anonymous access is allowed there (here:
+//!   only while no listener verifies names; once one does, a User Name
+//!   sent there is refused, see `claimed_name_is_principal`);
 //! - with a password file, a CONNECT without a User Name is anonymous (a v5
 //!   Password alone is ignored); a User Name without a Password is refused,
 //!   anonymous access or not; a User Name with a Password is admitted only
@@ -110,12 +112,12 @@ pub enum Decision {
 /// broker of these `scopes`. The one place this choice is made.
 ///
 /// Only when no listener verifies names: the claimed name is then the
-/// principal, as in Mosquitto, and the start-up report says that any
-/// client can claim any name. As soon as one listener verifies names, a
-/// name sent where none is verified is ignored and the client is the
-/// anonymous principal: a verified identity is never matched by an
-/// unverified claim (Mosquitto takes the claim as the user, its session
-/// and its rights included).
+/// principal, as in Mosquitto. As soon as one listener verifies names, a
+/// CONNECT that carries a name where none can be verified is refused as a
+/// credentials refusal (`decide`): an identity is never accepted where it
+/// cannot be verified once the broker verifies identities, and never
+/// silently downgraded to anonymous (Mosquitto takes the claim as the
+/// user, its session and its rights included).
 #[must_use]
 pub fn claimed_name_is_principal(scopes: &[ListenerAuth]) -> bool {
     !scopes.iter().any(ListenerAuth::verifies_names)
@@ -148,7 +150,10 @@ pub fn decide(scope: &ListenerAuth, claimed: bool, credentials: &Credentials) ->
             Decision::Admit(_) => admit(name),
             refused => refused,
         },
-        (None, _, _) | (Some(_), None, _) => anonymous(),
+        // Another listener verifies names: a name sent where none can be
+        // verified is refused, never taken as anonymous.
+        (None, Some(_), _) => Decision::Refuse,
+        (None, None, _) | (Some(_), None, _) => anonymous(),
         (Some(_), Some(_), None) => Decision::Refuse,
         (Some(_), Some(_), Some(_)) => Decision::Check,
     }

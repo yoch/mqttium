@@ -2341,7 +2341,7 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool, listeners: &[ParsedListener]
 /// The start-up report's warnings about the security scopes: a scope where
 /// no password file verifies user names under anonymous access (any client
 /// can claim any name there when no listener verifies names; once one
-/// does, names sent there are treated as anonymous:
+/// does, a CONNECT that carries a name there is refused:
 /// `auth::gate::claimed_name_is_principal`), and a password or access file
 /// any user may read (Mosquitto warns and starts; so does this).
 fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
@@ -2363,7 +2363,7 @@ fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
             && scope.allow_anonymous == Some(true)
         {
             let consequence = if verified_somewhere {
-                "names sent on this listener are not verified and are treated as anonymous"
+                "a CONNECT that carries a user name is refused on this listener: it has no password_file and another listener verifies names (an identity is never accepted where it cannot be verified)"
             } else {
                 "user names are not verified on this listener scope (no password_file): any client can claim any name"
             };
