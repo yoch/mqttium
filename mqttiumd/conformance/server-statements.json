@@ -1160,11 +1160,15 @@
             "file": "mqttiumd/crates/mqttiumd/tests/mtls_wire.rs",
             "test": "a_client_id_not_granted_to_the_certificate_is_refused_then_closed",
             "assertion": "unauthorized-client-id-closed"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+            "test": "credential_matrix_as_mosquitto"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/mtls_wire.rs::a_client_id_not_granted_to_the_certificate_is_refused_then_closed`): on the mTLS listener (demonstration PKI, openssl s_client), the granted ClientID is accepted (control); a ClientID the certificate is not granted gets CONNACK 0x87 (guard) and the TLS stream ends within 1 s; under the mutant only the 3 s CONNECT deadline closes it (`unauthorized-client-id-closed`). Runtime mutant `authorization-refusal-kept-open`. (`runtime.rs:authorization_refusal`). A mutant that skips the check instead stalls the session open until that deadline (no CONNACK): a crash class, not used. The Will topic refusal and the plaintext listener are not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal, mqttiumd/crates/mqttiumd/src/security.rs:allows_client) On the mTLS listener a ClientID or Will topic not granted to the certificate gets CONNACK 0x87 and the connection is closed. The policy is unit-tested, the refusal path is not; the plaintext listener authenticates nobody."
+        "note": "Since Lot 17 a listener of a configuration file checks credentials against its `password_file`: every refusal is CONNACK 0x87 (MQTT 3.1.1 return code 5) followed by the close within 0.5 s (`credentials_wire.rs::credential_matrix_as_mosquitto`, complementary, no claim). Certified on the wire (`crates/mqttiumd/tests/mtls_wire.rs::a_client_id_not_granted_to_the_certificate_is_refused_then_closed`): on the mTLS listener (demonstration PKI, openssl s_client), the granted ClientID is accepted (control); a ClientID the certificate is not granted gets CONNACK 0x87 (guard) and the TLS stream ends within 1 s; under the mutant only the 3 s CONNECT deadline closes it (`unauthorized-client-id-closed`). Runtime mutant `authorization-refusal-kept-open`. (`runtime.rs:authorization_refusal`). A mutant that skips the check instead stalls the session open until that deadline (no CONNACK): a crash class, not used. The Will topic refusal and the plaintext listener are not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal, mqttiumd/crates/mqttiumd/src/security.rs:allows_client) On the mTLS listener a ClientID or Will topic not granted to the certificate gets CONNACK 0x87 and the connection is closed. The policy is unit-tested, the refusal path is not; the plaintext listener authenticates nobody."
       },
       {
         "id": "MQTT-3.1.4-3",
@@ -1188,7 +1192,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_taken_over_connection_gets_disconnect_0x8e`): a second CONNECT with the ClientID of a connected MQTT 5 client: the first connection reads DISCONNECT 0x8E, then a PINGREQ it sends finds the connection closed (`takeover-old-connection-closed`, the MUST of the statement). Runtime mutant `takeover-kept-open` (the 0x8E is sent, the connection left open). Previous note: The previous connection of the ClientID reads DISCONNECT 0x8E and is closed before the new session opens."
+        "note": "Since Lot 17 a session belongs to the user who opened it: a CONNECT of another user presenting the ClientID of a connected client is refused by the authorization check (CONNACK 0x87, MQTT 3.1.1 return code 5, then the close) before any take-over, and the connected client is neither disconnected nor its Will published (`credentials_wire.rs::another_user_cannot_take_over_a_connected_session`); the take-over is the processing of an accepted CONNECT. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_taken_over_connection_gets_disconnect_0x8e`): a second CONNECT with the ClientID of a connected MQTT 5 client: the first connection reads DISCONNECT 0x8E, then a PINGREQ it sends finds the connection closed (`takeover-old-connection-closed`, the MUST of the statement). Runtime mutant `takeover-kept-open` (the 0x8E is sent, the connection left open). Previous note: The previous connection of the ClientID reads DISCONNECT 0x8E and is closed before the new session opens."
       },
       {
         "id": "MQTT-3.1.4-4",
@@ -1529,7 +1533,7 @@
         "applies_to_server": false,
         "status": "not-applicable",
         "evidence": [],
-        "note": "Binds the client only. The CONNACK announces 1,048,584 bytes, the size within which no PUBLISH exceeds the payload limit, and the announcement is a limit: a packet of exactly that size is served and one a byte larger, of any kind, is answered DISCONNECT 0x95 and closed (`a_packet_over_the_announced_maximum_packet_size_is_refused`, and the bench expectation `errors/packet-at-announced-maximum-v5#limit`)."
+        "note": "Binds the client only. Unless `max_packet_size` sets a smaller value (`directives_wire.rs::max_packet_size_is_announced_and_applied_to_every_client`), the CONNACK announces 1,048,584 bytes, the size within which no PUBLISH exceeds the payload limit, and the announcement is a limit: a packet of exactly that size is served and one a byte larger, of any kind, is answered DISCONNECT 0x95 and closed (`a_packet_over_the_announced_maximum_packet_size_is_refused`, and the bench expectation `errors/packet-at-announced-maximum-v5#limit`)."
       },
       {
         "id": "MQTT-3.2.2-16",
@@ -2498,11 +2502,23 @@
           {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "puback_encodes_only_reasons_valid_for_its_packet_role"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/refused_publish_codec.rs",
+            "test": "mqtt5_refusal_carries_not_authorized"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/refused_publish_wire.rs",
+            "test": "mqtt5_publish_on_broker_topics_refused_with_0x87_connection_kept"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
+            "test": "message_size_limit_answers_quota_exceeded_not_routed_not_closed"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_puback_carries_a_puback_reason`): a QoS 1 PUBLISH to a topic without subscribers gets a PUBACK of its identifier whose reason is a PUBACK reason (0x10 here) (`puback-reason-code`). Runtime mutant `puback-reason-not-puback`. Error PUBACK reasons are certified under MQTT-3.4.2-2/3 and the reason witnesses of `codec::reason_witnesses`. Previous note: PUBACK is written with 0x00, 0x10 (accepted without a matching subscription, record 0049), 0x97 or 0x83 only; the type cannot hold another reason."
+        "note": "Since Lot 17 a PUBACK also refuses a PUBLISH its client may not make with 0x87 (`refused_publish_codec.rs::mqtt5_refusal_carries_not_authorized`, on the wire `refused_publish_wire.rs::mqtt5_publish_on_broker_topics_refused_with_0x87_connection_kept`, nothing routed) and one whose payload is above `message_size_limit` with 0x97 (core level, `owner/routing.rs::message_size_limit_answers_quota_exceeded_not_routed_not_closed`), both PUBACK reasons; complementary citations, no claim. Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_puback_carries_a_puback_reason`): a QoS 1 PUBLISH to a topic without subscribers gets a PUBACK of its identifier whose reason is a PUBACK reason (0x10 here) (`puback-reason-code`). Runtime mutant `puback-reason-not-puback`. Error PUBACK reasons are certified under MQTT-3.4.2-2/3 and the reason witnesses of `codec::reason_witnesses`. Previous note: PUBACK is written with 0x00, 0x10 (accepted without a matching subscription, record 0049), 0x97 or 0x83 only; the type cannot hold another reason."
       },
       {
         "id": "MQTT-3.4.2-2",
@@ -2554,11 +2570,19 @@
           {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/refused_publish_codec.rs",
+            "test": "mqtt5_refusal_carries_not_authorized"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
+            "test": "message_size_limit_answers_quota_exceeded_not_routed_not_closed"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified at the writer (`crates/mqttiumd/src/codec.rs::reason_witnesses::every_pubrec_reason_is_a_pubrec_reason_code`, native): the PUBREC the runtime writes for each representable reason is exactly [0x50,2,id] (success), [0x50,3,id,0x97] and [0x50,3,id,0x83] (`pubrec-reasons`), and Packet Identifier not found (0x92, a PUBCOMP code) is refused. Runtime mutant `pubrec-quota-code`: 0x93 for quota. Previous note: The encoder refuses a PUBREC with 0x92; 0x00, 0x97 and 0x83 are the only others it can write. A PUBREC that accepts is always 0x00, also for a publication without a matching subscription (record 0049)."
+        "note": "Not claimed: the reason added in Lot 17, Not authorized, is written [0x50,3,id,0x87] (`refused_publish_codec.rs::mqtt5_refusal_carries_not_authorized`, complementary), outside the certified witness; and a payload above `message_size_limit` is refused with 0x97 at QoS 2 (core level, `owner/routing.rs::message_size_limit_answers_quota_exceeded_not_routed_not_closed`). Certified at the writer (`crates/mqttiumd/src/codec.rs::reason_witnesses::every_pubrec_reason_is_a_pubrec_reason_code`, native): the PUBREC the runtime writes for each reason representable before Lot 17 is exactly [0x50,2,id] (success), [0x50,3,id,0x97] and [0x50,3,id,0x83] (`pubrec-reasons`), and Packet Identifier not found (0x92, a PUBCOMP code) is refused. Runtime mutant `pubrec-quota-code`: 0x93 for quota. Previous note: The encoder refuses a PUBREC with 0x92; 0x00, 0x97 and 0x83 are the only others it can write. A PUBREC that accepts is always 0x00, also for a publication without a matching subscription (record 0049)."
       },
       {
         "id": "MQTT-3.5.2-2",
@@ -5779,7 +5803,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_taken_over_connection_is_closed_without_a_packet`, level 4): a second level-4 CONNECT of the same ClientID is accepted and the first connection, sent a PINGREQ, is then closed without any packet (3.1.1 has no server DISCONNECT) (`legacy-takeover-closed`). Runtime mutant `legacy-takeover-kept-open` (the taken-over connection left open; a PINGREQ it sends is answered). (`runtime.rs:start_takeover`). The mutant shows the 3.1.1 branch; a predecessor left open is not a mutant this runtime can hold (one binding per session). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:start_takeover) A 3.1.1 predecessor is closed without a packet. The take-over tests drive MQTT 5 connections, whose branch writes DISCONNECT 0x8E first; the 3.1.1 branch is not exercised."
+        "note": "Since Lot 17 a session belongs to the user who opened it: a CONNECT of another user presenting the ClientID of a connected client is refused by the authorization check (CONNACK 0x87, MQTT 3.1.1 return code 5, then the close) before any take-over, and the connected client is neither disconnected nor its Will published (`credentials_wire.rs::another_user_cannot_take_over_a_connected_session`); the take-over is the processing of an accepted CONNECT. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_taken_over_connection_is_closed_without_a_packet`, level 4): a second level-4 CONNECT of the same ClientID is accepted and the first connection, sent a PINGREQ, is then closed without any packet (3.1.1 has no server DISCONNECT) (`legacy-takeover-closed`). Runtime mutant `legacy-takeover-kept-open` (the taken-over connection left open; a PINGREQ it sends is answered). (`runtime.rs:start_takeover`). The mutant shows the 3.1.1 branch; a predecessor left open is not a mutant this runtime can hold (one binding per session). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:start_takeover) A 3.1.1 predecessor is closed without a packet. The take-over tests drive MQTT 5 connections, whose branch writes DISCONNECT 0x8E first; the 3.1.1 branch is not exercised."
       },
       {
         "id": "MQTT-3.1.4-3",
@@ -6366,11 +6390,15 @@
             "file": "mqttiumd/crates/mqttiumd/tests/mtls_wire.rs",
             "test": "a_legacy_unauthorized_publish_is_acknowledged_or_closed",
             "assertion": "unauthorized-publish-acked-or-closed"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/refused_publish_wire.rs",
+            "test": "mqtt311_publish_on_broker_topics_answered_plainly_not_routed"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/mtls_wire.rs::a_legacy_unauthorized_publish_is_acknowledged_or_closed`, level 4): on the mTLS listener at level 4, a granted QoS 1 PUBLISH is acknowledged (guard); a QoS 1 PUBLISH to a topic not granted, written with a PINGREQ, is answered by its PUBACK or a close, never by the PINGRESP first (`unauthorized-publish-acked-or-closed`). Runtime mutant `legacy-unauthorized-publish-dropped`. (the refusal branch of `runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal, mqttiumd/crates/mqttiumd/src/security.rs:allows_packet) On the mTLS listener a PUBLISH to a topic not granted closes the 3.1.1 connection without a packet. The policy is unit-tested, the refusal path is not."
+        "note": "Since Lot 17 a level-4 PUBLISH its client may not make (a topic reserved for the broker, or one the access rules deny) is acknowledged as usual, the plain PUBACK, or PUBREC then PUBCOMP, and routed nowhere, as Mosquitto answers it (`refused_publish_wire.rs::mqtt311_publish_on_broker_topics_answered_plainly_not_routed`, complementary, no claim). Certified on the wire (`crates/mqttiumd/tests/mtls_wire.rs::a_legacy_unauthorized_publish_is_acknowledged_or_closed`, level 4): on the mTLS listener at level 4, a granted QoS 1 PUBLISH is acknowledged (guard); a QoS 1 PUBLISH to a topic not granted, written with a PINGREQ, is answered by its PUBACK or a close, never by the PINGRESP first (`unauthorized-publish-acked-or-closed`). Runtime mutant `legacy-unauthorized-publish-dropped`. (the refusal branch of `runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal, mqttiumd/crates/mqttiumd/src/security.rs:allows_packet) On the mTLS listener a PUBLISH to a topic not granted closes the 3.1.1 connection without a packet. The policy is unit-tested, the refusal path is not."
       },
       {
         "id": "MQTT-3.6.1-1",
