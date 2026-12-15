@@ -40,7 +40,7 @@ mkdir -p "$dir"
 declare -A stated=(
   [edge-owner]="another user cannot resume or erase a stored session (conformity to the access rules a password file implies)"
   [edge-size-limit]="over message_size_limit: PUBACK 0x97 here; Mosquitto answers 0x95, not a PUBACK reason code in MQTT 5, which its own client rejects as a protocol error (conformity)"
-  [minimal-persistent-serves]="the store is mosquitto.db.mqttiumd.sqlite here, never mosquitto.db: a Mosquitto database is never opened nor written (the lot's rule)"
+  [minimal-persistent-serves]="the store is mqttiumd.sqlite here, never mosquitto.db: a Mosquitto database is never opened nor written (the lot's rule)"
   [mixed-name-unverified]="a user name sent on a listener without a password file, while another verifies names, is refused (0x87 / 5); Mosquitto admits it as that user: an identity is never accepted where it cannot be verified once the broker verifies identities, and never silently downgraded (higher standard)"
   [home-reload-remove-user]="a removed user's stored sessions are erased; Mosquitto keeps them for a later namesake (higher standard)"
 )
@@ -466,12 +466,12 @@ minimal_persistent_serves() { # persistence true without a location: the store i
   if [ "$broker" = mosquitto ]; then
     [ -f "$dir/cwd/mosquitto.db" ]
   else # a store of its own name; a Mosquitto database is never opened
-    [ -f "$dir/cwd/mosquitto.db.mqttiumd.sqlite" ]
+    [ -f "$dir/cwd/mqttiumd.sqlite" ]
   fi
 }
 
 minimal_persistent_store_private() { # the store's file is the broker user's alone (0600), as Mosquitto's
-  local store="$dir/cwd/mosquitto.db.mqttiumd.sqlite"
+  local store="$dir/cwd/mqttiumd.sqlite"
   [ "$broker" = mosquitto ] && store="$dir/cwd/mosquitto.db"
   stat -c '%a %n' "$store" && [ "$(stat -c %a "$store")" = 600 ]
 }
