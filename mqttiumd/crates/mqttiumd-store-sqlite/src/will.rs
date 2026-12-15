@@ -463,7 +463,8 @@ pub(super) fn publish(
             .as_slice()
             .iter()
             .any(|target| target.effective_qos > intent.spec.qos)
-        || value.live_retain.is_some() != intent.spec.retain
+        || (value.live_retain.is_some() && !intent.spec.retain)
+        || (value.live_retain.is_none() && intent.spec.retain && !value.targets.is_empty())
         || value.topic != intent.spec.topic
         || payload != Some(&intent.spec.payload)
         || value.payload.length.get() != intent.spec.payload.len() as u64
@@ -484,7 +485,8 @@ pub(super) fn publish(
         inbound: None,
         route_revision: value.route_revision,
         qos: intent.spec.qos,
-        retain: intent.spec.retain,
+        // A refused retained Will writes no retained value.
+        retain: value.live_retain.is_some(),
         topic: &value.topic,
         payload: value.payload,
         costs: value.costs,

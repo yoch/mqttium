@@ -92,3 +92,26 @@ fn the_log_replays_owners_will_qos_and_a_purge() {
     assert_eq!(after.obligations, before.obligations);
     assert_eq!(after.accounts, before.accounts);
 }
+
+/// A retained Will refused at fire, replayed from the log: still consumed,
+/// the retained value unchanged.
+#[test]
+fn the_log_replays_a_refused_retained_will() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let mut world = World::with_limits(
+        &|incarnation, limits| {
+            LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
+        },
+        limits(),
+    );
+    ownership_conformance::retained_will_refused_at_fire(&mut world);
+    let before = world.store.snapshot().unwrap();
+    drop(world);
+    let reopened =
+        LogStore::open_or_create(&path, StoreIncarnation::new(999), limits(), None, true).unwrap();
+    let after = reopened.snapshot().unwrap();
+    assert_eq!(after.wills, before.wills);
+    assert_eq!(after.retained, before.retained);
+    assert_eq!(after.accounts, before.accounts);
+}

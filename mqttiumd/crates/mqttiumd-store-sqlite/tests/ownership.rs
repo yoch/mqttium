@@ -141,3 +141,22 @@ fn a_schema_before_the_session_owner_is_refused() {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }
+
+/// A retained Will refused at fire stays consumed after a reopen, and the
+/// retained value of its topic is the one before it.
+#[test]
+fn a_refused_retained_will_stays_consumed_after_a_reopen() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let mut world = World::with_limits(
+        &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).unwrap(),
+        limits(),
+    );
+    ownership_conformance::retained_will_refused_at_fire(&mut world);
+    let before = world.store.snapshot().unwrap();
+    drop(world);
+    let after = reopened(&path).snapshot().unwrap();
+    assert_eq!(after.wills, before.wills);
+    assert_eq!(after.retained, before.retained);
+    assert_eq!(after.accounts, before.accounts);
+}

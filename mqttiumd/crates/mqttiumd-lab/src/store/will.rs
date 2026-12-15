@@ -210,7 +210,8 @@ pub(super) fn publish(
             .as_slice()
             .iter()
             .any(|target| target.effective_qos > intent.spec.qos)
-        || value.live_retain.is_some() != intent.spec.retain
+        || (value.live_retain.is_some() && !intent.spec.retain)
+        || (value.live_retain.is_none() && intent.spec.retain && !value.targets.is_empty())
         || value.topic != intent.spec.topic
         || payload != Some(&intent.spec.payload)
         || value.payload.length.get() != intent.spec.payload.len() as u64
@@ -221,7 +222,8 @@ pub(super) fn publish(
     let source_client = intent.client_id.clone();
     let source_owner = intent.owner.clone();
     let qos = intent.spec.qos;
-    let retain = intent.spec.retain;
+    // A refused retained Will writes no retained value.
+    let retain = value.live_retain.is_some();
     state.stage_publication(
         Admission {
             expiry: None,

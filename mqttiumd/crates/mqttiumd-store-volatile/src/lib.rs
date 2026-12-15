@@ -2180,7 +2180,8 @@ impl VolatileStore {
                 .as_slice()
                 .iter()
                 .any(|target| target.effective_qos > intent.spec.qos)
-            || value.live_retain.is_some() != intent.spec.retain
+            || (value.live_retain.is_some() && !intent.spec.retain)
+            || (value.live_retain.is_none() && intent.spec.retain && !value.targets.is_empty())
             || value.topic != intent.spec.topic
             || payload.as_ref() != Some(&intent.spec.payload)
             || value.payload.length.get() != intent.spec.payload.len() as u64
@@ -2191,7 +2192,8 @@ impl VolatileStore {
         let source_client = intent.client_id.clone();
         let source_owner = intent.owner.clone();
         let qos = intent.spec.qos;
-        let retain = intent.spec.retain;
+        // A refused retained Will writes no retained value.
+        let retain = value.live_retain.is_some();
         self.exec_publication(
             Admission {
                 expiry: None,
