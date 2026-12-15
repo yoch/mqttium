@@ -1144,8 +1144,9 @@ fn reconcile_completes_while_a_client_does_not_read() {
 }
 
 /// The same client also writes on its socket while it does not read: a
-/// PINGREQ owes it a PINGRESP its full output refuses, and those frames
-/// stay in the owner's outbox. The event must still end.
+/// PINGREQ owes it a PINGRESP its full output refuses, and that frame
+/// stays in the owner's outbox (one: nothing more of it is read while it
+/// waits). The event must still end.
 #[test]
 fn reconcile_completes_while_a_client_that_does_not_read_keeps_writing() {
     reconcile_with_a_client_that_does_not_read(64);
@@ -1673,7 +1674,8 @@ fn logged_in(
 /// PINGREQs than the owner's effect box has slots, on its socket, while
 /// the event must revoke a removed user's detached session and a Will
 /// waits on the event's gate: the event completes, the session is ended,
-/// the Will is published after it, and the client is not closed.
+/// the Will is published after it, and the client is owed at most one
+/// PINGRESP and is not closed.
 #[test]
 fn reconcile_completes_under_pingreq_flood_beyond_effect_box() {
     with_runtime(4096, |runtime, directory| {
@@ -1712,6 +1714,7 @@ fn reconcile_completes_under_pingreq_flood_beyond_effect_box() {
             pump(runtime);
             thread::sleep(Duration::from_millis(1));
         }
+        assert_eq!(owed_pingresps(runtime, slow), 1, "PINGRESPs owed to carol");
         // SIGHUP: alice is removed; then dave's transport fails.
         let kept: Vec<&str> = all[1..].to_vec();
         write_config_of(directory, &kept, None);
@@ -1736,6 +1739,7 @@ fn reconcile_completes_under_pingreq_flood_beyond_effect_box() {
         let (first, body) = served_frame(runtime, &mut bob);
         assert_eq!(first & 0xf0, 0x30, "the Will was not published");
         assert!(body.ends_with(b"gone"), "{body:?}");
+        assert!(owed_pingresps(runtime, slow) <= 1);
         assert!(
             runtime
                 .peers
