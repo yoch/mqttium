@@ -149,6 +149,7 @@ impl Endpoint {
 /// host names resolved.
 fn prepare_listeners(
     listeners: &[crate::config::ParsedListener],
+    client_chain: security::ClientChain,
 ) -> Result<(Vec<Endpoint>, Option<Security>), Failure> {
     use crate::config::{BindTo, ListenerTransport, TlsFloor};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
@@ -205,7 +206,7 @@ fn prepare_listeners(
                 (SecurityMode::Open, Some(config), min)
             }
             ListenerTransport::Pinned(files) => {
-                let loaded = Security::load(files).map_err(Failure::plain)?;
+                let loaded = Security::load_with(files, client_chain).map_err(Failure::plain)?;
                 let config = loaded.tls.clone();
                 pinned = Some(loaded);
                 (
@@ -422,7 +423,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
         return Err(failure);
     }
-    let (endpoints, security) = match prepare_listeners(&config.listeners) {
+    let (endpoints, security) = match prepare_listeners(&config.listeners, config.settings.client_chain) {
         Ok(prepared) => prepared,
         Err(failure) => {
             let _ = events.emit("startup_or_runtime_refused", failure.fields());
@@ -2071,12 +2072,12 @@ pub(super) fn run_inner_with(
                             "version": "TLS1.3",
                             "client_certificate": "required",
                             "policy_fingerprint": hex_domain(security.policy.storage().fingerprint),
-                            "max_handshakes": security::MAX_UNAUTHENTICATED,
-                            "handshake_ms": security::HANDSHAKE_TIMEOUT.as_millis() as u64,
+                            "max_handshakes": limits.settings.tls_max_handshakes,
+                            "handshake_ms": limits.settings.bounds.tls_handshake.as_millis() as u64,
                             "handshake_bytes": security::HANDSHAKE_BYTES,
-                            "certificate_bytes": security::CERT_BYTES,
+                            "certificate_bytes": limits.settings.client_chain.certificate_bytes,
                             "chain_bytes": security::CHAIN_BYTES,
-                            "chain_certificates": security::CHAIN_CERTS,
+                            "chain_certificates": limits.settings.client_chain.certificates,
                             "tls_buffer_bytes": security::TLS_BUFFER_BYTES,
                             "resumption": false,
                             "early_data": false,

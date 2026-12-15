@@ -10295,6 +10295,7 @@ fn tls_test_peer(
         security.tls,
         Some(security.policy),
         rustls::ProtocolVersion::TLSv1_3,
+        crate::security::HANDSHAKE_TIMEOUT,
         crate::net::PARTIAL_PACKET_TIMEOUT,
         runtime.clock.clone(),
         runtime.wake.clone(),
