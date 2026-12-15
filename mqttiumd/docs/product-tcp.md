@@ -698,8 +698,8 @@ removes the cumulative receipt ceiling described below. Outgoing QoS 1 numbers
 are recycled after known durable Finish application; session capacity, active
 claims, checked causal identities and storage budgets remain finite.
 
-SIGINT, SIGTERM and SIGHUP close sockets and drain accepted writer work before releasing
-the writer. Accepted commands are not called certainly rejected. Shutdown has
+SIGINT and SIGTERM close sockets and drain accepted writer work before releasing
+the writer; SIGHUP reloads the configuration (see the migration guide). Accepted commands are not called certainly rejected. Shutdown has
 a finite deadline; a stuck storage operation reports incomplete shutdown with
 unknown outcome. SIGKILL has no graceful drain and depends on SQLite recovery.
 Normal shutdown gives zero-policy session ends two seconds to complete while

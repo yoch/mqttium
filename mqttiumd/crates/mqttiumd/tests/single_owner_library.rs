@@ -31,6 +31,7 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
         settings: mqttiumd::settings::Settings::default(),
         auth: Vec::new(),
         access: None,
+        reload: None,
     }
 }
 

@@ -176,6 +176,16 @@ pub struct Waiting {
 /// `BUSY` at once.
 pub struct Busy(pub Box<Connect>);
 
+/// What a check sent again after a reload became.
+pub enum Retried {
+    /// Queued under the current table (or nothing waited).
+    Queued,
+    /// Decided without a hash under the current settings.
+    Decided(Box<Connect>, Decision),
+    /// It cannot be queued: answered busy.
+    Busy(Box<Connect>),
+}
+
 /// Every hashing worker has gone: the broker cannot check a password.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkersGone;
@@ -386,27 +396,29 @@ impl AuthState {
         Ok(settled)
     }
 
-    /// Checks `connection`'s CONNECT again under the current table, once.
-    ///
-    /// # Errors
-    /// `Busy` when it cannot be queued.
-    pub fn retry(
-        &mut self,
-        connection: ConnectionGeneration,
-        wake: &crate::wake::Wake,
-    ) -> Result<(), Busy> {
+    /// Checks `connection`'s CONNECT again under the current settings,
+    /// once: a reload may have replaced its listener's table, or removed
+    /// it, in which case the CONNECT is decided without a hash.
+    pub fn retry(&mut self, connection: ConnectionGeneration, wake: &crate::wake::Wake) -> Retried {
         let Some(mut waiting) = self.waiting.remove(&connection) else {
-            return Ok(());
+            return Retried::Queued;
         };
+        let decision = self.decide(waiting.listener, &waiting.connect.credentials);
+        if decision != Decision::Check {
+            if let Some(source) = waiting.source {
+                self.sources.release(source);
+            }
+            return Retried::Decided(Box::new(waiting.connect), decision);
+        }
         waiting.resubmitted = true;
         if self.enqueue(connection, &waiting, wake).is_ok() {
             self.waiting.insert(connection, waiting);
-            return Ok(());
+            return Retried::Queued;
         }
         if let Some(source) = waiting.source {
             self.sources.release(source);
         }
-        Err(Busy(Box::new(waiting.connect)))
+        Retried::Busy(Box::new(waiting.connect))
     }
 
     /// Keeps a finished check's decision for `connect_authorize`.

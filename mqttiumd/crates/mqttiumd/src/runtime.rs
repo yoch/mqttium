@@ -593,6 +593,9 @@ pub struct Config {
     /// The access policy of the `acl_file` (record 0081); `None`: every
     /// client may read and write everything.
     pub access: Option<mqttiumd_contract::access::SharedAccess>,
+    /// The configuration file SIGHUP reads again, as it was read at start;
+    /// none for a broker started from its command line.
+    pub reload: Option<reload::Source>,
 }
 /// The shortest time between two `session_queue_dropped` records of one
 /// session.
@@ -1393,7 +1396,6 @@ impl PeerTable {
             .filter_map(|slot| slot.as_ref().map(|(_, p)| p))
     }
 
-    #[cfg(test)]
     #[inline]
     fn iter(&self) -> impl Iterator<Item = (&ConnectionGeneration, &Peer)> + '_ {
         self.entries
@@ -1542,6 +1544,8 @@ struct Runtime<'a> {
     /// The listeners' authentication settings, the password checks in
     /// flight and their pool.
     auth: crate::auth::gate::AuthState,
+    /// The reload of the configuration asked for by SIGHUP.
+    reload: reload::Reload,
     message_expiry_request: Option<(MessageTime, Option<PublicationId>)>,
     message_expiry_retry: bool,
     message_expiry_retry_attempts: u8,
@@ -2361,8 +2365,12 @@ impl Runtime<'_> {
             self.drain_shard_notices()?;
         }
         self.drain_auth_results()?;
+        self.reload_if_asked()?;
         if !self.owner.outbox_is_empty() {
             self.dispatch()?;
+        }
+        if self.reload.event.is_some() {
+            self.reload_progress(now)?;
         }
         self.connections_at(now)?;
         self.discover_work_at(now);
@@ -10062,9 +10070,10 @@ impl Runtime<'_> {
                         // Product CONNECTs exclusively use the receipted owner path.
                         return Err(Failure::plain("unexpected_admin_session_result"));
                     }
-                    Response::PolicyReconcileDone { .. } => {
-                        // No reconcile event is sent yet.
-                        return Err(Failure::plain("unexpected_policy_reconcile_result"));
+                    Response::PolicyReconcileDone {
+                        generation, result, ..
+                    } => {
+                        self.reconcile_page_done(generation, result)?;
                     }
                     Response::Recovery(_) | Response::QueuedCounts(_) | Response::Stopped => {
                         return Err(Failure::plain("unexpected_writer_result"));
@@ -10487,11 +10496,22 @@ impl Runtime<'_> {
             self.progress = self.progress.wrapping_add(1);
             match verdict {
                 crate::auth::gate::Settled::Retry(generation) => {
-                    if let Err(crate::auth::gate::Busy(connect)) =
-                        self.auth.retry(generation, &self.wake)
-                    {
-                        self.end_authenticating(generation);
-                        self.connect_busy(generation, &connect)?;
+                    match self.auth.retry(generation, &self.wake) {
+                        crate::auth::gate::Retried::Queued => {}
+                        crate::auth::gate::Retried::Busy(connect) => {
+                            self.end_authenticating(generation);
+                            self.connect_busy(generation, &connect)?;
+                        }
+                        // The reload removed the listener's file: decided
+                        // as any CONNECT under the new settings.
+                        crate::auth::gate::Retried::Decided(connect, decision) => {
+                            if !self.end_authenticating(generation) {
+                                continue;
+                            }
+                            self.auth.decided(generation, decision);
+                            self.connect(generation, *connect)?;
+                            self.auth.take_decided(generation);
+                        }
                     }
                 }
                 crate::auth::gate::Settled::Decided(generation, connect, decision) => {
@@ -10685,6 +10705,21 @@ impl Runtime<'_> {
         {
             return Ok(());
         }
+        // A CONNECT of a principal a policy reload under way touches waits
+        // for its end (`reload::Reload`).
+        match self.reload_hold(generation, connect) {
+            Some(connect) => self.connect_admitted(generation, connect),
+            None => Ok(()),
+        }
+    }
+
+    /// The rest of a CONNECT once its hooks admitted it: its session is
+    /// opened.
+    fn connect_admitted(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: codec::Connect,
+    ) -> Result<(), Failure> {
         crate::events::lifecycle::connect_validated(&self.events, generation, &connect)
             .map_err(event_failure)?;
         let now_ns = self.elapsed_ns(crate::mono::now());
@@ -12843,6 +12878,11 @@ impl Runtime<'_> {
                     .get(&generation)
                     .is_some_and(|p| p.io.holds_unread_bytes())
         });
+        // A CONNECT held for a policy reload is answered busy at its
+        // deadline, not closed silently.
+        if expired == Some("connect_deadline") && self.reload_holds(generation) {
+            return self.reload_busy(generation);
+        }
         if let Some(code) = expired {
             self.close_decided(generation, code)?;
         }
@@ -14109,6 +14149,7 @@ mod lane;
 #[allow(dead_code)]
 mod lifecycle_queue;
 mod peer_deadlines;
+pub mod reload;
 mod scalar_deadlines;
 mod session_deadlines;
 mod session_requests;

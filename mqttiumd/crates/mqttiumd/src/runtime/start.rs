@@ -94,14 +94,15 @@ fn prepare_process(config: &Config) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Installs the handlers of the signals the broker answers: today SIGINT
-/// and SIGTERM stop the run.
+/// Routes the signals the broker answers to this run: SIGINT and SIGTERM
+/// stop it, SIGHUP reloads its configuration. Called before the run starts
+/// any thread, which inherit the blocked mask (`crate::signals`).
 fn install_signals(
     cancel: &Arc<AtomicBool>,
     stop: &crate::wake::StopWaiter,
+    reload: &crate::signals::ReloadRequest,
 ) -> Result<(), Failure> {
-    let (signal, waiter) = (cancel.clone(), stop.clone());
-    ctrlc::set_handler(move || waiter.stop(&signal)).map_err(|_| Failure::plain("signal_handler"))
+    crate::signals::install(cancel, stop, reload).map_err(Failure::plain)
 }
 
 /// Binds the listeners of the configuration: one today.
@@ -111,14 +112,34 @@ fn bind_listeners(listen: &SocketAddr) -> Result<TcpListener, Failure> {
 
 /// The start-up pass of the access policy over the recovered store, after
 /// recovery and receipt registration and before any delivery or listener
-/// starts. Today there is no access policy to reconcile.
-#[allow(clippy::unnecessary_wraps)]
+/// starts (`Runtime::reload_startup_begin`): bounded by the start-up
+/// deadline, it fails closed.
 fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Result<(), Failure> {
-    let _ = (runtime, cancel);
+    runtime.reload_startup_begin()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runtime.reload.event.is_some() {
+        if Instant::now() >= deadline {
+            return Err(Failure::plain("startup_reconcile_deadline"));
+        }
+        registration_pass(runtime, cancel)?;
+        runtime.reload_progress(Instant::now())?;
+        if runtime.reload.event.is_some() {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     Ok(())
 }
 
 pub fn run(config: Config) -> Result<(), Failure> {
+    // Before any thread of the run exists: they inherit the signal mask.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = crate::wake::StopWaiter::default();
+    let reload = super::reload::Reload {
+        source: config.reload.clone(),
+        retain_source_ignored: !config.settings.check_retain_source,
+        ..Default::default()
+    };
+    install_signals(&cancel, &stop, &reload.request)?;
     prepare_process(&config)?;
     let disk_db_active = matches!(
         config.storage_mode,
@@ -176,9 +197,6 @@ pub fn run(config: Config) -> Result<(), Failure> {
             return Err(failure);
         }
     };
-    let cancel = Arc::new(AtomicBool::new(false));
-    let stop = crate::wake::StopWaiter::default();
-    install_signals(&cancel, &stop)?;
     events
         .emit(
             "starting",
@@ -202,9 +220,10 @@ pub fn run(config: Config) -> Result<(), Failure> {
     ) && delivery_shards == 0;
     // The writer's store serves its retained replay under the policy, with
     // `check_retain_source` (record 0081).
-    let store_access = config.access.clone().map(|access| {
-        crate::auth::acl::writer_policy(access, config.settings.check_retain_source)
-    });
+    let store_access = config
+        .access
+        .clone()
+        .map(|access| crate::auth::acl::writer_policy(access, config.settings.check_retain_source));
     if use_direct {
         let (mut direct, boot) = DirectWriter::open(
             config.db,
@@ -231,6 +250,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             &stop,
             config.auth.clone(),
             config.access.clone(),
+            reload,
         );
         if let Err(failure) = &result {
             let _ = events.emit("startup_or_runtime_refused", failure.fields());
@@ -275,6 +295,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         &stop,
         config.auth,
         config.access.clone(),
+        reload,
     );
     finish_threaded(&mut writer, &events, &cancel, result)
 }
@@ -1385,6 +1406,7 @@ pub(super) fn run_inner(
         &crate::wake::StopWaiter::default(),
         Vec::new(),
         None,
+        super::reload::Reload::default(),
     )
 }
 
@@ -1405,6 +1427,7 @@ pub(super) fn run_inner_with(
     stop: &crate::wake::StopWaiter,
     auth: Vec<crate::auth::gate::ListenerAuth>,
     access: Option<mqttiumd_contract::access::SharedAccess>,
+    reload: super::reload::Reload,
 ) -> Result<(), Failure> {
     let _ = &hooks;
     // The single-owner prototype serves plain TCP without delivery shards
@@ -1431,6 +1454,7 @@ pub(super) fn run_inner_with(
         _ => return Err(Failure::plain("startup_protocol")),
     };
     stop.install(&wake);
+    reload.request.install(&wake);
     let collect_closed = boot.collect_closed;
     let sqlite = boot.sqlite.clone();
     let storage_mode = boot.storage_mode;
@@ -1456,6 +1480,7 @@ pub(super) fn run_inner_with(
     if let Some(access) = access {
         runtime.swap_access(access);
     }
+    runtime.reload = reload;
     let (epoch, incarnation) = (runtime.epoch, runtime.incarnation);
     let result = (|| {
         let mut recovery = Recovery::default();
@@ -2015,6 +2040,7 @@ pub(super) fn runtime_on_boot<'a>(
             vec![crate::auth::gate::ListenerAuth::native()],
             super::CONNECT_DEADLINE,
         ),
+        reload: super::reload::Reload::default(),
         message_expiry_request: None,
         message_expiry_retry: false,
         message_expiry_retry_attempts: 0,

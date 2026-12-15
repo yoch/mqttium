@@ -1,0 +1,850 @@
+//! The reload of the configuration (SIGHUP): what a newly read file
+//! changes, decided as pure functions of the configuration in force, the
+//! new one, and who is connected or owns a session.
+//!
+//! As Mosquitto, a reload applies what can be reloaded and leaves the rest
+//! as it was, naming each such directive (`restart_required`). Here the
+//! reloadable directives are the access ones: `allow_anonymous`,
+//! `password_file` and `acl_file`. Who a reload affects:
+//! - removed: a principal no listener of the new file admits (no line in
+//!   the new password file; anonymous access turned off everywhere; a user
+//!   name once its listener's file is dropped with anonymous access off).
+//!   Its connections close without their Will, its sessions are erased;
+//! - a connection whose own listener no longer admits its principal (for
+//!   one, anonymous access turned off on that listener only) closes
+//!   without its Will; its session is kept;
+//! - a connection whose user's password-file line changed (a new password,
+//!   or the same one written again with a new salt: a verified password is
+//!   not kept in memory) closes without its Will; its session is kept;
+//! - narrowed: a principal that may have lost a right under the new access
+//!   rules (`auth::acl::narrowed`) stays connected; its queued deliveries
+//!   it may no longer read are purged.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::TrySendError;
+use std::time::{Duration, Instant};
+
+use mqttiumd_contract::access::SharedAccess;
+use mqttiumd_contract::capacity::BoundedVec;
+use mqttiumd_contract::effects::Input;
+use mqttiumd_contract::ids::{ConnectionGeneration, DeliveryId};
+use mqttiumd_contract::message_expiry::ExpiredDelivery;
+use mqttiumd_contract::packet::SharedBytes;
+use mqttiumd_contract::session::SessionGuard;
+use mqttiumd_store_api::{PolicyPurgePage, PurgeScope, ReadError, ReadPhase};
+use serde_json::json;
+
+use super::{Failure, Request, Runtime, event_failure};
+use crate::auth::acl::{AclPolicy, AclRules};
+use crate::auth::gate::{ListenerAuth, ScopedPolicy};
+use crate::config::ParsedConfig;
+use crate::signals::ReloadRequest;
+
+/// The coordinator's side of reloads: where a SIGHUP is read, the file it
+/// reads again, the generation of the configuration in force, and the
+/// event under way, if one is.
+#[derive(Default)]
+pub(super) struct Reload {
+    pub(super) request: ReloadRequest,
+    pub(super) source: Option<Source>,
+    /// Incremented by each reload that parsed.
+    pub(super) generation: u64,
+    pub(super) event: Option<Box<Event>>,
+    /// The access rules in force, as read with the configuration in force
+    /// (the basis of the next reload's `narrowed`).
+    pub(super) rules: Option<Arc<AclPolicy>>,
+    /// `check_retain_source false` in force.
+    pub(super) retain_source_ignored: bool,
+    /// A SIGHUP arrived during the event: the file is read again at its
+    /// end (any number of them coalesce into one).
+    pub(super) pending: bool,
+}
+
+/// A reload under way, from its parse to the end of its work; or the
+/// total pass of start-up, which has no file to install (`parsed` none)
+/// and checks every stored session's queue (`PurgeScope::All`).
+pub(super) struct Event {
+    generation: u64,
+    /// The total pass of start-up: every stored session's queue is
+    /// checked (`PurgeScope::All`), and its record is `policy_startup_pass`.
+    startup: bool,
+    parsed: Option<ParsedConfig>,
+    policy: SharedAccess,
+    /// The writer's copy of `policy`.
+    store_policy: SharedAccess,
+    rules: Option<Arc<AclPolicy>>,
+    removed: BTreeSet<Principal>,
+    narrowed: BTreeSet<Principal>,
+    /// The reconcile request has been sent and the policy swapped.
+    swapped: bool,
+    /// A page of the request waits for its answer.
+    page_out: bool,
+    cursor: Option<DeliveryId>,
+    purge_done: bool,
+    /// A page deferred by the store is sent again from here.
+    retry_at: Option<Instant>,
+    /// Purged deliveries not yet handed to the core as expired.
+    expired: VecDeque<BoundedVec<ExpiredDelivery>>,
+    /// CONNECTs of touched principals, held until the end.
+    held: Vec<(ConnectionGeneration, crate::codec::Connect)>,
+    /// Sessions of removed principals when the event began.
+    revoking_at_start: usize,
+    closed_connections: usize,
+    purged_obligations: u64,
+}
+
+impl Event {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        generation: u64,
+        parsed: Option<ParsedConfig>,
+        startup: bool,
+        (policy, store_policy): (SharedAccess, SharedAccess),
+        rules: Option<Arc<AclPolicy>>,
+        removed: BTreeSet<Principal>,
+        narrowed: BTreeSet<Principal>,
+        revoking_at_start: usize,
+        closed_connections: usize,
+    ) -> Self {
+        Self {
+            generation,
+            startup,
+            parsed,
+            policy,
+            store_policy,
+            rules,
+            removed,
+            narrowed,
+            swapped: false,
+            page_out: false,
+            cursor: None,
+            purge_done: false,
+            retry_at: None,
+            expired: VecDeque::new(),
+            held: Vec::new(),
+            revoking_at_start,
+            closed_connections,
+            purged_obligations: 0,
+        }
+    }
+
+    /// Whether `principal`'s CONNECT waits for the end of the event.
+    fn touches(&self, principal: Option<&[u8]>) -> bool {
+        let key: Principal = principal.map(Box::from);
+        self.removed.contains(&key) || self.narrowed.contains(&key)
+    }
+}
+
+/// The pause before a page the store deferred is sent again.
+const PAGE_RETRY: Duration = Duration::from_millis(50);
+
+impl Runtime<'_> {
+    /// Reads a SIGHUP raised since the last turn: the configuration file is
+    /// read again. A file that cannot be read or parsed changes nothing and
+    /// is journalled (`policy_reload_failed`); a changed directive that
+    /// cannot be reloaded is left as it was and named (`restart_required`).
+    /// A broker started from its command line has no file to read again.
+    /// During an event, a SIGHUP is kept for its end.
+    pub(super) fn reload_if_asked(&mut self) -> Result<(), Failure> {
+        if !self.reload.request.take() {
+            return Ok(());
+        }
+        if self.reload.event.is_some() {
+            self.reload.pending = true;
+            return Ok(());
+        }
+        let Some(source) = self.reload.source.as_ref() else {
+            return Ok(());
+        };
+        let generation = self.reload.generation.wrapping_add(1);
+        let parsed = match crate::config::check_file(&source.path) {
+            Ok((_, Some(parsed))) => parsed,
+            Ok((report, None)) => {
+                return self.reload_failed(
+                    generation,
+                    report.errors.len().max(1),
+                    report.errors.first(),
+                );
+            }
+            Err(error) => return self.reload_failed(generation, 1, Some(&error)),
+        };
+        let restart = restart_required(&source.loaded, &parsed);
+        if !restart.is_empty() {
+            self.events
+                .emit(
+                    "restart_required",
+                    json!({"details": {"generation": generation, "directives": restart}}),
+                )
+                .map_err(event_failure)?;
+        }
+        self.reload_begin(generation, parsed)
+    }
+
+    /// The reload of `generation` read no usable file: the configuration in
+    /// force stays whole.
+    fn reload_failed(
+        &mut self,
+        generation: u64,
+        errors: usize,
+        first: Option<&String>,
+    ) -> Result<(), Failure> {
+        self.events
+            .emit(
+                "policy_reload_failed",
+                json!({"details": {
+                    "generation": generation,
+                    "errors": errors,
+                    "first": first,
+                    "effect": "the configuration in force is kept",
+                }}),
+            )
+            .map_err(event_failure)
+    }
+
+    /// The start of the event of a parsed file: who it affects is decided,
+    /// the new password tables installed, the connections it ends closed
+    /// without their Will, the planning of Wills held.
+    fn reload_begin(&mut self, generation: u64, parsed: ParsedConfig) -> Result<(), Failure> {
+        let rules = match rules_of(&parsed) {
+            Ok(rules) => rules,
+            Err(error) => return self.reload_failed(generation, 1, Some(&error)),
+        };
+        let source = self.reload.source.as_ref().expect("a source");
+        let live: Vec<Live> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| {
+                peer.version.is_some()
+                    && !peer.cold.as_deref().is_some_and(|c| c.authenticating)
+                    && peer.retire_code().is_none()
+            })
+            .map(|(generation, peer)| {
+                (
+                    *generation,
+                    peer.listener.index(),
+                    peer.auth.principal().map(Box::from),
+                )
+            })
+            .collect();
+        let owners: Vec<Option<Box<[u8]>>> = self
+            .owner
+            .session_owners()
+            .map(|(_, owner, _)| owner.map(|o| Box::from(o.as_slice())))
+            .collect();
+        let affected = affected(
+            (
+                &source.loaded.auth,
+                self.reload.rules.as_deref().map(AclPolicy::rules),
+            ),
+            (&parsed.auth, rules.as_deref().map(AclPolicy::rules)),
+            live.iter().map(|(g, l, p)| (*g, *l, p.as_deref())),
+            owners.iter().map(Option::as_deref),
+        );
+        let (policy, store_policy) = snapshots(
+            shared(rules.as_ref()),
+            parsed.auth.clone(),
+            !self.reload.retain_source_ignored,
+        );
+        let revoking_at_start = self.revoked_sessions(&affected.removed).len();
+        self.events
+            .emit(
+                "policy_reload_started",
+                json!({"details": {
+                    "generation": generation,
+                    "removed": affected.removed.len(),
+                    "narrowed": affected.narrowed.len(),
+                    "closed_connections": affected.closed.len(),
+                    "revoked_sessions": revoking_at_start,
+                }}),
+            )
+            .map_err(event_failure)?;
+        self.auth.install(parsed.auth.clone());
+        let observed_at = self.session_now()?;
+        for generation in &affected.closed {
+            // Closed without its Will: the Will of a client a reload
+            // removed or no longer admits is not published.
+            self.latch_close_facts(
+                *generation,
+                "policy_reload",
+                Some((None, Some(false), observed_at)),
+            )?;
+            self.close(*generation, "policy_reload")?;
+        }
+        self.owner.set_will_gated(true);
+        self.reload.event = Some(Box::new(Event::new(
+            generation,
+            Some(parsed),
+            false,
+            (policy, store_policy),
+            rules,
+            affected.removed,
+            affected.narrowed,
+            revoking_at_start,
+            affected.closed.len(),
+        )));
+        Ok(())
+    }
+
+    /// The total pass of start-up, after recovery and before any delivery
+    /// or listener starts: no old policy exists, so every stored session is
+    /// judged against the configuration in force. The sessions of owners no
+    /// listener admits are ended; every queued, unstarted delivery whose
+    /// target may not read it is purged. Driven to its end by the caller
+    /// (`reload_progress`); running it again finds nothing.
+    pub(super) fn reload_startup_begin(&mut self) -> Result<(), Failure> {
+        // The rules of the file in force, read once here so that the next
+        // reload compares with exactly them; a run without a file keeps the
+        // rules it was given. The scopes: those the run admits with (a
+        // broker started from its command line has the native one).
+        let rules = match &self.reload.source {
+            Some(source) => {
+                rules_of(&source.loaded).map_err(|_| Failure::plain("acl_file_unreadable"))?
+            }
+            None => None,
+        };
+        let given = match (&rules, &self.reload.source) {
+            (None, None) => self.access.clone(),
+            _ => shared(rules.as_ref()),
+        };
+        let (policy, store_policy) = snapshots(
+            given,
+            self.auth.scopes().to_vec(),
+            !self.reload.retain_source_ignored,
+        );
+        let removed: BTreeSet<Principal> = self
+            .owner
+            .session_owners()
+            .map(|(_, owner, _)| owner.map(|o| Box::<[u8]>::from(o.as_slice())))
+            .filter(|owner| !policy.admits(owner.as_deref()))
+            .collect();
+        let revoking_at_start = self.revoked_sessions(&removed).len();
+        self.owner.set_will_gated(true);
+        self.reload.event = Some(Box::new(Event::new(
+            self.reload.generation,
+            None,
+            true,
+            (policy, store_policy),
+            rules,
+            removed,
+            BTreeSet::new(),
+            revoking_at_start,
+            0,
+        )));
+        Ok(())
+    }
+
+    /// Begins an event under `rules` that narrows `narrowed`, without a
+    /// file: the deterministic schedules drive it.
+    #[cfg(test)]
+    pub(super) fn reload_begin_rules(
+        &mut self,
+        rules: SharedAccess,
+        narrowed: BTreeSet<Principal>,
+    ) {
+        let snapshots = snapshots(rules, self.auth.scopes().to_vec(), true);
+        self.owner.set_will_gated(true);
+        self.reload.event = Some(Box::new(Event::new(
+            self.reload.generation.wrapping_add(1),
+            None,
+            false,
+            snapshots,
+            None,
+            BTreeSet::new(),
+            narrowed,
+            0,
+            0,
+        )));
+    }
+
+    /// The sessions held now whose owner is among `removed`, with the
+    /// guard of their incarnation and whether a connection is bound.
+    fn revoked_sessions(&self, removed: &BTreeSet<Principal>) -> Vec<(SessionGuard, bool)> {
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        self.owner
+            .session_owners()
+            .filter(|(_, owner, _)| {
+                removed.contains(&owner.map(|o| Box::<[u8]>::from(o.as_slice())))
+            })
+            .map(|(guard, _, bound)| (guard, bound))
+            .collect()
+    }
+
+    /// One step of the event, every turn while it lasts: the request is
+    /// sent once everything the owner drafted before it is with the
+    /// writer, its pages follow one another, the purged deliveries reach
+    /// the core, the sessions of removed principals are ended; at the end
+    /// the held CONNECTs and Wills go on.
+    pub(super) fn reload_progress(&mut self, now: Instant) -> Result<(), Failure> {
+        let Some(event) = self.reload.event.as_deref() else {
+            return Ok(());
+        };
+        let (swapped, page_out, purge_done, retry_at, cursor) = (
+            event.swapped,
+            event.page_out,
+            event.purge_done,
+            event.retry_at,
+            event.cursor,
+        );
+        if !swapped {
+            // Every admission drafted under the old policy is on the
+            // writer's ordinary lane before the request: they commit
+            // before its purge (the visibility point).
+            if !self.owner.outbox_is_empty() || !self.reload_send_page(None)? {
+                return Ok(());
+            }
+            let event = self.reload.event.as_deref_mut().expect("an event");
+            event.swapped = true;
+            let policy = event.policy.clone();
+            self.swap_access(policy);
+        } else if !page_out && !purge_done && retry_at.is_none_or(|at| now >= at) {
+            self.reload_send_page(cursor)?;
+        }
+        if self.message_expiry_input.is_none()
+            && let Some(batch) = self
+                .reload
+                .event
+                .as_deref_mut()
+                .and_then(|event| event.expired.pop_front())
+        {
+            self.message_expiry_input = Some(Input::MessagesExpired { deliveries: batch });
+            self.message_expiry_refused = false;
+        }
+        let removed =
+            std::mem::take(&mut self.reload.event.as_deref_mut().expect("an event").removed);
+        let revoking = self.revoked_sessions(&removed);
+        self.reload.event.as_deref_mut().expect("an event").removed = removed;
+        let mut budget = super::SESSION_EXPIRY_PER_TURN;
+        for (guard, bound) in &revoking {
+            if *bound || budget == 0 {
+                continue;
+            }
+            let input = Input::RevokeSession { guard: *guard };
+            if self.lifecycle.holds(&input)
+                || self.lifecycle.expiries_waiting() >= crate::writer::SESSIONS
+            {
+                continue;
+            }
+            self.queue(input)?;
+            budget -= 1;
+        }
+        let event = self.reload.event.as_deref().expect("an event");
+        if event.swapped
+            && event.purge_done
+            && !event.page_out
+            && event.expired.is_empty()
+            && revoking.is_empty()
+        {
+            self.reload_complete()?;
+        }
+        Ok(())
+    }
+
+    /// Sends a page of the reconcile request from `cursor`; false when the
+    /// lane has no room (sent again on a later turn).
+    fn reload_send_page(&mut self, cursor: Option<DeliveryId>) -> Result<bool, Failure> {
+        let event = self.reload.event.as_deref().expect("an event");
+        let scope = if event.startup {
+            PurgeScope::All
+        } else {
+            PurgeScope::Principals(
+                event
+                    .narrowed
+                    .iter()
+                    .filter_map(|p| match p {
+                        None => Some(None),
+                        Some(name) => SharedBytes::copy_from(
+                            name,
+                            mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES,
+                        )
+                        .ok()
+                        .map(Some),
+                    })
+                    .collect(),
+            )
+        };
+        let request = Request::PolicyReconcile(Box::new(crate::writer::PolicyReconcile {
+            generation: event.generation,
+            policy: event.store_policy.clone(),
+            scope,
+            after: cursor,
+        }));
+        match self.writer.try_send(request) {
+            Ok(()) => {
+                let event = self.reload.event.as_deref_mut().expect("an event");
+                event.page_out = true;
+                event.retry_at = None;
+                Ok(true)
+            }
+            Err(TrySendError::Full(_)) => Ok(false),
+            Err(TrySendError::Disconnected(_)) => Err(Failure::plain("writer_disconnected")),
+        }
+    }
+
+    /// The answer to a page of the reconcile request.
+    pub(super) fn reconcile_page_done(
+        &mut self,
+        generation: u64,
+        result: Result<PolicyPurgePage, ReadError>,
+    ) -> Result<(), Failure> {
+        let retry_at = self.clock_now() + PAGE_RETRY;
+        let Some(event) = self
+            .reload
+            .event
+            .as_deref_mut()
+            .filter(|event| event.page_out && event.generation == generation)
+        else {
+            return Err(Failure::plain("unexpected_policy_reconcile_result"));
+        };
+        event.page_out = false;
+        match result {
+            Ok(page) => {
+                event.cursor = page.next;
+                event.purge_done = !page.more;
+                if !page.removed.is_empty() {
+                    event.purged_obligations += page.removed.len() as u64;
+                    if let Some(shards) = self.shards.as_mut() {
+                        shards.send_messages_expired(page.removed.as_slice());
+                    }
+                    event.expired.push_back(page.removed);
+                }
+                Ok(())
+            }
+            // An undecided write: the same page is sent again; the new
+            // policy stays in force.
+            Err(ReadError::Unavailable) => {
+                event.retry_at = Some(retry_at);
+                let cursor = event.cursor;
+                self.events
+                    .emit(
+                        "policy_reload_deferred",
+                        json!({"details": {
+                            "generation": generation,
+                            "resumed": cursor.is_some(),
+                        }}),
+                    )
+                    .map_err(event_failure)
+            }
+            Err(error) => Err(Failure::read(error, ReadPhase::Maintenance)),
+        }
+    }
+
+    /// The end of the event: the new configuration is the one in force,
+    /// the Wills and the held CONNECTs go on, and a SIGHUP that came
+    /// meanwhile is read.
+    fn reload_complete(&mut self) -> Result<(), Failure> {
+        let event = *self.reload.event.take().expect("an event");
+        let still = self.revoked_sessions(&event.removed).len();
+        let kind = if event.startup {
+            "policy_startup_pass"
+        } else {
+            "policy_reload_completed"
+        };
+        self.events
+            .emit(
+                kind,
+                json!({"details": {
+                    "generation": event.generation,
+                    "closed_connections": event.closed_connections,
+                    "closed_sessions": event.revoking_at_start.saturating_sub(still),
+                    "purged_obligations": event.purged_obligations,
+                }}),
+            )
+            .map_err(event_failure)?;
+        self.reload.generation = event.generation;
+        self.reload.rules = event.rules;
+        if let (Some(source), Some(parsed)) = (self.reload.source.as_mut(), event.parsed) {
+            source.loaded = parsed;
+        }
+        self.owner.set_will_gated(false);
+        self.continue_will_discovery()?;
+        for (generation, connect) in event.held {
+            if self
+                .peers
+                .get(&generation)
+                .is_some_and(|peer| peer.retire_code().is_none() && peer.closing().is_none())
+            {
+                self.connect_admitted(generation, connect)?;
+            }
+        }
+        if std::mem::take(&mut self.reload.pending) {
+            self.reload.request.raise();
+        }
+        Ok(())
+    }
+
+    /// Holds the CONNECT of `generation` until the event ends when its
+    /// principal is touched by it; gives it back otherwise.
+    pub(super) fn reload_hold(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: crate::codec::Connect,
+    ) -> Option<crate::codec::Connect> {
+        let principal = self.peers.get(&generation).map(|peer| peer.auth.clone());
+        match (self.reload.event.as_deref_mut(), principal) {
+            (Some(event), Some(principal)) if event.touches(principal.principal()) => {
+                event.held.push((generation, connect));
+                None
+            }
+            _ => Some(connect),
+        }
+    }
+
+    /// Whether the CONNECT of `generation` is held for the event.
+    pub(super) fn reload_holds(&self, generation: ConnectionGeneration) -> bool {
+        self.reload
+            .event
+            .as_deref()
+            .is_some_and(|event| event.held.iter().any(|(g, _)| *g == generation))
+    }
+
+    /// A held CONNECT reached its deadline: answered busy (MQTT 5 0x89,
+    /// MQTT 3.1.1 return code 3), its connection closed.
+    pub(super) fn reload_busy(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
+        let Some(event) = self.reload.event.as_deref_mut() else {
+            return Ok(());
+        };
+        let Some(index) = event.held.iter().position(|(g, _)| *g == generation) else {
+            return Ok(());
+        };
+        let (_, connect) = event.held.swap_remove(index);
+        self.connect_busy(generation, &connect)
+    }
+}
+
+/// The configuration file a reload reads again, and what it held when it
+/// was last applied.
+#[derive(Clone)]
+pub struct Source {
+    pub path: PathBuf,
+    pub loaded: ParsedConfig,
+}
+
+/// The access rules of a configuration's `acl_file`, read once: every
+/// listener names the same file or none (`acl::policy_of` refuses the
+/// rest, and its message is the one given).
+fn rules_of(parsed: &ParsedConfig) -> Result<Option<Arc<AclPolicy>>, String> {
+    let mut files = parsed
+        .listeners
+        .iter()
+        .map(|l| l.security.acl_file.as_deref());
+    let first = files.next().flatten();
+    if files.any(|file| file != first) {
+        crate::auth::acl::policy_of(parsed)?;
+        return Err("acl_file differs across listeners".to_owned());
+    }
+    first
+        .map(|path| crate::auth::acl::load(path).map(|rules| Arc::new(AclPolicy::new(rules))))
+        .transpose()
+}
+
+/// The snapshot the coordinator holds for `rules` and `scopes`, and the
+/// one the writer's store holds (`acl::writer_policy`).
+fn snapshots(
+    rules: SharedAccess,
+    scopes: Vec<ListenerAuth>,
+    check_retain_source: bool,
+) -> (SharedAccess, SharedAccess) {
+    let policy: SharedAccess = Arc::new(ScopedPolicy::new(rules, scopes));
+    let store = crate::auth::acl::writer_policy(policy.clone(), check_retain_source);
+    (policy, store)
+}
+
+/// `rules` as the snapshot's rules: `AllowAll` without an `acl_file`.
+fn shared(rules: Option<&Arc<AclPolicy>>) -> SharedAccess {
+    match rules {
+        Some(rules) => rules.clone(),
+        None => Arc::new(mqttiumd_contract::access::AllowAll),
+    }
+}
+
+/// A live connection as a reload judges it: its key, its listener, its
+/// principal.
+type Live = (ConnectionGeneration, usize, Option<Box<[u8]>>);
+
+/// A principal: a user name, or None for the shared anonymous one.
+pub(crate) type Principal = Option<Box<[u8]>>;
+
+/// The scope of `listener` in `scopes`, as `AuthState::scope` reads it: a
+/// listener without its own takes the first; none at all, the native one.
+fn scope_of(scopes: &[ListenerAuth], listener: usize) -> ListenerAuth {
+    scopes
+        .get(listener)
+        .or_else(|| scopes.first())
+        .cloned()
+        .unwrap_or_else(ListenerAuth::native)
+}
+
+/// Whether a connection of `principal` on `listener`, admitted under `old`,
+/// was verified against a password-file line that `new` no longer holds
+/// identically. A connection admitted without a file and now judged with
+/// one was verified against no line.
+fn line_changed(old: &ListenerAuth, new: &ListenerAuth, principal: Option<&[u8]>) -> bool {
+    let (Some(name), Some(newer)) = (principal, &new.passwords) else {
+        return false;
+    };
+    let Ok(name) = std::str::from_utf8(name) else {
+        return false;
+    };
+    old.passwords
+        .as_ref()
+        .is_none_or(|older| !older.same_line(newer, name))
+}
+
+/// What a reload does to whom.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Affected<K> {
+    /// Admitted by no listener: connections closed, sessions erased.
+    pub removed: BTreeSet<Principal>,
+    /// The connections closed without their Will: those of the removed,
+    /// of a principal its own listener no longer admits, and of a user
+    /// whose password-file line changed.
+    pub closed: Vec<K>,
+    /// May have lost a right: their unreadable queued deliveries are purged.
+    pub narrowed: BTreeSet<Principal>,
+}
+
+impl<K> Affected<K> {
+    /// Whether the reload changes nothing for anybody.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.removed.is_empty() && self.closed.is_empty() && self.narrowed.is_empty()
+    }
+}
+
+/// Who the change from `old` to `new` affects. `live` lists each
+/// connection (its key, its listener, its principal); `owners` the owner
+/// of each stored session.
+#[must_use]
+pub(crate) fn affected<'a, K: Copy>(
+    old: (&[ListenerAuth], Option<&AclRules>),
+    new: (&[ListenerAuth], Option<&AclRules>),
+    live: impl IntoIterator<Item = (K, usize, Option<&'a [u8]>)> + Clone,
+    owners: impl IntoIterator<Item = Option<&'a [u8]>>,
+) -> Affected<K> {
+    let listeners = new.0.len().max(1);
+    let admitted_anywhere = |p: Option<&[u8]>| (0..listeners).any(|l| scope_of(new.0, l).admits(p));
+    let mut out = Affected {
+        removed: BTreeSet::new(),
+        closed: Vec::new(),
+        narrowed: BTreeSet::new(),
+    };
+    let principals: BTreeSet<Principal> = live
+        .clone()
+        .into_iter()
+        .map(|(_, _, p)| p)
+        .chain(owners)
+        .map(|p| p.map(Box::from))
+        .collect();
+    for principal in principals {
+        if !admitted_anywhere(principal.as_deref()) {
+            out.removed.insert(principal);
+        } else if crate::auth::acl::narrowed(old.1, new.1, principal.as_deref()) {
+            out.narrowed.insert(principal);
+        }
+    }
+    for (key, listener, principal) in live {
+        let (was, is) = (scope_of(old.0, listener), scope_of(new.0, listener));
+        if !is.admits(principal) || line_changed(&was, &is, principal) {
+            out.closed.push(key);
+        }
+    }
+    out
+}
+
+/// The directives whose change a reload cannot apply, as the families the
+/// file sets them by: each is left as it was and named in a
+/// `restart_required` record. Everything but `allow_anonymous`,
+/// `password_file` and `acl_file`.
+#[must_use]
+pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    let mut check = |differs: bool, name: &'static str| {
+        if differs {
+            changed.push(name);
+        }
+        differs
+    };
+    let tls_paths = |c: &ParsedConfig| {
+        c.listeners
+            .iter()
+            .map(|l| {
+                l.tls.as_ref().map(|t| {
+                    (
+                        t.cert.clone(),
+                        t.key.clone(),
+                        t.client_ca.clone(),
+                        t.identities.clone(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let listens = |c: &ParsedConfig| c.listeners.iter().map(|l| l.listen).collect::<Vec<_>>();
+    let ids = |c: &ParsedConfig| {
+        c.listeners
+            .iter()
+            .map(|l| {
+                (
+                    l.security.allow_zero_length_clientid,
+                    l.security.auto_id_prefix.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    check(
+        old.listen != new.listen || listens(old) != listens(new),
+        "listener",
+    );
+    check(tls_paths(old) != tls_paths(new), "certfile");
+    check(
+        old.db != new.db
+            || old.storage_mode != new.storage_mode
+            || old.require_existing_db != new.require_existing_db,
+        "persistence",
+    );
+    check(
+        old.events != new.events || old.sinks != new.sinks,
+        "log_dest",
+    );
+    check(old.event_level != new.event_level, "log_type");
+    check(old.limits != new.limits, "max_connections");
+    check(old.io_threads != new.io_threads, "mqttiumd_io_threads");
+    check(
+        old.delivery_shards != new.delivery_shards,
+        "mqttiumd_delivery_shards",
+    );
+    check(ids(old) != ids(new), "allow_zero_length_clientid");
+    let (s, t) = (&old.settings, &new.settings);
+    let mut named = false;
+    named |= check(s.inflight_311 != t.inflight_311, "max_inflight_messages");
+    named |= check(
+        s.max_queued_messages != t.max_queued_messages,
+        "max_queued_messages",
+    );
+    named |= check(
+        s.message_size_limit != t.message_size_limit,
+        "message_size_limit",
+    );
+    named |= check(
+        s.connection_messages != t.connection_messages,
+        "connection_messages",
+    );
+    named |= check(s.pid_file != t.pid_file, "pid_file");
+    named |= check(s.max_packet_size != t.max_packet_size, "max_packet_size");
+    named |= check(
+        s.check_retain_source != t.check_retain_source,
+        "check_retain_source",
+    );
+    // A setting added later and not named above is still never applied
+    // silently.
+    check(s != t && !named, "settings");
+    changed
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,537 @@
+//! The reload of the configuration on SIGHUP, on the wire: who a new
+//! password file or a new `allow_anonymous` closes, whose sessions and
+//! Wills it ends, what it leaves alone, and a file that cannot be read.
+//! The behaviours that match Mosquitto 2.1.4 were measured on it with the
+//! same configurations; the differences are named where they are pinned.
+//!
+//! Users and passwords are made up for the tests.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use mqttiumd::auth::passwd::pbkdf2_sha512;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Broker {
+    child: Child,
+    addr: SocketAddr,
+    dir: PathBuf,
+    /// The store survives a restart (SQLite) or not (volatile).
+    durable: bool,
+    /// The run: each has its own journal.
+    run: usize,
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A `$7$` line as `mosquitto_passwd` writes it; `salt` varies the line of
+/// one password.
+fn passwd_line(user: &str, password: &str, salt: u8) -> String {
+    let salt: Vec<u8> = (0..64u8)
+        .map(|i| i.wrapping_mul(7).wrapping_add(salt))
+        .collect();
+    let digest = pbkdf2_sha512(password.as_bytes(), &salt, 1_000);
+    format!("{user}:$7$1000${}${}", base64(&salt), base64(&digest[..]))
+}
+
+impl Broker {
+    fn conf(&self) -> PathBuf {
+        self.dir.join("mosquitto.conf")
+    }
+
+    fn passwd(&self) -> PathBuf {
+        self.dir.join("passwd")
+    }
+
+    /// Writes the password file: (user, password, salt).
+    fn write_users(&self, users: &[(&str, &str, u8)]) {
+        let lines: Vec<String> = users
+            .iter()
+            .map(|(user, password, salt)| passwd_line(user, password, *salt))
+            .collect();
+        std::fs::write(self.passwd(), lines.join("\n") + "\n").unwrap();
+        set_private(&self.passwd());
+    }
+
+    /// Writes the configuration: a loopback listener (`port` 0: any), the
+    /// store, the run's journal, then `tail` (`@PASSWD@` is the password
+    /// file).
+    fn write_conf(&self, port: u16, tail: &str) {
+        let storage = if self.durable {
+            format!(
+                "persistence true\npersistence_location {}/\npersistence_file state.sqlite\n",
+                self.dir.display()
+            )
+        } else {
+            "mqttiumd_storage_mode volatile\n".to_owned()
+        };
+        std::fs::write(
+            self.conf(),
+            format!(
+                "listener {port} 127.0.0.1\n{storage}log_dest file {}\n{}",
+                self.journal_path().display(),
+                tail.replace("@PASSWD@", self.passwd().to_str().unwrap())
+            ),
+        )
+        .unwrap();
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.dir.join(format!("events-{}.jsonl", self.run))
+    }
+
+    fn start(tail: &str, users: &[(&str, &str, u8)]) -> Self {
+        Self::start_with(false, tail, users)
+    }
+
+    fn start_with(durable: bool, tail: &str, users: &[(&str, &str, u8)]) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-reload-wire-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut broker = Broker {
+            child: Command::new("true").spawn().unwrap(),
+            addr: "127.0.0.1:1".parse().unwrap(),
+            dir,
+            durable,
+            run: 0,
+        };
+        let _ = broker.child.wait();
+        broker.write_users(users);
+        broker.write_conf(0, tail);
+        broker.spawn();
+        broker
+    }
+
+    /// Starts the broker on the configuration written.
+    fn spawn(&mut self) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["-c", self.conf().to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd -c");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .expect("readiness");
+        self.addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        self.child = child;
+    }
+
+    /// Stops the broker (SIGTERM, a clean stop) and starts it again on
+    /// `tail`, with a new journal.
+    fn restart(&mut self, tail: &str) {
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        assert!(
+            self.child.wait().unwrap().success(),
+            "the stop was not clean"
+        );
+        self.run += 1;
+        self.write_conf(0, tail);
+        self.spawn();
+    }
+
+    fn journal(&self) -> String {
+        std::fs::read_to_string(self.journal_path()).unwrap_or_default()
+    }
+
+    /// Sends SIGHUP and waits for the `n`th record of `kind` (counted from
+    /// the start of the journal).
+    fn hup_until(&self, kind: &str, n: usize) -> String {
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+        self.wait_for(kind, n)
+    }
+
+    fn wait_for(&self, kind: &str, n: usize) -> String {
+        let pattern = format!("\"kind\":\"{kind}\"");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let journal = self.journal();
+            if let Some(line) = journal.lines().filter(|l| l.contains(&pattern)).nth(n - 1) {
+                return line.to_owned();
+            }
+            assert!(Instant::now() < deadline, "no {kind} #{n} in:\n{journal}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_private(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn field(bytes: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn packet(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![first];
+    let mut n = body.len();
+    loop {
+        let mut byte = (n % 128) as u8;
+        n /= 128;
+        if n > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+/// An MQTT 3.1.1 CONNECT: a persistent session (`clean` false) or not, a
+/// QoS 0 Will on `will` (payload "gone") if given, credentials if given.
+fn connect(client: &str, clean: bool, will: Option<&str>, user: Option<(&str, &str)>) -> Vec<u8> {
+    let mut flags = if clean { 0x02 } else { 0 };
+    if will.is_some() {
+        flags |= 0x04;
+    }
+    if user.is_some() {
+        flags |= 0xc0;
+    }
+    let mut body = Vec::new();
+    field(b"MQTT", &mut body);
+    body.extend_from_slice(&[4, flags, 0, 60]);
+    field(client.as_bytes(), &mut body);
+    if let Some(topic) = will {
+        field(topic.as_bytes(), &mut body);
+        field(b"gone", &mut body);
+    }
+    if let Some((name, password)) = user {
+        field(name.as_bytes(), &mut body);
+        field(password.as_bytes(), &mut body);
+    }
+    packet(0x10, &body)
+}
+
+fn read_packet(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut first = [0u8; 1];
+    if stream.read(&mut first).ok()? == 0 {
+        return None;
+    }
+    let mut len = 0usize;
+    let mut shift = 0;
+    loop {
+        let mut b = [0u8; 1];
+        stream.read_exact(&mut b).ok()?;
+        len |= usize::from(b[0] & 0x7f) << shift;
+        shift += 7;
+        if b[0] & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).ok()?;
+    Some((first[0], body))
+}
+
+/// Connects; returns the stream and the CONNACK body.
+fn open(addr: SocketAddr, packet: &[u8]) -> (TcpStream, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(packet).unwrap();
+    let (first, body) = read_packet(&mut stream).expect("a CONNACK");
+    assert_eq!(first, 0x20, "{body:02x?}");
+    (stream, body)
+}
+
+/// Subscribes to `filter` at QoS 0 and reads the SUBACK.
+fn subscribe(stream: &mut TcpStream, filter: &str) {
+    let mut body = vec![0, 1];
+    field(filter.as_bytes(), &mut body);
+    body.push(0);
+    stream.write_all(&packet(0x82, &body)).unwrap();
+    let (first, _) = read_packet(stream).expect("a SUBACK");
+    assert_eq!(first, 0x90);
+}
+
+/// Whether the peer closed `stream` within `limit`.
+fn closed_within(stream: &mut TcpStream, limit: Duration) -> bool {
+    stream.set_read_timeout(Some(limit)).unwrap();
+    let mut byte = [0u8; 1];
+    match stream.read(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+/// Whether a PUBLISH reaches `stream` within `limit`.
+fn receives(stream: &mut TcpStream, limit: Duration) -> bool {
+    stream.set_read_timeout(Some(limit)).unwrap();
+    matches!(read_packet(stream), Some((first, _)) if first & 0xf0 == 0x30)
+}
+
+/// Whether the connection still answers a PINGREQ.
+fn alive(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream.write_all(&[0xc0, 0]).is_ok() && matches!(read_packet(stream), Some((0xd0, _)))
+}
+
+const ACCEPTED: [u8; 2] = [0, 0];
+const PRESENT: [u8; 2] = [1, 0];
+const NOT_AUTHORIZED: [u8; 2] = [0, 5];
+const TAIL: &str = "allow_anonymous false\npassword_file @PASSWD@\n";
+
+/// A user the new password file removes is closed without its Will and
+/// its session is erased: added again, it finds no session. Another user
+/// stays connected. Mosquitto 2.1.4 closes it without the Will and keeps
+/// the session; the erase is a stated difference (a later namesake
+/// inherits nothing; no abandoned queue grows).
+#[test]
+fn removed_user_is_closed_without_will_and_its_session_erased() {
+    let users = [("alice", "a-pw", 1), ("watch", "w-pw", 2)];
+    let broker = Broker::start(TAIL, &users);
+    let (mut watch, ack) = open(
+        broker.addr,
+        &connect("w", true, None, Some(("watch", "w-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+    subscribe(&mut watch, "will/#");
+    let (mut alice, ack) = open(
+        broker.addr,
+        &connect("a", false, Some("will/a"), Some(("alice", "a-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+    broker.write_users(&users[1..]);
+    let done = broker.hup_until("policy_reload_completed", 1);
+    assert!(
+        closed_within(&mut alice, Duration::from_secs(2)),
+        "alice still connected"
+    );
+    assert!(
+        !receives(&mut watch, Duration::from_millis(500)),
+        "the Will was published"
+    );
+    assert!(alive(&mut watch), "an unaffected user was closed");
+    assert!(done.contains("\"closed_sessions\":1"), "{done}");
+    // Refused now, as an unknown user.
+    let (_, ack) = open(
+        broker.addr,
+        &connect("a", false, None, Some(("alice", "a-pw"))),
+    );
+    assert_eq!(ack, NOT_AUTHORIZED);
+    broker.write_users(&users);
+    broker.hup_until("policy_reload_completed", 2);
+    let (_, ack) = open(
+        broker.addr,
+        &connect("a", false, None, Some(("alice", "a-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED, "the erased session came back");
+}
+
+/// A user whose password-file line changed is closed without its Will;
+/// its session is kept. The same line leaves it connected. Mosquitto
+/// 2.1.4 also closes it (it checks the kept password again); a line
+/// written again with the same password and a new salt closes here, not
+/// there: a verified password is not kept in memory (stated difference).
+#[test]
+fn changed_password_closes_without_will_and_keeps_the_session() {
+    let users = [("alice", "a-pw", 1), ("watch", "w-pw", 2)];
+    let broker = Broker::start(TAIL, &users);
+    let (mut watch, _) = open(
+        broker.addr,
+        &connect("w", true, None, Some(("watch", "w-pw"))),
+    );
+    subscribe(&mut watch, "will/#");
+    let (mut alice, _) = open(
+        broker.addr,
+        &connect("a", false, Some("will/a"), Some(("alice", "a-pw"))),
+    );
+    // Nothing changed: nobody is closed.
+    broker.hup_until("policy_reload_completed", 1);
+    assert!(alive(&mut alice));
+    broker.write_users(&[("alice", "new-pw", 3), ("watch", "w-pw", 2)]);
+    broker.hup_until("policy_reload_completed", 2);
+    assert!(
+        closed_within(&mut alice, Duration::from_secs(2)),
+        "alice still connected"
+    );
+    assert!(
+        !receives(&mut watch, Duration::from_millis(500)),
+        "the Will was published"
+    );
+    let (_, ack) = open(
+        broker.addr,
+        &connect("a", false, None, Some(("alice", "a-pw"))),
+    );
+    assert_eq!(ack, NOT_AUTHORIZED, "the old password still works");
+    let (_, ack) = open(
+        broker.addr,
+        &connect("a", false, None, Some(("alice", "new-pw"))),
+    );
+    assert_eq!(ack, PRESENT, "the session was not kept");
+}
+
+/// `allow_anonymous` turned off: the anonymous connections close without
+/// their Will and, anonymous access being off on every listener, the
+/// anonymous sessions are erased. As Mosquitto 2.1.4 for the connection.
+#[test]
+fn anonymous_off_closes_without_will() {
+    let users = [("watch", "w-pw", 2)];
+    let broker = Broker::start("allow_anonymous true\npassword_file @PASSWD@\n", &users);
+    let (mut watch, _) = open(
+        broker.addr,
+        &connect("w", true, None, Some(("watch", "w-pw"))),
+    );
+    subscribe(&mut watch, "will/#");
+    let (mut anon, ack) = open(broker.addr, &connect("n", false, Some("will/n"), None));
+    assert_eq!(ack, ACCEPTED);
+    broker.write_conf(0, TAIL);
+    let done = broker.hup_until("policy_reload_completed", 1);
+    assert!(
+        closed_within(&mut anon, Duration::from_secs(2)),
+        "anonymous still connected"
+    );
+    assert!(
+        !receives(&mut watch, Duration::from_millis(500)),
+        "the Will was published"
+    );
+    assert!(alive(&mut watch));
+    assert!(done.contains("\"closed_sessions\":1"), "{done}");
+    let (_, ack) = open(broker.addr, &connect("n", false, None, None));
+    assert_eq!(ack, NOT_AUTHORIZED);
+}
+
+/// A user added to the password file connects after SIGHUP.
+#[test]
+fn added_user_connects_after_reload() {
+    let broker = Broker::start(TAIL, &[("alice", "a-pw", 1)]);
+    let (_, ack) = open(
+        broker.addr,
+        &connect("b", true, None, Some(("bob", "b-pw"))),
+    );
+    assert_eq!(ack, NOT_AUTHORIZED);
+    broker.write_users(&[("alice", "a-pw", 1), ("bob", "b-pw", 2)]);
+    broker.hup_until("policy_reload_completed", 1);
+    let (_, ack) = open(
+        broker.addr,
+        &connect("b", true, None, Some(("bob", "b-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+}
+
+/// A file that cannot be parsed changes nothing: the journal says so and
+/// the users of the configuration in force still connect.
+#[test]
+fn parse_failure_keeps_old_policy() {
+    let broker = Broker::start(TAIL, &[("alice", "a-pw", 1)]);
+    let (mut alice, _) = open(
+        broker.addr,
+        &connect("a", true, None, Some(("alice", "a-pw"))),
+    );
+    std::fs::write(broker.conf(), "listener 0 127.0.0.1\nno_such_directive 1\n").unwrap();
+    broker.hup_until("policy_reload_failed", 1);
+    assert!(alive(&mut alice), "a failed reload closed a client");
+    let (_, ack) = open(
+        broker.addr,
+        &connect("a2", true, None, Some(("alice", "a-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+    assert!(!broker.journal().contains("policy_reload_started"));
+}
+
+/// A changed directive that a reload cannot apply is left as it was and
+/// named; the broker keeps serving where it listened.
+#[test]
+fn non_reloadable_change_journals_restart_required() {
+    let broker = Broker::start(TAIL, &[("alice", "a-pw", 1)]);
+    broker.write_conf(1, TAIL);
+    let record = broker.hup_until("restart_required", 1);
+    assert!(record.contains("\"listener\""), "{record}");
+    broker.wait_for("policy_reload_completed", 1);
+    let (_, ack) = open(
+        broker.addr,
+        &connect("a", true, None, Some(("alice", "a-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+}
+
+/// At start-up, the sessions of a user the configuration no longer admits
+/// are erased before any listener opens, and a second start finds nothing
+/// to do: the same rule as a reload, applied to every stored session.
+#[test]
+fn startup_pass_erases_removed_owners_sessions_once() {
+    let users = [("alice", "a-pw", 1), ("bob", "b-pw", 2)];
+    let mut broker = Broker::start_with(true, TAIL, &users);
+    for (client, user, password) in [("a", "alice", "a-pw"), ("b", "bob", "b-pw")] {
+        let (mut stream, ack) = open(
+            broker.addr,
+            &connect(client, false, None, Some((user, password))),
+        );
+        assert_eq!(ack, ACCEPTED);
+        stream.write_all(&[0xe0, 0]).unwrap();
+        assert!(closed_within(&mut stream, Duration::from_secs(2)));
+    }
+    broker.write_users(&users[1..]);
+    broker.restart(TAIL);
+    let pass = broker.wait_for("policy_startup_pass", 1);
+    assert!(pass.contains("\"closed_sessions\":1"), "{pass}");
+    broker.restart(TAIL);
+    let pass = broker.wait_for("policy_startup_pass", 1);
+    assert!(pass.contains("\"closed_sessions\":0"), "{pass}");
+    broker.write_users(&users);
+    broker.restart(TAIL);
+    let (_, ack) = open(
+        broker.addr,
+        &connect("a", false, None, Some(("alice", "a-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED, "the erased session came back");
+    let (_, ack) = open(
+        broker.addr,
+        &connect("b", false, None, Some(("bob", "b-pw"))),
+    );
+    assert_eq!(ack, PRESENT, "an admitted user's session was erased");
+}
