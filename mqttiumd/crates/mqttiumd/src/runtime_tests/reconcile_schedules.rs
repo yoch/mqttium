@@ -41,6 +41,8 @@ fn obligations(directory: &Path) -> usize {
 #[test]
 fn reconcile_selection_before_swap_commits_before_purge() {
     with_runtime(128, |runtime, directory| {
+        // The per-session count is kept only under a bound.
+        runtime.owner.set_queue_limit(1000);
         // An offline subscriber of `t`, anonymous.
         let (subscriber, mut sub) = connected(runtime, b"narrowed");
         runtime
@@ -61,6 +63,11 @@ fn reconcile_selection_before_swap_commits_before_purge() {
         // event begins before it is answered.
         runtime.packet(source, 0x32, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
+        assert_eq!(
+            runtime.owner.queued_count(session),
+            Some(1),
+            "the selection took no place in the subscriber's queue count"
+        );
         runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
         until_reconciled(runtime, |r| r.reload.event.is_none());
         let (first, body) = read_frame(&mut publisher);
