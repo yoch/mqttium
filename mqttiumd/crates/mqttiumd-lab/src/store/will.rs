@@ -105,7 +105,7 @@ pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guar
         return Err(failed);
     };
     let owner_bytes = owner.as_ref().map(SharedBytes::as_slice);
-    if super::durable::owner_mismatch(state, client_id.as_slice(), owner_bytes) {
+    if super::owner_mismatch(state, client_id.as_slice(), owner_bytes) {
         return Err(RejectReason::OwnerMismatch);
     }
     if state.wills.values().any(|i| i.client_id == *client_id) {

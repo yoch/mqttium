@@ -740,19 +740,13 @@ pub fn retained_records_producer_owner<S: DurableStore>(
         100,
     );
     w.producer = alice.session;
-    commit(
-        &mut w.store,
-        &admitted(&w, 101, b"r/a", b"21", Qos::AtLeastOnce, &[]),
-    );
-    commit(
-        &mut w.store,
-        &admitted(&w, 102, b"r/q0", b"22", Qos::AtMostOnce, &[]),
-    );
+    let command = admitted(&w, 101, b"r/a", b"21", Qos::AtLeastOnce, &[]);
+    commit(&mut w.store, &command);
+    let command = admitted(&w, 102, b"r/q0", b"22", Qos::AtMostOnce, &[]);
+    commit(&mut w.store, &command);
     w.producer = anonymous;
-    commit(
-        &mut w.store,
-        &admitted(&w, 103, b"r/anon", b"23", Qos::ExactlyOnce, &[]),
-    );
+    let command = admitted(&w, 103, b"r/anon", b"23", Qos::ExactlyOnce, &[]);
+    commit(&mut w.store, &command);
     let owner = |state: &DurableState, topic: &[u8]| {
         state.retained[topic].producer_owner.clone()
     };
@@ -761,10 +755,8 @@ pub fn retained_records_producer_owner<S: DurableStore>(
     assert_eq!(owner(&state, b"r/q0"), Some(b"alice".to_vec()));
     assert_eq!(owner(&state, b"r/anon"), None);
     // The anonymous producer replaces alice's value: the owner follows.
-    commit(
-        &mut w.store,
-        &admitted(&w, 104, b"r/a", b"24", Qos::AtLeastOnce, &[]),
-    );
+    let command = admitted(&w, 104, b"r/a", b"24", Qos::AtLeastOnce, &[]);
+    commit(&mut w.store, &command);
     assert_eq!(owner(&w.store.snapshot().unwrap(), b"r/a"), None);
     // A retained Will records its own owner, after its session is gone.
     let bob = opened(
@@ -802,6 +794,7 @@ pub fn retained_records_producer_owner<S: DurableStore>(
         id: PayloadId::new(INCARNATION, w.epoch, LogicalOwnerId::new(0), PayloadSeq::new(seq)),
         length: PayloadBytes::new(4),
     };
+    let route_revision = w.store.snapshot().unwrap().route_revision;
     commit(
         &mut w.store,
         &frozen(
@@ -809,7 +802,7 @@ pub fn retained_records_producer_owner<S: DurableStore>(
                 operation: operation_id(w.epoch, seq),
                 will: bob.opened_by.unwrap(),
                 publication,
-                route_revision: w.store.snapshot().unwrap().route_revision,
+                route_revision,
                 topic: bytes(b"r/will"),
                 payload,
                 costs: Costs {

@@ -165,7 +165,7 @@ pub fn wills_at_every_qos<S: DurableStore>(world: &mut World<S>) {
             false,
             Some(will(b"will/a", qos, n == 2)),
         );
-        opened(reply, world.epoch, sequence);
+        let _ = opened(reply, world.epoch, sequence);
     }
     let alice = Some(b"alice".to_vec());
     assert_eq!(

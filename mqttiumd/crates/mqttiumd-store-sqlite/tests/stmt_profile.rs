@@ -219,6 +219,15 @@ fn measure_case(label: &str, group_exchanges: usize, total_exchanges: usize) {
     world.store.clear_stmt_profile().expect("clear trace");
 
     let map = sink.lock().unwrap();
+    // The non-retained path never reads a session's owner: it is copied at
+    // the retained write only.
+    assert!(
+        !map
+            .keys()
+            .any(|sql| sql.contains("owner FROM sessions") || sql.contains("producer_owner")),
+        "a non-retained admission read an owner: {:?}",
+        map.keys().collect::<Vec<_>>()
+    );
     let mut rows: Vec<(&String, &StmtProfileStat)> = map.iter().collect();
     rows.sort_by_key(|b| std::cmp::Reverse(b.1.total_ns));
 
@@ -813,8 +822,8 @@ fn retained_hot_paths_avoid_full_retained_scans_and_redundant_reads() {
         );
         assert!(
             !map.keys()
-                .any(|sql| sql.contains("SELECT client_id FROM sessions")),
-            "warm retained overwrite must not reread producer client_id from sessions"
+                .any(|sql| sql.contains("SELECT client_id,owner FROM sessions")),
+            "warm retained overwrite must not reread producer client_id and owner from sessions"
         );
         assert!(
             !map.keys()

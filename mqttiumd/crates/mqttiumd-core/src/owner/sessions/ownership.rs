@@ -9,7 +9,7 @@ use crate::contract::effects::{OwnerAuthority, SubmitResult};
 use crate::contract::opening::{
     EpochOpened, EpochOpening, OpeningOutcome, OpeningReply, StartupNonce,
 };
-use crate::contract::session::{SessionCancellations, SessionChange, SessionExpiry};
+use crate::contract::session::{SessionAction, SessionCancellations, SessionChange, SessionExpiry};
 use alloc::vec::Vec;
 
 const TURN: TurnGrant = TurnGrant {
