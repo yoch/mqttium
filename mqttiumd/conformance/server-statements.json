@@ -673,7 +673,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_user_name_is_read`: on a listener with `password_file` and `allow_anonymous false`, an MQTT 5 CONNECT with the User Name Flag, the User Name `alice` and her Password is admitted (CONNACK 0) while the same Password under another User Name is refused (0x87, the guard): the User Name is read from the payload (`user-name-read`). Runtime mutant `user-name-flag-ignored` (`codec::connect_user_name`) reads no User Name: the Password is taken for it and the trailing field makes the CONNECT malformed."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_user_name_is_read`: on a listener with `password_file` and `allow_anonymous false`, an MQTT 5 CONNECT with the User Name Flag, the User Name `alice` and her Password is admitted (CONNACK 0) while the same Password under another User Name is not (the guard; its refusal, 0x87, is pinned by `credential_matrix_as_mosquitto`): the User Name is read from the payload (`user-name-read`). Runtime mutant `user-name-flag-ignored` (`codec::connect_user_name`) reads no User Name: the Password is taken for it and the trailing field makes the CONNECT malformed, so the right pair is closed without a CONNACK and the witness fails at `user-name-read`."
       },
       {
         "id": "MQTT-3.1.2-18",
@@ -708,7 +708,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_password_is_read`: on a listener with `password_file`, an MQTT 5 CONNECT with the Password Flag and the right Password is admitted while a wrong one is refused (0x87, the guard) (`password-read`). Runtime mutant `password-flag-ignored` (`codec::connect_password`) reads no Password: the trailing field makes the CONNECT malformed."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_flagged_password_is_read`: on a listener with `password_file`, an MQTT 5 CONNECT with the Password Flag and the right Password is admitted while a wrong one is not (the guard; its refusal, 0x87, is pinned by `credential_matrix_as_mosquitto`) (`password-read`). Runtime mutant `password-flag-ignored` (`codec::connect_password`) reads no Password: the trailing field makes the CONNECT malformed, so the right Password is closed without a CONNACK and the witness fails at `password-read`."
       },
       {
         "id": "MQTT-3.1.2-20",
@@ -5522,7 +5522,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_flagged_user_name_is_read`: the MQTT 3.1.1 form of the MQTT 5 claim of MQTT-3.1.2-17 (admitted with return code 0; another User Name refused with return code 5) (`legacy-user-name-read`). Runtime mutant `legacy-user-name-flag-ignored`."
+        "note": "Witnessed on the wire by `credentials_wire.rs::a_legacy_flagged_user_name_is_read`: the MQTT 3.1.1 form of the MQTT 5 claim of MQTT-3.1.2-17 (admitted with return code 0; another User Name not admitted, its return code 5 pinned by `credential_matrix_as_mosquitto`) (`legacy-user-name-read`). Runtime mutant `legacy-user-name-flag-ignored`."
       },
       {
         "id": "MQTT-3.1.2-20",

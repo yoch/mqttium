@@ -544,8 +544,12 @@ fn a_flood_of_bad_connects_does_not_stall_delivery() {
 
 /// With its flag set, the User Name is read from the payload: a CONNECT
 /// that carries a User Name and a Password is judged on that pair (a
-/// password-file broker admits it, refuses it with another User Name).
-/// The answer to the right pair.
+/// password-file broker admits it, not with another User Name). The answer
+/// to the right pair. The guard asks only that the other pair is not
+/// admitted: a broker that misreads the flag closes that CONNECT as
+/// malformed, and the right pair's answer then decides the claim. The
+/// refusal itself (0x87, return code 5) is pinned by
+/// `credential_matrix_as_mosquitto` ("unknown user", "bad password").
 fn flagged_user_name(version: u8) -> Answer {
     let broker = start("password_file @PASSWD@\nallow_anonymous false\n", USERS);
     let wrong = ask(
@@ -557,10 +561,9 @@ fn flagged_user_name(version: u8) -> Answer {
             Some(b"alice-pw"),
         ),
     );
-    assert_eq!(
-        wrong,
-        refused(version),
-        "conformance-guard: another user name is refused ({wrong:?})"
+    assert!(
+        !accepted(&wrong),
+        "conformance-guard: another user name is not admitted ({wrong:?})"
     );
     ask(
         broker.addr,
@@ -569,7 +572,8 @@ fn flagged_user_name(version: u8) -> Answer {
 }
 
 /// With its flag set, the Password is read from the payload. The answer to
-/// the right Password.
+/// the right Password. The guard asks only that another Password is not
+/// admitted, as in `flagged_user_name`.
 fn flagged_password(version: u8) -> Answer {
     let broker = start("password_file @PASSWD@\nallow_anonymous false\n", USERS);
     let wrong = ask(
@@ -581,10 +585,9 @@ fn flagged_password(version: u8) -> Answer {
             Some(b"wrong"),
         ),
     );
-    assert_eq!(
-        wrong,
-        refused(version),
-        "conformance-guard: another password is refused ({wrong:?})"
+    assert!(
+        !accepted(&wrong),
+        "conformance-guard: another password is not admitted ({wrong:?})"
     );
     ask(
         broker.addr,
