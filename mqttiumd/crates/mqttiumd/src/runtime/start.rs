@@ -2065,7 +2065,8 @@ pub(super) fn run_inner_with(
                 json!({
                     "details": {
                         "will": true,
-                        "will_qos": 1,
+                        // The highest Will QoS accepted: 0, 1 and 2 are.
+                        "will_qos": 2,
                         "will_retain": true,
                         "will_delay_interval": 0,
                         "will_message_expiry": false,
