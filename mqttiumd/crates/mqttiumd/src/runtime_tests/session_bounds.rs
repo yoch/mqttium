@@ -107,6 +107,44 @@ fn queued(runtime: &Runtime<'_>, session: SessionId) -> bool {
         .is_none_or(|timer| timer.queued)
 }
 
+/// Serves the runtime until every one of `sessions` has ended.
+#[track_caller]
+fn ended(runtime: &mut Runtime<'_>, sessions: Vec<SessionId>) {
+    let deadline = Instant::now() + PATIENCE;
+    while sessions
+        .iter()
+        .any(|s| runtime.sessions.values().any(|cached| cached.id == *s))
+    {
+        assert!(Instant::now() < deadline, "the expired sessions did not end");
+        runtime.turn_at(crate::mono::now()).unwrap();
+        pump(runtime);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The expiry timers of the detached sessions the store recovered, armed
+/// as the product's start-up arms them (`runtime/start.rs`); the test
+/// runtime starts with none.
+fn arm_recovered(runtime: &mut Runtime<'_>) {
+    for s in runtime.sessions.values() {
+        if let Some(detached) = s.detached.as_deref().copied().filter(|d| d.deadline.is_some()) {
+            let guard = SessionGuard {
+                session: s.id,
+                opened_by: s.opened_by,
+            };
+            runtime.expiry_timers.insert(
+                s.id,
+                ExpiryTimer {
+                    guard,
+                    detached,
+                    queued: false,
+                },
+            );
+        }
+    }
+    runtime.session_deadlines = SessionDeadlines::restored(&runtime.expiry_timers);
+}
+
 fn v311(client: &[u8]) -> codec::Connect {
     codec::Connect {
         version: codec::Version::V311,
@@ -179,11 +217,9 @@ fn a_session_outlives_its_connection_at_most_the_configured_expiration() {
             assert_eq!(queued(runtime, *session), *seconds == 1, "{client:?} at 2 s - 1 ns");
         }
         clock.set(reading(START + 2 * SECOND));
-        until(runtime, |r| {
-            sessions
-                .iter()
-                .all(|(.., s, _)| !r.sessions.values().any(|cached| cached.id == *s))
-        });
+        runtime.turn_at(crate::mono::now()).unwrap();
+        assert!(sessions.iter().all(|(.., s, _)| queued(runtime, *s)));
+        ended(runtime, sessions.iter().map(|(.., s, _)| *s).collect());
         for (client, v311, _, _) in sessions {
             let connect = if v311 {
                 self::v311(client)
@@ -353,7 +389,7 @@ fn a_restart_in_the_middle_of_the_delay_keeps_the_deadline() {
         Hooks::default(),
         |runtime, _| {
             bounded(runtime, Some(10), 0);
-            until(runtime, |r| r.expiry_timers.contains_key(&session));
+            arm_recovered(runtime);
             assert_eq!(remaining(runtime, session), 6 * SECOND);
             clock.set(reading(START + 10 * SECOND - 1));
             runtime.turn_at(crate::mono::now()).unwrap();
@@ -361,9 +397,7 @@ fn a_restart_in_the_middle_of_the_delay_keeps_the_deadline() {
             clock.set(reading(START + 10 * SECOND));
             runtime.turn_at(crate::mono::now()).unwrap();
             assert!(queued(runtime, session), "not expired at its deadline");
-            until(runtime, |r| {
-                !r.sessions.contains_key(b"restarted".as_slice()) && r.expiry_timers.is_empty()
-            });
+            ended(runtime, vec![session]);
         },
     );
 }
