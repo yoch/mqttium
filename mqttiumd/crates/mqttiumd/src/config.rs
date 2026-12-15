@@ -327,12 +327,33 @@ struct ListenerAcc {
     /// The floor, and the index of its report (restated when the
     /// listener turns out to require client certificates).
     tls_version: Option<(TlsFloor, usize)>,
+    /// Each `use_identity_as_username` and `use_subject_as_username` line,
+    /// in order: its value and the index of its report.
+    identity: Vec<(IdentityOption, bool, usize)>,
     /// This listener's security settings, in force with
     /// `per_listener_settings true`.
     security: SecurityScope,
     /// `max_connections` of this listener (a listener setting in
     /// Mosquitto, whatever `per_listener_settings` says).
     max_connections: Option<usize>,
+}
+
+/// Mosquitto's two options that name a client by its certificate:
+/// `use_identity_as_username` (its Common Name) and
+/// `use_subject_as_username` (its subject).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdentityOption {
+    Identity,
+    Subject,
+}
+
+impl IdentityOption {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Identity => "use_identity_as_username",
+            Self::Subject => "use_subject_as_username",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -901,20 +922,32 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 format!("minimum TLS version {}", floor.name()),
             );
         }
-        "use_identity_as_username" => match parse_bool(rest) {
-            Some(true) => acc.record(
-                path,
-                line_no,
-                directive,
-                DirectiveStatus::Translated,
-                "client certificate identity bound via `mqttiumd_identities` policy",
-            ),
-            _ => acc.record(
+        // A listener setting in Mosquitto. What it means depends on the
+        // listener's transport, known once the file is read
+        // (`resolve_identity_options`).
+        "use_identity_as_username" | "use_subject_as_username" => match parse_bool(rest) {
+            Some(value) => {
+                let option = if directive == "use_identity_as_username" {
+                    IdentityOption::Identity
+                } else {
+                    IdentityOption::Subject
+                };
+                let report = acc.reports.len();
+                acc.listener().identity.push((option, value, report));
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    "read with the listener's transport",
+                );
+            }
+            None => acc.record(
                 path,
                 line_no,
                 directive,
                 DirectiveStatus::Blocking,
-                "SEC-005: disabling certificate identity binding is forbidden",
+                format!("{directive} expects `true` or `false`"),
             ),
         },
         "mqttiumd_identities" => {
@@ -2027,6 +2060,7 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             format!("listener {port} ({})", listener.origin)
         };
         let transport = resolve_transport(acc, index, &name);
+        resolve_identity_options(acc, index, &name, &transport);
         let mut security = acc.effective_scope(index).clone();
         security.allow_anonymous.get_or_insert(local_only);
         security.allow_zero_length_clientid.get_or_insert(true);
@@ -2078,6 +2112,67 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
         );
     }
     parsed
+}
+
+/// `use_identity_as_username` and `use_subject_as_username` of the listener
+/// `index`, as Mosquitto 2.1.4 reads them, the last line of each in force:
+/// without TLS neither has an effect; `false`, the default, identifies a
+/// client by its User Name. Where a value would mean something this
+/// listener does not do, the start is refused, saying why: `true` on a TLS
+/// listener that asks for no client certificate (Mosquitto would identify
+/// clients by one, and refuse those without), and `false` alone on the
+/// pinned-certificate listener, which identifies every client by its
+/// certificate.
+fn resolve_identity_options(
+    acc: &mut Accumulator,
+    index: usize,
+    name: &str,
+    transport: &ListenerTransport,
+) {
+    let lines = std::mem::take(&mut acc.listeners[index].identity);
+    let last = |option| {
+        lines
+            .iter()
+            .rev()
+            .find(|(o, _, _)| *o == option)
+            .map(|(_, value, _)| *value)
+    };
+    let by_certificate = [IdentityOption::Identity, IdentityOption::Subject]
+        .into_iter()
+        .find(|option| last(*option) == Some(true));
+    for &(option, value, report) in &lines {
+        let reason = match (transport, value) {
+            (ListenerTransport::Plain, true) => {
+                "no effect on a listener without TLS, as in Mosquitto".to_owned()
+            }
+            (ListenerTransport::Pinned(_), true) => {
+                "each client is identified by its pinned certificate (`mqttiumd_identities`)"
+                    .to_owned()
+            }
+            (ListenerTransport::Pinned(_), false) if by_certificate.is_some() => format!(
+                "no effect: `{} true` is in force",
+                by_certificate.map_or("", IdentityOption::name)
+            ),
+            (ListenerTransport::Pinned(_), false) => {
+                acc.errors.push(format!(
+                    "{name}: `{} false` would identify clients by their User Name; on the pinned-certificate listener each client is identified by its certificate (`mqttiumd_identities`): remove the line or set it true",
+                    option.name()
+                ));
+                "refused on the pinned-certificate listener".to_owned()
+            }
+            (ListenerTransport::ServerOnly { .. }, true) => {
+                acc.errors.push(format!(
+                    "{name}: `{} true` identifies clients by their client certificate, which this listener does not ask for (only a listener with `require_certificate true` and `mqttiumd_identities` takes client certificates): remove the line or set it false",
+                    option.name()
+                ));
+                "refused on a listener without client certificates".to_owned()
+            }
+            (_, false) => "Mosquitto's default: a client is identified by its User Name".to_owned(),
+        };
+        if let Some(report) = acc.reports.get_mut(report) {
+            report.reason = reason;
+        }
+    }
 }
 
 /// The transport of the listener `index`: plain TCP, TLS without client
@@ -3188,7 +3283,11 @@ log_dest file ./events.jsonl
                 let parsed = accepted(&format!("{option}-{name}"), &body);
                 let pinned_listener =
                     matches!(parsed.listeners[0].transport, ListenerTransport::Pinned(_));
-                assert_eq!(pinned_listener, name.starts_with("pinned"), "{option}-{name}");
+                assert_eq!(
+                    pinned_listener,
+                    name.starts_with("pinned"),
+                    "{option}-{name}"
+                );
             }
             let report = refused(
                 &format!("{option}-tls-true"),
