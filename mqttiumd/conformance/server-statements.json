@@ -5671,8 +5671,8 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
-            "test": "a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected",
+            "file": "mqttiumd/crates/mqttiumd/tests/configured_connect_wire.rs",
+            "test": "a_legacy_empty_client_id_with_clean_session_0_is_refused_where_empty_ids_are_served",
             "assertion": "empty-id-code-2"
           },
           {
@@ -5682,7 +5682,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected`): a level-4 CONNECT with CleanSession 0 and a zero-byte ClientId is answered by exactly [0x00, 0x02] (`empty-id-code-2`), then the connection is closed (second CONNECT answered by EOF). Runtime mutant `empty-client-id-not-authorized`: return code 5. Previous note: A zero-length ClientID with CleanSession 0 is answered with return code 0x02, asserted on the encoder; the socket path that writes it and closes is asserted with an MQTT 5 refusal only."
+        "note": "Witness moved, awaiting review: the command line refuses every zero-byte ClientId whatever CleanSession says, so its refusal no longer showed the rule of this statement; the witness is now a listener of a configuration file that serves them (`allow_zero_length_clientid` true, the default). On the wire (`crates/mqttiumd/tests/configured_connect_wire.rs::a_legacy_empty_client_id_with_clean_session_0_is_refused_where_empty_ids_are_served`): a level-4 zero-byte ClientId with CleanSession 1 is served with return code 0 (guard); with CleanSession 0 it is answered by exactly [0x00, 0x02], then the connection is closed with nothing written after the CONNECT (`empty-id-code-2`). Runtime mutant `empty-client-id-not-authorized` (in `codec::check_client_id`): return code 5. Previous note: Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected`): a level-4 CONNECT with CleanSession 0 and a zero-byte ClientId is answered by exactly [0x00, 0x02] (`empty-id-code-2`), then the connection is closed (second CONNECT answered by EOF). Runtime mutant `empty-client-id-not-authorized`: return code 5. Previous note: A zero-length ClientID with CleanSession 0 is answered with return code 0x02, asserted on the encoder; the socket path that writes it and closes is asserted with an MQTT 5 refusal only."
       },
       {
         "id": "MQTT-3.1.3-9",
