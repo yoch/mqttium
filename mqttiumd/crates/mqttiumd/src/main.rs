@@ -95,6 +95,11 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         None
     };
 
+    // What SIGHUP reads again: the file, as read now.
+    let reload = config_path
+        .clone()
+        .zip(loaded.clone())
+        .map(|(path, loaded)| mqttiumd::runtime::reload::Source { path, loaded });
     let mut db = loaded.as_ref().and_then(|c| c.db.clone());
     let mut require_existing_db = loaded.as_ref().is_some_and(|c| c.require_existing_db);
     let mut storage_mode_from_file = loaded.as_ref().map(|c| c.storage_mode);
@@ -395,6 +400,7 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         settings,
         auth,
         access,
+        reload,
     })
 }
 

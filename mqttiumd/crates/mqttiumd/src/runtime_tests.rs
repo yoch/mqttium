@@ -226,6 +226,7 @@ fn with_runtime_at(
         listeners: crate::security::ListenerRuntime::single(None),
         security: None,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
+        reload: Default::default(),
         auth: crate::auth::gate::AuthState::new(
             vec![crate::auth::gate::ListenerAuth::native()],
             super::CONNECT_DEADLINE,
@@ -11140,6 +11141,7 @@ fn direct_runtime<'a>(
         listeners: crate::security::ListenerRuntime::single(None),
         security: None,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
+        reload: Default::default(),
         auth: crate::auth::gate::AuthState::new(
             vec![crate::auth::gate::ListenerAuth::native()],
             super::CONNECT_DEADLINE,
@@ -11652,6 +11654,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
     });
 }
 
+#[path = "runtime_tests/reconcile_schedules.rs"]
+mod reconcile_schedules;
 #[path = "runtime_tests/boot_timer_stop.rs"]
 mod boot_timer_stop;
 #[path = "runtime_tests/business_room.rs"]

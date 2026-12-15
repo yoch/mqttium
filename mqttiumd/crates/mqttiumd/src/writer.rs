@@ -850,9 +850,6 @@ pub struct PolicyReconcile {
     pub generation: u64,
     /// The new snapshot.
     pub policy: mqttiumd_contract::access::SharedAccess,
-    /// Principals removed by the policy: their sessions end with
-    /// `SessionEndReason::PolicyRevoked`. None is the anonymous principal.
-    pub revoked: Vec<Option<SharedBytes>>,
     /// Whose queued, never-started deliveries are checked against
     /// `policy`: the narrowed principals, or every session at start-up.
     pub scope: PurgeScope,

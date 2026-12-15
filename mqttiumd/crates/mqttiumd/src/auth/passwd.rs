@@ -318,6 +318,16 @@ impl PasswordFile {
             .collect()
     }
 
+    /// Whether `user` has the same line (kind, count, salt and digest) here
+    /// and in `newer`. A user absent from either is not the same line.
+    #[must_use]
+    pub fn same_line(&self, newer: &Self, user: &str) -> bool {
+        matches!(
+            (self.users.get(user), newer.users.get(user)),
+            (Some(old), Some(new)) if old.same_entry(new)
+        )
+    }
+
     /// The user names present in both whose stored hash differs (a new
     /// password, or the same one written again with a new salt).
     #[must_use]

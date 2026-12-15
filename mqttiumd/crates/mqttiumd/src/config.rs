@@ -229,6 +229,7 @@ impl ParsedConfig {
             settings: self.settings,
             auth: self.auth,
             access,
+            reload: None,
         })
     }
 }
