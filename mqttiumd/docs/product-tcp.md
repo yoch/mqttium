@@ -1,11 +1,15 @@
 # MQTT preview for private networks
 
-The optional mTLS listener uses TLS 1.3, explicit client certificate pins,
-ClientID ownership and static topic grants. The legacy plaintext listener
-accepts loopback addresses only. For setup, see the [secure preview guide](../preview/SECURE.md)
-and [record 0035](decisions/0035-private-mtls-profile.md). The secure
-SQLite profile uses schema 17 and a separate database from schema 16.
-The sections below describe the shared MQTT behavior and historical loopback profile.
+A broker started from a `mosquitto.conf` serves its listeners: plain TCP on
+any interface, TLS 1.2 and 1.3 without client certificate, password files
+and access rules; the [migration guide](migration-from-mosquitto.md) states what it reads and how it differs from
+Mosquitto 2.1.4. Started from its command line alone, it serves one
+anonymous plain TCP listener (`--listen`, 127.0.0.1:1883 by default). The
+optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
+ClientID ownership and static topic grants; for setup, see the [secure preview guide](../preview/SECURE.md)
+and [record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
+schema 17 and a database separate from the schema 16 of the other listeners.
+The sections below describe the MQTT behaviour all listeners share.
 Limits are those of the executable today; its readiness event lists the
 effective ones. [Bounds and transport](#bounds-and-transport) sets them beside
 the bounded profile of the earlier receptions, which
@@ -26,8 +30,8 @@ MQTT 5 supports Message Expiry. The broker delivers
 at QoS 0, 1 or 2 to persistent exact and hierarchical subscriptions. Sessions and filters
 are durable. Initially non-retained QoS 0 publications use a bounded volatile path;
 QoS 1/2 admissions atomically create durable recipient obligations. This is
-an experimental subset, not complete MQTT conformance, a Mosquitto replacement,
-or reception of all P1/P2 behavior.
+an experimental subset, not complete MQTT conformance or reception of all
+P1/P2 behavior; the [migration guide](migration-from-mosquitto.md) lists what differs from Mosquitto.
 
 Effective delivery QoS is the minimum of the published and granted QoS:
 
@@ -63,7 +67,7 @@ not matching filters. Exactly 1,024 is allowed. One more refuses the complete
 durable admission or explicitly drops the whole volatile occurrence before any
 output. The per-literal route limit, 1,024, and the total subscription limit,
 16,384, remain in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
-the decision and versioned canonical options; current schema 16 (loopback) and schema 17 (mTLS) refuse older formats
+the decision and versioned canonical options; current schema 16 and schema 17 (pinned certificates) refuse older formats
 without modification or implicit migration.
 
 ## Launch and external clients
@@ -221,9 +225,12 @@ policy. Sleeping after automatic acknowledgement is not proof of held work.
 
 ## Accepted profile
 
-CONNECT requires an explicit nonempty UTF-8 ClientID. In MQTT 3.1.1, Clean Session 1
+Without a configuration file CONNECT requires a nonempty UTF-8 ClientID; from a
+configuration file an empty one is assigned or served as Mosquitto does (see the
+[migration guide](migration-from-mosquitto.md)). In MQTT 3.1.1, Clean Session 1
 creates a fresh session that expires on disconnect. Clean Session 0 opens or
-resumes an indefinitely persistent session. In MQTT 5, both Clean Start values
+resumes a persistent session, kept indefinitely unless
+`persistent_client_expiration` bounds it. In MQTT 5, both Clean Start values
 are supported. Session Expiry Interval may be absent (zero) or any u32 value: zero, finite
 1..0xfffffffe, or `0xffffffff` (infinity).
 The existing command-line pub/sub helpers request infinity explicitly.
@@ -314,8 +321,9 @@ already owed to other destinations survive their producer's termination.
 Cancelled obligations are not counted as successful deliveries. No terminal
 session row is retained per historical ClientID; SessionIds never repeat.
 Actual broker-epoch opening ends previous zero-retention sessions before owner
-recovery/readiness. Persistent sessions remain until explicitly ended; there is
-no automatic eviction and the active quota remains 4,096.
+recovery/readiness. Persistent sessions remain until explicitly ended or until the bound of
+`persistent_client_expiration`; there is no other eviction and the active quota
+remains 4,096.
 
 For a short lifecycle demonstration against the running broker:
 
@@ -338,11 +346,16 @@ waits for the broker's known lifecycle result and independent durable cleanup.
 The profile accepts ordinary and retained QoS 0/1/2 PUBLISH, PUBREL, hierarchical SUBSCRIBE and
 UNSUBSCRIBE, recipient PUBACK/PUBREC/PUBCOMP, PINGREQ and ordinary DISCONNECT. Completed valid
 packets reset the 1.5-times-Keep-Alive deadline; fragments do not. Keep Alive 0
-disables that MQTT timer, not partial-packet/write deadlines. PINGREQ passes
+disables that MQTT timer, not partial-packet/write deadlines, unless
+`max_keepalive` replaces it. PINGREQ passes
 through the core and produces PINGRESP.
 
-MQTT Username/Password, Enhanced Authentication, shared subscriptions,
-subscription identifiers and topic aliases are outside this profile. No Local,
+User Name and Password are checked against the `password_file` of a
+configuration file's listener (see the [migration guide](migration-from-mosquitto.md)); the command line's listener and
+the pinned-certificate listener do not offer them, and refuse a CONNECT that
+sets either (0x83 / return code 4). Enhanced Authentication, shared
+subscriptions, subscription identifiers and topic aliases are outside this
+profile. No Local,
 Retain As Published and valid Retain
 Handling values are accepted and durably preserved per subscription. No Local
 removes only its own matching contribution before aggregation. RAP is combined across eligible live contributions; retained replay always sets
@@ -371,7 +384,7 @@ every output. Peer Receive Maximum constrains QoS 1 and QoS 2 output in addition
 local limit; QoS 0 neither consumes nor returns receive-window credit in either
 direction. Topic Alias Maximum and Request Problem Information are checked;
 no alias or diagnostic string is emitted. CONNACK advertises Receive Maximum 8,
-Maximum Packet Size 1,048,584, wildcard and retained availability, and no subscription-identifier, shared
+Maximum Packet Size 1,048,584 (or `max_packet_size`), wildcard and retained availability, and no subscription-identifier, shared
 or topic-alias support. The announced size follows the payload limit: no
 PUBLISH within it carries more than 1,048,576 bytes of payload, so none is refused
 for its size. The announcement is also a limit: an MQTT 5 packet larger than
@@ -723,7 +736,7 @@ their bytes and meanings; kind 3 remains implicit QoS 1 rather than silently
 being reinterpreted. [ADR 0026](decisions/0026-qos0-volatile-and-consumed.md)
 specifies the layouts and separate volatile/consumed cycles.
 
-The SQLite schema, 14 for the loopback profile and 15 for the mTLS profile,
+The SQLite schema, 16, and 17 for the pinned-certificate listener,
 stores among the rest compact receipt guards, retention/attachment, durable
 detachment/deadline and one temporal anchor. A file of any other schema
 version, older or newer, is refused with a typed schema-version error before
@@ -1088,9 +1101,8 @@ lost results, compiled negative controls and a standalone extracted-archive
 demo. These are product system tests, separate from the existing qualifying
 K1/K2b/K3 fixture scope. The package's `demo.sh` executes the short Mosquitto
 publish-before-dashboard, restart, replace and empty-retained-clear guide.
-The retained reception here covers MQTT 5. Username/Password, Enhanced
-Authentication, shared subscriptions, Subscription Identifiers
-and general migration remain outside the profile.
+The retained reception here covers MQTT 5. Enhanced Authentication, shared
+subscriptions and Subscription Identifiers remain outside the profile.
 
 ## Message Expiry (record 0033)
 
@@ -1140,7 +1152,7 @@ shared subscriptions, dynamic authentication or schema migration.
 
 ## Zero-delay durable Will (record 0034)
 
-The normal preview supports CONNECT Will QoS1, both RETAIN values and delay absent/zero.
+A CONNECT Will is accepted at QoS 0, 1 or 2 and published at its QoS, with either RETAIN value and a Will Delay Interval absent or zero.
 Use `preview/will-demo.sh /tmp/mqttiumd-sensor-demo` with Mosquitto clients to
 observe retained `online`, a real sensor-process SIGKILL and non-retained
 `offline`. The package guide starts with these commands. The broker binds
@@ -1191,8 +1203,8 @@ qualified K1/K2b/K3 fixture campaigns. Hex-encoded maximum-capacity Will snapsho
 may exceed the independent document reader's16MiB evidence budget: that reader
 refuses them; product bounded raw readers retain their32MiB limit.
 
-Will Message Expiry, QoS0/2 Will, nonzero Will Delay and other Will
-properties are explicitly refused. Cancellation survives a crash only after its
+Will Message Expiry, nonzero Will Delay and other Will
+properties are explicitly refused (0x83). Cancellation survives a crash only after its
 transaction commits; a parsed normal DISCONNECT followed by an earlier crash
 cannot leave recoverable proof of an uncommitted cancellation. Server shutdown
 or failure may defer Wills until restart. This is not a guarantee of notification
@@ -1214,6 +1226,6 @@ live obligations, intent consumption and receipt have one commit boundary.
 Same-ClientID CONNECT waits on the durable Will barrier, including while the
 retained inventory or fanout is at capacity. The event `will_connect_deferred`
 identifies a waiting transport. A reconnect timeout can require another attempt.
-Existing and unrelated connections keep progressing. SQLite schemas 14 and
-15 reject older formats before modification. The [decision](decisions/0037-retained-will.md)
+Existing and unrelated connections keep progressing. SQLite schemas 16 and
+17 reject older formats before modification. The [decision](decisions/0037-retained-will.md)
 describes the ordering and the bounded deferral.
