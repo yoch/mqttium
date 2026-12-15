@@ -130,6 +130,8 @@ pub struct ParsedConfig {
     /// security scope.
     pub listeners: Vec<ParsedListener>,
     pub reports: Vec<DirectiveReport>,
+    /// The authentication settings of each listener, by listener index.
+    pub auth: Vec<crate::auth::gate::ListenerAuth>,
 }
 
 /// One listener of a configuration. Today's configuration has one, carried
@@ -224,6 +226,7 @@ impl ParsedConfig {
             tls: self.tls,
             delivery_shards: self.delivery_shards.unwrap_or(0),
             settings: self.settings,
+            auth: self.auth,
         })
     }
 }
@@ -925,7 +928,27 @@ fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             ),
         },
         // Explicitly diagnosed security/routing/bridge directives (CFG-002 / SEC-005):
-        "password_file" | "psk_file" | "psk_hint" | "plugin" | "auth_plugin" => {
+        "password_file" => {
+            if rest.is_empty() {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "password_file expects a path",
+                );
+            } else {
+                acc.scope().password_file = Some(resolve_path(base_dir, rest));
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    "users and `$7$`/`$6$` hashes of `mosquitto_passwd`; read at start",
+                );
+            }
+        }
+        "psk_file" | "psk_hint" | "plugin" | "auth_plugin" => {
             acc.record(
                 path,
                 line_no,
@@ -1766,7 +1789,9 @@ fn resolve_security(acc: &mut Accumulator, listen: SocketAddr) -> Option<TlsFile
             }
         }
     } else {
-        if acc.effective_scope(0).allow_anonymous == Some(false) {
+        if acc.effective_scope(0).password_file.is_some() {
+            // Credentials decide: `allow_anonymous` unset is false.
+        } else if acc.effective_scope(0).allow_anonymous == Some(false) {
             acc.errors.push(
                 "CFG-002: `allow_anonymous false` requires TLS 1.3 mTLS (`certfile`, `keyfile`, `cafile`, `require_certificate true`, `mqttiumd_identities`)"
                     .to_owned(),
@@ -1948,6 +1973,54 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool) -> Limits {
         .unwrap_or(default_limits)
 }
 
+/// The authentication settings of each listener, from its effective scope:
+/// its password file read (a file that cannot be read, or a line of it that
+/// refuses it, refuses the configuration, naming the file and the line,
+/// never a hash; a file named by several scopes is read once). The
+/// pinned-certificate listener offers no credentials.
+fn resolve_auth(acc: &mut Accumulator, pinned: bool) -> Vec<crate::auth::gate::ListenerAuth> {
+    use crate::auth::passwd::PasswordFile;
+    let mut read: Vec<(PathBuf, std::sync::Arc<PasswordFile>)> = Vec::new();
+    let count = acc.listeners.len().max(1);
+    let mut scopes = Vec::with_capacity(count);
+    for index in 0..count {
+        let scope = acc.effective_scope(index).clone();
+        let passwords = match scope.password_file {
+            None => None,
+            Some(path) => match read.iter().find(|(known, _)| *known == path) {
+                Some((_, file)) => Some(std::sync::Arc::clone(file)),
+                None => match read_password_file(&path) {
+                    Ok(file) => {
+                        let file = std::sync::Arc::new(file);
+                        read.push((path, std::sync::Arc::clone(&file)));
+                        Some(file)
+                    }
+                    Err(error) => {
+                        acc.errors.push(error);
+                        None
+                    }
+                },
+            },
+        };
+        scopes.push(crate::auth::gate::ListenerAuth {
+            offered: !pinned,
+            allow_anonymous: scope.allow_anonymous.unwrap_or(false),
+            passwords,
+        });
+    }
+    scopes
+}
+
+/// Reads and parses a password file, the message naming the file and the
+/// line.
+fn read_password_file(path: &Path) -> Result<crate::auth::passwd::PasswordFile, String> {
+    let text = fs::read(path)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| format!("password_file {}: {e}", path.display()))?;
+    crate::auth::passwd::PasswordFile::parse(&text, crate::auth::passwd::MAX_ITERATIONS)
+        .map_err(|refusal| format!("password_file {}: {refusal}", path.display()))
+}
+
 pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), String> {
     let mut acc = Accumulator::default();
     if let Err(err) = parse_file(&mut acc, path, 0) {
@@ -1958,6 +2031,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     let tls = resolve_security(&mut acc, listen);
     let (storage_mode, db) = resolve_storage(&mut acc);
     let limits = resolve_limits(&mut acc, tls.is_some());
+    let auth = resolve_auth(&mut acc, tls.is_some());
 
     if let Some(facility) = acc.log_facility {
         for sink in &mut acc.sinks {
@@ -2000,6 +2074,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
             settings: acc.settings,
             listeners,
             reports: acc.reports,
+            auth,
         })
     } else {
         None
@@ -2152,7 +2227,8 @@ mqttiumd_delivery_shards 2
         assert!(!rep.ok);
         assert!(parsed.is_none());
 
-        // 4. password_file / acl_file / multi-listener refused (CFG-002).
+        // 4. multi-listener refused (CFG-002); a password file that cannot be
+        // read refuses the configuration.
         let multi = dir.join("multi.conf");
         fs::write(
             &multi,
@@ -2167,7 +2243,7 @@ mqttiumd_delivery_shards 2
                 .iter()
                 .filter(|r| r.status == DirectiveStatus::Blocking)
                 .count()
-                >= 2
+                >= 1
         );
 
         // 5. Explicit listener without allow_anonymous defaults to anonymous disabled (Mosquitto 2.x / SEC-005).
