@@ -4,12 +4,13 @@
 //!
 //! Two listeners under `per_listener_settings true`: the first allows
 //! anonymous access and has no password file, the second verifies names
-//! against one. A name sent on the first is not verified: once any
-//! listener verifies names, such a client is the anonymous principal
-//! whatever name it sends. Mosquitto 2.1.4 takes the claimed name as the
-//! user there (it takes over the verified user's session and uses its
-//! rights); the difference is stated: a verified identity is never
-//! matched by an unverified claim.
+//! against one. A name sent on the first cannot be verified: once any
+//! listener verifies names, a CONNECT that carries a user name there is
+//! refused as a credentials refusal; one without a name is anonymous.
+//! Mosquitto 2.1.4 takes the claimed name as the user there (it takes over
+//! the verified user's session and uses its rights); the difference is
+//! stated: an identity is never accepted where it cannot be verified once
+//! the broker verifies identities, and never silently downgraded.
 //!
 //! Users and passwords are made up for the tests.
 
@@ -407,13 +408,33 @@ fn a_claimed_name_does_not_take_a_verified_session() {
     }
 }
 
-/// A client that sends `alice` on the listener that verifies nothing has
-/// the anonymous rights only: neither `alice`'s section nor her `%u`
-/// pattern applies to it, in reading or in writing.
+/// A client that sends a user name on the listener that verifies nothing
+/// is refused as a credentials refusal (MQTT 5 0x87, 3.1.1 return code 5),
+/// with or without a password, whether the password file has a line for
+/// the name or not: an identity is never accepted where it cannot be
+/// verified, and never silently downgraded to anonymous. A client that
+/// sends no name is anonymous there, with the anonymous rights only:
+/// neither `alice`'s section nor her `%u` pattern applies to it, in
+/// reading or in writing.
 #[test]
-fn a_claimed_name_has_the_anonymous_rights() {
+fn a_name_sent_where_none_is_verified_is_refused() {
     let broker = Broker::start(MIXED, &USERS, 2);
     let (open_l, verified_l) = (broker.sockets[0], broker.sockets[1]);
+    for version in [V311, V5] {
+        let refusal = if version == V5 { 0x87 } else { 5 };
+        for (user, password) in [
+            (Some("alice"), None),
+            (Some("alice"), Some("a-pw")),
+            (Some("zed"), Some("x")),
+        ] {
+            let (code, assigned) = connack(open_l, &connect(version, "", true, user, password));
+            assert_eq!(
+                (code, assigned),
+                (refusal, false),
+                "v{version} {user:?} {password:?}"
+            );
+        }
+    }
     let (mut alice, ack) = open(
         verified_l,
         &connect(V311, "a", true, Some("alice"), Some("a-pw")),
@@ -421,18 +442,18 @@ fn a_claimed_name_has_the_anonymous_rights() {
     assert_eq!(ack, ACCEPTED);
     subscribe_qos1(&mut alice, "secret/#");
     subscribe_qos1(&mut alice, "users/alice/#");
-    let (mut claimed, ack) = open(open_l, &connect(V311, "c", true, Some("alice"), None));
+    let (mut unnamed, ack) = open(open_l, &connect(V311, "c", true, None, None));
     assert_eq!(ack, ACCEPTED);
     // What it may not write does not reach alice.
-    publish_qos1(&mut claimed, "secret/from-claim", 1);
-    publish_qos1(&mut claimed, "users/alice/from-claim", 2);
+    publish_qos1(&mut unnamed, "secret/from-claim", 1);
+    publish_qos1(&mut unnamed, "users/alice/from-claim", 2);
     assert!(
         topics_received(&mut alice, Duration::from_millis(500)).is_empty(),
-        "the claimed name wrote with alice's rights"
+        "the anonymous client wrote with alice's rights"
     );
     // What it may not read does not reach it; the anonymous section does.
     for filter in ["secret/#", "users/alice/#", "public/#"] {
-        subscribe_qos1(&mut claimed, filter);
+        subscribe_qos1(&mut unnamed, filter);
     }
     let (mut verified, _) = open(
         verified_l,
@@ -442,11 +463,11 @@ fn a_claimed_name_has_the_anonymous_rights() {
     publish_qos1(&mut verified, "users/alice/b", 2);
     let (mut anonymous, _) = open(open_l, &connect(V311, "n", true, None, None));
     publish_qos1(&mut anonymous, "public/b", 1);
-    let received = topics_received(&mut claimed, Duration::from_millis(500));
+    let received = topics_received(&mut unnamed, Duration::from_millis(500));
     assert_eq!(
         received,
         ["public/b"],
-        "the claimed name read with alice's rights"
+        "the anonymous client read with alice's rights"
     );
 }
 
@@ -478,10 +499,10 @@ fn a_removed_user_is_erased_beside_an_anonymous_listener() {
     assert_eq!(ack, ACCEPTED, "the removed user's session was kept");
 }
 
-/// The start-up report names the listener whose names are not verified
-/// and treated as anonymous.
+/// The start-up report names the listener where a CONNECT that carries a
+/// user name is refused, and why.
 #[test]
-fn the_report_names_a_listener_whose_names_are_anonymous() {
+fn the_report_names_a_listener_where_names_are_refused() {
     let broker = Broker::start(MIXED, &USERS, 2);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -493,7 +514,7 @@ fn the_report_names_a_listener_whose_names_are_anonymous() {
         if !warnings.is_empty() {
             let anonymous: Vec<&&str> = warnings
                 .iter()
-                .filter(|w| w.contains("treated as anonymous"))
+                .filter(|w| w.contains("a CONNECT that carries a user name is refused"))
                 .collect();
             assert_eq!(anonymous.len(), 1, "{warnings:?}");
             assert!(
@@ -604,4 +625,45 @@ fn a_claimed_session_is_not_inherited_when_names_become_verified() {
     );
     let (_, ack) = open(addr, &connect(V311, "n1", false, None, None));
     assert_eq!(ack, PRESENT, "an anonymous session was erased");
+}
+
+/// A reload that adds the first password file closes the live connections
+/// of the other listeners that sent a name (they were claims, which no
+/// longer stand for anybody); a later CONNECT with a name there is refused
+/// as a credentials refusal, and one without a name is anonymous as
+/// before.
+#[test]
+fn names_become_refused_where_unverified_when_a_reload_verifies_names() {
+    let before = "per_listener_settings true\n\
+                  listener 0 127.0.0.1\n\
+                  allow_anonymous true\n\
+                  listener 0 127.0.0.1\n\
+                  allow_anonymous true\n";
+    let broker = Broker::start(before, &USERS, 2);
+    let open_l = broker.sockets[0];
+    let (mut named, ack) = open(open_l, &connect(V311, "b", true, Some("bob"), None));
+    assert_eq!(ack, ACCEPTED, "a claimed name while no listener verifies");
+    let (mut unnamed, ack) = open(open_l, &connect(V311, "n", true, None, None));
+    assert_eq!(ack, ACCEPTED);
+    broker.rewrite(
+        "per_listener_settings true\n\
+         listener 0 127.0.0.1\n\
+         allow_anonymous true\n\
+         listener 0 127.0.0.1\n\
+         allow_anonymous false\n\
+         password_file @PASSWD@\n",
+    );
+    broker.hup_until_reloaded(1);
+    assert!(
+        closed_within(&mut named, Duration::from_secs(2)),
+        "the claimed name stayed connected"
+    );
+    assert!(alive(&mut unnamed), "the anonymous client was closed");
+    for version in [V311, V5] {
+        let refusal = if version == V5 { 0x87 } else { 5 };
+        let (code, _) = connack(open_l, &connect(version, "b2", true, Some("bob"), None));
+        assert_eq!(code, refusal, "v{version}");
+    }
+    let (_, ack) = open(open_l, &connect(V311, "n2", true, None, None));
+    assert_eq!(ack, ACCEPTED);
 }

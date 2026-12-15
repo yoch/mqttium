@@ -113,13 +113,19 @@ fn credential_matrix_as_mosquitto() {
         }
     }
     // Another listener verifies names: a name sent where none is verified
-    // is ignored, whatever it is; the client is anonymous.
+    // is refused, with or without a password, as a credentials refusal;
+    // no name is anonymous, as before.
     assert!(claimed_name_is_principal(&scopes[2..]));
     assert!(!claimed_name_is_principal(&scopes));
     for (name, password) in cases {
+        let want = if name.is_some() {
+            Decision::Refuse
+        } else {
+            anonymous.clone()
+        };
         assert_eq!(
             decide(&without_file(true), false, &creds(name, password)),
-            anonymous,
+            want,
             "{name:?}"
         );
         assert_eq!(
