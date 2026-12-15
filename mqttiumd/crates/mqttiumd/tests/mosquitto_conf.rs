@@ -520,3 +520,57 @@ fn check_config_listener_matrix() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The `check-config` row of `allow_anonymous false` says who can still
+/// connect on the listeners it covers: the users of the password file,
+/// the certificates of the pinned listener, or nobody where a listener
+/// has neither a password file nor anonymous access.
+#[test]
+fn check_config_says_who_connects_without_anonymous_access() {
+    let dir = temp_dir("anonymous-off");
+    let passwd = dir.join("passwd");
+    let zeros = format!("{}AA==", "A".repeat(84));
+    std::fs::write(&passwd, format!("alice:$7$101${zeros}${zeros}\n")).unwrap();
+    let row = |name: &str, body: &str| -> String {
+        let conf = dir.join(name);
+        std::fs::write(&conf, body).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["check-config", conf.to_str().unwrap()])
+            .output()
+            .expect("check-config");
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        let rows: Vec<String> = parsed["directives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["directive"] == "allow_anonymous")
+            .map(|d| d["reason"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(rows.len(), 1, "{name}: {parsed}");
+        rows[0].clone()
+    };
+    let passwords = row(
+        "passwords.conf",
+        &format!(
+            "listener 1883\nallow_anonymous false\npassword_file {}\n",
+            passwd.display()
+        ),
+    );
+    assert!(
+        passwords.contains("anonymous clients refused")
+            && passwords.contains("users of the password file")
+            && !passwords.contains("mTLS"),
+        "{passwords}"
+    );
+    let pinned = row(
+        "pinned.conf",
+        "listener 8883\ncertfile s.crt\nkeyfile s.key\ncafile ca.crt\nrequire_certificate true\nmqttiumd_identities ids.json\nallow_anonymous false\n",
+    );
+    assert!(pinned.contains("pinned certificate"), "{pinned}");
+    let nobody = row("nobody.conf", "listener 1883\nallow_anonymous false\n");
+    assert!(
+        nobody.contains("no client can connect") && !nobody.contains("mTLS"),
+        "{nobody}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
