@@ -55,9 +55,10 @@ impl ListenerAuth {
     /// admits only the anonymous principal; one that does admits it under
     /// `allow_anonymous`, and a user name when its password file has a line
     /// for it, or, without a password file, as a claimed name under
-    /// `allow_anonymous`.
+    /// `allow_anonymous` when `claimed` (`claimed_name_is_principal` of the
+    /// broker's scopes).
     #[must_use]
-    pub fn admits(&self, principal: Option<&[u8]>) -> bool {
+    pub fn admits(&self, principal: Option<&[u8]>, claimed: bool) -> bool {
         let Some(name) = principal else {
             return self.allow_anonymous;
         };
@@ -66,8 +67,15 @@ impl ListenerAuth {
         }
         match &self.passwords {
             Some(file) => std::str::from_utf8(name).is_ok_and(|name| file.contains(name)),
-            None => self.allow_anonymous && claimed_name_is_principal(),
+            None => self.allow_anonymous && claimed,
         }
+    }
+
+    /// Whether this scope verifies user names: it offers credentials and
+    /// has a password file.
+    #[must_use]
+    pub fn verifies_names(&self) -> bool {
+        self.offered && self.passwords.is_some()
     }
 
     /// The listener of a broker started from its command line: anonymous,
@@ -98,17 +106,25 @@ pub enum Decision {
 }
 
 /// Whether a user name that no password file verified is the client's
-/// principal (for the access rules and session ownership), as in
-/// Mosquitto. The one place this choice is made: `false` makes every such
-/// client the anonymous principal.
+/// principal (for the access rules, `%u` and session ownership), for a
+/// broker of these `scopes`. The one place this choice is made.
+///
+/// Only when no listener verifies names: the claimed name is then the
+/// principal, as in Mosquitto, and the start-up report says that any
+/// client can claim any name. As soon as one listener verifies names, a
+/// name sent where none is verified is ignored and the client is the
+/// anonymous principal: a verified identity is never matched by an
+/// unverified claim (Mosquitto takes the claim as the user, its session
+/// and its rights included).
 #[must_use]
-pub const fn claimed_name_is_principal() -> bool {
-    true
+pub fn claimed_name_is_principal(scopes: &[ListenerAuth]) -> bool {
+    !scopes.iter().any(ListenerAuth::verifies_names)
 }
 
-/// The decision on `credentials` under `scope`.
+/// The decision on `credentials` under `scope`; `claimed` is
+/// `claimed_name_is_principal` of the broker's scopes.
 #[must_use]
-pub fn decide(scope: &ListenerAuth, credentials: &Credentials) -> Decision {
+pub fn decide(scope: &ListenerAuth, claimed: bool, credentials: &Credentials) -> Decision {
     if !scope.offered {
         return if credentials.flagged {
             Decision::OutsideProfile
@@ -128,7 +144,7 @@ pub fn decide(scope: &ListenerAuth, credentials: &Credentials) -> Decision {
         &credentials.user_name,
         &credentials.password,
     ) {
-        (None, Some(name), _) if claimed_name_is_principal() => match anonymous() {
+        (None, Some(name), _) if claimed => match anonymous() {
             Decision::Admit(_) => admit(name),
             refused => refused,
         },
@@ -202,6 +218,8 @@ pub enum Settled {
 /// waiting for a verdict and the per-source count of pending hashes.
 pub struct AuthState {
     scopes: Vec<ListenerAuth>,
+    /// `claimed_name_is_principal` of `scopes`.
+    claimed: bool,
     /// Incremented by every reload that installs new tables.
     table_generation: u64,
     pool: Option<(Pool<PasswordFile>, ResultLane)>,
@@ -222,6 +240,7 @@ impl AuthState {
     pub fn new(scopes: Vec<ListenerAuth>, deadline: Duration) -> Self {
         let mut state = Self {
             scopes: Vec::new(),
+            claimed: true,
             table_generation: 0,
             pool: None,
             sources: SourceCounts::default(),
@@ -241,6 +260,7 @@ impl AuthState {
         if self.per_iteration.is_zero() && scopes.iter().any(|s| s.passwords.is_some()) {
             self.per_iteration = passwd::calibrate(iterations);
         }
+        self.claimed = claimed_name_is_principal(&scopes);
         self.scopes = scopes;
         self.table_generation = self.table_generation.wrapping_add(1);
         if let Some((pool, _)) = &self.pool {
@@ -284,7 +304,7 @@ impl AuthState {
     /// The decision on a CONNECT before any hash.
     #[must_use]
     pub fn decide(&self, listener: usize, credentials: &Credentials) -> Decision {
-        decide(self.scope(listener), credentials)
+        decide(self.scope(listener), self.claimed, credentials)
     }
 
     /// Queues `connect`'s password check.
@@ -495,7 +515,10 @@ impl AccessCheck for ScopedPolicy {
     }
 
     fn admits(&self, principal: Option<&[u8]>) -> bool {
-        self.scopes.iter().any(|scope| scope.admits(principal))
+        let claimed = claimed_name_is_principal(&self.scopes);
+        self.scopes
+            .iter()
+            .any(|scope| scope.admits(principal, claimed))
     }
 }
 

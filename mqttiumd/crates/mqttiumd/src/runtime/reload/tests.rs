@@ -113,8 +113,8 @@ fn reload_diff_claimed_names() {
 #[test]
 fn reload_diff_native_listener() {
     let native = [ListenerAuth::native()];
-    assert!(native[0].admits(None));
-    assert!(!native[0].admits(A));
+    assert!(native[0].admits(None, true));
+    assert!(!native[0].admits(A, true));
     let out = run(&native, &native, &[(1, 0, None)], &[None]);
     assert!(out.is_empty(), "{out:?}");
 }

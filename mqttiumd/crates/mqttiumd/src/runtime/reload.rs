@@ -772,7 +772,11 @@ pub(crate) fn affected<'a, K: Copy>(
     owners: impl IntoIterator<Item = Option<&'a [u8]>>,
 ) -> Affected<K> {
     let listeners = new.0.len().max(1);
-    let admitted_anywhere = |p: Option<&[u8]>| (0..listeners).any(|l| scope_of(new.0, l).admits(p));
+    // A name the new scopes do not verify admits nobody once one of them
+    // verifies names (`claimed_name_is_principal`).
+    let claimed = crate::auth::gate::claimed_name_is_principal(new.0);
+    let admitted_anywhere =
+        |p: Option<&[u8]>| (0..listeners).any(|l| scope_of(new.0, l).admits(p, claimed));
     let mut out = Affected {
         removed: BTreeSet::new(),
         closed: Vec::new(),
@@ -794,7 +798,7 @@ pub(crate) fn affected<'a, K: Copy>(
     }
     for (key, listener, principal) in live {
         let (was, is) = (scope_of(old.0, listener), scope_of(new.0, listener));
-        if !is.admits(principal) || line_changed(&was, &is, principal) {
+        if !is.admits(principal, claimed) || line_changed(&was, &is, principal) {
             out.closed.push(key);
         }
     }

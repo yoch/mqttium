@@ -86,8 +86,9 @@ fn credential_matrix_as_mosquitto() {
             Decision::Refuse,
             Decision::Refuse,
         ],
-        // no file, anonymous true: credentials ignored, the claimed name is
-        // the principal (`claimed_name_is_principal`)
+        // no file, anonymous true, no listener verifies names:
+        // credentials ignored, the claimed name is the principal
+        // (`claimed_name_is_principal`)
         [
             anonymous.clone(),
             anonymous.clone(),
@@ -105,12 +106,35 @@ fn credential_matrix_as_mosquitto() {
     for (scope, row) in scopes.iter().zip(expect) {
         for ((name, password), want) in cases.iter().zip(row) {
             assert_eq!(
-                decide(scope, &creds(*name, *password)),
+                decide(scope, true, &creds(*name, *password)),
                 want,
                 "{scope:?} {name:?}"
             );
         }
     }
+    // Another listener verifies names: a name sent where none is verified
+    // is ignored, whatever it is; the client is anonymous.
+    assert!(claimed_name_is_principal(&scopes[2..]));
+    assert!(!claimed_name_is_principal(&scopes));
+    for (name, password) in cases {
+        assert_eq!(
+            decide(&without_file(true), false, &creds(name, password)),
+            anonymous,
+            "{name:?}"
+        );
+        assert_eq!(
+            decide(&without_file(false), false, &creds(name, password)),
+            Decision::Refuse,
+            "{name:?}"
+        );
+    }
+    // A listener that does not offer credentials verifies nothing, even
+    // with a file.
+    let pinned = ListenerAuth {
+        offered: false,
+        ..with_file(false)
+    };
+    assert!(claimed_name_is_principal(&[pinned, without_file(true)]));
     let file = table();
     for ((name, password), want) in [
         ((Some("alice"), Some(&b"alice-pw"[..])), user("alice")),
@@ -130,12 +154,12 @@ fn credential_matrix_as_mosquitto() {
     let native = ListenerAuth::native();
     let mut empty = creds(None, None);
     empty.flagged = true;
-    assert_eq!(decide(&native, &empty), Decision::OutsideProfile);
+    assert_eq!(decide(&native, true, &empty), Decision::OutsideProfile);
     assert_eq!(
-        decide(&native, &creds(Some("alice"), None)),
+        decide(&native, true, &creds(Some("alice"), None)),
         Decision::OutsideProfile
     );
-    assert_eq!(decide(&native, &creds(None, None)), anonymous);
+    assert_eq!(decide(&native, true, &creds(None, None)), anonymous);
 }
 
 /// A user name longer than a session owner may be cannot own its session:
@@ -150,14 +174,18 @@ fn a_name_longer_than_an_owner_is_refused() {
     let limit = mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES;
     let at = "u".repeat(limit);
     let over = "u".repeat(limit + 1);
-    assert_eq!(decide(&open, &creds(Some(&at), None)), user(&at));
-    assert_eq!(decide(&open, &creds(Some(&over), None)), Decision::Refuse);
+    assert_eq!(decide(&open, true, &creds(Some(&at), None)), user(&at));
+    assert_eq!(
+        decide(&open, true, &creds(Some(&over), None)),
+        Decision::Refuse
+    );
 }
 
 /// The policy's `admits`: a user name is admitted where a password file
-/// has its line, or where names are claimed under anonymous access; the
-/// anonymous principal where anonymous access is allowed. Admitted on one
-/// listener is admitted. The access rules are not consulted.
+/// has its line, or where names are claimed under anonymous access and no
+/// listener verifies names; the anonymous principal where anonymous access
+/// is allowed. Admitted on one listener is admitted. The access rules are
+/// not consulted.
 #[test]
 fn the_scoped_policy_admits_who_some_listener_admits() {
     let scoped = |scopes: Vec<ListenerAuth>| {
@@ -179,8 +207,14 @@ fn the_scoped_policy_admits_who_some_listener_admits() {
     assert!(!policy.admits(bob), "a user with no line");
     assert!(!policy.admits(None), "anonymous with anonymous access off");
     let policy = scoped(vec![with_file(false), claimed(true)]);
-    assert!(policy.admits(bob), "a name claimed on the second listener");
+    assert!(
+        !policy.admits(bob),
+        "a name claimed beside a listener that verifies names"
+    );
+    assert!(policy.admits(alice));
     assert!(policy.admits(None));
+    let policy = scoped(vec![claimed(true), claimed(false)]);
+    assert!(policy.admits(bob), "a name claimed where none is verified");
     let policy = scoped(vec![claimed(false)]);
     assert!(
         !policy.admits(alice),

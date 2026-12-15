@@ -2197,12 +2197,18 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool, listeners: &[ParsedListener]
 }
 
 /// The start-up report's warnings about the security scopes: a scope where
-/// any client can claim any user name (no password file verifies them,
-/// anonymous access allowed), and a password or access file any user may
-/// read (Mosquitto warns and starts; so does this).
+/// no password file verifies user names under anonymous access (any client
+/// can claim any name there when no listener verifies names; once one
+/// does, names sent there are treated as anonymous:
+/// `auth::gate::claimed_name_is_principal`), and a password or access file
+/// any user may read (Mosquitto warns and starts; so does this).
 fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut acls: Vec<PathBuf> = Vec::new();
+    let verified_somewhere = listeners.iter().any(|listener| {
+        !matches!(listener.transport, ListenerTransport::Pinned(_))
+            && listener.security.password_file.is_some()
+    });
     for listener in listeners {
         let pinned = matches!(listener.transport, ListenerTransport::Pinned(_));
         let scope = &listener.security;
@@ -2214,8 +2220,13 @@ fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
             && scope.password_file.is_none()
             && scope.allow_anonymous == Some(true)
         {
+            let consequence = if verified_somewhere {
+                "names sent on this listener are not verified and are treated as anonymous"
+            } else {
+                "user names are not verified on this listener scope (no password_file): any client can claim any name"
+            };
             acc.warnings.push(format!(
-                "listener {} ({}): user names are not verified on this listener scope (no password_file): any client can claim any name",
+                "listener {} ({}): {consequence}",
                 listener.port,
                 listener.bind.describe()
             ));
