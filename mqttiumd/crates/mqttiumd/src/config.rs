@@ -3162,6 +3162,35 @@ log_dest file ./events.jsonl
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Access files that differ across listeners: `check-config` reports
+    /// the refusal the start gives, with the same message.
+    #[test]
+    fn access_files_that_differ_are_refused_by_check_config_as_at_start() {
+        let dir = temp_dir("acl-differ");
+        let acl = dir.join("acl");
+        fs::write(&acl, "topic readwrite #\n").unwrap();
+        let (report, parsed) = check(
+            &dir,
+            "differ.conf",
+            &format!(
+                "per_listener_settings true\nlistener 1883 127.0.0.1\nallow_anonymous true\nacl_file {}\nlistener 1884 127.0.0.1\nallow_anonymous true\n",
+                acl.display()
+            ),
+        );
+        let message = "listener port 1883 (address 127.0.0.1) has acl_file";
+        assert!(!report.ok, "{:?}", report.errors);
+        assert!(parsed.is_none());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.starts_with(message) && e.contains("every listener must have the same acl_file")),
+            "{:?}",
+            report.errors
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// One name for the store: `mqttiumd.sqlite` without `persistence_file`,
     /// `NAME.mqttiumd.sqlite` with `persistence_file NAME`, in
     /// `persistence_location` or, without one, in the working directory.
