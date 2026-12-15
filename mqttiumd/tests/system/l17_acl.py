@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mosquitto_clients as mc  # noqa: E402
 
 PASSWORD = "pw"
-USERS = ["bob", "alice", "writer", "dave", "eve", "e/f"]
+USERS = ["bob", "alice", "writer", "dave", "eve", "e/f", "$u"]
 
 ACL = """\
 # anonymous section
@@ -38,6 +38,8 @@ topic deny home/secret
 
 user alice
 topic readwrite #
+topic readwrite $c/#
+topic readwrite $u/#
 
 user writer
 topic write ret/#
@@ -50,6 +52,11 @@ topic deny devices/dave/secret
 pattern read devices/%u/#
 pattern readwrite clients/%c/#
 pattern deny zone/%u
+pattern readwrite %c/#
+pattern readwrite %u/#
+pattern read d/x-%u-y/#
+pattern read e/#
+pattern deny e/x-%u-y/#
 """
 
 # The same file without `write ret/#` for writer: the producer loses its right.
@@ -179,6 +186,26 @@ def matrix(run: Run, restart) -> dict[str, object]:
     out["r7 dave with ClientID p/q receives"] = run.received(dave_slash)
     out["r7 e/f receives"] = run.received(ef)
 
+    # R13: a rule reaches a topic that starts with `$` only when its own text
+    # does, before substitution: `%c/#` and `%u/#` give nothing to the
+    # ClientID `$c` nor to the user `$u`.
+    dollar_c = run.subscriber(None, "-V", "mqttv5", "-i", "$c", "-t", "$c/#", wait=6)
+    dollar_u = run.subscriber("$u", "-V", "mqttv5", "-t", "$u/#", wait=6)
+    # R14: a pattern with `%u` inside a level is literal text for a named
+    # user and never applies to an anonymous client, as a grant or a deny.
+    partial_anon = run.subscriber(None, "-V", "mqttv5", "-t", "d/#", "-t", "e/#", wait=6)
+    partial_dave = run.subscriber("dave", "-V", "mqttv5", "-t", "d/#", "-t", "e/#", wait=6)
+    settle()
+    out["r13 ClientID $c writes $c/x"] = acks(run.pub(None, "-V", "mqttv5", "-i", "$c", "-q", "1",
+                                                   "-t", "$c/x", "-m", "w"))
+    out["r13 user $u writes $u/x"] = acks(run.pub("$u", "-V", "mqttv5", "-q", "1", "-t", "$u/x", "-m", "w"))
+    for topic in ("$c/y", "$u/y", "d/x-%u-y/z", "d/x-dave-y/z", "e/x-%u-y/z", "e/x-dave-y/z", "e/q"):
+        run.pub("alice", "-q", "1", "-t", topic, "-m", "r13")
+    out["r13 ClientID $c receives"] = run.received(dollar_c)
+    out["r13 user $u receives"] = run.received(dollar_u)
+    out["r14 anonymous receives"] = run.received(partial_anon)
+    out["r14 dave receives"] = run.received(partial_dave)
+
     out["observer receives"] = run.received(observer)
 
     # R9: retained, with the producer's right then removed and given back.
@@ -225,6 +252,12 @@ def expected(check_retain_source: bool) -> dict[str, object]:
         "r7 dave with ClientID + receives": sorted(["zone/dave r7", "zone/other r7"]),
         "r7 dave with ClientID p/q receives": [],
         "r7 e/f receives": [],
+        "r13 ClientID $c writes $c/x": ["PUBACK 135", "not authorized 1"],
+        "r13 user $u writes $u/x": ["PUBACK 135", "not authorized 1"],
+        "r13 ClientID $c receives": [],
+        "r13 user $u receives": [],
+        "r14 anonymous receives": sorted(["e/x-%u-y/z r13", "e/x-dave-y/z r13", "e/q r13"]),
+        "r14 dave receives": sorted(["d/x-%u-y/z r13", "e/x-dave-y/z r13", "e/q r13"]),
         "r9 before alice served": ["ret/a kept"],
         "r9 before bob served": [],
         "r9 revoked alice served": [] if check_retain_source else ["ret/a kept"],
@@ -244,6 +277,7 @@ def expected(check_retain_source: bool) -> dict[str, object]:
         + [f"{t} r7" for t in ("devices/dave/x", "devices/dave/secret", "devices/bob/x", "zone/dave",
                                 "zone/other", "clients/dcli/x", "clients/zz/x", "clients/p/q/x",
                                 "devices/e/f/x")]
+        + [f"{t} r13" for t in ("d/x-%u-y/z", "d/x-dave-y/z", "e/x-%u-y/z", "e/x-dave-y/z", "e/q")]
     )
     return e
 
