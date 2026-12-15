@@ -350,9 +350,7 @@ impl AclRules {
             .iter()
             .all(|d| !applies(d) || disjoint(d, filter, Some(subst)))
             && self.patterns.grants.iter().any(|g| {
-                g.access & READ != 0
-                    && applies(&g.filter)
-                    && covers(&g.filter, filter, Some(subst))
+                g.access & READ != 0 && applies(&g.filter) && covers(&g.filter, filter, Some(subst))
             })
     }
 }
