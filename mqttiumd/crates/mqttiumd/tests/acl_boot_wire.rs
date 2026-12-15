@@ -1,7 +1,8 @@
 //! A broker started from a `mosquitto.conf` with an `acl_file` applies it
 //! (record 0081): a PUBLISH without the write right is refused with 0x87
 //! and not routed, its connection kept; a subscription wider than the rights
-//! is granted and receives only what its client may read.
+//! is granted and receives only what its client may read, judged by that
+//! client's own identity.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -19,8 +20,9 @@ struct Broker {
 }
 
 impl Broker {
-    fn start(acl: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("mqttiumd-acl-boot-{}", std::process::id()));
+    fn start(name: &str, acl: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("mqttiumd-acl-boot-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         std::fs::write(dir.join("acl"), acl).unwrap();
@@ -195,7 +197,7 @@ impl Client {
 
 #[test]
 fn a_broker_booted_with_an_acl_file_applies_it() {
-    let broker = Broker::start("topic readwrite ok/#\ntopic write w/#\n");
+    let broker = Broker::start("applies", "topic readwrite ok/#\ntopic write w/#\n");
     // Granted although wider than the rights: the read right is checked per
     // message.
     let mut observer = Client::connect(broker.addr, V5, "observer");
@@ -227,4 +229,39 @@ fn a_broker_booted_with_an_acl_file_applies_it() {
         "only the readable topic is delivered"
     );
     observer.alive();
+}
+
+/// The topic of the next packet, which must be a QoS 1 PUBLISH; it is
+/// acknowledged.
+fn received(client: &mut Client) -> Vec<u8> {
+    let (first, body) = client.read();
+    assert_eq!(first & 0xf6, 0x32, "a QoS 1 PUBLISH");
+    let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let id = &body[2 + len..4 + len];
+    client.send(&packet(0x40, id));
+    body[2..2 + len].to_vec()
+}
+
+#[test]
+fn each_subscriber_reads_by_its_own_client_id() {
+    // The publisher may write under `own/`; each client may read only its
+    // own level, by the `%c` pattern.
+    let broker = Broker::start("client_id", "topic write own/#\npattern read own/%c/#\n");
+    let mut sa = Client::connect(broker.addr, V5, "sa");
+    sa.subscribe(1, "own/#");
+    let mut sb = Client::connect(broker.addr, V5, "sb");
+    sb.subscribe(1, "own/#");
+    let mut publisher = Client::connect(broker.addr, V5, "publisher");
+    // In this order, a copy for the wrong subscriber would come first.
+    for (id, topic) in [(1, "own/sb/1"), (2, "own/sa/2"), (3, "own/sb/3")] {
+        publisher.publish(id, topic, 1);
+        let (first, puback) = publisher.read();
+        assert_eq!(first, 0x40);
+        assert!(puback.len() == 2 || puback[2] < 0x80, "{topic}: {puback:?}");
+    }
+    assert_eq!(received(&mut sa), b"own/sa/2");
+    assert_eq!(received(&mut sb), b"own/sb/1");
+    assert_eq!(received(&mut sb), b"own/sb/3");
+    sa.alive();
+    sb.alive();
 }
