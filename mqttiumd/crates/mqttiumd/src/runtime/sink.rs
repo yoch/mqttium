@@ -823,6 +823,34 @@ impl EffectSink for Sink<'_, '_> {
                         return offer.refuse(SubmitBlock::Closed);
                     }
                 };
+                // The CONNACK of an assigned ClientID carries it (0x12); the
+                // CONNECT was refused if the client's Maximum Packet Size
+                // could not hold it (`Runtime::connack_size`).
+                let bytes = match frame {
+                    OutboundFrame::Connack { session_present } => {
+                        match peer
+                            .cold
+                            .as_mut()
+                            .and_then(|cold| cold.assigned_client_id.take())
+                        {
+                            Some(assigned) => match codec::encode_connack(
+                                peer.version.unwrap_or_default(),
+                                &codec::ConnackInfo {
+                                    session_present,
+                                    assigned_client_id: Some(assigned.as_slice()),
+                                },
+                            ) {
+                                Ok(with_id) if with_id.len() <= peer.max_packet_bytes() => with_id,
+                                _ => {
+                                    self.close.push((generation, "outgoing_queue_full"));
+                                    return offer.refuse(SubmitBlock::Closed);
+                                }
+                            },
+                            None => bytes,
+                        }
+                    }
+                    _ => bytes,
+                };
                 #[cfg(feature = "mutants")]
                 let bytes =
                     crate::mutant::after_size_check(peer.version.unwrap_or_default(), frame, bytes);
