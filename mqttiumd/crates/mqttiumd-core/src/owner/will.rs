@@ -67,6 +67,9 @@ pub(super) struct State {
     /// inventory's start: a stored delivery that ends, or a retained value
     /// cleared or replaced, owes that read.
     stored: bool,
+    /// A policy reload is under way: no Will publication is planned until
+    /// it is done (`Owner::set_will_gated`).
+    gated: bool,
 }
 impl State {
     pub(super) const fn new() -> Self {
@@ -80,6 +83,7 @@ impl State {
             fanout: false,
             receipts: false,
             stored: false,
+            gated: false,
         }
     }
     fn owed(&self) -> bool {
@@ -172,11 +176,21 @@ impl Owner {
     /// change pending. A request for one meanwhile changes nothing.
     #[must_use]
     pub fn will_discovery_startable(&self) -> bool {
-        self.wills.owed()
+        !self.wills.gated
+            && self.wills.owed()
             && self.wills.read.is_none()
             && self.wills.flight.is_none()
             && self.lifecycle.is_empty()
             && !self.pubsub.control_pending()
+    }
+    /// Holds (`true`) or releases the planning of Will publications while
+    /// a policy reload is under way: a Will is judged under the policy in
+    /// force when it fires, never published by a user the reload removed.
+    /// While held no read of the inventory starts and a page read before
+    /// is answered "again"; the Wills stay owed, so the discovery the
+    /// caller asks for after releasing loses none.
+    pub fn set_will_gated(&mut self, gated: bool) {
+        self.wills.gated = gated;
     }
     /// Whether `token` is a deadline of the Wills.
     #[must_use]
@@ -255,7 +269,8 @@ impl Owner {
         self.wills.stored
     }
     pub(super) fn plan_will_discover(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
-        if self.wills.read.is_some()
+        if self.wills.gated
+            || self.wills.read.is_some()
             || self.wills.flight.is_some()
             || !self.wills.owed()
             || !self.lifecycle.is_empty()
@@ -313,6 +328,16 @@ impl Owner {
         {
             return Err(IMPOSSIBLE);
         }
+        // A policy reload is under way: the Will is read again once it is
+        // done, and judged then under the policy in force.
+        if self.wills.gated {
+            return Ok(changed(Change::Page {
+                next: read.after,
+                deferred: None,
+                again: true,
+                retry: None,
+            }));
+        }
         // Retained mutations are stored in the order they were admitted:
         // a retained QoS 0 command the owner holds, which a fence may make
         // it issue again, goes first (record 0071). The Will is read again
@@ -353,11 +378,15 @@ impl Owner {
         // nobody, its retained copy included, as Mosquitto drops it when it
         // fires; the CONNECT that carried it was accepted. It selects nobody,
         // so it reserves nothing.
-        let refused = !self.may_write(
-            intent.owner.as_ref().map(SharedBytes::as_slice),
-            intent.client_id.as_slice(),
-            intent.spec.topic.as_slice(),
-        );
+        // A Will of an owner no listener admits any longer (a user a
+        // reload removed) is refused as one its owner may not write.
+        let owner = intent.owner.as_ref().map(SharedBytes::as_slice);
+        let refused = !self.admits(owner)
+            || !self.may_write(
+                owner,
+                intent.client_id.as_slice(),
+                intent.spec.topic.as_slice(),
+            );
         let mut selected = if refused {
             super::routing::Selection::empty()
         } else {
@@ -898,6 +927,76 @@ mod tests {
                 "{owner_name:?} {topic:?} retain {retain}"
             );
         }
+    }
+
+    /// A Will whose owner no listener admits any longer (a user a reload
+    /// removed) is consumed and published to nobody, whatever its write
+    /// right; an admitted owner's Will is published.
+    #[test]
+    fn will_of_an_owner_admitted_nowhere_not_published() {
+        struct Removed(&'static [u8]);
+        impl crate::contract::access::AccessCheck for Removed {
+            fn can_read(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                true
+            }
+            fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                true
+            }
+            fn covers(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                true
+            }
+            fn admits(&self, principal: Option<&[u8]>) -> bool {
+                principal != Some(self.0)
+            }
+        }
+        for (owner_name, published) in [(&b"kept"[..], true), (b"gone", false)] {
+            let mut owner = world();
+            owner.set_access(alloc::sync::Arc::new(Removed(b"gone")));
+            let mut value = intent(9);
+            value.owner = Some(bytes(owner_name));
+            let effects = page(&mut owner, &value);
+            let (_, Effect::Persist { command }) = &effects[0] else {
+                panic!("the Will is consumed in every case");
+            };
+            let Recipe::WillPublication(publication) = command.recipe.get() else {
+                panic!("wrong recipe");
+            };
+            assert_eq!(publication.targets.is_empty(), !published, "{owner_name:?}");
+        }
+    }
+
+    /// While a policy reload holds the Wills, no read of the inventory
+    /// starts and a page read before the hold is answered "again" without
+    /// a publication; once released, the same Will is read and published.
+    #[test]
+    fn a_held_owner_publishes_no_will_until_released() {
+        let mut owner = world();
+        let value = intent(9);
+        let read = apply(&mut owner, Input::DiscoverWills);
+        let [(effect, Effect::LoadWills { .. })] = read.as_slice() else {
+            panic!("a read of the inventory: {read:?}");
+        };
+        // The page in flight when the reload begins.
+        owner.set_will_gated(true);
+        let answered = apply(
+            &mut owner,
+            Input::WillPage {
+                effect: *effect,
+                items: BoundedVec::from_slice(core::slice::from_ref(&value), 1).unwrap(),
+                next: None,
+            },
+        );
+        assert!(
+            answered.is_empty(),
+            "a Will was planned while held: {answered:?}"
+        );
+        assert!(!owner.will_discovery_startable());
+        assert!(owner.will_discovery_owed(), "the held Will was forgotten");
+        assert!(apply(&mut owner, Input::DiscoverWills).is_empty());
+        owner.set_will_gated(false);
+        assert!(owner.will_discovery_startable());
+        let effects = page(&mut owner, &value);
+        submitted(&effects);
     }
 
     /// A committed Will owes a scan to the sessions it stores a delivery
