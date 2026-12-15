@@ -21,12 +21,14 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
             snapshot_interval: None,
         },
         listen: "127.0.0.1:0".parse().unwrap(),
-        events: dir.join(format!("{name}.jsonl")),
+        events: Some(dir.join(format!("{name}.jsonl"))),
+        sinks: Vec::new(),
         event_level: mqttiumd::events::Level::Ops,
         limits: Limits::DEFAULT,
         hooks: Hooks::default(),
         tls: None,
         delivery_shards: 0,
+        settings: mqttiumd::settings::Settings::default(),
     }
 }
 
@@ -128,7 +130,7 @@ fn a_single_owner_run_releases_its_boot_timer_before_it_returns() {
     mqttiumd::net::configure_single_owner();
     assert_eq!(timer_descriptors(), 0);
     let served = config(&dir, "served");
-    let events = served.events.clone();
+    let events = served.events.clone().unwrap();
     let runner = std::thread::spawn(move || {
         let result = run(served);
         // The thread lives on, as a library caller's does.

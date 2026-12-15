@@ -128,10 +128,34 @@ pub fn run(config: Config) -> Result<(), Failure> {
                 snapshot_interval: Some(_),
             }
     ) || config.require_existing_db;
-    if disk_db_active && paths_collide_with_db(&config.events, &config.db) {
+    if disk_db_active
+        && let Some(file) = &config.events
+        && paths_collide_with_db(file, &config.db)
+    {
         return Err(Failure::plain("events_db_path_collision"));
     }
-    let events = Events::open_at(&config.events, config.event_level).map_err(event_failure)?;
+    let limits = config.limits.with_settings(config.settings.applied());
+    let journal = crate::events::Journal {
+        file: config.events.clone(),
+        sinks: config.sinks.clone(),
+    };
+    let events = Events::start(&journal, config.event_level)
+        .map_err(event_failure)?
+        .with_connection_messages(limits.settings.connection_messages);
+    // A Mosquitto database where the configuration places it is never
+    // opened: the journal says so.
+    if let Some(found) = &config.settings.mosquitto_db {
+        events
+            .emit(
+                "mosquitto_db_found",
+                json!({"details": {
+                    "path": found.display().to_string(),
+                    "read": false,
+                    "effect": "sessions, subscriptions and retained messages start empty",
+                }}),
+            )
+            .map_err(event_failure)?;
+    }
     // The experimental single-owner mode (`configure_single_owner`) serves
     // plain TCP without delivery shards: a library caller is refused here,
     // before anything is opened, as the command line refuses it.
@@ -194,7 +218,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             StoreHandle::Direct(&mut direct),
             Some(boot),
             security,
-            config.limits,
+            limits,
             0,
             &stop,
         );
@@ -235,7 +259,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         StoreHandle::Threaded(&mut writer),
         None,
         security,
-        config.limits,
+        limits,
         delivery_shards,
         &stop,
     );
