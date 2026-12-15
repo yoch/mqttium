@@ -615,6 +615,21 @@ impl Runtime<'_> {
             .is_some_and(|event| event.held.iter().any(|(g, _)| *g == generation))
     }
 
+    /// Tests: the pages of the event under way: whether one waits for its
+    /// answer, whether the purge has a cursor, how many deliveries it has
+    /// purged, and whether a deferred page waits for its retry.
+    #[cfg(test)]
+    pub(super) fn reload_pages(&self) -> Option<(bool, bool, u64, bool)> {
+        self.reload.event.as_deref().map(|event| {
+            (
+                event.page_out,
+                event.cursor.is_some(),
+                event.purged_obligations,
+                event.retry_at.is_some(),
+            )
+        })
+    }
+
     /// A held CONNECT reached its deadline: answered busy (MQTT 5 0x89,
     /// MQTT 3.1.1 return code 3), its connection closed.
     pub(super) fn reload_busy(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {

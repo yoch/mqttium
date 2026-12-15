@@ -202,3 +202,451 @@ fn reconcile_claimed_finishes_unclaimed_purged() {
         );
     });
 }
+
+/// No frame reaches `client` while the run is served for `wait`.
+fn silent_for(runtime: &mut Runtime<'_>, client: &mut TcpStream, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    client
+        .set_read_timeout(Some(Duration::from_millis(2)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let silent = loop {
+        match client.peek(&mut byte) {
+            Ok(_) => break false,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("the connection failed: {error}"),
+        }
+        if Instant::now() >= deadline {
+            break true;
+        }
+        pump(runtime);
+        let _ = runtime.reload_progress(Instant::now());
+    };
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    silent
+}
+
+/// Access rules of one text.
+fn rules(text: &[u8]) -> mqttiumd_contract::access::SharedAccess {
+    Arc::new(crate::auth::acl::AclPolicy::new(
+        crate::auth::acl::AclRules::parse(text).unwrap(),
+    ))
+}
+
+/// The journal's records of `kind`.
+fn records(directory: &Path, kind: &str) -> Vec<String> {
+    let pattern = format!("\"kind\":\"{kind}\"");
+    std::fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(&pattern))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A new anonymous connection subscribes to `t` at QoS 1; returns it once
+/// its SUBACK is read.
+fn subscribed(runtime: &mut Runtime<'_>, client_id: &[u8]) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut client) = connected(runtime, client_id);
+    runtime
+        .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+        .unwrap();
+    until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+    let (first, body) = served_frame(runtime, &mut client);
+    assert_eq!((first, body.last()), (0x90, Some(&1)), "SUBACK");
+    (generation, client)
+}
+
+/// Schedule 4: a retained QoS 1 write and a SUBSCRIBE whose retained
+/// replay are both drafted under the old policy commit before the event's
+/// purge, which then removes the replayed copy (unclaimed). After the
+/// event a SUBSCRIBE of the narrowed reader replays nothing (it may not
+/// read), and a reader that may read is not served a retained value whose
+/// producer may no longer write it (`check_retain_source`).
+#[test]
+fn reconcile_retained_in_flight_ordering() {
+    with_runtime(128, |runtime, directory| {
+        let (source, mut publisher) = connected(runtime, b"publisher");
+        let (reader, mut sub) = connected(runtime, b"narrowed");
+        // The retained write and the SUBSCRIBE, drafted under the old
+        // policy; the event begins before either is answered.
+        runtime.packet(source, 0x33, publish_body(1)).unwrap();
+        runtime
+            .packet(reader, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        until_reconciled(runtime, |r| r.reload.event.is_none());
+        assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        let (first, body) = served_frame(runtime, &mut sub);
+        assert_eq!((first, body.last()), (0x90, Some(&1)), "SUBACK");
+        let store =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert!(
+            store.retained.contains_key(b"t".as_slice()),
+            "the old retained write did not commit"
+        );
+        assert!(store.obligations.is_empty(), "the replayed copy was kept");
+        let completed = records(directory, "policy_reload_completed");
+        assert!(
+            completed[0].contains("\"purged_obligations\":1"),
+            "the old replay did not commit before the purge: {completed:?}"
+        );
+        assert!(
+            silent_for(runtime, &mut sub, Duration::from_millis(300)),
+            "the purged replay was sent"
+        );
+        // After the event: the narrowed reader is replayed nothing.
+        let (_, mut late) = subscribed(runtime, b"late");
+        assert!(
+            silent_for(runtime, &mut late, Duration::from_millis(300)),
+            "a narrowed reader was replayed a retained value"
+        );
+        // A reader that may read, a producer that may write: served.
+        runtime.reload_begin_rules(rules(b"topic readwrite t\n"), BTreeSet::new());
+        until_reconciled(runtime, |r| r.reload.event.is_none());
+        let (_, mut allowed) = subscribed(runtime, b"allowed");
+        let (first, _) = served_frame(runtime, &mut allowed);
+        assert_eq!(first & 0xf0, 0x30, "a permitted replay was not served");
+        // The producer (anonymous) may no longer write `t`: the retained
+        // value is not served to a reader that may read it.
+        runtime.reload_begin_rules(rules(b"topic read t\n"), BTreeSet::from([None]));
+        until_reconciled(runtime, |r| r.reload.event.is_none());
+        let (_, mut source_checked) = subscribed(runtime, b"source");
+        assert!(
+            silent_for(runtime, &mut source_checked, Duration::from_millis(300)),
+            "a retained value its producer may no longer write was served"
+        );
+    });
+}
+
+/// An offline anonymous subscriber of `t` (QoS 1) with `copies` QoS 1
+/// publications queued for it by an anonymous publisher, still connected.
+/// Returns the subscriber's session and the publisher.
+fn queued_for_offline(
+    runtime: &mut Runtime<'_>,
+    copies: u16,
+) -> (
+    mqttiumd_contract::ids::SessionId,
+    (ConnectionGeneration, TcpStream),
+) {
+    // The per-session count is kept only under a bound.
+    runtime.owner.set_queue_limit(1000);
+    let (subscriber, mut sub) = connected(runtime, b"narrowed");
+    runtime
+        .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+        .unwrap();
+    until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+    assert_eq!(read_frame(&mut sub).0, 0x90);
+    runtime.close(subscriber, "test_offline").unwrap();
+    runtime.drain_inputs().unwrap();
+    let session = runtime
+        .owner
+        .session_owners()
+        .next()
+        .map(|(guard, _, _)| guard.session)
+        .unwrap();
+    let (source, mut publisher) = connected(runtime, b"publisher");
+    for id in 1..=copies {
+        runtime.packet(source, 0x32, publish_body(id)).unwrap();
+        until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+        assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+    }
+    (session, (source, publisher))
+}
+
+/// Schedule 5: pages of the purge the store defers. The new policy stays
+/// in force during the stall (a publication does not select the narrowed
+/// reader), each deferral is journalled and the same page is sent again
+/// after its pause, a CONNECT of the narrowed principal held meanwhile is
+/// answered busy at its deadline; the event ends with exactly the queued
+/// copies purged, each once, and the session's queue count released.
+#[test]
+fn reconcile_stalled_retry_idempotent() {
+    with_runtime(128, |runtime, directory| {
+        let (session, (source, mut publisher)) = queued_for_offline(runtime, 5);
+        assert_eq!(obligations(directory), 5);
+        assert_eq!(runtime.owner.queued_count(session), Some(5));
+        let clock = crate::mono::Frozen::at(Instant::now());
+        runtime.reload.test_page_rows = Some(2);
+        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        // The first page (two copies) is applied; the second is not sent.
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.reload_pages() != Some((false, true, 2, false)) {
+            assert!(Instant::now() < deadline, "{:?}", runtime.reload_pages());
+            pump(runtime);
+            if runtime.reload_pages() == Some((false, true, 2, false)) {
+                break;
+            }
+            runtime.reload_progress(clock.now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(obligations(directory), 3);
+        // The next two pages sent are deferred by the store.
+        runtime.reload.test_deferrals = 2;
+        let mut published = false;
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(Instant::now() < deadline, "{:?}", runtime.reload_pages());
+            pump(runtime);
+            if runtime.reload_pages().map(|p| p.2) != Some(2) {
+                break;
+            }
+            runtime.reload_progress(clock.now()).unwrap();
+            if !published && records(directory, "policy_reload_deferred").len() == 1 {
+                // During the stall: the new policy is in force.
+                runtime.packet(source, 0x32, publish_body(6)).unwrap();
+                until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+                assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+                assert_eq!(
+                    obligations(directory),
+                    3,
+                    "a stalled event let the narrowed reader be selected"
+                );
+                published = true;
+            }
+            // Not before the pause: a deferred page waits its 50 ms.
+            if runtime.reload_pages() == Some((false, true, 2, true)) {
+                runtime.reload_progress(clock.now()).unwrap();
+                assert_eq!(
+                    runtime.reload_pages(),
+                    Some((false, true, 2, true)),
+                    "a deferred page was sent again before its pause"
+                );
+                clock.advance(Duration::from_millis(50));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(published);
+        let deferred = records(directory, "policy_reload_deferred");
+        assert_eq!(deferred.len(), 2, "{deferred:?}");
+        assert!(
+            deferred.iter().all(|r| r.contains("\"resumed\":true")),
+            "a deferred page was not resumed from its cursor: {deferred:?}"
+        );
+        assert_eq!(runtime.reload_pages().map(|p| p.2), Some(4));
+        assert_eq!(obligations(directory), 1);
+        // A long stall: a CONNECT of the narrowed principal is held, and
+        // answered busy at its deadline.
+        runtime.reload.test_deferrals = u32::MAX;
+        let (held, mut client) = accepted_peer(runtime);
+        runtime.connect(held, connect_packet(b"held")).unwrap();
+        assert!(runtime.reload_holds(held));
+        let created = runtime.peers[&held].created_instant(runtime.started);
+        for _ in 0..3 {
+            runtime.turn_at(clock.now()).unwrap();
+        }
+        clock.advance(created + CONNECT_DEADLINE - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(runtime.reload_holds(held), "answered before its deadline");
+        clock.advance(Duration::from_millis(1));
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(!runtime.reload_holds(held));
+        let (first, body) = read_frame(&mut client);
+        assert_eq!(
+            (first, body.get(1)),
+            (0x20, Some(&0x89)),
+            "not answered busy"
+        );
+        assert!(runtime.reload.event.is_some(), "the stalled event ended");
+        // The store answers again: the event ends.
+        runtime.reload.test_deferrals = 0;
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.reload.event.is_some() {
+            assert!(Instant::now() < deadline, "{:?}", runtime.reload_pages());
+            pump(runtime);
+            clock.advance(Duration::from_millis(50));
+            runtime.reload_progress(clock.now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(obligations(directory), 0);
+        let completed = records(directory, "policy_reload_completed");
+        assert!(
+            completed[0].contains("\"purged_obligations\":5"),
+            "{completed:?}"
+        );
+        until(runtime, |r| r.owner.queued_count(session).unwrap_or(0) == 0);
+    });
+}
+
+/// Schedule 5, its other half: only a page the store could not decide
+/// (`Unavailable`) is sent again. Any other answer of the store to a page
+/// is the run's failure (the fatal stop), not a retry.
+#[test]
+fn reconcile_store_fault_other_than_unavailable_is_fatal() {
+    use mqttiumd_store_api::ReadError;
+    for fault in [
+        ReadError::InvalidData,
+        ReadError::LimitExceeded,
+        ReadError::Io,
+        ReadError::AllocationFailed,
+    ] {
+        with_runtime(128, |runtime, directory| {
+            queued_for_offline(runtime, 1);
+            runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+            let generation = runtime.reload.generation.wrapping_add(1);
+            runtime.reload_progress(Instant::now()).unwrap();
+            assert_eq!(
+                runtime.reload_pages().map(|p| p.0),
+                Some(true),
+                "the first page was not sent"
+            );
+            let failure = runtime
+                .reconcile_page_done(generation, Err(fault))
+                .expect_err("a store fault was taken as a deferral");
+            assert_eq!(
+                (failure.code, failure.read.map(|(error, _)| error)),
+                ("durable_read", Some(fault))
+            );
+            assert!(records(directory, "policy_reload_deferred").is_empty());
+        });
+    }
+}
+
+/// Listeners that offer credentials, anonymous access allowed, no
+/// password file: a claimed user name is the principal.
+fn claimed_names() -> crate::auth::gate::AuthState {
+    crate::auth::gate::AuthState::new(
+        vec![crate::auth::gate::ListenerAuth {
+            offered: true,
+            allow_anonymous: true,
+            passwords: None,
+        }],
+        CONNECT_DEADLINE,
+    )
+}
+
+/// A CONNECT of `client` that claims the user name `user`.
+fn connect_as(client: &[u8], user: &str) -> codec::Connect {
+    codec::Connect {
+        credentials: codec::Credentials {
+            user_name: Some(user.into()),
+            password: None,
+            flagged: true,
+        },
+        ..connect_packet(client)
+    }
+}
+
+/// The start-up pass on the run's store under `rules`, driven to its end
+/// as the start of a run drives it; returns its journal record.
+fn startup_pass(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    rules: mqttiumd_contract::access::SharedAccess,
+) -> String {
+    runtime.access = rules;
+    runtime.reload_startup_begin().unwrap();
+    until_reconciled(runtime, |r| r.reload.event.is_none());
+    records(directory, "policy_startup_pass")
+        .pop()
+        .expect("a start-up pass record")
+}
+
+/// Schedule 6: a run stops in the middle of an event, one page of its
+/// purge committed. The next start's total pass, under the rules in
+/// force, purges every remaining unclaimed copy the reader may no longer
+/// read, keeps the copy already claimed for sending (within the window:
+/// the one rule), and ends the session of an owner no listener admits. A
+/// second start's pass changes nothing.
+#[test]
+fn reconcile_crash_mid_event_startup_total() {
+    let directory = Directory::new();
+    let run = |test: &mut dyn FnMut(&mut Runtime<'_>, &Path)| {
+        with_runtime_at(
+            &directory.0,
+            128,
+            128,
+            TestWriter::Single(Arc::new(crate::session_time::SystemClock::new().unwrap())),
+            Hooks::default(),
+            |runtime, directory| test(runtime, directory),
+        );
+    };
+    let mut purged_before = 0;
+    run(&mut |runtime, directory| {
+        runtime.auth = claimed_names();
+        // A user's detached session.
+        let (gone, mut socket) = peer(runtime);
+        runtime
+            .connect(gone, connect_as(b"gone-client", "gone"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut socket).0, 0x20);
+        runtime.close(gone, "test_offline").unwrap();
+        runtime.drain_inputs().unwrap();
+        // A connected reader with a window of one: one copy claimed.
+        let (claimed, mut reader) = peer(runtime);
+        runtime
+            .connect(
+                claimed,
+                codec::Connect {
+                    receive_maximum: 1,
+                    ..connect_packet(b"claimed")
+                },
+            )
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut reader).0, 0x20);
+        runtime
+            .packet(claimed, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut reader).0, 0x90);
+        // An offline reader with five copies queued.
+        queued_for_offline(runtime, 5);
+        assert_eq!(served_frame(runtime, &mut reader).0 & 0xf0, 0x30);
+        assert_eq!(obligations(directory), 10);
+        // The event begins; one page commits; the run stops there.
+        runtime.reload.test_page_rows = Some(2);
+        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        let deadline = Instant::now() + PATIENCE;
+        let first_page = |r: &Runtime<'_>| {
+            r.reload_pages()
+                .filter(|&(out, cursor, _, _)| !out && cursor)
+                .map(|p| p.2)
+        };
+        while first_page(runtime).is_none() {
+            assert!(Instant::now() < deadline, "{:?}", runtime.reload_pages());
+            pump(runtime);
+            if first_page(runtime).is_some() {
+                break;
+            }
+            runtime.reload_progress(Instant::now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        purged_before = first_page(runtime).unwrap();
+        assert!(purged_before > 0, "the first page purged nothing");
+        assert_eq!(obligations(directory) as u64, 10 - purged_before);
+        assert!(records(directory, "policy_reload_completed").is_empty());
+    });
+    run(&mut |runtime, directory| {
+        assert_eq!(runtime.owner.session_owners().count(), 4);
+        let pass = startup_pass(runtime, directory, narrowing_rules());
+        assert!(pass.contains("\"closed_sessions\":1"), "{pass}");
+        assert!(
+            pass.contains(&format!("\"purged_obligations\":{}", 9 - purged_before)),
+            "{pass}"
+        );
+        assert_eq!(obligations(directory), 1, "the claimed copy was not kept");
+        assert!(
+            runtime
+                .owner
+                .session_owners()
+                .all(|(_, owner, _)| owner.is_none()),
+            "the session of an owner no listener admits survived"
+        );
+    });
+    run(&mut |runtime, directory| {
+        let pass = startup_pass(runtime, directory, narrowing_rules());
+        assert!(
+            pass.contains("\"closed_sessions\":0") && pass.contains("\"purged_obligations\":0"),
+            "a second pass changed something: {pass}"
+        );
+        assert_eq!(obligations(directory), 1);
+        assert_eq!(runtime.owner.session_owners().count(), 3);
+    });
+}
