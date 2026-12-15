@@ -587,6 +587,181 @@ pub fn reconcile_purge_skips_started_and_is_idempotent<S: DurableStore>(
     assert_eq!(w.store.snapshot().expect("snapshot"), after);
 }
 
+/// A Will publication of `will` to `target` (or nobody), with
+/// `live_retain` as given.
+fn will_to_nobody(
+    epoch: RunEpoch,
+    route_revision: Revision,
+    sequence: u64,
+    will: OperationId,
+    topic: &[u8],
+    live_retain: Option<u16>,
+    target: Option<SessionId>,
+) -> Command {
+    use mqttiumd_contract::capacity::{
+        BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References,
+    };
+    use mqttiumd_contract::command::{Costs, DeliveryCause, PayloadRef, Target};
+    use mqttiumd_contract::ids::{LogicalOwnerId, PayloadId, PayloadSeq};
+    let payload = PayloadRef {
+        id: PayloadId::new(
+            super::conformance::INCARNATION,
+            epoch,
+            LogicalOwnerId::new(0),
+            PayloadSeq::new(sequence),
+        ),
+        length: PayloadBytes::new(4),
+    };
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::WillPublication(
+            mqttiumd_contract::will::WillPublication {
+                operation: operation_id(epoch, sequence),
+                will,
+                publication: super::conformance::publication_id(epoch, sequence),
+                route_revision,
+                topic: bytes(topic),
+                payload,
+                costs: Costs {
+                    payload_bytes: payload.length,
+                    references: References::new(
+                        u64::from(live_retain.is_some()) + u64::from(target.is_some()),
+                    ),
+                    exchange_slots: ExchangeSlots::ZERO,
+                    receipt_slots: ReceiptSlots::new(1),
+                },
+                targets: BoundedVec::from_slice(
+                    &target
+                        .map(|session| Target {
+                            session,
+                            session_revision: Revision::new(1),
+                            delivery: DeliveryId {
+                                publication: super::conformance::publication_id(epoch, sequence),
+                                index: 0,
+                            },
+                            effective_qos: Qos::AtLeastOnce,
+                            cause: DeliveryCause::LiveExact,
+                        })
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                    1,
+                )
+                .expect("at most one"),
+                live_retain: live_retain.map(mqttiumd_contract::retained::RetainMask::from_u16),
+            },
+        ))
+        .expect("well formed"),
+        payload: Some(bytes(b"gone")),
+    }
+}
+
+/// The Pending retained Will of a session of `owner` on `topic`.
+fn pending_retained_will<S: DurableStore>(
+    w: &mut World<S>,
+    sequence: u64,
+    client: &[u8],
+    owner: &[u8],
+    topic: &[u8],
+) -> OperationId {
+    let guard = opened(
+        open_as(
+            &mut w.store,
+            w.epoch,
+            sequence,
+            client,
+            Some(owner),
+            None,
+            false,
+            Some(will(topic, Qos::AtLeastOnce, true)),
+        ),
+        w.epoch,
+        sequence,
+    );
+    assert!(
+        w.store
+            .apply(&lifecycle(
+                operation_id(w.epoch, sequence + 1),
+                SessionAction::EndWill {
+                    guard,
+                    expiry: SessionExpiry::OnDisconnect,
+                    observed_at: 0,
+                    publish: true,
+                },
+            ))
+            .committed_now()
+    );
+    guard.opened_by.expect("an Open")
+}
+
+/// A retained Will refused when it fires (its owner may no longer write its
+/// topic) is consumed with no retained write and no receiver: the retained
+/// value of its topic and every other row stay as they were. A mask on a
+/// non-retained Will, and receivers without a mask on a retained one, stay
+/// refused.
+pub fn retained_will_refused_at_fire<S: DurableStore>(w: &mut World<S>) {
+    // bob's retained Will sets the retained value of the topic.
+    let bob = pending_retained_will(w, 300, b"bob-c", b"bob", b"r/w");
+    let route_revision = w.store.snapshot().expect("snapshot").route_revision;
+    let fired = will_to_nobody(w.epoch, route_revision, 302, bob, b"r/w", Some(0), None);
+    assert!(w.store.apply(&fired).committed_now());
+    let alice = pending_retained_will(w, 303, b"alice-c", b"alice", b"r/w");
+    let before = w.store.snapshot().expect("snapshot");
+    // Receivers without a mask on a retained Will: refused, nothing changes.
+    let with_target = will_to_nobody(w.epoch, route_revision, 305, alice, b"r/w", None, Some(w.b));
+    assert!(!w.store.apply(&with_target).committed_now());
+    assert_eq!(owned_state(&w.store.snapshot().expect("snapshot")), owned_state(&before));
+    // Refused at fire: consumed, nothing else changes.
+    let refused_fire = will_to_nobody(w.epoch, route_revision, 306, alice, b"r/w", None, None);
+    let applied = w.store.apply(&refused_fire);
+    assert!(applied.committed_now(), "{applied:?}");
+    let after = w.store.snapshot().expect("snapshot");
+    assert!(!after.wills.contains_key(&alice), "the Will is consumed");
+    assert_eq!(after.retained, before.retained, "the retained value is untouched");
+    assert_eq!(after.sessions, before.sessions);
+    assert_eq!(after.obligations, before.obligations);
+    assert_eq!(after.payloads, before.payloads);
+    assert_eq!(after.accounts.references, before.accounts.references);
+    assert_eq!(after.accounts.payload_bytes, before.accounts.payload_bytes);
+    assert_eq!(accounts_match_what_is_held(&after), Ok(()));
+    // A mask on a non-retained Will stays refused.
+    let carol = opened(
+        open_as(
+            &mut w.store,
+            w.epoch,
+            307,
+            b"carol-c",
+            Some(b"carol"),
+            None,
+            false,
+            Some(will(b"r/w", Qos::AtLeastOnce, false)),
+        ),
+        w.epoch,
+        307,
+    );
+    assert!(
+        w.store
+            .apply(&lifecycle(
+                operation_id(w.epoch, 308),
+                SessionAction::EndWill {
+                    guard: carol,
+                    expiry: SessionExpiry::OnDisconnect,
+                    observed_at: 0,
+                    publish: true,
+                },
+            ))
+            .committed_now()
+    );
+    let masked = will_to_nobody(
+        w.epoch,
+        route_revision,
+        309,
+        carol.opened_by.expect("an Open"),
+        b"r/w",
+        Some(0),
+        None,
+    );
+    assert!(!w.store.apply(&masked).committed_now());
+}
+
 /// Every test of this module against one store.
 pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     let mut world = World::with_limits(make, limits());
@@ -596,4 +771,5 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     policy_revoked_erases_detached_without_will(make);
     reconcile_purge_skips_started_and_is_idempotent(make);
     super::retained_conformance::retained_records_producer_owner(make);
+    retained_will_refused_at_fire(&mut World::with_limits(make, limits()));
 }
