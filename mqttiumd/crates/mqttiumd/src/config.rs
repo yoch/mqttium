@@ -3162,6 +3162,34 @@ log_dest file ./events.jsonl
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// One name for the store: `mqttiumd.sqlite` without `persistence_file`,
+    /// `NAME.mqttiumd.sqlite` with `persistence_file NAME`, in
+    /// `persistence_location` or, without one, in the working directory.
+    #[test]
+    fn the_store_has_one_name_with_or_without_a_location() {
+        let dir = temp_dir("store-name");
+        let head = "listener 1883 127.0.0.1\nallow_anonymous true\npersistence true\n";
+        let located = format!("persistence_location {}/\n", dir.display());
+        for (name, tail, store) in [
+            ("located", located.clone(), dir.join("mqttiumd.sqlite")),
+            (
+                "located-named",
+                format!("{located}persistence_file broker.db\n"),
+                dir.join("broker.db.mqttiumd.sqlite"),
+            ),
+            ("working", String::new(), PathBuf::from("mqttiumd.sqlite")),
+            (
+                "working-named",
+                "persistence_file broker.db\n".to_owned(),
+                PathBuf::from("broker.db.mqttiumd.sqlite"),
+            ),
+        ] {
+            let (_, parsed) = check(&dir, &format!("{name}.conf"), &format!("{head}{tail}"));
+            assert_eq!(parsed.unwrap().db, Some(store), "{name}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The 2.1 plugin form of the password and access files is read as
     /// the old directives: the same status for the same file.
     #[test]
