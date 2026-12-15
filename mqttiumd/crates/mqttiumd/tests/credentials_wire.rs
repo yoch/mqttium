@@ -635,19 +635,122 @@ fn ill_formed_user_names(version: u8) -> Vec<(&'static str, Answer)> {
 
 #[test]
 fn a_flagged_user_name_is_read() {
-    let answer = flagged_user_name(V5);
+    // A listener that admits any client and ignores credentials (no
+    // password file): the CONNECT below with the User Name Flag clear is
+    // admitted (the guard), so only the missing User Name can refuse it.
+    let broker = start("allow_anonymous true\n", &[]);
+    let admitted = ask(broker.addr, &connect(V5, "absent-user-guard", None, None));
     assert!(
-        accepted(&answer),
-        "conformance-assert: user-name-read (User Name Flag 1 with its User Name: {answer:?})"
+        accepted(&admitted),
+        "conformance-guard: absent-user-admitted-without-the-flag ({admitted:?})"
+    );
+    // The same CONNECT with the User Name Flag set: the payload ends where
+    // the User Name should be. Nothing is written after it; the answer is
+    // read passively until the close or 5 s.
+    let mut packet = connect(V5, "absent-user-check", None, None);
+    assert_eq!(packet[9] & 0x80, 0, "the Connect Flags byte");
+    packet[9] |= 0x80;
+    let mut stream = TcpStream::connect(broker.addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(&packet).unwrap();
+    let mut seen = Vec::new();
+    let closed = loop {
+        match stream.peek(&mut [0u8; 1]) {
+            Ok(0) => break true,
+            Ok(_) => match read_packet(&mut stream) {
+                Some(read) => seen.push(read),
+                None => break true,
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break false;
+            }
+            Err(_) => break true,
+        }
+    };
+    assert!(
+        closed
+            && match seen.as_slice() {
+                [] => true,
+                [(0x20, connack)] => connack.get(1).is_some_and(|code| *code >= 0x80),
+                _ => false,
+            },
+        "conformance-assert: user-name-read (User Name Flag 1 and no User Name: read {seen:02x?}, closed {closed}; want the close, after at most a CONNACK of reason 0x80 or above)"
+    );
+    // The User Name, when present, is the one judged: a password-file
+    // listener admits the right pair and not another.
+    let present = flagged_user_name(V5);
+    assert!(
+        accepted(&present),
+        "the User Name present is the one judged ({present:?})"
     );
 }
 
 #[test]
 fn a_flagged_password_is_read() {
-    let answer = flagged_password(V5);
+    // A listener that admits any client and ignores credentials (no
+    // password file): the CONNECT below with the Password Flag clear is
+    // admitted (the guard), so only the missing Password can refuse it.
+    let broker = start("allow_anonymous true\n", &[]);
+    let admitted = ask(
+        broker.addr,
+        &connect(V5, "absent-password-guard", Some("alice"), None),
+    );
     assert!(
-        accepted(&answer),
-        "conformance-assert: password-read (Password Flag 1 with its Password: {answer:?})"
+        accepted(&admitted),
+        "conformance-guard: absent-password-admitted-without-the-flag ({admitted:?})"
+    );
+    // The same CONNECT with the Password Flag set: the payload ends where
+    // the Password should be. Nothing is written after it; the answer is
+    // read passively until the close or 5 s.
+    let mut packet = connect(V5, "absent-password-check", Some("alice"), None);
+    assert_eq!(packet[9] & 0x40, 0, "the Connect Flags byte");
+    packet[9] |= 0x40;
+    let mut stream = TcpStream::connect(broker.addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(&packet).unwrap();
+    let mut seen = Vec::new();
+    let closed = loop {
+        match stream.peek(&mut [0u8; 1]) {
+            Ok(0) => break true,
+            Ok(_) => match read_packet(&mut stream) {
+                Some(read) => seen.push(read),
+                None => break true,
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break false;
+            }
+            Err(_) => break true,
+        }
+    };
+    assert!(
+        closed
+            && match seen.as_slice() {
+                [] => true,
+                [(0x20, connack)] => connack.get(1).is_some_and(|code| *code >= 0x80),
+                _ => false,
+            },
+        "conformance-assert: password-read (Password Flag 1 and no Password: read {seen:02x?}, closed {closed}; want the close, after at most a CONNACK of reason 0x80 or above)"
+    );
+    // The Password, when present, is the one judged: a password-file
+    // listener admits the right pair and not another.
+    let present = flagged_password(V5);
+    assert!(
+        accepted(&present),
+        "the Password present is the one judged ({present:?})"
     );
 }
 
@@ -663,19 +766,115 @@ fn an_ill_formed_user_name_is_refused() {
 
 #[test]
 fn a_legacy_flagged_user_name_is_read() {
-    let answer = flagged_user_name(V311);
+    // A listener that admits any client and ignores credentials (no
+    // password file): the CONNECT below with the User Name Flag clear is
+    // admitted (the guard), so only the missing User Name can refuse it.
+    let broker = start("allow_anonymous true\n", &[]);
+    let admitted = ask(
+        broker.addr,
+        &connect(V311, "legacy-absent-user-guard", None, None),
+    );
     assert!(
-        accepted(&answer),
-        "conformance-assert: legacy-user-name-read (User Name Flag 1 with its User Name: {answer:?})"
+        accepted(&admitted),
+        "conformance-guard: legacy-absent-user-admitted-without-the-flag ({admitted:?})"
+    );
+    // The same CONNECT with the User Name Flag set: the payload ends where
+    // the User Name should be. Nothing is written after it; the answer is
+    // read passively until the close or 5 s.
+    let mut packet = connect(V311, "legacy-absent-user-check", None, None);
+    assert_eq!(packet[9] & 0x80, 0, "the Connect Flags byte");
+    packet[9] |= 0x80;
+    let mut stream = TcpStream::connect(broker.addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(&packet).unwrap();
+    let mut seen = Vec::new();
+    let closed = loop {
+        match stream.peek(&mut [0u8; 1]) {
+            Ok(0) => break true,
+            Ok(_) => match read_packet(&mut stream) {
+                Some(read) => seen.push(read),
+                None => break true,
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break false;
+            }
+            Err(_) => break true,
+        }
+    };
+    assert!(
+        closed && seen.is_empty(),
+        "conformance-assert: legacy-user-name-read (User Name Flag 1 and no User Name: read {seen:02x?}, closed {closed}; want the close without a CONNACK)"
+    );
+    // The User Name, when present, is the one judged: a password-file
+    // listener admits the right pair and not another.
+    let present = flagged_user_name(V311);
+    assert!(
+        accepted(&present),
+        "the User Name present is the one judged ({present:?})"
     );
 }
 
 #[test]
 fn a_legacy_flagged_password_is_read() {
-    let answer = flagged_password(V311);
+    // A listener that admits any client and ignores credentials (no
+    // password file): the CONNECT below with the Password Flag clear is
+    // admitted (the guard), so only the missing Password can refuse it.
+    let broker = start("allow_anonymous true\n", &[]);
+    let admitted = ask(
+        broker.addr,
+        &connect(V311, "legacy-absent-password-guard", Some("alice"), None),
+    );
     assert!(
-        accepted(&answer),
-        "conformance-assert: legacy-password-read (Password Flag 1 with its Password: {answer:?})"
+        accepted(&admitted),
+        "conformance-guard: legacy-absent-password-admitted-without-the-flag ({admitted:?})"
+    );
+    // The same CONNECT with the Password Flag set: the payload ends where
+    // the Password should be. Nothing is written after it; the answer is
+    // read passively until the close or 5 s.
+    let mut packet = connect(V311, "legacy-absent-password-check", Some("alice"), None);
+    assert_eq!(packet[9] & 0x40, 0, "the Connect Flags byte");
+    packet[9] |= 0x40;
+    let mut stream = TcpStream::connect(broker.addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(&packet).unwrap();
+    let mut seen = Vec::new();
+    let closed = loop {
+        match stream.peek(&mut [0u8; 1]) {
+            Ok(0) => break true,
+            Ok(_) => match read_packet(&mut stream) {
+                Some(read) => seen.push(read),
+                None => break true,
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break false;
+            }
+            Err(_) => break true,
+        }
+    };
+    assert!(
+        closed && seen.is_empty(),
+        "conformance-assert: legacy-password-read (Password Flag 1 and no Password: read {seen:02x?}, closed {closed}; want the close without a CONNACK)"
+    );
+    // The Password, when present, is the one judged: a password-file
+    // listener admits the right pair and not another.
+    let present = flagged_password(V311);
+    assert!(
+        accepted(&present),
+        "the Password present is the one judged ({present:?})"
     );
 }
 
