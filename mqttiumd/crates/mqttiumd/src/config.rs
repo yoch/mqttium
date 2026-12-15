@@ -194,7 +194,7 @@ impl TlsFloor {
 }
 
 /// The transport of a listener.
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ListenerTransport {
     /// Plain TCP.
     Plain,

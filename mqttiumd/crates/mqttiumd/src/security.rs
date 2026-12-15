@@ -37,7 +37,7 @@ const MAX_CLIENT_IDS: usize = 4_096;
 const MAX_RULES: usize = 16_384;
 const FIELD_BYTES: usize = 1024;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TlsFiles {
     pub cert: PathBuf,
     pub key: PathBuf,
