@@ -3277,7 +3277,7 @@
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
-        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+        "note": "Mosquitto 2.1.4 supports the Will Delay Interval and admits, with CONNACK 0x00, the CONNECT this profile refuses for it (0x83), so the refusal this witness reads never comes; it then closes that connection on the CONNECT written behind it (a second CONNECT, a Protocol Error), and the holder of that ClientID still answers its PINGREQs. The statement binds a server that refuses the CONNECT, which Mosquitto does not here."
       }
     },
     {
@@ -5631,7 +5631,7 @@
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
-        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+        "note": "Mosquitto 2.1.4 supports the Will Delay Interval and admits, with CONNACK 0x00 and Session Present 1, the CONNECT on a stored session this profile refuses for it (0x83), so the refusal this witness reads never comes. The statement binds a server that refuses the CONNECT, which Mosquitto does not here."
       },
       "review": {
         "verdict": "sound",
