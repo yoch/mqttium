@@ -788,11 +788,8 @@ impl EffectSink for Sink<'_, '_> {
                     });
                     return offer.accept_mut(|_| {});
                 }
-                let bytes = match codec::encode_frame_bytes_announcing(
-                    peer.version.unwrap_or_default(),
-                    frame,
-                    self.limits.settings.announced_packet_bytes(),
-                ) {
+                let bytes = match codec::encode_frame_bytes(peer.version.unwrap_or_default(), frame)
+                {
                     #[cfg(feature = "mutants")]
                     Ok(bytes)
                         if bytes.len() > peer.max_packet_bytes()
@@ -829,6 +826,15 @@ impl EffectSink for Sink<'_, '_> {
                 #[cfg(feature = "mutants")]
                 let bytes =
                     crate::mutant::after_size_check(peer.version.unwrap_or_default(), frame, bytes);
+                // `max_packet_size`: the CONNACK announces it.
+                let announced = self.limits.settings.announced_packet_bytes();
+                let bytes = if announced != codec::ANNOUNCED_PACKET_BYTES
+                    && matches!(frame, OutboundFrame::Connack { .. })
+                {
+                    codec::announcing_maximum_packet(bytes.as_slice(), announced).unwrap_or(bytes)
+                } else {
+                    bytes
+                };
                 let report = if cfg!(any(test, feature = "test-hooks")) && terminal.is_some() {
                     net::WriteReport::CompleteAndWireProgress
                 } else {
