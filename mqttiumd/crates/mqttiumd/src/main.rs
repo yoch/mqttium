@@ -117,10 +117,42 @@ fn command_line_listeners(
     Ok(listeners)
 }
 
-fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, String> {
+/// Why the command line starts no broker.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// An error of the command line itself: its message is followed by
+    /// the usage text.
+    Usage(String),
+    /// A refusal of the configuration file the command line names (its
+    /// directives, the files it names): its message alone.
+    Configuration(String),
+}
+
+#[cfg(test)]
+impl Refusal {
+    fn message(&self) -> &str {
+        match self {
+            Self::Usage(message) | Self::Configuration(message) => message,
+        }
+    }
+}
+
+/// The broker's configuration from its command line and the file it
+/// names, if any.
+fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, Refusal> {
     let raw: Vec<String> = args_iter.collect();
-    // First pass: check for `-c` / `--config PATH` so explicit CLI flags can
-    // override or complete the file configuration cleanly.
+    let config_path = config_path(&raw).map_err(Refusal::Usage)?;
+    let loaded = config_path
+        .as_deref()
+        .map(load_configuration)
+        .transpose()
+        .map_err(Refusal::Configuration)?;
+    from_arguments(raw, config_path, loaded).map_err(Refusal::Usage)
+}
+
+/// The `-c` / `--config PATH` of the command line, read first so explicit
+/// options can override or complete the file configuration cleanly.
+fn config_path(raw: &[String]) -> Result<Option<PathBuf>, String> {
     let mut config_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < raw.len() {
@@ -138,36 +170,58 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
             i += 2;
         }
     }
+    Ok(config_path)
+}
 
-    let loaded = if let Some(path) = &config_path {
-        let (report, parsed) = config::check_file(path)?;
-        // The start-up report: what starts without being read or honoured.
-        for warning in &report.warnings {
-            eprintln!("mqttiumd: warning: {warning}");
+/// A configuration file read and checked, and the access policy of its
+/// `acl_file`.
+type Loaded = (
+    config::ParsedConfig,
+    Option<mqttiumd_contract::access::SharedAccess>,
+);
+
+/// The configuration file at `path`, read and checked, and the access
+/// policy of its `acl_file` (record 0081); the start-up report's warnings
+/// are printed.
+fn load_configuration(path: &Path) -> Result<Loaded, String> {
+    let (report, parsed) = config::check_file(path)?;
+    // The start-up report: what starts without being read or honoured.
+    for warning in &report.warnings {
+        eprintln!("mqttiumd: warning: {warning}");
+    }
+    let Some(parsed) = parsed else {
+        let mut details = Vec::new();
+        for r in report
+            .reports
+            .iter()
+            .filter(|r| r.status == config::DirectiveStatus::Blocking)
+        {
+            details.push(format!(
+                "{}:{}: `{}`: {}",
+                r.file.display(),
+                r.line,
+                r.directive,
+                r.reason
+            ));
         }
-        let Some(parsed) = parsed else {
-            let mut details = Vec::new();
-            for r in report
-                .reports
-                .iter()
-                .filter(|r| r.status == config::DirectiveStatus::Blocking)
-            {
-                details.push(format!(
-                    "{}:{}: `{}`: {}",
-                    r.file.display(),
-                    r.line,
-                    r.directive,
-                    r.reason
-                ));
-            }
-            details.extend(report.errors);
-            return Err(format!("configuration refused: {}", details.join("; ")));
-        };
-        Some(parsed)
-    } else {
-        None
+        details.extend(report.errors);
+        return Err(format!("configuration refused: {}", details.join("; ")));
     };
+    let access = mqttiumd::auth::acl::policy_of(&parsed)?;
+    Ok((parsed, access))
+}
 
+/// The configuration from the command line `raw` over the file's
+/// (`loaded`); every error is one of the command line.
+fn from_arguments(
+    raw: Vec<String>,
+    config_path: Option<PathBuf>,
+    loaded: Option<Loaded>,
+) -> Result<Config, String> {
+    let (loaded, access) = match loaded {
+        Some((parsed, access)) => (Some(parsed), access),
+        None => (None, None),
+    };
     // What SIGHUP reads again: the file, as read now.
     let reload = config_path
         .clone()
@@ -187,11 +241,6 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         .as_ref()
         .map(|c| c.settings.clone())
         .unwrap_or_default();
-    // The access policy of the file's `acl_file` (record 0081).
-    let access = match loaded.as_ref() {
-        Some(parsed) => mqttiumd::auth::acl::policy_of(parsed)?,
-        None => None,
-    };
     let mut event_level = loaded.as_ref().map(|c| c.event_level).unwrap_or_else(|| {
         // The instrumented build serves receptions that read every record.
         if cfg!(feature = "test-hooks") {
@@ -574,7 +623,11 @@ fn main() {
     }
     let config = match parse_arguments(args) {
         Ok(c) => c,
-        Err(e) => {
+        Err(Refusal::Configuration(e)) => {
+            eprintln!("mqttiumd: {e}");
+            std::process::exit(2);
+        }
+        Err(Refusal::Usage(e)) => {
             eprintln!(
                 "mqttiumd: {e}\nusage: mqttiumd [-c CONFIG_PATH] (--db PATH | --existing-db PATH) --listen ADDRESS [--events NEW_JSONL_PATH (default: beside the store, or standard error)] [--storage-mode durable|log|volatile] [--snapshot-interval SECS] [--io-threads N (0: single-owner, experimental, plain TCP without delivery shards; default: single-owner for plain TCP without delivery shards, otherwise 2 to 4 reactor threads)] [--delivery-shards N (experimental when N >= 1)] [--max-connections N] [--max-queued-messages N (default 1000, as Mosquitto; 0: no bound)] [--event-level audit|ops] [--tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH]"
             );
@@ -633,12 +686,13 @@ mod tests {
             assert_eq!(
                 parse_arguments(arguments("session.open.unknown".to_owned()).into_iter())
                     .err()
-                    .as_deref(),
+                    .as_ref()
+                    .map(Refusal::message),
                 Some("unknown test point")
             );
         } else {
             assert_eq!(
-                result.err().as_deref(),
+                result.err().as_ref().map(Refusal::message),
                 Some("unknown or unavailable option")
             );
         }
@@ -658,14 +712,14 @@ mod tests {
         ];
         let result = parse_arguments(args.into_iter());
         if cfg!(feature = "test-hooks") {
-            let config = result.unwrap_or_else(|error| panic!("receipt point refused: {error}"));
+            let config = result.unwrap_or_else(|error| panic!("receipt point refused: {error:?}"));
             assert_eq!(
                 config.hooks.pause,
                 ["receipt.close.prepared", "receipt.close.committed"]
             );
         } else {
             assert_eq!(
-                result.err().as_deref(),
+                result.err().as_ref().map(Refusal::message),
                 Some("unknown or unavailable option")
             );
         }
@@ -678,6 +732,7 @@ mod tests {
         let refusal = |args: &[&str]| {
             parse_arguments(args.iter().map(|arg| (*arg).to_owned()))
                 .err()
+                .map(|refusal| refusal.message().to_owned())
                 .unwrap_or_default()
         };
         assert_eq!(
