@@ -251,6 +251,20 @@ impl AclRules {
         Ok(rules)
     }
 
+    /// Whether a user name gives rights under these rules: a `user`
+    /// section, or a pattern that substitutes `%u`.
+    #[must_use]
+    pub fn names_carry_rights(&self) -> bool {
+        !self.users.is_empty()
+            || self
+                .patterns
+                .denies
+                .iter()
+                .map(|f| &f[..])
+                .chain(self.patterns.grants.iter().map(|g| &g.filter[..]))
+                .any(mentions_user)
+    }
+
     /// The warnings Mosquitto prints for this file, one per line, for the
     /// start-up report: a pattern that substitutes neither `%u` nor `%c`.
     #[must_use]

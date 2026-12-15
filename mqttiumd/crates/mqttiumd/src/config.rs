@@ -2339,9 +2339,10 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool, listeners: &[ParsedListener]
 }
 
 /// The start-up report's warnings about the security scopes: a scope where
-/// no password file verifies user names under anonymous access (any client
-/// can claim any name there when no listener verifies names; once one
-/// does, a CONNECT that carries a name there is refused:
+/// no password file verifies user names under anonymous access (when no
+/// listener verifies names, any client can claim any name there, warned
+/// where the access file gives a name rights; once one does, a CONNECT
+/// that carries a name there is refused:
 /// `auth::gate::claimed_name_is_principal`), and a password or access file
 /// any user may read (Mosquitto warns and starts; so does this).
 fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
@@ -2351,27 +2352,39 @@ fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
         !matches!(listener.transport, ListenerTransport::Pinned(_))
             && listener.security.password_file.is_some()
     });
+    // Whether a claimed name carries rights under an access file: it has a
+    // `user` section or a `%u` pattern (a file that cannot be read refuses
+    // the start elsewhere).
+    let names_carry_rights = |acl: &Option<PathBuf>| {
+        acl.as_ref().is_some_and(|file| {
+            crate::auth::acl::load(file).is_ok_and(|rules| rules.names_carry_rights())
+        })
+    };
     for listener in listeners {
         let pinned = matches!(listener.transport, ListenerTransport::Pinned(_));
         let scope = &listener.security;
-        // Mosquitto's local-only mode (no listener configured) is anonymous on
-        // the loopback by definition: nothing to warn of there.
-        let local_only = matches!(listener.bind, BindTo::Loopback);
-        if !pinned
-            && !local_only
-            && scope.password_file.is_none()
-            && scope.allow_anonymous == Some(true)
-        {
+        if !pinned && scope.password_file.is_none() && scope.allow_anonymous == Some(true) {
+            // Once a listener verifies names, a name sent here is refused;
+            // otherwise it is the claimed principal, which matters only
+            // where the access rules give a name rights.
             let consequence = if verified_somewhere {
-                "a CONNECT that carries a user name is refused on this listener: it has no password_file and another listener verifies names (an identity is never accepted where it cannot be verified)"
+                Some(
+                    "a CONNECT that carries a user name is refused on this listener: it has no password_file and another listener verifies names (an identity is never accepted where it cannot be verified)",
+                )
+            } else if names_carry_rights(&scope.acl_file) {
+                Some(
+                    "user names are not verified on this listener scope (no password_file): any client can claim any name, and the rights the access file gives that name",
+                )
             } else {
-                "user names are not verified on this listener scope (no password_file): any client can claim any name"
+                None
             };
-            acc.warnings.push(format!(
-                "listener {} ({}): {consequence}",
-                listener.port,
-                listener.bind.describe()
-            ));
+            if let Some(consequence) = consequence {
+                acc.warnings.push(format!(
+                    "listener {} ({}): {consequence}",
+                    listener.port,
+                    listener.bind.describe()
+                ));
+            }
         }
         if let Some(file) = &scope.acl_file
             && !acls.contains(file)
