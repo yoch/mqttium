@@ -721,3 +721,146 @@ fn a_session_belongs_to_the_user_who_opened_it() {
         "the owner resumes its session: {again:?}"
     );
 }
+
+/// A CONNECT with every option a takeover test needs: Clean Start (MQTT 5)
+/// or Clean Session (3.1.1), a QoS 0 Will on `will` with payload "gone".
+fn connect_with(
+    version: u8,
+    client: &str,
+    clean: bool,
+    will: Option<&str>,
+    user: &str,
+    password: &[u8],
+) -> Vec<u8> {
+    let mut flags = 0xc0;
+    if clean {
+        flags |= 0x02;
+    }
+    if will.is_some() {
+        flags |= 0x04;
+    }
+    let mut body = Vec::new();
+    field(b"MQTT", &mut body);
+    body.extend_from_slice(&[version, flags, 0, 60]);
+    if version == V5 {
+        // Session Expiry Interval 60 s: the session outlives the connection.
+        body.extend_from_slice(&[5, 0x11, 0, 0, 0, 60]);
+    }
+    field(client.as_bytes(), &mut body);
+    if let Some(topic) = will {
+        if version == V5 {
+            body.push(0);
+        }
+        field(topic.as_bytes(), &mut body);
+        field(b"gone", &mut body);
+    }
+    field(user.as_bytes(), &mut body);
+    field(password, &mut body);
+    let mut packet = vec![0x10];
+    varint(body.len(), &mut packet);
+    packet.extend_from_slice(&body);
+    packet
+}
+
+/// Opens a connection and reads its CONNACK; the connection stays open.
+fn open_connected(addr: SocketAddr, packet: &[u8]) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(packet).unwrap();
+    let (first, body) = read_packet(&mut stream).expect("a CONNACK");
+    assert_eq!((first, body.get(1)), (0x20, Some(&0)), "{body:02x?}");
+    stream
+}
+
+/// Subscribes (MQTT 5, QoS 0) and reads the SUBACK.
+fn subscribe_v5(stream: &mut TcpStream, filter: &str) {
+    let mut body = vec![0, 1, 0];
+    field(filter.as_bytes(), &mut body);
+    body.push(0);
+    let mut packet = vec![0x82];
+    varint(body.len(), &mut packet);
+    packet.extend_from_slice(&body);
+    stream.write_all(&packet).unwrap();
+    assert_eq!(read_packet(stream).map(|(first, _)| first), Some(0x90));
+}
+
+/// Publishes at QoS 0 (MQTT 5).
+fn publish_v5(stream: &mut TcpStream, topic: &str, payload: &[u8]) {
+    let mut body = Vec::new();
+    field(topic.as_bytes(), &mut body);
+    body.push(0);
+    body.extend_from_slice(payload);
+    let mut packet = vec![0x30];
+    varint(body.len(), &mut packet);
+    packet.extend_from_slice(&body);
+    stream.write_all(&packet).unwrap();
+}
+
+/// Another user presenting the ClientID of a CONNECTED session is refused
+/// before anything happens to the incumbent: it is not disconnected, its
+/// Will is not published, it still answers and still receives. MQTT 5 and
+/// 3.1.1, Clean Start set or not.
+#[test]
+fn another_user_cannot_take_over_a_connected_session() {
+    let broker = start(
+        "password_file @PASSWD@\nallow_anonymous false\n",
+        &[
+            ("alice", "alice-pw", 1_000),
+            ("bob", "bob-pw", 1_000),
+            ("watch", "watch-pw", 1_000),
+        ],
+    );
+    let mut watch = open_connected(
+        broker.addr,
+        &connect_with(V5, "watch", true, None, "watch", b"watch-pw"),
+    );
+    subscribe_v5(&mut watch, "will/#");
+    let mut alice = open_connected(
+        broker.addr,
+        &connect_with(
+            V5,
+            "shared-id",
+            false,
+            Some("will/alice"),
+            "alice",
+            b"alice-pw",
+        ),
+    );
+    subscribe_v5(&mut alice, "msg/#");
+    for version in [V5, V311] {
+        for clean in [false, true] {
+            let answer = ask(
+                broker.addr,
+                &connect_with(version, "shared-id", clean, None, "bob", b"bob-pw"),
+            );
+            assert_eq!(
+                answer,
+                refused(version),
+                "version {version} clean {clean}: another user's CONNECT"
+            );
+        }
+    }
+    // Alice is still connected and served.
+    alice.write_all(&[0xc0, 0]).unwrap();
+    assert_eq!(
+        read_packet(&mut alice).map(|(first, _)| first),
+        Some(0xd0),
+        "the incumbent was disconnected"
+    );
+    publish_v5(&mut watch, "msg/a", b"hello");
+    assert_eq!(
+        read_packet(&mut alice).map(|(first, _)| first & 0xf0),
+        Some(0x30),
+        "the incumbent no longer receives"
+    );
+    // No Will of hers was published.
+    watch
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    assert!(
+        read_packet(&mut watch).is_none(),
+        "the incumbent's Will was published"
+    );
+}
