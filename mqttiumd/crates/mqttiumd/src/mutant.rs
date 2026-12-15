@@ -1136,6 +1136,18 @@ pub fn refusal_kept_open(version: Version, code: &str) -> bool {
     }
 }
 
+/// Whether the selected mutant leaves open the connection whose CONNECT a
+/// check after its decoding refused by a written CONNACK
+/// (`Runtime::connect_refused`): the ClientID rules of the listener, the
+/// credentials, `max_keepalive`.
+pub fn checked_refusal_kept_open(version: Version, code: &str) -> bool {
+    if code == "ExplicitClientIdRequired" && version == Version::V5 {
+        active(Mutant::ClientIdRefusalKeptOpen)
+    } else {
+        version == Version::V311 && active(Mutant::LegacyRefusalKeptOpen)
+    }
+}
+
 /// The response limit the selected mutant gives the refusal of a malformed
 /// MQTT 3.1.1 CONNECT, which the product closes without a packet.
 pub fn malformed_legacy_connect_cap(first: u8, body: &[u8]) -> Option<u32> {
