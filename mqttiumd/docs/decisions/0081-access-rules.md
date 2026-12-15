@@ -33,14 +33,29 @@ from it needs a requirement: conformity, or a named higher standard.
    Nothing granted is refused. Neither tier depends on the order of lines.
    A section grant therefore prevails over a pattern `deny`, as in
    Mosquitto.
-4. **Matching.** A topic whose first level starts with `$` is never matched
-   by a `+` or `#` first level. A pattern substitutes `%u` and `%c` only as
-   a whole level; elsewhere `%` is literal. A substituted value that
-   contains `/` matches no level (parity). An empty value matches nothing
-   (higher standard: a substituted value must name the identity's own
-   level). A user name or ClientID containing `+` or `#` gets nothing from
-   any pattern (parity). A `%u` pattern never applies to an anonymous
-   client (parity).
+4. **Matching.** A rule matches a topic that starts with `$` only when its
+   own text starts with `$`, judged before any substitution (parity): a
+   `+` or `#` first level never reaches a `$` topic, nor does a `%u` or
+   `%c` first level, whatever the user name or ClientID. A pattern
+   substitutes `%u` and `%c` only as a whole level; elsewhere `%` is
+   literal (parity). A substituted value that is empty or contains `/`
+   matches no level (parity). A user name or ClientID containing `+` or
+   `#` gets nothing from any pattern (parity). A pattern that contains
+   `%u` anywhere, even as literal text inside a level, never applies to an
+   anonymous client, as a grant or as a refusal (parity). Observed on
+   Mosquitto 2.1.4 (`tests/system/l17_acl.py`, rows R13 and R14), with
+   `pattern readwrite %c/#`, `pattern readwrite %u/#`,
+   `pattern read d/x-%u-y/#`, `pattern read e/#`,
+   `pattern deny e/x-%u-y/#`:
+
+   | Client | Action | Outcome |
+   |---|---|---|
+   | ClientID `$c` | PUBLISH `$c/x` QoS 1 | PUBACK 0x87 |
+   | ClientID `$c`, subscribed `$c/#` | `$c/y` published | not received |
+   | user `$u` | PUBLISH `$u/x` QoS 1 | PUBACK 0x87 |
+   | user `$u`, subscribed `$u/#` | `$u/y` published | not received |
+   | anonymous, subscribed `d/#`, `e/#` | `d/x-%u-y/z`, `e/x-%u-y/z`, `e/x-dave-y/z`, `e/q` | only the last three |
+   | user `dave`, subscribed `d/#`, `e/#` | `d/x-%u-y/z`, `d/x-dave-y/z`, `e/x-%u-y/z`, `e/x-dave-y/z`, `e/q` | `d/x-%u-y/z`, `e/x-dave-y/z`, `e/q` |
 5. **SUBSCRIBE.** Every filter is granted as Mosquitto grants it, even one
    wider than the rights or exactly under a `deny`: the read right is
    checked per message.
