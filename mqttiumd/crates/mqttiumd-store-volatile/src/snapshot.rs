@@ -256,6 +256,11 @@ impl DurableStore for VolatileHandle {
     }
 
     #[inline]
+    /// The retained replay of the store it holds serves under the policy.
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.store.set_access_policy(policy);
+    }
+
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError> {
         self.store.snapshot_with_budget(budget)
     }

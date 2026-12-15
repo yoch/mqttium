@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use mqttiumd_contract::access::AccessCheck;
+use mqttiumd_contract::access::{AccessCheck, SharedAccess};
 
 const READ: u8 = 1;
 const WRITE: u8 = 2;
@@ -489,6 +489,107 @@ impl AccessCheck for AclPolicy {
 
     fn covers(&self, principal: Option<&[u8]>, client: &[u8], filter: &[u8]) -> bool {
         self.rules.covered(principal, client, filter)
+    }
+}
+
+/// Reads and parses the `acl_file` at `path`.
+///
+/// # Errors
+/// The file cannot be read, or the first line Mosquitto would refuse; the
+/// message names the file.
+pub fn load(path: &std::path::Path) -> Result<AclRules, String> {
+    let text =
+        std::fs::read(path).map_err(|error| format!("acl_file {}: {error}", path.display()))?;
+    AclRules::parse(&text).map_err(|error| format!("acl_file {}: {error}", path.display()))
+}
+
+/// The broker's one access policy from the `acl_file` of each listener's
+/// security scope, each named as the start-up report names its listener
+/// (`None`: that scope names no file): no policy when no scope names one;
+/// one policy when every scope names the same file. Scopes that name
+/// different files, or that do not all name one, are refused: the
+/// coordinator holds one policy, while Mosquitto's per-listener rules follow
+/// the listener a client last connected through, which a session does not
+/// record.
+///
+/// # Errors
+/// The two listeners that differ and what is supported, or a file [`load`]
+/// refuses.
+pub fn broker_policy(
+    scopes: &[(&str, Option<&std::path::Path>)],
+) -> Result<Option<SharedAccess>, String> {
+    let Some(&(first_name, first)) = scopes.first() else {
+        return Ok(None);
+    };
+    if let Some(&(name, other)) = scopes.iter().find(|(_, file)| *file != first) {
+        let shown = |file: Option<&std::path::Path>| {
+            file.map_or_else(
+                || "no acl_file".to_owned(),
+                |f| format!("acl_file {}", f.display()),
+            )
+        };
+        return Err(format!(
+            "listener {first_name} has {} and listener {name} has {}: every listener must \
+             have the same acl_file (or none has one); per-listener access rules are not \
+             supported",
+            shown(first),
+            shown(other)
+        ));
+    }
+    match first {
+        None => Ok(None),
+        Some(path) => Ok(Some(std::sync::Arc::new(AclPolicy::new(load(path)?)))),
+    }
+}
+
+/// The access policy of a parsed configuration: [`broker_policy`] over its
+/// listeners' scopes, each named by its address. The start-up and a reload
+/// both build the policy with it.
+///
+/// # Errors
+/// As [`broker_policy`].
+pub fn policy_of(config: &crate::config::ParsedConfig) -> Result<Option<SharedAccess>, String> {
+    let names: Vec<String> = config
+        .listeners
+        .iter()
+        .map(|listener| listener.listen.to_string())
+        .collect();
+    let scopes: Vec<(&str, Option<&std::path::Path>)> = names
+        .iter()
+        .zip(&config.listeners)
+        .map(|(name, listener)| (name.as_str(), listener.security.acl_file.as_deref()))
+        .collect();
+    broker_policy(&scopes)
+}
+
+/// The policy the writer installs in its store, whose retained replay asks
+/// `can_write` for one thing only: whether the producer of a retained message
+/// may still write it. `check_retain_source false` (Mosquitto's option,
+/// true by default) turns that question off; reading is unchanged.
+struct RetainSourceIgnored(SharedAccess);
+
+impl AccessCheck for RetainSourceIgnored {
+    fn can_read(&self, principal: Option<&[u8]>, client: &[u8], topic: &[u8]) -> bool {
+        self.0.can_read(principal, client, topic)
+    }
+
+    fn can_write(&self, _principal: Option<&[u8]>, _client: &[u8], _topic: &[u8]) -> bool {
+        true
+    }
+
+    fn covers(&self, principal: Option<&[u8]>, client: &[u8], filter: &[u8]) -> bool {
+        self.0.covers(principal, client, filter)
+    }
+}
+
+/// The policy to install in the writer's store for `policy` and the
+/// configuration's `check_retain_source`.
+#[must_use]
+pub fn writer_policy(policy: SharedAccess, check_retain_source: bool) -> SharedAccess {
+    if check_retain_source {
+        policy
+    } else {
+        std::sync::Arc::new(RetainSourceIgnored(policy))
     }
 }
 

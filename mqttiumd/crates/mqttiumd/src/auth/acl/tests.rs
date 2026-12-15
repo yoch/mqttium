@@ -742,3 +742,59 @@ fn narrowed_never_misses_a_lost_right() {
         }
     }
 }
+
+#[test]
+fn the_writer_policy_honours_check_retain_source() {
+    let shared: SharedAccess = std::sync::Arc::new(policy(MAIN));
+    for (check, producer_may_serve) in [(true, false), (false, true)] {
+        let writer = writer_policy(shared.clone(), check);
+        // bob may not write home/x: his retained message is served only
+        // when the source is not checked.
+        assert_eq!(
+            writer.can_write(Some(b"bob"), b"c", b"home/x"),
+            producer_may_serve
+        );
+        // Reading is unchanged either way.
+        assert!(writer.can_read(Some(b"bob"), b"c", b"home/x"));
+        assert!(!writer.can_read(Some(b"bob"), b"c", b"home/secret"));
+    }
+}
+
+#[test]
+fn one_policy_for_the_broker_or_a_named_refusal() {
+    use std::path::Path;
+    assert!(broker_policy(&[]).unwrap().is_none());
+    assert!(
+        broker_policy(&[("1883", None), ("8883", None)])
+            .unwrap()
+            .is_none()
+    );
+    let a = Path::new("a.acl");
+    let b = Path::new("b.acl");
+    for (scopes, says) in [
+        (
+            [("1883", Some(a)), ("8883", Some(b))],
+            "listener 1883 has acl_file a.acl and listener 8883 has acl_file b.acl",
+        ),
+        (
+            [("1883", Some(a)), ("8883", None)],
+            "listener 1883 has acl_file a.acl and listener 8883 has no acl_file",
+        ),
+        (
+            [("1883", None), ("8883", Some(a))],
+            "listener 1883 has no acl_file and listener 8883 has acl_file a.acl",
+        ),
+    ] {
+        let error = broker_policy(&scopes).err().expect("refused");
+        assert!(error.starts_with(says), "{error}");
+        assert!(error.contains("the same acl_file"), "{error}");
+    }
+    let missing = Path::new("/nonexistent/acl/file");
+    let error = broker_policy(&[("1883", Some(missing)), ("8883", Some(missing))])
+        .err()
+        .expect("refused");
+    assert!(
+        error.starts_with("acl_file /nonexistent/acl/file: "),
+        "{error}"
+    );
+}
