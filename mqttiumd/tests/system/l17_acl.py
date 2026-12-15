@@ -183,10 +183,18 @@ def matrix(run: Run, restart) -> dict[str, object]:
 
     # R9: retained, with the producer's right then removed and given back.
     run.pub("writer", "-r", "-q", "1", "-t", "ret/a", "-m", "kept")
+    # Each step after the first reloads the access file (SIGHUP). A broker
+    # that does not survive the signal fails every later row loudly, rather
+    # than pass the "not served" rows by accident; one that ignores it serves
+    # the revoked producer's message, which fails "revoked".
+    reloaded = True
     for step, acl in (("before", None), ("revoked", ACL_REVOKED), ("regranted", ACL)):
-        if acl is not None:
-            restart(acl)
+        if acl is not None and reloaded:
+            reloaded = restart(acl)
         for user in ("alice", "bob"):
+            if not reloaded:
+                out[f"r9 {step} {user} served"] = ["needs reload: the broker exited at SIGHUP"]
+                continue
             _, text, _ = mc.sub(*run.who(user), "-v", "-t", "ret/#", "-C", "1", wait=2)
             out[f"r9 {step} {user} served"] = [line for line in text.splitlines() if line.startswith("ret/")]
     return out
@@ -273,10 +281,13 @@ def main(argv: list[str]) -> int:
         else:
             broker = mc.start_mqttiumd(processes, args.broker, conf, "127.0.0.1", port, log)
 
-        def reload(acl: str) -> None:
+        def reload(acl: str) -> bool:
+            """Rewrites the access file and sends SIGHUP; whether the
+            broker is still running afterwards."""
             aclfile.write_text(acl)
             broker.send_signal(signal.SIGHUP)
             time.sleep(1.0)
+            return broker.poll() is None
 
         outcome = matrix(Run(processes, port, directory), reload)
         processes.stop(broker)
