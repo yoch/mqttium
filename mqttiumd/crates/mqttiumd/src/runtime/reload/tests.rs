@@ -90,8 +90,10 @@ fn reload_diff_anonymous_off_per_listener_and_global() {
 }
 
 /// Without a password file a user name is claimed under anonymous access:
-/// turning anonymous access off removes every claimed user; adding a file
-/// closes a user it never verified, and removes one it does not list.
+/// turning anonymous access off removes every claimed user; adding the
+/// first file closes every claimed connection and removes every claimed
+/// name, the ones it lists included (none was verified), and keeps the
+/// anonymous principal.
 #[test]
 fn reload_diff_claimed_names() {
     let old = [scope(true, None)];
@@ -99,8 +101,8 @@ fn reload_diff_claimed_names() {
     let out = run(&old, &off, &[(1, 0, A)], &[A]);
     assert_eq!(out.removed, BTreeSet::from([key(A)]));
     let with_file = [scope(true, file(&[ALICE]))];
-    let out = run(&old, &with_file, &[(1, 0, A), (2, 0, B)], &[A, B]);
-    assert_eq!(out.removed, BTreeSet::from([key(B)]));
+    let out = run(&old, &with_file, &[(1, 0, A), (2, 0, B)], &[A, B, None]);
+    assert_eq!(out.removed, BTreeSet::from([key(A), key(B)]));
     assert_eq!(out.closed, vec![1, 2]);
     // Dropping the file under anonymous access keeps a verified user: the
     // claim it now makes is admitted.

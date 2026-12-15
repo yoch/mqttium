@@ -153,14 +153,20 @@ impl Event {
     }
 
     /// Whether `principal`'s CONNECT waits for the end of the event: no
-    /// listener of the new file admits it, or it may have lost a right
-    /// under the new rules. Asked of every CONNECT that arrives while the
+    /// listener of the new file admits it, its sessions are being ended
+    /// (`removed`: a verified user whose name was only claimed before
+    /// waits until the claimed sessions are gone), or it may have lost a
+    /// right under the new rules. Asked of every CONNECT that arrives while the
     /// event lasts, whatever the principal held when it began: one that
     /// may have lost a read right can neither subscribe under the old rules
     /// nor claim a delivery the purge has not judged yet; one that kept
     /// every right may read whatever was queued for it.
     fn touches(&self, principal: Option<&[u8]>) -> bool {
         !self.policy.admits(principal)
+            || self
+                .removed
+                .iter()
+                .any(|removed| removed.as_deref() == principal)
             || crate::auth::acl::narrowed(
                 self.old_rules.as_deref().map(AclPolicy::rules),
                 self.rules.as_deref().map(AclPolicy::rules),
@@ -838,7 +844,8 @@ fn line_changed(old: &ListenerAuth, new: &ListenerAuth, principal: Option<&[u8]>
 /// What a reload does to whom.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Affected<K> {
-    /// Admitted by no listener: connections closed, sessions erased.
+    /// Admitted by no listener, or a name that was only claimed when the
+    /// reload makes names verified: connections closed, sessions erased.
     pub removed: BTreeSet<Principal>,
     /// The connections closed without their Will: those of the removed,
     /// of a principal its own listener no longer admits, and of a user
@@ -871,6 +878,9 @@ pub(crate) fn affected<'a, K: Copy>(
     // A name the new scopes do not verify admits nobody once one of them
     // verifies names (`claimed_name_is_principal`).
     let claimed = crate::auth::gate::claimed_name_is_principal(new.0);
+    // Names become verified: every name that owns something now was only
+    // claimed, so none stands for the verified user of that name.
+    let claims_end = !claimed && crate::auth::gate::claimed_name_is_principal(old.0);
     let admitted_anywhere =
         |p: Option<&[u8]>| (0..listeners).any(|l| scope_of(new.0, l).admits(p, claimed));
     let mut out = Affected {
@@ -886,7 +896,7 @@ pub(crate) fn affected<'a, K: Copy>(
         .map(|p| p.map(Box::from))
         .collect();
     for principal in principals {
-        if !admitted_anywhere(principal.as_deref()) {
+        if !admitted_anywhere(principal.as_deref()) || (claims_end && principal.is_some()) {
             out.removed.insert(principal);
         } else if crate::auth::acl::narrowed(old.1, new.1, principal.as_deref()) {
             out.narrowed.insert(principal);
