@@ -516,8 +516,11 @@ fn from_arguments(
     } else {
         db.unwrap_or_default()
     };
-    // The journal goes beside the store unless a file is named.
-    let events = events.or_else(|| needs_db.then(|| db.with_extension("events.jsonl")));
+    // The journal goes beside the store unless a file is named, or
+    // `log_dest none` leaves it nowhere.
+    let events = events.or_else(|| {
+        (needs_db && !settings.log_dest_none).then(|| db.with_extension("events.jsonl"))
+    });
     // The start-up report: which store, and where; a file of it that
     // others can read (in the report and the journal).
     if needs_db {

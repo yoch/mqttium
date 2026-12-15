@@ -452,6 +452,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         file: config.events.clone(),
         sinks: config.sinks.clone(),
         max_bytes: usize::try_from(config.settings.events_max_bytes).unwrap_or(usize::MAX),
+        none: config.settings.log_dest_none,
     };
     let events = Events::start(&journal, config.event_level)
         .map_err(event_failure)?

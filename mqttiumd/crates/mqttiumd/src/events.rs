@@ -23,13 +23,16 @@ use sink::{Sink, Target};
 const FILE_MODE: u32 = 0o600;
 
 /// Where a run's records go: a file, the sinks of `log_dest`, or both.
-/// Without either, standard error (Mosquitto's default).
+/// Without either, standard error (Mosquitto's default), unless
+/// `log_dest none`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Journal {
     pub file: Option<PathBuf>,
     pub sinks: Vec<Target>,
     /// The size of the file before it rotates to `.previous`.
     pub max_bytes: usize,
+    /// `log_dest none`: no standard error when nothing is named.
+    pub none: bool,
 }
 
 impl Default for Journal {
@@ -38,16 +41,17 @@ impl Default for Journal {
             file: None,
             sinks: Vec::new(),
             max_bytes: MAX_LOG,
+            none: false,
         }
     }
 }
 
 impl Journal {
     /// The sinks a run opens: those named, or standard error when neither a
-    /// file nor a sink is.
+    /// file nor a sink is, and `log_dest none` is not written.
     #[must_use]
     pub fn effective_sinks(&self) -> Vec<Target> {
-        if self.file.is_none() && self.sinks.is_empty() {
+        if self.file.is_none() && self.sinks.is_empty() && !self.none {
             vec![Target::Stderr]
         } else {
             self.sinks.clone()
@@ -1014,8 +1018,12 @@ impl Events {
     /// A journal without a file: the record takes the next sequence and is
     /// formatted into a line of its own, which the sinks take, without a
     /// lock. A record refused for its size keeps its sequence: the gap
-    /// shows it.
+    /// shows it. A journal with no output at all (`log_dest none`) writes
+    /// nothing.
     fn write_to_sinks(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
+        if self.out.sinks.is_empty() {
+            return Ok(());
+        }
         let seq = self
             .out
             .seq
@@ -1532,6 +1540,15 @@ mod tests {
             ..Journal::default()
         };
         assert_eq!(stdout.effective_sinks(), [Target::Stdout]);
+        let none = Journal {
+            none: true,
+            ..Journal::default()
+        };
+        assert!(none.effective_sinks().is_empty());
+        // Such a journal writes nothing, and nothing is lost.
+        let events = Events::start(&none, Level::Audit).unwrap();
+        events.emit("starting", json!({})).unwrap();
+        assert!(!events.lost_records());
     }
 
     fn pipe_journal(file: Option<&Path>) -> (io::PipeReader, Events) {

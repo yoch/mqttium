@@ -61,6 +61,9 @@ pub struct Settings {
     /// `max_keepalive`: the longest Keep Alive a client may use, in
     /// seconds; 0: any.
     pub max_keepalive: u16,
+    /// `log_dest none`: the journal has no destination but those written
+    /// after it, neither the file beside the store nor standard error.
+    pub log_dest_none: bool,
 }
 
 /// The start-up report's warnings. Not a setting: two settings compare
@@ -96,6 +99,7 @@ impl Default for Settings {
             client_chain: crate::security::ClientChain::DEFAULT,
             persistent_client_expiration: None,
             max_keepalive: 0,
+            log_dest_none: false,
         }
     }
 }

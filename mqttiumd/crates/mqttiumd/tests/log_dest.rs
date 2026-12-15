@@ -55,7 +55,10 @@ fn run(dir: &Path, body: &str) -> (String, String) {
         .read_to_string(&mut stderr)
         .unwrap();
     assert!(child.wait().unwrap().success(), "{body}: {first} {stderr}");
-    assert!(first.contains("mqttiumd ready "), "{body}: {first} {stderr}");
+    assert!(
+        first.contains("mqttiumd ready "),
+        "{body}: {first} {stderr}"
+    );
     (first + &rest, stderr)
 }
 
