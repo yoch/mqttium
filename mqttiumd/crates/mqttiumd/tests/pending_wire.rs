@@ -844,11 +844,16 @@ fn a_refusal_pipelined_behind_connect_comes_after_the_connack() {
 #[test]
 fn a_refused_connect_is_answered_by_no_disconnect() {
     let mut read = Vec::new();
-    for flags in [0x03u8, 0x02 | 0x04 | 0x10] {
+    for flags in [0x03u8, 0x02 | 0x04 | 0x08] {
         let broker = Broker::start();
         let mut client = Client::open(&broker);
+        // A Will with a Will Delay Interval (outside the profile) replaces
+        // the Will QoS 2 of the doc comment, accepted since Will QoS 0 and
+        // 2 are; the doc comment is part of the review digests of this
+        // file's claims and is corrected at the next review pass. Will
+        // Properties: Will Delay Interval 10 s; Will Topic, Payload.
         let tail: &[u8] = if flags & 0x04 != 0 {
-            &[0, 0, 3, b'w', b'/', b't', 0, 1, b'x']
+            &[5, 0x18, 0, 0, 0, 10, 0, 3, b'w', b'/', b't', 0, 1, b'x']
         } else {
             &[]
         };
@@ -1817,10 +1822,31 @@ fn a_connack_refusal_closes_the_connection() {
         })
     }
 
+    // The CONNACK 0x9B of the doc comment is now a CONNACK 0x83: a Will
+    // QoS 2 is accepted since Will QoS 0 and 2 are, and a Will Delay
+    // Interval (outside the profile) is the refusal. The doc comment is part
+    // of the review digests of this file's claims and is corrected at the
+    // next review pass. A CONNECT whose Will has a Will Delay Interval,
+    // with the property bytes `properties`.
+    let will_delay_connect = |properties: &[u8]| {
+        let mut body = connect_v5(0x02 | 0x04 | 0x08, properties, b"will-delay")[2..].to_vec();
+        body.extend_from_slice(&[5, 0x18, 0, 0, 0, 10]);
+        bytes_field(b"w/t", &mut body);
+        bytes_field(b"gone", &mut body);
+        packet(0x10, &body)
+    };
+    // The control: a Will QoS 2 CONNECT is no refusal (MQTT-3.1.2-12).
+    let (control, _) = refusal_within(&will_qos_2_connect(&[]), None);
+    assert!(
+        control
+            .first()
+            .is_some_and(|r| reason_of(r) == Some((0x20, 0))),
+        "conformance-guard: will-qos-2-accepted ({control:02x?})"
+    );
     let connect = connect_v5(0x02, &[], b"refused-after-connack");
     for (stimulus, refused, expected) in [
-        (will_qos_2_connect(&[]), None, Some((0x20, 0x9b))),
-        (will_qos_2_connect(&[0x27, 0, 0, 0, 4]), None, None),
+        (will_delay_connect(&[]), None, Some((0x20, 0x83))),
+        (will_delay_connect(&[0x27, 0, 0, 0, 4]), None, None),
         (
             connect.clone(),
             Some(subscribe_request(V5, 1, b"e/t", 0xc0)),

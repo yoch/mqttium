@@ -744,17 +744,6 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             ..unsupported("CredentialsOutsideProfile")
         });
     }
-    // The flags the profile checks below: the mutant takes Will QoS 2 for 1.
-    #[cfg(feature = "mutants")]
-    let flags = if version == Version::V5
-        && will
-        && (flags >> 3) & 3 == 2
-        && crate::mutant::active(crate::mutant::Mutant::WillQos2Accepted)
-    {
-        (flags & !0x18) | 0x08
-    } else {
-        flags
-    };
     let will_outside_profile = will_fields.as_ref().is_some_and(|(_, _, properties)| {
         properties.will_delay.is_some_and(|delay| delay != 0) || properties.unsupported
     });
@@ -763,6 +752,19 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             peer_maximum,
             reason: 0x8c,
             ..unsupported("AuthenticationMethodNotSupported")
+        });
+    }
+    // The mutant gives the refusal of a Will Delay Interval the code whose
+    // refusal it leaves open.
+    #[cfg(feature = "mutants")]
+    if will_fields
+        .as_ref()
+        .is_some_and(|(_, _, properties)| properties.will_delay.is_some_and(|delay| delay != 0))
+        && crate::mutant::active(crate::mutant::Mutant::WillQosRefusalKeptOpen)
+    {
+        return Err(Error {
+            peer_maximum,
+            ..unsupported("WillQosNotSupported")
         });
     }
     if flags & !(2 | 0x1c | 0x20) != 0

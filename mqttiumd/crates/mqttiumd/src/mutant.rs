@@ -461,7 +461,7 @@ mutants! {
     DisconnectSessionExpiry => "disconnect-session-expiry",
         "A DISCONNECT the broker sends carries a Session Expiry Interval (MQTT-3.14.2-2).";
     WillQosRefusalKeptOpen => "will-qos-refusal-kept-open",
-        "An MQTT 5 CONNECT refused with CONNACK 0x9B (Will QoS) is not closed by the refusal (MQTT-4.13.2-1).";
+        "An MQTT 5 CONNECT refused for its Will Delay Interval (CONNACK 0x83) is not closed by the refusal (MQTT-4.13.2-1).";
     DisconnectFollowedByPingresp => "disconnect-followed-by-pingresp",
         "A DISCONNECT the broker sends is followed by a PINGRESP on the same connection (MQTT-3.14.4-1).";
     OutgoingIdentifierZero => "outgoing-identifier-zero",

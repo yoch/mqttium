@@ -510,46 +510,42 @@ fn a_nul_in_a_received_string_is_refused() {
 }
 
 #[test]
-fn a_will_qos_beyond_the_profile_is_refused_then_closed() {
+fn a_will_qos_2_is_accepted() {
+    // A Will QoS 2 is accepted since Will QoS 0 and 2 are (MQTT-3.1.2-12);
+    // `will_qos_wire.rs` reads its publication at QoS 2.
     let broker = Broker::start();
-    // Will Flag, Will QoS 2; empty Will Properties, Will Topic, Will Payload.
     let mut tail = vec![0];
     bytes_field(b"will/t", &mut tail);
     bytes_field(b"gone", &mut tail);
-    let (first, closed) = refused_and_closed(
-        &broker,
-        &packet(
-            0x10,
-            &connect_body(V5, 0x02 | 0x04 | 0x10, b"will-qos2", &tail),
-        ),
-    );
+    let mut client = Client::open(&broker);
+    client.send(&packet(
+        0x10,
+        &connect_body(V5, 0x02 | 0x04 | 0x10, b"will-qos2", &tail),
+    ));
     assert!(
-        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80) && closed,
-        "conformance-assert: will-qos-refused (Will QoS 2: {first:02x?}, closed {closed})"
-    );
-    assert!(
-        matches!(&first, Read1::Packet(0x20, body) if body[1] == 0x9b) && closed,
-        "conformance-assert: will-qos-not-supported (0x9B QoS not supported: {first:02x?}, closed {closed})"
+        matches!(client.read(), Read1::Packet(0x20, body) if body.len() >= 2 && body[..2] == [0, 0]),
+        "accepted"
     );
 }
 
 /// MQTT 3.1.1 has no return code for an unsupported QoS: the same Will
 /// QoS 2, outside the profile, is refused with 3 (Server unavailable).
 #[test]
-fn a_legacy_will_qos_beyond_the_profile_gets_return_code_3_then_close() {
+fn a_legacy_will_qos_2_is_accepted() {
+    // The doc comment above is the text of the refusal this test replaces:
+    // a Will QoS 2 is accepted since Will QoS 0 and 2 are (MQTT 3.1.1
+    // MQTT-3.1.2-14). It is kept as it was because the review digests of
+    // this file's claims include it; the next review pass corrects it.
     let broker = Broker::start();
     let mut tail = Vec::new();
     bytes_field(b"will/t", &mut tail);
     bytes_field(b"gone", &mut tail);
-    let (first, closed) = refused_and_closed(
-        &broker,
-        &packet(
-            0x10,
-            &connect_body(V311, 0x02 | 0x04 | 0x10, b"will-qos2", &tail),
-        ),
-    );
-    assert_eq!(first, Read1::Packet(0x20, vec![0, 3]), "the legacy refusal");
-    assert!(closed, "the connection is closed after the refusal");
+    let mut client = Client::open(&broker);
+    client.send(&packet(
+        0x10,
+        &connect_body(V311, 0x02 | 0x04 | 0x10, b"will-qos2", &tail),
+    ));
+    assert_eq!(client.read(), Read1::Packet(0x20, vec![0, 0]), "accepted");
 }
 
 #[test]
@@ -873,11 +869,13 @@ fn a_refusing_connack_is_followed_by_the_close() {
     let broker = Broker::start();
     // Four refusals the broker answers with four reason codes of 0x80 or
     // more: a User Name outside the profile (0x83), an empty ClientID
-    // (0x85), an Authentication Method (0x8C), Will QoS 2 (0x9B); then
-    // 0x80, for a session that cannot be opened with the Will table full.
+    // (0x85), an Authentication Method (0x8C), a Will Delay Interval
+    // (0x83); then 0x80, for a session that cannot be opened with the Will
+    // table full.
     let mut user = Vec::new();
     bytes_field(b"user", &mut user);
-    let mut will = vec![0];
+    // Will Properties: Will Delay Interval 10 s.
+    let mut will = vec![5, 0x18, 0, 0, 0, 10];
     bytes_field(b"will/t", &mut will);
     bytes_field(b"gone", &mut will);
     let mut auth = Vec::new();
@@ -896,10 +894,10 @@ fn a_refusing_connack_is_followed_by_the_close() {
         (0x85, packet(0x10, &connect_body(V5, 0x02, b"", &[]))),
         (0x8c, packet(0x10, &auth)),
         (
-            0x9b,
+            0x83,
             packet(
                 0x10,
-                &connect_body(V5, 0x02 | 0x04 | 0x10, b"will-qos2", &will),
+                &connect_body(V5, 0x02 | 0x04 | 0x08, b"will-delay", &will),
             ),
         ),
     ];
@@ -1793,6 +1791,34 @@ fn refusal_at_session_open() -> Read1 {
 
 #[test]
 fn a_refusal_connack_has_session_present_0() {
+    // A refused CONNECT of a ClientID whose session is stored (Clean Start
+    // 0; level 5: a Will with a Will Delay Interval, level 4: a User Name,
+    // both outside the profile).
+    let refused_on_a_stored_session = |level: u8| -> Read1 {
+        let broker = Broker::start();
+        let stored = lasting_connect(level, 0x00, b"stored", &[]);
+        let mut first = Client::open(&broker);
+        first.send(&stored);
+        assert!(is_success(&first.read()), "conformance-guard: connected");
+        first.send(&[0xe0, 0]);
+        assert_eq!(
+            first.read(),
+            Read1::Closed,
+            "conformance-guard: disconnected"
+        );
+        let mut refused = Client::open(&broker);
+        if level == V5 {
+            let mut will = vec![5, 0x18, 0, 0, 0, 10];
+            bytes_field(b"will/t", &mut will);
+            bytes_field(b"gone", &mut will);
+            refused.send(&lasting_connect(level, 0x04 | 0x08, b"stored", &will));
+        } else {
+            let mut user = Vec::new();
+            bytes_field(b"user", &mut user);
+            refused.send(&lasting_connect(level, 0x80, b"stored", &user));
+        }
+        refused.read()
+    };
     /// A broker whose connection limit admits the Will table's bound of
     /// connections and more (1,100), whatever the build's default.
     fn broker_for_wills() -> Broker {
@@ -1883,7 +1909,12 @@ fn a_refusal_connack_has_session_present_0() {
         )
     }
 
-    let at_connect = refusal_with_a_stored_session(V5);
+    let control = refusal_with_a_stored_session(V5);
+    assert!(
+        matches!(&control, Read1::Packet(0x20, body) if body.len() >= 2 && body[..2] == [1, 0]),
+        "conformance-guard: session-stored ({control:02x?})"
+    );
+    let at_connect = refused_on_a_stored_session(V5);
     assert!(
         matches!(&at_connect, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
         "conformance-guard: refused ({at_connect:02x?})"
@@ -1917,7 +1948,40 @@ fn a_refusal_connack_has_session_present_0() {
 
 #[test]
 fn a_legacy_refusal_connack_has_session_present_0() {
-    let read = refusal_with_a_stored_session(V311);
+    // A refused CONNECT of a ClientID whose session is stored (Clean Start
+    // 0; level 5: a Will with a Will Delay Interval, level 4: a User Name,
+    // both outside the profile).
+    let refused_on_a_stored_session = |level: u8| -> Read1 {
+        let broker = Broker::start();
+        let stored = lasting_connect(level, 0x00, b"stored", &[]);
+        let mut first = Client::open(&broker);
+        first.send(&stored);
+        assert!(is_success(&first.read()), "conformance-guard: connected");
+        first.send(&[0xe0, 0]);
+        assert_eq!(
+            first.read(),
+            Read1::Closed,
+            "conformance-guard: disconnected"
+        );
+        let mut refused = Client::open(&broker);
+        if level == V5 {
+            let mut will = vec![5, 0x18, 0, 0, 0, 10];
+            bytes_field(b"will/t", &mut will);
+            bytes_field(b"gone", &mut will);
+            refused.send(&lasting_connect(level, 0x04 | 0x08, b"stored", &will));
+        } else {
+            let mut user = Vec::new();
+            bytes_field(b"user", &mut user);
+            refused.send(&lasting_connect(level, 0x80, b"stored", &user));
+        }
+        refused.read()
+    };
+    let control = refusal_with_a_stored_session(V311);
+    assert!(
+        matches!(&control, Read1::Packet(0x20, body) if body[..] == [1, 0]),
+        "conformance-guard: session-stored ({control:02x?})"
+    );
+    let read = refused_on_a_stored_session(V311);
     assert!(
         matches!(&read, Read1::Packet(0x20, body) if body.len() == 2 && body[1] != 0),
         "conformance-guard: refused ({read:02x?})"
