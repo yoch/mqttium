@@ -60,6 +60,27 @@ impl Selection {
             self.wide = Some(items);
         }
     }
+    /// Keeps the receivers `keep` accepts, in their order.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Selected) -> bool) {
+        if let Some(items) = &mut self.wide {
+            items.retain(|item| keep(item));
+            self.count = items.len();
+            return;
+        }
+        let mut kept = 0;
+        for i in 0..self.count {
+            if let Some(item) = self.inline[i]
+                && keep(&item)
+            {
+                self.inline[kept] = Some(item);
+                kept += 1;
+            }
+        }
+        for slot in &mut self.inline[kept..self.count] {
+            *slot = None;
+        }
+        self.count = kept;
+    }
     fn sort_canonical(&mut self) {
         if self.count <= 1 {
             return;
