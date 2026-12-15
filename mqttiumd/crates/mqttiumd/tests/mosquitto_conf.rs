@@ -574,3 +574,156 @@ fn check_config_says_who_connects_without_anonymous_access() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One MQTT 3.1.1 packet read from `stream`: its first byte and body.
+fn read_packet_311(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first).unwrap();
+    let (mut len, mut shift) = (0usize, 0);
+    loop {
+        let mut b = [0u8; 1];
+        stream.read_exact(&mut b).unwrap();
+        len |= usize::from(b[0] & 0x7f) << shift;
+        shift += 7;
+        if b[0] & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).unwrap();
+    (first[0], body)
+}
+
+/// An MQTT 3.1.1 client of ClientID `id` connected to `addr`.
+fn client_311(addr: SocketAddr, id: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut body = b"\x00\x04MQTT\x04\x02\x00\x3c".to_vec();
+    body.extend_from_slice(&u16::try_from(id.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(id.as_bytes());
+    let mut packet = vec![0x10, u8::try_from(body.len()).unwrap()];
+    packet.extend_from_slice(&body);
+    stream.write_all(&packet).unwrap();
+    assert_eq!(read_packet_311(&mut stream), (0x20, vec![0, 0]), "CONNACK");
+    stream
+}
+
+/// An ordinary configuration that names no store starts unmodified, as
+/// Mosquitto 2.1.4 starts it: without a `persistence` line (Mosquitto's
+/// default, `persistence false`: the store in memory, no file), and with
+/// `persistence true` but no `persistence_location` (the store in the
+/// working directory, `mosquitto.db` with the store's suffix; a Mosquitto
+/// database found there is reported and not read). `check-config` asks
+/// for nothing more at launch; each serves a QoS 1 subscription.
+#[test]
+fn a_configuration_naming_no_store_starts_as_mosquittos_does() {
+    for (name, body, store) in [
+        (
+            "no-persistence-line",
+            "listener 0 127.0.0.1\nallow_anonymous true\n",
+            None,
+        ),
+        (
+            "persistence-without-location",
+            "listener 0 127.0.0.1\nallow_anonymous true\npersistence true\n",
+            Some("mosquitto.db.mqttiumd.sqlite"),
+        ),
+    ] {
+        let dir = temp_dir(name);
+        let conf = dir.join("mosquitto.conf");
+        std::fs::write(&conf, body).unwrap();
+        // A Mosquitto database where Mosquitto would read it.
+        std::fs::write(dir.join("mosquitto.db"), b"not ours").unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .current_dir(&dir)
+            .args(["check-config", "mosquitto.conf"])
+            .output()
+            .expect("check-config");
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(parsed["ok"], true, "{name}: {parsed}");
+        assert_eq!(
+            parsed["launch_requires"],
+            serde_json::json!([]),
+            "{name}: {parsed}"
+        );
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .current_dir(&dir)
+            .args(["-c", "mosquitto.conf"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mqttiumd -c");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let ready = line.strip_prefix("mqttiumd ready ");
+        if ready.is_none() {
+            let _ = child.kill();
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            let _ = child.wait();
+            panic!("{name}: did not start: {line:?} {stderr}");
+        }
+        let addr: SocketAddr = ready
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut sub = client_311(addr, "sub");
+        sub.write_all(b"\x82\x06\x00\x01\x00\x01t\x01").unwrap();
+        assert_eq!(read_packet_311(&mut sub).0, 0x90, "{name}: SUBACK");
+        let mut publisher = client_311(addr, "pub");
+        publisher
+            .write_all(b"\x32\x0a\x00\x01t\x00\x07hello")
+            .unwrap();
+        assert_eq!(read_packet_311(&mut publisher).0, 0x40, "{name}: PUBACK");
+        let (first, body) = read_packet_311(&mut sub);
+        assert_eq!(first & 0xf0, 0x30, "{name}: PUBLISH");
+        assert!(body.ends_with(b"hello"), "{name}");
+        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT);
+        assert!(child.wait().unwrap().success(), "{name}: clean stop");
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        let stores: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|file| file.ends_with(".sqlite"))
+            .collect();
+        match store {
+            None => {
+                assert!(stores.is_empty(), "{name}: a store file: {stores:?}");
+                assert!(stderr.contains("store: volatile"), "{name}: {stderr}");
+            }
+            Some(file) => {
+                assert_eq!(stores, [file], "{name}");
+                assert!(stderr.contains(file), "{name}: {stderr}");
+                assert!(
+                    stderr.contains("Mosquitto database was found"),
+                    "{name}: {stderr}"
+                );
+            }
+        }
+        assert_eq!(
+            std::fs::read(dir.join("mosquitto.db")).unwrap(),
+            b"not ours",
+            "{name}: the Mosquitto database was touched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
