@@ -8396,10 +8396,13 @@ impl Runtime<'_> {
                 // The takeover is checked again each time the open
                 // is taken, a retry after a refusal included: one
                 // that is blocked now waits as a pending CONNECT,
-                // its barrier sent again once nothing blocks it.
+                // its barrier sent again once nothing blocks it. One
+                // whose principal a reload under way touches, queued
+                // before it began, waits with the CONNECTs it holds.
                 if self
                     .takeover_blocked_by(client_id.as_slice(), *connection)
                     .is_some()
+                    || self.reload_touches(*connection)
                 {
                     let open = slot.take().expect("taken above");
                     // It leaves the planned set first: closing its
@@ -10765,7 +10768,8 @@ impl Runtime<'_> {
                 || self
                     .will_connects
                     .values()
-                    .any(|pending| pending.connect.client_id.as_slice() == id.as_bytes());
+                    .any(|pending| pending.connect.client_id.as_slice() == id.as_bytes())
+                || self.reload_holds_client(id.as_bytes());
             if taken {
                 continue;
             }
@@ -11284,6 +11288,11 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: codec::Connect,
     ) -> Result<(), Failure> {
+        // A reload that began since its CONNECT was admitted may touch its
+        // principal: it waits with the CONNECTs the event holds.
+        let Some(connect) = self.reload_rehold(generation, connect) else {
+            return Ok(());
+        };
         // The session's owner: the principal its CONNECT established
         // (`connect_authorize`); None is the anonymous principal.
         let Some(owner) = self.peers.get(&generation).map(|peer| match &peer.auth {
@@ -11345,6 +11354,11 @@ impl Runtime<'_> {
             topic_alias_maximum: 0,
             request_problem_information: true,
             credentials: codec::Credentials::default(),
+        };
+        // An open a reload under way touches waits with the CONNECTs the
+        // event holds.
+        let Some(connect) = self.reload_rehold(connection, connect) else {
+            return Ok(());
         };
         if self.foreign_session(connection, connect.client_id.as_slice()) {
             return self.refuse_foreign_takeover(connection);

@@ -105,7 +105,7 @@ pub(super) struct Event {
     /// Purged deliveries not yet handed to the core as expired.
     expired: VecDeque<BoundedVec<ExpiredDelivery>>,
     /// CONNECTs of touched principals, held until the end.
-    held: Vec<(ConnectionGeneration, crate::codec::Connect)>,
+    held: Vec<Held>,
     /// Sessions of removed principals when the event began.
     revoking_at_start: usize,
     closed_connections: usize,
@@ -169,6 +169,9 @@ impl Event {
     }
 }
 
+/// A CONNECT an event holds, with its connection.
+type Held = (ConnectionGeneration, crate::codec::Connect);
+
 /// The pause before a page the store deferred is sent again.
 const PAGE_RETRY: Duration = Duration::from_millis(50);
 
@@ -187,20 +190,31 @@ impl Runtime<'_> {
             self.reload.pending = true;
             return Ok(());
         }
+        self.reload_read(Vec::new()).map(drop)
+    }
+
+    /// Reads the file again and begins its event, into which the CONNECTs
+    /// `carried` (held by the event just ended) go; gives them back when
+    /// no event began.
+    fn reload_read(&mut self, carried: Vec<Held>) -> Result<Vec<Held>, Failure> {
         let Some(source) = self.reload.source.as_ref() else {
-            return Ok(());
+            return Ok(carried);
         };
         let generation = self.reload.generation.wrapping_add(1);
         let parsed = match crate::config::check_file(&source.path) {
             Ok((_, Some(parsed))) => parsed,
             Ok((report, None)) => {
-                return self.reload_failed(
+                self.reload_failed(
                     generation,
                     report.errors.len().max(1),
                     report.errors.first(),
-                );
+                )?;
+                return Ok(carried);
             }
-            Err(error) => return self.reload_failed(generation, 1, Some(&error)),
+            Err(error) => {
+                self.reload_failed(generation, 1, Some(&error))?;
+                return Ok(carried);
+            }
         };
         let restart = restart_required(&source.loaded, &parsed);
         if !restart.is_empty() {
@@ -211,7 +225,7 @@ impl Runtime<'_> {
                 )
                 .map_err(event_failure)?;
         }
-        self.reload_begin(generation, parsed)
+        self.reload_begin(generation, parsed, carried)
     }
 
     /// The reload of `generation` read no usable file: the configuration in
@@ -237,11 +251,22 @@ impl Runtime<'_> {
 
     /// The start of the event of a parsed file: who it affects is decided,
     /// the new password tables installed, the connections it ends closed
-    /// without their Will, the planning of Wills held.
-    fn reload_begin(&mut self, generation: u64, parsed: ParsedConfig) -> Result<(), Failure> {
+    /// without their Will, the planning of Wills held. The CONNECTs
+    /// `carried` from the event before are judged as the connections are:
+    /// one this file ends is refused, the others wait for this event's
+    /// end. Gives them back when no event began.
+    fn reload_begin(
+        &mut self,
+        generation: u64,
+        parsed: ParsedConfig,
+        mut carried: Vec<Held>,
+    ) -> Result<Vec<Held>, Failure> {
         let rules = match rules_of(&parsed) {
             Ok(rules) => rules,
-            Err(error) => return self.reload_failed(generation, 1, Some(&error)),
+            Err(error) => {
+                self.reload_failed(generation, 1, Some(&error))?;
+                return Ok(carried);
+            }
         };
         let source = self.reload.source.as_ref().expect("a source");
         let live: Vec<Live> = self
@@ -295,6 +320,17 @@ impl Runtime<'_> {
         self.auth.install(parsed.auth.clone());
         let observed_at = self.session_now()?;
         for generation in &affected.closed {
+            // A held CONNECT this file ends is refused (not authorized).
+            if let Some(index) = carried.iter().position(|(g, _)| g == generation) {
+                let (_, connect) = carried.swap_remove(index);
+                self.connect_refusal(
+                    *generation,
+                    "policy_reload",
+                    crate::auth::gate::REFUSAL,
+                    connect.max_packet_size as usize,
+                )?;
+                continue;
+            }
             // Closed without its Will: the Will of a client a reload
             // removed or no longer admits is not published.
             self.latch_close_facts(
@@ -305,7 +341,7 @@ impl Runtime<'_> {
             self.close(*generation, "policy_reload")?;
         }
         self.owner.set_will_gated(true);
-        self.reload.event = Some(Box::new(Event::new(
+        let mut event = Event::new(
             generation,
             Some(parsed),
             false,
@@ -314,8 +350,10 @@ impl Runtime<'_> {
             affected.removed,
             revoking_at_start,
             affected.closed.len(),
-        )));
-        Ok(())
+        );
+        event.held = carried;
+        self.reload.event = Some(Box::new(event));
+        Ok(Vec::new())
     }
 
     /// The total pass of start-up, after recovery and before any delivery
@@ -589,9 +627,20 @@ impl Runtime<'_> {
         if let (Some(source), Some(parsed)) = (self.reload.source.as_mut(), event.parsed) {
             source.loaded = parsed;
         }
+        // A SIGHUP that came meanwhile is read now: its event begins
+        // before the held CONNECTs go on, and holds them (the Wills stay
+        // gated); they go on here only when no event began.
+        let held = if std::mem::take(&mut self.reload.pending) {
+            self.reload_read(event.held)?
+        } else {
+            event.held
+        };
+        if self.reload.event.is_some() {
+            return Ok(());
+        }
         self.owner.set_will_gated(false);
         self.continue_will_discovery()?;
-        for (generation, connect) in event.held {
+        for (generation, connect) in held {
             if self
                 .peers
                 .get(&generation)
@@ -599,9 +648,6 @@ impl Runtime<'_> {
             {
                 self.connect_admitted(generation, connect)?;
             }
-        }
-        if std::mem::take(&mut self.reload.pending) {
-            self.reload.request.raise();
         }
         Ok(())
     }
@@ -621,6 +667,56 @@ impl Runtime<'_> {
             }
             _ => Some(connect),
         }
+    }
+
+    /// Whether the event under way touches the principal of the
+    /// connection `generation` (`Event::touches`).
+    pub(super) fn reload_touches(&self, generation: ConnectionGeneration) -> bool {
+        self.reload.event.as_deref().is_some_and(|event| {
+            self.peers
+                .get(&generation)
+                .is_some_and(|peer| event.touches(peer.auth.principal()))
+        })
+    }
+
+    /// An open whose CONNECT was admitted before the event began, of a
+    /// principal it touches, met where it would go on (its Will barrier
+    /// answered, or taken from the lifecycle queue): it leaves its session
+    /// request and waits with the CONNECTs the event holds, answered busy
+    /// at its deadline like them. Gives it back otherwise.
+    pub(super) fn reload_rehold(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: crate::codec::Connect,
+    ) -> Option<crate::codec::Connect> {
+        if !self.reload_touches(generation) {
+            return Some(connect);
+        }
+        self.session_requests
+            .retain(|pending| pending.connection != generation);
+        self.will_connects.remove(&generation);
+        self.will_pending_connects.remove(&generation);
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            peer.pending = false;
+        }
+        self.closes_may_settle();
+        self.reload
+            .event
+            .as_deref_mut()
+            .expect("an event")
+            .held
+            .push((generation, connect));
+        None
+    }
+
+    /// Whether a CONNECT the event holds names the ClientID `client`.
+    pub(super) fn reload_holds_client(&self, client: &[u8]) -> bool {
+        self.reload.event.as_deref().is_some_and(|event| {
+            event
+                .held
+                .iter()
+                .any(|(_, connect)| connect.client_id.as_slice() == client)
+        })
     }
 
     /// Whether the CONNECT of `generation` is held for the event.
