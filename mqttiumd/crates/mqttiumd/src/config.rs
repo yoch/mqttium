@@ -202,6 +202,7 @@ impl ParsedConfig {
     /// Finalizes into a runnable [`Config`], requiring `--db` when disk
     /// storage or snapshotting is active.
     pub fn into_runtime_config(self, hooks: Hooks) -> Result<Config, String> {
+        let access = crate::auth::acl::policy_of(&self)?;
         let events = self.journal_file();
         let needs_db = self.needs_db();
         let db = if needs_db {
@@ -224,6 +225,7 @@ impl ParsedConfig {
             tls: self.tls,
             delivery_shards: self.delivery_shards.unwrap_or(0),
             settings: self.settings,
+            access,
         })
     }
 }
@@ -950,19 +952,26 @@ fn directive_acl(acc: &mut Accumulator, line: &Line<'_>) -> bool {
         directive,
         rest,
     } = *line;
-    let _ = (path, base_dir, line_no, rest);
     match directive {
-        // Explicitly diagnosed security/routing/bridge directives (CFG-002 / SEC-005):
+        // The file is read and checked now, as Mosquitto refuses to start on
+        // an invalid one; it belongs to the scope in force (record 0081).
         "acl_file" => {
-            acc.record(
-                path,
-                line_no,
-                directive,
-                DirectiveStatus::Blocking,
-                format!(
-                    "CFG-002/SEC-005: `{directive}` is not supported natively; migrate credentials/ACLs to TLS 1.3 mTLS + `mqttiumd_identities`"
-                ),
-            );
+            let file = resolve_path(base_dir, rest);
+            match crate::auth::acl::load(&file) {
+                Ok(_) => {
+                    acc.scope().acl_file = Some(file);
+                    acc.record(
+                        path,
+                        line_no,
+                        directive,
+                        DirectiveStatus::Equivalent,
+                        "access rules applied as Mosquitto applies them (record 0081)",
+                    );
+                }
+                Err(error) => {
+                    acc.record(path, line_no, directive, DirectiveStatus::Blocking, error);
+                }
+            }
         }
         _ => return false,
     }

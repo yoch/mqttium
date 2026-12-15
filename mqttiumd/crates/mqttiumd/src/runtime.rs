@@ -587,6 +587,9 @@ pub struct Config {
     pub delivery_shards: usize,
     /// The operator settings of the common directives.
     pub settings: crate::settings::Settings,
+    /// The access policy of the `acl_file` (record 0081); `None`: every
+    /// client may read and write everything.
+    pub access: Option<mqttiumd_contract::access::SharedAccess>,
 }
 /// The facts of a connection's close, latched once, at the first decision to
 /// close it (`Runtime::latch_close_facts`): neither the length of the flush
@@ -10386,8 +10389,11 @@ impl Runtime<'_> {
     }
 
     /// Replaces the coordinator's access policy: its one swap entry point.
-    #[allow(dead_code)]
+    /// The core owner's receiver selection reads the same snapshot, and
+    /// every route's coverage is computed again under it before the next
+    /// selection.
     fn swap_access(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.owner.set_access(policy.clone());
         self.access = policy;
     }
 

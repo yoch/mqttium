@@ -110,6 +110,11 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         .as_ref()
         .map(|c| c.settings.clone())
         .unwrap_or_default();
+    // The access policy of the file's `acl_file` (record 0081).
+    let access = match loaded.as_ref() {
+        Some(parsed) => mqttiumd::auth::acl::policy_of(parsed)?,
+        None => None,
+    };
     let mut event_level = loaded.as_ref().map(|c| c.event_level).unwrap_or_else(|| {
         // The instrumented build serves receptions that read every record.
         if cfg!(feature = "test-hooks") {
@@ -382,6 +387,7 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         },
         delivery_shards,
         settings,
+        access,
     })
 }
 

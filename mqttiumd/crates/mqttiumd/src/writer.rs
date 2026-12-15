@@ -1243,6 +1243,7 @@ impl Writer {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_configured_sharded(
         path: PathBuf,
@@ -1254,8 +1255,35 @@ impl Writer {
         storage_mode: StorageMode,
         extra_owners: usize,
     ) -> Result<Self, Failure> {
+        Self::spawn_with_access(
+            path,
+            events,
+            hooks,
+            cancel,
+            policy,
+            require_existing,
+            storage_mode,
+            extra_owners,
+            None,
+        )
+    }
+
+    /// [`Writer::spawn_configured_sharded`] whose store serves its retained
+    /// replay under `access` from its first command (`None`: allow-all).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_access(
+        path: PathBuf,
+        events: Events,
+        hooks: Hooks,
+        cancel: Arc<AtomicBool>,
+        policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
+        require_existing: bool,
+        storage_mode: StorageMode,
+        extra_owners: usize,
+        access: Option<mqttiumd_contract::access::SharedAccess>,
+    ) -> Result<Self, Failure> {
         let clock = Arc::new(SystemClock::new().map_err(|error| Failure::plain(error.code()))?);
-        Self::spawn_bound(
+        Self::spawn_bound_with(
             path,
             events,
             hooks,
@@ -1266,6 +1294,7 @@ impl Writer {
             require_existing,
             storage_mode,
             extra_owners,
+            access,
         )
     }
 
@@ -1335,7 +1364,36 @@ impl Writer {
         storage_mode: StorageMode,
         extra_owners: usize,
     ) -> Result<Self, Failure> {
-        let (mut writer, start) = Self::unspawned(
+        Self::spawn_bound_with(
+            path,
+            events,
+            hooks,
+            cancel,
+            clock,
+            system_clock,
+            policy,
+            require_existing,
+            storage_mode,
+            extra_owners,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_bound_with(
+        path: PathBuf,
+        events: Events,
+        hooks: Hooks,
+        cancel: Arc<AtomicBool>,
+        clock: Arc<dyn SessionClock>,
+        system_clock: bool,
+        policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
+        require_existing: bool,
+        storage_mode: StorageMode,
+        extra_owners: usize,
+        access: Option<mqttiumd_contract::access::SharedAccess>,
+    ) -> Result<Self, Failure> {
+        let (mut writer, mut start) = Self::unspawned(
             path,
             events,
             hooks,
@@ -1347,6 +1405,7 @@ impl Writer {
             storage_mode,
             extra_owners,
         )?;
+        start.access = access;
         let handle = thread::Builder::new()
             .name(match storage_mode {
                 StorageMode::Durable => "sqlite-writer".into(),
@@ -1518,6 +1577,7 @@ impl Writer {
                 worker_resolve_pending,
                 worker_entered,
                 idle,
+                access: None,
             },
         ))
     }
@@ -1573,6 +1633,9 @@ pub(crate) struct WriterStart {
     worker_resolve_pending: Arc<AtomicUsize>,
     worker_entered: Arc<AtomicBool>,
     idle: Option<Duration>,
+    /// The access policy the store's retained replay serves under from its
+    /// first command (`None`: allow-all until a reconcile installs one).
+    access: Option<mqttiumd_contract::access::SharedAccess>,
 }
 
 impl WriterStart {
@@ -1622,6 +1685,7 @@ impl WriterStart {
             worker_resolve_pending,
             worker_entered,
             idle,
+            access,
         } = self;
         let (store, boot) = match bootstrap_bound(
             &path,
@@ -1637,8 +1701,10 @@ impl WriterStart {
                 return None;
             }
         };
-        #[cfg(feature = "test-hooks")]
         let mut store = store;
+        if let Some(access) = access {
+            store.set_access_policy(access);
+        }
         #[cfg(feature = "test-hooks")]
         log_test_controls(&mut store, &hooks);
         worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
@@ -2579,6 +2645,12 @@ thread_local! {
 }
 
 impl DirectWriter {
+    /// Installs the access policy its store's retained replay serves under,
+    /// before the first command.
+    pub(crate) fn set_access(&mut self, access: mqttiumd_contract::access::SharedAccess) {
+        self.store.set_access_policy(access);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         path: PathBuf,

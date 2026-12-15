@@ -200,6 +200,11 @@ pub fn run(config: Config) -> Result<(), Failure> {
         config.storage_mode,
         crate::writer::StorageMode::Volatile { .. }
     ) && delivery_shards == 0;
+    // The writer's store serves its retained replay under the policy, with
+    // `check_retain_source` (record 0081).
+    let store_access = config.access.clone().map(|access| {
+        crate::auth::acl::writer_policy(access, config.settings.check_retain_source)
+    });
     if use_direct {
         let (mut direct, boot) = DirectWriter::open(
             config.db,
@@ -210,6 +215,9 @@ pub fn run(config: Config) -> Result<(), Failure> {
             config.require_existing_db,
             config.storage_mode,
         )?;
+        if let Some(access) = store_access {
+            direct.set_access(access);
+        }
         let result = run_inner_with(
             &config.listen,
             config.hooks,
@@ -221,6 +229,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             limits,
             0,
             &stop,
+            config.access.clone(),
         );
         if let Err(failure) = &result {
             let _ = events.emit("startup_or_runtime_refused", failure.fields());
@@ -241,7 +250,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         }
         return result.and(writer_result);
     }
-    let mut writer = Writer::spawn_configured_sharded(
+    let mut writer = Writer::spawn_with_access(
         config.db,
         events.clone(),
         config.hooks.clone(),
@@ -250,6 +259,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         config.require_existing_db,
         config.storage_mode,
         delivery_shards,
+        store_access,
     )?;
     let result = run_inner_with(
         &config.listen,
@@ -262,6 +272,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         limits,
         delivery_shards,
         &stop,
+        config.access.clone(),
     );
     finish_threaded(&mut writer, &events, &cancel, result)
 }
@@ -1370,6 +1381,7 @@ pub(super) fn run_inner(
         limits,
         delivery_shards,
         &crate::wake::StopWaiter::default(),
+        None,
     )
 }
 
@@ -1388,6 +1400,7 @@ pub(super) fn run_inner_with(
     limits: Limits,
     delivery_shards: usize,
     stop: &crate::wake::StopWaiter,
+    access: Option<mqttiumd_contract::access::SharedAccess>,
 ) -> Result<(), Failure> {
     let _ = &hooks;
     // The single-owner prototype serves plain TCP without delivery shards
@@ -1431,6 +1444,11 @@ pub(super) fn run_inner_with(
         limits,
         delivery_shards,
     )?;
+    // The policy is in force before recovery: the end of recovery computes
+    // every route's coverage under it, and no selection precedes it.
+    if let Some(access) = access {
+        runtime.swap_access(access);
+    }
     let (epoch, incarnation) = (runtime.epoch, runtime.incarnation);
     let result = (|| {
         let mut recovery = Recovery::default();
