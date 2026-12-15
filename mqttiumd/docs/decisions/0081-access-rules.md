@@ -67,6 +67,24 @@ from it needs a requirement: conformity, or a named higher standard.
    (0x87) are added; the trace-record schema admits `NotAuthorized` among
    the PUBREC reasons.
 
+9. **Start-up.** The policy of a configuration is built once
+   (`auth::acl::policy_of`: one policy when every listener's scope names the
+   same `acl_file`, none when no scope names one; scopes that differ are
+   refused at start, naming both listeners) and installed on the
+   coordinator and its owner before recovery and on the writer's store
+   before its first command; a reload builds it the same way.
+
+## Evidence
+
+The wire witnesses `crates/mqttiumd/tests/acl_boot_wire.rs` (a broker started
+from a `mosquitto.conf` with an `acl_file`) and
+`crates/mqttiumd/tests/refused_publish_wire.rs` (a PUBLISH on a topic
+reserved for the broker, MQTT 5 and 3.1.1); the parity matrix
+`tests/system/l17_acl.py`, run against Mosquitto 2.1.4 and mqttiumd. No
+protocol statement covers a PUBLISH refused by access rules: MQTT-3.1.4-2
+concerns the checks of a CONNECT, whose failure closes the connection, and
+access rules never act at CONNECT nor close it.
+
 ## Consequences
 
 Without an `acl_file` the policy allows everything: every route is covered

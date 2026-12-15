@@ -100,6 +100,29 @@ stores), `ownership` in the core, `will_qos_wire`.
 
 ### B
 
+Record [0081](../decisions/0081-access-rules.md). The `acl_file` is read as
+Mosquitto 2.1.4 reads it and decides in its two tiers (the client's section,
+then the patterns). Every SUBSCRIBE is granted; the read right is checked
+when the receivers of a publication are chosen, a fully covered route paying
+one branch; a PUBLISH without the write right, or on a topic reserved for
+the broker, is answered (MQTT 5: 0x87) after the connection's earlier
+answers, routed nowhere, the connection kept; a Will is dropped at fire when
+its owner may not write; the retained replay serves only what the subscriber
+may read and its producer may still write (`check_retain_source`). The
+policy is built once from the listeners' scopes and installed at start-up on
+the coordinator and on the writer. Stated differences from Mosquitto 2.1.4:
+an empty substituted `%u`/`%c` value matches nothing, and a NUL byte refuses
+the file (higher standard: a substituted value names the identity's own
+level; no access rule is silently shortened). Gap: listeners with different
+`acl_file` settings under `per_listener_settings true` are refused at start,
+because a session does not record the listener it last connected through,
+which Mosquitto's rules follow; a scope index on the core session set at
+Open and a per-scope policy table would remove it. Wire evidence:
+`acl_boot_wire` and `refused_publish_wire`; no protocol statement covers a
+PUBLISH refused by access rules (MQTT-3.1.4-2 concerns CONNECT checks, whose
+failure closes the connection, and access rules never act at CONNECT).
+Parity matrix: `tests/system/l17_acl.py` (29/29 on Mosquitto 2.1.4).
+
 ### C
 
 Part 1, passwords. `auth::passwd` reads the file `mosquitto_passwd` writes,
