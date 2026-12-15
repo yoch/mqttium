@@ -2962,9 +2962,11 @@ log_dest file ./events.jsonl
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The start-up report warns where any client can claim any user name,
-    /// and of a password file any user may read (world-readable only, as
-    /// Mosquitto 2.1.4); neither refuses a start.
+    /// The start-up report warns where any client can claim any user name
+    /// and the claim carries rights (no listener verifies names and the
+    /// access file has a `user` section or a `%u` pattern), and of a
+    /// password file any user may read (world-readable only, as Mosquitto
+    /// 2.1.4); neither refuses a start.
     #[test]
     fn the_report_warns_of_unverified_names_and_world_readable_files() {
         use std::os::unix::fs::PermissionsExt;
@@ -2986,6 +2988,15 @@ log_dest file ./events.jsonl
             .collect();
         assert_eq!(patterns.len(), 1, "{:?}", report.warnings);
         assert!(patterns[0].contains("sensors/#"));
+        // A `%u` pattern: a claimed name carries rights.
+        assert!(
+            report.warnings.iter().any(|w| w.contains("not verified")),
+            "{:?}",
+            report.warnings
+        );
+        // Without an access file, or with one that names no user and has
+        // no `%u` pattern, a claimed name gives nothing: no warning, a
+        // development listener on the loopback included.
         let (report, _) = check(
             &dir,
             "a.conf",
@@ -2993,10 +3004,36 @@ log_dest file ./events.jsonl
         );
         assert!(report.ok);
         assert!(
-            report.warnings.iter().any(|w| w.contains("not verified")),
+            !report.warnings.iter().any(|w| w.contains("not verified")),
             "{:?}",
             report.warnings
         );
+        for (rules, warned) in [
+            ("topic read public/#\npattern read %c/#\n", false),
+            ("user alice\ntopic read alice/#\n", true),
+            ("pattern write users/%u/#\n", true),
+        ] {
+            fs::write(&acl, rules).unwrap();
+            let (report, _) = check(
+                &dir,
+                "u.conf",
+                &format!(
+                    "listener 1883\nallow_anonymous true\nacl_file {}\n",
+                    acl.display()
+                ),
+            );
+            assert!(report.ok, "{rules}");
+            assert_eq!(
+                report
+                    .warnings
+                    .iter()
+                    .filter(|w| w.contains("any client can claim any name"))
+                    .count(),
+                usize::from(warned),
+                "{rules}: {:?}",
+                report.warnings
+            );
+        }
         let passwd = dir.join("passwd");
         fs::write(&passwd, "").unwrap();
         for (mode, warned) in [(0o644, true), (0o640, false), (0o600, false)] {
