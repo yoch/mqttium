@@ -221,6 +221,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             limits,
             0,
             &stop,
+            config.auth.clone(),
         );
         if let Err(failure) = &result {
             let _ = events.emit("startup_or_runtime_refused", failure.fields());
@@ -262,6 +263,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         limits,
         delivery_shards,
         &stop,
+        config.auth,
     );
     finish_threaded(&mut writer, &events, &cancel, result)
 }
@@ -1370,6 +1372,7 @@ pub(super) fn run_inner(
         limits,
         delivery_shards,
         &crate::wake::StopWaiter::default(),
+        Vec::new(),
     )
 }
 
@@ -1388,6 +1391,7 @@ pub(super) fn run_inner_with(
     limits: Limits,
     delivery_shards: usize,
     stop: &crate::wake::StopWaiter,
+    auth: Vec<crate::auth::gate::ListenerAuth>,
 ) -> Result<(), Failure> {
     let _ = &hooks;
     // The single-owner prototype serves plain TCP without delivery shards
@@ -1431,6 +1435,9 @@ pub(super) fn run_inner_with(
         limits,
         delivery_shards,
     )?;
+    if !auth.is_empty() {
+        runtime.auth = crate::auth::gate::AuthState::new(auth, super::CONNECT_DEADLINE);
+    }
     let (epoch, incarnation) = (runtime.epoch, runtime.incarnation);
     let result = (|| {
         let mut recovery = Recovery::default();
@@ -1962,6 +1969,10 @@ pub(super) fn runtime_on_boot<'a>(
         listeners: ListenerRuntime::single(security.as_ref()),
         security,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
+        auth: crate::auth::gate::AuthState::new(
+            vec![crate::auth::gate::ListenerAuth::native()],
+            super::CONNECT_DEADLINE,
+        ),
         message_expiry_request: None,
         message_expiry_retry: false,
         message_expiry_retry_attempts: 0,

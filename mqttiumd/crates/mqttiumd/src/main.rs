@@ -128,6 +128,12 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
     });
     let mut io_threads = loaded.as_ref().and_then(|c| c.io_threads);
     let mut delivery_shards = loaded.as_ref().and_then(|c| c.delivery_shards).unwrap_or(0);
+    // A configuration file's listener offers credentials; the command
+    // line's does not (`auth::gate::ListenerAuth`).
+    let auth = loaded
+        .as_ref()
+        .map(|parsed| parsed.auth.clone())
+        .unwrap_or_default();
     let mut hooks = Hooks::default();
     let (mut cert, mut key, mut client_ca, mut identities) = match loaded.and_then(|c| c.tls) {
         Some(tls) => (
@@ -382,6 +388,7 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         },
         delivery_shards,
         settings,
+        auth,
     })
 }
 
