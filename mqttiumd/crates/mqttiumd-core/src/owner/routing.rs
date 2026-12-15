@@ -233,6 +233,9 @@ pub(super) struct RouteIndex {
     /// selection can make at most).
     access: Access,
     uncovered: usize,
+    /// `message_size_limit`: the largest payload a PUBLISH may carry; a
+    /// larger one is refused before admission (`Owner::publish_refusal`).
+    payload_limit: Option<u32>,
 }
 
 impl RouteIndex {
@@ -619,18 +622,24 @@ mod reference {
 pub enum PublishRefusal {
     /// Its client may not write on its topic (MQTT 5 reason code 0x87).
     NotAuthorized,
+    /// Its payload exceeds `message_size_limit` (MQTT 5 reason code 0x97:
+    /// Mosquitto answers 0x95, which MQTT 5 does not list for a PUBACK or
+    /// a PUBREC).
+    QuotaExceeded,
 }
 
 impl PublishRefusal {
     const fn puback(self) -> PubackReason {
         match self {
             Self::NotAuthorized => PubackReason::NotAuthorized,
+            Self::QuotaExceeded => PubackReason::QuotaExceeded,
         }
     }
 
     const fn pubrec(self) -> AckReason {
         match self {
             Self::NotAuthorized => AckReason::NotAuthorized,
+            Self::QuotaExceeded => AckReason::QuotaExceeded,
         }
     }
 }
@@ -648,10 +657,29 @@ pub fn reserved_for_broker(topic: &[u8]) -> bool {
 }
 
 impl Owner {
+    /// Sets `message_size_limit`: a PUBLISH whose payload exceeds it is
+    /// answered (0x97 in MQTT 5), not admitted, and its connection stays.
+    pub fn set_message_size_limit(&mut self, limit: Option<u32>) {
+        self.route_index.payload_limit = limit;
+    }
+
     /// The refusal of a PUBLISH of `session` on `topic`, decided against the
     /// client's current rights when the PUBLISH arrives. The one decision
     /// point of a refusal before admission.
-    pub(super) fn publish_refusal(&self, session: &Session, topic: &[u8]) -> Option<PublishRefusal> {
+    pub(super) fn publish_refusal(
+        &self,
+        session: &Session,
+        topic: &[u8],
+        payload_len: usize,
+    ) -> Option<PublishRefusal> {
+        // The size first, as Mosquitto checks it before the access rules.
+        if self
+            .route_index
+            .payload_limit
+            .is_some_and(|limit| u32::try_from(payload_len).map_or(true, |len| len > limit))
+        {
+            return Some(PublishRefusal::QuotaExceeded);
+        }
         let denied = reserved_for_broker(topic)
             || !self.route_index.access.0.can_write(
                 session.owner.as_ref().map(SharedBytes::as_slice),
@@ -2353,6 +2381,47 @@ mod tests {
             // The connection goes on: an allowed PUBLISH is admitted.
             let effects = apply(&mut owner, publish_on(b"b/x", Qos::AtLeastOnce, 8, 2));
             assert_eq!(admitted_targets(&effects), 1);
+        }
+    }
+
+    // --- L17 slice E ---
+
+    /// `message_size_limit`: a payload above it is answered 0x97 (QoS 1
+    /// PUBACK, QoS 2 PUBREC), dropped at QoS 0, never admitted or routed;
+    /// the connection goes on. A payload at the limit is admitted.
+    #[test]
+    fn message_size_limit_answers_quota_exceeded_not_routed_not_closed() {
+        let routes = [route(b"#", 2, Qos::AtLeastOnce, false)];
+        // `publish_on` carries the 7 bytes `payload`.
+        for qos in [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce] {
+            let mut owner = bounded_owner(&routes, 2);
+            owner.set_message_size_limit(Some(6));
+            connect_source(&mut owner, 1, 1);
+            let effects = apply(&mut owner, publish_on(b"a/x", qos, 7, 1));
+            let id = InboundPacketId::new(7).unwrap();
+            assert!(
+                effects
+                    .iter()
+                    .all(|(_, e)| matches!(e, Effect::EmitFrame { .. })),
+                "{qos:?}: {effects:?}"
+            );
+            assert!(owner.pubsub.volatile.is_empty());
+            let expected = match qos {
+                Qos::AtMostOnce => vec![],
+                Qos::AtLeastOnce => vec![OutboundFrame::Puback {
+                    packet_id: id,
+                    reason: PubackReason::QuotaExceeded,
+                }],
+                Qos::ExactlyOnce => vec![OutboundFrame::Pubrec {
+                    packet_id: id,
+                    reason: AckReason::QuotaExceeded,
+                }],
+            };
+            assert_eq!(frames(&effects), expected, "{qos:?}");
+            assert!(owner.slot_of(SessionId::new(1), id).is_none(), "{qos:?}");
+            owner.set_message_size_limit(Some(7));
+            let effects = apply(&mut owner, publish_on(b"b/x", Qos::AtLeastOnce, 8, 2));
+            assert_eq!(admitted_targets(&effects), 1, "{qos:?}");
         }
     }
 
