@@ -769,22 +769,16 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         }
         differs
     };
-    let tls_paths = |c: &ParsedConfig| {
-        c.listeners
-            .iter()
-            .map(|l| {
-                l.tls.as_ref().map(|t| {
-                    (
-                        t.cert.clone(),
-                        t.key.clone(),
-                        t.client_ca.clone(),
-                        t.identities.clone(),
-                    )
-                })
-            })
-            .collect::<Vec<_>>()
-    };
-    let listens = |c: &ParsedConfig| c.listeners.iter().map(|l| l.listen).collect::<Vec<_>>();
+    let listeners_differ = !old
+        .listeners
+        .iter()
+        .map(|l| (l.port, &l.bind))
+        .eq(new.listeners.iter().map(|l| (l.port, &l.bind)));
+    let transports_differ = !old
+        .listeners
+        .iter()
+        .map(|l| &l.transport)
+        .eq(new.listeners.iter().map(|l| &l.transport));
     let ids = |c: &ParsedConfig| {
         c.listeners
             .iter()
@@ -796,11 +790,8 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
             })
             .collect::<Vec<_>>()
     };
-    check(
-        old.listen != new.listen || listens(old) != listens(new),
-        "listener",
-    );
-    check(tls_paths(old) != tls_paths(new), "certfile");
+    check(listeners_differ, "listener");
+    check(transports_differ, "certfile");
     check(
         old.db != new.db
             || old.storage_mode != new.storage_mode
