@@ -1,0 +1,2 @@
+Files of this directory with a .conf ending are read as configuration files;
+this one is not (the layout of the Debian package).
