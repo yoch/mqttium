@@ -11,7 +11,7 @@
 /// snapshot, replaced whole.
 pub type SharedAccess = alloc::sync::Arc<dyn AccessCheck + Send + Sync>;
 
-/// The three questions a policy answers.
+/// The questions a policy answers.
 pub trait AccessCheck {
     /// Whether `principal` may receive a message published on `topic`.
     fn can_read(&self, principal: Option<&[u8]>, client: &[u8], topic: &[u8]) -> bool;
@@ -23,6 +23,16 @@ pub trait AccessCheck {
     /// `filter` matches, so a route marked covered needs no check per
     /// message. Unknown answers false (not covered).
     fn covers(&self, principal: Option<&[u8]>, client: &[u8], filter: &[u8]) -> bool;
+
+    /// Whether `principal` may still connect on some listener: false for a
+    /// user the configuration removed (no password-file line where names
+    /// are verified; for the anonymous principal, anonymous access off
+    /// everywhere). A Will whose owner is admitted nowhere does not fire.
+    /// Default: everybody is admitted.
+    fn admits(&self, principal: Option<&[u8]>) -> bool {
+        let _ = principal;
+        true
+    }
 }
 
 /// The policy of a broker without access rules: every answer is yes.
@@ -59,6 +69,7 @@ mod tests {
                 for filter in [&b"#"[..], &b"a/+"[..], &b"$SYS/#"[..]] {
                     assert!(policy.covers(principal, client, filter));
                 }
+                assert!(policy.admits(principal));
             }
         }
     }
