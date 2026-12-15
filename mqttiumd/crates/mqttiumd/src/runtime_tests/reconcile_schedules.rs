@@ -2113,3 +2113,295 @@ fn reconcile_holds_anonymous_and_claimed_names_under_a_narrowed_pattern() {
         }
     });
 }
+
+// --- Opens waiting at SIGHUP, claims during the purge, a second SIGHUP ---
+
+/// Where the Open of a CONNECT already past its hooks waits when SIGHUP
+/// arrives.
+#[derive(Clone, Copy, Debug)]
+enum OpenAt {
+    /// Its Will barrier sent to the writer, its answer not read yet.
+    WillBarrier,
+    /// In the lifecycle queue, not yet planned.
+    LifecycleQueue,
+}
+
+/// A detached anonymous subscriber with copies queued that it may no
+/// longer read once the event begins: its CONNECT, past its hooks before
+/// SIGHUP and waiting at `at`, does not resume its session while the purge
+/// is under way (stalled here); at the end it goes on, and none of the
+/// purged copies reaches it.
+fn open_waiting_at_sighup_waits_for_the_purge(at: OpenAt) {
+    with_runtime(128, |runtime, directory| {
+        let _ = queued_for_offline(runtime, 3);
+        assert_eq!(obligations(directory), 3);
+        let (again, mut client) = peer(runtime);
+        runtime.peers.get_mut(&again).unwrap().version = Some(codec::Version::V5);
+        runtime
+            .connect_admitted(again, connect_packet(b"narrowed"))
+            .unwrap();
+        if let OpenAt::LifecycleQueue = at {
+            let deadline = Instant::now() + PATIENCE;
+            while runtime.lifecycle.is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the Open never reached the queue"
+                );
+                runtime.writer_results().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(runtime.owner.lifecycle_count(), 0, "the Open was planned");
+        } else {
+            assert!(
+                runtime.will_connects.get(&again).is_some_and(|w| w.awaiting),
+                "the Will barrier was not sent"
+            );
+        }
+        // SIGHUP: the purge stalls for a while.
+        runtime.reload.test_deferrals = 8;
+        runtime.reload_begin_rules(narrowing_rules());
+        assert!(
+            silent_for(runtime, &mut client, Duration::from_millis(300)),
+            "the session resumed before the purge ({at:?})"
+        );
+        until_reconciled(runtime, |r| r.reload.event.is_none());
+        until(runtime, |r| r.session_requests.is_empty());
+        let (first, body) = served_frame(runtime, &mut client);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "released at the end");
+        assert!(
+            silent_for(runtime, &mut client, Duration::from_millis(300)),
+            "a purged copy was sent ({at:?})"
+        );
+        assert_eq!(obligations(directory), 0);
+    });
+}
+
+#[test]
+fn reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge() {
+    open_waiting_at_sighup_waits_for_the_purge(OpenAt::WillBarrier);
+}
+
+#[test]
+fn reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge() {
+    open_waiting_at_sighup_waits_for_the_purge(OpenAt::LifecycleQueue);
+}
+
+/// A live subscriber the event narrows, its outgoing window (8) full, with
+/// twelve more copies queued unclaimed, and a purge of two rows a page.
+/// Between two pages it acknowledges its window: no copy is claimed for it
+/// after the event began (the rule: rows claimed BEFORE the event finish,
+/// at most the window); every unclaimed copy is purged.
+#[test]
+fn reconcile_claims_nothing_new_for_a_narrowed_subscriber_during_the_purge() {
+    with_runtime(128, |runtime, directory| {
+        let (subscriber, mut sub) = peer(runtime);
+        runtime
+            .connect(
+                subscriber,
+                codec::Connect {
+                    receive_maximum: 8,
+                    ..connect_packet(b"narrowed")
+                },
+            )
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut sub).0, 0x20);
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut sub).0, 0x90);
+        let (source, mut publisher) = connected(runtime, b"publisher");
+        for id in 1..=20 {
+            runtime.packet(source, 0x32, publish_body(id)).unwrap();
+            until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+            assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        }
+        let mut sent = Vec::new();
+        for _ in 0..8 {
+            let (first, body) = served_frame(runtime, &mut sub);
+            assert_eq!(first, 0x32);
+            sent.push([body[3], body[4]]);
+        }
+        assert_eq!(obligations(directory), 20);
+        // The event: its first page is answered, more remain.
+        runtime.reload.test_page_rows = Some(2);
+        runtime.reload_begin_rules(narrowing_rules());
+        runtime.reload_progress(Instant::now()).unwrap();
+        until(runtime, |r| {
+            r.reload_pages()
+                .is_some_and(|(out, cursor, ..)| !out && cursor)
+        });
+        // Between two pages, the window is acknowledged.
+        for id in &sent {
+            sub.write_all(&[0x40, 2, id[0], id[1]]).unwrap();
+        }
+        let mut claimed_after = 0;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        sub.set_read_timeout(Some(Duration::from_millis(2)))
+            .unwrap();
+        while Instant::now() < deadline {
+            pump(runtime);
+            if let Ok((first, _)) = try_read_frame(&mut sub) {
+                claimed_after += usize::from(first & 0xf0 == 0x30);
+            }
+        }
+        until_reconciled(runtime, |r| r.reload.event.is_none());
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            pump(runtime);
+            if let Ok((first, _)) = try_read_frame(&mut sub) {
+                claimed_after += usize::from(first & 0xf0 == 0x30);
+            }
+        }
+        assert_eq!(
+            claimed_after, 0,
+            "copies claimed after the event began were sent"
+        );
+        until(runtime, |_| obligations(directory) == 0);
+    });
+}
+
+/// What the second file of two SIGHUPs does to `alice`.
+#[derive(Clone, Copy, Debug)]
+enum SecondFile {
+    /// Her line is gone.
+    Removes,
+    /// She may read less again.
+    Narrows,
+}
+
+/// A second SIGHUP during an event that holds `alice`'s CONNECT: the held
+/// CONNECT is not admitted under the first event's file. Removed by the
+/// second file, it is never accepted and no session of hers exists;
+/// narrowed again, it is held by the second event until that one ends.
+fn second_sighup_judges_the_connects_the_first_held(second: SecondFile) {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        runtime.reload.test_deferrals = u32::MAX;
+        write_config_of(
+            directory,
+            &[ALICE, BOB],
+            Some("user alice\ntopic read nothing/#\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "the reload did not begin");
+        let (held, mut client) = peer(runtime);
+        runtime
+            .wait_for_credentials(held, alice(b"a", codec::Version::V5))
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| r.reload_holds(held));
+        let lines: &[&str] = match second {
+            SecondFile::Removes => &[BOB],
+            SecondFile::Narrows => &[ALICE, BOB],
+        };
+        write_config_of(
+            directory,
+            lines,
+            Some("user alice\ntopic read nothing/x\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.turn_at(Instant::now()).unwrap();
+        assert!(runtime.reload.pending, "the second SIGHUP was not kept");
+        // The first event ends; the second stalls.
+        runtime.reload.test_deferrals = 0;
+        turns_until(runtime, Instant::now, |_| {
+            !records(directory, "policy_reload_completed").is_empty()
+        });
+        runtime.reload.test_deferrals = u32::MAX;
+        client
+            .set_read_timeout(Some(Duration::from_millis(2)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut answer = None;
+        while answer.is_none() && Instant::now() < deadline {
+            runtime.turn_at(Instant::now()).unwrap();
+            answer = try_read_frame(&mut client).ok();
+        }
+        if let Some((first, body)) = &answer {
+            assert!(
+                *first != 0x20 || body.get(1) != Some(&0),
+                "admitted under the first event's file ({second:?})"
+            );
+        }
+        if let SecondFile::Narrows = second {
+            assert!(runtime.reload_holds(held), "not held by the second event");
+            runtime.reload.test_deferrals = 0;
+            turns_until(runtime, Instant::now, |r| {
+                r.reload.event.is_none() && r.session_requests.is_empty()
+            });
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
+            let (first, body) = read_frame(&mut client);
+            assert_eq!((first, body.get(1)), (0x20, Some(&0)), "released at the end");
+        } else {
+            runtime.reload.test_deferrals = 0;
+            turns_until(runtime, Instant::now, |r| {
+                r.reload.event.is_none() && r.session_requests.is_empty()
+            });
+            assert!(
+                runtime
+                    .owner
+                    .session_owners()
+                    .all(|(_, owner, _)| owner.is_none_or(|o| o.as_slice() != b"alice")),
+                "a session of the removed user exists"
+            );
+        }
+    });
+}
+
+#[test]
+fn reconcile_second_sighup_refuses_a_held_connect_its_file_removes() {
+    second_sighup_judges_the_connects_the_first_held(SecondFile::Removes);
+}
+
+#[test]
+fn reconcile_second_sighup_holds_a_held_connect_its_file_narrows() {
+    second_sighup_judges_the_connects_the_first_held(SecondFile::Narrows);
+}
+
+/// An identifier assigned while a reload holds a CONNECT of that
+/// ClientID is drawn again: it never takes the held one's session.
+#[test]
+fn reconcile_assigned_client_id_never_takes_a_held_connects_identifier() {
+    with_runtime(128, |runtime, _directory| {
+        runtime.listeners[0].scope.allow_zero_length_clientid = Some(true);
+        runtime.reload.test_deferrals = u32::MAX;
+        runtime.reload_begin_rules(narrowing_rules());
+        let held_id = "auto-05050505-0505-0505-0505-050505050505";
+        let (holder, _holder_client) = peer(runtime);
+        runtime
+            .connect(holder, connect_packet(held_id.as_bytes()))
+            .unwrap();
+        assert!(runtime.reload_holds(holder));
+        let mut next = 0u8;
+        super::ASSIGNED_ID_BITS.with(|seam| {
+            *seam.borrow_mut() = Some(Box::new(move |bits: &mut [u8; 16]| {
+                bits.fill(5 + next.min(1));
+                next += 1;
+            }));
+        });
+        let (newcomer, _client) = peer(runtime);
+        runtime
+            .connect(
+                newcomer,
+                codec::Connect {
+                    clean_start: true,
+                    expiry: SessionExpiry::OnDisconnect,
+                    ..connect_packet(b"")
+                },
+            )
+            .unwrap();
+        super::ASSIGNED_ID_BITS.with(|seam| seam.borrow_mut().take());
+        let assigned = runtime.peers[&newcomer]
+            .cold
+            .as_deref()
+            .and_then(|c| c.assigned_client_id.clone())
+            .expect("an assigned identifier");
+        assert_ne!(
+            assigned.as_slice(),
+            held_id.as_bytes(),
+            "the identifier of a held CONNECT was assigned"
+        );
+    });
+}
