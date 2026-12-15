@@ -84,6 +84,144 @@ enum TestWriter {
     /// Delivery shards on the durable store, with this session clock.
     #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     ShardedClock(NonZeroUsize, Arc<dyn SessionClock>),
+    /// The log store, its writer's loop run on a thread of the test that
+    /// takes turns only when the test lets it (`TurnGate`).
+    LogGated(Arc<TurnGate>),
+}
+
+/// The turns of a writer whose loop a test runs: free until the test
+/// closes the gate; then each `grant` lets the writer take turns until it
+/// finds nothing to do. Between two grants, what the runtime submits
+/// waits in the writer's lanes and forms one group at the next grant,
+/// whatever a sync costs.
+#[derive(Default)]
+struct TurnGate {
+    gated: AtomicBool,
+    open: AtomicBool,
+    parks: AtomicU64,
+    /// The size of each group the writer committed with a consume.
+    consume_groups: std::sync::Mutex<Vec<usize>>,
+}
+
+impl TurnGate {
+    fn before_commit(&self, members: &[crate::writer::Member]) {
+        let consumes = members
+            .iter()
+            .filter(|member| {
+                matches!(
+                    member.command().recipe.get(),
+                    mqttiumd_contract::command::Recipe::ConsumeDelivery(_)
+                )
+            })
+            .count();
+        if consumes != 0 {
+            self.consume_groups.lock().unwrap().push(consumes);
+        }
+    }
+
+    /// On the writer's thread, before a turn: parks while the gate is
+    /// closed (a bounded wait, so that a failed test still ends).
+    fn before_turn(&self) {
+        if !self.gated.load(Ordering::Acquire) || self.open.load(Ordering::Acquire) {
+            return;
+        }
+        self.parks.fetch_add(1, Ordering::AcqRel);
+        let deadline = Instant::now() + PATIENCE;
+        while self.gated.load(Ordering::Acquire)
+            && !self.open.load(Ordering::Acquire)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// On the writer's thread, after a turn that found nothing to do.
+    fn idle(&self) {
+        if self.gated.load(Ordering::Acquire) {
+            self.open.store(false, Ordering::Release);
+        } else {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Closes the gate and waits until the writer is parked at it.
+    fn close(&self) {
+        let parks = self.parks.load(Ordering::Acquire);
+        self.open.store(false, Ordering::Release);
+        self.gated.store(true, Ordering::Release);
+        self.wait_parked(parks);
+    }
+
+    /// Lets the writer take turns until it finds nothing to do, and waits
+    /// until it is parked again. The runtime is not driven meanwhile.
+    fn grant(&self) {
+        let parks = self.parks.load(Ordering::Acquire);
+        self.open.store(true, Ordering::Release);
+        self.wait_parked(parks);
+    }
+
+    fn wait_parked(&self, parks: u64) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.parks.load(Ordering::Acquire) == parks {
+            assert!(Instant::now() < deadline, "the writer parks at its gate");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Lets the writer run freely again.
+    fn free(&self) {
+        self.gated.store(false, Ordering::Release);
+    }
+}
+
+/// A log writer whose loop runs on a thread of the test, through `gate`.
+fn log_writer_gated(
+    path: PathBuf,
+    events: Events,
+    hooks: Hooks,
+    cancel: Arc<AtomicBool>,
+    gate: Arc<TurnGate>,
+) -> Result<Writer, Failure> {
+    let (writer, start) = Writer::stepped(
+        path,
+        events,
+        hooks,
+        cancel,
+        Arc::new(crate::session_time::SystemClock::new().unwrap()),
+        None,
+        false,
+        crate::writer::StorageMode::Log,
+        0,
+    )?;
+    let exit = writer.stepped_exit_cell();
+    // The thread ends with the writer's loop: `Writer::is_finished` reads
+    // its exit.
+    let _detached = thread::Builder::new()
+        .name("log-writer".into())
+        .spawn(move || {
+            let seam = Arc::clone(&gate);
+            crate::writer::BEFORE_GROUP_COMMIT.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |members: &[crate::writer::Member]| {
+                    seam.before_commit(members);
+                }));
+            });
+            let result = match start.boot() {
+                None => Ok(()),
+                Some(mut writer_loop) => loop {
+                    gate.before_turn();
+                    let turn = writer_loop.turn();
+                    writer_loop.announce_cancel();
+                    match turn {
+                        crate::writer::WriterTurn::Again => {}
+                        crate::writer::WriterTurn::Wait { .. } => gate.idle(),
+                        crate::writer::WriterTurn::Exit(result) => break result,
+                    }
+                },
+            };
+            *exit.lock().unwrap() = Some(result);
+        })
+        .map_err(|_| Failure::plain("writer_spawn"))?;
+    Ok(writer)
 }
 
 fn with_runtime_layout(
@@ -143,6 +281,10 @@ fn with_runtime_at(
                 crate::writer::StorageMode::Log,
                 0,
             ),
+            0,
+        ),
+        TestWriter::LogGated(gate) => (
+            log_writer_gated(path, events.clone(), hooks.clone(), cancel.clone(), gate),
             0,
         ),
         TestWriter::Sharded(count) => (
@@ -1287,6 +1429,7 @@ fn check_retained_qos0_replay(version: codec::Version) {
 
 #[test]
 fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
+    use mqttiumd_contract::pubsub::WORK_PAGE_LIMIT;
     use mqttiumd_core::owner::QOS0_CONSUMED_WINDOW;
     fn count_mlog_frames(path: &Path) -> usize {
         let bytes = std::fs::read(path).expect("read .mlog");
@@ -1305,9 +1448,15 @@ fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
         }
         frames
     }
+    // How many consume commands one commit takes depends on how many the
+    // runtime submitted while the commit before was syncing. The writer
+    // takes turns only when the test lets it (`TurnGate`), once everything
+    // the runtime can submit before the writer's next answer is submitted:
+    // the count no longer depends on how long a sync takes.
+    let gate = Arc::new(TurnGate::default());
     with_runtime_layout(
         128,
-        TestWriter::Log,
+        TestWriter::LogGated(Arc::clone(&gate)),
         Hooks::default(),
         |runtime, directory| {
             let (source, mut publisher) =
@@ -1326,10 +1475,34 @@ fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
             let (sub, mut sub_socket) =
                 connected_version(runtime, b"retained-batch-sub", codec::Version::V5);
             let mlog = directory.join("store.sqlite.mlog");
+            gate.close();
             let frames_before = count_mlog_frames(&mlog);
             runtime
                 .packet(sub, 0x82, vec![0, 1, 0, 0, 1, b'+', 0])
                 .unwrap();
+            // The SUBSCRIBE first, then each page of retained replays: its
+            // read, then its consumes, all submitted before the grant.
+            let committed = || gate.consume_groups.lock().unwrap().iter().sum::<usize>();
+            let mut grants = 0;
+            while committed() < QOS0_CONSUMED_WINDOW {
+                let page = (QOS0_CONSUMED_WINDOW - committed()).min(WORK_PAGE_LIMIT as usize);
+                let first = grants == 0;
+                until(runtime, |r| {
+                    r.owner.outbox_is_empty()
+                        && if first {
+                            r.inflight.len() == 1
+                        } else {
+                            r.inflight.len() == page
+                                || (r.inflight.is_empty() && !r.work_reads.is_empty())
+                        }
+                });
+                gate.grant();
+                grants += 1;
+                // The writer is parked again: its answers wait in its lanes.
+                pump(runtime);
+                assert!(grants < 64, "the replays are consumed: {grants} grants");
+            }
+            gate.free();
             assert_eq!(
                 served_frame(runtime, &mut sub_socket),
                 (0x90, vec![0, 1, 0, 0])
@@ -1345,12 +1518,19 @@ fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
             });
             let frames_after = count_mlog_frames(&mlog);
             let added = frames_after - frames_before;
-            // Before pipelining ConsumeDelivery (reserve R3), 16 retained QoS 0
-            // replays took 17 serial commits (1 SUBSCRIBE + 16 ConsumeDelivery).
-            assert!(
-                added < 10,
-                "expected batched retained QoS 0 consume commits (< 10 frames), observed {added}"
+            // One frame for the SUBSCRIBE, then one per page of replays:
+            // the core loads a session's work `WORK_PAGE_LIMIT` (8) rows at
+            // a time, the consumes of a page are all in flight at once
+            // (the window, `QOS0_CONSUMED_WINDOW`, is 16), and one group
+            // takes them all (a log group takes up to `LOG_MAX_GROUP`).
+            // Without the pipelining of ConsumeDelivery, 16 retained QoS 0
+            // replays took 17 serial commits (1 SUBSCRIBE + 16 consumes).
+            assert_eq!(
+                *gate.consume_groups.lock().unwrap(),
+                [WORK_PAGE_LIMIT as usize; 2],
+                "the consumes of each page commit as one group"
             );
+            assert_eq!(added, 3, "one frame for the SUBSCRIBE and one per page");
         },
     );
 }
