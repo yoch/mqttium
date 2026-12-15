@@ -847,12 +847,9 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     );
     // A setting added later and not named above is still never applied
     // silently. The start-up warnings are not a directive: each follows
-    // from directives that reload or are named above.
-    let unwarned = |s: &crate::settings::Settings| crate::settings::Settings {
-        startup_warnings: Vec::new(),
-        ..s.clone()
-    };
-    check(unwarned(s) != unwarned(t) && !named, "settings");
+    // from directives that reload or are named above, and two settings
+    // compare equal whatever their warnings.
+    check(s != t && !named, "settings");
     changed
 }
 
