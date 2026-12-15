@@ -536,6 +536,11 @@ mutants! {
         "An MQTT 3.1.1 CONNECT User Name is read as Binary Data, its UTF-8 unchecked (MQTT 3.1.1 MQTT-3.1.3-11).";
     // --- L17 slice D ---
     // --- L17 slice E ---
+    // --- L17 conformance ---
+    ServerKeepAliveNotEnforced => "server-keep-alive-not-enforced",
+        "Under `max_keepalive`, a connection whose CONNACK announced a Server Keep Alive is held to the Keep Alive its CONNECT asked (MQTT-3.1.2-22).";
+    ServerKeepAliveUnannounced => "server-keep-alive-unannounced",
+        "Under `max_keepalive`, the CONNACK omits the Server Keep Alive while the connection is held to it (MQTT-3.2.2-22).";
 }
 
 impl Mutant {

@@ -1,8 +1,9 @@
 //! CONNECT answers that a `mosquitto.conf` directive decides, against the
 //! real executable over loopback TCP, with bytes written and read here: the
 //! empty ClientID of an MQTT 3.1.1 Clean Session 0 client on a listener
-//! that serves empty ClientIDs (MQTT 3.1.1 MQTT-3.1.3-8). Every closure is
-//! observed passively: nothing is written after the CONNECT.
+//! that serves empty ClientIDs (MQTT 3.1.1 MQTT-3.1.3-8), and the Server
+//! Keep Alive of `max_keepalive` (MQTT-3.1.2-22, MQTT-3.2.2-22). Every
+//! closure is observed passively: nothing is written after the CONNECT.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -114,6 +115,26 @@ fn connect(
     (stream, first)
 }
 
+/// The Server Keep Alive (property 0x13) of an MQTT 5 CONNACK body.
+fn server_keep_alive(connack: &[u8]) -> Option<u16> {
+    let (mut i, end) = (3, 3 + usize::from(connack[2]));
+    while i < end {
+        let id = connack[i];
+        i += 1;
+        let len = match id {
+            0x21 | 0x22 | 0x13 => 2,
+            0x27 | 0x11 => 4,
+            0x12 => 2 + usize::from(u16::from_be_bytes([connack[i], connack[i + 1]])),
+            _ => 1,
+        };
+        if id == 0x13 {
+            return Some(u16::from_be_bytes([connack[i], connack[i + 1]]));
+        }
+        i += len;
+    }
+    None
+}
+
 /// Reads passively until the broker closes the connection or `within` has
 /// passed: the time of the closure, or None while it stays open. Packets
 /// read on the way are returned too.
@@ -162,4 +183,57 @@ fn a_legacy_empty_client_id_with_clean_session_0_is_refused_where_empty_ids_are_
         first == 0x20 && body == [0, 2] && after.is_empty() && closed.is_some(),
         "conformance-assert: empty-id-code-2 ({first:02x} {body:02x?}, then {after:02x?}, closed {closed:?})"
     );
+}
+
+/// MQTT-3.1.2-22 with the Keep Alive of the broker: under `max_keepalive
+/// 1`, an MQTT 5 client that asks for 60 s, and one that asks for 0 (no
+/// Keep Alive), are told 1 s in the CONNACK (the guard), and the broker
+/// then closes each silent connection after one and a half times that
+/// value, not before 1.4 s and within 2 s of its CONNACK.
+#[test]
+fn the_server_keep_alive_is_the_one_enforced() {
+    let broker = Broker::start("server-keep-alive", "max_keepalive 1\n");
+    for asked in [60, 0] {
+        let id = format!("server-ka-{asked}");
+        let (mut stream, (first, connack)) = connect(broker.addr, 5, id.as_bytes(), true, asked);
+        let connected = Instant::now();
+        assert!(
+            first == 0x20 && connack[1] == 0 && server_keep_alive(&connack) == Some(1),
+            "conformance-guard: server-keep-alive-announced ({id}: {first:02x} {connack:02x?})"
+        );
+        let (closed, after) = closure(&mut stream, Duration::from_secs(2));
+        let at = closed.map(|_| connected.elapsed());
+        assert!(
+            after.is_empty() && at.is_some_and(|at| at >= Duration::from_millis(1_400)),
+            "conformance-assert: server-keep-alive-enforced ({id}: read {after:02x?}, closed at {at:?})"
+        );
+    }
+}
+
+/// MQTT-3.2.2-22 under `max_keepalive 1`: an MQTT 5 client that asks for
+/// 60 s, and one that asks for 0, are closed when silent within 2 s (the
+/// guard: the broker uses another Keep Alive than theirs); the CONNACK
+/// each received announced that value as the Server Keep Alive, since a
+/// broker that sends none must use the client's own.
+#[test]
+fn a_keep_alive_other_than_the_clients_is_announced() {
+    let broker = Broker::start("announced-keep-alive", "max_keepalive 1\n");
+    for asked in [60, 0] {
+        let id = format!("announced-ka-{asked}");
+        let (mut stream, (first, connack)) = connect(broker.addr, 5, id.as_bytes(), true, asked);
+        assert!(
+            first == 0x20 && connack[1] == 0,
+            "conformance-guard: keep-alive-connack ({id}: {first:02x} {connack:02x?})"
+        );
+        let (closed, _) = closure(&mut stream, Duration::from_secs(2));
+        assert!(
+            closed.is_some(),
+            "conformance-guard: keep-alive-other-than-the-clients ({id}: open 2 s after its CONNACK)"
+        );
+        let announced = server_keep_alive(&connack);
+        assert!(
+            announced == Some(1),
+            "conformance-assert: other-keep-alive-announced ({id}: Server Keep Alive {announced:?})"
+        );
+    }
 }

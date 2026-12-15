@@ -724,7 +724,7 @@
         "applies_to_server": false,
         "status": "not-applicable",
         "evidence": [],
-        "note": "Binds the client only. The broker sends no Server Keep Alive."
+        "note": "Binds the client only. The broker sends a Server Keep Alive under `max_keepalive` (an MQTT 5 client asking for more, or for 0, is told that value) and then holds the connection to it: the broker's side of that announcement is witnessed under MQTT-3.1.2-22 (`server-keep-alive-enforced`) and MQTT-3.2.2-22 (`other-keep-alive-announced`). Previous note: Binds the client only. The broker sends no Server Keep Alive."
       },
       {
         "id": "MQTT-3.1.2-22",
@@ -743,13 +743,18 @@
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "keep_alive_is_not_extended_by_taking_an_old_packet"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/configured_connect_wire.rs",
+            "test": "the_server_keep_alive_is_the_one_enforced",
+            "assertion": "server-keep-alive-enforced"
           }
         ],
         "evidence_kind": "partial",
         "code": [
           "mqttiumd/crates/mqttiumd/src/runtime.rs:connections"
         ],
-        "note": "With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`keep_alive * 1500` ms since the last complete packet heard, in `connections`), not established by a test. That the closure is handled as a network failure, with the Will published, is not asserted there. Both tests drive MQTT 5 connections. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it."
+        "note": "With the broker's Keep Alive (`max_keepalive 1`, announced as the Server Keep Alive to an MQTT 5 client that asked for 60 s, and to one that asked for 0), each silent connection is closed not before 1.4 s and within 2 s of its CONNACK (`configured_connect_wire.rs::the_server_keep_alive_is_the_one_enforced`, `server-keep-alive-enforced`, runtime mutant `server-keep-alive-not-enforced`: the connection is held to the value its CONNECT asked; awaiting review). With the client's own value: With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`keep_alive * 1500` ms since the last complete packet heard, in `connections`), not established by a test. That the closure is handled as a network failure, with the Will published, is not asserted there. Both tests drive MQTT 5 connections. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it."
       },
       {
         "id": "MQTT-3.1.2-23",
@@ -1592,7 +1597,7 @@
         "applies_to_server": false,
         "status": "not-applicable",
         "evidence": [],
-        "note": "Binds the client only."
+        "note": "Binds the client only. The broker sends a Server Keep Alive under `max_keepalive`; see MQTT-3.1.2-21. Previous note: Binds the client only."
       },
       {
         "id": "MQTT-3.2.2-22",
@@ -1604,11 +1609,16 @@
             "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
             "test": "the_client_keep_alive_is_the_one_enforced",
             "assertion": "client-keep-alive-used"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/configured_connect_wire.rs",
+            "test": "a_keep_alive_other_than_the_clients_is_announced",
+            "assertion": "other-keep-alive-announced"
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::the_client_keep_alive_is_the_one_enforced`): a CONNECT with Keep Alive 1 s gets a CONNACK without Server Keep Alive (guard); after a last PINGREQ the silent client is closed between 1.5 s and 2.5 s later (the bounds of the runtime Keep Alive tests, with margin) (`client-keep-alive-used`). Runtime mutant `keep-alive-factor-doubled`. (`runtime.rs:keep_alive_ms`, used by both the deadline queue and the deadline check). Exact deadlines are bucketed, per the mission. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connect, mqttiumd/crates/mqttiumd/src/runtime.rs:connections) No Server Keep Alive is sent and the client's value is the one enforced; the enforcement itself is not tested (MQTT-3.1.2-22)."
+        "certification": "killed-unreviewed",
+        "note": "Second claim, awaiting review (`configured_connect_wire.rs::a_keep_alive_other_than_the_clients_is_announced`, `other-keep-alive-announced`): under `max_keepalive 1`, an MQTT 5 client that asked for 60 s, and one that asked for 0, is closed after 2 s of silence (guard: a Keep Alive other than the client's is used) and its CONNACK announced it as the Server Keep Alive 1. Runtime mutant `server-keep-alive-unannounced`: the CONNACK omits it. A client that asks for at most `max_keepalive` (and not 0) is told nothing and keeps its value (`session_bounds_wire.rs::max_keepalive_announces_and_refuses_as_mosquitto`, without a timing). Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::the_client_keep_alive_is_the_one_enforced`): a CONNECT with Keep Alive 1 s gets a CONNACK without Server Keep Alive (guard); after a last PINGREQ the silent client is closed between 1.5 s and 2.5 s later (the bounds of the runtime Keep Alive tests, with margin) (`client-keep-alive-used`). Runtime mutant `keep-alive-factor-doubled`. (`runtime.rs:keep_alive_ms`, used by both the deadline queue and the deadline check). Exact deadlines are bucketed, per the mission. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connect, mqttiumd/crates/mqttiumd/src/runtime.rs:connections) No Server Keep Alive is sent and the client's value is the one enforced; the enforcement itself is not tested (MQTT-3.1.2-22)."
       },
       {
         "id": "MQTT-3.3.1-1",
@@ -5987,7 +5997,7 @@
           "mqttiumd/crates/mqttiumd/src/codec.rs:legacy_connack_refusal",
           "mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at"
         ],
-        "note": "A refusal without a specific return code is sent as 0x03 (Server unavailable); only a malformed CONNECT is closed without a CONNACK. Neither choice is asserted. Slice 5 reading: the clause leaves to the Server which return codes are \"deemed applicable\". The broker applies 1 (level), 2 (ClientId), 4 (credentials, which the profile refuses) where they fit; for a valid CONNECT this profile refuses for another reason (Will QoS 2, Will Delay, a field outside the profile) it deems 3 (Server unavailable) applicable, and it closes without a CONNACK only a malformed CONNECT (certified under MQTT-3.1.4-1, `a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`). Whether 3 fits a profile refusal is a judgement the text gives the Server, not a rule a witness can falsify: no mutant can make the broker deviate from \"deemed\". The row stays implemented-untested as a judgement call, not as a missing test."
+        "note": "A refusal without a specific return code is sent as 0x03 (Server unavailable); only a malformed CONNECT is closed without a CONNACK. Neither choice is asserted. Slice 5 reading: the clause leaves to the Server which return codes are \"deemed applicable\". The broker applies 1 (level), 2 (ClientId; also a Keep Alive above `max_keepalive`, or 0 while it is set, as Mosquitto answers it), 4 (credentials, on the command line and the pinned-certificate listener, which refuse them), 5 (credentials a listener of a configuration file refuses) and 3 (a password check that cannot be queued) where they fit; for a valid CONNECT this profile refuses for another reason (Will Delay, a field outside the profile; Will QoS 2 is accepted since Lot 17) it deems 3 (Server unavailable) applicable, and it closes without a CONNACK only a malformed CONNECT (certified under MQTT-3.1.4-1, `a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`). Whether 3 fits a profile refusal is a judgement the text gives the Server, not a rule a witness can falsify: no mutant can make the broker deviate from \"deemed\". The row stays implemented-untested as a judgement call, not as a missing test."
       },
       {
         "id": "MQTT-3.3.1-1",

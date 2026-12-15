@@ -8925,6 +8925,44 @@
       "mutant_does": "The MQTT 3.1.1 CONNECT User Name is read as Binary Data, its UTF-8 unchecked",
       "needs": "review",
       "excludes": "Excludes a broker that admits an MQTT 3.1.1 CONNECT whose User Name is not well-formed UTF-8."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-22",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/configured_connect_wire.rs",
+        "test": "the_server_keep_alive_is_the_one_enforced",
+        "package": "mqttiumd",
+        "target": "configured_connect_wire",
+        "path": "the_server_keep_alive_is_the_one_enforced"
+      },
+      "assertion": "server-keep-alive-enforced",
+      "mutant": {
+        "runtime": "server-keep-alive-not-enforced"
+      },
+      "mutant_does": "Under max_keepalive, a connection whose CONNACK announced a Server Keep Alive is held to the Keep Alive its CONNECT asked",
+      "needs": "review",
+      "excludes": "Excludes a broker that announces a Server Keep Alive of 1 s and then leaves a silent client, which asked for 60 s or for 0, open for 2 s, or closes it before 1.4 s."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-22",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/configured_connect_wire.rs",
+        "test": "a_keep_alive_other_than_the_clients_is_announced",
+        "package": "mqttiumd",
+        "target": "configured_connect_wire",
+        "path": "a_keep_alive_other_than_the_clients_is_announced"
+      },
+      "assertion": "other-keep-alive-announced",
+      "mutant": {
+        "runtime": "server-keep-alive-unannounced"
+      },
+      "mutant_does": "Under max_keepalive, the CONNACK omits the Server Keep Alive while the connection is held to it",
+      "needs": "review",
+      "excludes": "Excludes a broker that sends no Server Keep Alive to a client that asked for 60 s or for 0 and still closes it after 2 s of silence, a Keep Alive other than the client's."
     }
   ]
 }

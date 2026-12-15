@@ -10962,7 +10962,13 @@ impl Runtime<'_> {
         let server_keep_alive = match settings.keep_alive(v5, connect.keep_alive) {
             crate::settings::KeepAlive::Asked(_) => None,
             crate::settings::KeepAlive::Server(keep_alive) => {
+                #[cfg(feature = "mutants")]
+                let asked_keep_alive = connect.keep_alive;
                 connect.keep_alive = keep_alive;
+                #[cfg(feature = "mutants")]
+                if crate::mutant::active(crate::mutant::Mutant::ServerKeepAliveNotEnforced) {
+                    connect.keep_alive = asked_keep_alive;
+                }
                 Some(keep_alive)
             }
             crate::settings::KeepAlive::Refused => {
@@ -10973,6 +10979,9 @@ impl Runtime<'_> {
                 return Ok(false);
             }
         };
+        #[cfg(feature = "mutants")]
+        let server_keep_alive = server_keep_alive
+            .filter(|_| !crate::mutant::active(crate::mutant::Mutant::ServerKeepAliveUnannounced));
         let asked = connect.expiry;
         connect.expiry = settings.session_expiry(asked);
         let values = ConnackValues {
