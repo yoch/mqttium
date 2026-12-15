@@ -222,8 +222,7 @@ fn measure_case(label: &str, group_exchanges: usize, total_exchanges: usize) {
     // The non-retained path never reads a session's owner: it is copied at
     // the retained write only.
     assert!(
-        !map
-            .keys()
+        !map.keys()
             .any(|sql| sql.contains("owner FROM sessions") || sql.contains("producer_owner")),
         "a non-retained admission read an owner: {:?}",
         map.keys().collect::<Vec<_>>()

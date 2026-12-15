@@ -298,7 +298,8 @@ fn delivered(client: &mut Client, level: u8) -> (u8, Vec<u8>, Vec<u8>) {
 fn will_at_its_qos(level: u8) {
     let dir = Directory::new();
     let broker = Broker::start(&dir.0);
-    let (mut subscriber, _) = Client::connected(broker.addr, &connect(level, b"watcher", false, None));
+    let (mut subscriber, _) =
+        Client::connected(broker.addr, &connect(level, b"watcher", false, None));
     subscribe(&mut subscriber, level, b"will/#", 2);
     for qos in [0u8, 1, 2] {
         let client = format!("will-{qos}");
@@ -353,7 +354,11 @@ fn qos2_will_across_a_restart(level: u8) {
     drop(subscriber);
     let (will, _) = Client::connected(broker.addr, &connect(level, b"will-2", false, Some(2)));
     drop(will);
-    assert_eq!(queued(&dir.0, 1), 1, "the Will is queued for the subscriber");
+    assert_eq!(
+        queued(&dir.0, 1),
+        1,
+        "the Will is queued for the subscriber"
+    );
     broker.kill();
     let broker = Broker::start(&dir.0);
     let (mut subscriber, present) =

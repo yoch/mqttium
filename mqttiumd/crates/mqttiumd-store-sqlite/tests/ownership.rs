@@ -37,7 +37,9 @@ impl Drop for Directory {
 }
 
 fn sqlite(directory: &Directory) -> impl Fn(StoreIncarnation, Limits) -> SqliteStore + '_ {
-    move |incarnation, limits| SqliteStore::create(&directory.database(), incarnation, limits).unwrap()
+    move |incarnation, limits| {
+        SqliteStore::create(&directory.database(), incarnation, limits).unwrap()
+    }
 }
 
 #[test]
@@ -105,7 +107,9 @@ fn will_qos_and_owners_survive_a_reopen() {
         .as_slice()
         .iter()
         .filter_map(|fact| match fact {
-            mqttiumd_contract::effects::RecoveredFact::Session { client_id, owner, .. } => Some((
+            mqttiumd_contract::effects::RecoveredFact::Session {
+                client_id, owner, ..
+            } => Some((
                 client_id.as_slice().to_vec(),
                 owner.as_ref().map(|o| o.as_slice().to_vec()),
             )),

@@ -445,7 +445,10 @@ pub fn policy_revoked_erases_detached_without_will<S: DurableStore>(
     let state = w.store.snapshot().expect("snapshot");
     assert_eq!(state.wills.len(), 1, "bob's Pending Will is not alice's");
     let kept = state.wills.values().next().expect("one");
-    assert_eq!((kept.session, kept.state), (bob.session, WillState::Pending));
+    assert_eq!(
+        (kept.session, kept.state),
+        (bob.session, WillState::Pending)
+    );
     assert!(state.obligations.is_empty());
     assert!(
         w.store
@@ -708,14 +711,20 @@ pub fn retained_will_refused_at_fire<S: DurableStore>(w: &mut World<S>) {
     // Receivers without a mask on a retained Will: refused, nothing changes.
     let with_target = will_to_nobody(w.epoch, route_revision, 305, alice, b"r/w", None, Some(w.b));
     assert!(!w.store.apply(&with_target).committed_now());
-    assert_eq!(owned_state(&w.store.snapshot().expect("snapshot")), owned_state(&before));
+    assert_eq!(
+        owned_state(&w.store.snapshot().expect("snapshot")),
+        owned_state(&before)
+    );
     // Refused at fire: consumed, nothing else changes.
     let refused_fire = will_to_nobody(w.epoch, route_revision, 306, alice, b"r/w", None, None);
     let applied = w.store.apply(&refused_fire);
     assert!(applied.committed_now(), "{applied:?}");
     let after = w.store.snapshot().expect("snapshot");
     assert!(!after.wills.contains_key(&alice), "the Will is consumed");
-    assert_eq!(after.retained, before.retained, "the retained value is untouched");
+    assert_eq!(
+        after.retained, before.retained,
+        "the retained value is untouched"
+    );
     assert_eq!(after.sessions, before.sessions);
     assert_eq!(after.obligations, before.obligations);
     assert_eq!(after.payloads, before.payloads);

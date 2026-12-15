@@ -117,7 +117,12 @@ fn world(sessions: &[(u64, &[u8], Option<&[u8]>)]) -> Owner {
     owner
 }
 
-fn connect(owner: &mut Owner, connection: u64, client: &[u8], user: Option<&[u8]>) -> Vec<(EffectId, Effect)> {
+fn connect(
+    owner: &mut Owner,
+    connection: u64,
+    client: &[u8],
+    user: Option<&[u8]>,
+) -> Vec<(EffectId, Effect)> {
     apply(
         owner,
         Input::OpenSessionWillAt {
@@ -135,10 +140,12 @@ fn connect(owner: &mut Owner, connection: u64, client: &[u8], user: Option<&[u8]
 fn persisted_owner(effects: &[(EffectId, Effect)]) -> Option<Option<SharedBytes>> {
     effects.iter().find_map(|(_, effect)| match effect {
         Effect::Persist { command } => match command.recipe.get() {
-            crate::contract::command::Recipe::SessionLifecycle(lifecycle) => match &lifecycle.action {
-                SessionAction::OpenWillAt { owner, .. } => Some(owner.clone()),
-                _ => None,
-            },
+            crate::contract::command::Recipe::SessionLifecycle(lifecycle) => {
+                match &lifecycle.action {
+                    SessionAction::OpenWillAt { owner, .. } => Some(owner.clone()),
+                    _ => None,
+                }
+            }
             _ => None,
         },
         _ => None,
@@ -159,7 +166,12 @@ fn closes(effects: &[(EffectId, Effect)]) -> bool {
 }
 
 /// Commits the Open among `effects` as a resume of `session`.
-fn commit_open(owner: &mut Owner, effects: &[(EffectId, Effect)], session: u64, present: bool) -> Vec<(EffectId, Effect)> {
+fn commit_open(
+    owner: &mut Owner,
+    effects: &[(EffectId, Effect)],
+    session: u64,
+    present: bool,
+) -> Vec<(EffectId, Effect)> {
     let (effect, operation) = effects
         .iter()
         .find_map(|(effect, item)| match item {
@@ -234,5 +246,8 @@ fn anonymous_is_one_principal() {
     let opened = connect(&mut owner, 6, b"named", Some(b"carol"));
     let _ = commit_open(&mut owner, &opened, 2, true);
     let index = owner.session_of(ConnectionGeneration::new(6)).unwrap();
-    assert_eq!(owner.sessions.as_slice()[index].owner, Some(bytes(b"carol")));
+    assert_eq!(
+        owner.sessions.as_slice()[index].owner,
+        Some(bytes(b"carol"))
+    );
 }

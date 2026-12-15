@@ -2938,7 +2938,9 @@ impl VolatileStore {
                 ..
             } => {
                 let (will, owner) = match &command.action {
-                    SessionAction::OpenWillAt { will, owner, .. } => (will.as_ref(), owner.as_ref()),
+                    SessionAction::OpenWillAt { will, owner, .. } => {
+                        (will.as_ref(), owner.as_ref())
+                    }
                     _ => (None, None),
                 };
                 // A session belongs to the user who opened it: another
@@ -2946,7 +2948,10 @@ impl VolatileStore {
                 // included.
                 if let Some(&id) = self.active_by_client.get(client_id.as_slice())
                     && self.validated
-                    && self.sessions.get(&id).is_some_and(|row| row.owner.as_ref() != owner)
+                    && self
+                        .sessions
+                        .get(&id)
+                        .is_some_and(|row| row.owner.as_ref() != owner)
                 {
                     return Err(CommitErr::Refused(RejectReason::OwnerMismatch));
                 }
@@ -3260,8 +3265,8 @@ impl VolatileStore {
                 {
                     return Err(failed);
                 }
-                let revoked_owner = (*reason == SessionEndReason::PolicyRevoked)
-                    .then(|| row.owner.clone());
+                let revoked_owner =
+                    (*reason == SessionEndReason::PolicyRevoked).then(|| row.owner.clone());
                 let (markers, deliveries, routes_count) = self
                     .preflight_cancel_session(guard.session)
                     .map_err(|_| failed)?;
