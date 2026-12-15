@@ -1704,13 +1704,7 @@
         "verdict": "sound",
         "source": "audit:L17-CLAIMS"
       },
-      "excludes": "Excludes a broker that, on a listener serving zero-byte ClientIds with CleanSession 1, answers a zero-byte ClientId with CleanSession 0 otherwise than by return code 2 followed by closing the connection.",
-      "reviewed": {
-        "by": "independent review, L17-CLAIMS",
-        "at": "ddddfae4",
-        "witness": "8f4bc8fd0ed6c4bd08ead8092402b78b0b70dd1697096d1f88f7325fcfc7fe76",
-        "mutant": "6a55bd4196fecd66bf8d0a1a901176e0cac28830ac3a9f2094e58de20dd5ddc6"
-      }
+      "excludes": "Excludes a broker that, on a listener serving zero-byte ClientIds with CleanSession 1, answers a zero-byte ClientId with CleanSession 0 otherwise than by return code 2 followed by closing the connection."
     },
     {
       "version": "3.1.1",
@@ -8848,10 +8842,13 @@
         "verdict": "different",
         "source": "audit:L17-CLAIMS"
       },
-      "needs": "A",
       "finding": "A broker that admits a CONNECT whose User Name Flag is 1 but whose payload ends where the User Name should be (a lenient decoder that takes the missing field as absent) passes: every CONNECT of the witness carries the User Name, so the clause never bites and only the parsing of a present field is asserted => send a CONNECT with the User Name Flag set and the User Name missing, on a listener that would admit it were the field absent (allow_anonymous true, no password file), and assert it is not admitted: the close, after at most a CONNACK of reason 0x80 or above (4.13), as the certified witnesses of MQTT-3.1.2-16/-18 assert; the existing mutant admits it and is killed there.",
       "severity": "S",
-      "excludes": "Excludes a broker that, with the User Name Flag set, does not take the next field of the payload as the User Name: its CONNECT with a User Name and a Password would not be admitted by the password file."
+      "excludes": "Excludes a broker that, on a listener admitting anonymous clients without a password file (the same MQTT 5 CONNECT with the User Name Flag clear is admitted), admits a CONNECT whose User Name Flag is 1 and whose payload ends where the User Name should be, or leaves it open for 5 s, or answers it with a CONNACK of reason below 0x80 or with any other packet, instead of the close after at most a CONNACK of reason 0x80 or above.",
+      "fixed": {
+        "at": "713e317e",
+        "excludes": "Excludes a broker that, on a listener admitting anonymous clients without a password file (the same MQTT 5 CONNECT with the User Name Flag clear is admitted), admits a CONNECT whose User Name Flag is 1 and whose payload ends where the User Name should be, or leaves it open for 5 s, or answers it with a CONNACK of reason below 0x80 or with any other packet, instead of the close after at most a CONNACK of reason 0x80 or above."
+      }
     },
     {
       "version": "5.0",
@@ -8873,10 +8870,13 @@
         "verdict": "different",
         "source": "audit:L17-CLAIMS"
       },
-      "needs": "A",
       "finding": "A broker that admits a CONNECT whose Password Flag is 1 but whose payload ends where the Password should be (a lenient decoder that takes the missing field as absent) passes: every CONNECT of the witness carries the Password, so the clause never bites and only the parsing of a present field is asserted => send a CONNECT with the Password Flag set and the Password missing, on a listener that would admit it were the field absent (allow_anonymous true, no password file), and assert it is not admitted: the close, after at most a CONNACK of reason 0x80 or above (4.13), as the certified witnesses of MQTT-3.1.2-16/-18 assert; the existing mutant admits it and is killed there.",
       "severity": "S",
-      "excludes": "Excludes a broker that, with the Password Flag set, does not take the field after the User Name as the Password: the right Password would not admit the user."
+      "excludes": "Excludes a broker that, on a listener admitting anonymous clients without a password file (the same MQTT 5 CONNECT with a User Name and the Password Flag clear is admitted), admits a CONNECT whose Password Flag is 1 and whose payload ends after the User Name where the Password should be, or leaves it open for 5 s, or answers it with a CONNACK of reason below 0x80 or with any other packet, instead of the close after at most a CONNACK of reason 0x80 or above.",
+      "fixed": {
+        "at": "713e317e",
+        "excludes": "Excludes a broker that, on a listener admitting anonymous clients without a password file (the same MQTT 5 CONNECT with a User Name and the Password Flag clear is admitted), admits a CONNECT whose Password Flag is 1 and whose payload ends after the User Name where the Password should be, or leaves it open for 5 s, or answers it with a CONNACK of reason below 0x80 or with any other packet, instead of the close after at most a CONNACK of reason 0x80 or above."
+      }
     },
     {
       "version": "5.0",
@@ -8927,10 +8927,13 @@
         "verdict": "different",
         "source": "audit:L17-CLAIMS"
       },
-      "needs": "A",
       "finding": "A broker that admits a CONNECT whose User Name Flag is 1 but whose payload ends where the User Name should be (a lenient decoder that takes the missing field as absent) passes: every CONNECT of the witness carries the User Name, so the clause never bites and only the parsing of a present field is asserted => send a CONNECT with the User Name Flag set and the User Name missing, on a listener that would admit it were the field absent (allow_anonymous true, no password file), and assert it is not admitted: the close without a CONNACK (MQTT-3.2.2-6), as the certified witnesses of MQTT 3.1.1 MQTT-3.1.2-18/-20 assert; the existing mutant admits it and is killed there.",
       "severity": "S",
-      "excludes": "Excludes a broker that, with the User Name Flag set, does not take the next field of an MQTT 3.1.1 payload as the User Name."
+      "excludes": "Excludes a broker that, on a listener admitting anonymous clients without a password file (the same MQTT 3.1.1 CONNECT with the User Name Flag clear is admitted), answers a CONNECT whose User Name Flag is 1 and whose payload ends where the User Name should be with any packet (a CONNACK of any return code included) or leaves it open for 5 s, instead of the close without a CONNACK.",
+      "fixed": {
+        "at": "713e317e",
+        "excludes": "Excludes a broker that, on a listener admitting anonymous clients without a password file (the same MQTT 3.1.1 CONNECT with the User Name Flag clear is admitted), answers a CONNECT whose User Name Flag is 1 and whose payload ends where the User Name should be with any packet (a CONNACK of any return code included) or leaves it open for 5 s, instead of the close without a CONNACK."
+      }
     },
     {
       "version": "3.1.1",
@@ -8952,10 +8955,13 @@
         "verdict": "different",
         "source": "audit:L17-CLAIMS"
       },
-      "needs": "A",
       "finding": "A broker that admits a CONNECT whose Password Flag is 1 but whose payload ends where the Password should be (a lenient decoder that takes the missing field as absent) passes: every CONNECT of the witness carries the Password, so the clause never bites and only the parsing of a present field is asserted => send a CONNECT with the Password Flag set and the Password missing, on a listener that would admit it were the field absent (allow_anonymous true, no password file), and assert it is not admitted: the close without a CONNACK (MQTT-3.2.2-6), as the certified witnesses of MQTT 3.1.1 MQTT-3.1.2-18/-20 assert; the existing mutant admits it and is killed there.",
       "severity": "S",
-      "excludes": "Excludes a broker that, with the Password Flag set, does not take the field after the User Name of an MQTT 3.1.1 payload as the Password."
+      "excludes": "Excludes a broker that, on a listener admitting anonymous clients without a password file (the same MQTT 3.1.1 CONNECT with a User Name and the Password Flag clear is admitted), answers a CONNECT whose Password Flag is 1 and whose payload ends after the User Name where the Password should be with any packet (a CONNACK of any return code included) or leaves it open for 5 s, instead of the close without a CONNACK.",
+      "fixed": {
+        "at": "713e317e",
+        "excludes": "Excludes a broker that, on a listener admitting anonymous clients without a password file (the same MQTT 3.1.1 CONNECT with a User Name and the Password Flag clear is admitted), answers a CONNECT whose Password Flag is 1 and whose payload ends after the User Name where the Password should be with any packet (a CONNACK of any return code included) or leaves it open for 5 s, instead of the close without a CONNACK."
+      }
     },
     {
       "version": "3.1.1",
@@ -9005,10 +9011,13 @@
         "verdict": "weaker",
         "source": "audit:L17-CLAIMS"
       },
-      "needs": "A",
       "finding": "A broker that closes a silent client at the expiry of the Server Keep Alive as a normal disconnection, discarding its Will, passes, and so does one that closes at twice the Keep Alive (2.0 s after it read the CONNECT is before 2 s after the CONNACK is read): the witness observes only a close in [1.4 s, 2 s] at the single Keep Alive of 1 s => give the silent clients a Will and assert it is published after the close (\"as if the network had failed\"), and play at least two values of max_keepalive (for example 1 and 2) with a window that separates one and a half times from twice the value in force.",
       "severity": "L",
-      "excludes": "Excludes a broker that announces a Server Keep Alive of 1 s and then leaves a silent client, which asked for 60 s or for 0, open for 2 s, or closes it before 1.4 s."
+      "excludes": "Excludes a broker that, under max_keepalive 1 and then 2, having announced that value as the Server Keep Alive to a silent MQTT 5 client that asked for 60 s or for 0, closes it earlier than one and a half times that value after the client's TCP connect, or not within 1 s more (so a broker that waits twice the value, 4 s at max_keepalive 2, fails), or sends it any packet before the close, or closes it without publishing its retained Will.",
+      "fixed": {
+        "at": "74c1445a",
+        "excludes": "Excludes a broker that, under max_keepalive 1 and then 2, having announced that value as the Server Keep Alive to a silent MQTT 5 client that asked for 60 s or for 0, closes it earlier than one and a half times that value after the client's TCP connect, or not within 1 s more (so a broker that waits twice the value, 4 s at max_keepalive 2, fails), or sends it any packet before the close, or closes it without publishing its retained Will."
+      }
     },
     {
       "version": "5.0",
@@ -9030,13 +9039,7 @@
         "verdict": "sound",
         "source": "audit:L17-CLAIMS"
       },
-      "excludes": "Excludes a broker that, under max_keepalive 1, closes a silent MQTT 5 client that asked for a Keep Alive of 60 s or of 0 within 2 s of its CONNACK without having announced a Server Keep Alive of 1 in that CONNACK.",
-      "reviewed": {
-        "by": "independent review, L17-CLAIMS",
-        "at": "ddddfae4",
-        "witness": "eb2d099772df5510d41bbf707a3899bdf78442ca442a5acdb261eb8077fa542e",
-        "mutant": "7df1637673ccb936ce2b1907a62303e8df4a0016388f9f138a43cf46db2ce4bf"
-      }
+      "excludes": "Excludes a broker that, under max_keepalive 1, closes a silent MQTT 5 client that asked for a Keep Alive of 60 s or of 0 within 2.5 s of its CONNACK without having announced a Server Keep Alive of 1 in that CONNACK."
     }
   ]
 }
