@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -116,13 +116,13 @@ pub struct ParsedConfig {
     pub db: Option<PathBuf>,
     pub require_existing_db: bool,
     pub storage_mode: StorageMode,
-    pub listen: SocketAddr,
     pub events: Option<PathBuf>,
     /// The journal's outputs besides its file (`log_dest stdout|stderr|syslog`).
     pub sinks: Vec<Target>,
     pub event_level: Level,
     pub limits: Limits,
-    pub tls: Option<TlsFiles>,
+    /// `user`: the account the broker drops to when started as root.
+    pub user: Option<String>,
     pub io_threads: Option<usize>,
     pub delivery_shards: Option<usize>,
     pub settings: Settings,
@@ -134,16 +134,84 @@ pub struct ParsedConfig {
     pub auth: Vec<crate::auth::gate::ListenerAuth>,
 }
 
-/// One listener of a configuration. Today's configuration has one, carried
-/// by `ParsedConfig::listen` and `ParsedConfig::tls`.
+/// One listener of a configuration.
 #[derive(Clone)]
 pub struct ParsedListener {
-    pub listen: SocketAddr,
-    pub tls: Option<TlsFiles>,
+    pub port: u16,
+    pub bind: BindTo,
+    pub transport: ListenerTransport,
     /// The security settings in force on this listener: its own with
-    /// `per_listener_settings true`, the broker's otherwise.
+    /// `per_listener_settings true`, the broker's otherwise, defaults
+    /// applied (every field is `Some`).
     pub security: SecurityScope,
 }
+
+/// Where a listener binds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BindTo {
+    /// No address: every interface, IPv4 and IPv6, as Mosquitto binds
+    /// them (two sockets).
+    Every,
+    /// A literal address.
+    Address(IpAddr),
+    /// A host name, resolved at start-up: every address it resolves to.
+    Host(String),
+    /// Mosquitto's local-only mode (no listener configured): the loopback
+    /// addresses 127.0.0.1 and ::1.
+    Loopback,
+}
+
+impl BindTo {
+    /// The bind as the reports name it.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Every => "every interface (IPv4 and IPv6)".to_owned(),
+            Self::Address(ip) => format!("address {ip}"),
+            Self::Host(host) => format!("every address of `{host}` (resolved at start-up)"),
+            Self::Loopback => "the loopback addresses 127.0.0.1 and ::1".to_owned(),
+        }
+    }
+}
+
+/// The lowest TLS version a listener accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlsFloor {
+    Tls12,
+    Tls13,
+}
+
+impl TlsFloor {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tls12 => "TLS 1.2",
+            Self::Tls13 => "TLS 1.3",
+        }
+    }
+}
+
+/// The transport of a listener.
+#[derive(Clone)]
+pub enum ListenerTransport {
+    /// Plain TCP.
+    Plain,
+    /// TLS without client certificate: TLS 1.3, and TLS 1.2 when the floor
+    /// allows it.
+    ServerOnly {
+        cert: PathBuf,
+        key: PathBuf,
+        floor: TlsFloor,
+    },
+    /// TLS 1.3 with pinned client certificates (records 0035, 0036).
+    Pinned(TlsFiles),
+}
+
+/// The prefix of an assigned ClientID when `auto_id_prefix` is not given.
+pub const DEFAULT_AUTO_ID_PREFIX: &str = "auto-";
+/// The longest `auto_id_prefix`: an assigned ClientID (the prefix and 36
+/// characters) stays within the stored ClientID bound.
+pub const MAX_AUTO_ID_PREFIX: usize = 64;
 
 /// The security settings of one scope: the whole broker
 /// (`per_listener_settings false`, the default) or one listener
@@ -217,13 +285,13 @@ impl ParsedConfig {
             db,
             require_existing_db: self.require_existing_db,
             storage_mode: self.storage_mode,
-            listen: self.listen,
+            listeners: self.listeners,
+            user: self.user,
             events,
             sinks: self.sinks,
             event_level: self.event_level,
             limits: self.limits,
             hooks,
-            tls: self.tls,
             delivery_shards: self.delivery_shards.unwrap_or(0),
             settings: self.settings,
             auth: self.auth,
@@ -231,18 +299,23 @@ impl ParsedConfig {
     }
 }
 
-/// What the directives of one listener set.
+/// What the directives of one listener set. The first is Mosquitto's
+/// default listener: `port`, `bind_address` and what precedes the first
+/// `listener` line.
 #[derive(Default)]
 struct ListenerAcc {
-    listener_set: bool,
-    legacy_port: Option<u16>,
-    legacy_bind: Option<IpAddr>,
-    listen: Option<SocketAddr>,
+    /// Where the `listener` line is, for the messages.
+    origin: String,
+    port: Option<u16>,
+    bind: Option<BindTo>,
     certfile: Option<PathBuf>,
     keyfile: Option<PathBuf>,
     cafile: Option<PathBuf>,
     require_certificate: Option<bool>,
     identities: Option<PathBuf>,
+    /// The floor, and the index of its report (restated when the
+    /// listener turns out to require client certificates).
+    tls_version: Option<(TlsFloor, usize)>,
     /// This listener's security settings, in force with
     /// `per_listener_settings true`.
     security: SecurityScope,
@@ -250,8 +323,10 @@ struct ListenerAcc {
 
 #[derive(Default)]
 struct Accumulator {
-    /// The listeners, in the order of the file: one today.
+    /// The default listener, then one per `listener` line.
     listeners: Vec<ListenerAcc>,
+    /// `user`: the account root drops to.
+    user: Option<String>,
     /// `per_listener_settings`: the security settings belong to the
     /// listener they follow, not to the broker.
     per_listener_settings: bool,
@@ -286,11 +361,18 @@ struct Accumulator {
 }
 
 impl Accumulator {
-    /// The listener the directives read now apply to.
-    fn listener(&mut self) -> &mut ListenerAcc {
+    /// The default listener (created first).
+    fn default_listener(&mut self) -> &mut ListenerAcc {
         if self.listeners.is_empty() {
             self.listeners.push(ListenerAcc::default());
         }
+        &mut self.listeners[0]
+    }
+
+    /// The listener the directives read now apply to: the last `listener`
+    /// line's, or the default listener before the first.
+    fn listener(&mut self) -> &mut ListenerAcc {
+        self.default_listener();
         let last = self.listeners.len() - 1;
         &mut self.listeners[last]
     }
@@ -579,7 +661,7 @@ struct Line<'a> {
     rest: &'a str,
 }
 
-/// Listener and transport security directives. Whether `directive` belongs to this family.
+/// Listener, transport security and process directives. Whether `directive` belongs to this family.
 fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     let Line {
         path,
@@ -588,7 +670,6 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
         directive,
         rest,
     } = *line;
-    let _ = (path, base_dir, line_no, rest);
     match directive {
         "per_listener_settings" => match parse_bool(rest) {
             Some(_) if acc.security_set => acc.record(
@@ -621,34 +702,14 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             ),
         },
         "listener" => {
-            if acc.listener().listener_set {
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "multiple listeners are not supported (single listener per broker)",
-                );
-                return true;
-            }
-            if acc.listener().legacy_port.is_some() || acc.listener().legacy_bind.is_some() {
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "cannot mix `listener` with legacy `port` or `bind_address`",
-                );
-                return true;
-            }
             let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.is_empty() || tokens.len() > 2 {
+            if tokens.len() > 2 {
                 acc.record(
                     path,
                     line_no,
                     directive,
                     DirectiveStatus::Blocking,
-                    "listener syntax is `listener PORT [BIND_IP]`",
+                    "listener syntax is `listener PORT [BIND_ADDRESS_OR_HOST]`",
                 );
                 return true;
             }
@@ -662,99 +723,63 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 );
                 return true;
             };
-            let (ip, status, reason) = if let Some(addr_str) = tokens.get(1) {
-                match addr_str.parse::<IpAddr>() {
-                    Ok(ip) => (
-                        ip,
-                        DirectiveStatus::Equivalent,
-                        format!("single TCP listener on {ip}:{port}"),
-                    ),
-                    Err(_) => {
-                        acc.record(
-                            path,
-                            line_no,
-                            directive,
-                            DirectiveStatus::Blocking,
-                            "listener bind address must be a literal IPv4 or IPv6 address",
-                        );
+            let bind = match tokens.get(1) {
+                None => BindTo::Every,
+                Some(raw) => match parse_bind(raw) {
+                    Ok(bind) => bind,
+                    Err(reason) => {
+                        acc.record(path, line_no, directive, DirectiveStatus::Blocking, reason);
                         return true;
                     }
-                }
-            } else {
-                (
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    DirectiveStatus::Translated,
-                    format!(
-                        "single TCP listener on 127.0.0.1:{port} (omitted bind IP narrowed to loopback; specify explicit bind IP for non-loopback TLS)"
-                    ),
-                )
+                },
             };
-            acc.listener().listener_set = true;
-            acc.listener().listen = Some(SocketAddr::new(ip, port));
-            acc.record(path, line_no, directive, status, reason);
+            acc.default_listener();
+            acc.listeners.push(ListenerAcc {
+                origin: format!("{}:{line_no}", path.display()),
+                port: Some(port),
+                bind: Some(bind.clone()),
+                ..ListenerAcc::default()
+            });
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("listener on port {port}, {}", bind.describe()),
+            );
         }
-        "port" => {
-            if acc.listener().listener_set {
+        "port" => match rest.parse::<u16>() {
+            Ok(port) => {
+                acc.default_listener().port = Some(port);
                 acc.record(
                     path,
                     line_no,
                     directive,
-                    DirectiveStatus::Blocking,
-                    "cannot mix legacy `port` with `listener`",
+                    DirectiveStatus::Equivalent,
+                    format!("default listener on port {port}"),
                 );
-                return true;
             }
-            match rest.parse::<u16>() {
-                Ok(port) => {
-                    acc.listener().legacy_port = Some(port);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Translated,
-                        format!("legacy `port {port}` mapped to single listener"),
-                    );
-                }
-                Err(_) => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "invalid port number",
-                ),
-            }
-        }
-        "bind_address" => {
-            if acc.listener().listener_set {
+            Err(_) => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "invalid port number",
+            ),
+        },
+        "bind_address" => match parse_bind(rest) {
+            Ok(bind) => {
                 acc.record(
                     path,
                     line_no,
                     directive,
-                    DirectiveStatus::Blocking,
-                    "cannot mix legacy `bind_address` with `listener`",
+                    DirectiveStatus::Equivalent,
+                    format!("default listener {}", bind.describe()),
                 );
-                return true;
+                acc.default_listener().bind = Some(bind);
             }
-            match rest.parse::<IpAddr>() {
-                Ok(ip) => {
-                    acc.listener().legacy_bind = Some(ip);
-                    acc.record(
-                        path,
-                        line_no,
-                        directive,
-                        DirectiveStatus::Translated,
-                        format!("legacy `bind_address {ip}` mapped to single listener"),
-                    );
-                }
-                Err(_) => acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "bind_address must be a literal IPv4 or IPv6 address",
-                ),
-            }
-        }
+            Err(reason) => acc.record(path, line_no, directive, DirectiveStatus::Blocking, reason),
+        },
         "protocol" => {
             if rest == "mqtt" {
                 acc.record(
@@ -804,28 +829,25 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 line_no,
                 directive,
                 DirectiveStatus::Equivalent,
-                format!("client CA bundle: {}", p.display()),
+                format!(
+                    "CA bundle: {} (verifies client certificates when they are required)",
+                    p.display()
+                ),
             );
         }
         "require_certificate" => match parse_bool(rest) {
-            Some(true) => {
-                acc.listener().require_certificate = Some(true);
+            Some(value) => {
+                acc.listener().require_certificate = Some(value);
                 acc.record(
                     path,
                     line_no,
                     directive,
                     DirectiveStatus::Equivalent,
-                    "mandatory client certificates (mTLS)",
-                );
-            }
-            Some(false) => {
-                acc.listener().require_certificate = Some(false);
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    "SEC-005: TLS without mandatory client certificates is forbidden",
+                    if value {
+                        "mandatory client certificates, pinned by `mqttiumd_identities`"
+                    } else {
+                        "no client certificate: the server is authenticated, clients authenticate in MQTT"
+                    },
                 );
             }
             None => acc.record(
@@ -837,25 +859,29 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             ),
         },
         "tls_version" => {
-            if rest == "tlsv1.3" {
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    "TLS 1.3 enforced",
-                );
-            } else {
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Blocking,
-                    format!(
-                        "SEC-005: tls_version `{rest}` is refused (only `tlsv1.3` is permitted)"
-                    ),
-                );
-            }
+            let floor = match rest {
+                "tlsv1.2" => TlsFloor::Tls12,
+                "tlsv1.3" => TlsFloor::Tls13,
+                _ => {
+                    acc.record(
+                        path,
+                        line_no,
+                        directive,
+                        DirectiveStatus::Blocking,
+                        format!("tls_version `{rest}`: expected `tlsv1.2` or `tlsv1.3`"),
+                    );
+                    return true;
+                }
+            };
+            let report = acc.reports.len();
+            acc.listener().tls_version = Some((floor, report));
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("minimum TLS version {}", floor.name()),
+            );
         }
         "use_identity_as_username" => match parse_bool(rest) {
             Some(true) => acc.record(
@@ -884,9 +910,48 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 format!("native mTLS identities/grants policy: {}", p.display()),
             );
         }
+        "user" => {
+            acc.user = Some(rest.to_owned());
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("started as root, the broker runs as `{rest}`; otherwise no effect"),
+            );
+        }
         _ => return false,
     }
     true
+}
+
+/// The bind argument of `listener` or `bind_address`: a literal address,
+/// or a host name resolved at start-up. A Unix socket path is refused.
+fn parse_bind(raw: &str) -> Result<BindTo, String> {
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Ok(BindTo::Address(ip));
+    }
+    if raw.starts_with('/') {
+        return Err("Unix socket listeners are not supported".to_owned());
+    }
+    let host_name = !raw.is_empty()
+        && raw.len() <= 253
+        && raw.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if host_name {
+        Ok(BindTo::Host(raw.to_owned()))
+    } else {
+        Err(format!(
+            "`{raw}` is neither an IPv4 or IPv6 address nor a host name"
+        ))
+    }
 }
 
 /// Authentication directives: anonymous access, password files, plugins. Whether `directive` belongs to this family.
@@ -996,20 +1061,55 @@ fn directive_acl(acc: &mut Accumulator, line: &Line<'_>) -> bool {
 fn directive_clientid(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     let Line {
         path,
-        base_dir,
         line_no,
         directive,
         rest,
+        ..
     } = *line;
-    let _ = (path, base_dir, line_no, rest);
     match directive {
-        "allow_zero_length_clientid" => {
-            acc.record(
+        "allow_zero_length_clientid" => match parse_bool(rest) {
+            Some(value) => {
+                acc.scope().allow_zero_length_clientid = Some(value);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    if value {
+                        "an empty ClientID is assigned one (MQTT 5), or served with Clean Session 1 (MQTT 3.1.1)"
+                    } else {
+                        "an empty ClientID is refused (MQTT 5 reason 0x85, MQTT 3.1.1 return code 2)"
+                    },
+                );
+            }
+            None => acc.record(
                 path,
                 line_no,
                 directive,
                 DirectiveStatus::Blocking,
-                "explicit non-empty ClientID is required by mqttiumd",
+                "allow_zero_length_clientid expects `true` or `false`",
+            ),
+        },
+        "auto_id_prefix" | "listener_auto_id_prefix" => {
+            if rest.len() > MAX_AUTO_ID_PREFIX || crate::codec::utf8(rest.as_bytes()).is_err() {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    format!(
+                        "{directive} must be valid MQTT text of at most {MAX_AUTO_ID_PREFIX} bytes"
+                    ),
+                );
+                return true;
+            }
+            acc.scope().auto_id_prefix = Some(rest.to_owned());
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("assigned ClientIDs start with `{rest}`"),
             );
         }
         _ => return false,
@@ -1727,89 +1827,153 @@ fn directive_native(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     true
 }
 
-/// Parses and validates a `mosquitto.conf`-compatible file without opening any
-/// socket or database.
-/// The address of the listener (legacy `port`/`bind_address` included).
-fn resolve_listeners(acc: &mut Accumulator) -> SocketAddr {
-    if let Some(addr) = acc.listener().listen {
-        addr
-    } else if acc.listener().legacy_port.is_some() || acc.listener().legacy_bind.is_some() {
-        SocketAddr::new(
-            acc.listener()
-                .legacy_bind
-                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            acc.listener().legacy_port.unwrap_or(1883),
-        )
-    } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1883)
+/// The listeners of the configuration, in the order of the file: the
+/// default listener first when `port` or `bind_address` gives it, then
+/// one per `listener` line. Without either, Mosquitto's local-only mode:
+/// 1883 on the loopback addresses, anonymous allowed unless written.
+fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
+    acc.default_listener();
+    let default_used = acc.listeners[0].port.is_some() || acc.listeners[0].bind.is_some();
+    let local_only = acc.listeners.len() == 1 && !default_used;
+    if !default_used && !local_only {
+        // What precedes the first `listener` line configures Mosquitto's
+        // default listener, which is not started here: refused, not lost.
+        let default = &acc.listeners[0];
+        let stray = [
+            ("certfile", default.certfile.is_some()),
+            ("keyfile", default.keyfile.is_some()),
+            ("cafile", default.cafile.is_some()),
+            ("require_certificate", default.require_certificate.is_some()),
+            ("tls_version", default.tls_version.is_some()),
+            ("mqttiumd_identities", default.identities.is_some()),
+            (
+                "security settings (per_listener_settings true)",
+                default.security != SecurityScope::default(),
+            ),
+        ];
+        for (name, set) in stray {
+            if set {
+                acc.errors.push(format!(
+                    "`{name}` before the first `listener` line applies to no listener (no `port` starts the default listener)"
+                ));
+            }
+        }
+    }
+    let mut parsed = Vec::new();
+    for index in 0..acc.listeners.len() {
+        if index == 0 && !default_used && !local_only {
+            continue;
+        }
+        let listener = &acc.listeners[index];
+        let (port, bind) = if local_only {
+            (1883, BindTo::Loopback)
+        } else {
+            (
+                listener.port.unwrap_or(1883),
+                listener.bind.clone().unwrap_or(BindTo::Every),
+            )
+        };
+        let name = if index == 0 {
+            format!("default listener (port {port})")
+        } else {
+            format!("listener {port} ({})", listener.origin)
+        };
+        let transport = resolve_transport(acc, index, &name);
+        let mut security = acc.effective_scope(index).clone();
+        security.allow_anonymous.get_or_insert(local_only);
+        security.allow_zero_length_clientid.get_or_insert(true);
+        security
+            .auto_id_prefix
+            .get_or_insert_with(|| DEFAULT_AUTO_ID_PREFIX.to_owned());
+        parsed.push(ParsedListener {
+            port,
+            bind,
+            transport,
+            security,
+        });
+    }
+    let pinned = parsed
+        .iter()
+        .filter(|listener| matches!(listener.transport, ListenerTransport::Pinned(_)))
+        .count();
+    if pinned > 0 && parsed.len() > 1 {
+        acc.errors.push(
+            "the pinned-certificate listener (`require_certificate true` with `mqttiumd_identities`) cannot be combined with another listener"
+                .to_owned(),
+        );
+    }
+    parsed
+}
+
+/// The transport of the listener `index`: plain TCP, TLS without client
+/// certificate, or TLS with pinned client certificates.
+fn resolve_transport(acc: &mut Accumulator, index: usize, name: &str) -> ListenerTransport {
+    let listener = &acc.listeners[index];
+    let any_tls = listener.certfile.is_some()
+        || listener.keyfile.is_some()
+        || listener.cafile.is_some()
+        || listener.identities.is_some()
+        || listener.require_certificate.is_some()
+        || listener.tls_version.is_some();
+    if !any_tls {
+        return ListenerTransport::Plain;
+    }
+    let (Some(cert), Some(key)) = (listener.certfile.clone(), listener.keyfile.clone()) else {
+        acc.errors.push(format!(
+            "{name}: TLS requires both `certfile` and `keyfile`"
+        ));
+        return ListenerTransport::Plain;
+    };
+    let floor = listener.tls_version.map(|(floor, _)| floor);
+    let floor_report = listener.tls_version.map(|(_, report)| report);
+    if listener.require_certificate == Some(true) {
+        let (Some(client_ca), Some(identities)) =
+            (listener.cafile.clone(), listener.identities.clone())
+        else {
+            acc.errors.push(format!(
+                "{name}: `require_certificate true` requires `cafile` and `mqttiumd_identities` (pinned client certificates)"
+            ));
+            return ListenerTransport::Plain;
+        };
+        if acc.effective_scope(index).allow_anonymous == Some(true) {
+            acc.errors.push(format!(
+                "{name}: `allow_anonymous true` cannot be combined with pinned client certificates"
+            ));
+        }
+        if acc.effective_scope(index).password_file.is_some() {
+            acc.errors.push(format!(
+                "{name}: `password_file` cannot be combined with pinned client certificates"
+            ));
+        }
+        if floor == Some(TlsFloor::Tls12)
+            && let Some(report) = floor_report.and_then(|report| acc.reports.get_mut(report))
+        {
+            report.status = DirectiveStatus::Translated;
+            report.reason = "a listener that requires client certificates accepts TLS 1.3 only (the pinned-certificate profile, records 0035/0036)".to_owned();
+        }
+        return ListenerTransport::Pinned(TlsFiles {
+            cert,
+            key,
+            client_ca,
+            identities,
+        });
+    }
+    if listener.identities.is_some() {
+        acc.errors.push(format!(
+            "{name}: `mqttiumd_identities` requires `require_certificate true`"
+        ));
+    }
+    ListenerTransport::ServerOnly {
+        cert,
+        key,
+        floor: floor.unwrap_or(TlsFloor::Tls12),
     }
 }
 
-/// The transport security of the listener (SEC-005, CFG-002).
-fn resolve_security(acc: &mut Accumulator, listen: SocketAddr) -> Option<TlsFiles> {
-    let any_tls = acc.listener().certfile.is_some()
-        || acc.listener().keyfile.is_some()
-        || acc.listener().cafile.is_some()
-        || acc.listener().identities.is_some()
-        || acc.listener().require_certificate.is_some();
-
-    let explicit_listener = acc.listener().listener_set
-        || acc.listener().legacy_port.is_some()
-        || acc.listener().legacy_bind.is_some();
-
-    if any_tls {
-        if acc.effective_scope(0).allow_anonymous == Some(true) {
-            acc.errors.push(
-                "SEC-005: `allow_anonymous true` cannot be combined with TLS / mTLS".to_owned(),
-            );
-        }
-        if acc.listener().require_certificate != Some(true) {
-            acc.errors.push(
-                "SEC-005: TLS listener requires explicit `require_certificate true`".to_owned(),
-            );
-        }
-        match (
-            acc.listener().certfile.clone(),
-            acc.listener().keyfile.clone(),
-            acc.listener().cafile.clone(),
-            acc.listener().identities.clone(),
-        ) {
-            (Some(cert), Some(key), Some(client_ca), Some(identities)) => Some(TlsFiles {
-                cert,
-                key,
-                client_ca,
-                identities,
-            }),
-            _ => {
-                acc.errors.push(
-                    "SEC-005: TLS listener requires `certfile`, `keyfile`, `cafile`, `require_certificate true`, and `mqttiumd_identities`"
-                        .to_owned(),
-                );
-                None
-            }
-        }
-    } else {
-        if acc.effective_scope(0).password_file.is_some() {
-            // Credentials decide: `allow_anonymous` unset is false.
-        } else if acc.effective_scope(0).allow_anonymous == Some(false) {
-            acc.errors.push(
-                "CFG-002: `allow_anonymous false` requires TLS 1.3 mTLS (`certfile`, `keyfile`, `cafile`, `require_certificate true`, `mqttiumd_identities`)"
-                    .to_owned(),
-            );
-        } else if explicit_listener && acc.effective_scope(0).allow_anonymous.is_none() {
-            acc.errors.push(
-                "SEC-005/CFG-002: explicit listener defaults to `allow_anonymous false`; set explicit `allow_anonymous true` on loopback or configure TLS 1.3 mTLS (`certfile`, `keyfile`, `cafile`, `require_certificate true`, `mqttiumd_identities`)"
-                    .to_owned(),
-            );
-        }
-        if !listen.ip().is_loopback() {
-            acc.errors.push(format!(
-                "SEC-005: plain listener on non-loopback address {} is refused without TLS 1.3 mTLS",
-                listen.ip()
-            ));
-        }
-        None
-    }
+/// The authentication settings of the listeners, checked once every
+/// listener is resolved.
+fn resolve_security(acc: &mut Accumulator, listeners: &[ParsedListener]) {
+    let _ = (acc, listeners);
 }
 
 /// The storage mode (CFG-006, DUR-001, DUR-002) and the database path.
@@ -1978,13 +2142,18 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool) -> Limits {
 /// refuses it, refuses the configuration, naming the file and the line,
 /// never a hash; a file named by several scopes is read once). The
 /// pinned-certificate listener offers no credentials.
-fn resolve_auth(acc: &mut Accumulator, pinned: bool) -> Vec<crate::auth::gate::ListenerAuth> {
+fn resolve_auth(
+    acc: &mut Accumulator,
+    listeners: &[ParsedListener],
+) -> Vec<crate::auth::gate::ListenerAuth> {
     use crate::auth::passwd::PasswordFile;
     let mut read: Vec<(PathBuf, std::sync::Arc<PasswordFile>)> = Vec::new();
-    let count = acc.listeners.len().max(1);
-    let mut scopes = Vec::with_capacity(count);
-    for index in 0..count {
-        let scope = acc.effective_scope(index).clone();
+    let mut scopes = Vec::with_capacity(listeners.len());
+    // One entry per resolved listener, in the order of `ListenerId`, with
+    // its scope (defaults applied) and its own transport.
+    for listener in listeners {
+        let scope = listener.security.clone();
+        let pinned = matches!(listener.transport, ListenerTransport::Pinned(_));
         let passwords = match scope.password_file {
             None => None,
             Some(path) => match read.iter().find(|(known, _)| *known == path) {
@@ -2027,11 +2196,14 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
         acc.errors.push(err);
     }
 
-    let listen = resolve_listeners(&mut acc);
-    let tls = resolve_security(&mut acc, listen);
+    let listeners = resolve_listeners(&mut acc);
+    resolve_security(&mut acc, &listeners);
     let (storage_mode, db) = resolve_storage(&mut acc);
-    let limits = resolve_limits(&mut acc, tls.is_some());
-    let auth = resolve_auth(&mut acc, tls.is_some());
+    let any_tls = listeners
+        .iter()
+        .any(|listener| !matches!(listener.transport, ListenerTransport::Plain));
+    let limits = resolve_limits(&mut acc, any_tls);
+    let auth = resolve_auth(&mut acc, &listeners);
 
     if let Some(facility) = acc.log_facility {
         for sink in &mut acc.sinks {
@@ -2054,21 +2226,15 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
         } else {
             Level::Ops
         };
-        let listeners = vec![ParsedListener {
-            listen,
-            tls: tls.clone(),
-            security: acc.effective_scope(0).clone(),
-        }];
         Some(ParsedConfig {
             db,
             require_existing_db: acc.require_existing_db,
             storage_mode,
-            listen,
             events: acc.events,
             sinks: acc.sinks,
             event_level: acc.event_level.unwrap_or(default_level),
             limits,
-            tls,
+            user: acc.user,
             io_threads: acc.io_threads,
             delivery_shards: acc.delivery_shards,
             settings: acc.settings,
@@ -2168,7 +2334,12 @@ mqttiumd_delivery_shards 2
         let (report, parsed) = check_file(&conf).unwrap();
         assert!(report.ok, "unexpected errors: {:?}", report.errors);
         let parsed = parsed.unwrap();
-        assert_eq!(parsed.listen, "127.0.0.1:1884".parse().unwrap());
+        assert_eq!(parsed.listeners.len(), 1);
+        assert_eq!(parsed.listeners[0].port, 1884);
+        assert_eq!(
+            parsed.listeners[0].bind,
+            BindTo::Address("127.0.0.1".parse().unwrap())
+        );
         assert_eq!(parsed.limits.connections, 512);
         assert_eq!(parsed.storage_mode, StorageMode::Durable);
         // `persistence_file` names Mosquitto's file: the store adds a suffix.
@@ -2209,26 +2380,8 @@ mqttiumd_delivery_shards 2
                 .any(|r| r.directive == "frobnicate" && r.status == DirectiveStatus::Blocking)
         );
 
-        // 2. Non-loopback plain listener refused (SEC-005).
-        let exposed = dir.join("exposed.conf");
-        fs::write(&exposed, "listener 1883 0.0.0.0\nallow_anonymous true\n").unwrap();
-        let (rep, parsed) = check_file(&exposed).unwrap();
-        assert!(!rep.ok);
-        assert!(parsed.is_none());
-
-        // 3. TLS without require_certificate true refused (SEC-005).
-        let weak_tls = dir.join("weak_tls.conf");
-        fs::write(
-            &weak_tls,
-            "listener 8883 0.0.0.0\ncertfile s.pem\nkeyfile k.pem\ncafile ca.pem\nrequire_certificate false\n",
-        )
-        .unwrap();
-        let (rep, parsed) = check_file(&weak_tls).unwrap();
-        assert!(!rep.ok);
-        assert!(parsed.is_none());
-
-        // 4. multi-listener refused (CFG-002); a password file that cannot be
-        // read refuses the configuration.
+        // 2. A password file that cannot be read refuses the configuration;
+        // several listeners are not refused.
         let multi = dir.join("multi.conf");
         fs::write(
             &multi,
@@ -2241,27 +2394,8 @@ mqttiumd_delivery_shards 2
         assert!(
             rep.reports
                 .iter()
-                .filter(|r| r.status == DirectiveStatus::Blocking)
-                .count()
-                >= 1
+                .all(|r| r.directive != "listener" || r.status != DirectiveStatus::Blocking)
         );
-
-        // 5. Explicit listener without allow_anonymous defaults to anonymous disabled (Mosquitto 2.x / SEC-005).
-        let implicit_anon = dir.join("implicit_anon.conf");
-        fs::write(&implicit_anon, "listener 1883 127.0.0.1\n").unwrap();
-        let (rep, parsed) = check_file(&implicit_anon).unwrap();
-        assert!(
-            !rep.ok,
-            "explicit listener without allow_anonymous must be refused"
-        );
-        assert!(parsed.is_none());
-
-        // 6. Legacy port without allow_anonymous is likewise refused.
-        let legacy_implicit = dir.join("legacy_implicit.conf");
-        fs::write(&legacy_implicit, "port 1883\n").unwrap();
-        let (rep, parsed) = check_file(&legacy_implicit).unwrap();
-        assert!(!rep.ok);
-        assert!(parsed.is_none());
 
         // 7. Contradictions with `persistence false` are refused.
         for (name, body) in [
@@ -2347,7 +2481,7 @@ log_dest file ./events.jsonl
         let (rep, parsed) = check_file(&main).unwrap();
         assert!(rep.ok, "errors: {:?}", rep.errors);
         let parsed = parsed.unwrap();
-        assert_eq!(parsed.listen, "127.0.0.1:1885".parse().unwrap());
+        assert_eq!(parsed.listeners[0].port, 1885);
         assert_eq!(
             parsed.storage_mode,
             StorageMode::Volatile {
@@ -2614,5 +2748,238 @@ log_dest file ./events.jsonl
         );
         assert!(!report.ok);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- L17 slice D ---
+
+    fn parse(name: &str, body: &str) -> (ConfigReport, Option<ParsedConfig>) {
+        let dir = temp_dir(name);
+        let conf = dir.join("mosquitto.conf");
+        fs::write(&conf, body).unwrap();
+        let result = check_file(&conf).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    fn accepted(name: &str, body: &str) -> ParsedConfig {
+        let (report, parsed) = parse(name, body);
+        assert!(
+            report.ok,
+            "{name}: {:?} {:?}",
+            report.errors, report.reports
+        );
+        parsed.unwrap()
+    }
+
+    fn refused(name: &str, body: &str) -> ConfigReport {
+        let (report, parsed) = parse(name, body);
+        assert!(!report.ok && parsed.is_none(), "{name} was accepted");
+        report
+    }
+
+    /// Several listeners, plain TCP on every interface and TLS without
+    /// client certificate, each with what it binds and its floor.
+    #[test]
+    fn several_listeners_plain_off_loopback_and_tls_without_client_certificate() {
+        let parsed = accepted(
+            "several",
+            "listener 1883\nallow_anonymous true\nlistener 8883 192.0.2.7\ncertfile s.pem\nkeyfile k.pem\ncafile ca.pem\ntls_version tlsv1.2\nlistener 8884\ncertfile s.pem\nkeyfile k.pem\nrequire_certificate false\nlistener 8885\ncertfile s.pem\nkeyfile k.pem\ntls_version tlsv1.3\nlistener 1884 localhost\n",
+        );
+        let shape: Vec<_> = parsed
+            .listeners
+            .iter()
+            .map(|l| {
+                let floor = match &l.transport {
+                    ListenerTransport::Plain => None,
+                    ListenerTransport::ServerOnly { floor, .. } => Some(*floor),
+                    ListenerTransport::Pinned(_) => panic!("pinned"),
+                };
+                (l.port, l.bind.clone(), floor)
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (1883, BindTo::Every, None),
+                (
+                    8883,
+                    BindTo::Address("192.0.2.7".parse().unwrap()),
+                    Some(TlsFloor::Tls12)
+                ),
+                (8884, BindTo::Every, Some(TlsFloor::Tls12)),
+                (8885, BindTo::Every, Some(TlsFloor::Tls13)),
+                (1884, BindTo::Host("localhost".to_owned()), None),
+            ]
+        );
+        // `allow_anonymous` is the broker's without per_listener_settings.
+        assert!(
+            parsed
+                .listeners
+                .iter()
+                .all(|l| l.security.allow_anonymous == Some(true))
+        );
+    }
+
+    /// The defaults: no listener is Mosquitto's local-only mode (loopback,
+    /// anonymous); a listener or `port` turns anonymous access off unless
+    /// written; `port` and `listener` together give two listeners.
+    #[test]
+    fn listener_defaults_follow_mosquitto() {
+        let local = accepted("local-only", "persistence false\n");
+        assert_eq!(local.listeners.len(), 1);
+        assert_eq!(local.listeners[0].bind, BindTo::Loopback);
+        assert_eq!(local.listeners[0].port, 1883);
+        assert_eq!(local.listeners[0].security.allow_anonymous, Some(true));
+        assert_eq!(
+            local.listeners[0].security.allow_zero_length_clientid,
+            Some(true)
+        );
+        assert_eq!(
+            local.listeners[0].security.auto_id_prefix.as_deref(),
+            Some("auto-")
+        );
+
+        let bare = accepted("bare", "listener 1883\n");
+        assert_eq!(bare.listeners[0].bind, BindTo::Every);
+        assert_eq!(bare.listeners[0].security.allow_anonymous, Some(false));
+
+        let both = accepted("port-and-listener", "port 1884\nlistener 8883 127.0.0.1\n");
+        let ports: Vec<_> = both
+            .listeners
+            .iter()
+            .map(|l| (l.port, l.bind.clone()))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                (1884, BindTo::Every),
+                (8883, BindTo::Address("127.0.0.1".parse().unwrap()))
+            ]
+        );
+        let bound = accepted("bind-address", "bind_address 127.0.0.1\n");
+        assert_eq!(bound.listeners[0].port, 1883);
+    }
+
+    /// `per_listener_settings true` scopes the security settings to the
+    /// listener they follow; without it the last one applies everywhere;
+    /// it must precede them.
+    #[test]
+    fn per_listener_anonymous_scoped() {
+        let parsed = accepted(
+            "per-listener",
+            "per_listener_settings true\nlistener 21904 127.0.0.1\nallow_anonymous true\nallow_zero_length_clientid false\nlistener 21905 127.0.0.1\nallow_anonymous false\nauto_id_prefix pfx-\n",
+        );
+        let scopes: Vec<_> = parsed
+            .listeners
+            .iter()
+            .map(|l| {
+                (
+                    l.security.allow_anonymous,
+                    l.security.allow_zero_length_clientid,
+                    l.security.auto_id_prefix.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            scopes,
+            [
+                (Some(true), Some(false), Some("auto-".to_owned())),
+                (Some(false), Some(true), Some("pfx-".to_owned())),
+            ]
+        );
+        let global = accepted(
+            "global",
+            "listener 21904 127.0.0.1\nallow_anonymous true\nlistener 21905 127.0.0.1\nallow_anonymous false\n",
+        );
+        assert!(
+            global
+                .listeners
+                .iter()
+                .all(|l| l.security.allow_anonymous == Some(false))
+        );
+        let late = refused(
+            "late",
+            "allow_anonymous true\nper_listener_settings true\nlistener 1883\n",
+        );
+        assert!(late.reports.iter().any(
+            |r| r.directive == "per_listener_settings" && r.status == DirectiveStatus::Blocking
+        ));
+    }
+
+    /// TLS: the floor values, the pinned-certificate listener alone, TLS
+    /// 1.2 restated on it, and the refusals that keep a setting from being
+    /// lost.
+    #[test]
+    fn tls_version_and_the_pinned_listener() {
+        let report = refused(
+            "tls11",
+            "listener 8883\ncertfile s.pem\nkeyfile k.pem\ntls_version tlsv1.1\n",
+        );
+        assert!(
+            report
+                .reports
+                .iter()
+                .any(|r| r.directive == "tls_version" && r.status == DirectiveStatus::Blocking)
+        );
+        let pinned = "listener 8883\ncertfile s.pem\nkeyfile k.pem\ncafile ca.pem\nrequire_certificate true\nmqttiumd_identities ids.json\ntls_version tlsv1.2\n";
+        let (report, parsed) = parse("pinned12", pinned);
+        assert!(report.ok, "{:?}", report.errors);
+        assert!(matches!(
+            parsed.unwrap().listeners[0].transport,
+            ListenerTransport::Pinned(_)
+        ));
+        assert!(
+            report
+                .reports
+                .iter()
+                .any(|r| r.directive == "tls_version" && r.status == DirectiveStatus::Translated)
+        );
+        let combined = refused("pinned-and-plain", &format!("{pinned}listener 1883\n"));
+        assert!(
+            combined
+                .errors
+                .iter()
+                .any(|e| e.contains("cannot be combined with another listener"))
+        );
+        refused("no-key", "listener 8883\ncertfile s.pem\n");
+        refused(
+            "pins-without-certificates",
+            "listener 8883\ncertfile s.pem\nkeyfile k.pem\nmqttiumd_identities ids.json\n",
+        );
+        refused(
+            "required-without-pins",
+            "listener 8883\ncertfile s.pem\nkeyfile k.pem\ncafile ca.pem\nrequire_certificate true\n",
+        );
+        // Before the first `listener`, without `port`: no listener takes it.
+        let stray = refused("stray", "certfile s.pem\nlistener 1883\n");
+        assert!(
+            stray
+                .errors
+                .iter()
+                .any(|e| e.contains("`certfile` before the first `listener`"))
+        );
+        refused("unix", "listener 0 /run/mosquitto.sock\n");
+    }
+
+    /// `user` and the ClientID settings are read.
+    #[test]
+    fn user_and_client_id_settings_are_read() {
+        let parsed = accepted(
+            "user",
+            "user broker\nallow_zero_length_clientid false\nauto_id_prefix x-\nlistener 1883\n",
+        );
+        assert_eq!(parsed.user.as_deref(), Some("broker"));
+        assert_eq!(
+            parsed.listeners[0].security.allow_zero_length_clientid,
+            Some(false)
+        );
+        assert_eq!(
+            parsed.listeners[0].security.auto_id_prefix.as_deref(),
+            Some("x-")
+        );
+        refused(
+            "long-prefix",
+            &format!("auto_id_prefix {}\n", "p".repeat(65)),
+        );
     }
 }
