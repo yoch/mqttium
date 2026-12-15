@@ -382,3 +382,52 @@ fn a_restart_rebuilds_the_counts() {
     broker.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An MQTT 5 connection, Clean Start, that carries a QoS 1 Will on
+/// `topic`; dropping it without DISCONNECT publishes the Will.
+fn connect_with_will(addr: SocketAddr, id: &[u8], topic: &[u8], payload: &[u8]) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut body = Vec::new();
+    utf8(b"MQTT", &mut body);
+    // Clean Start, Will, Will QoS 1; Keep Alive 60; no properties.
+    body.extend_from_slice(&[5, 0x0e, 0, 60, 0]);
+    utf8(id, &mut body);
+    body.push(0);
+    utf8(topic, &mut body);
+    utf8(payload, &mut body);
+    stream.write_all(&packet(0x10, &body)).unwrap();
+    let (first, connack) = read_packet(&mut stream).unwrap();
+    assert_eq!(first, 0x20, "CONNACK");
+    assert_eq!(connack[1], 0, "accepted");
+    stream
+}
+
+/// With delivery shards, a session that received and acknowledged as many
+/// messages as its bound holds has room again for a Will: the completions
+/// its shard reported are read where the Will chooses its receivers, as
+/// for any publication.
+#[test]
+fn a_will_reaches_a_session_that_acknowledged_up_to_its_bound_with_shards() {
+    let dir = temp_dir("will-shards");
+    let broker = Broker::start_with(&dir, 3, 2);
+    let (mut sub, _) = Client::connect(broker.addr, b"full", true, 2);
+    sub.subscribe(b"q/#");
+    let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
+    let (bound, quiet) = (Duration::from_secs(20), Duration::from_millis(800));
+    // The bound of the session: 3 + 2 × 2.
+    for (n, payload) in payloads(1..=7).iter().enumerate() {
+        assert_eq!(publisher.publish(n as u16 + 1, b"q/x", payload), 0);
+    }
+    assert_eq!(sub.receive_at_least(7, bound, quiet, true), payloads(1..=7));
+    drop(connect_with_will(broker.addr, b"dying", b"q/will", b"gone"));
+    assert_eq!(
+        sub.receive_at_least(1, bound, quiet, true),
+        [b"gone".to_vec()],
+        "the Will skipped a session that acknowledged everything"
+    );
+    broker.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
