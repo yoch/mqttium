@@ -156,6 +156,19 @@ impl Broker {
         name: &str,
         socket: TcpStream,
     ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut client = rustls::StreamOwned::new(self.connection(name), socket);
+        while client.conn.is_handshaking() {
+            client.conn.complete_io(&mut client.sock).unwrap();
+        }
+        client
+    }
+
+    /// A TLS 1.3 client connection with the certificate `name`, before its
+    /// handshake.
+    fn connection(&self, name: &str) -> rustls::ClientConnection {
         let pki = self.dir.join("pki");
         let certs = |name: &str| {
             rustls_pemfile::certs(&mut std::io::Cursor::new(
@@ -178,17 +191,16 @@ impl Broker {
                 .with_root_certificates(roots)
                 .with_client_auth_cert(certs(&format!("{name}.crt")), key)
                 .unwrap();
-        let connection =
-            rustls::ClientConnection::new(Arc::new(config), "127.0.0.1".try_into().unwrap())
-                .unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut client = rustls::StreamOwned::new(connection, socket);
-        while client.conn.is_handshaking() {
-            client.conn.complete_io(&mut client.sock).unwrap();
-        }
-        client
+        rustls::ClientConnection::new(Arc::new(config), "127.0.0.1".try_into().unwrap()).unwrap()
+    }
+
+    /// Stops the whole process (`-STOP`) or continues it (`-CONT`).
+    fn signal(&self, name: &str) {
+        let status = Command::new("kill")
+            .args([name, &self.child.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(status.success(), "kill {name}");
     }
 }
 
@@ -519,4 +531,51 @@ fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command 
         command.args(extra.split_whitespace());
     }
     command
+}
+
+/// The client's last handshake flight, sent in time while the broker is
+/// stopped past the handshake bound (2 s), is read when the broker
+/// continues and completes the handshake: the bound is judged after what
+/// the peer sent has been read, not before.
+#[test]
+fn a_handshake_flight_sent_during_a_broker_stall_completes_the_handshake() {
+    let broker = Broker::start();
+    let mut socket = TcpStream::connect(broker.addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut connection = broker.connection("dashboard");
+    // ClientHello out, the server's flight in, until the client owes its
+    // own flight (Certificate, CertificateVerify, Finished).
+    while connection.wants_write() {
+        connection.write_tls(&mut socket).unwrap();
+    }
+    for _ in 0..64 {
+        let read = connection.read_tls(&mut socket).unwrap();
+        assert!(
+            read > 0,
+            "closed before the client's flight: {:?}",
+            broker.closed()
+        );
+        connection.process_new_packets().unwrap();
+        if connection.wants_write() {
+            break;
+        }
+    }
+    assert!(connection.wants_write(), "the client owes no flight");
+    broker.signal("-STOP");
+    while connection.wants_write() {
+        connection.write_tls(&mut socket).unwrap();
+    }
+    // Past the handshake bound (2 s), within the CONNECT deadline (3 s).
+    std::thread::sleep(Duration::from_millis(2400));
+    broker.signal("-CONT");
+    let mut client = rustls::StreamOwned::new(connection, socket);
+    send(&mut client, &connect(b"dashboard"));
+    let (first, body) = read_packet(&mut client);
+    assert!(
+        first == 0x20 && body.get(1) == Some(&0),
+        "CONNACK {first:02x} {body:02x?}, closes {:?}",
+        broker.closed()
+    );
 }
