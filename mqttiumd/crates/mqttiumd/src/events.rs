@@ -93,6 +93,7 @@ const OPS_KINDS: &[&str] = &[
     "connection_refused",
     "core_fault",
     "counters",
+    "credentials_refused",
     "events_dropped",
     "expiry_inventory",
     "input_capacity_refused",
