@@ -12,8 +12,15 @@
 //! does not fall back to `nobody`, an account other daemons share, so that
 //! what the broker creates belongs to the broker alone.
 //!
+//! The `pid_file` is written after the drop, as the user the broker runs
+//! as: nothing is created as root. A directory that user cannot write
+//! refuses to start, naming the path; the file is removed when the run
+//! ends.
+//!
 //! The system calls go through [`ProcessIdentity`] so that the order can be
 //! tested without root.
+
+use std::path::{Path, PathBuf};
 
 /// The account the broker runs as when root starts it without `user`.
 pub const DEFAULT_USER: &str = "mosquitto";
@@ -40,6 +47,8 @@ pub trait ProcessIdentity {
     fn set_uid(&mut self, uid: u32) -> Result<(), String>;
     /// Tries to become root again: true when it succeeded.
     fn regains_root(&mut self) -> bool;
+    /// Writes `pid_file`: the process identifier and a newline.
+    fn write_pid_file(&mut self, path: &Path) -> Result<(), String>;
 }
 
 /// What the drop did.
@@ -94,6 +103,41 @@ pub fn drop_privileges(
     })
 }
 
+/// Why the start of a process was refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Refused {
+    /// The privilege drop.
+    Drop(String),
+    /// The `pid_file`, written after the drop.
+    PidFile(String),
+}
+
+/// The `pid_file` of a run, removed when this value is dropped.
+#[derive(Debug)]
+pub struct PidFile(PathBuf);
+
+impl Drop for PidFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The start of the broker's process: the privilege drop, then the
+/// `pid_file`, written as the user the drop left. A failed drop writes
+/// nothing.
+pub fn start_process(
+    system: &mut impl ProcessIdentity,
+    user: Option<&str>,
+    pid_file: Option<&Path>,
+) -> Result<(Dropped, Option<PidFile>), Refused> {
+    let dropped = drop_privileges(system, user).map_err(Refused::Drop)?;
+    let Some(path) = pid_file else {
+        return Ok((dropped, None));
+    };
+    system.write_pid_file(path).map_err(Refused::PidFile)?;
+    Ok((dropped, Some(PidFile(path.to_path_buf()))))
+}
+
 /// The process's own identity, through `nix`.
 pub struct System;
 
@@ -129,6 +173,11 @@ impl ProcessIdentity for System {
 
     fn regains_root(&mut self) -> bool {
         nix::unistd::setuid(nix::unistd::Uid::from_raw(0)).is_ok()
+    }
+
+    fn write_pid_file(&mut self, path: &Path) -> Result<(), String> {
+        std::fs::write(path, format!("{}\n", std::process::id()))
+            .map_err(|error| format!("pid_file {} cannot be written: {error}", path.display()))
     }
 }
 
@@ -208,6 +257,9 @@ mod tests {
         fn regains_root(&mut self) -> bool {
             self.calls.push("regain?".to_owned());
             self.regain
+        }
+        fn write_pid_file(&mut self, path: &Path) -> Result<(), String> {
+            self.step(format!("pid_file={}", path.display()), "pid_file")
         }
     }
 
@@ -310,6 +362,75 @@ mod tests {
             drop_privileges(&mut System, Some("mosquitto")),
             Ok(Dropped::NotRoot { .. })
         ));
+    }
+
+    /// The `pid_file` is written after the whole drop, the check that root
+    /// cannot be regained included, as the target user; a drop that fails
+    /// writes nothing, and a file that cannot be written refuses the start.
+    #[test]
+    fn the_pid_file_is_written_after_the_drop() {
+        let path = Path::new("/nonexistent-run/mosquitto/m.pid");
+        let mut system = Fake::root();
+        let (dropped, pid_file) = start_process(&mut system, Some("broker"), Some(path)).unwrap();
+        assert!(matches!(dropped, Dropped::To { uid: 990, .. }));
+        assert!(pid_file.is_some());
+        assert_eq!(
+            system.calls,
+            [
+                "groups=[]",
+                "gid=991",
+                "uid=990",
+                "regain?",
+                "pid_file=/nonexistent-run/mosquitto/m.pid"
+            ]
+        );
+
+        let mut system = Fake::root();
+        system.regain = true;
+        assert!(matches!(
+            start_process(&mut system, None, Some(path)),
+            Err(Refused::Drop(_))
+        ));
+        assert!(!system.calls.iter().any(|call| call.starts_with("pid_file")));
+
+        let mut system = Fake::root();
+        system.fail = Some("pid_file");
+        assert!(matches!(
+            start_process(&mut system, None, Some(path)),
+            Err(Refused::PidFile(_))
+        ));
+
+        let mut system = Fake::root();
+        let (_, pid_file) = start_process(&mut system, None, None).unwrap();
+        assert!(pid_file.is_none());
+        assert_eq!(system.calls, ["groups=[]", "gid=105", "uid=102", "regain?"]);
+    }
+
+    /// Not root: the real interface writes the file as this user, names a
+    /// path it cannot write, and the file goes with its value.
+    #[test]
+    fn the_real_pid_file_is_written_and_removed() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mqttiumd-pid-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.pid");
+        let (dropped, pid_file) = start_process(&mut System, None, Some(&path)).unwrap();
+        assert!(matches!(dropped, Dropped::NotRoot { .. }));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        drop(pid_file);
+        assert!(!path.exists());
+        let missing = dir.join("missing").join("m.pid");
+        let Err(Refused::PidFile(reason)) = start_process(&mut System, None, Some(&missing)) else {
+            panic!("an unwritable pid_file was accepted");
+        };
+        assert!(reason.contains(&missing.display().to_string()), "{reason}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A port under 1024 refused for permission names the capability.
