@@ -153,6 +153,11 @@ pub(crate) struct StoreCaches {
     /// everything), installed by `DurableStore::set_access_policy`. Not a
     /// cache of the file: no invalidation clears it.
     pub(crate) access: Option<mqttiumd_contract::access::SharedAccess>,
+    /// A purge of a policy reconcile is under way: a page of it answered
+    /// that more follow, the last not yet. Meanwhile a claim of a copy its
+    /// target may no longer read under `access` is refused (`pubsub::claim`).
+    /// Not a cache: no invalidation clears it.
+    pub(crate) purging: bool,
 }
 
 impl StoreCaches {
@@ -4444,7 +4449,10 @@ impl DurableStore for SqliteStore {
                 Ok(page)
             }
         }) {
-            Txn::Committed(page) | Txn::Refused(page) => Ok(page),
+            Txn::Committed(page) | Txn::Refused(page) => {
+                self.caches.get_mut().purging = page.more;
+                Ok(page)
+            }
             Txn::ReadFailed(error) => Err(error),
             Txn::NotWritten(UnknownCause::Commit) => {
                 self.caches.get_mut().clear_after_uncertain_commit();

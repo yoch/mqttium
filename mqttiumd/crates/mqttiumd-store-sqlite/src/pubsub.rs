@@ -168,6 +168,31 @@ fn route_updates<'a>(
     })
 }
 
+/// Whether the target of the obligation `(publication, index)` may read
+/// its topic under `policy` (the purge's question, `policy_purge`).
+fn claim_readable(
+    conn: &Connection,
+    meta: &Meta,
+    publication: &[u8],
+    index: i64,
+    policy: &dyn mqttiumd_contract::access::AccessCheck,
+) -> Guard<bool> {
+    let mut statement = conn.prepare_cached(
+        "SELECT s.owner,s.client_id,p.topic FROM obligations o \
+         JOIN sessions s ON s.id=o.target JOIN publications p ON p.id=o.publication \
+         WHERE o.publication=?1 AND o.idx=?2",
+    )?;
+    let mut rows = statement.query(params![publication, index])?;
+    let Some(row) = rows.next()? else {
+        return Err(Abort::Fault);
+    };
+    let owner =
+        reader::optional_blob(row, 0, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES)?;
+    let client = reader::borrow_blob(row, 1, MAX_CLIENT_ID_BYTES)?;
+    let topic = reader::borrow_blob(row, 2, meta.limits.max_topic_bytes)?;
+    Ok(policy.can_read(owner.as_deref(), client, topic))
+}
+
 pub(super) fn claim(
     conn: &Connection,
     meta: &mut Meta,
@@ -200,6 +225,16 @@ pub(super) fn claim(
         || !matches!(qos, 1 | 2)
     {
         return refused(failed);
+    }
+    // While a policy purge is under way, a copy its target may no longer
+    // read is not claimed: only the copies claimed before the event finish.
+    // The claim is refused as fenced, so its claimant keeps the delivery and
+    // claims it again later, by when the purge has ended it.
+    if caches.purging
+        && let Some(policy) = caches.access.as_ref()
+        && !claim_readable(conn, meta, &publication, index, &**policy)?
+    {
+        return refused(RejectReason::Fenced);
     }
     if let Err(capacity_abort) = charge(
         meta,
