@@ -1088,6 +1088,21 @@ pub(super) fn subscribe(
     // identifier after the inventory, as the cold path did.
     let client = session_client_cached(conn, caches, delta, update.session)?;
     let base = caches.retained.as_ref().ok_or(Abort::Fault)?;
+    // A retained message is served only if the subscriber may read it and
+    // its producer may still write it (`check_retain_source`, which the
+    // writer's policy answers through `can_write`), under the rights in
+    // force at the replay.
+    let access = caches.access.as_deref();
+    let served = |topic: &[u8], entry: &RetainedEntry| {
+        access.is_none_or(|policy| {
+            policy.can_read(client.owner.as_deref(), &client.client_id, topic)
+                && policy.can_write(
+                    entry.producer_owner.as_deref(),
+                    &entry.producer_client_id,
+                    topic,
+                )
+        })
+    };
     // A plan borrows its topic from the inventory: nothing is copied before
     // the references of every replay are charged.
     struct ReplayPlan<'a> {
@@ -1130,6 +1145,7 @@ pub(super) fn subscribe(
                 if mqttiumd_contract::topic::matches(name, topic)
                     && !(change.options.no_local()
                         && entry.producer_client_id.as_ref() == client.client_id.as_ref())
+                    && served(topic, entry)
                 {
                     let eligible = match (entry.expiry, observed) {
                         (None, _) => true,

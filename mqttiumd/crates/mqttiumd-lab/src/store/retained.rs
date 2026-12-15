@@ -320,6 +320,7 @@ pub(super) fn subscribe(
     state: &mut DurableState,
     command: &ReplaySubscriptions,
     observed: Option<MessageTime>,
+    access: Option<&(dyn mqttiumd_contract::access::AccessCheck + Send + Sync)>,
 ) -> Guard<CommitFacts> {
     let update = &command.update;
     if let Some(now) = observed {
@@ -327,12 +328,24 @@ pub(super) fn subscribe(
     }
     state.active_session(update.session, update.session_revision)?;
     validate(state, ReadBudget::SNAPSHOT).map_err(|_| RejectReason::PreconditionFailed)?;
-    let client = state
+    let subscriber = state
         .sessions
         .get(&update.session)
-        .ok_or(RejectReason::PreconditionFailed)?
-        .client_id
-        .clone();
+        .ok_or(RejectReason::PreconditionFailed)?;
+    let client = subscriber.client_id.clone();
+    let reader = subscriber.owner.clone();
+    // Served only if the subscriber may read it and its producer may still
+    // write it (`check_retain_source`, answered through `can_write`).
+    let served = |topic: &[u8], value: &RetainedRecord| {
+        access.is_none_or(|policy| {
+            policy.can_read(reader.as_deref(), &client, topic)
+                && policy.can_write(
+                    value.producer_owner.as_deref(),
+                    &value.producer_client_id,
+                    topic,
+                )
+        })
+    };
     let mut plans = Vec::new();
     let reserve = state
         .retained
@@ -362,6 +375,7 @@ pub(super) fn subscribe(
             for (topic, value) in &state.retained {
                 if mqttiumd_contract::topic::matches(change.topic.as_slice(), topic)
                     && !(change.options.no_local() && value.producer_client_id == client)
+                    && served(topic, value)
                 {
                     let expiry = state
                         .publications

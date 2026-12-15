@@ -58,6 +58,23 @@ pub use mqttiumd_store_api::*;
 pub struct MemoryStore {
     committed: DurableState,
     durability: Durability,
+    /// The access policy of the retained replay (`set_access_policy`);
+    /// never part of the durable state.
+    access: ReplayAccess,
+}
+
+/// The access policy of the retained replay: allow-all until one is set.
+#[derive(Clone, Default)]
+struct ReplayAccess(Option<mqttiumd_contract::access::SharedAccess>);
+
+impl std::fmt::Debug for ReplayAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "ReplayAccess(set)"
+        } else {
+            "ReplayAccess(allow-all)"
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +176,7 @@ impl MemoryStore {
                 outbound: BTreeMap::new(),
             },
             durability: Durability::Available,
+            access: ReplayAccess::default(),
         }
     }
 
@@ -169,6 +187,7 @@ impl MemoryStore {
         Self {
             committed: durable,
             durability: Durability::Available,
+            access: ReplayAccess::default(),
         }
     }
 
@@ -2047,10 +2066,6 @@ fn check_message_observation(state: &DurableState, now: MessageTime) -> Result<(
 }
 
 impl DurableStore for MemoryStore {
-    /// No read of the oracle consults a policy yet: the retained replay filter, which will, is not built; the policy is dropped.
-    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
-        let _ = policy;
-    }
 
     fn read_wills(
         &self,
@@ -2189,6 +2204,11 @@ impl DurableStore for MemoryStore {
         } else {
             Err(ReadError::Unavailable)
         }
+    }
+
+    /// The retained replay serves under the policy (record 0081).
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.access = ReplayAccess(Some(policy));
     }
 
     /// The oracle of the policy purge: key order, `limit` deliveries
@@ -2582,11 +2602,14 @@ impl DurableStore for MemoryStore {
                 command.payload.as_ref(),
             ),
             Recipe::ReplaySubscriptions(value) => {
-                retained_memory::subscribe(&mut staged, value, None)
+                retained_memory::subscribe(&mut staged, value, None, self.access.0.as_deref())
             }
-            Recipe::TimedReplaySubscriptions(value) => {
-                retained_memory::subscribe(&mut staged, &value.replay, Some(value.observed))
-            }
+            Recipe::TimedReplaySubscriptions(value) => retained_memory::subscribe(
+                &mut staged,
+                &value.replay,
+                Some(value.observed),
+                self.access.0.as_deref(),
+            ),
             Recipe::ExpiringPublication(value) => {
                 let (mut admit, mask) = match &value.admission {
                     ExpiringAdmission::Qos12(v) => (
