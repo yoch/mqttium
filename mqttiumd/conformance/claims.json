@@ -120,10 +120,15 @@
       "mutant_does": "After a negative PUBREC the owner keeps the refused exchange, so the next PUBLISH with its identifier is taken for its copy",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS",
-        "note": "Awaiting an independent reading again: the witness changed mechanically (one arm for Effect::SessionQueueDropped in the exhaustive kind() helper of owner/tests.rs, record 0079); the claim was reviewed sound at c0cc5918."
+        "source": "audit:L15-CLAIMS"
       },
-      "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
+      "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "1474c8413f4ff9f1e98f52a25622ccbe1027e343a423ec33245a1634541fd8ad",
+        "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
+      }
     },
     {
       "version": "3.1.1",
@@ -3275,6 +3280,12 @@
         "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "1d2c6b5fa3d4015dd2e5798f4e2d66f257694df24d7de166c4588870cb2c714c",
+        "mutant": "05151af1ddb94c7c2cf2125eef44a1b465f26b38ed1a4684ff9c104892d64527"
+      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -4646,10 +4657,15 @@
       "mutant_does": "A 3.1.1 CONNECT without the Will Flag gets a Will",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Awaiting an independent reading again: the mutant changed mechanically (the WillSpec literal in its site in codec.rs::client_connect gains qos: AtLeastOnce, record 0079); the claim was reviewed sound at cb04a51e."
+        "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe."
+      "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "be5bc5b849c2c42d7c021066fb2d66c25f44f8a8c9127df1d5bc3fc055b5d88c",
+        "mutant": "9fa1562284bd7d600bd9a388a845e30e3c92b79979495208bb1b58a10fba61d2"
+      }
     },
     {
       "version": "5.0",
@@ -5638,7 +5654,13 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session or on the 0x97 session-quota refusal."
+      "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session or on the 0x97 session-quota refusal.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "aba87b6ac60cf17750fa4594824f5bba589a71615d347f57ad4ce0d3ff0af3cf",
+        "mutant": "e37b4cce10510bc5a1b2325d70be9efdc0b516877cbf8d261f374e4a317a0505"
+      }
     },
     {
       "version": "5.0",
@@ -5660,7 +5682,13 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes setting Session Present on the 0x80 CONNACK returned when session open encounters a full Will table."
+      "excludes": "Excludes setting Session Present on the 0x80 CONNACK returned when session open encounters a full Will table.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "ef18ae25094c33f8b456e8a290e33790875bced5cb7eefcff6d26b46f03d20bd",
+        "mutant": "cdfaf7e30d94fb0cebcdda4b44dbf5c05c48053199e182844c56517b88693d85"
+      }
     },
     {
       "version": "3.1.1",
@@ -5683,6 +5711,12 @@
         "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes setting Session Present in a refusal CONNACK for a ClientId independently shown to have a resumable session.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "11a88c1a00ddefd8a497875f27d4b2786d1e279e476a0133b075a306e3ec23ba",
+        "mutant": "31fe5a14e14d22d197765793c92853a3b95aa7ab0c407521a270dec39adfac23"
+      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -6288,7 +6322,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes sending DISCONNECT before a successful CONNACK when the initial CONNECT has a reserved flag set or requests unsupported Will QoS."
+      "excludes": "Excludes sending DISCONNECT before a successful CONNACK when the initial CONNECT has a reserved flag set or carries a Will with a Will Delay Interval.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "cbe1f723cce3a4599bd4e49c1054af79c1c533886e61aa2080b3d71f4532ab8a",
+        "mutant": "60ecbd626d2c1ff4188ce543143b8df2117eb50a3d1be081b354866ca3d44f6f"
+      }
     },
     {
       "version": "5.0",
@@ -7575,7 +7615,13 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes leaving the connection open after a CONNACK 0x83 refusing a Will Delay Interval, written or suppressed by Maximum Packet Size 4."
+      "excludes": "Excludes leaving the connection open after a CONNACK 0x83 refusing a Will Delay Interval, written or suppressed by Maximum Packet Size 4.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "25d7a5274eba2e54874e2efdaad1552730ada1a56b57a640e448d7fee2a2ef70",
+        "mutant": "2e10435480433c015eea00a26805958abe70528c823723eb91653bc055ae296f"
+      }
     },
     {
       "version": "5.0",
@@ -7597,7 +7643,13 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x80 is sent or when Maximum Packet Size 4 suppresses it."
+      "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x80 is sent or when Maximum Packet Size 4 suppresses it.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "25775db992c23c1cd01295b4027fdc71da1852104b5dc9006def1319790df58e",
+        "mutant": "2b1e8bab868f19b7238336ba66549b1a5bd74cc4e6f6e84e021f52afe10660ae"
+      }
     },
     {
       "version": "5.0",
@@ -8646,7 +8698,13 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83, 0x85, 0x8C or 0x9B."
+      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83 (a User Name outside the profile, or a Will Delay Interval), 0x85 or 0x8C.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "8a8ba6fc97b76994172455ffbf7a99668c2abef1df779bcffaf008e104b3ef8a",
+        "mutant": "364312082d6e04cb2cc5889be40495b2ec74b6d74fba4fa9e74ca9bdad6390e0"
+      }
     },
     {
       "version": "5.0",
@@ -8668,7 +8726,13 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying the boundary reason 0x80."
+      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying the boundary reason 0x80.",
+      "reviewed": {
+        "by": "independent review, l17-r1",
+        "at": "883d6a99",
+        "witness": "b5a1493a32c4255827a54e653c23c287441877972ce57c5a181a1074916935fc",
+        "mutant": "8701a87294868aa3e3cd305ad98ed530d208151ccec3abfa6dac25c6dc889fcf"
+      }
     },
     {
       "version": "5.0",
