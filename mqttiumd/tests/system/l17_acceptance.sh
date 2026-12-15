@@ -41,6 +41,7 @@ declare -A stated=(
   [edge-owner]="another user cannot resume or erase a stored session (conformity to the access rules a password file implies)"
   [edge-size-limit]="over message_size_limit: PUBACK 0x97 here; Mosquitto answers 0x95, not a PUBACK reason code in MQTT 5, which its own client rejects as a protocol error (conformity)"
   [minimal-persistent-serves]="the store is mosquitto.db.mqttiumd.sqlite here, never mosquitto.db: a Mosquitto database is never opened nor written (the lot's rule)"
+  [mixed-name-unverified]="a user name sent on a listener without a password file, while another verifies names, is refused (0x87 / 5); Mosquitto admits it as that user: an identity is never accepted where it cannot be verified once the broker verifies identities, and never silently downgraded (higher standard)"
   [home-reload-remove-user]="a removed user's stored sessions are erased; Mosquitto keeps them for a later namesake (higher standard)"
 )
 
@@ -431,6 +432,9 @@ dev_three() {
   wait "$watcher"
   grep -qx "a 1" "$dir/three" && grep -qx "b 2" "$dir/three" && grep -qx "c 3" "$dir/three"
 }
+dev_no_unverified_name_warning() { # no access file names a user: a claimed name gives nothing, no warning
+  ! grep "any client can claim" "$dir/dev.err"
+}
 dev_not_on_lan() { ! timeout 15 mosquitto_pub -h "$lan" -p "$plain" -t a -m 1; }
 dev_will_qos2() {
   timeout 20 mosquitto_sub -h 127.0.0.1 -p "$plain" -q 2 -t dev/w -C 1 -W 10 > "$dir/devwill" &
@@ -464,6 +468,66 @@ minimal_persistent_serves() { # persistence true without a location: the store i
   else # a store of its own name; a Mosquitto database is never opened
     [ -f "$dir/cwd/mosquitto.db.mqttiumd.sqlite" ]
   fi
+}
+
+minimal_persistent_store_private() { # the store's file is the broker user's alone (0600), as Mosquitto's
+  local store="$dir/cwd/mosquitto.db.mqttiumd.sqlite"
+  [ "$broker" = mosquitto ] && store="$dir/cwd/mosquitto.db"
+  stat -c '%a %n' "$store" && [ "$(stat -c %a "$store")" = 600 ]
+}
+
+# --- a refusal to start: its reason, without the command line's usage text ----
+refusal_without_usage() {
+  printf 'listener %s 127.0.0.1\nallow_anonymous true\nno_such_directive 1\n' "$plain" > "$dir/refused.conf"
+  timeout 10 "$bin" -c "$dir/refused.conf" > /dev/null 2> "$dir/refused.err"
+  local code=$?
+  echo "exit $code"; cat "$dir/refused.err"
+  [ $code -ne 0 ] && [ $code -ne 124 ] && grep -q no_such_directive "$dir/refused.err" &&
+    ! grep -qi "usage:" "$dir/refused.err"
+}
+
+# --- mixed.conf: a listener without a password file beside one that has it ---
+mixed_start() { start mixed.conf; }
+mixed_name_unverified() { # a user name sent where it cannot be verified: refused here, admitted by Mosquitto
+  local v code
+  for v in mqttv311 mqttv5; do
+    timeout 15 mosquitto_pub -V $v -h 127.0.0.1 -p "$plain" -u ha -t x -m y 2> "$dir/unverified-$v"
+    code=$?
+    echo "$v exit $code"; cat "$dir/unverified-$v"
+    if [ "$broker" = mosquitto ]; then
+      [ $code = 0 ] || return 1
+    else
+      [ $code != 0 ] && grep -qi "not authori" "$dir/unverified-$v" || return 1
+    fi
+  done
+  [ "$broker" = mosquitto ] || grep "a CONNECT that carries a user name is refused" "$dir/mixed.err"
+}
+mixed_anonymous() { timeout 15 mosquitto_pub -h 127.0.0.1 -p "$plain" -t x -m y; }
+mixed_verified() { timeout 15 mosquitto_pub -h 127.0.0.1 -p "$tls" -u ha -P ha-pw -t x -m y; }
+
+# --- bounds.conf: persistent_client_expiration 2s, max_keepalive 10 ----------
+bounds_start() { start bounds.conf; }
+bounds_session_expires() { # a 3.1.1 session kept while it is young, gone 4 s after its client left
+  # (-k 10: max_keepalive refuses a 3.1.1 client that asks more, and the clients ask 60 by default)
+  timeout 15 mosquitto_sub -V mqttv311 -k 10 -h 127.0.0.1 -p "$plain" -c -i pce -q 1 -t pce/t -W 1
+  timeout 15 mosquitto_pub -k 10 -h 127.0.0.1 -p "$plain" -q 1 -t pce/t -m kept || return 1
+  timeout 15 mosquitto_sub -V mqttv311 -k 10 -h 127.0.0.1 -p "$plain" -c -i pce -q 1 -t pce/t -C 1 -W 3 > "$dir/pce-young"
+  sleep 4
+  timeout 15 mosquitto_pub -k 10 -h 127.0.0.1 -p "$plain" -q 1 -t pce/t -m lost || return 1
+  timeout 15 mosquitto_sub -V mqttv311 -k 10 -h 127.0.0.1 -p "$plain" -c -i pce -q 1 -t pce/other -W 3 > "$dir/pce-old"
+  echo "young: $(cat "$dir/pce-young"); old: $(cat "$dir/pce-old")"
+  grep -qx kept "$dir/pce-young" && [ ! -s "$dir/pce-old" ]
+}
+bounds_max_keepalive() { # 3.1.1 asking 60 > 10: refused; 10: served; MQTT 5 asking 60: served (told 10)
+  timeout 15 mosquitto_sub -V mqttv311 -h 127.0.0.1 -p "$plain" -k 60 -t k -W 2 > "$dir/k60" 2>&1
+  local refused=$?
+  timeout 15 mosquitto_sub -V mqttv311 -h 127.0.0.1 -p "$plain" -k 10 -t k -W 2 > "$dir/k10" 2>&1
+  local served=$?
+  timeout 15 mosquitto_sub -V mqttv5 -h 127.0.0.1 -p "$plain" -k 60 -t k -W 2 > "$dir/k60v5" 2>&1
+  local served5=$?
+  echo "3.1.1 -k 60: exit $refused; -k 10: exit $served; v5 -k 60: exit $served5"
+  cat "$dir/k60"
+  [ $refused != 0 ] && [ $refused != 27 ] && [ $served = 27 ] && [ $served5 = 27 ]
 }
 
 # --- pkg/: the Debian package's layout, a main file and include_dir conf.d ----
@@ -512,6 +576,7 @@ stop_all
 
 check dev-check-config dev_check_config
 check dev-start dev_start
+check dev-no-unverified-name-warning dev_no_unverified_name_warning
 check dev-three dev_three
 check dev-not-on-lan dev_not_on_lan
 check dev-will-qos2 dev_will_qos2
@@ -524,6 +589,21 @@ check minimal-pubsub minimal_pubsub
 stop_all
 check minimal-persistent-check-config minimal_persistent_check_config
 check minimal-persistent-serves minimal_persistent_serves
+check minimal-persistent-store-private minimal_persistent_store_private
+stop_all
+
+check refusal-without-usage refusal_without_usage
+
+users > "$dir/users.log" 2>&1 || { echo "mosquitto_passwd failed" >&2; exit 1; }
+check mixed-start mixed_start
+check mixed-name-unverified mixed_name_unverified
+check mixed-anonymous mixed_anonymous
+check mixed-verified mixed_verified
+stop_all
+
+check bounds-start bounds_start
+check bounds-session-expires bounds_session_expires
+check bounds-max-keepalive bounds_max_keepalive
 stop_all
 
 check pkg-check-config pkg_check_config
