@@ -143,6 +143,8 @@ pub struct ParsedListener {
     /// The security settings in force on this listener: its own with
     /// `per_listener_settings true`, the broker's otherwise.
     pub security: SecurityScope,
+    /// `max_connections` of this listener; `None`: the broker's bound only.
+    pub max_connections: Option<usize>,
 }
 
 /// The security settings of one scope: the whole broker
@@ -249,6 +251,9 @@ struct ListenerAcc {
     /// This listener's security settings, in force with
     /// `per_listener_settings true`.
     security: SecurityScope,
+    /// `max_connections` of this listener (a listener setting in
+    /// Mosquitto, whatever `per_listener_settings` says).
+    max_connections: Option<usize>,
 }
 
 #[derive(Default)]
@@ -264,7 +269,6 @@ struct Accumulator {
     /// The broker's security settings, in force with
     /// `per_listener_settings false`.
     security: SecurityScope,
-    max_connections: Option<usize>,
     persistence: Option<bool>,
     persistence_location: Option<PathBuf>,
     persistence_file: Option<String>,
@@ -1040,7 +1044,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     match directive {
         "max_connections" => match rest.parse::<i64>() {
             Ok(-1) => {
-                acc.max_connections = Some(Limits::MAX_CONNECTIONS);
+                acc.listener().max_connections = Some(Limits::MAX_CONNECTIONS);
                 acc.record(
                     path,
                     line_no,
@@ -1053,13 +1057,13 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 );
             }
             Ok(n) if (1..=Limits::MAX_CONNECTIONS as i64).contains(&n) => {
-                acc.max_connections = Some(n as usize);
+                acc.listener().max_connections = Some(n as usize);
                 acc.record(
                     path,
                     line_no,
                     directive,
                     DirectiveStatus::Equivalent,
-                    format!("max_connections = {n}"),
+                    format!("max_connections = {n} on the listener it follows"),
                 );
             }
             _ => acc.record(
@@ -1081,7 +1085,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     line_no,
                     directive,
                     DirectiveStatus::Equivalent,
-                    format!("Maximum Packet Size {n} announced in CONNACK"),
+                    format!("Maximum Packet Size {n} announced in the MQTT 5 CONNACK; a larger packet from any client closes its connection (MQTT 5: DISCONNECT 0x95), as Mosquitto"),
                 );
             }
             Ok(n) if n >= 20 => acc.record(
@@ -1170,7 +1174,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     if n == 0 {
                         "no per-session bound on queued QoS 1/2 messages".to_owned()
                     } else {
-                        format!("a session queues at most {n} QoS 1/2 messages beyond its outgoing window; the next ones for it are dropped and counted")
+                        format!("a session holds at most {n} + 2 x its outgoing window QoS 1/2 messages (as Mosquitto; {n} while offline); the next ones for it are skipped, the publisher answered as usual, and a session_queue_dropped record written")
                     },
                 );
             }
@@ -1978,9 +1982,58 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool) -> Limits {
     } else {
         Limits::DEFAULT
     };
-    acc.max_connections
-        .map(Limits::new)
+    // The broker's bound: the sum of the listeners' own, when every one
+    // sets one; otherwise the profile's.
+    let per_listener: Option<usize> = acc
+        .listeners
+        .iter()
+        .map(|listener| listener.max_connections)
+        .sum();
+    per_listener
+        .filter(|_| !acc.listeners.is_empty())
+        .map(|n| Limits::new(n.min(Limits::MAX_CONNECTIONS)))
         .unwrap_or(default_limits)
+}
+
+/// The start-up report's warnings about the security scopes: a scope where
+/// any client can claim any user name (no password file verifies them,
+/// anonymous access allowed), and a password or access file any user may
+/// read (Mosquitto warns and starts; so does this).
+fn resolve_warnings(acc: &mut Accumulator, listen: SocketAddr, pinned: bool) {
+    let count = acc.listeners.len().max(1);
+    let mut files: Vec<PathBuf> = Vec::new();
+    for index in 0..count {
+        let scope = acc.effective_scope(index).clone();
+        if !pinned && scope.password_file.is_none() && scope.allow_anonymous == Some(true) {
+            acc.warnings.push(format!(
+                "listener {listen}: user names are not verified on this listener scope (no password_file): any client can claim any name"
+            ));
+        }
+        for file in [scope.password_file, scope.acl_file].into_iter().flatten() {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    for file in files {
+        if let Some(warning) = readable_by_others(&file) {
+            acc.warnings.push(warning);
+        }
+    }
+}
+
+/// The warning for a credentials or access file any user may read, if it
+/// is one (Mosquitto 2.1.4 warns for world-readable files only and starts).
+fn readable_by_others(file: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(file).ok()?.permissions().mode();
+    (mode & 0o004 != 0).then(|| {
+        format!(
+            "{} has world readable permissions (mode {:04o}); to fix this, chmod 0600 it",
+            file.display(),
+            mode & 0o7777
+        )
+    })
 }
 
 /// The authentication settings of each listener, from its effective scope:
@@ -2042,6 +2095,8 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     let (storage_mode, db) = resolve_storage(&mut acc);
     let limits = resolve_limits(&mut acc, tls.is_some());
     let auth = resolve_auth(&mut acc, tls.is_some());
+    resolve_warnings(&mut acc, listen, tls.is_some());
+    acc.settings.startup_warnings = acc.warnings.clone();
 
     if let Some(facility) = acc.log_facility {
         for sink in &mut acc.sinks {
@@ -2068,6 +2123,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
             listen,
             tls: tls.clone(),
             security: acc.effective_scope(0).clone(),
+            max_connections: acc.listeners.first().and_then(|l| l.max_connections),
         }];
         Some(ParsedConfig {
             db,
@@ -2441,6 +2497,29 @@ log_dest file ./events.jsonl
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `max_connections` belongs to the listener it follows (a listener
+    /// setting in Mosquitto); the broker's bound is their sum.
+    #[test]
+    fn max_connections_is_a_listener_setting() {
+        let dir = temp_dir("max-connections");
+        let (report, parsed) = check(
+            &dir,
+            "m.conf",
+            "listener 1883 127.0.0.1\nmax_connections 5\nallow_anonymous true\n",
+        );
+        assert!(report.ok, "{:?}", statuses(&report));
+        let parsed = parsed.unwrap();
+        assert_eq!(parsed.listeners[0].max_connections, Some(5));
+        assert_eq!(parsed.limits.connections, 5);
+        let (_, parsed) = check(
+            &dir,
+            "n.conf",
+            "listener 1883 127.0.0.1\nallow_anonymous true\n",
+        );
+        assert_eq!(parsed.unwrap().listeners[0].max_connections, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Mosquitto's own bounds (`max_packet_size` at least 20) and this
     /// version's ceiling of 1 MiB refuse to start, naming it.
     #[test]
@@ -2528,6 +2607,40 @@ log_dest file ./events.jsonl
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The start-up report warns where any client can claim any user name,
+    /// and of a password file any user may read (world-readable only, as
+    /// Mosquitto 2.1.4); neither refuses a start.
+    #[test]
+    fn the_report_warns_of_unverified_names_and_world_readable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("warnings");
+        let (report, _) = check(&dir, "a.conf", "listener 1883 127.0.0.1\nallow_anonymous true\n");
+        assert!(report.ok);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("not verified")),
+            "{:?}",
+            report.warnings
+        );
+        let passwd = dir.join("passwd");
+        fs::write(&passwd, "").unwrap();
+        for (mode, warned) in [(0o644, true), (0o640, false), (0o600, false)] {
+            fs::set_permissions(&passwd, fs::Permissions::from_mode(mode)).unwrap();
+            let (report, _) = check(
+                &dir,
+                "p.conf",
+                &format!("listener 1883 127.0.0.1\npassword_file {}\n", passwd.display()),
+            );
+            assert_eq!(
+                report.warnings.iter().any(|w| w.contains("world readable")),
+                warned,
+                "{mode:o}: {:?}",
+                report.warnings
+            );
+            assert!(!report.warnings.iter().any(|w| w.contains("not verified")));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A Mosquitto database where Mosquitto would read it is reported and
     /// never opened: the store has a name of its own, and the file is
     /// left as it was.
@@ -2546,8 +2659,14 @@ log_dest file ./events.jsonl
             ),
         );
         assert!(report.ok, "a Mosquitto database never refuses a start");
-        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
-        assert!(report.warnings[0].contains("is not read"));
+        let found_lines = |report: &ConfigReport| {
+            report
+                .warnings
+                .iter()
+                .filter(|w| w.contains("is not read"))
+                .count()
+        };
+        assert_eq!(found_lines(&report), 1, "{:?}", report.warnings);
         let parsed = parsed.unwrap();
         assert_eq!(parsed.settings.mosquitto_db, Some(found.clone()));
         assert_ne!(parsed.db.as_deref(), Some(found.as_path()));
@@ -2561,7 +2680,7 @@ log_dest file ./events.jsonl
                 dir.display()
             ),
         );
-        assert_eq!(report.warnings.len(), 1);
+        assert_eq!(found_lines(&report), 1);
         assert_eq!(
             parsed.unwrap().db,
             Some(dir.join("mosquitto.db.mqttiumd.sqlite"))

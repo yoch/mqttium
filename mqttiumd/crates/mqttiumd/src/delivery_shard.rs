@@ -2584,8 +2584,10 @@ impl DeliveryShardWorker {
                         continue;
                     }
                     let version = sess.version;
-                    if version == Version::V5
-                        && codec::wire_size(body.len()) > codec::ANNOUNCED_PACKET_BYTES as usize
+                    if self
+                        .limits
+                        .settings
+                        .packet_too_large(version == Version::V5, codec::wire_size(body.len()))
                     {
                         self.notify_coord(ShardToCoord::CloseConnection {
                             generation: connection.generation,
