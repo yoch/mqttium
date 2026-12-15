@@ -1144,11 +1144,11 @@ fn reconcile_completes_while_a_client_does_not_read() {
     reconcile_with_a_client_that_does_not_read(0);
 }
 
-/// The same client also writes while it does not read: each PINGREQ owes
-/// it a PINGRESP its full output refuses, and those frames stay in the
-/// owner's outbox. The event must still end.
+/// The same client also writes on its socket while it does not read: a
+/// PINGREQ owes it a PINGRESP its full output refuses, and that frame
+/// stays in the owner's outbox (one: nothing more of it is read while it
+/// waits). The event must still end.
 #[test]
-#[ignore = "defect: the swap waits for the whole owner outbox, which frames refused by one client's full output keep non-empty for ever (runtime/reload.rs reload_progress)"]
 fn reconcile_completes_while_a_client_that_does_not_read_keeps_writing() {
     reconcile_with_a_client_that_does_not_read(64);
 }
@@ -1189,12 +1189,9 @@ fn reconcile_with_a_client_that_does_not_read(pings: usize) {
             until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
             assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
         }
-        // When it still writes, each PINGREQ owes it a PINGRESP it never
-        // reads.
-        for _ in 0..pings {
-            let _ = runtime.packet(slow, 0xc0, vec![]);
-            pump(runtime);
-        }
+        // When it still writes, on its socket, a PINGREQ owes it a
+        // PINGRESP it never reads: that frame stays in the owner's outbox.
+        reader.write_all(&[0xc0, 0].repeat(pings)).unwrap();
         for _ in 0..40 {
             pump(runtime);
             thread::sleep(Duration::from_millis(1));
