@@ -100,6 +100,49 @@ fn prepare_process(config: &Config) -> Result<(), Failure> {
     }
 }
 
+/// The listener with pinned client certificates is the only listener of
+/// its run and offers no other way in: no anonymous access, no password
+/// file, no credentials. Checked where the listeners of a run are
+/// prepared, so that every way of starting one passes it: a configuration
+/// file, the command line that secures a file's listener, a library
+/// caller. The refusal names each conflict.
+fn pinned_alone(
+    listeners: &[crate::config::ParsedListener],
+    auth: &[crate::auth::gate::ListenerAuth],
+) -> Result<(), String> {
+    let Some(index) = listeners.iter().position(|listener| {
+        matches!(
+            listener.transport,
+            crate::config::ListenerTransport::Pinned(_)
+        )
+    }) else {
+        return Ok(());
+    };
+    let listener = &listeners[index];
+    let scope = auth.get(index);
+    let mut conflicts = Vec::new();
+    if listeners.len() > 1 {
+        conflicts.push(format!("{} other listener(s)", listeners.len() - 1));
+    }
+    if listener.security.allow_anonymous == Some(true) || scope.is_some_and(|s| s.allow_anonymous) {
+        conflicts.push("`allow_anonymous true`".to_owned());
+    }
+    if listener.security.password_file.is_some() || scope.is_some_and(|s| s.passwords.is_some()) {
+        conflicts.push("`password_file`".to_owned());
+    }
+    if scope.is_some_and(|s| s.offered) {
+        conflicts.push("credentials offered".to_owned());
+    }
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the pinned-certificate listener must be the only listener and offer no other way in; it has: {}",
+            conflicts.join(", ")
+        ))
+    }
+}
+
 /// Routes the signals the broker answers to this run: SIGINT and SIGTERM
 /// stop it, SIGHUP reloads its configuration where the caller blocked the
 /// three signals (`crate::signals`).
@@ -149,10 +192,15 @@ impl Endpoint {
 /// host names resolved.
 fn prepare_listeners(
     listeners: &[crate::config::ParsedListener],
+    auth: &[crate::auth::gate::ListenerAuth],
     client_chain: security::ClientChain,
 ) -> Result<(Vec<Endpoint>, Option<Security>), Failure> {
     use crate::config::{BindTo, ListenerTransport, TlsFloor};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+    if let Err(reason) = pinned_alone(listeners, auth) {
+        eprintln!("mqttiumd: {reason}");
+        return Err(Failure::plain("pinned_listener_not_alone"));
+    }
     let mut endpoints = Vec::with_capacity(listeners.len());
     let mut pinned = None;
     for (index, listener) in listeners.iter().enumerate() {
@@ -423,14 +471,17 @@ pub fn run(config: Config) -> Result<(), Failure> {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
         return Err(failure);
     }
-    let (endpoints, security) =
-        match prepare_listeners(&config.listeners, config.settings.client_chain) {
-            Ok(prepared) => prepared,
-            Err(failure) => {
-                let _ = events.emit("startup_or_runtime_refused", failure.fields());
-                return Err(failure);
-            }
-        };
+    let (endpoints, security) = match prepare_listeners(
+        &config.listeners,
+        &config.auth,
+        config.settings.client_chain,
+    ) {
+        Ok(prepared) => prepared,
+        Err(failure) => {
+            let _ = events.emit("startup_or_runtime_refused", failure.fields());
+            return Err(failure);
+        }
+    };
     events
         .emit(
             "starting",
