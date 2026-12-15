@@ -1,0 +1,586 @@
+//! Several listeners from a `mosquitto.conf`: what each binds, TLS without
+//! client certificate (TLS 1.2 and 1.3), one handshake bound per listener,
+//! anonymous access scoped per listener, the start-up as a user, and the
+//! empty ClientID. Certificates are made by `openssl` in the test's own
+//! directory.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-listeners-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+/// A broker started from a configuration; stopped and reaped on drop.
+struct Broker {
+    child: Child,
+    dir: PathBuf,
+    /// The address of each listening socket, in the order of the report.
+    sockets: Vec<SocketAddr>,
+}
+
+impl Broker {
+    /// Starts `body` (the journal and volatile storage added) and reads the
+    /// readiness line and the `sockets` start-up report lines.
+    fn start(name: &str, body: &str, sockets: usize) -> Self {
+        let dir = temp_dir(name);
+        Self::start_in(dir, body, sockets)
+    }
+
+    fn start_in(dir: PathBuf, body: &str, sockets: usize) -> Self {
+        let conf = dir.join("mosquitto.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "persistence false\nmqttiumd_events {}\n{body}",
+                dir.join("events.jsonl").display()
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["-c", conf.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("mqttiumd ready "), "readiness: {line:?}");
+        let mut addresses = Vec::new();
+        for _ in 0..sockets {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let address = line
+                .strip_prefix("mqttiumd listener ")
+                .and_then(|rest| rest.split(": ").next())
+                .and_then(|text| text.parse().ok())
+                .unwrap_or_else(|| panic!("start-up report: {line:?}"));
+            addresses.push(address);
+        }
+        // The rest of the output is not read: keep the pipe drained.
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = reader.read_to_end(&mut sink);
+        });
+        Self {
+            child,
+            dir,
+            sockets: addresses,
+        }
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A CONNECT: `version` 4 or 5, Clean Start/Session `clean`, and for
+/// MQTT 5 an optional Maximum Packet Size.
+fn connect_packet(version: u8, client_id: &str, clean: bool, max_packet: Option<u32>) -> Vec<u8> {
+    let mut body = vec![
+        0,
+        4,
+        b'M',
+        b'Q',
+        b'T',
+        b'T',
+        version,
+        if clean { 2 } else { 0 },
+        0,
+        30,
+    ];
+    if version == 5 {
+        match max_packet {
+            Some(max) => {
+                body.push(5);
+                body.push(0x27);
+                body.extend_from_slice(&max.to_be_bytes());
+            }
+            None => body.push(0),
+        }
+    }
+    body.extend_from_slice(&(client_id.len() as u16).to_be_bytes());
+    body.extend_from_slice(client_id.as_bytes());
+    let mut packet = vec![0x10, body.len() as u8];
+    packet.extend_from_slice(&body);
+    packet
+}
+
+/// The CONNACK read from `stream`: its reason (or return code), and the
+/// Assigned Client Identifier when MQTT 5 carries one. None when the
+/// connection closed first.
+fn connack(stream: &mut impl Read) -> Option<(u8, Option<String>)> {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).ok()?;
+    assert_eq!(head[0], 0x20, "not a CONNACK: {head:02x?}");
+    let mut length = usize::from(head[1] & 0x7f);
+    if head[1] & 0x80 != 0 {
+        let mut next = [0u8; 1];
+        stream.read_exact(&mut next).ok()?;
+        length += usize::from(next[0]) << 7;
+    }
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).ok()?;
+    let mut assigned = None;
+    if body.len() > 2 {
+        let props = &body[3..];
+        let mut at = 0;
+        while at < props.len() {
+            let id = props[at];
+            at += 1;
+            match id {
+                0x12 => {
+                    let n = usize::from(u16::from_be_bytes([props[at], props[at + 1]]));
+                    assigned = Some(String::from_utf8(props[at + 2..at + 2 + n].to_vec()).unwrap());
+                    at += 2 + n;
+                }
+                0x11 | 0x27 => at += 4,
+                0x13 | 0x21 | 0x22 => at += 2,
+                _ => at += 1,
+            }
+        }
+    }
+    Some((body[1], assigned))
+}
+
+fn plain_connack(address: SocketAddr, packet: &[u8]) -> Option<(u8, Option<String>)> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(packet).unwrap();
+    connack(&mut stream)
+}
+
+/// A CA and a server certificate for 127.0.0.1 and ::1, EC P-256.
+fn certificates(dir: &Path) {
+    let run = |args: &[&str]| {
+        let status = Command::new("openssl")
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("openssl");
+        assert!(status.success(), "openssl {args:?}");
+    };
+    run(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-days",
+        "2",
+        "-subj",
+        "/CN=test CA",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.crt",
+    ]);
+    run(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-subj",
+        "/CN=127.0.0.1",
+        "-keyout",
+        "server.key",
+        "-out",
+        "server.csr",
+    ]);
+    std::fs::write(
+        dir.join("server.ext"),
+        "subjectAltName=IP:127.0.0.1,IP:::1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+    run(&[
+        "x509",
+        "-req",
+        "-in",
+        "server.csr",
+        "-CA",
+        "ca.crt",
+        "-CAkey",
+        "ca.key",
+        "-CAcreateserial",
+        "-days",
+        "2",
+        "-extfile",
+        "server.ext",
+        "-out",
+        "server.crt",
+    ]);
+}
+
+/// A TLS client trusting `ca`, offering only `versions`, sharing one
+/// resumption store across its connections.
+fn tls_client(
+    ca: &Path,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    only: Option<rustls::CipherSuite>,
+) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    let pem = std::fs::read(ca).unwrap();
+    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let mut provider = rustls::crypto::ring::default_provider();
+    if let Some(only) = only {
+        provider.cipher_suites.retain(|suite| suite.suite() == only);
+    }
+    let provider = Arc::new(provider);
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+/// One TLS session to `address`: the CONNACK of an MQTT 5 CONNECT, the
+/// negotiated version and suite, and whether the handshake resumed.
+fn tls_connack(
+    config: &Arc<rustls::ClientConfig>,
+    address: SocketAddr,
+    client_id: &str,
+) -> Result<
+    (
+        u8,
+        rustls::ProtocolVersion,
+        rustls::CipherSuite,
+        rustls::HandshakeKind,
+    ),
+    String,
+> {
+    let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
+    let mut conn = rustls::ClientConnection::new(config.clone(), name).unwrap();
+    let mut sock = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).map_err(|e| e.to_string())?;
+    }
+    let version = conn.protocol_version().unwrap();
+    let suite = conn.negotiated_cipher_suite().unwrap().suite();
+    let kind = conn.handshake_kind().unwrap();
+    let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+    tls.write_all(&connect_packet(5, client_id, true, None))
+        .unwrap();
+    let (reason, _) = connack(&mut tls).ok_or("closed before CONNACK")?;
+    Ok((reason, version, suite, kind))
+}
+
+/// A bare `listener` binds every interface, IPv4 and IPv6, as Mosquitto
+/// does: the broker answers on 127.0.0.1 and on ::1, on one port.
+#[test]
+fn bare_listener_binds_v4_and_v6() {
+    let broker = Broker::start("bare", "listener 0\nallow_anonymous true\n", 2);
+    let [v4, v6] = broker.sockets[..] else {
+        panic!("two sockets expected: {:?}", broker.sockets);
+    };
+    assert!(v4.ip().is_unspecified() && v4.is_ipv4(), "{v4}");
+    assert!(v6.ip().is_unspecified() && v6.is_ipv6(), "{v6}");
+    assert_eq!(v4.port(), v6.port());
+    for host in ["127.0.0.1", "::1"] {
+        let address = SocketAddr::new(host.parse().unwrap(), v4.port());
+        assert_eq!(
+            plain_connack(
+                address,
+                &connect_packet(5, &format!("bare-{}", host.len()), true, None)
+            ),
+            Some((0, None)),
+            "{address}"
+        );
+    }
+}
+
+/// `listener PORT localhost` binds every address of `localhost`.
+#[test]
+fn a_listener_on_a_host_name_binds_its_addresses() {
+    let broker = Broker::start("host", "listener 0 localhost\nallow_anonymous true\n", 2);
+    let ips: Vec<String> = broker.sockets.iter().map(|a| a.ip().to_string()).collect();
+    assert_eq!(ips, ["127.0.0.1", "::1"]);
+    assert_eq!(broker.sockets[0].port(), broker.sockets[1].port());
+}
+
+/// Two listeners with opposite `allow_anonymous` under
+/// `per_listener_settings true`: each keeps its own; nothing bleeds.
+#[test]
+fn per_listener_anonymous_scoped() {
+    let broker = Broker::start(
+        "scoped",
+        "per_listener_settings true\nlistener 0 127.0.0.1\nallow_anonymous true\nlistener 0 127.0.0.1\nallow_anonymous false\n",
+        2,
+    );
+    let (open, closed) = (broker.sockets[0], broker.sockets[1]);
+    for (version, refusal) in [(5, 0x87), (4, 5)] {
+        assert_eq!(
+            plain_connack(open, &connect_packet(version, "open", true, None)),
+            Some((0, None))
+        );
+        assert_eq!(
+            plain_connack(closed, &connect_packet(version, "closed", true, None)),
+            Some((refusal, None))
+        );
+    }
+}
+
+/// A listener with neither password file nor anonymous access starts and
+/// refuses everybody, as Mosquitto does.
+#[test]
+fn a_listener_without_anonymous_access_starts_and_refuses_everybody() {
+    let broker = Broker::start("closed", "listener 0 127.0.0.1\n", 1);
+    assert_eq!(
+        plain_connack(broker.sockets[0], &connect_packet(5, "anyone", true, None)),
+        Some((0x87, None))
+    );
+}
+
+/// 64 handshakes stalled on the TLS listener do not hold the plain one:
+/// the handshake bound is per listener.
+#[test]
+fn stalled_tls_handshakes_do_not_block_other_listener() {
+    let dir = temp_dir("stalled");
+    certificates(&dir);
+    let broker = Broker::start_in(
+        dir.clone(),
+        &format!(
+            "max_connections 256\nlistener 0 127.0.0.1\nallow_anonymous true\nlistener 0 127.0.0.1\ncertfile {0}/server.crt\nkeyfile {0}/server.key\n",
+            dir.display()
+        ),
+        2,
+    );
+    let (plain, tls) = (broker.sockets[0], broker.sockets[1]);
+    let stalled: Vec<TcpStream> = (0..64)
+        .map(|_| TcpStream::connect_timeout(&tls, Duration::from_secs(5)).unwrap())
+        .collect();
+    // The handshake deadline is two seconds: well inside it.
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    assert_eq!(
+        plain_connack(plain, &connect_packet(5, "beside-stalled", true, None)),
+        Some((0, None))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(stalled);
+}
+
+/// TLS without client certificate serves TLS 1.2 and 1.3 (the floor of
+/// `tls_version`, 1.2 when unset), with ECDHE AEAD suites only and no
+/// resumption; `tls_version tlsv1.3` refuses TLS 1.2; a listener that
+/// requires client certificates refuses TLS 1.2.
+#[test]
+fn tls12_on_server_only_listener() {
+    let dir = temp_dir("tls12");
+    certificates(&dir);
+    let d = dir.display();
+    let broker = Broker::start_in(
+        dir.clone(),
+        &format!(
+            "allow_anonymous true\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\ncafile {d}/ca.crt\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\ntls_version tlsv1.3\n"
+        ),
+        2,
+    );
+    let (floor12, floor13) = (broker.sockets[0], broker.sockets[1]);
+    let ca = dir.join("ca.crt");
+    // Each ECDHE AEAD suite of TLS 1.2 (their records differ in size).
+    for suite in [
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    ] {
+        let client = tls_client(&ca, &[&rustls::version::TLS12], Some(suite));
+        let (reason, version, negotiated, _) =
+            tls_connack(&client, floor12, &format!("suite-{}", u16::from(suite))).unwrap();
+        assert_eq!(
+            (reason, version, negotiated),
+            (0, rustls::ProtocolVersion::TLSv1_2, suite)
+        );
+    }
+    let tls12 = tls_client(&ca, &[&rustls::version::TLS12], None);
+    let tls13 = tls_client(&ca, &[&rustls::version::TLS13], None);
+    for round in 0..2 {
+        let (reason, version, suite, kind) =
+            tls_connack(&tls12, floor12, &format!("t12-{round}")).unwrap();
+        assert_eq!((reason, version), (0, rustls::ProtocolVersion::TLSv1_2));
+        assert!(
+            matches!(
+                suite,
+                rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                    | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                    | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+            ),
+            "{suite:?}"
+        );
+        // The second connection offers the first session: not resumed.
+        assert_eq!(kind, rustls::HandshakeKind::Full, "round {round}");
+    }
+    let (reason, version, _, _) = tls_connack(&tls13, floor12, "t13").unwrap();
+    assert_eq!((reason, version), (0, rustls::ProtocolVersion::TLSv1_3));
+    assert!(tls_connack(&tls12, floor13, "t12-refused").is_err());
+    // A CBC suite is refused.
+    let out = Command::new("openssl")
+        .args([
+            "s_client",
+            "-connect",
+            &floor12.to_string(),
+            "-tls1_2",
+            "-cipher",
+            "ECDHE-ECDSA-AES128-SHA",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("openssl s_client");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("Cipher is ECDHE-ECDSA-AES128-SHA"), "{text}");
+    drop(broker);
+
+    // The pinned-certificate listener: TLS 1.3 only, whatever tls_version.
+    let dir = temp_dir("tls12-pinned");
+    certificates(&dir);
+    let d = dir.display();
+    // A principal whose pin no client holds: the version is refused first.
+    std::fs::write(
+        dir.join("identities.json"),
+        format!(
+            "{{\"version\":1,\"principals\":[{{\"name\":\"p\",\"certificates\":[\"{}\"],\"client_ids\":[\"c\"],\"publish\":[],\"subscribe\":[]}}]}}",
+            "ab".repeat(32)
+        ),
+    )
+    .unwrap();
+    let pinned = Broker::start_in(
+        dir.clone(),
+        &format!(
+            "listener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\ncafile {d}/ca.crt\nrequire_certificate true\nmqttiumd_identities {d}/identities.json\ntls_version tlsv1.2\n"
+        ),
+        1,
+    );
+    let tls12 = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS12], None);
+    assert!(tls_connack(&tls12, pinned.sockets[0], "c").is_err());
+}
+
+/// Not started as root, `user` has no effect; a port under 1024 the
+/// process may not bind is refused, naming the capability it needs.
+#[test]
+fn a_user_start_ignores_user_and_names_the_bind_capability() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let broker = Broker::start(
+        "user",
+        "user nobody\nlistener 0 127.0.0.1\nallow_anonymous true\n",
+        1,
+    );
+    assert_eq!(
+        plain_connack(broker.sockets[0], &connect_packet(4, "as-user", true, None)),
+        Some((0, None))
+    );
+    drop(broker);
+    let unprivileged = std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+        .ok()
+        .and_then(|text| text.trim().parse::<u16>().ok())
+        .unwrap_or(1024);
+    if unprivileged <= 1023 {
+        return;
+    }
+    let dir = temp_dir("low-port");
+    let conf = dir.join("mosquitto.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "persistence false\nmqttiumd_events {}\nlistener 1023 127.0.0.1\nallow_anonymous true\n",
+            dir.join("events.jsonl").display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+        .args(["-c", conf.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("CAP_NET_BIND_SERVICE"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An empty ClientID: MQTT 5 is assigned `prefix` + 128 random bits
+/// (property 0x12), with Clean Start 1 or 0; MQTT 3.1.1 is served with
+/// Clean Session 1 and refused with return code 2 otherwise;
+/// `allow_zero_length_clientid false` refuses both (0x85, 2); a client
+/// whose Maximum Packet Size cannot hold the CONNACK is refused (0x95).
+#[test]
+fn an_empty_client_id_is_assigned_or_refused() {
+    let broker = Broker::start(
+        "empty-id",
+        "per_listener_settings true\nlistener 0 127.0.0.1\nallow_anonymous true\nauto_id_prefix pfx-\nlistener 0 127.0.0.1\nallow_anonymous true\nallow_zero_length_clientid false\n",
+        2,
+    );
+    let (open, strict) = (broker.sockets[0], broker.sockets[1]);
+    let mut seen = Vec::new();
+    for clean in [true, false] {
+        let (reason, assigned) = plain_connack(open, &connect_packet(5, "", clean, None)).unwrap();
+        assert_eq!(reason, 0);
+        let assigned = assigned.expect("Assigned Client Identifier");
+        let hex = assigned.strip_prefix("pfx-").expect("prefix");
+        let groups: Vec<usize> = hex.split('-').map(str::len).collect();
+        assert_eq!(groups, [8, 4, 4, 4, 12], "{assigned}");
+        assert!(
+            hex.bytes()
+                .all(|b| b == b'-' || b.is_ascii_digit() || b.is_ascii_uppercase())
+        );
+        seen.push(assigned);
+    }
+    assert_ne!(seen[0], seen[1]);
+    assert_eq!(
+        plain_connack(open, &connect_packet(4, "", true, None)),
+        Some((0, None))
+    );
+    assert_eq!(
+        plain_connack(open, &connect_packet(4, "", false, None)),
+        Some((2, None))
+    );
+    assert_eq!(
+        plain_connack(strict, &connect_packet(5, "", true, None)),
+        Some((0x85, None))
+    );
+    assert_eq!(
+        plain_connack(strict, &connect_packet(4, "", true, None)),
+        Some((2, None))
+    );
+    // The success CONNACK with 0x12 takes 69 bytes here; 40 cannot hold it.
+    assert_eq!(
+        plain_connack(open, &connect_packet(5, "", true, Some(40))),
+        Some((0x95, None))
+    );
+}

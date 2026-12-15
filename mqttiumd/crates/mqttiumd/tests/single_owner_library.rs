@@ -20,13 +20,21 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
         storage_mode: StorageMode::Volatile {
             snapshot_interval: None,
         },
-        listen: "127.0.0.1:0".parse().unwrap(),
+        listeners: vec![mqttiumd::config::ParsedListener {
+            port: 0,
+            bind: mqttiumd::config::BindTo::Address("127.0.0.1".parse().unwrap()),
+            transport: mqttiumd::config::ListenerTransport::Plain,
+            security: mqttiumd::config::SecurityScope {
+                allow_anonymous: Some(true),
+                ..mqttiumd::config::SecurityScope::default()
+            },
+        }],
+        user: None,
         events: Some(dir.join(format!("{name}.jsonl"))),
         sinks: Vec::new(),
         event_level: mqttiumd::events::Level::Ops,
         limits: Limits::DEFAULT,
         hooks: Hooks::default(),
-        tls: None,
         delivery_shards: 0,
         settings: mqttiumd::settings::Settings::default(),
         auth: Vec::new(),
@@ -54,7 +62,7 @@ fn library_entry_refuses_single_owner_with_tls_or_delivery_shards() {
     assert!(journal.contains("single_owner_unsupported"), "{journal}");
 
     let mut tls = config(&dir, "tls");
-    tls.tls = Some(TlsFiles {
+    tls.listeners[0].transport = mqttiumd::config::ListenerTransport::Pinned(TlsFiles {
         cert: dir.join("missing-cert"),
         key: dir.join("missing-key"),
         client_ca: dir.join("missing-ca"),

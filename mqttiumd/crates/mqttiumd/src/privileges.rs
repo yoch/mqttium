@@ -230,7 +230,11 @@ mod tests {
         let mut system = Fake::root();
         assert!(matches!(
             drop_privileges(&mut system, Some("broker")),
-            Ok(Dropped::To { uid: 990, gid: 991, .. })
+            Ok(Dropped::To {
+                uid: 990,
+                gid: 991,
+                ..
+            })
         ));
         assert_eq!(system.calls, ["groups=[]", "gid=991", "uid=990", "regain?"]);
     }
@@ -241,7 +245,13 @@ mod tests {
     fn a_missing_mosquitto_account_is_refused() {
         let mut system = Fake::root();
         system.accounts.retain(|(name, _)| *name != "mosquitto");
-        system.accounts.push(("nobody", Account { uid: 65534, gid: 65534 }));
+        system.accounts.push((
+            "nobody",
+            Account {
+                uid: 65534,
+                gid: 65534,
+            },
+        ));
         let refusal = drop_privileges(&mut system, None).unwrap_err();
         assert!(refusal.contains("`mosquitto` does not exist"), "{refusal}");
         assert!(system.calls.is_empty());
@@ -282,7 +292,10 @@ mod tests {
         );
         assert!(system.calls.is_empty());
         let mut system = Fake::root();
-        assert_eq!(drop_privileges(&mut system, Some("root")), Ok(Dropped::StayedRoot));
+        assert_eq!(
+            drop_privileges(&mut system, Some("root")),
+            Ok(Dropped::StayedRoot)
+        );
         assert!(system.calls.is_empty());
     }
 

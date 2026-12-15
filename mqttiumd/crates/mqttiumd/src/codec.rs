@@ -831,17 +831,8 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     // These response limits are trusted only after every field has been
     // validated. A malformed or truncated CONNECT supplies no such context.
     let peer_maximum = Some(props.max_packet.unwrap_or(u32::MAX));
-    if client_id.is_empty() {
-        #[cfg(feature = "mutants")]
-        let reason = crate::mutant::client_id_reason(version, true, 0x85);
-        #[cfg(not(feature = "mutants"))]
-        let reason = 0x85;
-        return Err(Error {
-            reason,
-            peer_maximum,
-            ..unsupported("ExplicitClientIdRequired")
-        });
-    }
+    // An empty ClientID is decided by the listener's setting, once the
+    // CONNECT is read (`check_client_id`).
     let clean_start = flags & 2 != 0;
     let expiry = if version == Version::V311 && !clean_start {
         Some(SessionExpiry::Never)
@@ -1413,11 +1404,102 @@ pub struct ConnectProfile {
     pub any_will_qos: bool,
 }
 
-/// What a success CONNACK announces. Today: Session Present, and the
-/// broker's fixed properties.
+/// What a success CONNACK announces: Session Present, the broker's fixed
+/// properties, and the identifier assigned to an empty ClientID.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ConnackInfo {
+pub struct ConnackInfo<'a> {
     pub session_present: bool,
+    /// The Assigned Client Identifier (MQTT 5 property 0x12,
+    /// MQTT-3.2.2-16): the ClientID given to a CONNECT that sent none.
+    pub assigned_client_id: Option<&'a [u8]>,
+}
+
+/// Whether a CONNECT with an empty ClientID is served: with `allowed`
+/// (`allow_zero_length_clientid`, true unless the listener says
+/// otherwise), an MQTT 5 client is assigned an identifier (MQTT-3.1.3-6,
+/// MQTT-3.1.3-7) and an MQTT 3.1.1 client needs Clean Session 1 (3.1.1
+/// MQTT-3.1.3-8). Otherwise it is refused with Client Identifier not valid
+/// (0x85; MQTT 3.1.1 return code 2, Identifier rejected).
+pub fn check_client_id(
+    version: Version,
+    clean_start: bool,
+    allowed: bool,
+    peer_maximum: u32,
+) -> Result<(), Error> {
+    if allowed && (version == Version::V5 || clean_start) {
+        return Ok(());
+    }
+    #[cfg(feature = "mutants")]
+    let reason = crate::mutant::client_id_reason(version, true, 0x85);
+    #[cfg(not(feature = "mutants"))]
+    let reason = 0x85;
+    Err(Error {
+        reason,
+        peer_maximum: Some(peer_maximum),
+        ..unsupported(if allowed {
+            "ZeroLengthClientIdWithoutCleanSession"
+        } else {
+            "ExplicitClientIdRequired"
+        })
+    })
+}
+
+/// The refusal of a CONNECT whose success CONNACK would exceed the
+/// client's Maximum Packet Size (MQTT-3.1.2-24): Packet too large.
+#[must_use]
+pub fn connack_too_large(peer_maximum: u32) -> Error {
+    Error {
+        reason: 0x95,
+        peer_maximum: Some(peer_maximum),
+        ..oversized("ConnackTooLarge")
+    }
+}
+
+/// The refusal of a CONNECT for which no identifier could be assigned:
+/// Server unavailable (MQTT 3.1.1 return code 3).
+#[must_use]
+pub fn client_id_unassigned(peer_maximum: u32) -> Error {
+    Error {
+        reason: 0x88,
+        peer_maximum: Some(peer_maximum),
+        ..unsupported("ClientIdNotAssigned")
+    }
+}
+
+/// The success CONNACK of `info`. Without an assigned identifier it is the
+/// frame of `encode_frame_bytes`; with one, MQTT 5 carries it after the
+/// broker's fixed properties (MQTT 3.1.1 has no property).
+pub fn encode_connack(version: Version, info: &ConnackInfo<'_>) -> Result<FrameBytes, Error> {
+    let frame = OutboundFrame::Connack {
+        session_present: info.session_present,
+    };
+    let Some(assigned) = info.assigned_client_id.filter(|_| version == Version::V5) else {
+        return encode_frame_bytes(version, frame);
+    };
+    let fixed = connack_properties(info);
+    let assigned_len = u16::try_from(assigned.len()).map_err(|_| oversized("ClientIdTooLarge"))?;
+    // The fixed properties without their length byte, then 0x12.
+    let properties = fixed.len() - 1 + 3 + assigned.len();
+    // `wire_size` counts one byte before the length: the flags and reason
+    // take that byte and one more.
+    let remaining = 1 + wire_size(properties);
+    let mut bytes = FrameBytes::try_with_capacity(wire_size(remaining))
+        .map_err(|_| oversized("ConnackTooLarge"))?;
+    bytes.push(0x20);
+    push_varint_frame(&mut bytes, remaining);
+    bytes.push(connack_flags(info.session_present));
+    bytes.push(connack_success_reason());
+    push_varint_frame(&mut bytes, properties);
+    bytes.extend_from_slice(&fixed[1..]);
+    bytes.push(0x12);
+    bytes.extend_from_slice(&assigned_len.to_be_bytes());
+    bytes.extend_from_slice(assigned);
+    Ok(bytes)
+}
+
+/// The wire size of the success CONNACK of `info`.
+pub fn connack_wire_size(version: Version, info: &ConnackInfo<'_>) -> Result<usize, Error> {
+    encode_connack(version, info).map(|bytes| bytes.as_slice().len())
 }
 
 /// The length of the MQTT 5 success CONNACK's properties, their own length
@@ -1428,7 +1510,7 @@ const CONNACK_PROPERTIES: usize = 20;
 /// Receive Maximum, Maximum Packet Size, Retain Available, Topic Alias
 /// Maximum 0, Wildcard Subscription Available, no Subscription Identifiers,
 /// no Shared Subscriptions.
-fn connack_properties(info: &ConnackInfo) -> [u8; CONNACK_PROPERTIES] {
+fn connack_properties(info: &ConnackInfo<'_>) -> [u8; CONNACK_PROPERTIES] {
     let _ = info;
     [
         19,
@@ -2072,7 +2154,10 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
         OutboundFrame::Connack { session_present } => {
             let mut bytes = vec![0x20, (2 + CONNACK_PROPERTIES) as u8];
             bytes.extend_from_slice(&[u8::from(session_present), 0]);
-            bytes.extend_from_slice(&connack_properties(&ConnackInfo { session_present }));
+            bytes.extend_from_slice(&connack_properties(&ConnackInfo {
+                session_present,
+                assigned_client_id: None,
+            }));
             Ok(bytes)
         }
         OutboundFrame::Pubrec { packet_id, reason } => ack(0x50, packet_id, reason),
@@ -2189,7 +2274,10 @@ pub fn encode_frame_bytes(
             }
             OutboundFrame::Pingresp => Ok(FrameBytes::from_slice(&[0xd0, 0])),
             OutboundFrame::Connack { session_present } => {
-                let properties = connack_properties(&ConnackInfo { session_present });
+                let properties = connack_properties(&ConnackInfo {
+                    session_present,
+                    assigned_client_id: None,
+                });
                 let mut bytes = [0; 4 + CONNACK_PROPERTIES];
                 bytes[..4].copy_from_slice(&[
                     0x20,
