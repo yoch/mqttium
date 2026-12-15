@@ -72,6 +72,7 @@ fn command_line_listeners(
                 config::ListenerTransport::Plain,
                 config::ListenerTransport::Pinned,
             ),
+            max_connections: None,
         }]);
     };
     if listen.is_none() && pinned.is_none() {

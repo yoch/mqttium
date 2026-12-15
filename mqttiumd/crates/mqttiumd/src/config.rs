@@ -2125,7 +2125,7 @@ fn directive_plugin(acc: &mut Accumulator, line: &Line<'_>) -> bool {
 
 /// The limits: the connection bound and what the experimental
 /// single-owner mode refuses.
-fn resolve_limits(acc: &mut Accumulator, tls: bool) -> Limits {
+fn resolve_limits(acc: &mut Accumulator, tls: bool, listeners: &[ParsedListener]) -> Limits {
     // The experimental single-owner mode serves plain TCP without delivery
     // shards; the rest is refused, not half supported.
     if acc.io_threads == Some(0) {
@@ -2149,13 +2149,12 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool) -> Limits {
     };
     // The broker's bound: the sum of the listeners' own, when every one
     // sets one; otherwise the profile's.
-    let per_listener: Option<usize> = acc
-        .listeners
+    let per_listener: Option<usize> = listeners
         .iter()
         .map(|listener| listener.max_connections)
         .sum();
     per_listener
-        .filter(|_| !acc.listeners.is_empty())
+        .filter(|_| !listeners.is_empty())
         .map(|n| Limits::new(n.min(Limits::MAX_CONNECTIONS)))
         .unwrap_or(default_limits)
 }
@@ -2278,7 +2277,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     let any_tls = listeners
         .iter()
         .any(|listener| !matches!(listener.transport, ListenerTransport::Plain));
-    let limits = resolve_limits(&mut acc, any_tls);
+    let limits = resolve_limits(&mut acc, any_tls, &listeners);
     let auth = resolve_auth(&mut acc, &listeners);
     resolve_warnings(&mut acc, &listeners);
     acc.settings.startup_warnings = acc.warnings.clone();
@@ -2760,7 +2759,11 @@ log_dest file ./events.jsonl
     fn the_report_warns_of_unverified_names_and_world_readable_files() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("warnings");
-        let (report, _) = check(&dir, "a.conf", "listener 1883 127.0.0.1\nallow_anonymous true\n");
+        let (report, _) = check(
+            &dir,
+            "a.conf",
+            "listener 1883 127.0.0.1\nallow_anonymous true\n",
+        );
         assert!(report.ok);
         assert!(
             report.warnings.iter().any(|w| w.contains("not verified")),
@@ -2774,7 +2777,10 @@ log_dest file ./events.jsonl
             let (report, _) = check(
                 &dir,
                 "p.conf",
-                &format!("listener 1883 127.0.0.1\npassword_file {}\n", passwd.display()),
+                &format!(
+                    "listener 1883 127.0.0.1\npassword_file {}\n",
+                    passwd.display()
+                ),
             );
             assert_eq!(
                 report.warnings.iter().any(|w| w.contains("world readable")),

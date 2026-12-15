@@ -227,6 +227,7 @@ fn prepare_listeners(
                 tls,
                 min_tls_version,
                 scope: listener.security.clone(),
+                max_connections: listener.max_connections,
             },
             bind: Bind {
                 listener: id,

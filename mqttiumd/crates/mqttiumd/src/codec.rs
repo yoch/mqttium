@@ -1596,7 +1596,11 @@ const ANNOUNCED: [u8; 4] = ANNOUNCED_PACKET_BYTES.to_be_bytes();
 pub fn announcing_maximum_packet(bytes: &[u8], max_packet: u32) -> Option<crate::net::FrameBytes> {
     // Header (4 bytes), then the properties' length and Receive Maximum
     // (4 bytes), then Maximum Packet Size: identifier and four bytes.
-    if bytes.len() != 4 + CONNACK_PROPERTIES || bytes[0] != 0x20 || bytes[3] != 0 || bytes[8] != 0x27 {
+    if bytes.len() != 4 + CONNACK_PROPERTIES
+        || bytes[0] != 0x20
+        || bytes[3] != 0
+        || bytes[8] != 0x27
+    {
         return None;
     }
     let mut copy = [0u8; 4 + CONNACK_PROPERTIES];
