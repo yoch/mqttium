@@ -4182,7 +4182,9 @@ mod tests {
         let mut will = connect(EXPIRY, b"will-client");
         will[7] = 4;
         kind(decode(0x10, &will, BOUNDS), ErrorKind::Malformed);
-        will.extend_from_slice(&[0, 0, 3, b'a', b'/', b'b', 0, 0]);
+        // A Will QoS 0 is accepted since Will QoS 0 and 2 are: the tail is
+        // unsupported by its Will Delay Interval.
+        will.extend_from_slice(&[5, 0x18, 0, 0, 0, 1, 0, 3, b'a', b'/', b'b', 0, 0]);
         kind(decode(0x10, &will, BOUNDS), ErrorKind::Unsupported);
     }
 
