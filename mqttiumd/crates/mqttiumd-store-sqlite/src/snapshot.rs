@@ -43,26 +43,18 @@ fn remove_if_exists(path: &Path) -> Result<(), OpenError> {
 fn create_temp_with_permissions(
     tmp: &Path,
     existing: Option<&Permissions>,
-    secured: bool,
 ) -> Result<(), OpenError> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
+    // A new image is private to the broker's user, as the database a new
+    // store creates; one that replaces a file keeps that file's mode.
     #[cfg(unix)]
-    {
-        let mode = existing
-            .map(Permissions::mode)
-            .unwrap_or(if secured { 0o600 } else { 0o666 });
-        opts.mode(mode);
-    }
+    opts.mode(existing.map_or(0o600, Permissions::mode));
     let file = opts.open(tmp).map_err(OpenError::WriterLock)?;
-    if let Some(perms) = existing {
-        file.set_permissions(perms.clone())
-            .map_err(OpenError::WriterLock)?;
-    } else if secured {
-        #[cfg(unix)]
-        file.set_permissions(Permissions::from_mode(0o600))
-            .map_err(OpenError::WriterLock)?;
-    }
+    let perms = existing
+        .cloned()
+        .unwrap_or_else(|| Permissions::from_mode(0o600));
+    file.set_permissions(perms).map_err(OpenError::WriterLock)?;
     Ok(())
 }
 
@@ -170,7 +162,7 @@ fn prepare_image_at(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(naming(path, OpenError::WriterLock(error))),
     };
-    create_temp_with_permissions(&tmp, existing_perms.as_ref(), policy.is_some())
+    create_temp_with_permissions(&tmp, existing_perms.as_ref())
         .map_err(|error| naming(&tmp, error))?;
     let write_result = write_snapshot_file(&tmp, state, policy, expected);
     if let Err(error) = write_result {

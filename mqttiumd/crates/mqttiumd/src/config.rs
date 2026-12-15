@@ -2416,6 +2416,42 @@ fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
     }
 }
 
+/// The warnings for the files of the store at `db` that any user may read:
+/// the database and every file beside it whose name extends the
+/// database's (its write-ahead, shared-memory and lock files, the log
+/// store's segments). The store creates its files 0600 and never changes
+/// an existing file's mode: one others can read is named here, as
+/// Mosquitto 2.1.4 names a world-readable `mosquitto.db`.
+#[must_use]
+pub fn store_files_readable_by_others(db: &Path) -> Vec<String> {
+    let Some(name) = db.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    let dir = db
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(name))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .map(|entry| db.with_file_name(entry.file_name()))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .filter_map(|file| readable_by_others(file))
+        .collect()
+}
+
 /// The warning for a credentials or access file any user may read, if it
 /// is one (Mosquitto 2.1.4 warns for world-readable files only and starts).
 fn readable_by_others(file: &Path) -> Option<String> {

@@ -518,13 +518,18 @@ fn from_arguments(
     };
     // The journal goes beside the store unless a file is named.
     let events = events.or_else(|| needs_db.then(|| db.with_extension("events.jsonl")));
-    // The start-up report: which store, and where.
+    // The start-up report: which store, and where; a file of it that
+    // others can read (in the report and the journal).
     if needs_db {
         eprintln!(
             "mqttiumd: store: {} at {}",
             storage_mode.mode_name(),
             db.display()
         );
+        for warning in config::store_files_readable_by_others(&db) {
+            eprintln!("mqttiumd: warning: {warning}");
+            settings.startup_warnings.0.push(warning);
+        }
     } else {
         eprintln!("mqttiumd: store: volatile, in memory: nothing is kept across a restart");
     }
