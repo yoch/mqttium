@@ -2474,6 +2474,7 @@ pub(super) fn runtime_on_boot<'a>(
         parked_page_due: None,
         owner_message_time: None,
         deferred_by_conn: FlatMap::new(),
+        business_reserve: limits.control_reserve(),
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,

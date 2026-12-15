@@ -1717,6 +1717,11 @@ struct Runtime<'a> {
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
     deferred_by_conn: FlatMap<ConnectionGeneration, usize>,
+    /// The places of the ordinary lane a business packet leaves free
+    /// (`business_waits`): the profile's control reserve, or every place
+    /// while a policy reload has not swapped, so that no business packet
+    /// is read between its flush and its request (`reload_progress`).
+    business_reserve: usize,
     /// The PUBLISH, SUBSCRIBE and UNSUBSCRIBE packets among
     /// `deferred_inputs`, counted where they are deferred and taken back
     /// (`route_admission_deferred`).
@@ -3009,6 +3014,7 @@ impl Runtime<'_> {
     #[cfg(test)]
     pub(super) fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;
+        self.business_reserve = limits.control_reserve();
         self.writer_pending = self.writer_pending_now();
     }
 
@@ -4991,7 +4997,7 @@ impl Runtime<'_> {
     /// taken, so the PUBREL or PUBACK it sends after them is never held
     /// behind one of them.
     fn business_waits(&self, generation: ConnectionGeneration) -> bool {
-        self.ordinary_room() < self.limits.control_reserve()
+        self.ordinary_room() < self.business_reserve
             || self.deferred_by_conn.get(&generation).copied().unwrap_or(0)
                 >= crate::receiving::MAXIMUM
     }

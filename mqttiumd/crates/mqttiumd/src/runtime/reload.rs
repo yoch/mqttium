@@ -396,12 +396,18 @@ impl Runtime<'_> {
             event.cursor,
         );
         if !swapped {
-            // Every admission drafted under the old policy is on the
-            // writer's ordinary lane before the request: they commit
-            // before its purge (the visibility point).
-            if !self.owner.outbox_is_empty() || !self.reload_send_page(None)? {
+            // Every admission drafted under the old policy (a business
+            // `Persist`, of the store's ordinary lane) is with the writer
+            // before the request: they commit before its purge (the
+            // visibility point). A frame a full output refuses is not an
+            // admission and is not waited for. Until the swap no business
+            // packet is read: a steady stream of them cannot keep drafted
+            // admissions in the box while the writer's lane is full.
+            if self.owner.outbox().business_persists() != 0 || !self.reload_send_page(None)? {
+                self.business_reserve = usize::MAX;
                 return Ok(());
             }
+            self.business_reserve = self.limits.control_reserve();
             let event = self.reload.event.as_deref_mut().expect("an event");
             event.swapped = true;
             let policy = event.policy.clone();
