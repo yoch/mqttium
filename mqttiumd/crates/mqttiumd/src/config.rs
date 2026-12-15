@@ -1836,7 +1836,44 @@ fn directive_native(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             ),
         },
-        _ => return false,
+        _ => return directive_bounded(acc, line),
+    }
+    true
+}
+
+/// A native setting with explicit bounds (`settings::NATIVE`): a value
+/// outside them refuses the configuration and names them.
+fn directive_bounded(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    let Some(native) = crate::settings::native(line.directive) else {
+        return false;
+    };
+    let crate::settings::Native {
+        directive,
+        min,
+        max,
+        unit,
+        bounds,
+        set,
+        ..
+    } = *native;
+    match line.rest.parse::<u64>() {
+        Ok(value) if (min..=max).contains(&value) => {
+            set(&mut acc.settings, value);
+            acc.record(
+                line.path,
+                line.line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("{bounds} = {value} {unit}"),
+            );
+        }
+        _ => acc.record(
+            line.path,
+            line.line_no,
+            directive,
+            DirectiveStatus::Blocking,
+            format!("{directive} expects {min}..={max} {unit}"),
+        ),
     }
     true
 }

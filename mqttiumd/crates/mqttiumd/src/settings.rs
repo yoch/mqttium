@@ -38,6 +38,12 @@ pub struct Settings {
     /// `check_retain_source`: a retained message is served only while its
     /// producer may still write it.
     pub check_retain_source: bool,
+    /// `mqttiumd_events_max_bytes`: the size of the event journal's file
+    /// before it rotates to `.previous`.
+    pub events_max_bytes: u64,
+    /// `mqttiumd_log_checkpoint_bytes`: the size of a `log` store's log
+    /// before a checkpoint compacts it.
+    pub log_checkpoint_bytes: u64,
 }
 
 /// The start-up report's warnings. Not a setting: two settings compare
@@ -66,8 +72,52 @@ impl Default for Settings {
             startup_warnings: StartupWarnings::default(),
             max_packet_size: None,
             check_retain_source: true,
+            events_max_bytes: crate::events::MAX_LOG as u64,
+            log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
         }
     }
+}
+
+/// A native setting (`mqttiumd_*`) that opens a value this version fixed
+/// before: its default is that value, and a value outside its bounds
+/// refuses the configuration.
+pub struct Native {
+    pub directive: &'static str,
+    pub min: u64,
+    pub max: u64,
+    pub unit: &'static str,
+    /// What the setting bounds, for the `check-config` row.
+    pub bounds: &'static str,
+    pub set: fn(&mut Settings, u64),
+    pub get: fn(&Settings) -> u64,
+}
+
+/// The native settings with explicit bounds.
+pub const NATIVE: &[Native] = &[
+    Native {
+        directive: "mqttiumd_events_max_bytes",
+        min: 1 << 20,
+        max: 1 << 30,
+        unit: "bytes",
+        bounds: "event journal file size before rotation to `.previous`",
+        set: |settings, value| settings.events_max_bytes = value,
+        get: |settings| settings.events_max_bytes,
+    },
+    Native {
+        directive: "mqttiumd_log_checkpoint_bytes",
+        min: 16 << 20,
+        max: 1 << 30,
+        unit: "bytes",
+        bounds: "log size before a checkpoint (`mqttiumd_storage_mode log`)",
+        set: |settings, value| settings.log_checkpoint_bytes = value,
+        get: |settings| settings.log_checkpoint_bytes,
+    },
+];
+
+/// The native setting named `directive`, if any.
+#[must_use]
+pub fn native(directive: &str) -> Option<&'static Native> {
+    NATIVE.iter().find(|native| native.directive == directive)
 }
 
 impl Settings {
@@ -141,6 +191,136 @@ impl Applied {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    /// A fresh directory for one test.
+    fn directory(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("mqttiumd-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The settings of a configuration file of `lines`, and its report.
+    fn configured(dir: &Path, lines: &str) -> (crate::config::ConfigReport, Option<Settings>) {
+        let conf = dir.join("mosquitto.conf");
+        std::fs::write(
+            &conf,
+            format!("listener 1884 127.0.0.1\nallow_anonymous true\n{lines}"),
+        )
+        .unwrap();
+        let (report, parsed) = crate::config::check_file(&conf).unwrap();
+        (report, parsed.map(|parsed| parsed.settings))
+    }
+
+    /// Every native setting defaults within its bounds, and a value outside
+    /// them refuses the configuration with a reason naming the setting and
+    /// the bounds.
+    #[test]
+    fn native_settings_refuse_a_value_outside_their_bounds() {
+        let dir = directory("native-bounds");
+        let defaults = Settings::default();
+        for native in NATIVE {
+            let default = (native.get)(&defaults);
+            assert!(
+                (native.min..=native.max).contains(&default),
+                "{} defaults outside its bounds",
+                native.directive
+            );
+            for value in [native.min, native.max] {
+                let (report, settings) =
+                    configured(&dir, &format!("{} {value}\n", native.directive));
+                assert!(report.ok, "{}: {:?}", native.directive, report.errors);
+                assert_eq!((native.get)(&settings.unwrap()), value);
+            }
+            let outside = [native.min.checked_sub(1), native.max.checked_add(1)];
+            for value in outside.into_iter().flatten() {
+                let (report, settings) =
+                    configured(&dir, &format!("{} {value}\n", native.directive));
+                assert!(
+                    !report.ok && settings.is_none(),
+                    "{} {value}",
+                    native.directive
+                );
+                let expected = format!(
+                    "{} expects {}..={} {}",
+                    native.directive, native.min, native.max, native.unit
+                );
+                assert!(
+                    report.reports.iter().any(|row| row.reason == expected),
+                    "{} {value}: {:?}",
+                    native.directive,
+                    report.reports
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `mqttiumd_log_checkpoint_bytes` is the threshold of the `log` store
+    /// the writer opens.
+    #[test]
+    fn log_checkpoint_bytes_is_the_threshold_of_the_log_store() {
+        let dir = directory("log-checkpoint-bytes");
+        let (_, settings) = configured(&dir, "mqttiumd_log_checkpoint_bytes 16777216\n");
+        let bytes = settings.unwrap().log_checkpoint_bytes;
+        assert_eq!(bytes, 16 << 20);
+        let events =
+            crate::events::Events::open_at(&dir.join("events.jsonl"), crate::events::Level::Audit)
+                .unwrap();
+        let (writer, start) = crate::writer::Writer::stepped(
+            dir.join("store.sqlite"),
+            events,
+            crate::writer::Hooks::default(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(crate::session_time::SystemClock::new().unwrap()),
+            None,
+            false,
+            crate::writer::StorageMode::Log,
+            0,
+        )
+        .unwrap();
+        let writer_loop = start
+            .with_log_checkpoint_bytes(bytes)
+            .boot()
+            .expect("the store opens");
+        writer.boot.try_recv().unwrap().unwrap();
+        assert_eq!(writer_loop.log_checkpoint_bytes_for_test(), Some(16 << 20));
+        drop(writer_loop);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `mqttiumd_events_max_bytes` rotates the journal's file at its value.
+    #[test]
+    fn events_max_bytes_rotates_the_journal_at_its_value() {
+        let dir = directory("events-max-bytes");
+        let (_, settings) = configured(&dir, "mqttiumd_events_max_bytes 1048576\n");
+        let max_bytes = usize::try_from(settings.unwrap().events_max_bytes).unwrap();
+        assert_eq!(max_bytes, 1 << 20);
+        let path = dir.join("events.jsonl");
+        let journal = crate::events::Journal {
+            file: Some(path.clone()),
+            max_bytes,
+            ..crate::events::Journal::default()
+        };
+        let events = crate::events::Events::start(&journal, crate::events::Level::Audit).unwrap();
+        let text = "x".repeat(1_000);
+        for _ in 0..1_500 {
+            events
+                .emit(
+                    "starting",
+                    serde_json::json!({ "details": { "text": text } }),
+                )
+                .unwrap();
+        }
+        let previous = dir.join("events.jsonl.previous");
+        assert!(previous.is_file(), "the journal rotated");
+        for file in [&path, &previous] {
+            assert!(std::fs::metadata(file).unwrap().len() <= 1 << 20);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `max_inflight_messages` is the window of MQTT 3.1.1 clients only; a
     /// v5 client's Receive Maximum is its own, bounded by the broker's.
