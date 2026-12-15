@@ -1749,15 +1749,10 @@
       "mutant_does": "A 3.1.1 CONNACK refusal is written but the connection stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
+        "source": "audit:L15-DRIFT5",
+        "note": "Awaiting an independent reading again: its mutant was no longer reached: the refusal of the witness's empty ClientId moved in Lot 17 from the decoding of the CONNECT to a check after it (Runtime::connect_refused), where the mutant had no site; the new site there (mutant::checked_refusal_kept_open) leaves a refused MQTT 3.1.1 connection open as the decoding path does. The claim was reviewed sound at 0b9bd364."
       },
       "excludes": "Excludes leaving the connection open after a CONNACK with return code 0x01 or 0x02.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "a917632a2909a322cadc078535ea1a06ad416741742e2f95183a14993c9f43ca",
-        "mutant": "5f2bf82a5c39a9a038a0eda9ce146766377ad6da9f026a51a487f676a84e27a2"
-      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -3269,15 +3264,10 @@
       "mutant_does": "The input of a refused MQTT 5 connection is still read",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
+        "source": "audit:L15-DRIFT5",
+        "note": "Awaiting an independent reading again: its mutant changed mechanically: the function it reads the refused level from (mutant::note_refused_connect) gained a caller, Runtime::connect_refused, the refusals checked after the decoding of the CONNECT; its own witness's refusal (a Will Delay Interval) is still decided while decoding and the deviation is unchanged. The claim was reviewed sound at 883d6a99."
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
-      "reviewed": {
-        "by": "independent review, l17-r1",
-        "at": "883d6a99",
-        "witness": "1d2c6b5fa3d4015dd2e5798f4e2d66f257694df24d7de166c4588870cb2c714c",
-        "mutant": "05151af1ddb94c7c2cf2125eef44a1b465f26b38ed1a4684ff9c104892d64527"
-      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -3303,15 +3293,10 @@
       "mutant_does": "A connection whose empty ClientID was refused by CONNACK 0x85 stays open",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
+        "source": "audit:L15-DRIFT5",
+        "note": "Awaiting an independent reading again: its mutant was no longer reached: the refusal of the empty ClientID moved in Lot 17 from the decoding of the CONNECT to a check after it (Runtime::connect_refused), where the mutant had no site; the new site there (mutant::checked_refusal_kept_open) leaves the connection open after the CONNACK 0x85 as the decoding path did. The claim was reviewed sound at 0b9bd364."
       },
       "excludes": "Excludes sending CONNACK 0x85 for the rejected empty ClientID and leaving the connection open.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "e78c5e7d3a1f00484b515be8a265284a2049745db41729614ec7cd9b8af25317",
-        "mutant": "a5866e563cd611b9fcc079025f5579904398847d3573dafe5d43417a033e759b"
-      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -3534,15 +3519,10 @@
       "mutant_does": "The input of a refused MQTT 3.1.1 connection is still read",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
+        "source": "audit:L15-DRIFT5",
+        "note": "Awaiting an independent reading again: its mutant was no longer reached: the witness's refusal (an empty ClientId, return code 2) moved in Lot 17 from the decoding of the CONNECT to a check after it (Runtime::connect_refused), which did not record the refused level the mutant reads; the new site there (mutant::note_refused_connect) records it as the decoding path does. The claim was reviewed sound at 0b9bd364."
       },
-      "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "a085e9151a2ab4c319baa82a694d11ad806363af6e07ffa0cfdf6a6467699ac0",
-        "mutant": "614504a613ca95f96a7c1843631e4a00793157dfadef9368fa5b8bb059bf59f2"
-      }
+      "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT."
     },
     {
       "version": "5.0",
