@@ -993,9 +993,10 @@ fn reconcile_removed_users_will_is_handled_once() {
             )),
             "the Will was handled again when it fired"
         );
+        let key = removed.get().to_string();
         let closes = journal_of(directory, "connection_closed")
             .into_iter()
-            .filter(|r| r["connection"] == removed.get().to_string())
+            .filter(|r| r["connection"].as_str() == Some(key.as_str()))
             .count();
         assert_eq!(closes, 1, "the removed user's connection was closed twice");
         let changes: Vec<String> = journal_of(directory, "session_changed")
@@ -1038,7 +1039,7 @@ fn reconcile_open_waiting_in_the_lifecycle_queue_of_a_removed_user() {
         }
         runtime.connect_admitted(again, connect).unwrap();
         let deadline = Instant::now() + PATIENCE;
-        while runtime.lifecycle.len() == 0 {
+        while runtime.lifecycle.is_empty() {
             assert!(
                 Instant::now() < deadline,
                 "the Open never reached the queue"
@@ -1066,12 +1067,11 @@ fn reconcile_open_waiting_in_the_lifecycle_queue_of_a_removed_user() {
         client
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
-        match try_read_frame(&mut client) {
-            Ok((first, body)) => assert!(
+        if let Ok((first, body)) = try_read_frame(&mut client) {
+            assert!(
                 first != 0x20 || body.get(1) != Some(&0),
                 "the removed user's Open was accepted"
-            ),
-            Err(_) => {}
+            );
         }
         assert!(
             runtime
