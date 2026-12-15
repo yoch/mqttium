@@ -163,6 +163,34 @@ fn max_packet_size_is_announced_and_applied_to_every_client() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `max_packet_size` is announced in every MQTT 5 success CONNACK: with
+/// the ClientID the client gave, and with the one assigned to a client
+/// that gave none (the CONNACK then also carries it, 0x12), as Mosquitto
+/// 2.1.4 announces it both times. The MQTT 3.1.1 CONNACK carries nothing.
+#[test]
+fn max_packet_size_is_announced_with_an_assigned_client_id() {
+    let dir = temp_dir("max-packet-assigned");
+    let broker = Broker::start(&dir, "max_packet_size 102400\n");
+    let (_given, connack) = connect(broker.addr, b"probe", 5);
+    assert_eq!(announced_maximum(&connack), Some(102_400), "given ClientID");
+    let (_assigned, connack) = connect(broker.addr, b"", 5);
+    assert!(
+        connack.windows(5).any(|w| w == b"auto-"),
+        "an identifier is assigned: {connack:02x?}"
+    );
+    assert_eq!(
+        announced_maximum(&connack),
+        Some(102_400),
+        "assigned ClientID"
+    );
+    for id in [&b"legacy"[..], b""] {
+        let (_legacy, connack) = connect(broker.addr, id, 4);
+        assert_eq!(connack, [0, 0], "MQTT 3.1.1 CONNACK");
+    }
+    drop(broker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `pid_file` holds the broker's process identifier while it runs and is
 /// removed when it stops; a path it cannot write refuses to start, naming
 /// the path.
