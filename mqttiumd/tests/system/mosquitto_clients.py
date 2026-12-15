@@ -206,8 +206,9 @@ def smoke(args: argparse.Namespace) -> int:
             broker = start_mqttiumd(processes, args.broker, conf, "127.0.0.1", port, directory / "broker.log")
         code, out, err = pub_until_received(
             processes,
-            ["-h", "127.0.0.1", "-p", str(port), "-t", "t", "-C", "1"],
-            ["-h", "127.0.0.1", "-p", str(port), "-t", "t", "-m", "x"],
+            # Explicit ClientIDs: today's broker refuses an empty one.
+            ["-h", "127.0.0.1", "-p", str(port), "-i", "l17-sub", "-t", "t", "-C", "1"],
+            ["-h", "127.0.0.1", "-p", str(port), "-i", "l17-pub", "-t", "t", "-m", "x"],
         )
         stopped = processes.stop(broker)
     print(f"mosquitto_sub exit {code}, output {out.strip()!r}; broker exit {stopped[0]}")
