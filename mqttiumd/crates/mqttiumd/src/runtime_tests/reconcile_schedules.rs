@@ -1084,3 +1084,142 @@ fn reconcile_open_waiting_in_the_lifecycle_queue_of_a_removed_user() {
         assert!(done[0].contains("\"closed_sessions\":1"), "{done:?}");
     });
 }
+
+/// A PUBLISH received before SIGHUP and still waiting behind earlier work
+/// (not yet stepped) when the event swaps the policy, from a user whose
+/// write right the reload removes: it is judged under the new rules —
+/// answered 0x87 (Not authorized) in order after the publication before
+/// it, and not routed — while the publication stepped before the swap is
+/// delivered.
+#[test]
+fn reconcile_deferred_publish_is_judged_under_the_new_rules() {
+    with_runtime(128, |runtime, _directory| {
+        let (_, mut sub) = subscribed(runtime, b"reader");
+        let (source, mut publisher) = connected(runtime, b"publisher");
+        // Stepped under the old policy: its admission is drafted.
+        runtime.packet(source, 0x32, publish_body(1)).unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.reload_begin_rules(rules(b"topic read t\n"), BTreeSet::from([None]));
+        // Received, waiting behind the first.
+        runtime.packet(source, 0x32, publish_body(2)).unwrap();
+        assert!(!runtime.inputs.is_empty());
+        turns_until(runtime, Instant::now, |r| {
+            r.reload.event.is_none() && r.inputs.is_empty() && r.inflight.is_empty()
+        });
+        let (first, body) = served_frame(runtime, &mut publisher);
+        assert_eq!((first, &body[..2]), (0x40, &[0, 1][..]));
+        assert!(body.get(2).is_none_or(|&code| code == 0), "{body:?}");
+        let (first, body) = served_frame(runtime, &mut publisher);
+        assert_eq!(
+            (first, &body[..2], body.get(2)),
+            (0x40, &[0, 2][..], Some(&0x87)),
+            "the waiting PUBLISH was not judged under the new rules"
+        );
+        let (first, body) = served_frame(runtime, &mut sub);
+        assert_eq!(first & 0xf0, 0x30);
+        assert_eq!(&body[body.len() - 1..], b"v");
+        sub.write_all(&[0x40, 2, body[3], body[4]]).unwrap();
+        assert!(
+            silent_for(runtime, &mut sub, Duration::from_millis(300)),
+            "the refused PUBLISH was routed"
+        );
+    });
+}
+
+/// A client that stops reading, with frames queued for it, when SIGHUP
+/// arrives: the event's swap waits for the owner's outbox to be empty.
+/// The client negotiated no Keep Alive, so no deadline ever closes it.
+/// The event must still end, and a CONNECT it holds must go on: what
+/// waits for that client's output is the client's own deliveries, not the
+/// owner's outbox.
+#[test]
+fn reconcile_completes_while_a_client_does_not_read() {
+    reconcile_with_a_client_that_does_not_read(0);
+}
+
+/// The same client also writes while it does not read: each PINGREQ owes
+/// it a PINGRESP its full output refuses, and those frames stay in the
+/// owner's outbox. The event must still end.
+#[test]
+#[ignore = "defect: the swap waits for the whole owner outbox, which frames refused by one client's full output keep non-empty for ever (runtime/reload.rs reload_progress)"]
+fn reconcile_completes_while_a_client_that_does_not_read_keeps_writing() {
+    reconcile_with_a_client_that_does_not_read(64);
+}
+
+/// `reconcile_completes_while_a_client_does_not_read`, the client sending
+/// `pings` PINGREQs once it stopped reading.
+fn reconcile_with_a_client_that_does_not_read(pings: usize) {
+    with_runtime(4096, |runtime, directory| {
+        let (slow, mut reader) = peer(runtime);
+        let mut connect = connect_packet(b"slow-reader");
+        connect.keep_alive = 0;
+        runtime.connect(slow, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut reader).0, 0x20);
+        runtime
+            .packet(slow, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut reader).0, 0x90);
+        let (source, mut publisher) = connected(runtime, b"publisher");
+        until(runtime, |r| {
+            r.inflight.is_empty() && r.inputs.is_empty() && r.frames.is_empty()
+        });
+        // The client stops reading: nothing drains its output from now on.
+        let (lane, _held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
+        let _original = std::mem::replace(
+            &mut runtime.peers.get_mut(&slow).unwrap().io.outgoing,
+            lane.into(),
+        );
+        for index in 0..300u16 {
+            let [high, low] = index.to_be_bytes();
+            runtime
+                .packet(source, 0x30, vec![0, 1, b't', 0, high, low])
+                .unwrap();
+            runtime.drain_inputs().unwrap();
+        }
+        for id in 1..=20u16 {
+            runtime.packet(source, 0x32, publish_body(id)).unwrap();
+            until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+            assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        }
+        // When it still writes, each PINGREQ owes it a PINGRESP it never
+        // reads.
+        for _ in 0..pings {
+            let _ = runtime.packet(slow, 0xc0, vec![]);
+            pump(runtime);
+        }
+        for _ in 0..40 {
+            pump(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let outbox_empty = runtime.owner.outbox_is_empty();
+        assert!(
+            runtime
+                .peers
+                .get(&slow)
+                .is_some_and(|p| p.closing().is_none()),
+            "the slow client was closed before the reload"
+        );
+        // SIGHUP; a CONNECT of the narrowed principal is held by it.
+        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        let (held, mut client) = peer(runtime);
+        runtime.connect(held, connect_packet(b"held")).unwrap();
+        assert!(runtime.reload_holds(held));
+        let began = Instant::now();
+        while runtime.reload.event.is_some() && began.elapsed() < Duration::from_secs(5) {
+            runtime.turn_at(Instant::now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            runtime.reload.event.is_none(),
+            "pings {pings}: the event stalled behind a client that does not read (outbox empty before: {outbox_empty}, now: {}, slow client closing: {:?}, after {:?})",
+            runtime.owner.outbox_is_empty(),
+            runtime.peers.get(&slow).map(|p| p.closing()),
+            began.elapsed()
+        );
+        turns_until(runtime, Instant::now, |r| r.session_requests.is_empty());
+        let (first, body) = read_frame(&mut client);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "the held CONNECT");
+        assert!(records(directory, "policy_reload_completed").len() == 1);
+    });
+}
