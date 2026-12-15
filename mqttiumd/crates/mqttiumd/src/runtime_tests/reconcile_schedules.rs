@@ -1258,7 +1258,6 @@ fn passwd_line(user: &str, password: &str, iterations: u32) -> String {
 /// CONNECT is decided under the table in force when its verdict is read:
 /// the old password no longer admits the user.
 #[test]
-#[ignore = "defect: a verdict checked again once is accepted under a table a later reload replaced (auth/gate.rs settle)"]
 fn reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_ones_check() {
     with_runtime(128, |runtime, directory| {
         // A costly line: the check runs long enough to span two reloads.
@@ -1308,5 +1307,60 @@ fn reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_
             (0x20, Some(&0x87)),
             "the old password admitted the user after the reload that changed it"
         );
+    });
+}
+
+/// Three reloads in a row during one CONNECT's password check, the last
+/// changing the user's password: each verdict computed against a replaced
+/// table is checked again, as many times as reloads require, and the
+/// CONNECT is decided under the table in force when its last verdict
+/// returns: the old password no longer admits the user.
+#[test]
+fn reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table() {
+    with_runtime(128, |runtime, directory| {
+        let old = passwd_line("alice", "old-pw", 200_000);
+        configure(runtime, &write_config_of(directory, &[&old], None));
+        let (connection, mut client) = peer(runtime);
+        let connect = codec::Connect {
+            credentials: codec::Credentials {
+                user_name: Some("alice".into()),
+                password: Some(zeroize::Zeroizing::new(b"old-pw".to_vec())),
+                flagged: true,
+            },
+            ..connect_packet(b"a")
+        };
+        runtime.wait_for_credentials(connection, connect).unwrap();
+        for reload in 1..=3u64 {
+            // Each reload arrives while a check is under way; the third
+            // changes alice's password.
+            if reload == 3 {
+                let new = passwd_line("alice", "new-pw", 200_000);
+                write_config_of(directory, &[&new], None);
+            }
+            runtime.reload.request.raise();
+            runtime.reload_if_asked().unwrap();
+            assert!(runtime.reload.event.is_some(), "reload {reload}");
+            // The verdict of the check this reload outdated comes back.
+            turns_until(runtime, Instant::now, |r| r.auth.pool_counts().0 == reload);
+            // ... and is read.
+            for _ in 0..20 {
+                runtime.turn_at(Instant::now()).unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
+            assert!(
+                runtime.auth.is_waiting(connection),
+                "reload {reload}: a verdict of a replaced table decided the CONNECT"
+            );
+        }
+        turns_until(runtime, Instant::now, |r| !r.auth.is_waiting(connection));
+        turns_until(runtime, Instant::now, |r| r.session_requests.is_empty());
+        let (first, body) = read_frame(&mut client);
+        assert_eq!(
+            (first, body.get(1)),
+            (0x20, Some(&0x87)),
+            "the old password admitted the user after the third reload changed it"
+        );
+        assert_eq!(runtime.auth.pool_counts().0, 4, "one check per table");
     });
 }
