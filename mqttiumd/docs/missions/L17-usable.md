@@ -12,9 +12,12 @@ report of the lot.
 
 The lot's contract additions are declared at once by record
 [0079](../decisions/0079-lot17-contract-additions.md); the slices below give
-them their semantics. Acceptance runs Mosquitto's clients against three
-configurations (`tests/system/l17/`) with `tests/system/l17_acceptance.sh`,
-which lists every check whose slice is not integrated yet as skipped.
+them their semantics. Acceptance runs Mosquitto's clients against the
+configurations of `tests/system/l17/` (`home.conf`, `edge.conf`, `dev.conf`,
+`minimal.conf` and the Debian package's layout `pkg/`) with
+`tests/system/l17_acceptance.sh`; `L17_BROKER=both` runs the same checks
+against Mosquitto 2.1.4 and prints them side by side, each expected
+difference named with its requirement.
 
 ## Seams (slice S0)
 
