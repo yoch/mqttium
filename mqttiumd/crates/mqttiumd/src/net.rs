@@ -4491,6 +4491,20 @@ impl Connection {
         }
     }
 
+    /// Whether the peer's socket holds bytes the transport has not read
+    /// (one non-blocking peek); if so the transport is asked to run. Keep
+    /// Alive is judged only after these are read: a broker that stalled
+    /// hears what arrived in time before it judges the peer silent. Packets
+    /// already framed count from the instant they were read (`last_heard`),
+    /// taken by the core or not.
+    pub fn holds_unread_bytes(&self) -> bool {
+        let unread = matches!(self.core.stream.peek(&mut [0u8; 1]), Ok(count) if count > 0);
+        if unread {
+            self.core.link.notify();
+        }
+        unread
+    }
+
     /// Ends the connection. A plain task is stopped here: its socket is
     /// shut on this thread. A TLS task owns the state that seals the
     /// close_notify alert (RFC 8446 §6.1), so it is only cancelled here: it
