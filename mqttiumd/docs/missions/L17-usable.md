@@ -156,4 +156,33 @@ return code 4).
 
 ### D
 
+Listeners, TLS without client certificate, the privilege drop, the empty
+ClientID. What Mosquitto 2.1.4 does was run on a loopback port above 20000
+before the code; each difference below has the requirement that keeps it.
+
+- Listeners: one per `listener` line, plus the default listener of `port`
+  or `bind_address`; none is the local-only mode (1883 on 127.0.0.1 and
+  ::1, anonymous allowed unless written). A bare listener binds two
+  sockets, IPv4 and IPv6-only; a host name binds every address it
+  resolves to at start-up. One acceptor and one lane per socket; the bound
+  of 64 TLS handshakes is per listener. The start-up report prints one
+  `mqttiumd listener ADDRESS: MODE` line per socket after the readiness
+  line.
+- `per_listener_settings` must precede the scoped settings
+  (`SecurityScope`); C, B and E read their fields from it.
+- TLS without client certificate: 1.3, and 1.2 unless `tls_version
+  tlsv1.3`. Differences: no TLS 1.2 resumption and AEAD suites only (higher
+  standard); a listener that requires client certificates accepts TLS 1.3
+  only and stays alone (records 0035, 0036).
+- Privilege drop before anything is opened: groups, group, user, then a
+  check that root cannot be regained. Difference: a missing `mosquitto`
+  account is refused, where Mosquitto falls back to `nobody` (higher
+  standard). Not read: `PUID`/`PGID` (Mosquitto 2.1), a gap. The root path
+  is tested through an injected interface only.
+- Empty ClientID: assigned `auto_id_prefix` + 128 random bits, never an
+  identifier held by a session or a pending CONNECT. Difference:
+  `allow_zero_length_clientid false` answers 0x85 where Mosquitto answers
+  0x80 (conformity: the specification's reason code for a rejected
+  identifier). The command line without a file keeps refusing it.
+
 ### E
