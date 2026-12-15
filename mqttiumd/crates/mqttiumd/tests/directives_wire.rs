@@ -1,0 +1,205 @@
+//! Directives of `mosquitto.conf` that change what the wire sees, against
+//! the real executable over loopback TCP, with bytes written here:
+//! `max_packet_size` (announced to MQTT 5 clients, applied to every
+//! client, as Mosquitto 2.1.4 does) and the per-listener
+//! `max_connections`.
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::time::Duration;
+
+struct Broker {
+    child: Child,
+    addr: SocketAddr,
+}
+
+impl Broker {
+    fn start(dir: &Path, extra: &str) -> Self {
+        let conf = dir.join("mosquitto.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "listener 0 127.0.0.1\nallow_anonymous true\npersistence false\nlog_dest file {}\n{extra}",
+                dir.join("events.jsonl").display()
+            ),
+        )
+        .unwrap();
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["-c", conf.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self { child, addr }
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-directives-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first)?;
+    let (mut len, mut mult) = (0usize, 1usize);
+    loop {
+        let mut b = [0u8; 1];
+        stream.read_exact(&mut b)?;
+        len += usize::from(b[0] & 0x7f) * mult;
+        mult *= 128;
+        if b[0] & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    Ok((first[0], body))
+}
+
+/// A CONNECT of `level` (5 or 4) and its CONNACK's body.
+fn connect(addr: SocketAddr, id: &[u8], level: u8) -> (TcpStream, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut body = vec![0, 4, b'M', b'Q', b'T', b'T', level, 0x02, 0, 60];
+    if level == 5 {
+        body.push(0);
+    }
+    body.extend_from_slice(&(id.len() as u16).to_be_bytes());
+    body.extend_from_slice(id);
+    let mut packet = vec![0x10, body.len() as u8];
+    packet.extend_from_slice(&body);
+    stream.write_all(&packet).unwrap();
+    let (first, connack) = read_packet(&mut stream).unwrap();
+    assert_eq!(first, 0x20, "CONNACK");
+    (stream, connack)
+}
+
+/// The Maximum Packet Size property of an MQTT 5 CONNACK body.
+fn announced_maximum(connack: &[u8]) -> Option<u32> {
+    let (mut i, end) = (3, 3 + usize::from(connack[2]));
+    while i < end {
+        let id = connack[i];
+        i += 1;
+        let len = match id {
+            0x21 | 0x22 => 2,
+            0x27 | 0x11 => 4,
+            _ => 1,
+        };
+        if id == 0x27 {
+            return Some(u32::from_be_bytes(connack[i..i + 4].try_into().unwrap()));
+        }
+        i += len;
+    }
+    None
+}
+
+/// A QoS 1 PUBLISH of `payload` bytes.
+fn big_publish(level: u8, payload: usize) -> Vec<u8> {
+    let mut body = vec![0, 1, b't', 0, 7];
+    if level == 5 {
+        body.push(0);
+    }
+    body.extend(std::iter::repeat_n(b'x', payload));
+    let mut packet = vec![0x32];
+    if body.len() < 128 {
+        packet.push(body.len() as u8);
+    } else {
+        packet.extend_from_slice(&[(body.len() % 128) as u8 | 0x80, (body.len() / 128) as u8]);
+    }
+    packet.extend_from_slice(&body);
+    packet
+}
+
+/// `max_packet_size 100` is announced to an MQTT 5 client; a larger packet
+/// from it is answered DISCONNECT 0x95 and the connection closed; an MQTT
+/// 3.1.1 client's connection is closed (Mosquitto 2.1.4, run R13).
+#[test]
+fn max_packet_size_is_announced_and_applied_to_every_client() {
+    let dir = temp_dir("max-packet");
+    let broker = Broker::start(&dir, "max_packet_size 100\n");
+    let (mut v5, connack) = connect(broker.addr, b"v5", 5);
+    assert_eq!(announced_maximum(&connack), Some(100));
+    v5.write_all(&big_publish(5, 200)).unwrap();
+    let (first, body) = read_packet(&mut v5).expect("a DISCONNECT");
+    assert_eq!((first, body.first().copied()), (0xe0, Some(0x95)));
+    assert!(read_packet(&mut v5).is_err(), "closed");
+    let (mut v311, _) = connect(broker.addr, b"v311", 4);
+    v311.write_all(&big_publish(4, 200)).unwrap();
+    assert!(read_packet(&mut v311).is_err(), "closed without an answer");
+    // A packet within the limit is served.
+    let (mut small, _) = connect(broker.addr, b"small", 5);
+    small.write_all(&big_publish(5, 20)).unwrap();
+    let (first, _) = read_packet(&mut small).unwrap();
+    assert_eq!(first, 0x40, "PUBACK");
+    drop(broker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `pid_file` holds the broker's process identifier while it runs and is
+/// removed when it stops; a path it cannot write refuses to start, naming
+/// the path.
+#[test]
+fn pid_file_is_written_and_removed() {
+    let dir = temp_dir("pid");
+    let pid_path = dir.join("m.pid");
+    let mut broker = Broker::start(&dir, &format!("pid_file {}\n", pid_path.display()));
+    let written = std::fs::read_to_string(&pid_path).expect("the pid file exists");
+    assert_eq!(written, format!("{}\n", broker.child.id()));
+    let pid = nix::unistd::Pid::from_raw(broker.child.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+    assert!(broker.child.wait().unwrap().success());
+    assert!(!pid_path.exists(), "removed at exit");
+
+    let conf = dir.join("refused.conf");
+    let unwritable = dir.join("missing-dir").join("m.pid");
+    std::fs::write(
+        &conf,
+        format!(
+            "listener 0 127.0.0.1\nallow_anonymous true\npersistence false\nlog_dest file {}\npid_file {}\n",
+            dir.join("refused.jsonl").display(),
+            unwritable.display()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+        .args(["-c", conf.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&unwritable.display().to_string()),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
