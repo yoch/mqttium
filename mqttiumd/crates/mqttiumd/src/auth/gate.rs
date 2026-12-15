@@ -155,6 +155,10 @@ pub struct Waiting {
 /// `BUSY` at once.
 pub struct Busy(pub Box<Connect>);
 
+/// Every hashing worker has gone: the broker cannot check a password.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkersGone;
+
 /// What a verdict decides, once read on the coordinator.
 pub enum Settled {
     /// The connection's CONNECT and its decision.
@@ -323,13 +327,13 @@ impl AuthState {
     ///
     /// # Errors
     /// Every worker has gone.
-    pub fn settle(&mut self) -> Result<Vec<Settled>, ()> {
+    pub fn settle(&mut self) -> Result<Vec<Settled>, WorkersGone> {
         let mut settled = Vec::new();
         let Some((_, lane)) = &self.pool else {
             return Ok(settled);
         };
         let mut verdicts: Vec<Verdict> = Vec::new();
-        while let Some(verdict) = lane.try_next().map_err(|_| ())? {
+        while let Some(verdict) = lane.try_next().map_err(|_| WorkersGone)? {
             verdicts.push(verdict);
         }
         for verdict in verdicts {

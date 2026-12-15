@@ -262,7 +262,14 @@ fn credential_matrix_as_mosquitto() {
     }
     use Want::{LegacyClosed, No, Ok};
     // (label, user, password, without anonymous, with anonymous)
-    let cases: [(&str, Option<&str>, Option<&[u8]>, Want, Want); 9] = [
+    type Case = (
+        &'static str,
+        Option<&'static str>,
+        Option<&'static [u8]>,
+        Want,
+        Want,
+    );
+    let cases: [Case; 9] = [
         ("none", None, None, No, Ok),
         ("empty user", Some(""), None, No, Ok),
         (

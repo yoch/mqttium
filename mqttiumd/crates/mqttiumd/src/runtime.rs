@@ -10395,7 +10395,7 @@ impl Runtime<'_> {
         let settled = self
             .auth
             .settle()
-            .map_err(|()| Failure::plain("auth_workers_gone"))?;
+            .map_err(|_| Failure::plain("auth_workers_gone"))?;
         for verdict in settled {
             self.progress = self.progress.wrapping_add(1);
             match verdict {
