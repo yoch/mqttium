@@ -3162,6 +3162,60 @@ log_dest file ./events.jsonl
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `use_identity_as_username` and `use_subject_as_username` as
+    /// Mosquitto 2.1.4 reads them: `false`, its default, changes nothing
+    /// where it means what the listener does; `true` has no effect on a
+    /// listener without TLS. On a TLS listener without client certificates
+    /// `true` would identify clients by a certificate this broker does not
+    /// ask for, and on the pinned-certificate listener `false` would
+    /// identify them by their User Name: both refuse, saying why.
+    #[test]
+    fn certificate_identity_settings_are_read_as_mosquitto_reads_them() {
+        let pinned = "listener 8883\ncertfile s.pem\nkeyfile k.pem\ncafile ca.pem\nrequire_certificate true\nmqttiumd_identities ids.json\n";
+        let server_only = "listener 8883\ncertfile s.pem\nkeyfile k.pem\n";
+        let plain = "listener 1883\nallow_anonymous true\n";
+        for option in ["use_identity_as_username", "use_subject_as_username"] {
+            for (name, body) in [
+                ("plain-false", format!("{plain}{option} false\n")),
+                ("plain-true", format!("{plain}{option} true\n")),
+                ("tls-false", format!("{server_only}{option} false\n")),
+                ("pinned-true", format!("{pinned}{option} true\n")),
+                (
+                    "pinned-false-true",
+                    format!("{pinned}{option} false\nuse_identity_as_username true\n"),
+                ),
+            ] {
+                let parsed = accepted(&format!("{option}-{name}"), &body);
+                let pinned_listener =
+                    matches!(parsed.listeners[0].transport, ListenerTransport::Pinned(_));
+                assert_eq!(pinned_listener, name.starts_with("pinned"), "{option}-{name}");
+            }
+            let report = refused(
+                &format!("{option}-tls-true"),
+                &format!("{server_only}{option} true\n"),
+            );
+            assert!(
+                report.errors.iter().any(|e| e.contains(option)
+                    && e.contains("client certificate")
+                    && e.contains("require_certificate true")),
+                "{option}: {:?}",
+                report.errors
+            );
+            let report = refused(
+                &format!("{option}-pinned-false"),
+                &format!("{pinned}{option} false\n"),
+            );
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.contains(option) && e.contains("User Name")),
+                "{option}: {:?}",
+                report.errors
+            );
+        }
+    }
+
     /// Access files that differ across listeners: `check-config` reports
     /// the refusal the start gives, with the same message.
     #[test]
