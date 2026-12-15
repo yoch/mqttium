@@ -909,3 +909,178 @@ fn reconcile_will_page_in_flight_at_sighup() {
         will_page_in_flight_at_sighup(case);
     }
 }
+
+/// A password-file line as `mosquitto_passwd` 2.1.4 writes it: the
+/// made-up user `bob`, password `b0b:pw$x`.
+const BOB: &str = "bob:$7$20000$unXuLqYg36Y6YA+bMxYmhIqbosLQzzeCc4fzlRJ8Exy3SwdGBjyliyIq2BoVgPoziA4UuFMJxLsJkhs5bHVuqQ==$ErlbzefzE95aIEAafAmp97BN9/q8r/rd8op3jeJQFndi9NiltJKe+1V9jxlyP9JQxrOiWzG4XQhgCmDBIvlDYg==";
+
+/// The journal's records of `kind`, read as JSON.
+fn journal_of(directory: &Path, kind: &str) -> Vec<serde_json::Value> {
+    records(directory, kind)
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// A connection whose CONNECT, with credentials, is checked by the pool
+/// and answered; its CONNACK read.
+fn verified(
+    runtime: &mut Runtime<'_>,
+    connect: codec::Connect,
+) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut client) = peer(runtime);
+    runtime.wait_for_credentials(generation, connect).unwrap();
+    turns_until(runtime, Instant::now, |r| {
+        r.session_requests.is_empty() && r.peers.get(&generation).is_some_and(|p| p.connected)
+    });
+    let (first, body) = read_frame(&mut client);
+    assert_eq!((first, body.get(1)), (0x20, Some(&0)), "CONNACK");
+    (generation, client)
+}
+
+/// A user closed by SIGHUP because the new password file removes it: its
+/// Will is not published, and it is not handled a second time by the
+/// check of a Will when it fires: one close, one detach and one end of its
+/// session, no Will publication committed.
+#[test]
+fn reconcile_removed_users_will_is_handled_once() {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        let bob = codec::Connect {
+            credentials: codec::Credentials {
+                user_name: Some("bob".into()),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                flagged: true,
+            },
+            ..connect_packet(b"watcher")
+        };
+        let (watch, mut watcher) = verified(runtime, bob);
+        let mut filter = vec![0, 1, 0, 0, 9];
+        filter.extend_from_slice(b"atelier/#");
+        filter.push(1);
+        runtime.packet(watch, 0x82, filter).unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.inflight.is_empty() && r.inputs.is_empty()
+        });
+        assert_eq!(read_frame(&mut watcher).0, 0x90);
+        let with_will = codec::Connect {
+            will: super::will_connect(b"a", SessionExpiry::Never).will,
+            ..alice(b"a", codec::Version::V5)
+        };
+        let (removed, mut client) = verified(runtime, with_will);
+        let session = runtime.sessions[b"a".as_slice()].id.get().to_string();
+        write_config_of(directory, &[BOB], None);
+        runtime.reload.request.raise();
+        turns_until(runtime, Instant::now, |r| {
+            r.reload.event.is_none() && !r.peers.contains_key(&removed)
+        });
+        let mut byte = [0u8; 1];
+        assert!(
+            matches!(client.read(&mut byte), Ok(0) | Err(_)),
+            "the removed user is still connected"
+        );
+        assert!(
+            silent_for(runtime, &mut watcher, Duration::from_millis(500)),
+            "the removed user's Will was published"
+        );
+        let store =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert!(store.wills.is_empty(), "the Will was kept");
+        assert!(
+            store.operations.values().all(|row| !matches!(
+                row.decision,
+                mqttiumd_store_api::Decision::Committed(CommitFacts::WillPublished { .. })
+            )),
+            "the Will was handled again when it fired"
+        );
+        let closes = journal_of(directory, "connection_closed")
+            .into_iter()
+            .filter(|r| r["connection"] == removed.get().to_string())
+            .count();
+        assert_eq!(closes, 1, "the removed user's connection was closed twice");
+        let changes: Vec<String> = journal_of(directory, "session_changed")
+            .into_iter()
+            .filter(|r| r["details"]["session"] == session)
+            .map(|r| r["details"]["action"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(changes, ["Opened", "Detached", "Closed"], "{changes:?}");
+        let done = records(directory, "policy_reload_completed");
+        assert!(done[0].contains("\"closed_sessions\":1"), "{done:?}");
+        assert!(
+            runtime.peers[&watch].connected,
+            "an unaffected user was closed"
+        );
+    });
+}
+
+/// An Open waiting in the lifecycle queue for the session of a user the
+/// reload then removes: it is refused (the connection is closed without a
+/// session), the session ends by revocation, and no operation is left
+/// waiting in the queue or in the core.
+#[test]
+fn reconcile_open_waiting_in_the_lifecycle_queue_of_a_removed_user() {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        let (first, _) = verified(runtime, alice(b"a", codec::Version::V5));
+        runtime.close(first, "test_offline").unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.owner.session_owners().all(|(_, _, bound)| !bound)
+        });
+        // Alice's CONNECT again, its hooks passed: its Open is queued once
+        // the store answers, and waits there.
+        let (again, mut client) = peer(runtime);
+        let connect = alice(b"a", codec::Version::V5);
+        {
+            let peer = runtime.peers.get_mut(&again).unwrap();
+            peer.version = Some(codec::Version::V5);
+            peer.auth =
+                crate::security::PeerAuth::User(SharedBytes::copy_from(b"alice", 64).unwrap());
+        }
+        runtime.connect_admitted(again, connect).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.lifecycle.len() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the Open never reached the queue"
+            );
+            runtime.writer_results().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(runtime.owner.lifecycle_count(), 0, "the Open was planned");
+        // SIGHUP: alice is removed.
+        write_config_of(directory, &[BOB], None);
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.reload.event.is_none()
+                && r.lifecycle.is_empty()
+                && r.owner.lifecycle_count() == 0
+                && r.session_requests.is_empty()
+                && !r.peers.contains_key(&again)
+        });
+        runtime.lifecycle.check_consistent();
+        assert!(
+            runtime.will_connects.is_empty(),
+            "an open waits on a Will read"
+        );
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        match try_read_frame(&mut client) {
+            Ok((first, body)) => assert!(
+                first != 0x20 || body.get(1) != Some(&0),
+                "the removed user's Open was accepted"
+            ),
+            Err(_) => {}
+        }
+        assert!(
+            runtime
+                .owner
+                .session_owners()
+                .all(|(_, owner, _)| owner.is_none_or(|o| o.as_slice() != b"alice")),
+            "the removed user's session survived"
+        );
+        let done = records(directory, "policy_reload_completed");
+        assert!(done[0].contains("\"closed_sessions\":1"), "{done:?}");
+    });
+}
