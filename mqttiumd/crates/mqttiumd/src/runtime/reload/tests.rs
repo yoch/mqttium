@@ -152,6 +152,29 @@ fn parsed(dir: &std::path::Path, text: &str) -> ParsedConfig {
     parsed.unwrap()
 }
 
+/// `user` and a listener's own `max_connections` are not applied by a
+/// reload: a change of either is named, never left silently.
+#[test]
+fn a_changed_user_or_listener_bound_is_named() {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-reload-silent-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let two = "listener 1884 127.0.0.1\nallow_anonymous true\nlistener 1885 127.0.0.1\n";
+    let old = parsed(&dir, &format!("user broker\n{two}"));
+    let user = parsed(&dir, &format!("user other\n{two}"));
+    assert_eq!(restart_required(&old, &user), vec!["user"]);
+    // One listener gains a bound, the other has none: the broker's bound
+    // is unchanged, the listener's is not.
+    let bounded = parsed(
+        &dir,
+        "user broker\nlistener 1884 127.0.0.1\nallow_anonymous true\nmax_connections 10\nlistener 1885 127.0.0.1\n",
+    );
+    assert_eq!(restart_required(&old, &bounded), vec!["max_connections"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A changed directive that a reload cannot apply is named; the access
 /// directives are not.
 #[test]
