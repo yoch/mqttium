@@ -778,6 +778,15 @@ impl Owner {
             )
         })
     }
+    /// The owner of the held session `session` (`Some(None)`: the shared
+    /// anonymous principal); `None` when it is not held.
+    #[must_use]
+    pub fn session_owner(&self, session: SessionId) -> Option<Option<&SharedBytes>> {
+        self.session_by_id
+            .get(&session)
+            .and_then(|&idx| self.sessions.as_slice().get(idx))
+            .map(|held| held.owner.as_ref())
+    }
     /// The client of the stored session `session`, if it is held.
     #[must_use]
     pub fn session_client(&self, session: SessionId) -> Option<&SharedBytes> {
