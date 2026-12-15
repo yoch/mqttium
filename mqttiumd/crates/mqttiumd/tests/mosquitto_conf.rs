@@ -147,7 +147,8 @@ mqttiumd_io_threads 2
         assert_eq!(pingresp, [0xd0, 0x00]);
         drop(stream);
 
-        // Graceful shutdown flushes volatile snapshot to `./data/volatile.sqlite`.
+        // Graceful shutdown flushes volatile snapshot to the store beside
+        // `persistence_file`, `./data/volatile.sqlite.mqttiumd.sqlite`.
         let pid = nix::unistd::Pid::from_raw(child.id() as i32);
         let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -166,7 +167,10 @@ mqttiumd_io_threads 2
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    assert!(data.join("volatile.sqlite").is_file());
+    // The store carries its own suffix: a Mosquitto file of the name
+    // `persistence_file` gives is never opened.
+    assert!(data.join("volatile.sqlite.mqttiumd.sqlite").is_file());
+    assert!(!data.join("volatile.sqlite").exists());
     assert!(dir.join("events.jsonl").is_file());
     assert!(
         dir.join("events.jsonl.previous").is_file(),
@@ -213,7 +217,8 @@ fn persistence_false_ignores_existing_db_and_autosave_interval() {
     let dir = temp_dir("pf-existing");
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let db_path = data.join("existing.sqlite");
+    // The store `persistence_file existing.sqlite` names (its own suffix).
+    let db_path = data.join("existing.sqlite.mqttiumd.sqlite");
 
     // Seed an existing database on disk with a retained message via a durable run.
     let seed_conf = dir.join("seed.conf");
@@ -392,14 +397,16 @@ fn check_config_names_what_the_launch_still_needs_from_the_command_line() {
             "memory.conf",
             "listener 0 127.0.0.1\nallow_anonymous true\npersistence false\n"
         ),
-        serde_json::json!(["--events"])
+        // No store and no log file: the journal goes to standard error, as
+        // Mosquitto's log does without `log_dest`.
+        serde_json::json!([])
     );
     assert_eq!(
         check(
             "disk.conf",
             "listener 0 127.0.0.1\nallow_anonymous true\npersistence true\n"
         ),
-        serde_json::json!(["--db", "--events"])
+        serde_json::json!(["--db"])
     );
     assert_eq!(
         check(
@@ -409,19 +416,24 @@ fn check_config_names_what_the_launch_still_needs_from_the_command_line() {
         serde_json::json!([])
     );
 
-    // The launch agrees with the report: refused without the journal, and
-    // started once the command line gives it.
+    // The launch agrees with the report: it starts with neither, its
+    // journal on standard error.
     let conf = dir.join("memory.conf");
-    let refused = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+    let mut quiet = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
         .args(["-c", conf.to_str().unwrap()])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("launch without --events");
-    assert_eq!(refused.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("--events"),
-        "{}",
-        String::from_utf8_lossy(&refused.stderr)
-    );
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(quiet.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    let _ = quiet.kill();
+    let _ = quiet.wait();
+    assert!(line.starts_with("mqttiumd ready "), "{line:?}");
     let mut started = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
         .args(["-c", conf.to_str().unwrap(), "--events"])
         .arg(dir.join("journal.jsonl"))
