@@ -149,6 +149,10 @@ pub(crate) struct StoreCaches {
     pub(crate) origin_max_op: BTreeMap<ReceiptOrigin, Option<u64>>,
     pub(crate) active_sessions: BTreeMap<SessionId, ActiveSession>,
     pub(crate) retained: Option<retained::RetainedCache>,
+    /// The access policy the retained replay serves under (`None`: allow
+    /// everything), installed by `DurableStore::set_access_policy`. Not a
+    /// cache of the file: no invalidation clears it.
+    pub(crate) access: Option<mqttiumd_contract::access::SharedAccess>,
 }
 
 impl StoreCaches {
@@ -4417,6 +4421,10 @@ impl DurableStore for SqliteStore {
             }
             Txn::NotWritten(_) => Err(ReadError::Unavailable),
         }
+    }
+
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.caches.get_mut().access = Some(policy);
     }
 
     fn purge_unreadable(

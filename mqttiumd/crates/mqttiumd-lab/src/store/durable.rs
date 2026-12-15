@@ -58,6 +58,23 @@ pub use mqttiumd_store_api::*;
 pub struct MemoryStore {
     committed: DurableState,
     durability: Durability,
+    /// The access policy of the retained replay (`set_access_policy`);
+    /// never part of the durable state.
+    access: ReplayAccess,
+}
+
+/// The access policy of the retained replay: allow-all until one is set.
+#[derive(Clone, Default)]
+struct ReplayAccess(Option<mqttiumd_contract::access::SharedAccess>);
+
+impl std::fmt::Debug for ReplayAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "ReplayAccess(set)"
+        } else {
+            "ReplayAccess(allow-all)"
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +176,7 @@ impl MemoryStore {
                 outbound: BTreeMap::new(),
             },
             durability: Durability::Available,
+            access: ReplayAccess::default(),
         }
     }
 
@@ -169,6 +187,7 @@ impl MemoryStore {
         Self {
             committed: durable,
             durability: Durability::Available,
+            access: ReplayAccess::default(),
         }
     }
 
@@ -2188,6 +2207,10 @@ impl DurableStore for MemoryStore {
 
     /// The oracle of the policy purge: key order, `limit` deliveries
     /// visited, a claimed copy kept, the unreadable rest ended.
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.access = ReplayAccess(Some(policy));
+    }
+
     fn purge_unreadable(
         &mut self,
         policy: &dyn mqttiumd_contract::access::AccessCheck,
@@ -2577,11 +2600,14 @@ impl DurableStore for MemoryStore {
                 command.payload.as_ref(),
             ),
             Recipe::ReplaySubscriptions(value) => {
-                retained_memory::subscribe(&mut staged, value, None)
+                retained_memory::subscribe(&mut staged, value, None, self.access.0.as_deref())
             }
-            Recipe::TimedReplaySubscriptions(value) => {
-                retained_memory::subscribe(&mut staged, &value.replay, Some(value.observed))
-            }
+            Recipe::TimedReplaySubscriptions(value) => retained_memory::subscribe(
+                &mut staged,
+                &value.replay,
+                Some(value.observed),
+                self.access.0.as_deref(),
+            ),
             Recipe::ExpiringPublication(value) => {
                 let (mut admit, mask) = match &value.admission {
                     ExpiringAdmission::Qos12(v) => (

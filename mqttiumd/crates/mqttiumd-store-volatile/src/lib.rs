@@ -386,6 +386,23 @@ pub struct VolatileStore {
     pub(crate) durability: Durability,
     /// Test observability (`admission_paths`), never part of durable state.
     pub(crate) paths: AdmissionPaths,
+    /// The access policy the retained replay serves under, installed by
+    /// `DurableStore::set_access_policy`; never part of durable state.
+    pub(crate) access: ReplayAccess,
+}
+
+/// The access policy of the retained replay: allow-all until one is set.
+#[derive(Clone, Default)]
+pub(crate) struct ReplayAccess(Option<mqttiumd_contract::access::SharedAccess>);
+
+impl core::fmt::Debug for ReplayAccess {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "ReplayAccess(set)"
+        } else {
+            "ReplayAccess(allow-all)"
+        })
+    }
 }
 
 /// How committed admissions were held, and how many inline rows were moved
@@ -739,6 +756,7 @@ impl VolatileStore {
             validated: true,
             durability: Durability::Available,
             paths: AdmissionPaths::default(),
+            access: ReplayAccess::default(),
         }
     }
 
@@ -1041,6 +1059,7 @@ impl VolatileStore {
             validated: false,
             durability: Durability::Available,
             paths: AdmissionPaths::default(),
+            access: ReplayAccess::default(),
         };
         if !dup_active_client
             && !dup_retained_pub
@@ -2242,12 +2261,24 @@ impl VolatileStore {
         // route_revision, change validity, capacity). Preserving exact order:
         let mut plans: Vec<(PublicationId, Qos)> = Vec::new();
         if let Some((_, _, observed)) = replay {
-            let client = self
-                .sessions
-                .get(&session)
-                .ok_or(failed)?
-                .client_id
-                .as_slice();
+            let subscriber = self.sessions.get(&session).ok_or(failed)?;
+            let client = subscriber.client_id.as_slice();
+            // Served only if the subscriber may read it and its producer may
+            // still write it (`check_retain_source`, answered by the writer's
+            // policy through `can_write`), under the rights in force now.
+            let served = |topic: &[u8], value: &RetainedRecord| {
+                self.access.0.as_deref().is_none_or(|policy| {
+                    policy.can_read(
+                        subscriber.owner.as_ref().map(SharedBytes::as_slice),
+                        client,
+                        topic,
+                    ) && policy.can_write(
+                        value.producer_owner.as_deref(),
+                        &value.producer_client_id,
+                        topic,
+                    )
+                })
+            };
             let reserve = self
                 .retained
                 .len()
@@ -2276,6 +2307,7 @@ impl VolatileStore {
                         if mqttiumd_contract::topic::matches(topic.as_slice(), rtopic)
                             && !(options.no_local()
                                 && value.producer_client_id.as_slice() == client)
+                            && served(rtopic, value)
                         {
                             let expiry = self
                                 .publications
@@ -3859,6 +3891,10 @@ impl DurableStore for VolatileStore {
         }
         self.revision = next_rev;
         Ok(result)
+    }
+
+    fn set_access_policy(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
+        self.access = ReplayAccess(Some(policy));
     }
 
     fn purge_unreadable(

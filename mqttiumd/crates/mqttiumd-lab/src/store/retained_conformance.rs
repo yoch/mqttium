@@ -843,6 +843,162 @@ pub fn retained_records_producer_owner<S: DurableStore>(
     );
 }
 
+// --- L17 slice B ---
+
+/// A policy for the replay: `reader` may read everything but `secret/...`;
+/// `writer` may write while `writer_may` holds; `source_checked` false is
+/// `check_retain_source false`, which the writer's policy answers by allowing
+/// every producer.
+struct ReplayRules {
+    writer_may: std::sync::atomic::AtomicBool,
+    source_checked: bool,
+}
+
+impl mqttiumd_contract::access::AccessCheck for ReplayRules {
+    fn can_read(&self, principal: Option<&[u8]>, _client: &[u8], topic: &[u8]) -> bool {
+        principal == Some(b"reader") && !topic.starts_with(b"secret/")
+    }
+    fn can_write(&self, principal: Option<&[u8]>, _client: &[u8], _topic: &[u8]) -> bool {
+        !self.source_checked
+            || (principal == Some(b"writer")
+                && self.writer_may.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    fn covers(&self, _principal: Option<&[u8]>, _client: &[u8], _filter: &[u8]) -> bool {
+        false
+    }
+}
+
+/// Record 0081: a retained message is served to a new subscriber only if
+/// it may read it and, with `check_retain_source`, its producer may still
+/// write it, under the rights in force at the replay. Nothing is deleted:
+/// a right given back serves the message again.
+pub fn retained_replay_follows_current_rights<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    use super::ownership_conformance::{open_as, opened};
+    use std::sync::atomic::Ordering::Relaxed;
+    for source_checked in [true, false] {
+        let mut w = World::with_limits(make, limits());
+        let writer = opened(
+            open_as(
+                &mut w.store,
+                w.epoch,
+                100,
+                b"writer-c",
+                Some(b"writer"),
+                None,
+                false,
+                None,
+            ),
+            w.epoch,
+            100,
+        );
+        w.producer = writer.session;
+        let kept = admitted(&w, 101, b"r/a", b"kept", Qos::AtLeastOnce, &[]);
+        commit(&mut w.store, &kept);
+        let hidden = admitted(&w, 102, b"secret/a", b"hidden", Qos::AtLeastOnce, &[]);
+        commit(&mut w.store, &hidden);
+        let rules = std::sync::Arc::new(ReplayRules {
+            writer_may: std::sync::atomic::AtomicBool::new(true),
+            source_checked,
+        });
+        w.store.set_access_policy(rules.clone());
+        let mut seq = 200;
+        // Each step is a new subscriber of `#`, so that each replays alone.
+        let mut served = |w: &mut World<S>, owner: &[u8]| -> Vec<Vec<u8>> {
+            seq += 10;
+            let client = format!("sub-{seq}");
+            let reply = open_as(
+                &mut w.store,
+                w.epoch,
+                seq,
+                client.as_bytes(),
+                Some(owner),
+                None,
+                false,
+                None,
+            );
+            let StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+                mqttiumd_contract::session::SessionChange::Opened {
+                    session, revision, ..
+                },
+            ))) = reply
+            else {
+                panic!("the open did not commit: {reply:?}");
+            };
+            // The replay names the revision the open gave the session; each
+            // replay reserves `MAX_REPLAYS` publication identities.
+            let command = frozen(
+                Recipe::ReplaySubscriptions(ReplaySubscriptions {
+                    update: UpdateSubscriptions {
+                        operation: operation_id(w.epoch, seq + 1),
+                        session,
+                        session_revision: revision,
+                        route_revision: w.store.snapshot().unwrap().route_revision,
+                        changes: BoundedVec::from_slice(
+                            &[GrantedSubscriptionChange {
+                                topic: bytes(b"#"),
+                                granted: Some(Qos::AtLeastOnce),
+                                options: SubscriptionOptions::DEFAULT,
+                            }],
+                            1,
+                        )
+                        .unwrap(),
+                    },
+                    first_publication: publication_id(w.epoch, seq * 100_000),
+                }),
+                None,
+            );
+            let facts = commit(&mut w.store, &command);
+            let page = w.store.read_work(session, None, 8).unwrap();
+            // A copy the rights filter out is neither queued nor counted.
+            let CommitFacts::SubscriptionsChanged { replayed, .. } = facts else {
+                panic!("not a subscription change: {facts:?}");
+            };
+            assert_eq!(
+                replayed as usize,
+                page.items.len(),
+                "replayed counts what is queued"
+            );
+            let mut topics: Vec<Vec<u8>> = page
+                .items
+                .as_slice()
+                .iter()
+                .map(|item| item.topic.as_slice().to_vec())
+                .collect();
+            topics.sort();
+            topics
+        };
+        assert_eq!(
+            served(&mut w, b"reader"),
+            [b"r/a".to_vec()],
+            "readable only"
+        );
+        assert!(
+            served(&mut w, b"other").is_empty(),
+            "a subscriber without the read right"
+        );
+        rules.writer_may.store(false, Relaxed);
+        let after_revoke = served(&mut w, b"reader");
+        if source_checked {
+            assert!(after_revoke.is_empty(), "the producer lost its write right");
+        } else {
+            assert_eq!(after_revoke, [b"r/a".to_vec()], "check_retain_source false");
+        }
+        rules.writer_may.store(true, Relaxed);
+        assert_eq!(
+            served(&mut w, b"reader"),
+            [b"r/a".to_vec()],
+            "the right given back"
+        );
+        assert_eq!(
+            w.store.snapshot().unwrap().retained.len(),
+            2,
+            "nothing deleted"
+        );
+    }
+}
+
 pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     rejected_replay_ranges_remain_reserved(make);
     collected_retained_identities_never_execute_again(make);
