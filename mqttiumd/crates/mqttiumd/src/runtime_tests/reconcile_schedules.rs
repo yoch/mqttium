@@ -1462,3 +1462,458 @@ fn reconcile_a_user_with_nothing_at_sighup_gets_no_copy_she_may_no_longer_read()
         assert_eq!(obligations(directory), 0, "the copy was kept");
     });
 }
+
+/// The frames `client` is served within `wait`, the run served meanwhile:
+/// their first bytes.
+fn frames_within(runtime: &mut Runtime<'_>, client: &mut TcpStream, wait: Duration) -> Vec<u8> {
+    let mut kinds = Vec::new();
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        if !silent_for(runtime, client, Duration::from_millis(20)) {
+            kinds.push(read_frame(client).0);
+        }
+    }
+    kinds
+}
+
+/// The window between the swap and the page of the purge that reaches a
+/// row: a user with nothing at SIGHUP, whose read right on `t` the new
+/// file removes, has a copy queued for her offline session under the old
+/// rules before the swap; she reconnects after the swap while the purge's
+/// pages are deferred. She is held until the event is done, and then
+/// gets nothing she may no longer read: the copy is never claimed.
+#[test]
+fn reconcile_a_user_connecting_between_swap_and_purge_is_held() {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        let bob = codec::Connect {
+            credentials: codec::Credentials {
+                user_name: Some("bob".into()),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                flagged: true,
+            },
+            ..connect_packet(b"publisher")
+        };
+        let (source, mut publisher) = peer(runtime);
+        runtime.wait_for_credentials(source, bob).unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers[&source].connected
+        });
+        assert_eq!(read_frame(&mut publisher).1.get(1), Some(&0), "CONNACK");
+        write_config_of(
+            directory,
+            &[ALICE, BOB],
+            Some("user alice\ntopic read nothing/#\nuser bob\ntopic readwrite t\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "the reload did not begin");
+        // Before the swap: a session of hers with a copy queued.
+        let (reader, mut client) = peer(runtime);
+        runtime
+            .wait_for_credentials(reader, alice(b"a", codec::Version::V5))
+            .unwrap();
+        served_before_swap(runtime, |r| {
+            r.session_requests.is_empty()
+                && (r.reload_holds(reader) || r.peers.get(&reader).is_some_and(|p| p.connected))
+        });
+        if runtime.reload_holds(reader) {
+            // Held from SIGHUP: nothing of hers is drafted under the old
+            // rules. Her CONNECT goes on at the end, with nothing queued.
+            turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
+            turns_until(runtime, Instant::now, |r| r.session_requests.is_empty());
+            let (first, body) = read_frame(&mut client);
+            assert_eq!((first, body.get(1)), (0x20, Some(&0)), "CONNACK");
+            return;
+        }
+        assert_eq!(read_frame(&mut client).0, 0x20, "CONNACK");
+        runtime
+            .packet(reader, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        served_before_swap(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x90, "SUBACK");
+        runtime.close(reader, "test_offline").unwrap();
+        served_before_swap(runtime, |r| !r.peers.contains_key(&reader));
+        runtime.packet(source, 0x32, publish_body(1)).unwrap();
+        served_before_swap(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut publisher).0, 0x40, "PUBACK");
+        assert_eq!(obligations(directory), 1, "no copy queued for her");
+        // The swap; the purge's pages are deferred.
+        runtime.reload.test_deferrals = u32::MAX;
+        turns_until(runtime, Instant::now, |r| {
+            r.reload_pages().is_some_and(|(_, _, _, retry)| retry)
+        });
+        // She reconnects in the window.
+        let (again, mut client) = peer(runtime);
+        runtime
+            .wait_for_credentials(again, alice(b"a", codec::Version::V5))
+            .unwrap();
+        let mut served = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            runtime.turn_at(Instant::now()).unwrap();
+            served.extend(frames_within(runtime, &mut client, Duration::from_millis(20)));
+        }
+        assert!(
+            !served.iter().any(|first| first & 0xf0 == 0x30),
+            "a copy the purge owed to remove was claimed and delivered in the window: {served:02x?}"
+        );
+        assert!(
+            runtime.reload_holds(again),
+            "her CONNECT was not held in the window: {served:02x?}"
+        );
+        // The purge goes on: she is answered, with nothing to read.
+        runtime.reload.test_deferrals = 0;
+        turns_until(runtime, Instant::now, |r| {
+            r.reload.event.is_none() && r.session_requests.is_empty()
+        });
+        let (first, body) = read_frame(&mut client);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "CONNACK after the event");
+        assert!(
+            silent_for(runtime, &mut client, Duration::from_millis(300)),
+            "a copy she may no longer read was delivered after the event"
+        );
+        assert_eq!(obligations(directory), 0, "the copy was kept");
+    });
+}
+
+/// A connection that refuses every frame from now on: its client does not
+/// read, and its output has no room left.
+fn stop_reading(runtime: &mut Runtime<'_>, connection: ConnectionGeneration) {
+    let (lane, held) = std::sync::mpsc::sync_channel(0);
+    let original = std::mem::replace(
+        &mut runtime.peers.get_mut(&connection).unwrap().io.outgoing,
+        lane.into(),
+    );
+    // Both ends live as long as the run: the lane stays full, not closed.
+    std::mem::forget((held, original));
+}
+
+/// The PINGRESPs owed to `connection` that wait in the owner's outbox.
+fn owed_pingresps(runtime: &Runtime<'_>, connection: ConnectionGeneration) -> usize {
+    runtime
+        .owner
+        .outbox()
+        .pending()
+        .filter(|pending| {
+            matches!(
+                pending.effect(),
+                Effect::EmitFrame {
+                    connection: key,
+                    frame: OutboundFrame::Pingresp,
+                    ..
+                } if key.generation == connection
+            )
+        })
+        .count()
+}
+
+/// A connection of `user` (password `pw`) as `client`, answered.
+fn logged_in(
+    runtime: &mut Runtime<'_>,
+    client: &[u8],
+    user: &str,
+    edit: impl FnOnce(&mut codec::Connect),
+) -> (ConnectionGeneration, TcpStream) {
+    let (connection, mut socket) = peer(runtime);
+    let mut connect = codec::Connect {
+        credentials: codec::Credentials {
+            user_name: Some(user.into()),
+            password: Some(zeroize::Zeroizing::new(b"pw".to_vec())),
+            flagged: true,
+        },
+        ..connect_packet(client)
+    };
+    edit(&mut connect);
+    runtime.wait_for_credentials(connection, connect).unwrap();
+    turns_until(runtime, Instant::now, |r| {
+        r.session_requests.is_empty() && r.peers.get(&connection).is_some_and(|p| p.connected)
+    });
+    let (first, body) = read_frame(&mut socket);
+    assert_eq!((first, body.get(1)), (0x20, Some(&0)), "CONNACK of {user}");
+    (connection, socket)
+}
+
+/// A client with no Keep Alive that does not read sends many more
+/// PINGREQs than the owner's effect box has slots, on its socket, while
+/// the event must revoke a removed user's detached session and a Will
+/// waits on the event's gate: the event completes, the session is ended,
+/// the Will is published after it, and the client is owed at most one
+/// PINGRESP and is not closed.
+#[test]
+fn reconcile_completes_under_pingreq_flood_beyond_effect_box() {
+    with_runtime(4096, |runtime, directory| {
+        let lines: Vec<String> = ["alice", "bob", "carol", "dave"]
+            .iter()
+            .map(|user| passwd_line(user, "pw", 1_000))
+            .collect();
+        let all: Vec<&str> = lines.iter().map(String::as_str).collect();
+        configure(runtime, &write_config_of(directory, &all, None));
+        // alice's session, detached: the reload removes her.
+        let (gone, _alice) = logged_in(runtime, b"alice-c", "alice", |_| {});
+        runtime.close(gone, "test_offline").unwrap();
+        turns_until(runtime, Instant::now, |r| !r.peers.contains_key(&gone));
+        // bob reads `w`, where dave's Will goes.
+        let (watcher, mut bob) = logged_in(runtime, b"bob-c", "bob", |_| {});
+        runtime
+            .packet(watcher, 0x82, vec![0, 1, 0, 0, 1, b'w', 1])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut bob).0, 0x90);
+        let (victim, dave) = logged_in(runtime, b"dave-c", "dave", |connect| {
+            connect.will = Some(mqttiumd_contract::will::WillSpec {
+                retain: false,
+                qos: Qos::AtLeastOnce,
+                topic: SharedBytes::copy_from(b"w", 1024).unwrap(),
+                payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+            });
+        });
+        // carol does not read and floods PINGREQs.
+        let (slow, mut carol) = logged_in(runtime, b"carol-c", "carol", |connect| {
+            connect.keep_alive = 0;
+        });
+        stop_reading(runtime, slow);
+        let slots = runtime.owner.outbox().free_slots() + runtime.owner.outbox().len();
+        carol.write_all(&[0xc0, 0].repeat(4 * slots)).unwrap();
+        for _ in 0..200 {
+            pump(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(owed_pingresps(runtime, slow), 1, "PINGRESPs owed to carol");
+        // SIGHUP: alice is removed; then dave's transport fails.
+        let kept: Vec<&str> = all[1..].to_vec();
+        write_config_of(directory, &kept, None);
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "the reload did not begin");
+        let socket = socket2::Socket::from(dave);
+        socket.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(socket);
+        turns_until(runtime, Instant::now, |r| {
+            r.reload.event.is_none() && !r.peers.contains_key(&victim)
+        });
+        let done = records(directory, "policy_reload_completed");
+        assert!(done[0].contains("\"closed_sessions\":1"), "{done:?}");
+        assert!(
+            runtime
+                .owner
+                .session_owners()
+                .all(|(_, owner, _)| owner.is_none_or(|o| o.as_slice() != b"alice")),
+            "the removed user's session survived"
+        );
+        let (first, body) = served_frame(runtime, &mut bob);
+        assert_eq!(first & 0xf0, 0x30, "the Will was not published");
+        assert!(body.ends_with(b"gone"), "{body:?}");
+        assert!(owed_pingresps(runtime, slow) <= 1);
+        assert!(
+            runtime
+                .peers
+                .get(&slow)
+                .is_some_and(|p| p.closing().is_none()),
+            "the client that does not read was closed"
+        );
+    });
+}
+
+/// A frame a full output refused waits in the owner's outbox when a
+/// publication is drafted under the old policy: the drafted `Persist`
+/// passes the frame in the dispatch, the flush does not wait for the frame,
+/// and the admission commits before the request, whose purge then removes
+/// its delivery to the narrowed reader. The refused frame is still owed
+/// when the event ends.
+#[test]
+fn reconcile_flushes_drafted_persist_behind_refused_frame() {
+    with_runtime(4096, |runtime, directory| {
+        // An offline subscriber of `t`, anonymous: the rules narrow it.
+        let (subscriber, mut sub) = connected(runtime, b"narrowed");
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut sub).0, 0x90);
+        runtime.close(subscriber, "test_offline").unwrap();
+        runtime.drain_inputs().unwrap();
+        // A client that does not read is owed a PINGRESP its output refused.
+        let (slow, mut reader) = peer(runtime);
+        let mut connect = connect_packet(b"slow-reader");
+        connect.keep_alive = 0;
+        runtime.connect(slow, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut reader).0, 0x20);
+        stop_reading(runtime, slow);
+        reader.write_all(&[0xc0, 0]).unwrap();
+        until(runtime, |r| owed_pingresps(r, slow) == 1);
+        // Behind it, a publication drafted under the old policy.
+        let (source, mut publisher) = connected(runtime, b"publisher");
+        runtime.packet(source, 0x32, publish_body(1)).unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        // It passed the refused frame: with the writer, or still in the box.
+        assert_eq!(
+            runtime.inflight.len() + runtime.owner.outbox().business_persists(),
+            1,
+            "the admission was not drafted"
+        );
+        assert_eq!(owed_pingresps(runtime, slow), 1, "the refused frame left");
+        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        until_reconciled(runtime, |r| r.reload.event.is_none());
+        let (first, body) = read_frame(&mut publisher);
+        assert_eq!(
+            (first, body.get(2)),
+            (0x40, None),
+            "the old publication was refused"
+        );
+        assert_eq!(obligations(directory), 0, "the narrowed delivery was kept");
+        let completed = records(directory, "policy_reload_completed");
+        assert!(
+            completed[0].contains("\"purged_obligations\":1"),
+            "the drafted admission did not commit before the purge: {completed:?}"
+        );
+        assert_eq!(owed_pingresps(runtime, slow), 1, "the refused frame");
+    });
+}
+
+/// Publishers the event does not affect keep writing retained
+/// publications (each a store command of the ordinary lane) on their
+/// sockets, faster than a writer limited to one command in flight commits
+/// them, when the event begins: no business packet is read until the
+/// swap, so the drafted admissions drain and the event completes while
+/// the stream goes on; the stream is read again after it.
+#[test]
+fn reconcile_swaps_under_steady_publish_stream() {
+    with_runtime(4096, |runtime, directory| {
+        let (_, mut first) = connected(runtime, b"stream-a");
+        let (_, mut second) = connected(runtime, b"stream-b");
+        runtime.set_in_flight_limit(1);
+        let mut serial = 0u16;
+        let mut stream = |runtime: &mut Runtime<'_>| {
+            for client in [&mut first, &mut second] {
+                for _ in 0..4 {
+                    serial = serial.wrapping_add(1);
+                    let [high, low] = serial.to_be_bytes();
+                    client
+                        .write_all(&[0x31, 6, 0, 1, b'p', 0, high, low])
+                        .unwrap();
+                }
+            }
+            runtime.turn_at(Instant::now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        };
+        for _ in 0..20 {
+            stream(runtime);
+        }
+        runtime.reload_begin_rules(
+            rules(b"topic write t\ntopic write p\ntopic read nothing/#\n"),
+            BTreeSet::from([None]),
+        );
+        let began = Instant::now();
+        while runtime.reload.event.is_some() {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the event did not end under a steady stream ({} drafted admissions in the outbox)",
+                runtime.owner.outbox().business_persists()
+            );
+            stream(runtime);
+        }
+        assert_eq!(records(directory, "policy_reload_completed").len(), 1);
+        for _ in 0..20 {
+            stream(runtime);
+        }
+        drop(stream);
+        // The stream is read again: a QoS 1 publication is answered.
+        first.write_all(&[0x32, 7, 0, 1, b't', 0, 1, 0, b'v']).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let (kind, body) = served_frame(runtime, &mut first);
+            if kind == 0x40 {
+                assert_eq!(&body[..2], &[0, 1]);
+                break;
+            }
+            assert!(Instant::now() < deadline, "no PUBACK");
+        }
+    });
+}
+
+/// The window between the swap and the page of the purge that reaches a
+/// row, for a session held at SIGHUP: alice's offline session has a copy
+/// on `t` queued under the old rules; the new file removes her read right;
+/// she reconnects after the swap while the purge's pages are deferred. She
+/// is held until the event is done, and then gets nothing she may no
+/// longer read.
+#[test]
+fn reconcile_a_session_owner_reconnecting_between_swap_and_purge_is_held() {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        let (reader, mut client) = peer(runtime);
+        runtime
+            .wait_for_credentials(reader, alice(b"a", codec::Version::V5))
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers.get(&reader).is_some_and(|p| p.connected)
+        });
+        assert_eq!(read_frame(&mut client).0, 0x20, "CONNACK");
+        runtime
+            .packet(reader, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x90, "SUBACK");
+        runtime.close(reader, "test_offline").unwrap();
+        until(runtime, |r| !r.peers.contains_key(&reader));
+        let (source, mut publisher) = peer(runtime);
+        runtime
+            .wait_for_credentials(
+                source,
+                codec::Connect {
+                    credentials: codec::Credentials {
+                        user_name: Some("bob".into()),
+                        password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                        flagged: true,
+                    },
+                    ..connect_packet(b"publisher")
+                },
+            )
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers[&source].connected
+        });
+        assert_eq!(read_frame(&mut publisher).1.get(1), Some(&0), "CONNACK");
+        runtime.packet(source, 0x32, publish_body(1)).unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut publisher).0, 0x40, "PUBACK");
+        assert_eq!(obligations(directory), 1, "no copy queued for her");
+        // SIGHUP; the swap; the purge's pages are deferred.
+        write_config_of(
+            directory,
+            &[ALICE, BOB],
+            Some("user alice\ntopic read nothing/#\nuser bob\ntopic readwrite t\n"),
+        );
+        runtime.reload.test_deferrals = u32::MAX;
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.reload_pages().is_some_and(|(_, _, _, retry)| retry)
+        });
+        let (again, mut client) = peer(runtime);
+        runtime
+            .wait_for_credentials(again, alice(b"a", codec::Version::V5))
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| r.reload_holds(again));
+        let mut served = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            runtime.turn_at(Instant::now()).unwrap();
+            served.extend(frames_within(runtime, &mut client, Duration::from_millis(20)));
+        }
+        assert!(served.is_empty(), "served in the window: {served:02x?}");
+        runtime.reload.test_deferrals = 0;
+        turns_until(runtime, Instant::now, |r| {
+            r.reload.event.is_none() && r.session_requests.is_empty()
+        });
+        let (first, body) = read_frame(&mut client);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "CONNACK after the event");
+        assert!(
+            silent_for(runtime, &mut client, Duration::from_millis(300)),
+            "a copy she may no longer read was delivered after the event"
+        );
+        assert_eq!(obligations(directory), 0, "the copy was kept");
+    });
+}
