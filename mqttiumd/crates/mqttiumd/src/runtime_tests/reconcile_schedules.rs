@@ -659,9 +659,14 @@ const ALICE: &str = "alice:$7$20000$Oifmzs3wOfsje4ifDGqqMqvKt08nzIlJGNuhfrNdgMHM
 /// access off, `alice` in the password file, and `acl` (access rules) as
 /// its `acl_file` when given. Returns the file.
 fn write_config(directory: &Path, acl: Option<&str>) -> PathBuf {
+    write_config_of(directory, &[ALICE], acl)
+}
+
+/// `write_config` with the password-file `lines`.
+fn write_config_of(directory: &Path, lines: &[&str], acl: Option<&str>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let passwd = directory.join("passwd");
-    std::fs::write(&passwd, format!("{ALICE}\n")).unwrap();
+    std::fs::write(&passwd, lines.join("\n") + "\n").unwrap();
     std::fs::set_permissions(&passwd, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut text = format!(
         "listener 1883 127.0.0.1\nallow_anonymous false\npassword_file {}\n",
@@ -804,4 +809,103 @@ fn reconcile_hash_in_flight_across_sighup_retry_hold_busy() {
             "an unchanged user was closed"
         );
     });
+}
+
+/// What the reload does to the owner of a Will whose page was read before
+/// it began.
+#[derive(Clone, Copy, Debug)]
+enum WillOwner {
+    /// Still writes its topic: the Will fires at the end.
+    Writes,
+    /// May no longer write its topic: the Will is consumed unpublished.
+    NoLongerWrites,
+    /// Admitted by no listener: the Will is consumed unpublished.
+    AdmittedNowhere,
+}
+
+fn will_page_in_flight_at_sighup(case: WillOwner) {
+    with_runtime(128, |runtime, directory| {
+        let (watch, mut watcher) = connected(runtime, b"watcher");
+        let mut filter = vec![0, 1, 0, 0, 9];
+        filter.extend_from_slice(b"atelier/#");
+        filter.push(1);
+        runtime.packet(watch, 0x82, filter).unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(served_frame(runtime, &mut watcher).0, 0x90);
+        // The page of a lost connection's Will, read before the reload.
+        let (page, _client) = super::reply_permits::held_will_page(runtime);
+        let wills = |directory: &Path| {
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+                .unwrap()
+                .wills
+                .len()
+        };
+        assert_eq!(wills(directory), 1);
+        let rules = match case {
+            WillOwner::Writes | WillOwner::AdmittedNowhere => rules(b"topic readwrite atelier/#\n"),
+            WillOwner::NoLongerWrites => rules(b"topic read atelier/#\n"),
+        };
+        if matches!(case, WillOwner::AdmittedNowhere) {
+            runtime.auth = crate::auth::gate::AuthState::new(
+                vec![crate::auth::gate::ListenerAuth {
+                    offered: true,
+                    allow_anonymous: false,
+                    passwords: None,
+                }],
+                CONNECT_DEADLINE,
+            );
+        }
+        // The event stalls: its pages are deferred for a while.
+        runtime.reload.test_deferrals = 3;
+        runtime.reload_begin_rules(rules, BTreeSet::from([None]));
+        // The page read before the event is answered now.
+        runtime.queue(page).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            pump(runtime);
+            if runtime.reload.event.is_some() {
+                runtime.reload_progress(Instant::now()).unwrap();
+            }
+            assert!(
+                runtime.reload.event.is_none() || wills(directory) == 1,
+                "{case:?}: the Will was decided during the event"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !records(directory, "policy_reload_deferred").is_empty(),
+            "{case:?}: the event did not stall"
+        );
+        until_reconciled(runtime, |r| r.reload.event.is_none());
+        // Once the event is done the Will is read again and decided.
+        until(runtime, |_| wills(directory) == 0);
+        match case {
+            WillOwner::Writes => {
+                let (first, body) = served_frame(runtime, &mut watcher);
+                assert_eq!(first & 0xf0, 0x30, "{case:?}: the Will was not published");
+                assert!(body.ends_with(b"offline-private"));
+            }
+            WillOwner::NoLongerWrites | WillOwner::AdmittedNowhere => {
+                assert!(
+                    silent_for(runtime, &mut watcher, Duration::from_millis(300)),
+                    "{case:?}: the Will was published"
+                );
+            }
+        }
+    });
+}
+
+/// A Will page read before SIGHUP and answered during the event: no Will
+/// is published before the event is done (stalls included), and none is
+/// lost. Then it fires, or is consumed unpublished when its owner may no
+/// longer write its topic or is admitted by no listener.
+#[test]
+fn reconcile_will_page_in_flight_at_sighup() {
+    for case in [
+        WillOwner::Writes,
+        WillOwner::NoLongerWrites,
+        WillOwner::AdmittedNowhere,
+    ] {
+        will_page_in_flight_at_sighup(case);
+    }
 }
