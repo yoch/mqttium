@@ -3275,12 +3275,6 @@
         "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
-      "reviewed": {
-        "by": "independent review, L15-DRIFT5",
-        "at": "0b9bd364",
-        "witness": "4ad11c8d6c7858ee3b3c4241c1d203540963373048045193de5c93711d5e9960",
-        "mutant": "05151af1ddb94c7c2cf2125eef44a1b465f26b38ed1a4684ff9c104892d64527"
-      },
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",

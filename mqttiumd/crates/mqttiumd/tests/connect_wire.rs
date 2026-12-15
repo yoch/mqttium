@@ -1285,12 +1285,14 @@ fn a_second_connect_closes_the_connection_without_a_second_connack() {
 #[test]
 fn data_after_a_refused_connect_is_not_processed() {
     let broker = Broker::start();
-    let mut tail = vec![0];
+    // Refused for its Will Delay Interval (outside the profile; a Will QoS
+    // 2, the refusal used before, is accepted since Will QoS 0 and 2 are).
+    let mut tail = vec![5, 0x18, 0, 0, 0, 10];
     bytes_field(b"will/t", &mut tail);
     bytes_field(b"gone", &mut tail);
     let refused = packet(
         0x10,
-        &connect_body(V5, 0x02 | 0x04 | 0x10, b"refused", &tail),
+        &connect_body(V5, 0x02 | 0x04 | 0x08, b"refused", &tail),
     );
     let mut holder = connected_v5(&broker, b"after");
     let reads = after_refusal(&broker, &refused, V5);
