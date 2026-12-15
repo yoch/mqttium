@@ -2248,9 +2248,12 @@ fn resolve_transport(acc: &mut Accumulator, index: usize, name: &str) -> Listene
 }
 
 /// The authentication settings of the listeners, checked once every
-/// listener is resolved.
+/// listener is resolved: one access file for all of them, or none, the
+/// check the start and a reload make (`auth::acl::listeners_access_file`).
 fn resolve_security(acc: &mut Accumulator, listeners: &[ParsedListener]) {
-    let _ = (acc, listeners);
+    if let Err(refusal) = crate::auth::acl::listeners_access_file(listeners) {
+        acc.errors.push(refusal);
+    }
 }
 
 /// The storage mode (CFG-006, DUR-001, DUR-002) and the database path.
@@ -3334,10 +3337,8 @@ log_dest file ./events.jsonl
         assert!(!report.ok, "{:?}", report.errors);
         assert!(parsed.is_none());
         assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| e.starts_with(message) && e.contains("every listener must have the same acl_file")),
+            report.errors.iter().any(|e| e.starts_with(message)
+                && e.contains("every listener must have the same acl_file")),
             "{:?}",
             report.errors
         );
