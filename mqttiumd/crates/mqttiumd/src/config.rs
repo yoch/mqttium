@@ -1064,24 +1064,25 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             ),
         },
         "max_queued_bytes" => match rest.parse::<u64>() {
-            Ok(n) => {
-                acc.settings.max_queued_bytes = n;
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    if n == 0 {
-                        DirectiveStatus::Equivalent
-                    } else {
-                        DirectiveStatus::Translated
-                    },
-                    if n == 0 {
-                        "no per-session bound on queued payload bytes".to_owned()
-                    } else {
-                        format!("a session holds at most {n} payload bytes of QoS 1/2 messages, those in flight included (Mosquitto counts those not in flight)")
-                    },
-                );
-            }
+            Ok(0) => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                "no per-session bound on queued payload bytes",
+            ),
+            // Mosquitto bounds the payload bytes a session has queued and
+            // not yet sent; this version bounds only their number. A limit
+            // asked for and not applied refuses to start.
+            Ok(n) => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                format!(
+                    "max_queued_bytes {n}: this version does not bound the payload bytes a session queues (only their number, max_queued_messages); set 0 or remove the line"
+                ),
+            ),
             Err(_) => acc.record(
                 path,
                 line_no,
@@ -2274,6 +2275,8 @@ log_dest file ./events.jsonl
             "message_size_limit 2000000",
             "log_dest topic",
             "max_inflight_messages 70000",
+            // Mosquitto bounds queued bytes; this version does not.
+            "max_queued_bytes 1",
         ] {
             let (report, parsed) = check(
                 &dir,
