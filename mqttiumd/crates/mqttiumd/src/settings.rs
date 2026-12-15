@@ -20,8 +20,6 @@ pub struct Settings {
     /// `max_queued_messages`: QoS 1/2 messages a session may queue beyond
     /// those in flight; 0: no bound.
     pub max_queued_messages: u32,
-    /// `max_queued_bytes`: payload bytes likewise; 0: no bound.
-    pub max_queued_bytes: u64,
     /// `message_size_limit`: the largest payload a PUBLISH may carry;
     /// above it the message is answered and dropped. Not announced.
     pub message_size_limit: Option<u32>,
@@ -45,7 +43,6 @@ impl Default for Settings {
         Self {
             inflight_311: DEFAULT_INFLIGHT_311,
             max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
-            max_queued_bytes: 0,
             message_size_limit: None,
             connection_messages: true,
             pid_file: None,
@@ -63,7 +60,6 @@ impl Settings {
         Applied {
             inflight_311: self.inflight_311,
             max_queued_messages: self.max_queued_messages,
-            max_queued_bytes: self.max_queued_bytes,
             message_size_limit: self.message_size_limit,
             connection_messages: self.connection_messages,
         }
@@ -76,7 +72,6 @@ impl Settings {
 pub struct Applied {
     pub inflight_311: u16,
     pub max_queued_messages: u32,
-    pub max_queued_bytes: u64,
     pub message_size_limit: Option<u32>,
     pub connection_messages: bool,
 }
@@ -86,7 +81,6 @@ impl Applied {
     pub const DEFAULT: Self = Self {
         inflight_311: DEFAULT_INFLIGHT_311,
         max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
-        max_queued_bytes: 0,
         message_size_limit: None,
         connection_messages: true,
     };
