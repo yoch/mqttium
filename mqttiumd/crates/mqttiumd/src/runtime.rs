@@ -594,6 +594,18 @@ pub struct Config {
     /// client may read and write everything.
     pub access: Option<mqttiumd_contract::access::SharedAccess>,
 }
+/// The shortest time between two `session_queue_dropped` records of one
+/// session.
+pub(crate) const QUEUE_DROPPED_INTERVAL: Duration = Duration::from_secs(10);
+
+/// See `Runtime::journal_queue_dropped`.
+#[derive(Default)]
+pub(crate) struct QueueDroppedJournal {
+    taken: Vec<(SessionId, u64)>,
+    /// Per session: when its last record was written, and the skips since.
+    pending: FlatMap<SessionId, (Option<Instant>, u64)>,
+}
+
 /// The facts of a connection's close, latched once, at the first decision to
 /// close it (`Runtime::latch_close_facts`): neither the length of the flush
 /// before the transport retires, nor a failure of a write during it, nor the
@@ -1651,6 +1663,9 @@ struct Runtime<'a> {
     scratch_written: Vec<net::Written>,
     scratch_progress: Vec<net::WireProgress>,
     scratch_responses: Vec<Response>,
+    /// The per-session queue bound's journal: receivers skipped and not
+    /// yet recorded, and when each session's last record was written.
+    queue_dropped: QueueDroppedJournal,
     sink_close: Vec<(ConnectionGeneration, &'static str)>,
     /// The connections of `sink_close` whose output lane has ended: a
     /// failure of their transport (record 0076), closed after what the
@@ -3462,6 +3477,54 @@ impl Runtime<'_> {
     }
 
     /// The client of the stored session `session`, as the owner holds it.
+    /// Writes the receivers the queue bound skipped: one
+    /// `session_queue_dropped` record per session, at most one per
+    /// `QUEUE_DROPPED_INTERVAL`, counting every skip since the last one.
+    fn journal_queue_dropped(&mut self) -> Result<(), Failure> {
+        let journal = &mut self.queue_dropped;
+        self.owner.take_queue_dropped(&mut journal.taken);
+        for (session, count) in journal.taken.drain(..) {
+            let held = journal.pending.get_or_insert_default(session);
+            held.1 = held.1.saturating_add(count);
+        }
+        if journal.pending.is_empty() {
+            return Ok(());
+        }
+        let now = crate::mono::now();
+        let mut due = Vec::new();
+        for (session, (last, count)) in journal.pending.iter_mut() {
+            if *count > 0 && last.is_none_or(|at| now.duration_since(at) >= QUEUE_DROPPED_INTERVAL)
+            {
+                due.push((*session, *count));
+                *last = Some(now);
+                *count = 0;
+            }
+        }
+        // A session quiet for an interval leaves the table.
+        journal.pending.retain(|_, (last, count)| {
+            *count > 0 || last.is_some_and(|at| now.duration_since(at) < QUEUE_DROPPED_INTERVAL)
+        });
+        for (session, count) in due {
+            let client = self.client_of_session(session);
+            self.events
+                .emit_with("session_queue_dropped", || {
+                    json!({
+                        "session": session.get().to_string(),
+                        "client_id": client
+                            .as_ref()
+                            .map(|c| String::from_utf8_lossy(c.as_slice()).into_owned())
+                            .unwrap_or_default(),
+                        "details": {
+                            "dropped": count,
+                            "max_queued_messages": self.limits.settings.max_queued_messages,
+                        },
+                    })
+                })
+                .map_err(event_failure)?;
+        }
+        Ok(())
+    }
+
     fn client_of_session(&self, session: SessionId) -> Option<SharedBytes> {
         self.owner.session_client(session).cloned()
     }
@@ -7021,6 +7084,7 @@ impl Runtime<'_> {
         Ok(())
     }
     fn drain_inputs(&mut self) -> Result<(), Failure> {
+        self.journal_queue_dropped()?;
         // Clock observations support actual work; an empty or blocked ready
         // set must not manufacture owner transitions on every reactor poll.
         // Work that appears later in the drain (a retry its own dispatch
@@ -9982,7 +10046,7 @@ impl Runtime<'_> {
                         // No reconcile event is sent yet.
                         return Err(Failure::plain("unexpected_policy_reconcile_result"));
                     }
-                    Response::Recovery(_) | Response::Stopped => {
+                    Response::Recovery(_) | Response::QueuedCounts(_) | Response::Stopped => {
                         return Err(Failure::plain("unexpected_writer_result"));
                     }
                 }

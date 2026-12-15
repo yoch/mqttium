@@ -828,6 +828,9 @@ pub struct Boot {
 }
 pub enum Request {
     Recovery(Option<RecoveryCursor>),
+    /// Per session, its durable QoS 1/2 obligations: the per-session queue
+    /// bound's counts, read once after recovery.
+    QueuedCounts,
     Session {
         request: u64,
         client: SharedBytes,
@@ -950,6 +953,7 @@ pub enum Response {
         result: Result<WillPage, ReadError>,
     },
     Recovery(Result<RecoveryPage, RecoveryRefused>),
+    QueuedCounts(Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError>),
     Session {
         request: u64,
         result: Result<Session, Failure>,
@@ -3144,6 +3148,23 @@ impl StoreHandle<'_> {
         }
     }
 
+    /// Asks the store for the per-session counts of the queue bound.
+    pub(crate) fn exec_queued_counts(&mut self) -> Result<Option<Response>, Failure> {
+        match self {
+            Self::Threaded(writer) => {
+                writer
+                    .sender
+                    .send(Request::QueuedCounts)
+                    .map_err(|_| Failure::plain("writer_closed"))?;
+                Ok(None)
+            }
+            Self::Direct(direct) => {
+                direct.exec_request(Request::QueuedCounts);
+                Ok(direct.responses.pop_front())
+            }
+        }
+    }
+
     pub(crate) fn exec_closed_collection(
         &mut self,
         collection: ClosedReceiptCollection,
@@ -3200,6 +3221,7 @@ fn business_response(
     match request {
         Request::Stop => Response::Stopped,
         Request::Recovery(cursor) => Response::Recovery(store.recover(cursor, 64)),
+        Request::QueuedCounts => Response::QueuedCounts(store.queued_counts()),
         Request::Session { request, client } => Response::Session {
             request,
             result: session(store, client),
@@ -4357,6 +4379,7 @@ fn answer_for_test(response: &Response) -> Option<EffectId> {
         | Response::Store { effect, .. }
         | Response::Work { effect, .. } => Some(*effect),
         Response::Recovery(_)
+        | Response::QueuedCounts(_)
         | Response::Session { .. }
         | Response::PolicyReconcileDone { .. }
         | Response::Stopped => None,
