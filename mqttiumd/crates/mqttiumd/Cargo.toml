@@ -24,7 +24,7 @@ nix = { version = "=0.30.1", features = ["signal", "time", "user"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pemfile = "=2.2.0"
 serde = { version = "1", features = ["derive"] }
-sha2 = "=0.11.1"
+sha2 = { version = "=0.11.1", features = ["zeroize"] }
 zeroize = "=1.9.2"
 
 [features]
