@@ -4702,7 +4702,12 @@ impl Runtime<'_> {
             .listeners
             .get(listener.index())
             .and_then(|held| held.max_connections)
-            && self.peers.values().filter(|peer| peer.listener == listener).count() >= max
+            && self
+                .peers
+                .values()
+                .filter(|peer| peer.listener == listener)
+                .count()
+                >= max
         {
             Some("listener_connection_limit")
         } else if self

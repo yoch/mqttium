@@ -2604,7 +2604,11 @@ log_dest file ./events.jsonl
     fn the_report_warns_of_unverified_names_and_world_readable_files() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("warnings");
-        let (report, _) = check(&dir, "a.conf", "listener 1883 127.0.0.1\nallow_anonymous true\n");
+        let (report, _) = check(
+            &dir,
+            "a.conf",
+            "listener 1883 127.0.0.1\nallow_anonymous true\n",
+        );
         assert!(report.ok);
         assert!(
             report.warnings.iter().any(|w| w.contains("not verified")),
@@ -2618,7 +2622,10 @@ log_dest file ./events.jsonl
             let (report, _) = check(
                 &dir,
                 "p.conf",
-                &format!("listener 1883 127.0.0.1\npassword_file {}\n", passwd.display()),
+                &format!(
+                    "listener 1883 127.0.0.1\npassword_file {}\n",
+                    passwd.display()
+                ),
             );
             assert_eq!(
                 report.warnings.iter().any(|w| w.contains("world readable")),
