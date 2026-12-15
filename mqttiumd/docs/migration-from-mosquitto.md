@@ -51,6 +51,16 @@ reported and never read. `--db` and `--existing-db` on the command line
 name a durable store and take precedence. The start-up report says which
 store is in use and where (`tests/mosquitto_conf.rs`).
 
+The store creates its files private to the user the broker runs as, mode
+0600, as Mosquitto 2.1.4 creates `mosquitto.db`: the database, its
+write-ahead and shared-memory files, the writer's lock, the log store's
+segments and the images it saves. An existing file keeps its mode: one that
+others can read is named by a start-up warning, as an access or password
+file is. Mosquitto warns of a world-readable `mosquitto.db` and its next
+save writes the file again 0600; here the mode is never changed silently,
+so the warning stays until the operator changes it (`chmod 0600`)
+(`tests/store_file_modes.rs`).
+
 ## MQTT 5 capabilities
 
 | Feature | Today | Who needs it | Decision |

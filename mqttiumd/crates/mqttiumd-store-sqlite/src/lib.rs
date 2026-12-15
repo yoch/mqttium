@@ -69,6 +69,7 @@ mod will;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{
@@ -2491,6 +2492,7 @@ fn writer_lock(path: &Path) -> Result<WriterLease, OpenError> {
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
         .open(&lock_path)
         .map_err(OpenError::WriterLock)?;
     match file.try_lock() {
@@ -2695,7 +2697,21 @@ impl Drop for WriterLease {
     }
 }
 
+/// Opens the database a new store is created in. A missing file is
+/// created first with mode 0600: SQLite would create it 0644, and its
+/// write-ahead and shared-memory files take the database's mode. An
+/// existing file keeps its mode.
 fn connect(path: &Path) -> Result<Connection, OpenError> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(OpenError::WriterLock(error)),
+    }
     let conn = Connection::open(path)?;
     // One writer: a busy database is an error, never a wait.
     conn.busy_timeout(std::time::Duration::ZERO)?;
