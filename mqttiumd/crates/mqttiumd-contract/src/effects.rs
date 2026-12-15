@@ -290,6 +290,11 @@ pub enum Input {
         opened_by: Option<OperationId>,
         reason: crate::session::SessionEndReason,
     },
+    /// The end of a detached session whose owner a policy reload removed:
+    /// it ends whatever its expiry, its Wills are not published.
+    RevokeSession {
+        guard: crate::session::SessionGuard,
+    },
     /// Enable/pump bounded live receipt collection. Only product adapters that
     /// implement the control invoke it; ordinary S0 fixture runs do not.
     MaintainReceipts,

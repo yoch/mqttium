@@ -671,9 +671,9 @@ impl Owner {
                 || joining
                     .session
                     .is_some_and(|s| Self::target_session(&f.command.action) == Some(s))
-                || joining.connection.is_some_and(|c| {
-                    !matches!(f.command.action, SessionAction::Expire { .. }) && f.connection == c
-                })
+                || joining
+                    .connection
+                    .is_some_and(|c| !transportless(&f.command.action) && f.connection == c)
         })
     }
     /// [`Self::lifecycle_joins`], and room among the fenced ends: an
@@ -755,9 +755,28 @@ impl Owner {
             | Input::DetachSession { connection, .. } => {
                 end(connection.session, Some(connection.generation))
             }
-            Input::ExpireSession { guard, .. } => end(guard.session, None),
+            Input::ExpireSession { guard, .. } | Input::RevokeSession { guard } => {
+                end(guard.session, None)
+            }
             _ => None,
         }
+    }
+    /// Every held session: the guard of its current incarnation, its owner
+    /// (None: the shared anonymous principal) and whether a connection is
+    /// bound to it. Read by a policy reload to find whose sessions it ends.
+    pub fn session_owners(
+        &self,
+    ) -> impl Iterator<Item = (SessionGuard, Option<&SharedBytes>, bool)> + '_ {
+        self.sessions.as_slice().iter().map(|s| {
+            (
+                SessionGuard {
+                    session: s.id,
+                    opened_by: s.opened_by,
+                },
+                s.owner.as_ref(),
+                s.connection.is_some(),
+            )
+        })
     }
     /// The client of the stored session `session`, if it is held.
     #[must_use]
@@ -809,8 +828,7 @@ impl Owner {
         self.lifecycle.iter().map(|f| LifecycleProfile {
             client_id: f.client_id.clone(),
             session: Self::target_session(&f.command.action),
-            connection: (!matches!(f.command.action, SessionAction::Expire { .. }))
-                .then_some(f.connection),
+            connection: (!transportless(&f.command.action)).then_some(f.connection),
             opens: f.opens(),
             exclusive: f.exclusive,
             creates_session: f.creates_session,
@@ -893,6 +911,7 @@ impl Owner {
                 | Input::EndSession { .. }
                 | Input::DetachSession { .. }
                 | Input::ExpireSession { .. }
+                | Input::RevokeSession { .. }
         );
         if !is_session_input && !self.lifecycle_enabled {
             return 0;
@@ -1325,6 +1344,47 @@ impl Owner {
         )?;
         Ok(changed(Change::Submit(flight)))
     }
+    /// The end of the detached session `guard` names, whose owner a policy
+    /// reload removed: it ends whatever its expiry, and the store deletes
+    /// its Wills (`SessionEndReason::PolicyRevoked`). Like an expiry it has
+    /// no transport. Nothing when the session is not that detached one.
+    pub(super) fn plan_session_revoke(
+        &self,
+        guard: SessionGuard,
+        draft: &mut Draft,
+    ) -> Result<super::Change, Stop> {
+        let Some(session) = self
+            .session_by_id
+            .get(&guard.session)
+            .and_then(|&idx| self.sessions.as_slice().get(idx))
+        else {
+            return Ok(super::Change::Nothing);
+        };
+        if session.opened_by != guard.opened_by
+            || session.connection.is_some()
+            || self.end_fenced(session.id)
+        {
+            return Ok(super::Change::Nothing);
+        }
+        if self.pubsub.control_pending()
+            || !self.lifecycle_admits(Joining::end(&session.client_id, session.id, None))
+        {
+            return Err(waiting());
+        }
+        let flight = self.session_flight(
+            SessionAction::Close {
+                guard,
+                reason: SessionEndReason::PolicyRevoked,
+            },
+            session.client_id.clone(),
+            ConnectionGeneration::new(0),
+            true,
+            false,
+            false,
+            draft,
+        )?;
+        Ok(changed(Change::Submit(flight)))
+    }
     pub(super) fn plan_session_transport_closed(
         &self,
         connection: ConnectionGeneration,
@@ -1524,7 +1584,7 @@ impl Owner {
                 );
                 draft.emit(|| Effect::SessionChanged {
                     operation,
-                    connection: if matches!(flight.command.action, SessionAction::Expire { .. }) {
+                    connection: if transportless(&flight.command.action) {
                         None
                     } else {
                         Some(flight.connection)
@@ -1941,8 +2001,7 @@ impl Owner {
             || !self.lifecycle_joins(Joining {
                 client_id: &end.client_id,
                 session: Self::target_session(&end.action),
-                connection: (!matches!(end.action, SessionAction::Expire { .. }))
-                    .then_some(end.connection),
+                connection: (!transportless(&end.action)).then_some(end.connection),
                 exclusive: false,
                 creates_session: false,
                 may_fence: true,
@@ -2211,6 +2270,20 @@ impl Owner {
         }
         Ok(())
     }
+}
+
+/// A lifecycle action with no transport: the expiry of a detached session
+/// and the revocation of one. Its flight carries the placeholder generation
+/// 0, which names no connection.
+fn transportless(action: &SessionAction) -> bool {
+    matches!(
+        action,
+        SessionAction::Expire { .. }
+            | SessionAction::Close {
+                reason: SessionEndReason::PolicyRevoked,
+                ..
+            }
+    )
 }
 
 #[cfg(test)]
@@ -3677,6 +3750,56 @@ mod tests {
             owner.connection_of(SessionId::new(2)),
             Some(ConnectionGeneration::new(2))
         );
+    }
+
+    /// A revocation ends a detached session whatever its expiry, as a
+    /// transportless close with the revoked reason; it does nothing to a
+    /// session a connection is bound to, nor to another incarnation.
+    #[test]
+    fn a_revocation_closes_only_the_detached_session_it_names() {
+        let mut owner = world();
+        let first = submit_at(&mut owner, 1, b"kept", SessionExpiry::Never, 0);
+        let (opened_by, _) = known(&mut owner, &first, opened(1, SessionExpiry::Never));
+        let guard = SessionGuard {
+            session: SessionId::new(1),
+            opened_by: Some(opened_by),
+        };
+        // Bound to its connection: nothing.
+        assert!(apply(&mut owner, Input::RevokeSession { guard }).is_empty());
+        assert!(owner.lifecycle.is_empty(), "revoked_a_live_session");
+        detach_at(&mut owner, 1, opened_by, SessionExpiry::Never, 0);
+        // Another incarnation: nothing.
+        let stale = SessionGuard {
+            session: SessionId::new(1),
+            opened_by: None,
+        };
+        assert!(apply(&mut owner, Input::RevokeSession { guard: stale }).is_empty());
+        assert!(owner.lifecycle.is_empty(), "revoked_another_incarnation");
+        apply(&mut owner, Input::RevokeSession { guard });
+        let flight = owner.lifecycle.first().expect("a revocation flight");
+        assert_eq!(
+            flight.command.action,
+            SessionAction::Close {
+                guard,
+                reason: SessionEndReason::PolicyRevoked,
+            }
+        );
+        let effects = answer(
+            &mut owner,
+            StoreOutcome::Committed(CommitFacts::SessionLifecycle(closed(1))),
+        );
+        assert!(
+            effects.iter().any(|(_, e)| matches!(
+                e,
+                Effect::SessionChanged {
+                    connection: None,
+                    change: SessionChange::Closed { .. },
+                    ..
+                }
+            )),
+            "revocation_named_a_connection: {effects:?}"
+        );
+        assert!(owner.sessions.is_empty());
     }
 
     #[test]

@@ -322,7 +322,8 @@ impl LifecycleQueue {
             || matches!(&self.current, Some((Place::Close(_) | Place::Unsettled(_), id)) if id.connection == Some(generation))
     }
 
-    /// Whether `input` waits already: an expiry or a close is queued once.
+    /// Whether `input` waits already: an expiry, a revocation or a close is
+    /// queued once.
     /// Looks only among the operations of its session or generation.
     pub(in crate::runtime) fn holds(&self, input: &Input) -> bool {
         let same = |w: &Waiting| w.input == *input;
@@ -343,7 +344,7 @@ impl LifecycleQueue {
                     .any(|(p, w)| *p == place && same(w))
         };
         match input {
-            Input::ExpireSession { guard, .. } => self
+            Input::ExpireSession { guard, .. } | Input::RevokeSession { guard } => self
                 .expiry_of
                 .range((guard.session, 0)..)
                 .take_while(|(s, _)| *s == guard.session)
