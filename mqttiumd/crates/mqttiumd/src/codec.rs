@@ -3274,11 +3274,14 @@ mod tests {
             (0x34, mqttiumd_contract::packet::Qos::ExactlyOnce),
             (0x0c, mqttiumd_contract::packet::Qos::AtLeastOnce),
         ] {
-            let Ok(Packet::Connect(Connect { will: Some(will), .. })) = decode(
+            let Ok(Packet::Connect(Connect {
+                will: Some(will), ..
+            })) = decode(
                 0x10,
                 &will_connect(EXPIRY, &[], flags, b"a/b", b"offline"),
                 BOUNDS,
-            ) else {
+            )
+            else {
                 panic!("Will flags {flags:#04x} refused");
             };
             assert_eq!(will.qos, qos);
