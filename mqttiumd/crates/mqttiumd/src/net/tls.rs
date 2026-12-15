@@ -298,6 +298,32 @@ fn spill(scratch: &mut ReactorScratch, offset: usize, deadline: Instant) -> Box<
     })
 }
 
+/// The bytes a record adds around its plaintext under the negotiated
+/// suite: TLS 1.3, header, content type and tag (22); TLS 1.2 AES-GCM,
+/// header, explicit nonce and tag (29); TLS 1.2 ChaCha20-Poly1305, header
+/// and tag (21). Any other suite is refused (none is offered).
+fn record_overhead(tls: &ServerConnection) -> Result<usize, &'static str> {
+    use rustls::CipherSuite as Suite;
+    match tls.negotiated_cipher_suite().map(|suite| suite.suite()) {
+        Some(
+            Suite::TLS13_AES_128_GCM_SHA256
+            | Suite::TLS13_AES_256_GCM_SHA384
+            | Suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ) => Ok(RECORD_OVERHEAD),
+        Some(
+            Suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+            | Suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+            | Suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            | Suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        ) => Ok(29),
+        Some(
+            Suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+            | Suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ) => Ok(21),
+        _ => Err("tls_application_boundary"),
+    }
+}
+
 fn frame_ciphertext(
     tls: &mut ServerConnection,
     header: &[u8],
@@ -312,7 +338,7 @@ fn frame_ciphertext(
     if total == 0 || total > MAX_PACKET_BYTES || tls.wants_write() {
         return Err("tls_application_boundary");
     }
-    let expected = total + total.div_ceil(RECORD_BODY) * RECORD_OVERHEAD;
+    let expected = total + total.div_ceil(RECORD_BODY) * record_overhead(tls)?;
     ciphertext.clear();
     ciphertext
         .try_reserve_exact(expected)

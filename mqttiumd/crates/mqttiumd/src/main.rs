@@ -44,6 +44,55 @@ fn serving_mode(
     }
 }
 
+/// The listeners of a launch. Without a configuration file: one, on
+/// `--listen` (127.0.0.1:1883 by default), anonymous plain TCP or the
+/// pinned-certificate TLS of the command line. With a file: its listeners;
+/// `--listen` and the TLS options then apply only to a file with one
+/// listener, which they readdress or secure.
+fn command_line_listeners(
+    file: Option<Vec<config::ParsedListener>>,
+    listen: Option<std::net::SocketAddr>,
+    pinned: Option<TlsFiles>,
+) -> Result<Vec<config::ParsedListener>, String> {
+    let Some(mut listeners) = file else {
+        let listen = listen
+            .unwrap_or_else(|| std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1883)));
+        return Ok(vec![config::ParsedListener {
+            port: listen.port(),
+            bind: config::BindTo::Address(listen.ip()),
+            security: config::SecurityScope {
+                allow_anonymous: Some(pinned.is_none()),
+                // The native profile refuses an empty ClientID; a
+                // configuration file follows Mosquitto's default (true).
+                allow_zero_length_clientid: Some(false),
+                auto_id_prefix: Some(config::DEFAULT_AUTO_ID_PREFIX.to_owned()),
+                ..config::SecurityScope::default()
+            },
+            transport: pinned.map_or(
+                config::ListenerTransport::Plain,
+                config::ListenerTransport::Pinned,
+            ),
+        }]);
+    };
+    if listen.is_none() && pinned.is_none() {
+        return Ok(listeners);
+    }
+    let [single] = listeners.as_mut_slice() else {
+        return Err(
+            "--listen and the TLS options need a configuration file with exactly one listener"
+                .to_owned(),
+        );
+    };
+    if let Some(listen) = listen {
+        single.port = listen.port();
+        single.bind = config::BindTo::Address(listen.ip());
+    }
+    if let Some(files) = pinned {
+        single.transport = config::ListenerTransport::Pinned(files);
+    }
+    Ok(listeners)
+}
+
 fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, String> {
     let raw: Vec<String> = args_iter.collect();
     // First pass: check for `-c` / `--config PATH` so explicit CLI flags can
@@ -100,10 +149,9 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
     let mut storage_mode_from_file = loaded.as_ref().map(|c| c.storage_mode);
     let mut storage_mode_name: Option<String> = None;
     let mut snapshot_interval_secs: Option<u64> = None;
-    let mut listen = loaded
-        .as_ref()
-        .map(|c| c.listen)
-        .unwrap_or_else(|| "127.0.0.1:1883".parse().expect("valid default listen"));
+    let file_listeners = loaded.as_ref().map(|c| c.listeners.clone());
+    let user = loaded.as_ref().and_then(|c| c.user.clone());
+    let mut listen: Option<std::net::SocketAddr> = None;
     let mut events = loaded.as_ref().and_then(config::ParsedConfig::journal_file);
     let sinks = loaded.as_ref().map(|c| c.sinks.clone()).unwrap_or_default();
     let settings = loaded
@@ -140,15 +188,7 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         .map(|parsed| parsed.auth.clone())
         .unwrap_or_default();
     let mut hooks = Hooks::default();
-    let (mut cert, mut key, mut client_ca, mut identities) = match loaded.and_then(|c| c.tls) {
-        Some(tls) => (
-            Some(tls.cert),
-            Some(tls.key),
-            Some(tls.client_ca),
-            Some(tls.identities),
-        ),
-        None => (None, None, None, None),
-    };
+    let (mut cert, mut key, mut client_ca, mut identities) = (None, None, None, None);
     let mut db_cli_set = false;
     let mut existing_db_cli_set = false;
 
@@ -182,9 +222,11 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
                 snapshot_interval_secs = Some(secs);
             }
             "--listen" => {
-                listen = value
-                    .parse()
-                    .map_err(|_| "invalid listen address".to_owned())?;
+                listen = Some(
+                    value
+                        .parse()
+                        .map_err(|_| "invalid listen address".to_owned())?,
+                );
             }
             "--events" => events = Some(PathBuf::from(value)),
             "--event-level" => {
@@ -296,7 +338,24 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         }
     }
 
-    let tls = cert.is_some() || key.is_some() || client_ca.is_some() || identities.is_some();
+    let pinned = match (cert, key, client_ca, identities) {
+        (None, None, None, None) => None,
+        (Some(cert), Some(key), Some(client_ca), Some(identities)) => Some(TlsFiles {
+            cert,
+            key,
+            client_ca,
+            identities,
+        }),
+        _ => {
+            return Err(
+                "TLS requires --tls-cert, --tls-key, --client-ca and --identities".to_owned(),
+            );
+        }
+    };
+    let listeners = command_line_listeners(file_listeners, listen, pinned)?;
+    let tls = listeners
+        .iter()
+        .any(|listener| !matches!(listener.transport, config::ListenerTransport::Plain));
     let (mode, reason) = serving_mode(io_threads, tls, delivery_shards)?;
     match mode {
         IoMode::SingleOwner => mqttiumd::net::configure_single_owner(),
@@ -371,26 +430,13 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         db,
         require_existing_db,
         storage_mode,
-        listen,
+        listeners,
+        user,
         events,
         sinks,
         event_level,
         limits,
         hooks,
-        tls: match (cert, key, client_ca, identities) {
-            (None, None, None, None) => None,
-            (Some(cert), Some(key), Some(client_ca), Some(identities)) => Some(TlsFiles {
-                cert,
-                key,
-                client_ca,
-                identities,
-            }),
-            _ => {
-                return Err(
-                    "TLS requires --tls-cert, --tls-key, --client-ca and --identities".to_owned(),
-                );
-            }
-        },
         delivery_shards,
         settings,
         auth,

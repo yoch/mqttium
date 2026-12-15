@@ -180,8 +180,10 @@ mqttiumd_io_threads 2
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A listener without `allow_anonymous` starts, as Mosquitto's does: its
+/// anonymous clients are refused at CONNECT (`listeners_wire.rs`).
 #[test]
-fn explicit_listener_without_allow_anonymous_is_refused() {
+fn explicit_listener_without_allow_anonymous_starts_closed() {
     let dir = temp_dir("implicit-anon");
     let conf = dir.join("mosquitto.conf");
     std::fs::write(
@@ -193,22 +195,17 @@ log_dest file ./events.jsonl
 ",
     )
     .unwrap();
-
     let out = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
         .args(["check-config", conf.to_str().unwrap()])
         .output()
         .expect("check-config");
-    assert!(!out.status.success());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(parsed["ok"], false);
-
-    let run_out = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
-        .args(["-c", conf.to_str().unwrap()])
-        .output()
-        .expect("run -c");
-    assert!(!run_out.status.success());
-    assert!(!dir.join("events.jsonl").exists());
-
+    assert_eq!(parsed["ok"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -449,5 +446,77 @@ fn check_config_names_what_the_launch_still_needs_from_the_command_line() {
     let _ = started.kill();
     let _ = started.wait();
     assert!(line.starts_with("mqttiumd ready "), "{line:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- L17 slice D ---
+
+/// `check-config` on the listener shapes of real configurations: several
+/// listeners, a bare listener, TLS without client certificate with
+/// `tls_version`, and the refusals (the pinned-certificate listener with
+/// another one, a TLS version below 1.2).
+#[test]
+fn check_config_listener_matrix() {
+    let dir = temp_dir("listener-matrix");
+    let check = |name: &str, body: &str| -> serde_json::Value {
+        let conf = dir.join(name);
+        std::fs::write(&conf, body).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["check-config", conf.to_str().unwrap()])
+            .output()
+            .expect("check-config");
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(out.status.success(), parsed["ok"] == true, "{name}");
+        parsed
+    };
+    let blocking = |report: &serde_json::Value| -> Vec<String> {
+        report["directives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["status"] == "blocking")
+            .map(|d| d["directive"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    for (name, body) in [
+        ("bare.conf", "listener 1883\nallow_anonymous true\n"),
+        (
+            "two.conf",
+            "listener 1883\nallow_anonymous true\nlistener 8883\ncertfile s.crt\nkeyfile s.key\ncafile ca.crt\ntls_version tlsv1.2\n",
+        ),
+        (
+            "scoped.conf",
+            "per_listener_settings true\nlistener 1883 127.0.0.1\nallow_anonymous true\nlistener 1884 0.0.0.0\nallow_anonymous false\n",
+        ),
+        (
+            "server-only.conf",
+            "listener 8883\ncertfile s.crt\nkeyfile s.key\nrequire_certificate false\ntls_version tlsv1.3\n",
+        ),
+        (
+            "localhost.conf",
+            "listener 1883 localhost\nallow_anonymous true\n",
+        ),
+    ] {
+        let report = check(name, body);
+        assert_eq!(report["ok"], true, "{name}: {report}");
+        assert!(blocking(&report).is_empty(), "{name}");
+    }
+    let tls11 = check(
+        "tls11.conf",
+        "listener 8883\ncertfile s.crt\nkeyfile s.key\ntls_version tlsv1.1\n",
+    );
+    assert_eq!(blocking(&tls11), ["tls_version"]);
+    let pinned = check(
+        "pinned-and-plain.conf",
+        "listener 8883\ncertfile s.crt\nkeyfile s.key\ncafile ca.crt\nrequire_certificate true\nmqttiumd_identities ids.json\nlistener 1883 127.0.0.1\n",
+    );
+    assert_eq!(pinned["ok"], false);
+    assert!(
+        pinned["errors"].as_array().unwrap().iter().any(|e| e
+            .as_str()
+            .unwrap()
+            .contains("cannot be combined with another listener")),
+        "{pinned}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

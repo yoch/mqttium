@@ -86,12 +86,18 @@ fn paths_collide_with_db(events: &std::path::Path, db: &std::path::Path) -> bool
 }
 
 /// Prepares the process right after the configuration is read and before
-/// anything is opened (the privilege drop). Today the process keeps the
-/// identity it was started with.
-#[allow(clippy::unnecessary_wraps)]
+/// anything is opened: started as root, the broker drops to `user` (by
+/// default `mosquitto`) in the fixed order of `privileges`; otherwise
+/// `user` has no effect.
 fn prepare_process(config: &Config) -> Result<(), Failure> {
-    let _ = config;
-    Ok(())
+    match crate::privileges::drop_privileges(&mut crate::privileges::System, config.user.as_deref())
+    {
+        Ok(_) => Ok(()),
+        Err(reason) => {
+            eprintln!("mqttiumd: {reason}");
+            Err(Failure::plain("privilege_drop_refused"))
+        }
+    }
 }
 
 /// Installs the handlers of the signals the broker answers: today SIGINT
@@ -104,9 +110,225 @@ fn install_signals(
     ctrlc::set_handler(move || waiter.stop(&signal)).map_err(|_| Failure::plain("signal_handler"))
 }
 
-/// Binds the listeners of the configuration: one today.
-fn bind_listeners(listen: &SocketAddr) -> Result<TcpListener, Failure> {
-    TcpListener::bind(listen).map_err(|_| Failure::plain("listen_unavailable"))
+/// A listener of the run: its runtime form, and the addresses it binds.
+pub(super) struct Endpoint {
+    pub(super) runtime: ListenerRuntime,
+    pub(super) bind: Bind,
+}
+
+/// The addresses a listener binds.
+pub(super) struct Bind {
+    pub(super) listener: security::ListenerId,
+    pub(super) addresses: Vec<SocketAddr>,
+    /// Whether the IPv6 address may be missing from the host: a listener
+    /// on every interface, or on the loopback.
+    pub(super) optional_v6: bool,
+}
+
+impl Endpoint {
+    /// The single listener of a test run: `listen`, plain anonymous TCP or
+    /// the pinned-certificate TLS of `security`.
+    #[cfg(test)]
+    pub(super) fn single(listen: SocketAddr, security: Option<&Security>) -> Vec<Self> {
+        ListenerRuntime::single(security)
+            .into_iter()
+            .map(|runtime| Self {
+                bind: Bind {
+                    listener: runtime.id,
+                    addresses: vec![listen],
+                    optional_v6: false,
+                },
+                runtime,
+            })
+            .collect()
+    }
+}
+
+/// The endpoints of the configured listeners: their TLS loaded, their
+/// host names resolved.
+fn prepare_listeners(
+    listeners: &[crate::config::ParsedListener],
+) -> Result<(Vec<Endpoint>, Option<Security>), Failure> {
+    use crate::config::{BindTo, ListenerTransport, TlsFloor};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+    let mut endpoints = Vec::with_capacity(listeners.len());
+    let mut pinned = None;
+    for (index, listener) in listeners.iter().enumerate() {
+        let id = security::ListenerId(
+            u16::try_from(index).map_err(|_| Failure::plain("listener_count"))?,
+        );
+        let port = listener.port;
+        let (bind, optional_v6) = match &listener.bind {
+            BindTo::Every => (
+                vec![
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+                    SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+                ],
+                true,
+            ),
+            BindTo::Loopback => (
+                vec![
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+                ],
+                true,
+            ),
+            BindTo::Address(ip) => (vec![SocketAddr::new(*ip, port)], false),
+            BindTo::Host(host) => {
+                let mut addresses: Vec<SocketAddr> = (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map(Iterator::collect)
+                    .unwrap_or_default();
+                // IPv4 first, then IPv6, each once.
+                addresses.sort_by_key(|address| (matches!(address.ip(), IpAddr::V6(_)), *address));
+                addresses.dedup();
+                if addresses.is_empty() {
+                    eprintln!("mqttiumd: listener {port}: the host name `{host}` does not resolve");
+                    return Err(Failure::plain("listen_host_unresolved"));
+                }
+                (addresses, false)
+            }
+        };
+        let (mode, tls, min_tls_version) = match &listener.transport {
+            ListenerTransport::Plain => {
+                (SecurityMode::Open, None, rustls::ProtocolVersion::TLSv1_3)
+            }
+            ListenerTransport::ServerOnly { cert, key, floor } => {
+                let tls12 = *floor == TlsFloor::Tls12;
+                let config = security::server_only(cert, key, tls12).map_err(Failure::plain)?;
+                let min = if tls12 {
+                    rustls::ProtocolVersion::TLSv1_2
+                } else {
+                    rustls::ProtocolVersion::TLSv1_3
+                };
+                (SecurityMode::Open, Some(config), min)
+            }
+            ListenerTransport::Pinned(files) => {
+                let loaded = Security::load(files).map_err(Failure::plain)?;
+                let config = loaded.tls.clone();
+                pinned = Some(loaded);
+                (
+                    SecurityMode::PinnedMtls,
+                    Some(config),
+                    rustls::ProtocolVersion::TLSv1_3,
+                )
+            }
+        };
+        let mode = if mode == SecurityMode::Open && listener.security.password_file.is_some() {
+            SecurityMode::Credential
+        } else {
+            mode
+        };
+        endpoints.push(Endpoint {
+            runtime: ListenerRuntime {
+                id,
+                mode,
+                tls,
+                min_tls_version,
+                scope: listener.security.clone(),
+            },
+            bind: Bind {
+                listener: id,
+                addresses: bind,
+                optional_v6,
+            },
+        });
+    }
+    Ok((endpoints, pinned))
+}
+
+/// One listening socket: IPv6 sockets are IPv6-only, so that a listener on
+/// every interface holds one IPv4 and one IPv6 socket, as Mosquitto does.
+fn bind_socket(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(address),
+        socket2::Type::STREAM,
+        None,
+    )?;
+    if address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+
+/// Binds every address of every listener, in order. A listener of port 0
+/// binds its other addresses on the port its first one received. A port
+/// the process may not bind is refused with what it needs.
+fn bind_listeners(binds: &[Bind]) -> Result<Vec<(security::ListenerId, TcpListener)>, Failure> {
+    let mut sockets = Vec::new();
+    for endpoint in binds {
+        let mut port = None;
+        for address in &endpoint.addresses {
+            let mut address = *address;
+            if address.port() == 0
+                && let Some(port) = port
+            {
+                address.set_port(port);
+            }
+            match bind_socket(address) {
+                Ok(socket) => {
+                    port = Some(
+                        socket
+                            .local_addr()
+                            .map_err(|_| Failure::plain("listen_address"))?
+                            .port(),
+                    );
+                    sockets.push((endpoint.listener, socket));
+                }
+                // A host without IPv6 serves the listener on IPv4 alone.
+                Err(error)
+                    if endpoint.optional_v6
+                        && address.is_ipv6()
+                        && (error.kind() == std::io::ErrorKind::AddrNotAvailable
+                            || error.raw_os_error() == Some(nix::libc::EAFNOSUPPORT)) => {}
+                Err(error) => {
+                    eprintln!(
+                        "mqttiumd: listener {address}: {}",
+                        crate::privileges::bind_refusal(address.port(), &error)
+                    );
+                    return Err(Failure::plain(
+                        if error.kind() == std::io::ErrorKind::PermissionDenied
+                            && address.port() < 1024
+                        {
+                            "listen_port_needs_cap_net_bind_service"
+                        } else {
+                            "listen_unavailable"
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    Ok(sockets)
+}
+
+/// How the start-up report names what a listener exposes.
+fn listener_mode(listener: &ListenerRuntime) -> String {
+    let transport = match (&listener.tls, listener.mode) {
+        (None, _) => "plain TCP".to_owned(),
+        (Some(_), SecurityMode::PinnedMtls) => "TLS 1.3, pinned client certificates".to_owned(),
+        (Some(_), _) if listener.min_tls_version == rustls::ProtocolVersion::TLSv1_2 => {
+            "TLS 1.2 and 1.3, no client certificate".to_owned()
+        }
+        (Some(_), _) => "TLS 1.3, no client certificate".to_owned(),
+    };
+    let anonymous = listener.scope.allow_anonymous == Some(true);
+    let passwords = listener.scope.password_file.is_some();
+    let access = match (listener.mode, anonymous, passwords) {
+        (SecurityMode::PinnedMtls, _, _) => "clients identified by their certificate",
+        (_, true, true) => "passwords checked, anonymous clients accepted",
+        (_, true, false) => "anonymous clients accepted",
+        (_, false, true) => "passwords checked",
+        (_, false, false) => "every client refused (no password_file, allow_anonymous false)",
+    };
+    if listener.tls.is_none() && passwords {
+        format!("{transport}, {access}, credentials in clear")
+    } else {
+        format!("{transport}, {access}")
+    }
 }
 
 /// The start-up pass of the access policy over the recovered store, after
@@ -159,18 +381,17 @@ pub fn run(config: Config) -> Result<(), Failure> {
     // The experimental single-owner mode (`configure_single_owner`) serves
     // plain TCP without delivery shards: a library caller is refused here,
     // before anything is opened, as the command line refuses it.
-    if crate::net::single_owner() && (config.tls.is_some() || config.delivery_shards > 0) {
+    let any_tls = config
+        .listeners
+        .iter()
+        .any(|listener| !matches!(listener.transport, crate::config::ListenerTransport::Plain));
+    if crate::net::single_owner() && (any_tls || config.delivery_shards > 0) {
         let failure = Failure::plain("single_owner_unsupported");
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
         return Err(failure);
     }
-    let security = match &config.tls {
-        Some(files) => Security::load(files).map(Some).map_err(Failure::plain),
-        None if config.listen.ip().is_loopback() => Ok(None),
-        None => Err(Failure::plain("cleartext_requires_loopback")),
-    };
-    let security = match security {
-        Ok(security) => security,
+    let (endpoints, security) = match prepare_listeners(&config.listeners) {
+        Ok(prepared) => prepared,
         Err(failure) => {
             let _ = events.emit("startup_or_runtime_refused", failure.fields());
             return Err(failure);
@@ -219,7 +440,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             direct.set_access(access);
         }
         let result = run_inner_with(
-            &config.listen,
+            endpoints,
             config.hooks,
             &events,
             cancel.clone(),
@@ -263,7 +484,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         store_access,
     )?;
     let result = run_inner_with(
-        &config.listen,
+        endpoints,
         config.hooks,
         &events,
         cancel.clone(),
@@ -488,13 +709,20 @@ fn trace_report(stopped_journalled: bool, result_ok: bool) -> crate::model_trace
 /// Accepts on its own thread so that the reactor never polls the listener.
 /// The lane is bounded: a reactor that does not take connections leaves
 /// them in the kernel backlog.
+/// One acceptor per listening socket, each with its own lane: a lane held
+/// at its listener's handshake bound never holds another listener's.
 pub(super) struct Acceptor {
     accepted: std::sync::mpsc::Receiver<Result<std::net::TcpStream, ()>>,
     pub(super) handle: thread::JoinHandle<()>,
+    /// The listener the socket belongs to.
+    pub(super) listener: security::ListenerId,
+    /// The socket's own address.
+    pub(super) address: SocketAddr,
 }
 
 impl Acceptor {
     fn spawn(
+        id: security::ListenerId,
         listener: TcpListener,
         cancel: Arc<AtomicBool>,
         wake: crate::wake::Wake,
@@ -502,6 +730,9 @@ impl Acceptor {
         listener
             .set_nonblocking(false)
             .map_err(|_| Failure::plain("listen_blocking"))?;
+        let address = listener
+            .local_addr()
+            .map_err(|_| Failure::plain("listen_address"))?;
         let (sender, accepted) = std::sync::mpsc::sync_channel(4);
         let handle = thread::Builder::new()
             .name("mqttiumd-acceptor".into())
@@ -535,7 +766,12 @@ impl Acceptor {
                 }
             })
             .map_err(|_| Failure::plain("acceptor_spawn"))?;
-        Ok(Self { accepted, handle })
+        Ok(Self {
+            accepted,
+            handle,
+            listener: id,
+            address,
+        })
     }
 
     /// An acceptor whose lane the test fills itself, without a listener.
@@ -546,13 +782,23 @@ impl Acceptor {
         Self {
             accepted,
             handle: thread::spawn(|| {}),
+            listener: security::ListenerId(0),
+            address: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
         }
     }
 
     /// The cancel flag is already set. One local connection ends the
     /// blocking accept; the listener closes with the thread.
-    fn stop(self, address: SocketAddr) {
+    fn stop(self) {
         drop(self.accepted);
+        // A socket on every interface is reached on the loopback.
+        let mut address = self.address;
+        if address.ip().is_unspecified() {
+            address.set_ip(match address {
+                SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
         let _ = std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200));
         let deadline = Instant::now() + Duration::from_secs(1);
         while !self.handle.is_finished() && Instant::now() < deadline {
@@ -1045,11 +1291,28 @@ pub(super) enum AcceptLane<T> {
 /// connections wait in the listener's backlog.
 pub(super) fn accept_some(
     runtime: &mut Runtime<'_>,
+    acceptors: &[Acceptor],
+    cancel: &AtomicBool,
+) -> Result<Option<bool>, Failure> {
+    let mut drained = true;
+    for acceptor in acceptors {
+        match accept_lane(runtime, acceptor, cancel)? {
+            Some(lane_drained) => drained &= lane_drained,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(drained))
+}
+
+/// `accept_some` on the lane of one acceptor.
+fn accept_lane(
+    runtime: &mut Runtime<'_>,
     acceptor: &Acceptor,
     cancel: &AtomicBool,
 ) -> Result<Option<bool>, Failure> {
     accept_from(
         runtime,
+        acceptor.listener,
         || match acceptor.accepted.try_recv() {
             Ok(Ok(stream)) => Ok(AcceptLane::Accepted(stream)),
             Ok(Err(())) => Err(Failure::plain("accept_failed")),
@@ -1062,7 +1325,7 @@ pub(super) fn accept_some(
             }
             Err(TryRecvError::Disconnected) => Err(Failure::plain("accept_failed")),
         },
-        |runtime, stream| runtime.accept(ListenerId(0), stream).map(drop),
+        |runtime, stream| runtime.accept(acceptor.listener, stream).map(drop),
     )
 }
 
@@ -1071,11 +1334,12 @@ pub(super) fn accept_some(
 /// deterministic replay takes its own lane through it.
 pub(super) fn accept_from<'r, T>(
     runtime: &mut Runtime<'r>,
+    listener: security::ListenerId,
     mut next: impl FnMut() -> Result<AcceptLane<T>, Failure>,
     mut take: impl FnMut(&mut Runtime<'r>, T) -> Result<(), Failure>,
 ) -> Result<Option<bool>, Failure> {
     for _ in 0..32 {
-        if !runtime.admits_handshake() {
+        if !runtime.admits_handshake(listener) {
             break;
         }
         if runtime.accept_waits_for_close_credit() {
@@ -1266,8 +1530,7 @@ pub(super) fn owner_step_end(
 /// wake-ups (`hold_wakes` is a no-op in this mode).
 fn serve_single_owner(
     runtime: &mut Runtime<'_>,
-    acceptor: &Acceptor,
-    #[allow(unused_variables)] address: SocketAddr,
+    acceptors: &[Acceptor],
     cancel: &AtomicBool,
 ) -> Result<(), Failure> {
     let mut leftover = true;
@@ -1277,11 +1540,11 @@ fn serve_single_owner(
         #[cfg(test)]
         AFTER_SERVE_CANCEL_CHECK.with(|seam| {
             if let Some(seam) = seam.borrow_mut().as_mut() {
-                seam(acceptor, address);
+                seam(&acceptors[0], acceptors[0].address);
             }
         });
         let now = owner_poll(runtime, leftover, deferred)?;
-        let accepts_drained = match accept_some(runtime, acceptor, cancel)? {
+        let accepts_drained = match accept_some(runtime, acceptors, cancel)? {
             Some(drained) => drained,
             None => return Ok(()),
         };
@@ -1373,7 +1636,7 @@ pub(super) fn run_inner(
     delivery_shards: usize,
 ) -> Result<(), Failure> {
     run_inner_with(
-        listen,
+        Endpoint::single(*listen, security.as_ref()),
         hooks,
         events,
         cancel,
@@ -1393,7 +1656,7 @@ pub(super) fn run_inner(
 /// `cancel` again.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_inner_with(
-    listen: &SocketAddr,
+    endpoints: Vec<Endpoint>,
     hooks: Hooks,
     events: &Events,
     cancel: Arc<AtomicBool>,
@@ -1410,7 +1673,10 @@ pub(super) fn run_inner_with(
     // The single-owner prototype serves plain TCP without delivery shards
     // (the command line refuses the rest; a library caller is refused here).
     if crate::net::single_owner()
-        && (SecurityMode::of(security.as_ref()).is_pinned() || delivery_shards > 0)
+        && (endpoints
+            .iter()
+            .any(|endpoint| endpoint.runtime.tls.is_some())
+            || delivery_shards > 0)
     {
         return Err(Failure::plain("single_owner_unsupported"));
     }
@@ -1456,6 +1722,11 @@ pub(super) fn run_inner_with(
     if let Some(access) = access {
         runtime.swap_access(access);
     }
+    let (runtimes, binds): (Vec<_>, Vec<_>) = endpoints
+        .into_iter()
+        .map(|endpoint| (endpoint.runtime, endpoint.bind))
+        .unzip();
+    runtime.listeners = runtimes;
     let (epoch, incarnation) = (runtime.epoch, runtime.incarnation);
     let result = (|| {
         let mut recovery = Recovery::default();
@@ -1630,10 +1901,18 @@ pub(super) fn run_inner_with(
             |s| s.user_version,
         );
         check_startup_cancel(&cancel)?;
-        let listener = bind_listeners(listen)?;
-        let address = listener
-            .local_addr()
-            .map_err(|_| Failure::plain("listen_address"))?;
+        let sockets = bind_listeners(&binds)?;
+        let mut bound = Vec::with_capacity(sockets.len());
+        for (id, socket) in &sockets {
+            let address = socket
+                .local_addr()
+                .map_err(|_| Failure::plain("listen_address"))?;
+            bound.push((*id, address));
+        }
+        let address = bound
+            .first()
+            .map(|(_, address)| *address)
+            .ok_or_else(|| Failure::plain("listen_unavailable"))?;
         check_startup_cancel(&cancel)?;
         let profile = if runtime.listeners.iter().any(|l| l.mode.is_pinned()) {
             "mtls-will-pubsub-v1"
@@ -1807,22 +2086,48 @@ pub(super) fn run_inner_with(
                 );
             }
         }
-        let acceptor = Acceptor::spawn(listener, cancel.clone(), runtime.wake.clone())?;
+        // The start-up report: what each socket exposes, and how. It
+        // follows the readiness line, which stays the first.
+        // A reader that stopped after the readiness line (a closed pipe)
+        // never stops the broker.
+        {
+            use std::io::Write as _;
+            let mut out = std::io::stdout().lock();
+            for (id, address) in &bound {
+                if let Some(listener) = runtime.listeners.get(id.index()) {
+                    let _ = writeln!(
+                        out,
+                        "mqttiumd listener {address}: {}",
+                        listener_mode(listener)
+                    );
+                }
+            }
+            let _ = out.flush();
+        }
+        let mut acceptors = Vec::with_capacity(sockets.len());
+        for (id, socket) in sockets {
+            acceptors.push(Acceptor::spawn(
+                id,
+                socket,
+                cancel.clone(),
+                runtime.wake.clone(),
+            )?);
+        }
         let served = (|| {
             if inline {
-                return serve_single_owner(&mut runtime, &acceptor, address, &cancel);
+                return serve_single_owner(&mut runtime, &acceptors, &cancel);
             }
             while !cancel.load(Ordering::Relaxed) {
                 #[cfg(test)]
                 AFTER_SERVE_CANCEL_CHECK.with(|seam| {
                     if let Some(seam) = seam.borrow_mut().as_mut() {
-                        seam(&acceptor, address);
+                        seam(&acceptors[0], address);
                     }
                 });
                 let before = runtime.progress;
                 // Whether this pass took every accepted transport: only then
                 // may the pass end in a wait without a confirming pass.
-                let accepts_drained = match accept_some(&mut runtime, &acceptor, &cancel)? {
+                let accepts_drained = match accept_some(&mut runtime, &acceptors, &cancel)? {
                     Some(drained) => drained,
                     None => return Ok(()),
                 };
@@ -1865,7 +2170,9 @@ pub(super) fn run_inner_with(
             }
             Ok(())
         })();
-        acceptor.stop(address);
+        for acceptor in acceptors {
+            acceptor.stop();
+        }
         served
     })();
     cancel.store(true, Ordering::Relaxed);

@@ -145,7 +145,15 @@ impl ListenerRuntime {
             mode: SecurityMode::of(security),
             tls: security.map(|security| security.tls.clone()),
             min_tls_version: rustls::ProtocolVersion::TLSv1_3,
-            scope: crate::config::SecurityScope::default(),
+            // As the command line's listener: anonymous on plain TCP; an
+            // empty ClientID refused (the native profile; a configuration
+            // file follows Mosquitto's default instead).
+            scope: crate::config::SecurityScope {
+                allow_anonymous: Some(security.is_none()),
+                allow_zero_length_clientid: Some(false),
+                auto_id_prefix: Some(crate::config::DEFAULT_AUTO_ID_PREFIX.to_owned()),
+                ..crate::config::SecurityScope::default()
+            },
         }]
     }
 }
@@ -720,6 +728,38 @@ impl Security {
             policy,
         })
     }
+}
+
+/// The TLS configuration of a listener without client certificate: the
+/// server is authenticated by its certificate, clients authenticate in
+/// MQTT. TLS 1.3, and TLS 1.2 when `tls12` (the floor `tls_version
+/// tlsv1.2`, or no `tls_version`). The TLS 1.2 suites of the provider are
+/// all ECDHE with an AEAD cipher (AES-GCM, ChaCha20-Poly1305): no CBC and
+/// no static key exchange. No session is resumed: no server-side session
+/// storage, no ticket, no early data.
+pub fn server_only(
+    cert: &Path,
+    key: &Path,
+    tls12: bool,
+) -> Result<Arc<ServerConfig>, &'static str> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let versions: &[&'static rustls::SupportedProtocolVersion] = if tls12 {
+        &[&rustls::version::TLS13, &rustls::version::TLS12]
+    } else {
+        &[&rustls::version::TLS13]
+    };
+    let chain = certificates(cert)?;
+    let mut config = ServerConfig::builder_with_details(provider, Arc::new(CertificateClock))
+        .with_protocol_versions(versions)
+        .map_err(|_| "tls_configuration")?
+        .with_no_client_auth()
+        .with_single_cert(chain, private_key(key)?)
+        .map_err(|_| "server_certificate_key_mismatch")?;
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    config.max_early_data_size = 0;
+    config.send_half_rtt_data = false;
+    Ok(Arc::new(config))
 }
 
 fn certificate_time() -> Option<UnixTime> {
