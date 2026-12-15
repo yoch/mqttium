@@ -257,3 +257,47 @@ fn clients_that_do_not_read_are_owed_at_most_one_frame_for_their_pingreqs() {
         "more than one frame owed to a client that does not read: {owed:?}"
     );
 }
+
+/// The known limit (product guide, "Bounds and transport"): the room of an
+/// output is read when the packets are taken, not reserved. A client whose
+/// output is empty sends 32 PINGREQs, all taken in one visit; before their
+/// answers are dispatched, other frames to that same connection (QoS 0
+/// deliveries, a delivery shard's writes; here written directly) take the
+/// whole room. The answers then wait in the effect box: the packets of
+/// that one visit, until the client reads. Reserving each answer's place
+/// in the connection's own output when its packet is taken would close it.
+#[test]
+#[ignore = "known limit: an answer's place in its own output is not reserved when its packet is taken"]
+fn answers_taken_with_room_another_frame_then_takes_pin_the_box() {
+    with_runtime(4096, |runtime, _| {
+        let (connection, mut client) = connected(runtime, b"racer");
+        runtime.peers[&connection].io.hold_output(true);
+        client.write_all(&[0xc0, 0].repeat(32)).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.peers[&connection].io.has_pending_incoming() {
+            assert!(Instant::now() < deadline, "nothing was read");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The transport frames the rest of them meanwhile.
+        thread::sleep(Duration::from_millis(50));
+        // One visit takes them: the output has all its room.
+        runtime.connections().unwrap();
+        // Other frames to the same connection take that room.
+        let io = &runtime.peers[&connection].io;
+        while io
+            .try_send_outgoing(net::Write {
+                expiry: None,
+                correlation: None,
+                bytes: net::FrameBytes::from(vec![0x30, 3, 0, 1, b't']),
+                payload: None,
+                report: net::WriteReport::None,
+            })
+            .is_ok()
+        {}
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        let owed = owed_frames(runtime, connection);
+        runtime.peers[&connection].io.hold_output(false);
+        assert!(owed <= 1, "{owed} answers wait in the effect box");
+    });
+}

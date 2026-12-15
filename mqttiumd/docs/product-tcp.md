@@ -477,6 +477,23 @@ its own, its end, Will end or detach in the lifecycle queue, both under
 that one bound. Known terminal operation
 timers are removed only after their corresponding owner transition applies.
 
+A client that does not read its output is owed at most one frame of the
+shared effect box. The packets the broker answers with a frame to their
+sender (PINGREQ, PUBREL, QoS 1 and 2 PUBLISH, PUBREC, SUBSCRIBE,
+UNSUBSCRIBE) are read from a connection, in one visit, only while its
+output queue has room for their answers (read once a visit); once its
+output refuses a frame, nothing more of it is read until it reads. A
+client that reads is never slowed. Known limit: the room is read when the
+packets are taken, not reserved. A connection whose output has room may
+send up to the packets of one visit (32, or 256 PUBRELs and PUBRECs)
+while, in the same turn and before their answers are dispatched, other
+frames to that same connection (QoS 0 deliveries, or a delivery shard's
+writes) take that room: those answers then wait in the effect box, at most
+the packets of that one visit, once per connection, until that client
+reads or leaves. Reserving each answer's place in the connection's own
+output when its packet is taken, deliveries seeing the room less those
+reservations, would close it without slowing anyone.
+
 There are 32,768 incoming exchange entries, eight for each session the
 broker can hold whatever `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
