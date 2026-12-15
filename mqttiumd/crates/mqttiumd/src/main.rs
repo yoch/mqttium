@@ -160,7 +160,7 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
     let mut listen: Option<std::net::SocketAddr> = None;
     let mut events = loaded.as_ref().and_then(config::ParsedConfig::journal_file);
     let sinks = loaded.as_ref().map(|c| c.sinks.clone()).unwrap_or_default();
-    let settings = loaded
+    let mut settings = loaded
         .as_ref()
         .map(|c| c.settings.clone())
         .unwrap_or_default();
@@ -239,6 +239,12 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
                 event_level = value
                     .parse()
                     .map_err(|()| "invalid event level".to_owned())?;
+            }
+            "--max-queued-messages" => {
+                // `max_queued_messages` of a launch without a file (0: no bound).
+                settings.max_queued_messages = value
+                    .parse()
+                    .map_err(|_| "invalid queued message limit".to_owned())?;
             }
             "--max-connections" => {
                 limits = value
@@ -529,7 +535,7 @@ fn main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
-                "mqttiumd: {e}\nusage: mqttiumd [-c CONFIG_PATH] (--db PATH | --existing-db PATH) --listen ADDRESS [--events NEW_JSONL_PATH (default: beside the store, or standard error)] [--storage-mode durable|log|volatile] [--snapshot-interval SECS] [--io-threads N (0: single-owner, experimental, plain TCP without delivery shards; default: single-owner for plain TCP without delivery shards, otherwise 2 to 4 reactor threads)] [--delivery-shards N (experimental when N >= 1)] [--max-connections N] [--event-level audit|ops] [--tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH]"
+                "mqttiumd: {e}\nusage: mqttiumd [-c CONFIG_PATH] (--db PATH | --existing-db PATH) --listen ADDRESS [--events NEW_JSONL_PATH (default: beside the store, or standard error)] [--storage-mode durable|log|volatile] [--snapshot-interval SECS] [--io-threads N (0: single-owner, experimental, plain TCP without delivery shards; default: single-owner for plain TCP without delivery shards, otherwise 2 to 4 reactor threads)] [--delivery-shards N (experimental when N >= 1)] [--max-connections N] [--max-queued-messages N (default 1000, as Mosquitto; 0: no bound)] [--event-level audit|ops] [--tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH]"
             );
             std::process::exit(2);
         }
