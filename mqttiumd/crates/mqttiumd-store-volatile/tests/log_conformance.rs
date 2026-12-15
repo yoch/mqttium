@@ -544,9 +544,16 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
     world.store.set_checkpoint_bytes(1 << 40);
     let next_path = dir.join("secured.sqlite.mlog.next");
     let mut writes = 1u16;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while next_path.exists() {
         assert!(writes < 500, "the automatic checkpoint completes");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        // The image is installed by the first write after the worker
+        // published it: the fixture admits only a few writes, so the test
+        // waits for the worker rather than writing at a fixed pace.
+        while world.store.image_in_progress() {
+            assert!(std::time::Instant::now() < deadline, "the worker ends");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         writes += 1;
         let more = world.admission(u64::from(writes), 7 + writes, b"y", &[world.b]);
         assert!(world.store.apply(&more).committed_now());
