@@ -346,20 +346,33 @@ impl Owner {
         if !self.receipts.control_available() {
             return defer(WillDeferredReason::ReceiptCapacity);
         }
-        let selected = match self.route_index.select_client(
-            self.routes.as_slice(),
-            self.sessions.as_slice(),
-            &self.session_by_id,
-            Some(intent.client_id.as_slice()),
+        // A Will its owner may not write now is consumed and published to
+        // nobody, its retained copy included, as Mosquitto drops it when it
+        // fires; the CONNECT that carried it was accepted.
+        let refused = !self.may_write(
+            intent.owner.as_ref().map(SharedBytes::as_slice),
+            intent.client_id.as_slice(),
             intent.spec.topic.as_slice(),
-            // The Will is published at the QoS its client asked for.
-            intent.spec.qos,
-            limits.max_targets.min(super::routing::MAX_TARGETS as u32),
-        ) {
-            Ok(selected) => selected,
-            Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),
-            Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
+        );
+        let selected = if refused {
+            super::routing::Selection::empty()
+        } else {
+            match self.route_index.select_client(
+                self.routes.as_slice(),
+                self.sessions.as_slice(),
+                &self.session_by_id,
+                Some(intent.client_id.as_slice()),
+                intent.spec.topic.as_slice(),
+                // The Will is published at the QoS its client asked for.
+                intent.spec.qos,
+                limits.max_targets.min(super::routing::MAX_TARGETS as u32),
+            ) {
+                Ok(selected) => selected,
+                Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),
+                Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
+            }
         };
+        let retain = intent.spec.retain && !refused;
         // No room for the answer of its `Persist`: the page waits for an
         // answer of a lifecycle or Will operation to be disposed of.
         if !self.persist_admitted(draft) {
@@ -396,7 +409,7 @@ impl Owner {
                 })
                 .map_err(|_| IMPOSSIBLE)?;
         }
-        let live_retain = if intent.spec.retain {
+        let live_retain = if retain {
             let mut iter = selected.iter();
             Some(
                 crate::contract::retained::RetainMask::from_predicate(selected.len(), |_| {
@@ -421,7 +434,7 @@ impl Owner {
             costs: Costs {
                 payload_bytes: length,
                 references: References::new(
-                    selected.len() as u64 + u64::from(intent.spec.retain && length.get() != 0),
+                    selected.len() as u64 + u64::from(retain && length.get() != 0),
                 ),
                 exchange_slots: ExchangeSlots::ZERO,
                 receipt_slots: ReceiptSlots::new(1),
@@ -440,7 +453,7 @@ impl Owner {
                 .iter()
                 .map(|target| (target.session, target.revision))
                 .collect(),
-            retain: intent.spec.retain,
+            retain,
         })))
     }
     pub(super) fn plan_will_result(
@@ -822,6 +835,58 @@ mod tests {
             },
         )
     }
+    /// A Will is published only if its owner may write its topic when it
+    /// fires (record 0081): otherwise it is consumed, published to nobody,
+    /// its retained copy not written. A topic reserved for the broker is
+    /// refused whatever the policy.
+    #[test]
+    fn will_owner_without_write_not_published() {
+        struct WritesOnly(&'static [u8]);
+        impl crate::contract::access::AccessCheck for WritesOnly {
+            fn can_read(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                true
+            }
+            fn can_write(&self, principal: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                principal == Some(self.0)
+            }
+            fn covers(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                true
+            }
+        }
+        for (owner_name, topic, retain, published) in [
+            (&b"writer"[..], &b"atelier/capteur/status"[..], false, true),
+            (b"other", b"atelier/capteur/status", false, false),
+            (b"writer", b"atelier/capteur/status", true, true),
+            (b"other", b"atelier/capteur/status", true, false),
+            (b"writer", b"$SYS/capteur", false, false),
+        ] {
+            let mut owner = world();
+            owner.set_access(alloc::sync::Arc::new(WritesOnly(b"writer")));
+            let mut value = intent(9);
+            value.owner = Some(bytes(owner_name));
+            value.spec.topic = bytes(topic);
+            value.spec.retain = retain;
+            let effects = page(&mut owner, &value);
+            let (_, Effect::Persist { command }) = &effects[0] else {
+                panic!("the Will is consumed in every case");
+            };
+            let Recipe::WillPublication(publication) = command.recipe.get() else {
+                panic!("wrong recipe");
+            };
+            let targets = usize::from(topic.starts_with(b"atelier/"));
+            assert_eq!(
+                publication.targets.len(),
+                if published { targets } else { 0 },
+                "{owner_name:?} {topic:?} retain {retain}"
+            );
+            assert_eq!(
+                publication.live_retain.is_some(),
+                retain && published,
+                "{owner_name:?} {topic:?} retain {retain}"
+            );
+        }
+    }
+
     /// A committed Will owes a scan to the sessions it stores a delivery
     /// for, and to no other: a Will that matches no subscriber marks no
     /// session; one that matches `dashboard` (`capteur` subscribes with

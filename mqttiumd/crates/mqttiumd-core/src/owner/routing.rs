@@ -680,13 +680,24 @@ impl Owner {
         {
             return Some(PublishRefusal::QuotaExceeded);
         }
-        let denied = reserved_for_broker(topic)
-            || !self.route_index.access.0.can_write(
-                session.owner.as_ref().map(SharedBytes::as_slice),
-                session.client_id.as_slice(),
-                topic,
-            );
-        denied.then_some(PublishRefusal::NotAuthorized)
+        let allowed = self.may_write(
+            session.owner.as_ref().map(SharedBytes::as_slice),
+            session.client_id.as_slice(),
+            topic,
+        );
+        (!allowed).then_some(PublishRefusal::NotAuthorized)
+    }
+
+    /// Whether `principal` (with ClientID `client`) may publish on `topic`
+    /// now: never on a topic reserved for the broker, otherwise as the
+    /// policy in force says. A PUBLISH and a Will at its firing both ask.
+    pub(super) fn may_write(&self, principal: Option<&[u8]>, client: &[u8], topic: &[u8]) -> bool {
+        !reserved_for_broker(topic)
+            && self
+                .route_index
+                .access
+                .0
+                .can_write(principal, client, topic)
     }
 
     /// Answers a refused PUBLISH: nothing is admitted, stored or routed and
