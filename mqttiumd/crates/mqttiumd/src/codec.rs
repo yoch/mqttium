@@ -1418,8 +1418,6 @@ pub struct ConnectProfile {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ConnackInfo {
     pub session_present: bool,
-    /// The Maximum Packet Size announced (`max_packet_size`).
-    pub max_packet: u32,
 }
 
 /// The length of the MQTT 5 success CONNACK's properties, their own length
@@ -1431,17 +1429,17 @@ const CONNACK_PROPERTIES: usize = 20;
 /// Maximum 0, Wildcard Subscription Available, no Subscription Identifiers,
 /// no Shared Subscriptions.
 fn connack_properties(info: &ConnackInfo) -> [u8; CONNACK_PROPERTIES] {
-    let announced = info.max_packet.to_be_bytes();
+    let _ = info;
     [
         19,
         0x21,
         0,
         8,
         0x27,
-        announced[0],
-        announced[1],
-        announced[2],
-        announced[3],
+        ANNOUNCED[0],
+        ANNOUNCED[1],
+        ANNOUNCED[2],
+        ANNOUNCED[3],
         0x25,
         1,
         0x22,
@@ -1507,6 +1505,23 @@ fn legacy_connack_refusal(reason: u8) -> Vec<u8> {
 /// needs before any announcement; the runtime refuses every later MQTT 5
 /// packet larger than the announcement.
 pub const ANNOUNCED_PACKET_BYTES: u32 = 1_048_576 + 8;
+const ANNOUNCED: [u8; 4] = ANNOUNCED_PACKET_BYTES.to_be_bytes();
+
+/// An MQTT 5 success CONNACK as `encode_frame_bytes` writes it, announcing
+/// `max_packet` (`max_packet_size`) instead of the broker's own Maximum
+/// Packet Size; `None` for any other frame.
+#[must_use]
+pub fn announcing_maximum_packet(bytes: &[u8], max_packet: u32) -> Option<crate::net::FrameBytes> {
+    // Header (4 bytes), then the properties' length and Receive Maximum
+    // (4 bytes), then Maximum Packet Size: identifier and four bytes.
+    if bytes.len() != 4 + CONNACK_PROPERTIES || bytes[0] != 0x20 || bytes[3] != 0 || bytes[8] != 0x27 {
+        return None;
+    }
+    let mut copy = [0u8; 4 + CONNACK_PROPERTIES];
+    copy.copy_from_slice(bytes);
+    copy[9..13].copy_from_slice(&max_packet.to_be_bytes());
+    Some(crate::net::FrameBytes::from_slice(&copy))
+}
 
 /// The size of a packet on the wire: its first byte, the bytes of its
 /// Remaining Length and its body.
@@ -2057,10 +2072,7 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
         OutboundFrame::Connack { session_present } => {
             let mut bytes = vec![0x20, (2 + CONNACK_PROPERTIES) as u8];
             bytes.extend_from_slice(&[u8::from(session_present), 0]);
-            bytes.extend_from_slice(&connack_properties(&ConnackInfo {
-                session_present,
-                max_packet: ANNOUNCED_PACKET_BYTES,
-            }));
+            bytes.extend_from_slice(&connack_properties(&ConnackInfo { session_present }));
             Ok(bytes)
         }
         OutboundFrame::Pubrec { packet_id, reason } => ack(0x50, packet_id, reason),
@@ -2082,16 +2094,6 @@ pub fn encode_for(version: Version, frame: OutboundFrame) -> Result<Vec<u8>, Err
 pub fn encode_frame_bytes(
     version: Version,
     frame: OutboundFrame,
-) -> Result<crate::net::FrameBytes, Error> {
-    encode_frame_bytes_announcing(version, frame, ANNOUNCED_PACKET_BYTES)
-}
-
-/// [`encode_frame_bytes`], an MQTT 5 CONNACK announcing `max_packet` as its
-/// Maximum Packet Size (`max_packet_size`).
-pub fn encode_frame_bytes_announcing(
-    version: Version,
-    frame: OutboundFrame,
-    max_packet: u32,
 ) -> Result<crate::net::FrameBytes, Error> {
     let ack = |first: u8, packet_id: InboundPacketId, reason: AckReason| {
         let reason = match reason {
@@ -2187,10 +2189,7 @@ pub fn encode_frame_bytes_announcing(
             }
             OutboundFrame::Pingresp => Ok(FrameBytes::from_slice(&[0xd0, 0])),
             OutboundFrame::Connack { session_present } => {
-                let properties = connack_properties(&ConnackInfo {
-                    session_present,
-                    max_packet,
-                });
+                let properties = connack_properties(&ConnackInfo { session_present });
                 let mut bytes = [0; 4 + CONNACK_PROPERTIES];
                 bytes[..4].copy_from_slice(&[
                     0x20,
@@ -4225,10 +4224,10 @@ mod tests {
                 0,
                 8,
                 0x27,
-                ANNOUNCED_PACKET_BYTES.to_be_bytes()[0],
-                ANNOUNCED_PACKET_BYTES.to_be_bytes()[1],
-                ANNOUNCED_PACKET_BYTES.to_be_bytes()[2],
-                ANNOUNCED_PACKET_BYTES.to_be_bytes()[3],
+                ANNOUNCED[0],
+                ANNOUNCED[1],
+                ANNOUNCED[2],
+                ANNOUNCED[3],
                 0x25,
                 1,
                 0x22,
