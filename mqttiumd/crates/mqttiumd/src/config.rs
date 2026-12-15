@@ -994,13 +994,9 @@ fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     path,
                     line_no,
                     directive,
+                    DirectiveStatus::Equivalent,
                     if v {
-                        DirectiveStatus::Translated
-                    } else {
-                        DirectiveStatus::Equivalent
-                    },
-                    if v {
-                        "anonymous plain access permitted only on loopback without TLS (SEC-005)"
+                        "anonymous clients (a CONNECT without a User Name) accepted on the listeners this setting covers, plain TCP and TLS alike"
                     } else {
                         "anonymous clients refused"
                     },
@@ -3456,6 +3452,30 @@ log_dest file ./events.jsonl
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The reason a directive's report gives, in the configuration `body`.
+    fn reason(name: &str, body: &str, directive: &str) -> String {
+        let (report, _) = parse(name, body);
+        report
+            .reports
+            .iter()
+            .find(|r| r.directive == directive)
+            .map(|r| r.reason.clone())
+            .unwrap_or_default()
+    }
+
+    /// `allow_anonymous true` admits anonymous clients wherever it applies:
+    /// a plain listener off the loopback addresses and a TLS listener alike.
+    #[test]
+    fn allow_anonymous_true_says_what_it_admits() {
+        let said = reason(
+            "anonymous-everywhere",
+            "listener 1883\nallow_anonymous true\n",
+            "allow_anonymous",
+        );
+        assert!(said.contains("anonymous clients"), "{said}");
+        assert!(!said.contains("loopback"), "{said}");
     }
 
     /// `user` and the ClientID settings are read.
