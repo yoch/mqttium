@@ -4,11 +4,10 @@
 //! the store and the core of a real run.
 
 use super::*;
-use std::collections::BTreeSet;
 
 /// Anonymous clients may publish on `t` and read only `nothing/#`: a
 /// subscriber of `t` that could read it under `AllowAll` can no longer.
-fn narrowing_rules() -> mqttiumd_contract::access::SharedAccess {
+fn narrowing_rules() -> Arc<crate::auth::acl::AclPolicy> {
     Arc::new(crate::auth::acl::AclPolicy::new(
         crate::auth::acl::AclRules::parse(b"topic write t\ntopic read nothing/#\n").unwrap(),
     ))
@@ -68,7 +67,7 @@ fn reconcile_selection_before_swap_commits_before_purge() {
             Some(1),
             "the selection took no place in the subscriber's queue count"
         );
-        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        runtime.reload_begin_rules(narrowing_rules());
         until_reconciled(runtime, |r| r.reload.event.is_none());
         let (first, body) = read_frame(&mut publisher);
         assert_eq!(
@@ -110,7 +109,7 @@ fn reconcile_selection_before_swap_commits_before_purge() {
 fn reconcile_control_lane_gating_and_busy_timeout() {
     with_runtime(128, |runtime, _directory| {
         // The event is not driven yet: it stays under way.
-        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        runtime.reload_begin_rules(narrowing_rules());
         assert!(!runtime.owner.will_discovery_startable());
         let (held, mut client) = peer(runtime);
         runtime.connect(held, connect_packet(b"held")).unwrap();
@@ -185,7 +184,7 @@ fn reconcile_claimed_finishes_unclaimed_purged() {
             sent.push([body[3], body[4]]);
         }
         assert_eq!(obligations(directory), 4);
-        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        runtime.reload_begin_rules(narrowing_rules());
         until_reconciled(runtime, |r| r.reload.event.is_none());
         assert_eq!(
             obligations(directory),
@@ -238,7 +237,7 @@ fn silent_for(runtime: &mut Runtime<'_>, client: &mut TcpStream, wait: Duration)
 }
 
 /// Access rules of one text.
-fn rules(text: &[u8]) -> mqttiumd_contract::access::SharedAccess {
+fn rules(text: &[u8]) -> Arc<crate::auth::acl::AclPolicy> {
     Arc::new(crate::auth::acl::AclPolicy::new(
         crate::auth::acl::AclRules::parse(text).unwrap(),
     ))
@@ -286,7 +285,7 @@ fn reconcile_retained_in_flight_ordering() {
             .packet(reader, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
             .unwrap();
         runtime.drain_inputs().unwrap();
-        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        runtime.reload_begin_rules(narrowing_rules());
         until_reconciled(runtime, |r| r.reload.event.is_none());
         assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
         let (first, body) = served_frame(runtime, &mut sub);
@@ -314,14 +313,14 @@ fn reconcile_retained_in_flight_ordering() {
             "a narrowed reader was replayed a retained value"
         );
         // A reader that may read, a producer that may write: served.
-        runtime.reload_begin_rules(rules(b"topic readwrite t\n"), BTreeSet::new());
+        runtime.reload_begin_rules(rules(b"topic readwrite t\n"));
         until_reconciled(runtime, |r| r.reload.event.is_none());
         let (_, mut allowed) = subscribed(runtime, b"allowed");
         let (first, _) = served_frame(runtime, &mut allowed);
         assert_eq!(first & 0xf0, 0x30, "a permitted replay was not served");
         // The producer (anonymous) may no longer write `t`: the retained
         // value is not served to a reader that may read it.
-        runtime.reload_begin_rules(rules(b"topic read t\n"), BTreeSet::from([None]));
+        runtime.reload_begin_rules(rules(b"topic read t\n"));
         until_reconciled(runtime, |r| r.reload.event.is_none());
         let (_, mut source_checked) = subscribed(runtime, b"source");
         assert!(
@@ -380,7 +379,7 @@ fn reconcile_stalled_retry_idempotent() {
         assert_eq!(runtime.owner.queued_count(session), Some(5));
         let clock = crate::mono::Frozen::at(Instant::now());
         runtime.reload.test_page_rows = Some(2);
-        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        runtime.reload_begin_rules(narrowing_rules());
         // The first page (two copies) is applied; the second is not sent.
         let deadline = Instant::now() + PATIENCE;
         while runtime.reload_pages() != Some((false, true, 2, false)) {
@@ -494,7 +493,7 @@ fn reconcile_store_fault_other_than_unavailable_is_fatal() {
     ] {
         with_runtime(128, |runtime, directory| {
             queued_for_offline(runtime, 1);
-            runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+            runtime.reload_begin_rules(narrowing_rules());
             let generation = runtime.reload.generation.wrapping_add(1);
             runtime.reload_progress(Instant::now()).unwrap();
             assert_eq!(
@@ -609,7 +608,7 @@ fn reconcile_crash_mid_event_startup_total() {
         assert_eq!(obligations(directory), 10);
         // The event begins; one page commits; the run stops there.
         runtime.reload.test_page_rows = Some(2);
-        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        runtime.reload_begin_rules(narrowing_rules());
         let deadline = Instant::now() + PATIENCE;
         let first_page = |r: &Runtime<'_>| {
             r.reload_pages()
@@ -864,7 +863,7 @@ fn will_page_in_flight_at_sighup(case: WillOwner) {
         }
         // The event stalls: its pages are deferred for a while.
         runtime.reload.test_deferrals = 3;
-        runtime.reload_begin_rules(rules, BTreeSet::from([None]));
+        runtime.reload_begin_rules(rules);
         // The page read before the event is answered now.
         runtime.queue(page).unwrap();
         let deadline = Instant::now() + Duration::from_millis(300);
@@ -1106,7 +1105,7 @@ fn reconcile_deferred_publish_is_judged_under_the_new_rules() {
         // Stepped under the old policy: its admission is drafted.
         runtime.packet(source, 0x32, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
-        runtime.reload_begin_rules(rules(b"topic read t\n"), BTreeSet::from([None]));
+        runtime.reload_begin_rules(rules(b"topic read t\n"));
         // Received, waiting behind the first.
         runtime.packet(source, 0x32, publish_body(2)).unwrap();
         assert!(!runtime.inputs.is_empty());
@@ -1205,7 +1204,7 @@ fn reconcile_with_a_client_that_does_not_read(pings: usize) {
             "the slow client was closed before the reload"
         );
         // SIGHUP; a CONNECT of the narrowed principal is held by it.
-        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        runtime.reload_begin_rules(narrowing_rules());
         let (held, mut client) = peer(runtime);
         runtime.connect(held, connect_packet(b"held")).unwrap();
         assert!(runtime.reload_holds(held));
@@ -1382,13 +1381,13 @@ fn served_before_swap(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>
 }
 
 /// A user with neither a connection nor a session when SIGHUP arrives,
-/// whose read right on `t` the new file removes, connects, subscribes to
-/// `t` and leaves between SIGHUP and the swap; a publication on `t`
-/// queues a copy for her offline session under the old rules in that
-/// window. When she reconnects after the event, no copy she may no
-/// longer read is delivered.
+/// whose read right on `t` the new file removes, connects between SIGHUP
+/// and the swap. She is held until the event is done, so she cannot
+/// subscribe under the old rules nor have a copy queued under them; no
+/// copy she may no longer read is ever delivered to her. (Not held, she
+/// subscribed, left, had a copy queued under the old rules, and was sent
+/// it after the event: the branch kept below.)
 #[test]
-#[ignore = "defect: the event's held set and purge scope are the principals holding a connection or a session at SIGHUP; one with neither is not held, and copies selected for her before the swap are not purged (runtime/reload.rs reload_begin)"]
 fn reconcile_a_user_with_nothing_at_sighup_gets_no_copy_she_may_no_longer_read() {
     with_runtime(128, |runtime, directory| {
         configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
@@ -1422,8 +1421,30 @@ fn reconcile_a_user_with_nothing_at_sighup_gets_no_copy_she_may_no_longer_read()
             .unwrap();
         served_before_swap(runtime, |r| {
             r.session_requests.is_empty()
-                && r.peers.get(&reader).is_some_and(|p| p.connected)
+                && (r.reload_holds(reader) || r.peers.get(&reader).is_some_and(|p| p.connected))
         });
+        if runtime.reload_holds(reader) {
+            // Held from SIGHUP to the end: she subscribes under the new
+            // rules, which refuse her `t`, and nothing reaches her.
+            turns_until(runtime, Instant::now, |r| {
+                r.reload.event.is_none() && r.session_requests.is_empty()
+            });
+            let (first, body) = read_frame(&mut client);
+            assert_eq!((first, body.get(1)), (0x20, Some(&0)), "CONNACK");
+            runtime
+                .packet(reader, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+                .unwrap();
+            let (first, body) = served_frame(runtime, &mut client);
+            assert_eq!((first, body.last()), (0x90, Some(&0x87)), "SUBACK");
+            runtime.packet(source, 0x32, publish_body(1)).unwrap();
+            assert_eq!(served_frame(runtime, &mut publisher).0, 0x40, "PUBACK");
+            assert!(
+                silent_for(runtime, &mut client, Duration::from_millis(300)),
+                "a copy she may no longer read was delivered"
+            );
+            assert_eq!(obligations(directory), 0, "a copy was queued for her");
+            return;
+        }
         let (first, body) = read_frame(&mut client);
         assert_eq!((first, body.get(1)), (0x20, Some(&0)), "CONNACK");
         runtime
@@ -1754,7 +1775,7 @@ fn reconcile_flushes_drafted_persist_behind_refused_frame() {
             "the admission was not drafted"
         );
         assert_eq!(owed_pingresps(runtime, slow), 1, "the refused frame left");
-        runtime.reload_begin_rules(narrowing_rules(), BTreeSet::from([None]));
+        runtime.reload_begin_rules(narrowing_rules());
         until_reconciled(runtime, |r| r.reload.event.is_none());
         let (first, body) = read_frame(&mut publisher);
         assert_eq!(
@@ -1801,10 +1822,7 @@ fn reconcile_swaps_under_steady_publish_stream() {
         for _ in 0..20 {
             stream(runtime);
         }
-        runtime.reload_begin_rules(
-            rules(b"topic write t\ntopic write p\ntopic read nothing/#\n"),
-            BTreeSet::from([None]),
-        );
+        runtime.reload_begin_rules(rules(b"topic write t\ntopic write p\ntopic read nothing/#\n"));
         let began = Instant::now();
         while runtime.reload.event.is_some() {
             assert!(
@@ -1915,5 +1933,148 @@ fn reconcile_a_session_owner_reconnecting_between_swap_and_purge_is_held() {
             "a copy she may no longer read was delivered after the event"
         );
         assert_eq!(obligations(directory), 0, "the copy was kept");
+    });
+}
+
+/// Drives an event that replaces the rules in force by `rules` to its end.
+fn reloaded(runtime: &mut Runtime<'_>, rules: Arc<crate::auth::acl::AclPolicy>) {
+    runtime.reload_begin_rules(rules);
+    until_reconciled(runtime, |r| r.reload.event.is_none());
+}
+
+/// The rules in force grant anonymous clients reading `t` and the user
+/// `carol` reading `a`; the event's rules take reading `t` from anonymous
+/// clients and give `carol` `b` as well. Many copies are queued for an
+/// anonymous offline subscriber, and the purge runs one row per page:
+/// while it runs, carol (whose rights only widened) connects without
+/// waiting, an anonymous CONNECT is held, and the event's record gives
+/// the pages and the purged copies.
+#[test]
+fn reconcile_a_widened_user_connects_without_waiting_during_a_many_page_purge() {
+    with_runtime(128, |runtime, directory| {
+        runtime.auth = claimed_names();
+        reloaded(
+            runtime,
+            rules(b"topic readwrite t\nuser carol\ntopic read a\n"),
+        );
+        let (_, _publisher) = queued_for_offline(runtime, 12);
+        assert_eq!(obligations(directory), 12);
+        runtime.reload.test_page_rows = Some(1);
+        runtime.reload_begin_rules(rules(
+            b"topic write t\nuser carol\ntopic read a\ntopic read b\n",
+        ));
+        // A page is out or waiting: the purge is under way.
+        turns_until(runtime, Instant::now, |r| {
+            r.reload_pages().is_some_and(|(_, cursor, ..)| cursor)
+        });
+        // The purge is kept under way while they connect.
+        runtime.reload.test_deferrals = u32::MAX;
+        let (widened, mut carol) = peer(runtime);
+        runtime
+            .connect(widened, connect_as(b"carol-c", "carol"))
+            .unwrap();
+        assert!(!runtime.reload_holds(widened), "a widened user was held");
+        let (narrowed, mut anonymous) = peer(runtime);
+        runtime
+            .connect(narrowed, connect_packet(b"anonymous-c"))
+            .unwrap();
+        assert!(runtime.reload_holds(narrowed), "a narrowed client went on");
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers.get(&widened).is_some_and(|p| p.connected)
+        });
+        assert!(
+            runtime.reload.event.is_some(),
+            "the purge ended before the widened user was answered"
+        );
+        let (first, body) = read_frame(&mut carol);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "carol's CONNACK");
+        runtime.reload.test_deferrals = 0;
+        until_reconciled(runtime, |r| r.reload.event.is_none());
+        until(runtime, |r| r.session_requests.is_empty());
+        let (first, body) = read_frame(&mut anonymous);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "released at the end");
+        assert_eq!(obligations(directory), 0);
+        let done = records(directory, "policy_reload_completed");
+        let last = done.last().expect("a completed record");
+        assert!(
+            last.contains("\"purged_obligations\":12"),
+            "the purge did not reach every row: {last}"
+        );
+        assert!(
+            ["\"pages\":12", "\"pages\":13"]
+                .iter()
+                .any(|pages| last.contains(pages)),
+            "one row per page: {last}"
+        );
+    });
+}
+
+/// A reload that changes only the password file, the access rules
+/// identical, purges nothing and reads no row (its one request swaps the
+/// writer's copy of the policy): no page is counted. While it lasts, a
+/// user it keeps connects without being held.
+#[test]
+fn reconcile_a_password_only_reload_sends_no_page() {
+    with_runtime(128, |runtime, directory| {
+        let acl = "user alice\ntopic readwrite t\nuser bob\ntopic readwrite t\n";
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], Some(acl)));
+        runtime.reload.rules = Some(rules(acl.as_bytes()));
+        // bob's line goes; the rules stay as they are.
+        write_config_of(directory, &[ALICE], Some(acl));
+        runtime.reload.test_deferrals = 1;
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "the reload did not begin");
+        let (kept, mut alice_client) = peer(runtime);
+        runtime
+            .wait_for_credentials(kept, alice(b"a", codec::Version::V5))
+            .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !(runtime.session_requests.is_empty()
+            && runtime.peers.get(&kept).is_some_and(|p| p.connected))
+        {
+            assert!(Instant::now() < deadline, "alice was not answered");
+            assert!(!runtime.reload_holds(kept), "a user the reload keeps was held");
+            runtime.turn_at(Instant::now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (first, body) = read_frame(&mut alice_client);
+        assert_eq!((first, body.get(1)), (0x20, Some(&0)), "alice's CONNACK");
+        turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
+        let done = records(directory, "policy_reload_completed");
+        let last = done.last().expect("a completed record");
+        assert!(
+            last.contains("\"pages\":0") && last.contains("\"purged_obligations\":0"),
+            "{last}"
+        );
+    });
+}
+
+/// Under a pattern rule the event narrows (reading `r/#` becomes reading
+/// `r/%c` only), an anonymous client and a claimed name, neither of which
+/// held anything when the event began, are both held until its end.
+#[test]
+fn reconcile_holds_anonymous_and_claimed_names_under_a_narrowed_pattern() {
+    with_runtime(128, |runtime, _directory| {
+        runtime.auth = claimed_names();
+        reloaded(runtime, rules(b"pattern read r/#\n"));
+        runtime.reload.test_deferrals = u32::MAX;
+        runtime.reload_begin_rules(rules(b"pattern read r/%c\n"));
+        let (anonymous, mut first_client) = peer(runtime);
+        runtime
+            .connect(anonymous, connect_packet(b"anon"))
+            .unwrap();
+        let (named, mut second_client) = peer(runtime);
+        runtime.connect(named, connect_as(b"zed-c", "zed")).unwrap();
+        pump(runtime);
+        assert!(runtime.reload_holds(anonymous), "the anonymous client went on");
+        assert!(runtime.reload_holds(named), "the claimed name went on");
+        runtime.reload.test_deferrals = 0;
+        until_reconciled(runtime, |r| r.reload.event.is_none());
+        until(runtime, |r| r.session_requests.is_empty());
+        for client in [&mut first_client, &mut second_client] {
+            let (first, body) = read_frame(client);
+            assert_eq!((first, body.get(1)), (0x20, Some(&0)), "released at the end");
+        }
     });
 }

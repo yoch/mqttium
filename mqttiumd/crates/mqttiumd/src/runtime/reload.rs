@@ -17,8 +17,15 @@
 //!   or the same one written again with a new salt: a verified password is
 //!   not kept in memory) closes without its Will; its session is kept;
 //! - narrowed: a principal that may have lost a right under the new access
-//!   rules (`auth::acl::narrowed`) stays connected; its queued deliveries
-//!   it may no longer read are purged.
+//!   rules (`auth::acl::narrowed`) stays connected.
+//!
+//! When the access rules change, every queued delivery its target may no
+//! longer read is purged, whoever holds it (the purge is total); a reload
+//! that changes only passwords or listeners' admission purges nothing. A
+//! CONNECT is held until the end of the reload when its principal is
+//! removed or may have lost a right: judged for each CONNECT that arrives
+//! while the reload lasts, whether or not that principal held anything when
+//! it began.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -31,7 +38,6 @@ use mqttiumd_contract::capacity::BoundedVec;
 use mqttiumd_contract::effects::Input;
 use mqttiumd_contract::ids::{ConnectionGeneration, DeliveryId};
 use mqttiumd_contract::message_expiry::ExpiredDelivery;
-use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::session::SessionGuard;
 use mqttiumd_store_api::{PolicyPurgePage, PurgeScope, ReadError, ReadPhase};
 use serde_json::json;
@@ -81,8 +87,13 @@ pub(super) struct Event {
     /// The writer's copy of `policy`.
     store_policy: SharedAccess,
     rules: Option<Arc<AclPolicy>>,
+    /// The access rules the event replaces (`None`: no `acl_file`): with
+    /// `rules`, whether a principal may have lost a right.
+    old_rules: Option<Arc<AclPolicy>>,
+    /// The access rules change: every queued delivery is judged under the
+    /// new ones (`PurgeScope::All`). Otherwise the request reads no row.
+    purge: bool,
     removed: BTreeSet<Principal>,
-    narrowed: BTreeSet<Principal>,
     /// The reconcile request has been sent and the policy swapped.
     swapped: bool,
     /// A page of the request waits for its answer.
@@ -99,6 +110,8 @@ pub(super) struct Event {
     revoking_at_start: usize,
     closed_connections: usize,
     purged_obligations: u64,
+    /// The pages of the purge answered.
+    pages: u64,
 }
 
 impl Event {
@@ -108,12 +121,12 @@ impl Event {
         parsed: Option<ParsedConfig>,
         startup: bool,
         (policy, store_policy): (SharedAccess, SharedAccess),
-        rules: Option<Arc<AclPolicy>>,
+        (rules, old_rules): (Option<Arc<AclPolicy>>, Option<Arc<AclPolicy>>),
         removed: BTreeSet<Principal>,
-        narrowed: BTreeSet<Principal>,
         revoking_at_start: usize,
         closed_connections: usize,
     ) -> Self {
+        let purge = startup || rules.as_deref().map(AclPolicy::rules) != old_rules.as_deref().map(AclPolicy::rules);
         Self {
             generation,
             startup,
@@ -121,8 +134,9 @@ impl Event {
             policy,
             store_policy,
             rules,
+            old_rules,
+            purge,
             removed,
-            narrowed,
             swapped: false,
             page_out: false,
             cursor: None,
@@ -133,13 +147,24 @@ impl Event {
             revoking_at_start,
             closed_connections,
             purged_obligations: 0,
+            pages: 0,
         }
     }
 
-    /// Whether `principal`'s CONNECT waits for the end of the event.
+    /// Whether `principal`'s CONNECT waits for the end of the event: no
+    /// listener of the new file admits it, or it may have lost a right
+    /// under the new rules. Asked of every CONNECT that arrives while the
+    /// event lasts, whatever the principal held when it began: one that
+    /// may have lost a read right can neither subscribe under the old rules
+    /// nor claim a delivery the purge has not judged yet; one that kept
+    /// every right may read whatever was queued for it.
     fn touches(&self, principal: Option<&[u8]>) -> bool {
-        let key: Principal = principal.map(Box::from);
-        self.removed.contains(&key) || self.narrowed.contains(&key)
+        !self.policy.admits(principal)
+            || crate::auth::acl::narrowed(
+                self.old_rules.as_deref().map(AclPolicy::rules),
+                self.rules.as_deref().map(AclPolicy::rules),
+                principal,
+            )
     }
 }
 
@@ -284,9 +309,8 @@ impl Runtime<'_> {
             Some(parsed),
             false,
             (policy, store_policy),
-            rules,
+            (rules, self.reload.rules.clone()),
             affected.removed,
-            affected.narrowed,
             revoking_at_start,
             affected.closed.len(),
         )));
@@ -327,38 +351,33 @@ impl Runtime<'_> {
             .collect();
         let revoking_at_start = self.revoked_sessions(&removed).len();
         self.owner.set_will_gated(true);
+        let old_rules = rules.clone();
         self.reload.event = Some(Box::new(Event::new(
             self.reload.generation,
             None,
             true,
             (policy, store_policy),
-            rules,
+            (rules, old_rules),
             removed,
-            BTreeSet::new(),
             revoking_at_start,
             0,
         )));
         Ok(())
     }
 
-    /// Begins an event under `rules` that narrows `narrowed`, without a
-    /// file: the deterministic schedules drive it.
+    /// Begins an event that replaces the access rules in force by `rules`,
+    /// without a file: the deterministic schedules drive it.
     #[cfg(test)]
-    pub(super) fn reload_begin_rules(
-        &mut self,
-        rules: SharedAccess,
-        narrowed: BTreeSet<Principal>,
-    ) {
-        let snapshots = snapshots(rules, self.auth.scopes().to_vec(), true);
+    pub(super) fn reload_begin_rules(&mut self, rules: Arc<AclPolicy>) {
+        let snapshots = snapshots(shared(Some(&rules)), self.auth.scopes().to_vec(), true);
         self.owner.set_will_gated(true);
         self.reload.event = Some(Box::new(Event::new(
             self.reload.generation.wrapping_add(1),
             None,
             false,
             snapshots,
-            None,
+            (Some(rules), self.reload.rules.clone()),
             BTreeSet::new(),
-            narrowed,
             0,
             0,
         )));
@@ -459,24 +478,12 @@ impl Runtime<'_> {
     /// lane has no room (sent again on a later turn).
     fn reload_send_page(&mut self, cursor: Option<DeliveryId>) -> Result<bool, Failure> {
         let event = self.reload.event.as_deref().expect("an event");
-        let scope = if event.startup {
+        // The rules unchanged, the request swaps the writer's copy of the
+        // policy and reads no row.
+        let scope = if event.purge {
             PurgeScope::All
         } else {
-            PurgeScope::Principals(
-                event
-                    .narrowed
-                    .iter()
-                    .filter_map(|p| match p {
-                        None => Some(None),
-                        Some(name) => SharedBytes::copy_from(
-                            name,
-                            mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES,
-                        )
-                        .ok()
-                        .map(Some),
-                    })
-                    .collect(),
-            )
+            PurgeScope::Principals(Vec::new())
         };
         let request = Request::PolicyReconcile(Box::new(crate::writer::PolicyReconcile {
             generation: event.generation,
@@ -522,6 +529,7 @@ impl Runtime<'_> {
         event.page_out = false;
         match result {
             Ok(page) => {
+                event.pages += u64::from(event.purge);
                 event.cursor = page.next;
                 event.purge_done = !page.more;
                 if !page.removed.is_empty() {
@@ -571,6 +579,7 @@ impl Runtime<'_> {
                     "closed_connections": event.closed_connections,
                     "closed_sessions": event.revoking_at_start.saturating_sub(still),
                     "purged_obligations": event.purged_obligations,
+                    "pages": event.pages,
                 }}),
             )
             .map_err(event_failure)?;
