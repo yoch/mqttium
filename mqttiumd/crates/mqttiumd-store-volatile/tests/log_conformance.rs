@@ -1995,6 +1995,14 @@ fn log_does_not_retry_a_failed_checkpoint_at_every_commit() {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
+        // The store reads the worker's result at the next commit and never
+        // waits for it: the test waits until it is published, so that each
+        // step below takes the same number of commits whether a commit
+        // syncs slower or faster than the worker writes its image.
+        while world.store.image_in_progress() {
+            assert!(std::time::Instant::now() < deadline, "the worker ends");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     };
 
     // The checkpoint file cannot be replaced: every attempt fails.
