@@ -845,6 +845,9 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         s.check_retain_source != t.check_retain_source,
         "check_retain_source",
     );
+    for native in crate::settings::NATIVE {
+        named |= check((native.get)(s) != (native.get)(t), native.directive);
+    }
     // A setting added later and not named above is still never applied
     // silently. The start-up warnings are not a directive: each follows
     // from directives that reload or are named above, and two settings
