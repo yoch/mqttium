@@ -50,7 +50,7 @@ const WIRE_PROGRESS_SLOTS: usize = OUTPUT_SLOTS + 1 + 8;
 #[cfg(test)]
 const POLL: Duration = Duration::from_millis(20);
 const RESULT_WAIT: Duration = Duration::from_millis(100);
-const PARTIAL_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const PARTIAL_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Bytes one reactor thread scratch read buffer holds per turn.
 pub(crate) const READ_BUFFER: usize = 32_768;
@@ -3872,29 +3872,43 @@ fn spawn_with_wake_on(
     clock: Arc<dyn SessionClock>,
     wake: Wake,
 ) -> io::Result<Connection> {
-    spawn_plain_on_pool(pool, stream, clock, wake, None, false, false)
+    spawn_plain_on_pool(
+        pool,
+        stream,
+        clock,
+        wake,
+        None,
+        false,
+        false,
+        PARTIAL_PACKET_TIMEOUT,
+    )
 }
 
 /// Spawns a freshly broker-accepted plain-TCP connection on the shared reactor
 /// pool. `system_clock` is `true` only when the broker proved `clock` is the
-/// host `SystemClock` (never a caller-supplied `SessionClock`).
+/// host `SystemClock` (never a caller-supplied `SessionClock`). A started
+/// packet may take `partial_timeout`.
 pub(crate) fn spawn_with_ready(
     stream: TcpStream,
     clock: Arc<dyn SessionClock>,
     wake: Wake,
     ready: (Arc<ReadyQueue>, u64),
     system_clock: bool,
+    partial_timeout: Duration,
 ) -> io::Result<Connection> {
-    spawn_with_ready_on(
+    spawn_plain_on_pool(
         Reactors::shared()?,
         stream,
         clock,
         wake,
-        ready,
+        Some(ready),
+        SHORT_RESTS_SUPPORTED,
         system_clock,
+        partial_timeout,
     )
 }
 
+#[cfg(test)]
 fn spawn_with_ready_on(
     pool: &Reactors,
     stream: TcpStream,
@@ -3911,6 +3925,7 @@ fn spawn_with_ready_on(
         Some(ready),
         SHORT_RESTS_SUPPORTED,
         system_clock,
+        PARTIAL_PACKET_TIMEOUT,
     )
 }
 
@@ -3922,13 +3937,14 @@ fn spawn_plain_on_pool(
     ready: Option<(Arc<ReadyQueue>, u64)>,
     short_rests: bool,
     may_hold_wakes: bool,
+    partial_timeout: Duration,
 ) -> io::Result<Connection> {
     let (core, connection) = open_on(pool, stream, wake, ready, false)?;
     let task = Task {
         core: core.clone(),
         clock,
         leftover: None,
-        parser: Parser::default(),
+        parser: Parser::with_partial_timeout(partial_timeout),
         stalled: None,
         active: None,
         read_owed: true,
@@ -3948,6 +3964,7 @@ pub(crate) fn spawn_tls(
     config: Arc<rustls::ServerConfig>,
     policy: Option<Arc<Policy>>,
     min_version: rustls::ProtocolVersion,
+    partial_timeout: Duration,
     clock: Arc<dyn SessionClock>,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
@@ -3962,7 +3979,7 @@ pub(crate) fn spawn_tls(
         policy,
         min_version,
         stalled: None,
-        machine: tls::Machine::new(),
+        machine: tls::Machine::new().with_partial_timeout(partial_timeout),
         #[cfg(feature = "test-hooks")]
         trace,
     };
@@ -5003,16 +5020,74 @@ fn input_end(code: &'static str) -> bool {
 
 /// Incremental MQTT framing within the current packet's absolute budget.
 /// Idle connections keep `partial == None` and `cold == None` (zero heap bytes).
-#[derive(Default)]
 struct Parser {
     partial: Option<Box<PartialParse>>,
     cold: Option<Box<ParserCold>>,
     previous_tick: u64,
     consumed: usize,
     has_previous_tick: bool,
+    /// The time a started packet may take, in milliseconds
+    /// (`mqttiumd_partial_packet_timeout`; see `Parser::rebase_starved`).
+    partial_timeout_ms: u32,
 }
 
+impl Default for Parser {
+    fn default() -> Self {
+        Self {
+            partial: None,
+            cold: None,
+            previous_tick: 0,
+            consumed: 0,
+            has_previous_tick: false,
+            partial_timeout_ms: PARTIAL_PACKET_TIMEOUT_MS,
+        }
+    }
+}
+
+/// [`PARTIAL_PACKET_TIMEOUT`] in milliseconds.
+const PARTIAL_PACKET_TIMEOUT_MS: u32 = 5_000;
+const _: () = assert!(PARTIAL_PACKET_TIMEOUT.as_millis() == PARTIAL_PACKET_TIMEOUT_MS as u128);
+
 impl Parser {
+    /// A parser whose started packets may take `timeout`.
+    fn with_partial_timeout(timeout: Duration) -> Self {
+        Self {
+            partial_timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the partial packet, if any, has found no more bytes to read
+    /// (`starved`).
+    #[inline]
+    fn starved_partial(&self) -> bool {
+        self.partial.as_ref().is_some_and(|p| p.since.is_some())
+    }
+
+    /// `starved` judges a partial packet against `PARTIAL_PACKET_TIMEOUT`
+    /// from the instant it first found no more bytes. Under another
+    /// configured timeout, that instant, just set by the call to `packet`
+    /// that follows `starved_before == false`, is moved once by the
+    /// difference: the packet then times out, and `deadline` falls, the
+    /// configured time after it first starved. Under the default nothing
+    /// moves.
+    #[inline]
+    fn rebase_starved(&mut self, starved_before: bool) {
+        if starved_before || self.partial_timeout_ms == PARTIAL_PACKET_TIMEOUT_MS {
+            return;
+        }
+        let timeout = Duration::from_millis(u64::from(self.partial_timeout_ms));
+        if let Some(since) = self.partial.as_mut().and_then(|p| p.since.as_mut()) {
+            *since = if timeout > PARTIAL_PACKET_TIMEOUT {
+                *since + (timeout - PARTIAL_PACKET_TIMEOUT)
+            } else {
+                since
+                    .checked_sub(PARTIAL_PACKET_TIMEOUT - timeout)
+                    .unwrap_or(*since)
+            };
+        }
+    }
+
     /// The instant at which the partial packet times out (`packet`), if
     /// one is waiting for its bytes.
     #[inline]
@@ -6178,11 +6253,14 @@ impl Task {
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
             let before = self.parser.consumed;
-            match self.parser.packet_from_scratch(
+            let starved_before = self.parser.starved_partial();
+            let parsed = self.parser.packet_from_scratch(
                 &mut source,
                 self.clock.as_ref(),
                 &mut cached_fixed,
-            ) {
+            );
+            self.parser.rebase_starved(starved_before);
+            match parsed {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
                         heard_packet = true;
@@ -8222,7 +8300,17 @@ mod tests {
         stream: TcpStream,
         clock: Arc<dyn SessionClock>,
     ) -> Connection {
-        spawn_plain_on_pool(pool, stream, clock, Wake::new(), None, true, false).unwrap()
+        spawn_plain_on_pool(
+            pool,
+            stream,
+            clock,
+            Wake::new(),
+            None,
+            true,
+            false,
+            PARTIAL_PACKET_TIMEOUT,
+        )
+        .unwrap()
     }
 
     /// Every write of a frame is interrupted by a signal while another
@@ -9475,6 +9563,67 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(2800));
         connection.close();
         finish(&mut connection);
+    }
+
+    /// `mqttiumd_partial_packet_timeout`: a started packet whose bytes stop
+    /// coming ends its connection at the configured time (1 s), not at the
+    /// default (5 s); a raised time (7 s) is the partial packet's deadline.
+    #[test]
+    fn a_configured_partial_packet_timeout_is_the_packet_budget() {
+        let (server, mut peer) = socket_pair();
+        let mut connection = spawn_plain_on_pool(
+            Reactors::shared().unwrap(),
+            server,
+            Arc::new(SystemClock::new().unwrap()),
+            Wake::new(),
+            None,
+            false,
+            false,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let start = Instant::now();
+        peer.write_all(&[0x34, 127]).unwrap();
+        match connection
+            .incoming
+            .recv_timeout(Duration::from_secs(4))
+            .unwrap()
+        {
+            Incoming::InputEnded { code } => assert_eq!(code, "partial_packet_timeout"),
+            packet => panic!("incomplete packet was accepted: {packet:?}"),
+        }
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_secs(3),
+            "ended after {took:?}"
+        );
+        connection.close();
+        finish(&mut connection);
+        // Raised: the deadline the reactor waits for is 7 s after the
+        // packet first starved, and it has not timed out at 5 s.
+        let clock = SystemClock::new().unwrap();
+        let mut parser = Parser::with_partial_timeout(Duration::from_secs(7));
+        let mut source = Held([0x34, 127].into_iter().collect());
+        let starved_before = parser.starved_partial();
+        let first = Instant::now();
+        assert!(matches!(
+            parser.packet(&mut source, &clock, &mut None),
+            Ok(None)
+        ));
+        parser.rebase_starved(starved_before);
+        let deadline = parser.deadline().unwrap();
+        assert!(
+            deadline >= first + Duration::from_secs(7)
+                && deadline < Instant::now() + Duration::from_secs(7),
+            "deadline {:?} after the first starvation",
+            deadline - first
+        );
+        let since = parser.partial.as_mut().unwrap().since.as_mut().unwrap();
+        *since -= PARTIAL_PACKET_TIMEOUT;
+        assert!(matches!(
+            parser.packet(&mut source, &clock, &mut None),
+            Ok(None)
+        ));
     }
 
     /// A body that arrives in pieces is read whole, whether its bytes come

@@ -97,6 +97,11 @@ bounds, and the start refuses the file). A valid value is reported
 | - | - | - | - | - |
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
+| `mqttiumd_startup_timeout` | Wait for the store to open and the broker epoch to be written before the start is refused with `startup_deadline` | 10 s | 10 to 600 s | Raising lets a large `log` replay or a slow disk finish its start-up; it also delays the refusal of a start-up that cannot end |
+| `mqttiumd_stop_timeout` | Wait for the store to stop (in `log` mode, a final checkpoint) before the stop is reported incomplete (`shutdown_incomplete`, `writer_deadline`) | 5 s | 5 to 600 s | Raising lets a large final checkpoint end cleanly; it also delays the exit of a broker whose store does not answer |
+| `mqttiumd_connect_timeout` | Time from a connection's acceptance to its CONNACK; a connection still pending then is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and a CONNECT that waits for a password check or a reload is answered Server busy at it | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner |
+| `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
+| `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner |
 
 **Serving modes.** When neither the command line nor the configuration
 file sets the I/O threads, a plain TCP listener without delivery shards is
@@ -128,11 +133,11 @@ recipient queue. An epoch belongs to the broker lifetime, not each connection.
 
 The coordinator waits at most 10 seconds for the writer's start-up (the
 store opened and the broker epoch written); past that bound the start is
-refused with `startup_deadline`. The bound is fixed: no option changes it.
+refused with `startup_deadline`. `mqttiumd_startup_timeout` sets the bound.
 Every refusal, at start-up or while serving, is journalled as
 `startup_or_runtime_refused` with its code, and that code is the one the
 process prints (`mqttiumd refused: ...`) before it exits with status 2.
-The writer is then given 5 seconds to stop. A writer that has not ended by
+The writer is then given 5 seconds to stop (`mqttiumd_stop_timeout`). A writer that has not ended by
 then is journalled after the refusal as `shutdown_incomplete`
 (`writer_deadline`, outcome unknown), and no `stopped` record follows; it
 does not replace the refusal's code. Only a run with no failure of its own
@@ -490,9 +495,10 @@ Packet bodies are reserved after canonical bounded Remaining Length. Socket
 send buffers keep the size the system gives them; the effective value is
 recorded. Separate
 reader/writer tasks serve each connection. SQLite runs on its exclusive worker,
-never in the owner reactor. Partial packets have a 5-second deadline, CONNECT
-3 seconds, and each entire write an absolute 250 ms budget even if partial
-writes progress. A deadline charged to the peer (partial packet, Keep
+never in the owner reactor. Partial packets have a 5-second deadline
+(`mqttiumd_partial_packet_timeout`), CONNECT 3 seconds
+(`mqttiumd_connect_timeout`), and each entire write an absolute 250 ms
+budget even if partial writes progress. A deadline charged to the peer (partial packet, Keep
 Alive, TLS handshake) is judged only after the bytes that have already
 arrived are read: a broker that stalled past it (a slow disk, a stopped
 process, a coordinator busy in the single-owner mode) reads what the peer

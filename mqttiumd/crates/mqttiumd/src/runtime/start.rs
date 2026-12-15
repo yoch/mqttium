@@ -299,7 +299,13 @@ pub fn run(config: Config) -> Result<(), Failure> {
         config.access.clone(),
         reload,
     );
-    finish_threaded(&mut writer, &events, &cancel, result)
+    finish_threaded_within(
+        &mut writer,
+        &events,
+        &cancel,
+        result,
+        limits.settings.bounds.stop,
+    )
 }
 
 /// The steps of the end of a threaded run, each journalled as a
@@ -362,11 +368,24 @@ fn trace_writer_step(action: &'static str, writer: &Writer) -> crate::model_trac
 /// The end of a run on the writer thread: the writer is stopped after the
 /// work it accepted, joined, and `stopped` is journalled only for a clean
 /// release.
+#[cfg(test)]
 pub(super) fn finish_threaded(
     writer: &mut Writer,
     events: &Events,
     cancel: &AtomicBool,
     result: Result<(), Failure>,
+) -> Result<(), Failure> {
+    finish_threaded_within(writer, events, cancel, result, WRITER_STOP_BUDGET_DEFAULT)
+}
+
+/// [`finish_threaded`], the writer given `budget` to stop
+/// (`mqttiumd_stop_timeout`).
+pub(super) fn finish_threaded_within(
+    writer: &mut Writer,
+    events: &Events,
+    cancel: &AtomicBool,
+    result: Result<(), Failure>,
+    budget: Duration,
 ) -> Result<(), Failure> {
     if let Err(failure) = &result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
@@ -385,7 +404,6 @@ pub(super) fn finish_threaded(
     // precedes Stop in the writer's lanes or is refused.
     writer.close_shard_lanes();
     // Stop is queued after already accepted work. No accepted command is called rejected.
-    let budget = Duration::from_secs(5);
     #[cfg(test)]
     let budget = WRITER_STOP_BUDGET
         .with(std::cell::Cell::get)
@@ -857,7 +875,11 @@ pub(super) fn registration_pass(
 /// How long the coordinator waits for the writer's boot (its store opened
 /// and its epoch written) before it refuses the start-up with
 /// `startup_deadline`.
-const STARTUP_BOUND: Duration = Duration::from_secs(10);
+pub(crate) const STARTUP_BOUND: Duration = Duration::from_secs(10);
+
+/// How long the coordinator waits for the writer to stop
+/// (`finish_threaded`) before it reports the stop incomplete.
+pub(crate) const WRITER_STOP_BUDGET_DEFAULT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 thread_local! {
@@ -1442,7 +1464,7 @@ pub(super) fn run_inner_with(
     let (boot, wake) = match (&mut writer, direct_boot) {
         (StoreHandle::Direct(_), Some(boot)) => (boot, crate::wake::Wake::new()),
         (StoreHandle::Threaded(w), None) => {
-            let bound = STARTUP_BOUND;
+            let bound = limits.settings.bounds.startup;
             #[cfg(test)]
             let bound = STARTUP_BOUND_FOR_TEST
                 .with(std::cell::Cell::get)
@@ -1475,7 +1497,7 @@ pub(super) fn run_inner_with(
         delivery_shards,
     )?;
     if !auth.is_empty() {
-        runtime.auth = crate::auth::gate::AuthState::new(auth, super::CONNECT_DEADLINE);
+        runtime.auth = crate::auth::gate::AuthState::new(auth, limits.settings.bounds.connect);
     }
     // The policy is in force before recovery: the end of recovery computes
     // every route's coverage under it, and no selection precedes it.
@@ -1982,7 +2004,9 @@ pub(super) fn runtime_on_boot<'a>(
         outbox,
     )
     .map_err(|_| Failure::plain("owner_creation"))?;
-    owner.set_open_resolution_delay(open_resolution_delay());
+    owner.set_open_resolution_delay(super::open_resolution_delay_for(
+        limits.settings.bounds.connect,
+    ));
     owner.set_message_size_limit(limits.settings.message_size_limit);
     owner.set_queue_limit(limits.settings.max_queued_messages);
     // The direct writer applies a business Persist when the sink accepts it
@@ -2040,7 +2064,7 @@ pub(super) fn runtime_on_boot<'a>(
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
         auth: crate::auth::gate::AuthState::new(
             vec![crate::auth::gate::ListenerAuth::native()],
-            super::CONNECT_DEADLINE,
+            limits.settings.bounds.connect,
         ),
         reload: super::reload::Reload::default(),
         message_expiry_request: None,
@@ -2059,7 +2083,7 @@ pub(super) fn runtime_on_boot<'a>(
         message_expiry_blocked: false,
         will_barrier_blocked: false,
         last_refusal: None,
-        peer_deadlines: Default::default(),
+        peer_deadlines: super::peer_deadlines::PeerDeadlines::with_bounds(limits.settings.bounds),
         message_last_time: None,
         last_message_clock_sync: crate::mono::now(),
         message_clock_needed: true,
