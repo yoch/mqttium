@@ -38,14 +38,22 @@ fn file(lines: &[&str]) -> PasswordFile {
 
 #[test]
 fn mosquitto_pbkdf2_lines_verify() {
-    let table = file(&[MOSQUITTO_ALICE, MOSQUITTO_BOB, MOSQUITTO_EMPTY, MOSQUITTO_CAROL]);
+    let table = file(&[
+        MOSQUITTO_ALICE,
+        MOSQUITTO_BOB,
+        MOSQUITTO_EMPTY,
+        MOSQUITTO_CAROL,
+    ]);
     assert_eq!(table.len(), 4);
     assert!(table.check("alice", b"alice-pw"));
     assert!(!table.check("alice", b"alice-pW"));
     // The password is every byte sent: no truncation at a NUL. (Trailing
     // zero bytes alone are a property of HMAC, whose key is padded with
     // zeros: PBKDF2 gives them the same key.)
-    assert!(!table.check("alice", b"alice-pw\0junk"), "the password is every byte sent");
+    assert!(
+        !table.check("alice", b"alice-pw\0junk"),
+        "the password is every byte sent"
+    );
     assert!(table.check("bob", b"b0b:pw$x"));
     assert!(table.check("empty", b""));
     assert!(!table.check("empty", b" "));
@@ -54,7 +62,10 @@ fn mosquitto_pbkdf2_lines_verify() {
     let low = file(&[MOSQUITTO_DAVE, MOSQUITTO_ERIN]);
     assert!(low.check("dave", b"d"));
     assert!(!low.check("dave", b"e"));
-    assert!(low.check("erin", b"erin-pw"), "a `$6$` line of `mosquitto_passwd -H sha512`");
+    assert!(
+        low.check("erin", b"erin-pw"),
+        "a `$6$` line of `mosquitto_passwd -H sha512`"
+    );
     assert!(!low.check("erin", b"erin-pW"));
     assert_eq!(low.max_iterations(), 1);
 }
@@ -80,7 +91,11 @@ fn argon2id_refuses_the_file() {
 
 #[test]
 fn over_ceiling_refuses_the_file_naming_the_line() {
-    let over = format!("big:$7${}${SALT}${}", MAX_ITERATIONS + 1, &SIX[SIX.len() - 88..]);
+    let over = format!(
+        "big:$7${}${SALT}${}",
+        MAX_ITERATIONS + 1,
+        &SIX[SIX.len() - 88..]
+    );
     let text = ["# users", MOSQUITTO_ALICE, &over].join("\n");
     let refusal = PasswordFile::parse(text.as_bytes(), MAX_ITERATIONS).unwrap_err();
     assert_eq!(
@@ -93,7 +108,10 @@ fn over_ceiling_refuses_the_file_naming_the_line() {
     );
     let message = refusal.to_string();
     assert!(message.starts_with("line 3: "), "{message}");
-    assert!(!message.contains("big"), "the line's content stays out: {message}");
+    assert!(
+        !message.contains("big"),
+        "the line's content stays out: {message}"
+    );
     // At the ceiling exactly, the file is read.
     let at = format!("big:$7${MAX_ITERATIONS}${SALT}${}", &SIX[SIX.len() - 88..]);
     assert!(PasswordFile::parse(at.as_bytes(), MAX_ITERATIONS).is_ok());
@@ -120,7 +138,14 @@ fn lines_are_read_as_mosquitto_reads_them() {
     let salt16 = "AAECAwQFBgcICQoLDA0ODw==";
     let salt64 = "A".repeat(84) + "AA==";
     // Ignored, the file is read.
-    for ignored in ["# a comment with a: colon", "", "no colon here", "\u{0}", ":", "::"] {
+    for ignored in [
+        "# a comment with a: colon",
+        "",
+        "no colon here",
+        "\u{0}",
+        ":",
+        "::",
+    ] {
         let table = file(&[SIX, ignored]);
         assert_eq!(table.len(), 1, "{ignored:?}");
     }
@@ -202,7 +227,11 @@ fn unknown_user_costs_equal_work() {
         });
         assert_eq!(accepted, user == "alice" && password == b"alice-pw");
     }
-    assert_eq!(charged, vec![20_000; 4], "one check at the costliest count each");
+    assert_eq!(
+        charged,
+        vec![20_000; 4],
+        "one check at the costliest count each"
+    );
     // A file of `$6$` lines: the stand-in is one SHA-512 too.
     let sha = file(&[SIX]);
     let mut kinds = Vec::new();
@@ -220,7 +249,10 @@ fn unknown_user_costs_equal_work() {
         calls += 1;
         true
     }));
-    assert_eq!(calls, 1, "an unknown user is refused even if the stand-in matched");
+    assert_eq!(
+        calls, 1,
+        "an unknown user is refused even if the stand-in matched"
+    );
 }
 
 #[test]

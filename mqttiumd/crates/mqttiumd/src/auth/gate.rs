@@ -102,7 +102,11 @@ pub fn decide(scope: &ListenerAuth, credentials: &Credentials) -> Decision {
             Decision::Refuse
         }
     };
-    match (&scope.passwords, &credentials.user_name, &credentials.password) {
+    match (
+        &scope.passwords,
+        &credentials.user_name,
+        &credentials.password,
+    ) {
         (None, Some(name), _) if claimed_name_is_principal() => match anonymous() {
             Decision::Admit(_) => admit(name),
             refused => refused,
@@ -122,7 +126,9 @@ fn admit(name: &str) -> Decision {
         name.as_bytes(),
         mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES,
     )
-    .map_or(Decision::Refuse, |name| Decision::Admit(PeerAuth::User(name)))
+    .map_or(Decision::Refuse, |name| {
+        Decision::Admit(PeerAuth::User(name))
+    })
 }
 
 /// The decision once the listener's file has answered `verified`.
@@ -213,7 +219,11 @@ impl AuthState {
     /// deadline at the costliest count of every listener's file.
     #[must_use]
     pub fn depth(&self) -> usize {
-        pool::depth_for(self.deadline, self.per_iteration, max_iterations(&self.scopes))
+        pool::depth_for(
+            self.deadline,
+            self.per_iteration,
+            max_iterations(&self.scopes),
+        )
     }
 
     /// The per-iteration cost measured at start.

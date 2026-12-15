@@ -94,7 +94,10 @@ impl StoredHash {
                 iterations,
                 salt,
                 digest,
-            } => (pbkdf2_sha512_unless(password, salt, *iterations, stop)?, digest),
+            } => (
+                pbkdf2_sha512_unless(password, salt, *iterations, stop)?,
+                digest,
+            ),
         };
         Some(constant_time_eq(&*computed, expected))
     }
@@ -165,9 +168,9 @@ impl FileRefusal {
     #[must_use]
     pub fn line(&self) -> usize {
         match self {
-            Self::Argon2id { line } | Self::OverCeiling { line, .. } | Self::Malformed { line, .. } => {
-                *line
-            }
+            Self::Argon2id { line }
+            | Self::OverCeiling { line, .. }
+            | Self::Malformed { line, .. } => *line,
         }
     }
 }
@@ -272,7 +275,12 @@ impl PasswordFile {
 
     /// `check`, abandoned (`None`) once `stop` answers true.
     #[must_use]
-    pub fn check_unless(&self, user: &str, password: &[u8], stop: &dyn Fn() -> bool) -> Option<bool> {
+    pub fn check_unless(
+        &self,
+        user: &str,
+        password: &[u8],
+        stop: &dyn Fn() -> bool,
+    ) -> Option<bool> {
         let mut abandoned = false;
         let verdict = self.check_with(user, password, |hash, password| {
             hash.verify_unless(password, stop).unwrap_or_else(|| {
@@ -566,7 +574,11 @@ fn hmac_finish(outer: &Sha512, inner: Sha512) -> Zeroizing<[u8; DIGEST_LEN]> {
 pub fn calibrate(iterations: u32) -> Duration {
     let iterations = iterations.max(1);
     let started = Instant::now();
-    black_box(pbkdf2_sha512(black_box(b"calibration"), &[0; STAND_IN_SALT], iterations));
+    black_box(pbkdf2_sha512(
+        black_box(b"calibration"),
+        &[0; STAND_IN_SALT],
+        iterations,
+    ));
     started.elapsed() / iterations
 }
 
