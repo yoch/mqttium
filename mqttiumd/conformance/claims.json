@@ -6732,15 +6732,10 @@
       "mutant_does": "A taken-over MQTT 5 connection is sent DISCONNECT 0x8E and left open",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Awaiting an independent reading again: its mutant changed. It left the old connection open only in the step of the take-over: the connection, not closing, was then taken over again by every later pass of the pump of pending CONNECTs (`ensure_takeover_closing`), each queuing another DISCONNECT 0x8E until the output refused one and the connection was closed, so the witness could fail at `takeover-disconnect-0x8e` instead of its own assertion. The mutant now records the connection it leaves open (`mutant::takeover_kept_open`), and `start_takeover` leaves such a connection as it is on every later path (`mutant::taken_over_left_open`): one DISCONNECT 0x8E, and the connection stays open. The witness is unchanged. The claim was reviewed sound at cb04a51e."
       },
-      "excludes": "Excludes leaving the old MQTT 5 connection open after sending it DISCONNECT 0x8E on ClientId takeover.",
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "07a32975d4b5a62637c39e2e0f43884e8fa65c7f37e2891e2ac2c8a2f27b151c",
-        "mutant": "b5d13ff0893e7ada3a5bf2fbec32a6cc1eac3387326bf37d533320c4f9231c89"
-      }
+      "excludes": "Excludes leaving the old MQTT 5 connection open after sending it DISCONNECT 0x8E on ClientId takeover."
     },
     {
       "version": "5.0",

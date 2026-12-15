@@ -1041,6 +1041,34 @@ pub fn second_connect_ignored(version: Version) -> bool {
     })
 }
 
+/// The connections `takeover-kept-open` sent their DISCONNECT 0x8E and
+/// left open.
+static TAKEN_OVER_LEFT_OPEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the selected mutant leaves the taken-over MQTT 5 `connection`
+/// open once its DISCONNECT 0x8E is queued; it records the connection.
+pub fn takeover_kept_open(connection: u64) -> bool {
+    let kept_open = active(Mutant::TakeoverKeptOpen);
+    if kept_open {
+        TAKEN_OVER_LEFT_OPEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(connection);
+    }
+    kept_open
+}
+
+/// Whether `connection` was already sent its DISCONNECT 0x8E and left open
+/// by `takeover-kept-open`: every later take-over of it (the pump of
+/// pending CONNECTs, a blocked open, the owner's close) leaves it as it
+/// is, with no second notice and no close.
+pub fn taken_over_left_open(connection: u64) -> bool {
+    TAKEN_OVER_LEFT_OPEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&connection)
+}
+
 /// The protocol level of the last CONNECT refused by a CONNACK (0: none),
 /// which a never-connected peer does not keep.
 static REFUSED_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);

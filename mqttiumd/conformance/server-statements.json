@@ -1188,11 +1188,15 @@
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "overlapping_same_client_will_connects_leave_the_replacement_connected"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
+            "test": "a_closing_incumbent_is_taken_over_once_by_every_later_path"
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
-        "note": "Since Lot 17 a session belongs to the user who opened it: a CONNECT of another user presenting the ClientID of a connected client is refused by the authorization check (CONNACK 0x87, MQTT 3.1.1 return code 5, then the close) before any take-over, and the connected client is neither disconnected nor its Will published (`credentials_wire.rs::another_user_cannot_take_over_a_connected_session`); the take-over is the processing of an accepted CONNECT. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_taken_over_connection_gets_disconnect_0x8e`): a second CONNECT with the ClientID of a connected MQTT 5 client: the first connection reads DISCONNECT 0x8E, then a PINGREQ it sends finds the connection closed (`takeover-old-connection-closed`, the MUST of the statement). Runtime mutant `takeover-kept-open` (the 0x8E is sent, the connection left open). Previous note: The previous connection of the ClientID reads DISCONNECT 0x8E and is closed before the new session opens."
+        "certification": "killed-unreviewed",
+        "note": "Mutant changed in Lot 17, awaiting review: `takeover-kept-open` now leaves the old connection open on every later take-over path, not only in the take-over's own step (each later pass of the pump of pending CONNECTs queued another DISCONNECT 0x8E until the output refused one and closed the connection). The product closes the incumbent once: the take-over's step decides its close, and every later path leaves a closing incumbent alone (`runtime_tests.rs::a_closing_incumbent_is_taken_over_once_by_every_later_path`). Since Lot 17 a session belongs to the user who opened it: a CONNECT of another user presenting the ClientID of a connected client is refused by the authorization check (CONNACK 0x87, MQTT 3.1.1 return code 5, then the close) before any take-over, and the connected client is neither disconnected nor its Will published (`credentials_wire.rs::another_user_cannot_take_over_a_connected_session`); the take-over is the processing of an accepted CONNECT. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_taken_over_connection_gets_disconnect_0x8e`): a second CONNECT with the ClientID of a connected MQTT 5 client: the first connection reads DISCONNECT 0x8E, then the end of stream within 3 s, read passively (`takeover-old-connection-closed`, the MUST of the statement). Runtime mutant `takeover-kept-open` (the 0x8E is sent, the connection left open). Previous note: The previous connection of the ClientID reads DISCONNECT 0x8E and is closed before the new session opens."
       },
       {
         "id": "MQTT-3.1.4-4",
