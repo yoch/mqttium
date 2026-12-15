@@ -2,7 +2,7 @@
 # Acceptance of Lot 17: an ordinary mosquitto.conf starts unmodified and
 # Mosquitto's own clients work against it (mission docs/missions/L17-usable.md).
 #
-# The three configurations of tests/system/l17/ are copied into a run
+# The configurations of tests/system/l17/ are copied into a run
 # directory, with the paths under /tmp/l17 and the ports 1883 and 8883
 # rewritten to the run's; nothing else of a configuration changes.
 #
@@ -114,6 +114,28 @@ users() {
 # --- S0: the harness against today's broker ---------------------------------
 s0_smoke() {
   python3 "$clients" smoke --broker "$bin" --dir "$dir/smoke"
+}
+
+# --- minimal.conf, minimal-persistent.conf: files that name no store --------
+minimal_check_config() {
+  local conf
+  for conf in minimal.conf minimal-persistent.conf; do
+    "$bin" check-config "$(render $conf)" | tee /dev/stderr |
+      python3 -c 'import json,sys; r=json.load(sys.stdin); sys.exit(not (r["ok"] and r["launch_requires"] == []))' ||
+      return 1
+  done
+}
+minimal_pubsub() {
+  sub_receives "-h 127.0.0.1 -p $plain -t m/# -v -C 1" "-h 127.0.0.1 -p $plain -t m/x -m 1 -q 1" "m/x 1"
+}
+minimal_serves() { # in memory: no store file
+  start minimal.conf && minimal_pubsub && stop_last && ! ls "$dir"/*.sqlite 2>/dev/null
+}
+minimal_persistent_serves() { # the store in the broker's working directory
+  mkdir -p "$dir/cwd" && pushd "$dir/cwd" > /dev/null && start minimal-persistent.conf
+  local started=$?
+  popd > /dev/null
+  [ $started -eq 0 ] && minimal_pubsub && stop_last && [ -f "$dir/cwd/mosquitto.db.mqttiumd.sqlite" ]
 }
 
 # --- home.conf ---------------------------------------------------------------
@@ -232,6 +254,10 @@ dev_will_qos2() {
 }
 
 check s0-smoke "" s0_smoke
+
+check minimal-check-config "" minimal_check_config
+check minimal-serves "" minimal_serves
+check minimal-persistent-serves "" minimal_persistent_serves
 
 check home-check-config "C D E" home_check_config
 check home-start "C D E" home_start

@@ -116,6 +116,12 @@ pub struct ParsedConfig {
     pub db: Option<PathBuf>,
     pub require_existing_db: bool,
     pub storage_mode: StorageMode,
+    /// Nothing in the file chose the store (no `persistence` line, no
+    /// `mqttiumd_storage_mode`, `mqttiumd_db` or `mqttiumd_existing_db`):
+    /// the volatile store, Mosquitto's default (`persistence false`). A
+    /// store the command line names (`--db`, `--existing-db`) is then the
+    /// durable one, as without a file.
+    pub storage_by_default: bool,
     pub events: Option<PathBuf>,
     /// The journal's outputs besides its file (`log_dest stdout|stderr|syslog`).
     pub sinks: Vec<Target>,
@@ -2097,6 +2103,17 @@ fn resolve_storage(acc: &mut Accumulator) -> (StorageMode, Option<PathBuf>) {
             }
             StorageMode::Log
         }
+        // No `persistence` line and nothing else naming a store: Mosquitto's
+        // default, `persistence false`, the store in memory.
+        (None, None)
+            if acc.explicit_db.is_none()
+                && !acc.require_existing_db
+                && acc.explicit_snapshot_interval.is_none() =>
+        {
+            StorageMode::Volatile {
+                snapshot_interval: None,
+            }
+        }
         (Some("durable"), _) | (None, None | Some(true)) => {
             if acc.explicit_snapshot_interval.is_some() {
                 acc.errors.push(
@@ -2143,13 +2160,23 @@ fn resolve_storage(acc: &mut Accumulator) -> (StorageMode, Option<PathBuf>) {
             |name| format!("{name}{STORE_SUFFIX}"),
         );
         Some(dir.join(file))
+    } else if acc.persistence_file.is_some() || acc.persistence == Some(true) {
+        // Without `persistence_location`, the working directory, as
+        // Mosquitto: its file name (Mosquitto's default `mosquitto.db`)
+        // with the store's suffix.
+        let name = acc.persistence_file.as_deref().unwrap_or("mosquitto.db");
+        Some(PathBuf::from(format!("{name}{STORE_SUFFIX}")))
     } else {
-        acc.persistence_file
-            .as_deref()
-            .map(|name| PathBuf::from(format!("{name}{STORE_SUFFIX}")))
+        None
     };
-    // A Mosquitto database where Mosquitto would read it: never opened.
-    if let Some(dir) = &acc.persistence_location {
+    // A Mosquitto database where Mosquitto would read it (its location, or
+    // the working directory when persistence is on without one): never
+    // opened.
+    let mosquitto_dir = acc
+        .persistence_location
+        .clone()
+        .or_else(|| (acc.persistence == Some(true)).then(|| PathBuf::from(".")));
+    if let Some(dir) = &mosquitto_dir {
         let name = acc.persistence_file.as_deref().unwrap_or("mosquitto.db");
         let found = dir.join(name);
         if fs::symlink_metadata(&found).is_ok() {
@@ -2379,6 +2406,10 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
 
     let listeners = resolve_listeners(&mut acc);
     resolve_security(&mut acc, &listeners);
+    let storage_by_default = acc.persistence.is_none()
+        && acc.explicit_storage_mode.is_none()
+        && acc.explicit_db.is_none()
+        && !acc.require_existing_db;
     let (storage_mode, db) = resolve_storage(&mut acc);
     let any_tls = listeners
         .iter()
@@ -2413,6 +2444,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
             db,
             require_existing_db: acc.require_existing_db,
             storage_mode,
+            storage_by_default,
             events: acc.events,
             sinks: acc.sinks,
             event_level: acc.event_level.unwrap_or(default_level),

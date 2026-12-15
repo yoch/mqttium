@@ -399,6 +399,14 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
     }
     mqttiumd::net::configure_io_mode_reason(reason);
 
+    // A file that chose no store keeps the volatile one, as Mosquitto; a
+    // store the command line names is the durable one, as without a file.
+    if (db_cli_set || existing_db_cli_set)
+        && storage_mode_from_file.is_some()
+        && loaded.as_ref().is_some_and(|c| c.storage_by_default)
+    {
+        storage_mode_from_file = Some(StorageMode::Durable);
+    }
     let storage_mode = if let Some(mode) = storage_mode_from_file {
         match (mode, snapshot_interval_secs) {
             (StorageMode::Durable | StorageMode::Log, Some(_)) => {
@@ -461,6 +469,16 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
     };
     // The journal goes beside the store unless a file is named.
     let events = events.or_else(|| needs_db.then(|| db.with_extension("events.jsonl")));
+    // The start-up report: which store, and where.
+    if needs_db {
+        eprintln!(
+            "mqttiumd: store: {} at {}",
+            storage_mode.mode_name(),
+            db.display()
+        );
+    } else {
+        eprintln!("mqttiumd: store: volatile, in memory: nothing is kept across a restart");
+    }
     Ok(Config {
         db,
         require_existing_db,
@@ -812,5 +830,34 @@ mod tests {
             refused,
             "--io-threads 0 (single-owner, experimental) requires --delivery-shards 0"
         );
+    }
+
+    /// A file that chooses no store runs the volatile one; a store the
+    /// command line names is then the durable one, as without a file.
+    #[test]
+    fn a_file_without_a_store_is_volatile_unless_the_command_line_names_one() {
+        let dir = std::env::temp_dir().join(format!("mqttiumd-no-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("minimal.conf");
+        std::fs::write(&conf, "listener 0 127.0.0.1\nallow_anonymous true\n").unwrap();
+        let file = ["-c".to_owned(), conf.to_string_lossy().into_owned()];
+        let alone = parse_arguments(file.clone().into_iter()).unwrap();
+        assert_eq!(
+            alone.storage_mode,
+            StorageMode::Volatile {
+                snapshot_interval: None
+            }
+        );
+        for option in ["--db", "--existing-db"] {
+            let mut named = file.to_vec();
+            named.extend([
+                option.to_owned(),
+                dir.join("s.sqlite").to_string_lossy().into_owned(),
+            ]);
+            let config = parse_arguments(named.into_iter()).unwrap();
+            assert_eq!(config.storage_mode, StorageMode::Durable, "{option}");
+            assert_eq!(config.db, dir.join("s.sqlite"), "{option}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

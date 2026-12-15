@@ -398,10 +398,19 @@ fn check_config_names_what_the_launch_still_needs_from_the_command_line() {
         // Mosquitto's log does without `log_dest`.
         serde_json::json!([])
     );
+    // `persistence true` alone: the working directory, as Mosquitto.
     assert_eq!(
         check(
             "disk.conf",
             "listener 0 127.0.0.1\nallow_anonymous true\npersistence true\n"
+        ),
+        serde_json::json!([])
+    );
+    // A store mode of its own names no place: the launch gives it.
+    assert_eq!(
+        check(
+            "durable.conf",
+            "listener 0 127.0.0.1\nallow_anonymous true\nmqttiumd_storage_mode durable\n"
         ),
         serde_json::json!(["--db"])
     );

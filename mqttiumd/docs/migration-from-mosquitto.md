@@ -41,6 +41,16 @@ on another deployment.
 `launch_requires` what the command line must still give
 ([ADR 0054](decisions/0054-mosquitto-config-subset.md)).
 
+A file that names no store starts as Mosquitto's does. Without a
+`persistence` line (Mosquitto's default, `persistence false`) the store is
+in memory and no file is written; `persistence true` without
+`persistence_location` keeps the store in the working directory, under the
+name `persistence_file` gives (Mosquitto's default `mosquitto.db`) with the
+store's suffix `.mqttiumd.sqlite`; a Mosquitto database found there is
+reported and never read. `--db` and `--existing-db` on the command line
+name a durable store and take precedence. The start-up report says which
+store is in use and where (`tests/mosquitto_conf.rs`).
+
 ## MQTT 5 capabilities
 
 | Feature | Today | Who needs it | Decision |
