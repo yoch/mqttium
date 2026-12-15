@@ -1418,6 +1418,8 @@ pub struct ConnectProfile {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ConnackInfo {
     pub session_present: bool,
+    /// The Maximum Packet Size announced (`max_packet_size`).
+    pub max_packet: u32,
 }
 
 /// The length of the MQTT 5 success CONNACK's properties, their own length
@@ -1429,17 +1431,17 @@ const CONNACK_PROPERTIES: usize = 20;
 /// Maximum 0, Wildcard Subscription Available, no Subscription Identifiers,
 /// no Shared Subscriptions.
 fn connack_properties(info: &ConnackInfo) -> [u8; CONNACK_PROPERTIES] {
-    let _ = info;
+    let announced = info.max_packet.to_be_bytes();
     [
         19,
         0x21,
         0,
         8,
         0x27,
-        ANNOUNCED[0],
-        ANNOUNCED[1],
-        ANNOUNCED[2],
-        ANNOUNCED[3],
+        announced[0],
+        announced[1],
+        announced[2],
+        announced[3],
         0x25,
         1,
         0x22,
@@ -1505,7 +1507,6 @@ fn legacy_connack_refusal(reason: u8) -> Vec<u8> {
 /// needs before any announcement; the runtime refuses every later MQTT 5
 /// packet larger than the announcement.
 pub const ANNOUNCED_PACKET_BYTES: u32 = 1_048_576 + 8;
-const ANNOUNCED: [u8; 4] = ANNOUNCED_PACKET_BYTES.to_be_bytes();
 
 /// The size of a packet on the wire: its first byte, the bytes of its
 /// Remaining Length and its body.
@@ -2056,7 +2057,10 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
         OutboundFrame::Connack { session_present } => {
             let mut bytes = vec![0x20, (2 + CONNACK_PROPERTIES) as u8];
             bytes.extend_from_slice(&[u8::from(session_present), 0]);
-            bytes.extend_from_slice(&connack_properties(&ConnackInfo { session_present }));
+            bytes.extend_from_slice(&connack_properties(&ConnackInfo {
+                session_present,
+                max_packet: ANNOUNCED_PACKET_BYTES,
+            }));
             Ok(bytes)
         }
         OutboundFrame::Pubrec { packet_id, reason } => ack(0x50, packet_id, reason),
@@ -2078,6 +2082,16 @@ pub fn encode_for(version: Version, frame: OutboundFrame) -> Result<Vec<u8>, Err
 pub fn encode_frame_bytes(
     version: Version,
     frame: OutboundFrame,
+) -> Result<crate::net::FrameBytes, Error> {
+    encode_frame_bytes_announcing(version, frame, ANNOUNCED_PACKET_BYTES)
+}
+
+/// [`encode_frame_bytes`], an MQTT 5 CONNACK announcing `max_packet` as its
+/// Maximum Packet Size (`max_packet_size`).
+pub fn encode_frame_bytes_announcing(
+    version: Version,
+    frame: OutboundFrame,
+    max_packet: u32,
 ) -> Result<crate::net::FrameBytes, Error> {
     let ack = |first: u8, packet_id: InboundPacketId, reason: AckReason| {
         let reason = match reason {
@@ -2173,7 +2187,10 @@ pub fn encode_frame_bytes(
             }
             OutboundFrame::Pingresp => Ok(FrameBytes::from_slice(&[0xd0, 0])),
             OutboundFrame::Connack { session_present } => {
-                let properties = connack_properties(&ConnackInfo { session_present });
+                let properties = connack_properties(&ConnackInfo {
+                    session_present,
+                    max_packet,
+                });
                 let mut bytes = [0; 4 + CONNACK_PROPERTIES];
                 bytes[..4].copy_from_slice(&[
                     0x20,
@@ -4208,10 +4225,10 @@ mod tests {
                 0,
                 8,
                 0x27,
-                ANNOUNCED[0],
-                ANNOUNCED[1],
-                ANNOUNCED[2],
-                ANNOUNCED[3],
+                ANNOUNCED_PACKET_BYTES.to_be_bytes()[0],
+                ANNOUNCED_PACKET_BYTES.to_be_bytes()[1],
+                ANNOUNCED_PACKET_BYTES.to_be_bytes()[2],
+                ANNOUNCED_PACKET_BYTES.to_be_bytes()[3],
                 0x25,
                 1,
                 0x22,
