@@ -851,3 +851,53 @@ fn an_expiring_group_that_is_durable_and_whose_call_failed_is_still_swept() {
     );
     the_durable_expiring_commit_is_swept(&mut world);
 }
+
+/// A policy that lets nobody read anything.
+struct ReadsNothing;
+
+impl mqttiumd_contract::access::AccessCheck for ReadsNothing {
+    fn can_read(&self, _principal: Option<&[u8]>, _client: &[u8], _topic: &[u8]) -> bool {
+        false
+    }
+    fn can_write(&self, _principal: Option<&[u8]>, _client: &[u8], _topic: &[u8]) -> bool {
+        true
+    }
+    fn covers(&self, _principal: Option<&[u8]>, _client: &[u8], _filter: &[u8]) -> bool {
+        false
+    }
+}
+
+/// A page of a policy purge whose commit is durable and whose call
+/// returns an error is never answered as a deferral: a deferral says that
+/// nothing was written, the same page is then sent again and finds
+/// nothing to remove, and the removals the commit made would reach no
+/// one. The answer is the store's failure.
+#[test]
+fn a_purge_page_whose_durable_commit_returns_an_error_is_not_a_deferral() {
+    let directory = fresh_directory("purge");
+    let path = directory.join("store.sqlite");
+    let mut world = World::with_limits(
+        &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("a store"),
+        fixture_limits(),
+    );
+    let admission = world.admission(1, 1, b"payload", &[world.b, world.c]);
+    assert!(world.store.apply(&admission).wrote());
+    let scope = mqttiumd_store_api::PurgeScope::All;
+    let logged = fail_logged_commits(&mut world.store);
+    let answer = world
+        .store
+        .purge_unreadable(&ReadsNothing, &scope, None, 64);
+    heal(&mut world.store);
+    assert_eq!(logged.load(Ordering::SeqCst), 1, "the page committed");
+    let again = world
+        .store
+        .purge_unreadable(&ReadsNothing, &scope, None, 64)
+        .expect("a page");
+    assert!(again.removed.is_empty(), "the commit was not durable");
+    assert_eq!(
+        answer.map(|page| page.removed.len()),
+        Err(mqttiumd_store_api::ReadError::Io),
+        "a durable purge answered as something else than a failure"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
