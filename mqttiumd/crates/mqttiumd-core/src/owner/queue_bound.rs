@@ -18,10 +18,11 @@
 //! session). Nothing is stored: the count is rebuilt at recovery from the
 //! store (`Owner::seed_queued_counts`).
 //!
-//! A delivery shard's owner holds no count: what it finishes it reports
-//! (`Owner::take_completions`) and its runtime adds to a counter the
-//! coordinator reads through its oracle where it would skip a receiver,
-//! and settles when the change is applied.
+//! A delivery shard's owner holds no count: under a bound, what it
+//! finishes it reports (`Owner::take_completions`) and its runtime adds to
+//! a counter the coordinator reads through its oracle where it would skip
+//! a receiver, and settles when the change is applied. Without a bound it
+//! reports nothing (`Owner::report_queue_completions` is not called).
 use super::*;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -72,9 +73,10 @@ impl Owner {
         self.queue.limit != 0
     }
 
-    /// Marks this owner as a delivery shard's: its completions are
-    /// reported to the coordinator (`Self::take_completions`).
-    pub(super) fn report_queue_completions(&mut self) {
+    /// Marks this owner as the delivery shard of a coordinator with a
+    /// bound: its completions are reported (`Self::take_completions`).
+    /// Without a bound nobody reads them, and a shard keeps none.
+    pub fn report_queue_completions(&mut self) {
         self.queue.reports = true;
     }
 
@@ -248,7 +250,7 @@ impl Owner {
     pub(super) fn queue_input_applied(&mut self, input: &Input) {
         // Without a bound the counts are never read (`queue_cap`), and the
         // bound is set once, before any traffic; a shard's owner, which has
-        // none, still reports its completions.
+        // none, still reports its completions to a coordinator with one.
         if self.queue.limit == 0 && !self.queue.reports {
             return;
         }

@@ -153,7 +153,9 @@ pub enum ShardStepOutcome {
 
 impl Owner {
     /// Constructs a resident `DeliveryShard` owner that already considers
-    /// recovery closed and uses `limits` discovered by the Coordinator.
+    /// recovery closed and uses `limits` discovered by the Coordinator. It
+    /// reports its completions for the queue bound only once
+    /// `Owner::report_queue_completions` is called.
     #[expect(
         clippy::result_large_err,
         reason = "a refusal hands the box back by value, matching Owner::new"
@@ -169,7 +171,6 @@ impl Owner {
         owner.limits = Some(limits);
         owner.route_revision = Some(Revision::new(0));
         owner.inline_claim_enabled = true;
-        owner.report_queue_completions();
         Ok(owner)
     }
 
