@@ -71,6 +71,9 @@ pub(super) struct Reload {
     /// A SIGHUP arrived during the event: the file is read again at its
     /// end (any number of them coalesce into one).
     pub(super) pending: bool,
+    /// The last batch of expired deliveries the drain took was the
+    /// event's (a refusal gives it back to the event).
+    pub(super) expired_taken: bool,
     /// Tests: the next pages the store is made to defer.
     #[cfg(test)]
     pub(super) test_deferrals: u32,
@@ -102,13 +105,22 @@ pub(super) struct Event {
     /// The reconcile request has been sent and the policy swapped.
     swapped: bool,
     /// A page of the request waits for its answer.
-    page_out: bool,
+    pub(super) page_out: bool,
     cursor: Option<DeliveryId>,
-    purge_done: bool,
+    pub(super) purge_done: bool,
     /// A page deferred by the store is sent again from here.
-    retry_at: Option<Instant>,
-    /// Purged deliveries not yet handed to the core as expired.
+    pub(super) retry_at: Option<Instant>,
+    /// The writer's lane refused the last page offered: it is offered
+    /// again once the writer answers something, which wakes the
+    /// coordinator.
+    pub(super) page_blocked: bool,
+    /// Purged deliveries not yet handed to the core as expired: the drain
+    /// takes them (`Runtime::reload_expired_take`), apart from the
+    /// message-expiry sweep's own.
     expired: VecDeque<BoundedVec<ExpiredDelivery>>,
+    /// The core refused the first of `expired` since the last productive
+    /// pass: it waits for a release, which wakes the coordinator.
+    expired_refused: bool,
     /// CONNECTs of touched principals, held until the end.
     held: Vec<Held>,
     /// Sessions of removed principals when the event began.
@@ -148,7 +160,9 @@ impl Event {
             cursor: None,
             purge_done: false,
             retry_at: None,
+            page_blocked: false,
             expired: VecDeque::new(),
+            expired_refused: false,
             held: Vec::new(),
             revoking_at_start,
             closed_connections,
@@ -488,53 +502,137 @@ impl Runtime<'_> {
         } else if !page_out && !purge_done && retry_at.is_none_or(|at| now >= at) {
             self.reload_send_page(cursor)?;
         }
-        if self.message_expiry_input.is_none()
-            && let Some(batch) = self
-                .reload
-                .event
-                .as_deref_mut()
-                .and_then(|event| event.expired.pop_front())
-        {
-            self.message_expiry_input = Some(Input::MessagesExpired { deliveries: batch });
-            self.message_expiry_refused = false;
+        let (revoking, opening) =
+            self.reload_revocations(self.reload.event.as_deref().expect("an event"));
+        let mut budget = super::SESSION_EXPIRY_PER_TURN;
+        for (guard, bound) in &revoking {
+            if *bound || budget == 0 || !self.revocation_queueable(*guard) {
+                continue;
+            }
+            self.queue(Input::RevokeSession { guard: *guard })?;
+            budget -= 1;
         }
-        let removed =
-            std::mem::take(&mut self.reload.event.as_deref_mut().expect("an event").removed);
-        let revoking = self.revoked_sessions(&removed);
-        // An open in flight for a removed principal commits a session the
-        // core does not hold yet: the event waits for its answer, then
-        // revokes the session it opened.
+        if Self::reload_done(
+            self.reload.event.as_deref().expect("an event"),
+            &revoking,
+            opening,
+        ) {
+            self.reload_complete()?;
+        }
+        Ok(())
+    }
+
+    /// The sessions of the event's removed principals held now, with the
+    /// guard of their incarnation and whether a connection is bound; and
+    /// whether an open of one of them is in flight: it commits a session
+    /// the core does not hold yet, which the event waits for, then
+    /// revokes.
+    fn reload_revocations(&self, event: &Event) -> (Vec<(SessionGuard, bool)>, bool) {
+        let removed = &event.removed;
         let opening = !removed.is_empty()
             && self
                 .owner
                 .opening_owners()
                 .any(|owner| removed.contains(&owner.map(|o| Box::<[u8]>::from(o.as_slice()))));
-        self.reload.event.as_deref_mut().expect("an event").removed = removed;
-        let mut budget = super::SESSION_EXPIRY_PER_TURN;
-        for (guard, bound) in &revoking {
-            if *bound || budget == 0 {
-                continue;
-            }
-            let input = Input::RevokeSession { guard: *guard };
-            if self.lifecycle.holds(&input)
-                || self.lifecycle.expiries_waiting() >= crate::writer::SESSIONS
-            {
-                continue;
-            }
-            self.queue(input)?;
-            budget -= 1;
-        }
-        let event = self.reload.event.as_deref().expect("an event");
-        if event.swapped
+        (self.revoked_sessions(removed), opening)
+    }
+
+    /// Whether the revocation of the session `guard` may be queued now.
+    fn revocation_queueable(&self, guard: SessionGuard) -> bool {
+        !self.lifecycle.holds(&Input::RevokeSession { guard })
+            && self.lifecycle.expiries_waiting() < crate::writer::SESSIONS
+    }
+
+    /// Whether `event` is done: its request answered to its last page,
+    /// its purged deliveries with the core, no session of a removed
+    /// principal left (`revoking`) and none being opened.
+    fn reload_done(event: &Event, revoking: &[(SessionGuard, bool)], opening: bool) -> bool {
+        event.swapped
             && event.purge_done
             && !event.page_out
             && event.expired.is_empty()
             && revoking.is_empty()
             && !opening
-        {
-            self.reload_complete()?;
+    }
+
+    /// Whether the event's step (`reload_progress`) can act at once, which
+    /// no producer announces: the coordinator makes another pass instead
+    /// of waiting. Its request or next page can be sent; purged
+    /// deliveries wait for the core; a session of a removed principal can
+    /// be revoked; or the event is done (a revocation or an open that
+    /// committed in the drain of the pass that just ran, after its step,
+    /// or an event a second SIGHUP began at the end of the one before).
+    /// A page deferred by the store waits for its instant
+    /// (`reload_due`); a refusal waits for the release that wakes the
+    /// coordinator.
+    pub(super) fn reload_immediate_work(&self) -> bool {
+        let Some(event) = self.reload.event.as_deref() else {
+            return false;
+        };
+        if !event.swapped {
+            return !event.page_blocked && self.owner.outbox().business_persists() == 0;
         }
-        Ok(())
+        if (!event.page_out && !event.purge_done && !event.page_blocked && event.retry_at.is_none())
+            || (!event.expired.is_empty() && !event.expired_refused)
+        {
+            return true;
+        }
+        let (revoking, opening) = self.reload_revocations(event);
+        revoking
+            .iter()
+            .any(|(guard, bound)| !bound && self.revocation_queueable(*guard))
+            || Self::reload_done(event, &revoking, opening)
+    }
+
+    /// The instant a page the store deferred is sent again (`None` while
+    /// none waits, or while the writer's lane refused it: its answer
+    /// wakes the coordinator).
+    pub(super) fn reload_due(&self) -> Option<Instant> {
+        let event = self.reload.event.as_deref()?;
+        if event.page_out || event.purge_done || event.page_blocked {
+            return None;
+        }
+        event.retry_at
+    }
+
+    /// Whether the event holds purged deliveries the drain may take now.
+    pub(super) fn reload_expired_ready(&self) -> bool {
+        self.reload
+            .event
+            .as_deref()
+            .is_some_and(|event| !event.expired.is_empty() && !event.expired_refused)
+    }
+
+    /// The event's next batch of purged deliveries, for the core, when the
+    /// drain may take one.
+    pub(super) fn reload_expired_take(&mut self) -> Option<Input> {
+        let event = self
+            .reload
+            .event
+            .as_deref_mut()
+            .filter(|event| !event.expired_refused)?;
+        let deliveries = event.expired.pop_front()?;
+        self.reload.expired_taken = true;
+        Some(Input::MessagesExpired { deliveries })
+    }
+
+    /// The core refused the event's batch `deliveries`: it goes back first,
+    /// until a productive pass or a release (`reload_forget_refusal`).
+    pub(super) fn reload_expired_refused(&mut self, deliveries: BoundedVec<ExpiredDelivery>) {
+        let event = self
+            .reload
+            .event
+            .as_deref_mut()
+            .expect("an event holds its batch until the core takes it");
+        event.expired.push_front(deliveries);
+        event.expired_refused = true;
+    }
+
+    /// A productive pass, or a release: a refused batch may be tried again.
+    pub(super) fn reload_forget_refusal(&mut self) {
+        if let Some(event) = self.reload.event.as_deref_mut() {
+            event.expired_refused = false;
+        }
     }
 
     /// Sends a page of the reconcile request from `cursor`; false when the
@@ -564,12 +662,23 @@ impl Runtime<'_> {
                 {
                     self.reload.test_deferrals = self.reload.test_deferrals.saturating_sub(1);
                 }
+                // An accepted request is progress: the direct store's
+                // answer waits in its local queue, unsignalled.
+                self.progress = self.progress.wrapping_add(1);
                 let event = self.reload.event.as_deref_mut().expect("an event");
                 event.page_out = true;
                 event.retry_at = None;
+                event.page_blocked = false;
                 Ok(true)
             }
-            Err(TrySendError::Full(_)) => Ok(false),
+            Err(TrySendError::Full(_)) => {
+                self.reload
+                    .event
+                    .as_deref_mut()
+                    .expect("an event")
+                    .page_blocked = true;
+                Ok(false)
+            }
             Err(TrySendError::Disconnected(_)) => Err(Failure::plain("writer_disconnected")),
         }
     }
