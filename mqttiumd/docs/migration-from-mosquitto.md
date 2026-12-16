@@ -222,16 +222,13 @@ BIND is `every interface (IPv4 and IPv6)`, `address IP`, ``every address of
   session's owner was verified. A session stored under a claimed name
   before a restart that adds a password file listing that name is kept for
   that user, where a reload would erase it.
-- **The CONNECT deadline.** A CONNECT sent during a stall of the broker of
-  3 s or more can be closed without a CONNACK (see the
-  [product guide](product-tcp.md#bounds-and-transport)).
 - **A process lost before a commit.** A normal DISCONNECT is durable when
   the end of its session commits, not when the stream ends; a process lost
   before that commit resumes the session and publishes the Will the
   DISCONNECT cancelled (record [0059](decisions/0059-disconnect-durability-boundary.md)).
 - **Reconnection bursts on a slow disk.** A CONNECT waits until the store
-  has opened its session and is closed without CONNACK 3 s after its
-  acceptance. Up to sixteen openings of distinct clients are committed
+  has opened its session and is closed without CONNACK 3 s after the
+  broker took it. Up to sixteen openings of distinct clients are committed
   together (record [0069](decisions/0069-concurrent-distinct-session-open-batching.md)).
 
 The broker's own protocol profile and bounds are in the

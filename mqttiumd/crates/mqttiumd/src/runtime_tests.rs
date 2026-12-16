@@ -712,8 +712,8 @@ fn wait_until_entered(writer: &Writer) {
 /// A connection the test made, whose CONNECT, sent by the test, is part of
 /// a case's set-up: its CONNECT deadline is the test's `PATIENCE`, as every
 /// other wait of a set-up, not the product's `CONNECT_DEADLINE`. The
-/// product's three seconds run in real time from the acceptance to the
-/// CONNACK, the store's commit of the Open included, which a machine busy
+/// product's three seconds run in real time from the take of the CONNECT
+/// to the CONNACK, the store's commit of the Open included, which a machine busy
 /// with other work can stall past them: the connection would be closed for
 /// `connect_deadline` before the set-up's CONNACK. The cases whose subject
 /// is that deadline make their connections with `accepted_peer`.
@@ -777,6 +777,7 @@ fn peer_with_budget(
             )
             .unwrap(),
             created_ns,
+            connect_taken_ns: u64::MAX,
             last_packet_ns: now_ns,
             ingress: 0,
             opened_by_seq: 0,
@@ -795,7 +796,7 @@ fn peer_with_budget(
             shrink_listed: false,
             armed: 0,
             deadline_due: false,
-            keep_alive_deferred: (u64::MAX, 0),
+            read_deferred: (u64::MAX, 0),
             active_ns: now_ns,
             listener: crate::security::ListenerId(0),
             source: None,
@@ -6183,8 +6184,8 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
             let _ends = CancelOnDrop(&cancel);
             let address = ready_address(&event_path);
             // The session's open is the set-up: a CONNECT the run closes
-            // at its CONNECT deadline (3 s from the acceptance, the open's
-            // commit included, which a busy disk stalls past it) is made
+            // at its CONNECT deadline (3 s from the take of the CONNECT, the
+            // open's commit included, which a busy disk stalls past it) is made
             // again; each such close must be a `connect_deadline` record.
             let deadline = Instant::now() + PATIENCE;
             let mut remade = 0;

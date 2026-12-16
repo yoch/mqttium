@@ -602,7 +602,7 @@ fn close_cause(directory: &Path, generation: ConnectionGeneration) -> Option<Str
 /// The end of the successor's open, once it has gone on: its CONNACK. The
 /// store's answers come from the writer, which the test does not control:
 /// a writer that has not answered by the successor's CONNECT deadline
-/// (3 s from its acceptance, of which the close took up to 2 s) closes it
+/// (3 s from the take of its CONNECT, of which the close took up to 2 s) closes it
 /// silently at that deadline (record 0071), which the case accepts as the
 /// only other end, at that instant.
 fn successor_ends(
@@ -611,7 +611,7 @@ fn successor_ends(
     successor: ConnectionGeneration,
     client: &mut TcpStream,
 ) {
-    let accepted = runtime.peers[&successor].created_instant(runtime.started);
+    let taken = runtime.peers[&successor].connect_since(runtime.started);
     let mut seen = Vec::new();
     let (ended, end) = super::page_admission::served(runtime, PATIENCE, |r| {
         arrived(client, &mut seen, 0x20, 1) || !r.peers.contains_key(&successor)
@@ -629,7 +629,7 @@ fn successor_ends(
             "the successor was closed without its CONNACK"
         );
         assert!(
-            accepted.elapsed() > CONNECT_DEADLINE,
+            taken.elapsed() > CONNECT_DEADLINE,
             "closed for its CONNECT deadline before it"
         );
     }
@@ -738,7 +738,7 @@ fn the_closing_peers_fallback_releases_its_successors_open() {
 /// What the successor of a take-over is left when the store is slow: the
 /// incumbent's close takes its 2 s fallback, and the store, held from then
 /// on, does not answer the open's first step. The successor is closed
-/// silently at its CONNECT deadline, 3 s from its acceptance, not before
+/// silently at its CONNECT deadline, 3 s from the take of its CONNECT, not before
 /// and not later: no CONNACK, the cause `connect_deadline`.
 #[test]
 fn a_successor_the_store_does_not_answer_ends_at_its_connect_deadline() {
@@ -746,7 +746,7 @@ fn a_successor_the_store_does_not_answer_ends_at_its_connect_deadline() {
         let _untick = Untick::on();
         let (incumbent, _output, _incumbent_client, successor, mut successor_client) =
             takeover_with_a_held_flush(runtime, b"slow-takeover");
-        let accepted = runtime.peers[&successor].created_instant(runtime.started);
+        let taken = runtime.peers[&successor].connect_since(runtime.started);
         let (tx, held) = crate::wake::signalled_with_space(
             crate::writer::CONTROL_QUEUE,
             &crate::wake::Wake::new(),
@@ -755,7 +755,7 @@ fn a_successor_the_store_does_not_answer_ends_at_its_connect_deadline() {
         let writer = std::mem::replace(&mut runtime.writer.threaded_mut().control_sender, tx);
         let (ended, end) =
             super::page_admission::served(runtime, PATIENCE, |r| !r.peers.contains_key(&successor));
-        let closed = accepted.elapsed();
+        let closed = taken.elapsed();
         assert!(
             ended,
             "the successor stays ({end:?}); {}",
@@ -772,7 +772,7 @@ fn a_successor_the_store_does_not_answer_ends_at_its_connect_deadline() {
         );
         assert!(
             closed > CONNECT_DEADLINE && closed < CONNECT_DEADLINE + Duration::from_millis(500),
-            "closed {closed:?} after its acceptance"
+            "closed {closed:?} after the take of its CONNECT"
         );
         assert!(super::page_admission::received(&mut successor_client).is_empty());
         while let Ok(request) = held.try_recv() {
