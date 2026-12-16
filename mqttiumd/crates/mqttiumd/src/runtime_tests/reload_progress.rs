@@ -1,0 +1,151 @@
+//! A policy reload goes on to its end in a quiet broker: no step of the
+//! event waits for a stimulus that nothing announces, and its purged
+//! deliveries never take the place of the message-expiry sweep's answer.
+//! Each case serves the run as the served loop does, with no periodic
+//! pass (the waits are those the coordinator computes), unless it drives
+//! the steps one by one to fix an order.
+
+use super::peer_deadlines::Uncapped;
+use super::reconcile_schedules::{
+    ALICE, BOB, alice, configure, narrowing_rules, obligations, queued_for_offline, records,
+    turns_until, until_reconciled, write_config_of,
+};
+use super::scalar_waits::SkipsEmptySweeps;
+use super::settled_wait::{quiesce, with_settling_store_in};
+use super::*;
+use crate::session_time::testing::FakeClock;
+
+/// How long a quiet run may take to finish a reload: the 50 ms pause of a
+/// deferred page and a few passes.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// Serves the run as the served loop does, without its periodic pass and
+/// with the product's skip of an empty message-expiry sweep: each pass
+/// ends in another pass or in the wait it computes, which only a signal
+/// or its own instant ends. True once `done` holds, false when `within`
+/// passed first.
+fn served_until(
+    runtime: &mut Runtime<'_>,
+    within: Duration,
+    done: impl Fn(&Runtime<'_>) -> bool,
+) -> bool {
+    let _uncapped = Uncapped::on();
+    let _skips = SkipsEmptySweeps::on();
+    let deadline = Instant::now() + within;
+    loop {
+        if done(runtime) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let before = runtime.progress;
+        runtime.turn_at(now).unwrap();
+        let end = runtime.after_pass(runtime.progress == before, true, now);
+        if let Some(until) = end.wait_until() {
+            runtime
+                .wake
+                .wait_until(Some(until.map_or(deadline, |until| until.min(deadline))));
+        }
+    }
+}
+
+/// A run on the direct (volatile) store, the one with which a productive
+/// pass may wait at once, with its directory.
+fn with_direct_runtime(test: impl FnOnce(&mut Runtime<'_>, &Path)) {
+    with_settling_store_in(
+        Limits::BOUNDED,
+        crate::writer::StorageMode::Volatile {
+            snapshot_interval: None,
+        },
+        128,
+        |runtime, _, directory| test(runtime, directory),
+    );
+}
+
+/// A QoS 1 publication of `t` with a Message Expiry Interval of 1 s.
+fn expiring(packet_id: u16) -> Vec<u8> {
+    let [high, low] = packet_id.to_be_bytes();
+    vec![0, 1, b't', high, low, 5, 0x02, 0, 0, 0, 1, b'x']
+}
+
+/// An offline subscriber holds five queued copies, two of which expire.
+/// A message-expiry sweep removes expired ones; before its answer is
+/// read, the reload's purge removes the others and its removals reach the
+/// coordinator first, their input not yet taken. Each batch is applied
+/// once (the subscriber's queue count ends at zero), the sweep's answer
+/// is not discarded, and a later sweep is sent.
+#[test]
+fn a_purge_page_read_before_a_sweeps_answer_loses_neither() {
+    let reading = |tick| SessionClockReading {
+        domain: [0x5f; 32],
+        tick,
+    };
+    const START: u64 = 1_000_000_000_000;
+    let clock = Arc::new(FakeClock::new(reading(START)));
+    with_runtime_clock(128, clock.clone(), |runtime, directory| {
+        let (session, (source, mut publisher)) = queued_for_offline(runtime, 3);
+        for id in 4..=5 {
+            runtime.packet(source, 0x32, expiring(id)).unwrap();
+            until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+            assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        }
+        assert_eq!(runtime.owner.queued_count(session), Some(5));
+        clock.set(reading(START + 2_000_000_000));
+        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.expire_messages().unwrap();
+        let first = runtime.message_expiry_request.expect("a sweep");
+        let sweep = next_control_reply(runtime);
+        let removed = match &sweep {
+            ControlResponse::MessageExpiry { result: Ok(s), .. } => Some(s.removed.len()),
+            _ => None,
+        };
+        assert!(
+            removed.is_some_and(|removed| removed > 0),
+            "the sweep removed no expired copy"
+        );
+        runtime.reload_begin_rules(narrowing_rules());
+        let deadline = Instant::now() + PATIENCE;
+        // Until the purge's page is answered and its removals offered.
+        while runtime.reload_pages().is_some_and(|p| p.2 == 0) {
+            assert!(Instant::now() < deadline, "{:?}", runtime.reload_pages());
+            runtime.writer_results().unwrap();
+            runtime.reload_progress(Instant::now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.reload_progress(Instant::now()).unwrap();
+        // The sweep's answer, before any drain took the purge's removals.
+        runtime.apply_control_response(sweep).unwrap();
+        assert_eq!(
+            records(directory, "message_expiry_result_ignored"),
+            Vec::<String>::new(),
+            "the sweep's answer was discarded"
+        );
+        until_reconciled(runtime, |r| {
+            r.reload.event.is_none() && r.message_expiry_input.is_none()
+        });
+        // The sweep goes on to its end.
+        turns_until(runtime, Instant::now, |r| {
+            r.message_expiry_request.is_none()
+                && r.message_expiry_after.is_none()
+                && r.message_expiry_input.is_none()
+                && r.inputs.is_empty()
+        });
+        assert_eq!(obligations(directory), 0);
+        assert_eq!(
+            runtime.owner.queued_count(session),
+            Some(0),
+            "a batch of removals was not applied"
+        );
+        clock.set(reading(START + 3_000_000_000));
+        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.expire_messages().unwrap();
+        assert!(
+            runtime
+                .message_expiry_request
+                .is_some_and(|request| request != first),
+            "no later sweep was sent"
+        );
+    });
+}
