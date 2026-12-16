@@ -8852,6 +8852,205 @@ mod tests {
         }
     }
 
+    /// An attempt that leaves bytes outstanding at or past the deadline
+    /// ends the write at once: a positive short write, a refusal (EAGAIN)
+    /// and an interruption each end it, and none buys another attempt.
+    /// One nanosecond before the deadline none does. Progress keeps the
+    /// deadline where it was, and the first byte is reported started once.
+    #[test]
+    fn an_incomplete_attempt_at_or_past_the_deadline_cannot_buy_a_retry() {
+        let session = FakeClock::new(reading(100));
+        let cancelled = control();
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        for kind in [
+            io::ErrorKind::Other,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+        ] {
+            for (after, ends) in [
+                (deadline - NS, false),
+                (deadline, true),
+                (deadline + NS, true),
+            ] {
+                let case = format!("{kind:?}, read {after:?} for {deadline:?}");
+                let mut active = active_write(late_frames(false), 0, deadline);
+                let clock = Cell::new(deadline - NS - NS);
+                let (writes, starts) = (Cell::new(0), Cell::new(0));
+                let mut write = |_: &[u8], _: &[u8], _: Duration| {
+                    writes.set(writes.get() + 1);
+                    clock.set(after);
+                    if kind == io::ErrorKind::Other {
+                        Ok(1)
+                    } else {
+                        Err(io::Error::from(kind))
+                    }
+                };
+                let result = write_attempt(
+                    &mut active,
+                    &cancelled,
+                    &session,
+                    &|| clock.get(),
+                    &mut write,
+                    &mut || {
+                        starts.set(starts.get() + 1);
+                        true
+                    },
+                );
+                let expected = if ends {
+                    Err(WriteFailure::Failed("write_timeout"))
+                } else {
+                    Ok(match kind {
+                        io::ErrorKind::Other => Attempt::Advanced,
+                        io::ErrorKind::WouldBlock => Attempt::Blocked,
+                        _ => Attempt::Interrupted,
+                    })
+                };
+                assert_eq!((result, writes.get()), (expected, 1), "{case}");
+                let short = usize::from(kind == io::ErrorKind::Other);
+                assert_eq!((active.offset, starts.get()), (short, short), "{case}");
+                assert_eq!(active.deadline, deadline, "{case}");
+            }
+        }
+        // Progress before the deadline does not renew it: the next short
+        // write, at the deadline, ends the write.
+        let mut active = active_write(late_frames(false), 0, deadline);
+        let clock = Cell::new(deadline - NS - NS);
+        for (after, expected) in [
+            (deadline - NS, Ok(Attempt::Advanced)),
+            (deadline, Err(WriteFailure::Failed("write_timeout"))),
+        ] {
+            let mut write = |_: &[u8], _: &[u8], _: Duration| {
+                clock.set(after);
+                Ok(1)
+            };
+            let result = write_attempt(
+                &mut active,
+                &cancelled,
+                &session,
+                &|| clock.get(),
+                &mut write,
+                &mut || true,
+            );
+            assert_eq!(result, expected);
+        }
+        assert_eq!((active.offset, active.deadline), (2, deadline));
+    }
+
+    /// Before an attempt only cancellation and the first byte's message
+    /// expiry are judged, as before any attempt: an overdue frame that
+    /// expired before its first byte is disposed of, and a cancelled one
+    /// ends the task, neither reaching the socket.
+    #[test]
+    fn cancellation_and_first_byte_expiry_win_over_an_overdue_attempt() {
+        let deadline = Instant::now();
+        let overdue = || deadline + NS;
+        let (bytes, expiry) = timed_frame();
+        let session = FakeClock::new(reading(expiry.expiry.deadline().unwrap()));
+        let mut active = active_write(
+            vec![Write {
+                bytes: FrameBytes::from(bytes),
+                expiry: Some(Box::new(expiry)),
+                ..tracked(1, &[])
+            }],
+            0,
+            deadline,
+        );
+        let mut write = |_: &[u8], _: &[u8], _: Duration| -> io::Result<usize> {
+            panic!("an expired frame reached the socket")
+        };
+        assert_eq!(
+            write_attempt(
+                &mut active,
+                &control(),
+                &session,
+                &overdue,
+                &mut write,
+                &mut || true
+            ),
+            Err(WriteFailure::NotStarted(MessageExpiryBlock::Expired))
+        );
+        let mut active = active_write(late_frames(true), 1, deadline);
+        let cancelled = control();
+        cancelled.store(true, Ordering::Release);
+        let mut write = |_: &[u8], _: &[u8], _: Duration| -> io::Result<usize> {
+            panic!("a cancelled write reached the socket")
+        };
+        assert_eq!(
+            write_attempt(
+                &mut active,
+                &cancelled,
+                &FakeClock::new(reading(100)),
+                &overdue,
+                &mut write,
+                &mut || true
+            ),
+            Err(WriteFailure::Failed("cancelled"))
+        );
+    }
+
+    /// The receipts of an overdue write that an incomplete attempt ends,
+    /// at the task: a coalesced write whose short attempt crosses the
+    /// deadline reports the frames that left whole complete and the rest
+    /// failed, each once, after one socket write; a timed frame whose first
+    /// bytes left in that attempt is reported started, then failed, once.
+    #[test]
+    fn an_overdue_incomplete_write_reports_its_prefix_and_its_remainder_once() {
+        // Three coalesced frames of two bytes; the attempt takes three.
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        let frames = (1..=3)
+            .map(|sequence| tracked(sequence, &[0xd0, 0]))
+            .collect();
+        task.active = Some(Box::new(active_write(frames, 0, deadline)));
+        task.watermark.took(3);
+        connection.script_writes(&[ScriptedWrite::AtMost(3)]);
+        connection.set_write_clock(&[deadline]);
+        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
+        assert_eq!((code, connection.socket_writes()), ("write_timeout", 1));
+        Box::new(task).finish(code);
+        let mut written = Vec::new();
+        connection.drain_written(&mut written, 8);
+        assert!(
+            matches!(written.as_slice(), [
+                Written::Complete { correlation: first, bytes: 2 },
+                Written::Failed { correlation: second, code: "write_timeout" },
+                Written::Failed { correlation: third, code: "write_timeout" },
+            ] if *first == correlation(1) && *second == correlation(2) && *third == correlation(3)),
+            "{written:?}"
+        );
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received, [0xd0, 0, 0xd0]);
+        // A timed frame: its write is built by the turn, and the attempt
+        // that takes its first bytes returns past any budget.
+        let (connection, _peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let (bytes, expiry) = timed_frame();
+        connection
+            .try_send_outgoing(Write {
+                bytes: FrameBytes::from(bytes),
+                expiry: Some(Box::new(expiry)),
+                ..tracked(1, &[])
+            })
+            .unwrap();
+        connection.script_writes(&[ScriptedWrite::AtMost(1)]);
+        connection.set_write_clock(&[Instant::now() + 2 * WRITE_TIMEOUT]);
+        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
+        assert_eq!((code, connection.socket_writes()), ("write_timeout", 1));
+        Box::new(task).finish(code);
+        let mut written = Vec::new();
+        connection.drain_written(&mut written, 8);
+        assert!(
+            matches!(written.as_slice(), [
+                Written::Started { correlation: started },
+                Written::Failed { correlation: failed, code: "write_timeout" },
+            ] if *started == correlation(1) && *failed == correlation(1)),
+            "{written:?}"
+        );
+    }
+
     /// Q1's frames and the correlation each was submitted with.
     #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
     fn q1_submitted() -> [(&'static str, Option<(EffectId, ConnectionKey)>); 3] {
