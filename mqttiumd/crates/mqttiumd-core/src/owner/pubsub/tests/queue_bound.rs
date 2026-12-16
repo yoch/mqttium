@@ -265,3 +265,55 @@ fn the_bound_counts_the_window_twice_and_zero_is_none() {
     unbounded.take_queue_dropped(&mut dropped);
     assert!(dropped.is_empty());
 }
+
+/// The bound is an admission threshold: a retained replay that took the
+/// session above it leaves the copies queued, and each new publication
+/// skips the session while its count is at or above `limit + 2 × W`; once
+/// definitive outcomes bring it below, the next one is admitted again and
+/// counted, and the count is exactly what is held (no drift).
+#[test]
+fn a_session_a_replay_took_above_its_bound_admits_again_once_below() {
+    let limit = 2;
+    let cap = limit + 2 * WINDOW;
+    let mut owner = bounded(limit, 0);
+    subscribe(&mut owner, cap + 3);
+    assert_eq!(owner.queued_count(TARGET), Some(cap + 3));
+    let expire = |owner: &mut Owner, count: u32| {
+        let removed: Vec<_> = (0..count)
+            .map(|index| crate::contract::message_expiry::ExpiredDelivery {
+                delivery: delivery(index),
+                target: TARGET,
+                payload_len: 0,
+                qos: Qos::AtLeastOnce,
+            })
+            .collect();
+        let _ = apply(
+            owner,
+            Input::MessagesExpired {
+                deliveries: BoundedVec::from_slice(&removed, removed.len()).unwrap(),
+            },
+        );
+    };
+    let mut seq = 0;
+    let mut publish_once = |owner: &mut Owner| {
+        seq += 1;
+        let admitted = admitted(&apply(owner, publish(seq)));
+        let _ = answer(owner, &admitted, committed(&admitted));
+        let _ = drain(owner);
+        admitted.names_target
+    };
+    assert!(!publish_once(&mut owner), "above the bound after the replay");
+    assert_eq!(owner.queued_count(TARGET), Some(cap + 3));
+    expire(&mut owner, 3);
+    assert_eq!(owner.queued_count(TARGET), Some(cap));
+    assert!(!publish_once(&mut owner), "at the bound");
+    assert_eq!(owner.queued_count(TARGET), Some(cap));
+    expire(&mut owner, 1);
+    assert!(publish_once(&mut owner), "below the bound: admitted again");
+    assert_eq!(owner.queued_count(TARGET), Some(cap), "counted once");
+    assert!(!publish_once(&mut owner), "at the bound again");
+    assert_eq!(owner.queued_count(TARGET), Some(cap));
+    let mut dropped = Vec::new();
+    owner.take_queue_dropped(&mut dropped);
+    assert_eq!(dropped, [(TARGET, 3)], "every skip counted");
+}
