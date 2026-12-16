@@ -269,3 +269,53 @@ fn a_purge_page_read_before_a_sweeps_answer_loses_neither() {
         );
     });
 }
+
+/// The directives each `restart_required` record names, by generation.
+fn restarts(directory: &Path) -> Vec<(u64, Vec<String>)> {
+    super::reconcile_schedules::journal_of(directory, "restart_required")
+        .iter()
+        .map(|record| {
+            let details = &record["details"];
+            (
+                details["generation"].as_u64().unwrap(),
+                details["directives"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|name| name.as_str().unwrap().to_owned())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// A setting a reload cannot apply is compared with the value the running
+/// broker uses, not with the last file read: `max_keepalive` 60 at
+/// start-up, then 30, 30 again and 60. Each file of 30 names it; the file
+/// of 60 names nothing.
+#[test]
+fn a_setting_that_needs_a_restart_is_compared_with_the_running_value() {
+    with_runtime(128, |runtime, directory| {
+        let conf = directory.join("mosquitto.conf");
+        let write = |keepalive: u16| {
+            std::fs::write(
+                &conf,
+                format!(
+                    "listener 1883 127.0.0.1\nallow_anonymous true\nmax_keepalive {keepalive}\n"
+                ),
+            )
+            .unwrap();
+        };
+        write(60);
+        configure(runtime, &conf);
+        for (reload, keepalive) in [30, 30, 60].into_iter().enumerate() {
+            write(keepalive);
+            runtime.reload.request.raise();
+            turns_until(runtime, Instant::now, |_| {
+                records(directory, "policy_reload_completed").len() == reload + 1
+            });
+        }
+        let named = vec!["max_keepalive".to_owned()];
+        assert_eq!(restarts(directory), vec![(1, named.clone()), (2, named)]);
+    });
+}

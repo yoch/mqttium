@@ -203,3 +203,34 @@ fn non_reloadable_change_is_named() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Each directive a reload cannot apply is named for itself: a change of
+/// `auto_id_prefix` alone is not `allow_zero_length_clientid`, and a
+/// change of `tls_version` alone is not `certfile`.
+#[test]
+fn a_change_is_named_by_its_own_directive() {
+    let dir = std::env::temp_dir().join(format!("mqttiumd-reload-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = "listener 1884 127.0.0.1\nallow_anonymous true\n";
+    let old = parsed(&dir, base);
+    let prefixed = parsed(&dir, &format!("{base}auto_id_prefix pre-\n"));
+    assert_eq!(restart_required(&old, &prefixed), vec!["auto_id_prefix"]);
+    let zero = parsed(&dir, &format!("{base}allow_zero_length_clientid false\n"));
+    assert_eq!(
+        restart_required(&old, &zero),
+        vec!["allow_zero_length_clientid"]
+    );
+    std::fs::write(dir.join("cert.pem"), b"").unwrap();
+    std::fs::write(dir.join("key.pem"), b"").unwrap();
+    let tls = |floor: &str| {
+        format!(
+            "{base}certfile {}\nkeyfile {}\ntls_version {floor}\n",
+            dir.join("cert.pem").display(),
+            dir.join("key.pem").display()
+        )
+    };
+    let tls12 = parsed(&dir, &tls("tlsv1.2"));
+    let tls13 = parsed(&dir, &tls("tlsv1.3"));
+    assert_eq!(restart_required(&tls12, &tls13), vec!["tls_version"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
