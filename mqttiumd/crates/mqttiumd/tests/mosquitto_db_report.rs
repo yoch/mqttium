@@ -114,7 +114,9 @@ fn a_mosquitto_database_beside_a_store_with_data_is_reported_as_not_read() {
     std::fs::write(dir.join("mosquitto.db"), sentinel).unwrap();
     let (mut second, address) = start(&dir);
     let mut subscriber = client(address, "sub");
-    subscriber.write_all(b"\x82\x06\x00\x01\x00\x01r\x01").unwrap();
+    subscriber
+        .write_all(b"\x82\x06\x00\x01\x00\x01r\x01")
+        .unwrap();
     let mut suback = [0u8; 5];
     subscriber.read_exact(&mut suback).unwrap();
     assert_eq!(suback, [0x90, 0x03, 0x00, 0x01, 0x01], "SUBACK");

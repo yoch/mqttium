@@ -609,7 +609,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
                 json!({"details": {
                     "path": found.display().to_string(),
                     "read": false,
-                    "effect": "sessions, subscriptions and retained messages start empty",
+                    "effect": "nothing is imported from it",
                 }}),
             )
             .map_err(event_failure)?;
