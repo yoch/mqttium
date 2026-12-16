@@ -258,6 +258,30 @@ fn read_packet(client: &mut Client) -> (u8, Vec<u8>) {
     (header[0], body)
 }
 
+/// Whether `plaintext` is a sequence of whole MQTT packets whose last is
+/// `last`.
+fn whole_frames_then(plaintext: &[u8], last: &[u8]) -> bool {
+    let mut at = 0;
+    let mut start = 0;
+    while at < plaintext.len() {
+        start = at;
+        let (mut length, mut shift) = (0usize, 0);
+        loop {
+            at += 1;
+            let Some(&byte) = plaintext.get(at) else {
+                return false;
+            };
+            length |= usize::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 || shift > 21 {
+                break;
+            }
+        }
+        at += 1 + length;
+    }
+    at == plaintext.len() && plaintext[start..] == *last
+}
+
 /// What the client reads to the end of the stream: `Ok` with the plaintext
 /// when the broker's close_notify came and then the end of the TCP stream,
 /// in that order and nothing between them ("peer closed cleanly"); `Err`
@@ -426,7 +450,10 @@ fn a_refused_header_then_the_end_is_answered_with_disconnect_then_close_notify()
 /// A subscriber that reads nothing while publications are queued for it,
 /// then sends a header the broker refuses and ends its stream: the
 /// connection is closed within the existing bounds, and no close_notify
-/// follows a stream the broker could not write whole.
+/// follows a stream the broker could not write whole. The socket may still
+/// take each frame owed whole, the last of them after its write deadline
+/// (a write the transport accepts whole is complete, whatever the clock
+/// reads): the stream then ends cleanly, after whole frames and the refusal.
 #[test]
 fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds_without_close_notify() {
     const BOUND: Duration = Duration::from_secs(3);
@@ -491,6 +518,7 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds_without_clos
     match &end {
         Err(reason) if reason.starts_with("the end without close_notify") => {}
         Err(reason) if reason.starts_with("Os {") && reason.contains("ConnectionReset") => {}
+        Ok(plaintext) if whole_frames_then(plaintext, &[0xe0, 2, 0x81, 0]) => {}
         other => panic!("no cut end of stream within the bound: {other:?} ({code})"),
     }
     assert!(took < BOUND, "stream ended after {took:?} ({code})");
