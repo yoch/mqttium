@@ -178,9 +178,9 @@ fn names(path: &std::path::Path, file: &Protected) -> bool {
 }
 
 /// The paths a run must not write, decided before anything is written: the
-/// `pid_file` may name no file of the run (`protected_files`), and the
-/// journal no file of the store on disk. A collision refuses the start,
-/// naming both.
+/// `pid_file` may name no file of the run (`protected_files`); the journal,
+/// either of its segments, no other one; and the store on disk, no file the
+/// run keeps as it is. A collision refuses the start, naming both.
 fn check_written_paths(config: &Config, store_on_disk: bool) -> Result<(), Failure> {
     let files = protected_files(config, store_on_disk);
     let refuse = |what: &str, path: &std::path::Path, file: &Protected, code| {
@@ -201,6 +201,22 @@ fn check_written_paths(config: &Config, store_on_disk: bool) -> Result<(), Failu
         if store_on_disk && paths_collide_with_db(journal, &config.db) {
             let store = &files[0];
             return refuse("the journal", journal, store, "events_db_path_collision");
+        }
+        for segment in [journal.clone(), path_with_suffix(journal, ".previous")] {
+            if let Some(file) = files
+                .iter()
+                .find(|file| file.kind == Kind::Kept && names(&segment, file))
+            {
+                return refuse("the journal", &segment, file, "events_db_path_collision");
+            }
+        }
+    }
+    for store in files.iter().filter(|file| file.kind == Kind::Store) {
+        if let Some(file) = files
+            .iter()
+            .find(|file| file.kind == Kind::Kept && names(&store.path, file))
+        {
+            return refuse(store.what, &store.path, file, "store_path_collision");
         }
     }
     Ok(())
