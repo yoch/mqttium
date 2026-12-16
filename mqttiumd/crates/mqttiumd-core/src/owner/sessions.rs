@@ -496,6 +496,18 @@ impl Owner {
                 && d.valid_for(expiry)
         })
     }
+    /// The owner of each session open in flight: the session it commits
+    /// is held, and listed by `session_owners`, only once its answer is
+    /// applied (`Open` and `OpenAt` open one of the anonymous principal).
+    pub fn opening_owners(&self) -> impl Iterator<Item = Option<&SharedBytes>> + '_ {
+        self.lifecycle
+            .iter()
+            .filter_map(|f| match &f.command.action {
+                SessionAction::OpenWillAt { owner, .. } => Some(owner.as_ref()),
+                SessionAction::Open { .. } | SessionAction::OpenAt { .. } => Some(None),
+                _ => None,
+            })
+    }
     /// An accepted opening request, including a transport already closed.
     /// This is an observation for bounded adapter follow-up, not a session grant.
     #[must_use]

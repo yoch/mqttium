@@ -492,6 +492,13 @@ impl Runtime<'_> {
         let removed =
             std::mem::take(&mut self.reload.event.as_deref_mut().expect("an event").removed);
         let revoking = self.revoked_sessions(&removed);
+        // An open in flight for a removed principal commits a session the
+        // core does not hold yet: the event waits for its answer, then
+        // revokes the session it opened.
+        let opening = !removed.is_empty()
+            && self.owner.opening_owners().any(|owner| {
+                removed.contains(&owner.map(|o| Box::<[u8]>::from(o.as_slice())))
+            });
         self.reload.event.as_deref_mut().expect("an event").removed = removed;
         let mut budget = super::SESSION_EXPIRY_PER_TURN;
         for (guard, bound) in &revoking {
@@ -513,6 +520,7 @@ impl Runtime<'_> {
             && !event.page_out
             && event.expired.is_empty()
             && revoking.is_empty()
+            && !opening
         {
             self.reload_complete()?;
         }
