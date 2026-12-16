@@ -386,6 +386,16 @@ impl AuthState {
     ///
     /// # Errors
     /// Every worker has gone.
+    /// Whether a CONNECT waits for a verdict: without one, `settle` has
+    /// nothing to give (a verdict whose connection has gone is discarded),
+    /// and the turn does not call it. A verdict left in the lane meanwhile
+    /// is read, and discarded, by the next `settle`.
+    #[inline]
+    #[must_use]
+    pub fn has_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     pub fn settle(&mut self) -> Result<Vec<Settled>, WorkersGone> {
         let mut settled = Vec::new();
         let Some((_, lane)) = &self.pool else {
