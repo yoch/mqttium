@@ -1,9 +1,9 @@
 //! The store's files are private to the user the broker runs as: every file
 //! a fresh store creates (the database, its write-ahead and shared-memory
 //! files, the log store's segments and images, the writer's lock) has mode
-//! 0600, whatever the umask, in each storage mode. An existing file's mode
-//! is never changed silently: one that others can read is named by a
-//! start-up warning and left as it is.
+//! 0600, whatever the umask, in each storage mode. An existing file with a
+//! wider mode is made 0600 again at the next start, and the start says so;
+//! one the broker cannot change keeps a start-up warning (`config.rs`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -150,38 +150,73 @@ fn a_fresh_store_creates_its_files_private() {
     }
 }
 
-/// An existing store file that others can read is named by a start-up
-/// warning and keeps its mode, in each storage mode.
+/// An existing store file whose mode is wider than 0600 is made 0600 again
+/// at the next start, as Mosquitto makes `mosquitto.db` 0600 again at its
+/// next save, and the start says so: one standard-error line and one
+/// `store_file_mode_tightened` journal record per file changed, naming the
+/// file and its former mode. A file already 0600 is not named. In each
+/// disk storage mode, the database (0644), the writer's lock (0640) and,
+/// for the log store, its log (0666).
 #[test]
-fn an_existing_store_file_readable_by_others_is_warned_of_and_kept() {
-    for (name, mode) in [
-        ("durable-existing", &["--storage-mode", "durable"][..]),
-        ("log-existing", &["--storage-mode", "log"][..]),
+fn an_existing_store_file_wider_than_0600_is_tightened_and_said() {
+    for (name, mode, log) in [
+        (
+            "durable-existing",
+            &["--storage-mode", "durable"][..],
+            false,
+        ),
+        ("log-existing", &["--storage-mode", "log"][..], true),
     ] {
         let dir = temp_dir(name);
         let db = dir.join("s.sqlite");
         let (child, addr) = start(&db, mode);
         write_something(addr);
         stop(child);
-        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut widened = vec![
+            (db.clone(), 0o644),
+            (dir.join("s.sqlite.writer-lock"), 0o640),
+        ];
+        if log {
+            widened.push((dir.join("s.sqlite.mlog"), 0o666));
+        }
+        for (path, bits) in &widened {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(*bits)).unwrap();
+        }
+        let journal = dir.join("s.events.jsonl");
+        let _ = std::fs::remove_file(&journal);
         let (child, _) = start(&db, mode);
         let stderr = stop(child);
-        let warned: Vec<&str> = stderr
+        let journal = std::fs::read_to_string(&journal).unwrap();
+        let records: Vec<serde_json::Value> = journal
             .lines()
-            .filter(|line| line.contains("world readable"))
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|record: &serde_json::Value| record["kind"] == "store_file_mode_tightened")
             .collect();
-        assert_eq!(warned.len(), 1, "{name}: {stderr}");
-        assert!(
-            warned[0].contains(&db.display().to_string()),
-            "{name}: {stderr}"
-        );
-        assert!(warned[0].contains("0644"), "{name}: {stderr}");
-        let bits = std::fs::metadata(&db).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(
-            format!("{bits:04o}"),
-            "0644",
-            "{name}: the mode was changed"
-        );
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("changed to 0600"))
+            .collect();
+        assert_eq!(said.len(), widened.len(), "{name}: {stderr}");
+        assert_eq!(records.len(), widened.len(), "{name}: {journal}");
+        for (path, bits) in &widened {
+            let now = std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(format!("{now:04o}"), "0600", "{name}: {}", path.display());
+            let shown = path.display().to_string();
+            let former = format!("{bits:04o}");
+            assert!(
+                said.iter()
+                    .any(|line| line.contains(&shown) && line.contains(&former)),
+                "{name}: {shown} {former}: {stderr}"
+            );
+            assert!(
+                records.iter().any(|record| {
+                    record["details"]["path"] == shown.as_str()
+                        && record["details"]["previous_mode"] == former.as_str()
+                }),
+                "{name}: {shown} {former}: {journal}"
+            );
+        }
+        assert!(!stderr.contains("world readable"), "{name}: {stderr}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
