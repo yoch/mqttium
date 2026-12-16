@@ -8,7 +8,9 @@
 //!   oldest are kept, whatever the Receive Maximum the client will bring;
 //! - a slow online client with Receive Maximum 2: 2 in flight + 5 = 7;
 //! - every publisher is answered Success, the skipped receivers counted in
-//!   one rate-limited `session_queue_dropped` record;
+//!   `session_queue_dropped` records, at most one per session and interval:
+//!   a count left pending is written when its interval ends, on a quiet
+//!   broker too, or at an orderly stop;
 //! - the counts are rebuilt from the store after a restart.
 #![cfg(target_os = "linux")]
 
@@ -299,12 +301,11 @@ fn an_offline_session_keeps_the_three_oldest_of_five() {
         payloads(6..=6)
     );
     broker.stop();
+    // The first skip is written at once; the second, inside its interval,
+    // at the stop.
     let records = dropped_records(&dir);
-    assert_eq!(
-        records.len(),
-        1,
-        "one record within the interval: {records:?}"
-    );
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(dropped_total(&dir), 2, "{records:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

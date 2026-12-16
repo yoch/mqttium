@@ -2374,7 +2374,10 @@ pub(super) fn run_inner_with(
     // A typed startup/read failure remains authoritative and performs no
     // further durable writes. A normal stop finishes safe zero-expiry ends.
     let session_result = if result.is_ok() {
-        runtime.shutdown_sessions(Duration::from_secs(2))
+        let sessions = runtime.shutdown_sessions(Duration::from_secs(2));
+        // The skips of the queue bound counted since the last record, inside
+        // its interval included, are written before the stop.
+        sessions.and(runtime.flush_queue_dropped())
     } else {
         Ok(())
     };

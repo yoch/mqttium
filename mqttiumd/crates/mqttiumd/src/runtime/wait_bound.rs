@@ -11,9 +11,11 @@
 //!   earliest entry of the connection-deadline index (`PeerDeadlines`, a
 //!   heap: every entry goes in through `PeerDeadlines::push`), the
 //!   counters summary (`counters_due`, written only by
-//!   `Runtime::counters_at`) and a parked page's row expiry
+//!   `Runtime::counters_at`), a parked page's row expiry
 //!   (`parked_page_due`, written only by `arm_parked_page_expiry` and
-//!   `unpark_pages`);
+//!   `unpark_pages`) and the earliest pending count of copies the queue
+//!   bound dropped (`QueueDroppedJournal::due`, written only with the
+//!   counts, by `Runtime::write_queue_dropped`);
 //! - the part computed from several of the coordinator's fields, kept
 //!   here (`WaitBound`): the message-expiry sweep, and the Will barriers
 //!   while none is owed (then they have no instant). Every write of an
@@ -158,7 +160,7 @@ impl Runtime<'_> {
         let scalar = self.scalar_bound(now);
         let timers = self.timers_due(now);
         let peers = self.peer_deadlines.earliest();
-        let counters = self.counters_due;
+        let counters = earliest(self.counters_due, self.queue_dropped.due);
         let sessions = self.session_wait_until(now);
         let tick = self.tick_bound(now);
         #[cfg(any(test, feature = "test-hooks"))]
@@ -214,12 +216,10 @@ impl Runtime<'_> {
             .min()
             .and_then(|earliest| self.timers_due_from(*earliest, now));
         let peers = self.peer_deadlines.earliest();
+        let counters = earliest(self.counters_due, self.queue_dropped.due_recomputed());
         let exact = earliest(
             earliest(
-                earliest(
-                    earliest(timers, peers),
-                    earliest(self.counters_due, sessions),
-                ),
+                earliest(earliest(timers, peers), earliest(counters, sessions)),
                 scalar,
             ),
             tick,
@@ -240,7 +240,7 @@ impl Runtime<'_> {
             from_now(exact),
             from_now(timers),
             from_now(peers),
-            from_now(self.counters_due),
+            from_now(counters),
             from_now(sessions),
             from_now(scalar),
             from_now(tick),

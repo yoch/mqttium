@@ -619,6 +619,21 @@ pub(crate) struct QueueDroppedJournal {
     taken: Vec<(SessionId, u64)>,
     /// Per session: when its last record was written, and the skips since.
     pending: FlatMap<SessionId, (Option<Instant>, u64)>,
+    /// When the earliest pending count is due (`Self::due_recomputed`),
+    /// written with `pending`: a bound of the coordinator's wait.
+    due: Option<Instant>,
+}
+
+impl QueueDroppedJournal {
+    /// The earliest instant a pending count may be written: the end of
+    /// the interval of its session's last record.
+    fn due_recomputed(&self) -> Option<Instant> {
+        self.pending
+            .iter()
+            .filter(|(_, (_, count))| *count > 0)
+            .filter_map(|(_, (last, _))| last.and_then(|at| at.checked_add(QUEUE_DROPPED_INTERVAL)))
+            .min()
+    }
 }
 
 /// The facts of a connection's close, latched once, at the first decision to
@@ -3553,7 +3568,20 @@ impl Runtime<'_> {
     /// Writes the receivers the queue bound skipped: one
     /// `session_queue_dropped` record per session, at most one per
     /// `QUEUE_DROPPED_INTERVAL`, counting every skip since the last one.
+    /// A count left pending is due at the end of its interval, a bound of
+    /// the coordinator's wait (`QueueDroppedJournal::due`).
     fn journal_queue_dropped(&mut self) -> Result<(), Failure> {
+        self.write_queue_dropped(false)
+    }
+
+    /// At an orderly stop: writes every count still pending, inside its
+    /// interval too, so that no skip goes unreported.
+    fn flush_queue_dropped(&mut self) -> Result<(), Failure> {
+        self.write_queue_dropped(true)
+    }
+
+    /// `journal_queue_dropped`; `all`: every pending count, due or not.
+    fn write_queue_dropped(&mut self, all: bool) -> Result<(), Failure> {
         let journal = &mut self.queue_dropped;
         self.owner.take_queue_dropped(&mut journal.taken);
         for (session, count) in journal.taken.drain(..) {
@@ -3566,7 +3594,8 @@ impl Runtime<'_> {
         let now = crate::mono::now();
         let mut due = Vec::new();
         for (session, (last, count)) in journal.pending.iter_mut() {
-            if *count > 0 && last.is_none_or(|at| now.duration_since(at) >= QUEUE_DROPPED_INTERVAL)
+            if *count > 0
+                && (all || last.is_none_or(|at| now.duration_since(at) >= QUEUE_DROPPED_INTERVAL))
             {
                 due.push((*session, *count));
                 *last = Some(now);
@@ -3577,6 +3606,7 @@ impl Runtime<'_> {
         journal.pending.retain(|_, (last, count)| {
             *count > 0 || last.is_some_and(|at| now.duration_since(at) < QUEUE_DROPPED_INTERVAL)
         });
+        journal.due = journal.due_recomputed();
         for (session, count) in due {
             let client = self.client_of_session(session);
             self.events
@@ -4169,6 +4199,7 @@ impl Runtime<'_> {
             ("timer", self.timers_due(now)),
             ("session", self.session_wait_until(now)),
             ("counters", self.counters_due),
+            ("queue-dropped", self.queue_dropped.due),
             ("scalar", self.scalar_due_recomputed(now)),
             ("tick", self.tick_bound(now)),
         ]
