@@ -787,6 +787,11 @@ struct Peer {
     /// An entry of `Runtime::peer_deadlines` fired: the next visit runs
     /// the connection's checks.
     deadline_due: bool,
+    /// Keep Alive past its deadline, deferred to read what the peer sent
+    /// (`Runtime::peer_deadline_check`): the last packet heard the deadline
+    /// runs from, and the first deferral past it, in nanoseconds since
+    /// `Runtime::started`.
+    keep_alive_deferred: (u64, u64),
     /// The last visit that found the connection active, in nanoseconds
     /// since `Runtime::started`.
     active_ns: u64,
@@ -936,6 +941,24 @@ impl Peer {
         self.io
             .last_heard()
             .unwrap_or_else(|| self.last_packet_instant(started))
+    }
+
+    /// Whether Keep Alive, past its deadline counted from `basis`, may
+    /// still wait at `now` for the transport to read what the peer sent:
+    /// for `PARTIAL_PACKET_TIMEOUT` from the first deferral past that
+    /// deadline, not from the deadline. A packet heard since moves `basis`
+    /// and starts a new grace at the next deadline it misses.
+    fn keep_alive_grace(&mut self, basis: Instant, now: Instant, started: Instant) -> bool {
+        let ns = |at: Instant| {
+            u64::try_from(at.saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX)
+        };
+        let (basis, now) = (ns(basis), ns(now));
+        if self.keep_alive_deferred.0 != basis {
+            self.keep_alive_deferred = (basis, now);
+            return true;
+        }
+        Duration::from_nanos(now.saturating_sub(self.keep_alive_deferred.1))
+            <= net::PARTIAL_PACKET_TIMEOUT
     }
 
     /// Whether the queues of this connection are shrunk once it has been
@@ -4862,6 +4885,7 @@ impl Runtime<'_> {
                 shrink_listed: false,
                 armed: 0,
                 deadline_due: false,
+                keep_alive_deferred: (u64::MAX, 0),
                 active_ns: now_ns,
                 listener,
                 source,
@@ -13348,12 +13372,18 @@ impl Runtime<'_> {
         // transport is asked to run), bytes its transport took and has not
         // recorded yet, or a packet recorded since `heard_mark`, defer the
         // judgment to a later pass (`Connection::may_have_heard_since`).
+        // The deferral lets the broker read; it lasts the grace of
+        // `Peer::keep_alive_grace` unless a packet is recorded: bytes that
+        // frame no packet (TLS records without application data) do not
+        // hold it.
+        let started = self.started;
         let expired = expired.filter(|&code| {
             code != "keep_alive"
-                || !self
-                    .peers
-                    .get(&generation)
-                    .is_some_and(|p| p.io.may_have_heard_since(heard_mark))
+                || !self.peers.get_mut(&generation).is_some_and(|p| {
+                    p.io.may_have_heard_since(heard_mark)
+                        && (p.keep_alive_grace(last_heard_or_pkt, now, started)
+                            || p.io.heard_mark() != heard_mark)
+                })
         });
         // A CONNECT held for a policy reload is answered busy at its
         // deadline, not closed silently.

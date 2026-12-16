@@ -542,7 +542,10 @@ sent in time and does not close the connection for its own lateness. With
 reactor threads, Keep Alive also waits for a transport that has taken bytes
 from the socket and not yet recorded the packet they frame. A TLS input turn
 frames what its last read decrypted before it ends, so a packet whose last
-record that read took is recorded heard in that turn. The
+record that read took is recorded heard in that turn. Past the Keep Alive
+deadline that wait lasts at most the partial-packet timeout from its first
+deferral: a peer whose bytes frame no packet (TLS records with no application
+data) is then closed for Keep Alive. The
 CONNECT deadline, 3 s from acceptance, is not yet judged that way: a CONNECT
 sent during a broker stall of 3 s or more can be closed without a CONNACK. Cancellation closes both socket halves. A started frame
 completes or its transport closes.
