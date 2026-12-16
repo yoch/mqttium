@@ -3270,7 +3270,7 @@ impl DeliveryShardWorker {
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
                 events: &self.events,
-                limits: self.limits,
+                limits: &self.limits,
                 close_notices: &mut close_notices,
                 error: None,
             };
@@ -3385,7 +3385,7 @@ impl DeliveryShardWorker {
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
                 events: &self.events,
-                limits: self.limits,
+                limits: &self.limits,
                 close_notices: &mut close_notices,
                 error: None,
             };
@@ -3683,7 +3683,7 @@ impl DeliveryShardWorker {
                 terminal_inputs: &mut self.terminal_inputs,
                 terminal_by_conn: &mut self.terminal_by_conn,
                 events: &self.events,
-                limits: self.limits,
+                limits: &self.limits,
                 close_notices: &mut close_notices,
                 error: None,
             };
@@ -3912,7 +3912,7 @@ impl DeliveryShardWorker {
             terminal_inputs: &mut self.terminal_inputs,
             terminal_by_conn: &mut self.terminal_by_conn,
             events: &self.events,
-            limits: self.limits,
+            limits: &self.limits,
             close_notices: &mut close_notices,
             error: None,
         };
@@ -4076,7 +4076,7 @@ struct ShardSink<'a> {
     terminal_inputs: &'a mut VecDeque<Input>,
     terminal_by_conn: &'a mut FlatMap<ConnectionKey, usize>,
     events: &'a Events,
-    limits: Limits,
+    limits: &'a Limits,
     close_notices: &'a mut Vec<ShardToCoord>,
     error: Option<Failure>,
 }
