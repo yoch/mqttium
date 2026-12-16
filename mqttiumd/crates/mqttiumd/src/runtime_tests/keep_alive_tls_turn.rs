@@ -127,3 +127,38 @@ fn a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn() {
         );
     });
 }
+
+/// A TLS input turn reads the socket at most `BURST` times, then yields
+/// its reactor thread: a PUBLISH that spans two bursts of records takes
+/// two turns, the first ending with half the records still in the socket.
+#[test]
+fn a_tls_input_turn_reads_at_most_one_burst() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = quiet_tls_peer(runtime, directory, b"tls-one-burst");
+        // 2048 bytes of QoS 0 PUBLISH, in `2 * BURST` records of 16 bytes.
+        let mut publish = vec![0x30, 0xfd, 0x0f, 0, 1, b't'];
+        publish.resize(2048, b'p');
+        let (wire, lengths) = records(
+            &mut client,
+            publish.chunks(16).map(<[u8]>::to_vec),
+        );
+        assert_eq!(lengths.len(), 2 * net::BURST);
+        let reads: Vec<_> = lengths
+            .iter()
+            .map(|&length| net::ScriptedRead::AtMost(length))
+            .collect();
+        runtime.peers[&generation].io.script_reads(&reads);
+        let before = runtime.peers[&generation].io.socket_reads();
+        let (at_end, release) = stop_after_read_turn(runtime, generation);
+        client.sock.write_all(&wire).unwrap();
+        at_end
+            .recv_timeout(PATIENCE)
+            .expect("the transport ended a turn that read the records");
+        let reads = runtime.peers[&generation].io.socket_reads() - before;
+        let heard = runtime.peers[&generation].io.last_heard();
+        release.send(()).unwrap();
+        assert_eq!(reads, net::BURST, "the first turn read one burst");
+        assert!(heard.is_none(), "half a PUBLISH was framed");
+        until(runtime, |r| r.peers[&generation].io.last_heard().is_some());
+    });
+}

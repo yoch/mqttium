@@ -487,7 +487,9 @@ arrived are read: a broker that stalled past it (a slow disk, a stopped
 process, a coordinator busy in the single-owner mode) reads what the peer
 sent in time and does not close the connection for its own lateness. With
 reactor threads, Keep Alive also waits for a transport that has taken bytes
-from the socket and not yet recorded the packet they frame. The
+from the socket and not yet recorded the packet they frame. A TLS input turn
+frames what its last read decrypted before it ends, so a packet whose last
+record that read took is recorded heard in that turn. The
 CONNECT deadline, 3 s from acceptance, is not yet judged that way: a CONNECT
 sent during a broker stall of 3 s or more can be closed without a CONNACK. Cancellation closes both socket halves. A started frame
 completes or its transport closes.
