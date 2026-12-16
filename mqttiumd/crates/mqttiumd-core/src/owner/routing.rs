@@ -227,11 +227,21 @@ impl ExactBucket {
 
 /// The access policy the selection reads: allow-all until the coordinator
 /// sets one (`Owner::set_access`). A delivery shard's owner keeps the default.
-pub(super) struct Access(crate::contract::access::SharedAccess);
+/// With it, whether it lets every client write every topic
+/// (`AccessCheck::writes_everything`), read once from the immutable
+/// snapshot by `Access::new`, through which every policy is installed.
+pub(super) struct Access(crate::contract::access::SharedAccess, bool);
+
+impl Access {
+    fn new(policy: crate::contract::access::SharedAccess) -> Self {
+        let writes_everything = policy.writes_everything();
+        Self(policy, writes_everything)
+    }
+}
 
 impl Default for Access {
     fn default() -> Self {
-        Self(alloc::sync::Arc::new(crate::contract::access::AllowAll))
+        Self::new(alloc::sync::Arc::new(crate::contract::access::AllowAll))
     }
 }
 
@@ -693,6 +703,15 @@ impl Owner {
         topic: &[u8],
         payload_len: usize,
     ) -> Option<PublishRefusal> {
+        // No size limit and every write allowed: only a topic reserved for
+        // the broker (`reserved_for_broker`, which starts with `$`) can be
+        // refused.
+        if self.route_index.payload_limit.is_none()
+            && self.route_index.access.1
+            && topic.first() != Some(&b'$')
+        {
+            return None;
+        }
         // The size first, as Mosquitto checks it before the access rules.
         if self
             .route_index
@@ -804,7 +823,7 @@ impl Owner {
     /// at each swap of the policy. Every route's coverage is computed again
     /// under it before the next selection.
     pub fn set_access(&mut self, policy: crate::contract::access::SharedAccess) {
-        self.route_index.access = Access(policy);
+        self.route_index.access = Access::new(policy);
         self.recompute_coverage();
     }
 
@@ -2657,6 +2676,47 @@ mod tests {
             owner
                 .slot_of(SessionId::new(1), InboundPacketId::new(1).unwrap())
                 .is_some()
+        );
+    }
+
+    // --- The write check skipped under a policy that allows every write ---
+
+    /// Whether every write is allowed is read from each policy installed:
+    /// allow-all, then rules that refuse a topic, then allow-all again. A
+    /// PUBLISH is judged under the policy in force when it arrives; a topic
+    /// reserved for the broker is refused under every policy.
+    #[test]
+    fn each_installed_policy_decides_whether_writes_are_checked() {
+        let routes = [route(b"#", 2, Qos::AtLeastOnce, false)];
+        let mut owner = bounded_owner(&routes, 2);
+        connect_source(&mut owner, 1, 1);
+        let refusal = |owner: &Owner, topic: &[u8]| {
+            let index = owner.session_by_id[&SessionId::new(1)];
+            owner.publish_refusal(&owner.sessions.as_slice()[index], topic, 7)
+        };
+        let not_authorized = Some(PublishRefusal::NotAuthorized);
+        owner.set_access(alloc::sync::Arc::new(AllowAll));
+        assert_eq!(refusal(&owner, b"a/x"), None);
+        assert_eq!(refusal(&owner, b"$SYS/x"), not_authorized);
+        owner.set_access(rules(b"", &[b"#"], Some(b"a/")));
+        assert_eq!(refusal(&owner, b"a/x"), not_authorized);
+        assert_eq!(refusal(&owner, b"b/x"), None);
+        owner.set_access(alloc::sync::Arc::new(AllowAll));
+        assert_eq!(refusal(&owner, b"a/x"), None);
+        assert_eq!(refusal(&owner, b"$share/g/t"), not_authorized);
+        // The size limit is read at each PUBLISH, under any policy.
+        owner.set_message_size_limit(Some(6));
+        assert_eq!(refusal(&owner, b"a/x"), Some(PublishRefusal::QuotaExceeded));
+        // A PUBLISH goes through the same decision.
+        owner.set_message_size_limit(None);
+        owner.set_access(rules(b"", &[b"#"], Some(b"a/")));
+        let effects = apply(&mut owner, publish_on(b"a/x", Qos::AtLeastOnce, 2, 1));
+        assert_eq!(
+            frames(&effects),
+            [OutboundFrame::Puback {
+                packet_id: InboundPacketId::new(2).unwrap(),
+                reason: PubackReason::NotAuthorized,
+            }]
         );
     }
 }

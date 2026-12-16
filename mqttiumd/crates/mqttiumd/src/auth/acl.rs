@@ -614,6 +614,10 @@ impl AccessCheck for RetainSourceIgnored {
     fn covers(&self, principal: Option<&[u8]>, client: &[u8], filter: &[u8]) -> bool {
         self.0.covers(principal, client, filter)
     }
+
+    fn writes_everything(&self) -> bool {
+        true
+    }
 }
 
 /// The policy to install in the writer's store for `policy` and the

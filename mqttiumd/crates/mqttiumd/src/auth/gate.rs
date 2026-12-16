@@ -529,6 +529,10 @@ impl AccessCheck for ScopedPolicy {
         self.rules.covers(principal, client, filter)
     }
 
+    fn writes_everything(&self) -> bool {
+        self.rules.writes_everything()
+    }
+
     fn admits(&self, principal: Option<&[u8]>) -> bool {
         let claimed = claimed_name_is_principal(&self.scopes);
         self.scopes
