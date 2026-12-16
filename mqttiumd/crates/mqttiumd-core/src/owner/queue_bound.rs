@@ -241,6 +241,12 @@ impl Owner {
     /// told of the same removals); a subscription's retained replay adds
     /// the QoS 1/2 copies it queued.
     pub(super) fn queue_input_applied(&mut self, input: &Input) {
+        // Without a bound the counts are never read (`queue_cap`), and the
+        // bound is set once, before any traffic; a shard's owner, which has
+        // none, still reports its completions.
+        if self.queue.limit == 0 && !self.queue.reports {
+            return;
+        }
         match input {
             Input::StoreResult {
                 reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),

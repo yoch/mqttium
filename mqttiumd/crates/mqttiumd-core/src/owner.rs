@@ -323,7 +323,8 @@ struct Session {
     /// principal. Compared before a takeover of the session.
     owner: Option<SharedBytes>,
     /// The session's durable QoS 1/2 obligations, committed and reserved
-    /// (the per-session queue bound): messages, and their payload bytes.
+    /// (the per-session queue bound, kept only while one is set, or
+    /// reported by a shard's owner): messages, and their payload bytes.
     queued_messages: u32,
     queued_bytes: u64,
 }
