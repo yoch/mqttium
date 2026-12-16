@@ -33,6 +33,14 @@ pub trait AccessCheck {
         let _ = principal;
         true
     }
+
+    /// Whether `can_write` is true for every principal, client and topic,
+    /// for the life of this snapshot: a PUBLISH then needs no write check.
+    /// Conservative: a policy that does not know answers false. Default:
+    /// false.
+    fn writes_everything(&self) -> bool {
+        false
+    }
 }
 
 /// The policy of a broker without access rules: every answer is yes.
@@ -49,6 +57,10 @@ impl AccessCheck for AllowAll {
     }
 
     fn covers(&self, _principal: Option<&[u8]>, _client: &[u8], _filter: &[u8]) -> bool {
+        true
+    }
+
+    fn writes_everything(&self) -> bool {
         true
     }
 }
@@ -72,5 +84,6 @@ mod tests {
                 assert!(policy.admits(principal));
             }
         }
+        assert!(policy.writes_everything());
     }
 }

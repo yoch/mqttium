@@ -714,3 +714,48 @@ fn removed_owner_pending_will_never_fires_after_a_crash() {
         "a removed user's pending Will fired, or an admitted user's did not"
     );
 }
+
+/// A reload from no `acl_file` (every write allowed) to a file that
+/// refuses a topic refuses the next PUBLISH on it from a client that
+/// stayed connected: whether writes are checked at all is read from each
+/// policy the reload installs, never kept from the one it replaced. A
+/// topic the file still allows is delivered as before.
+#[test]
+fn a_reload_to_restricting_rules_refuses_the_next_publish() {
+    let users = [("sub", "s-pw", 1), ("pub", "p-pw", 2)];
+    let broker = Broker::start(TAIL, &users);
+    let (mut sub, ack) = open(
+        broker.addr,
+        &connect("s", true, None, Some(("sub", "s-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+    subscribe(&mut sub, "t/#");
+    let (mut publisher, ack) = open(
+        broker.addr,
+        &connect("p", true, None, Some(("pub", "p-pw"))),
+    );
+    assert_eq!(ack, ACCEPTED);
+    publish_qos1(&mut publisher, "t/x", 1, b"open");
+    assert!(
+        receives(&mut sub, Duration::from_secs(2)),
+        "a write under no rules"
+    );
+    let acl = broker.dir.join("acl");
+    std::fs::write(
+        &acl,
+        "user sub\ntopic read t/#\nuser pub\ntopic write t/y\n",
+    )
+    .unwrap();
+    broker.write_conf(0, &format!("{TAIL}acl_file {}\n", acl.display()));
+    broker.hup_until("policy_reload_completed", 1);
+    publish_qos1(&mut publisher, "t/x", 2, b"refused");
+    assert!(
+        !receives(&mut sub, Duration::from_secs(1)),
+        "a PUBLISH the new rules refuse was delivered"
+    );
+    publish_qos1(&mut publisher, "t/y", 3, b"allowed");
+    assert!(
+        receives(&mut sub, Duration::from_secs(2)),
+        "a PUBLISH the new rules allow"
+    );
+}
