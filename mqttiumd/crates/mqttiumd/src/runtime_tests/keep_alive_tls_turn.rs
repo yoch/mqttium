@@ -162,3 +162,65 @@ fn a_tls_input_turn_reads_at_most_one_burst() {
         until(runtime, |r| r.peers[&generation].io.last_heard().is_some());
     });
 }
+
+/// A peer that sends TLS records carrying no application byte (key
+/// updates, empty application data) and no MQTT packet keeps ciphertext in
+/// its socket: Keep Alive, past its deadline, defers to read it, and the
+/// records frame nothing. The deferral lasts at most the partial-packet
+/// timeout from the first one: the peer, silent at the MQTT level, is
+/// then closed for Keep Alive. Here the transport stops after a turn that
+/// read some of the records, the rest still in the socket.
+#[test]
+fn records_without_application_bytes_defer_keep_alive_for_a_bounded_grace() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = quiet_tls_peer(runtime, directory, b"tls-empty-records");
+        let (mut wire, mut lengths) = (Vec::new(), Vec::new());
+        for _ in 0..20 {
+            client.conn.refresh_traffic_keys().unwrap();
+            let mut record = Vec::new();
+            while client.conn.wants_write() {
+                client.conn.write_tls(&mut record).unwrap();
+            }
+            lengths.push(record.len());
+            wire.extend_from_slice(&record);
+        }
+        let mut reads: Vec<_> = lengths[..10]
+            .iter()
+            .map(|&length| net::ScriptedRead::AtMost(length))
+            .collect();
+        reads.push(net::ScriptedRead::Interrupted);
+        runtime.peers[&generation].io.script_reads(&reads);
+        let (at_end, release) = stop_after_read_turn(runtime, generation);
+        client.sock.write_all(&wire).unwrap();
+        at_end
+            .recv_timeout(PATIENCE)
+            .expect("the transport ended a turn that read the records");
+        // Past one and a half Keep Alive since the CONNECT was taken, the
+        // deadline is checked as passes do, until the peer is closed.
+        thread::sleep(Duration::from_millis(keep_alive_ms(1) + 100));
+        let first = Instant::now();
+        let give_up = first + net::PARTIAL_PACKET_TIMEOUT + Duration::from_secs(2);
+        while !closed(runtime, generation) && Instant::now() < give_up {
+            runtime
+                .peer_deadline_check(generation, crate::mono::now(), false, false)
+                .unwrap();
+            thread::sleep(Duration::from_millis(20));
+        }
+        let after = first.elapsed();
+        let code = runtime
+            .peers
+            .get(&generation)
+            .and_then(|p| p.closing())
+            .map(|(code, _)| code);
+        release.send(()).unwrap();
+        assert!(
+            closed(runtime, generation),
+            "a peer that sent no MQTT packet for {after:?} past its Keep Alive is open"
+        );
+        assert_eq!(code, Some("keep_alive"));
+        assert!(
+            after >= net::PARTIAL_PACKET_TIMEOUT,
+            "closed {after:?} after the first deferral, before the grace"
+        );
+    });
+}
