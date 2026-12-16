@@ -11989,6 +11989,8 @@ mod per_pass;
 mod ping_wakes;
 #[path = "runtime_tests/purge_claim_fence.rs"]
 mod purge_claim_fence;
+#[path = "runtime_tests/queued_counts_start.rs"]
+mod queued_counts_start;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
 #[path = "runtime_tests/reconcile_schedules.rs"]

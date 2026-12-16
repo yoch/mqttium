@@ -1176,6 +1176,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The per-session queued counts the coordinator of this thread asked
+    /// the store for (`StoreHandle::exec_queued_counts`).
+    pub(crate) static QUEUED_COUNTS_REQUESTS: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// What a test does between two shard lane closes
 /// (`BETWEEN_SHARD_LANE_CLOSES`), given the index of the shard just closed.
 #[cfg(test)]
@@ -3194,6 +3202,8 @@ impl StoreHandle<'_> {
 
     /// Asks the store for the per-session counts of the queue bound.
     pub(crate) fn exec_queued_counts(&mut self) -> Result<Option<Response>, Failure> {
+        #[cfg(test)]
+        QUEUED_COUNTS_REQUESTS.with(|n| n.set(n.get() + 1));
         match self {
             Self::Threaded(writer) => {
                 writer
