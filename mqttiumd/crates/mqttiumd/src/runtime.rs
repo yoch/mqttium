@@ -5081,8 +5081,9 @@ impl Runtime<'_> {
 
     /// Whether the `answers`-th packet of this visit answered with a frame
     /// waits (`answer_waits`); the first of a visit costs one atomic load
-    /// unless the output already refused.
-    #[inline]
+    /// unless the output already refused. A packet answered by no frame
+    /// is told apart at the call site, by its first byte.
+    #[inline(always)]
     fn answer_held(
         &self,
         generation: ConnectionGeneration,
@@ -5090,12 +5091,21 @@ impl Runtime<'_> {
         answers: usize,
         room: &mut Option<usize>,
     ) -> bool {
-        Self::answered_with_frame(first)
-            && (answers != 0
-                || self
-                    .peers
-                    .get(&generation)
-                    .is_some_and(|peer| peer.io.output_refused()))
+        Self::answered_with_frame(first) && self.framed_answer_held(generation, answers, room)
+    }
+
+    /// `answer_held` for a packet answered with a frame.
+    fn framed_answer_held(
+        &self,
+        generation: ConnectionGeneration,
+        answers: usize,
+        room: &mut Option<usize>,
+    ) -> bool {
+        (answers != 0
+            || self
+                .peers
+                .get(&generation)
+                .is_some_and(|peer| peer.io.output_refused()))
             && self.answer_waits(generation, answers, room)
     }
 
