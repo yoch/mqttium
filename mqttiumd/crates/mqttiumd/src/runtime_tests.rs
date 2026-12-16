@@ -11975,3 +11975,6 @@ mod will_fanout_reconnect;
 mod will_retained_reconnect;
 #[path = "runtime_tests/writer_budget.rs"]
 mod writer_budget;
+
+#[path = "runtime_tests/keep_alive_read_record.rs"]
+mod keep_alive_read_record;
