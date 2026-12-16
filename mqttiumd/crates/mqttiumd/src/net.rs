@@ -1126,7 +1126,8 @@ pub(super) struct ConnCore {
     #[cfg(test)]
     before_heard: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// What a test does once, at the end of the next TLS input turn that
-    /// may read, once the turn no longer counts as reading.
+    /// may read, once the turn no longer counts as reading, or at the end
+    /// of the handshake turn that completes the handshake.
     #[cfg(test)]
     after_read_turn: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// `model-trace`: the run this connection's steps are recorded for
@@ -4241,7 +4242,8 @@ impl Connection {
     }
 
     /// Runs `hook` once on the transport's thread, at the end of its next
-    /// TLS input turn that may read, after the turn cleared `reading`.
+    /// TLS input turn that may read, after the turn cleared `reading`, or
+    /// at the end of the handshake turn that completes the handshake.
     #[cfg(test)]
     pub(crate) fn after_read_turn(&self, hook: impl FnOnce() + Send + 'static) {
         *self.core.after_read_turn.lock().unwrap() = Some(Box::new(hook));
