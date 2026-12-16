@@ -2714,6 +2714,269 @@ mod tests {
         );
     }
 
+    /// One nanosecond of the write budgets' monotonic clock.
+    const NS: Duration = Duration::from_nanos(1);
+
+    /// A TLS transport whose turns this thread runs, as the single-owner
+    /// pass runs them, past its handshake with a client of the demo
+    /// credentials and settled: the task, its connection, the client, the
+    /// turns' scratch.
+    fn direct(
+        pki: &Pki,
+    ) -> (
+        Task,
+        Connection,
+        rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+        ReactorScratch,
+    ) {
+        let security = Security::load(&TlsFiles {
+            cert: pki.0.join("server.crt"),
+            key: pki.0.join("server.key"),
+            client_ca: pki.0.join("ca.crt"),
+            identities: pki.0.join("identities.json"),
+        })
+        .unwrap();
+        let (server, socket) = socket_pair();
+        let (core, connection) = open(server, Wake::new(), None, true).unwrap();
+        let mut task = Task {
+            core,
+            state: ServerConnection::new(security.tls).unwrap(),
+            clock: shared_clock(),
+            policy: Some(security.policy),
+            min_version: ProtocolVersion::TLSv1_3,
+            stalled: None,
+            machine: Machine::new().with_handshake_timeout(SET_UP),
+            #[cfg(feature = "test-hooks")]
+            trace: (
+                crate::writer::Hooks::default(),
+                crate::events::Events::open(&pki.0.join(format!("events-direct-{}.jsonl", {
+                    static NEXT: AtomicUsize = AtomicUsize::new(0);
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                })))
+                .unwrap(),
+            ),
+        };
+        task.state
+            .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
+        let mut scratch = ReactorScratch::new();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(2)))
+            .unwrap();
+        let mut client = rustls::StreamOwned::new(client(pki), socket);
+        let end = Instant::now() + SET_UP;
+        loop {
+            assert!(Instant::now() < end, "the handshake did not end");
+            while client.conn.wants_write() {
+                client.conn.write_tls(&mut client.sock).unwrap();
+            }
+            let turn = task.turn(&mut scratch).unwrap();
+            match client.conn.read_tls(&mut client.sock) {
+                Ok(_) => {
+                    client.conn.process_new_packets().unwrap();
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if matches!(task.machine.phase, Phase::Active)
+                        && !client.conn.is_handshaking()
+                        && !client.conn.wants_write()
+                        && !turn.progress
+                    {
+                        break;
+                    }
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        client.sock.set_read_timeout(Some(SET_UP)).unwrap();
+        let mut init = VecDeque::new();
+        connection.drain_incoming(&mut init, 8);
+        assert!(
+            matches!(init.front(), Some(Incoming::Authenticated { .. })),
+            "{init:?}"
+        );
+        assert!(!task.state.wants_write() && task.machine.control_pending.is_none());
+        (task, connection, client, scratch)
+    }
+
+    /// A frame with an hour of message expiry left, correlated `sequence`:
+    /// sealed and boxed with its write budget (`Next::Boxed`).
+    fn timed(sequence: u64) -> Write {
+        let now = shared_clock().read().unwrap();
+        let encoded = crate::codec::encode_qos0_expiring(
+            &SharedBytes::copy_from(b"t", 1).unwrap(),
+            &SharedBytes::copy_from(b"payload", 7).unwrap(),
+            false,
+            Some(3600),
+        )
+        .unwrap();
+        Write {
+            correlation: correlation(sequence),
+            bytes: FrameBytes::from(encoded.bytes),
+            payload: None,
+            expiry: Some(Box::new(WriteExpiry {
+                expiry: MessageExpiry {
+                    observed: MessageTime {
+                        domain: now.domain,
+                        tick: now.tick,
+                    },
+                    interval: 3600,
+                },
+                value_offset: encoded.expiry_value_offset,
+                started: false,
+            })),
+            report: WriteReport::Complete,
+        }
+    }
+
+    /// The receipts of `connection` as text, each with its correlation's
+    /// sequence.
+    fn receipt_names(connection: &Connection) -> Vec<String> {
+        receipts(connection)
+            .iter()
+            .map(|receipt| match receipt {
+                Written::Started { correlation } => {
+                    format!("Started {}", correlation.unwrap().0.sequence.get())
+                }
+                Written::Complete { correlation, .. } => {
+                    format!("Complete {}", correlation.unwrap().0.sequence.get())
+                }
+                Written::Failed { correlation, code } => {
+                    format!("Failed {} {code}", correlation.unwrap().0.sequence.get())
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// What reaches the peer's socket until the end of the stream.
+    fn raw_to_end(
+        client: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        client.sock.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// The socket reads of the transport `task` runs.
+    fn connection_reads(task: &Task) -> usize {
+        task.core.socket_reads.load(Ordering::Relaxed)
+    }
+
+    /// The answer to a key update the client asks for, queued in the TLS
+    /// state of `task` and not attempted yet.
+    fn queue_key_update_answer(
+        task: &mut Task,
+        client: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+        scratch: &mut ReactorScratch,
+    ) {
+        client.conn.refresh_traffic_keys().unwrap();
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut client.sock).unwrap();
+        }
+        let (reads, end) = (connection_reads(task), Instant::now() + SET_UP);
+        while !task.state.wants_write() {
+            assert!(
+                Instant::now() < end,
+                "no answer queued after {} reads",
+                connection_reads(task) - reads
+            );
+            std::thread::sleep(Duration::from_millis(2));
+            // Readiness, as the reactor reports it.
+            task.machine.read_owed = true;
+            task.turn(scratch).unwrap();
+            // A write queues it, as the next output turn's does (`next_write`).
+            let _ = task.state.writer().write(&[]).unwrap();
+        }
+        assert!(task.machine.control_pending.is_none());
+    }
+
+    /// An encrypted frame's write budget, read before sealing for a record
+    /// sealed in the scratch and before sealing for a boxed one, is judged
+    /// only after an attempt that leaves ciphertext outstanding. Overdue,
+    /// the socket taking it whole, it completes and the transport goes on.
+    /// At the deadline, a refused, short or interrupted first write ends
+    /// the transport after that one write, and no alert follows incomplete
+    /// ciphertext. One nanosecond before it, the refused frame waits and
+    /// the next attempt writes it.
+    #[test]
+    fn an_encrypted_write_is_judged_after_its_attempt() {
+        let pki = pki();
+        for boxed in [false, true] {
+            for case in ["writable", "blocked", "short", "interrupted", "early"] {
+                let what = format!("boxed {boxed}, {case}");
+                let (mut task, connection, mut client, mut scratch) = direct(&pki);
+                let frame = if boxed {
+                    timed(1)
+                } else {
+                    Write {
+                        correlation: correlation(1),
+                        ..pingresp()
+                    }
+                };
+                let plaintext = frame.bytes.to_vec();
+                let start = Instant::now();
+                let deadline = start + WRITE_TIMEOUT;
+                let (script, after) = match case {
+                    "writable" => (None, deadline + NS),
+                    "blocked" => (Some(super::ScriptedWrite::WouldBlock), deadline),
+                    "short" => (Some(super::ScriptedWrite::AtMost(5)), deadline),
+                    "interrupted" => (Some(super::ScriptedWrite::Interrupted), deadline),
+                    _ => (Some(super::ScriptedWrite::WouldBlock), deadline - NS),
+                };
+                connection.script_writes(script.as_slice());
+                // The budget's origin, then every later reading.
+                connection.set_write_clock(&[start, after]);
+                connection.try_send_outgoing(frame).unwrap();
+                let before = connection.socket_writes();
+                let turn = task.turn(&mut scratch);
+                assert_eq!(connection.socket_writes() - before, 1, "{what}");
+                let started = if boxed {
+                    vec!["Started 1".to_owned()]
+                } else {
+                    vec![]
+                };
+                match case {
+                    "writable" | "early" => {
+                        assert!(turn.is_ok(), "{what}: {turn:?}");
+                        if case == "early" {
+                            assert!(task.machine.output.is_some(), "{what}");
+                            assert!(receipt_names(&connection).is_empty(), "{what}");
+                            task.turn(&mut scratch).unwrap();
+                            assert_eq!(connection.socket_writes() - before, 2, "{what}");
+                        }
+                        assert!(task.machine.output.is_none(), "{what}");
+                        let mut received = vec![0u8; plaintext.len()];
+                        client.read_exact(&mut received).unwrap();
+                        assert_eq!(received.len(), plaintext.len(), "{what}");
+                        let mut expected = started;
+                        expected.push("Complete 1".to_owned());
+                        assert_eq!(receipt_names(&connection), expected, "{what}");
+                        // The transport goes on: the next frame leaves.
+                        connection.try_send_outgoing(pingresp()).unwrap();
+                        task.turn(&mut scratch).unwrap();
+                        let mut next = [0u8; 2];
+                        client.read_exact(&mut next).unwrap();
+                        assert_eq!(next, [0xd0, 0], "{what}");
+                    }
+                    _ => {
+                        let code = turn.expect_err(&what);
+                        assert_eq!(code, "tls_write_timeout", "{what}");
+                        Box::new(task).finish(code);
+                        let mut expected = if case == "short" { started } else { vec![] };
+                        expected.push("Failed 1 tls_write_timeout".to_owned());
+                        assert_eq!(receipt_names(&connection), expected, "{what}");
+                        let sent = if case == "short" { 5 } else { 0 };
+                        assert_eq!(raw_to_end(&mut client).len(), sent, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A TLS transport of `pool` on `server` with the test hooks `hooks`,
     /// its events written to `events`.
     #[cfg(feature = "test-hooks")]
