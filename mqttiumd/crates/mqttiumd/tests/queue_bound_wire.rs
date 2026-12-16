@@ -431,3 +431,85 @@ fn a_will_reaches_a_session_that_acknowledged_up_to_its_bound_with_shards() {
     broker.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The copies the bound dropped, summed over the journal's records.
+fn dropped_total(dir: &Path) -> u64 {
+    dropped_records(dir)
+        .iter()
+        .map(|record| record["details"]["dropped"].as_u64().unwrap_or(0))
+        .sum()
+}
+
+/// Waits up to `bound` for the journal to count `total` dropped copies.
+fn wait_dropped_total(dir: &Path, total: u64, bound: Duration) -> u64 {
+    let deadline = Instant::now() + bound;
+    loop {
+        let seen = dropped_total(dir);
+        if seen >= total || Instant::now() >= deadline {
+            return seen;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// An offline session with `max_queued_messages 1` that holds its one
+/// message, then two more publications, each answered before the next: the
+/// first drop is written at once, the second within the same interval is
+/// pending. Returns the broker, its directory and the publisher.
+fn two_drops_within_the_interval(name: &str) -> (Broker, PathBuf, Client) {
+    let dir = temp_dir(name);
+    let broker = Broker::start(&dir, 1);
+    let (mut sub, _) = Client::connect(broker.addr, b"full", true, 20);
+    sub.subscribe(b"q/#");
+    sub.disconnect();
+    std::thread::sleep(Duration::from_millis(200));
+    let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
+    assert_eq!(publisher.publish(1, b"q/x", b"m1"), 0);
+    assert_eq!(publisher.publish(2, b"q/x", b"m2"), 0);
+    assert_eq!(
+        wait_dropped_total(&dir, 1, Duration::from_secs(5)),
+        1,
+        "the first drop is written at once"
+    );
+    assert_eq!(publisher.publish(3, b"q/x", b"m3"), 0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        dropped_total(&dir),
+        1,
+        "the second drop waits for the end of the interval"
+    );
+    (broker, dir, publisher)
+}
+
+/// The pending count is written when its interval ends, though nothing
+/// else happens on the broker: its due time bounds the coordinator's wait.
+#[test]
+fn a_pending_dropped_count_is_written_at_the_end_of_its_interval_without_traffic() {
+    let (broker, dir, publisher) = two_drops_within_the_interval("dropped-quiet");
+    // The interval is 10 s from the first record; nothing is sent meanwhile.
+    assert_eq!(
+        wait_dropped_total(&dir, 2, Duration::from_secs(16)),
+        2,
+        "the pending count is written once its interval ends: {:?}",
+        dropped_records(&dir)
+    );
+    assert_eq!(dropped_records(&dir).len(), 2);
+    drop(publisher);
+    broker.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An orderly stop inside the interval writes the pending count.
+#[test]
+fn an_orderly_stop_writes_the_pending_dropped_count() {
+    let (broker, dir, publisher) = two_drops_within_the_interval("dropped-stop");
+    drop(publisher);
+    broker.stop();
+    assert_eq!(
+        dropped_total(&dir),
+        2,
+        "the stop wrote the pending count: {:?}",
+        dropped_records(&dir)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
