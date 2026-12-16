@@ -20,8 +20,10 @@ pub struct Settings {
     /// client (`0` in the file: the broker's own maximum). A v5 client's
     /// own Receive Maximum is its outgoing window, as in Mosquitto.
     pub inflight_311: u16,
-    /// `max_queued_messages`: QoS 1/2 messages a session may queue beyond
-    /// those in flight; 0: no bound.
+    /// `max_queued_messages`: the admission threshold of the per-session
+    /// queue bound, `max_queued_messages + 2 x W` QoS 1/2 messages, W the
+    /// outgoing window (0 while offline); not a hard maximum (a retained
+    /// replay may take a session past it). 0: no bound.
     pub max_queued_messages: u32,
     /// `message_size_limit`: the largest payload a PUBLISH may carry;
     /// above it the message is answered and dropped. Not announced.

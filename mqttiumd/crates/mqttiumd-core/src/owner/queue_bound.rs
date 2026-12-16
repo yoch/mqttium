@@ -2,11 +2,16 @@
 //!
 //! The coordinator's owner counts, per session, every durable QoS 1/2
 //! obligation of the session: those committed and those reserved by an
-//! admission not yet answered, in flight included. A receiver whose count
-//! has reached `limit + 2 × W` (W: the outgoing window of the session's
-//! current connection, 0 while it has none) is skipped where the receivers
-//! of a publication are chosen; the publication goes on for the others and
-//! its publisher is answered as usual. The count is a reservation: taken
+//! admission not yet answered, in flight included. The bound is an
+//! admission threshold, not a hard maximum: a receiver whose count has
+//! reached `limit + 2 × W` (W: the outgoing window of the session's current
+//! connection, 0 while it has none) is skipped where the receivers of a
+//! publication are chosen; the publication goes on for the others and its
+//! publisher is answered as usual. A subscription's retained replay is
+//! never truncated and is counted at its commit, so it may take a session
+//! past the threshold; a detach makes W zero without removing what is
+//! queued. Such a session takes no new publication until definitive
+//! outcomes bring it below. The count is a reservation: taken
 //! when the change that chose the receiver is applied, released one for
 //! one by every definitive outcome (a refused admission, a finished or
 //! expired delivery, a delivery the expiry sweep removed, the end of the

@@ -681,6 +681,19 @@ sent DISCONNECT 0x97 first. Sending the owed PUBREL again, as a client
 must when it reconnects, makes room. An exchange that awaits its PUBREL holds an entry and
 none of the 64 MiB of payload lent to the publications being admitted.
 
+The outgoing side has the per-session queue bound of Mosquitto.
+`max_queued_messages` (default 1,000; 0: no bound) is an admission
+threshold, not a hard maximum: a new QoS 1/2 message skips a session that
+holds `max_queued_messages` plus twice its outgoing window QoS 1/2
+messages or more (`max_queued_messages` alone while it has no connection;
+every unfinished QoS 1/2 delivery of the session counts, in flight
+included); the publication goes on for its other receivers, its publisher
+is answered as usual, and a `session_queue_dropped` record is written. A
+SUBSCRIBE's retained replay is never truncated and may take a session past
+the threshold, a disconnection lowers it without removing what is already
+queued, and such a session takes no new message until it is below. The
+bound is read at start: a change applies at a restart, not at a reload.
+
 Outgoing QoS 1 progresses Queued → ClaimPending → AwaitPuback → FinishPending
 → Terminal. Known ClaimDelivery commit associates DeliveryId, target/revision,
 PI and claim operation before PUBLISH eligibility. Claim identity also guards

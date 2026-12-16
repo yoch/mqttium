@@ -1332,7 +1332,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     if n == 0 {
                         "no per-session bound on queued QoS 1/2 messages".to_owned()
                     } else {
-                        format!("a session holds at most {n} + 2 x its outgoing window QoS 1/2 messages (as Mosquitto; {n} while offline); the next ones for it are skipped, the publisher answered as usual, and a session_queue_dropped record written")
+                        format!("an admission threshold, as Mosquitto, not a hard maximum: a new QoS 1/2 message skips a session that holds {n} + 2 x its outgoing window QoS 1/2 messages or more ({n} while offline), its publisher answered as usual and a session_queue_dropped record written; a retained replay at SUBSCRIBE is never truncated and may take a session past it, a disconnection lowers it without removing what is queued, and such a session takes no new message until it is below")
                     },
                 );
             }
