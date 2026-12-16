@@ -89,13 +89,14 @@ impl Broker {
     /// What tells the causes of a failure apart: whether the process has
     /// ended (its exit status), the close codes journalled, read only once
     /// the process is known alive and after a grace for a record written
-    /// just after its socket was shut, and the broker's standard error.
-    /// The directory is kept for inspection.
+    /// just after its socket was shut (a slow disk can hold that write for
+    /// seconds), and the broker's standard error. The directory is kept
+    /// for inspection.
     fn diagnosis(&mut self) -> String {
         let status = self.child.try_wait();
         let mut closes = self.closed();
         if matches!(status, Ok(None)) {
-            let grace = Instant::now() + Duration::from_secs(1);
+            let grace = Instant::now() + Duration::from_secs(10);
             while closes.is_empty() && Instant::now() < grace {
                 thread::sleep(Duration::from_millis(10));
                 closes = self.closed();
