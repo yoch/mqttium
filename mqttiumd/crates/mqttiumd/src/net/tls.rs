@@ -190,10 +190,11 @@ impl io::Write for CiphertextOut<'_> {
 
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
         #[cfg(test)]
-        if let Some(result) = self
-            .core
-            .test_write(bufs.iter().find(|buf| !buf.is_empty()).map_or(&[], |buf| buf))
-        {
+        if let Some(result) = self.core.test_write(
+            bufs.iter()
+                .find(|buf| !buf.is_empty())
+                .map_or(&[], |buf| buf),
+        ) {
             return result;
         }
         (&self.core.stream).write_vectored(bufs)
