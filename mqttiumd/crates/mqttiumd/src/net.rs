@@ -1106,6 +1106,10 @@ pub(super) struct ConnCore {
     /// attempt (a scripted clock advanced past an expiry).
     #[cfg(test)]
     on_interrupted_write: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// What a test does once, in the next plain input turn that framed a
+    /// packet, after its reads and before the packet is recorded heard.
+    #[cfg(test)]
+    before_heard: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// `model-trace`: the run this connection's steps are recorded for
     /// (`transport-credit`), 0 for none.
     #[cfg(feature = "model-trace")]
@@ -1561,6 +1565,8 @@ impl ConnCore {
             interrupted_writes: AtomicUsize::new(0),
             #[cfg(test)]
             on_interrupted_write: Mutex::new(None),
+            #[cfg(test)]
+            before_heard: Mutex::new(None),
             #[cfg(feature = "model-trace")]
             trace_run: AtomicU64::new(0),
             #[cfg(test)]
@@ -4126,6 +4132,14 @@ impl Connection {
         *self.core.on_interrupted_write.lock().unwrap() = Some(Box::new(hook));
     }
 
+    /// Runs `hook` once on the transport's thread, in its next plain input
+    /// turn that frames a packet, after the turn's reads and before the
+    /// packet is recorded heard.
+    #[cfg(test)]
+    pub(crate) fn before_heard(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.core.before_heard.lock().unwrap() = Some(Box::new(hook));
+    }
+
     /// Scripts the next TLS `recv` calls of this transport.
     #[cfg(test)]
     pub(crate) fn script_reads(&self, reads: &[ScriptedRead]) {
@@ -6319,6 +6333,13 @@ impl Task {
             self.read_owed = false;
         }
         if heard_packet {
+            #[cfg(test)]
+            {
+                let hook = self.core.before_heard.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             record_heard(&self.core);
         }
         ConnCore::park_unpaid_ack(
