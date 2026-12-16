@@ -584,6 +584,23 @@ pub fn run(config: Config) -> Result<(), Failure> {
             }
     ) || config.require_existing_db;
     check_written_paths(&config, disk_db_active)?;
+    // The store's existing files are made 0600 again, as the user the run
+    // runs as and before the store is opened; the start-up report and the
+    // journal name each file changed, or warn of one it could not change.
+    let store_modes = if disk_db_active {
+        crate::config::tighten_store_files(&config.db)
+    } else {
+        crate::config::StoreFileModes::default()
+    };
+    for (file, mode) in &store_modes.tightened {
+        crate::console::err(format_args!(
+            "mqttiumd: {} had mode {mode:04o}: changed to 0600",
+            file.display()
+        ));
+    }
+    for warning in &store_modes.warnings {
+        crate::console::err(format_args!("mqttiumd: warning: {warning}"));
+    }
     let limits = config.limits.with_settings(config.settings.applied());
     let journal = crate::events::Journal {
         file: config.events.clone(),
@@ -595,9 +612,27 @@ pub fn run(config: Config) -> Result<(), Failure> {
         .map_err(event_failure)?
         .with_connection_messages(limits.settings.connection_messages);
     // The start-up report's warnings, in the journal as well.
-    for warning in &config.settings.startup_warnings.0 {
+    for warning in config
+        .settings
+        .startup_warnings
+        .0
+        .iter()
+        .chain(&store_modes.warnings)
+    {
         events
             .emit("startup_warning", json!({"details": {"warning": warning}}))
+            .map_err(event_failure)?;
+    }
+    for (file, mode) in &store_modes.tightened {
+        events
+            .emit(
+                "store_file_mode_tightened",
+                json!({"details": {
+                    "path": file.display().to_string(),
+                    "previous_mode": format!("{mode:04o}"),
+                    "mode": "0600",
+                }}),
+            )
             .map_err(event_failure)?;
     }
     // A Mosquitto database where the configuration places it is never

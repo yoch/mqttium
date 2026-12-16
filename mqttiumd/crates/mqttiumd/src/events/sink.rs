@@ -274,7 +274,9 @@ pub const SEVERITY_INFO: u8 = 6;
 pub fn severity(kind: &str) -> u8 {
     match kind {
         "core_fault" | "startup_or_runtime_refused" | "shutdown_incomplete" => SEVERITY_ERROR,
-        "starting" | "ready" | "stopped" | "mosquitto_db_found" => SEVERITY_NOTICE,
+        "starting" | "ready" | "stopped" | "mosquitto_db_found" | "store_file_mode_tightened" => {
+            SEVERITY_NOTICE
+        }
         _ if kind.ends_with("_refused")
             || kind.ends_with("_failed")
             || kind.ends_with("_stalled")

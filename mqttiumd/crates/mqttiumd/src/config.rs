@@ -2546,40 +2546,49 @@ fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
     }
 }
 
-/// The warnings for the files of the store at `db` that any user may read:
-/// the database and every file beside it whose name extends the
-/// database's (its write-ahead, shared-memory and lock files, the log
-/// store's segments). The store creates its files 0600 and never changes
-/// an existing file's mode: one others can read is named here, as
-/// Mosquitto 2.1.4 names a world-readable `mosquitto.db`.
+/// The names of a store's files beside its database `db`, as the stores
+/// create them 0600: the database (the image of a volatile or log store),
+/// its write-ahead and shared-memory files, the writer's lock and the log
+/// store's log and next log.
+const STORE_FILE_SUFFIXES: [&str; 6] = ["", "-wal", "-shm", ".writer-lock", ".mlog", ".mlog.next"];
+
+/// What the start-up did to the store's existing files.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StoreFileModes {
+    /// Each file made 0600 again, with its former permission bits.
+    pub tightened: Vec<(PathBuf, u32)>,
+    /// A file others can read whose mode the broker could not change (it
+    /// is not its owner): the warning, as for a password file.
+    pub warnings: Vec<String>,
+}
+
+/// Makes 0600 again each existing file of the store at `db` whose mode is
+/// wider, as Mosquitto makes `mosquitto.db` 0600 again at its next save.
+/// Run as the user the broker runs as, before the store is opened. A file
+/// it cannot change keeps its mode and, when others can read it, the
+/// start-up warning.
 #[must_use]
-pub fn store_files_readable_by_others(db: &Path) -> Vec<String> {
-    let Some(name) = db.file_name().and_then(|name| name.to_str()) else {
-        return Vec::new();
-    };
-    let dir = db
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with(name))
-                && entry.file_type().is_ok_and(|kind| kind.is_file())
-        })
-        .map(|entry| db.with_file_name(entry.file_name()))
-        .collect();
-    files.sort();
-    files
-        .iter()
-        .filter_map(|file| readable_by_others(file))
-        .collect()
+pub fn tighten_store_files(db: &Path) -> StoreFileModes {
+    use std::os::unix::fs::PermissionsExt;
+    let mut modes = StoreFileModes::default();
+    for suffix in STORE_FILE_SUFFIXES {
+        let mut name = db.as_os_str().to_os_string();
+        name.push(suffix);
+        let file = PathBuf::from(name);
+        let Ok(meta) = fs::metadata(&file) else {
+            continue;
+        };
+        let mode = meta.permissions().mode() & 0o7777;
+        if !meta.is_file() || mode & !0o600 == 0 {
+            continue;
+        }
+        if fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).is_ok() {
+            modes.tightened.push((file, mode));
+        } else if let Some(warning) = readable_by_others(&file) {
+            modes.warnings.push(warning);
+        }
+    }
+    modes
 }
 
 /// The warning for a credentials or access file any user may read, if it
@@ -3232,6 +3241,80 @@ log_dest file ./events.jsonl
             );
             assert!(!report.warnings.iter().any(|w| w.contains("not verified")));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The store's files with a mode wider than 0600 are made 0600 and
+    /// named with their former mode; a narrower one, and a file beside the
+    /// store that is not one of its files, are left as they are.
+    #[test]
+    fn store_files_wider_than_0600_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("store-modes");
+        let db = dir.join("s.sqlite");
+        let files = [
+            ("s.sqlite", 0o644, true),
+            ("s.sqlite-wal", 0o660, true),
+            ("s.sqlite.writer-lock", 0o604, true),
+            ("s.sqlite.mlog", 0o400, false),
+            ("s.sqlite.mlog.next", 0o600, false),
+            ("s.sqlite.backup", 0o644, false),
+        ];
+        for (name, mode, _) in files {
+            fs::write(dir.join(name), b"x").unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let modes = tighten_store_files(&db);
+        assert!(modes.warnings.is_empty(), "{:?}", modes.warnings);
+        let want: Vec<(PathBuf, u32)> = files
+            .iter()
+            .filter(|(_, _, tightened)| *tightened)
+            .map(|(name, mode, _)| (dir.join(name), *mode))
+            .collect();
+        assert_eq!(modes.tightened, want);
+        for (name, mode, tightened) in files {
+            let now = fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(now, if tightened { 0o600 } else { mode }, "{name}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A store file the broker cannot change (it is not its owner: here
+    /// the database is a link to a world-readable file of another user)
+    /// keeps its mode and its world-readable warning. Not run as root,
+    /// who can change any file.
+    #[test]
+    fn a_store_file_of_another_owner_keeps_its_warning() {
+        use std::os::unix::fs::MetadataExt;
+        let me = nix::unistd::geteuid().as_raw();
+        if me == 0 {
+            return;
+        }
+        let Some(other) = ["/etc/hostname", "/etc/os-release", "/etc/passwd"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| {
+                fs::metadata(path).is_ok_and(|meta| {
+                    meta.is_file() && meta.uid() != me && meta.mode() & 0o004 != 0
+                })
+            })
+        else {
+            return;
+        };
+        let before = fs::metadata(other).unwrap().mode() & 0o7777;
+        let dir = temp_dir("store-modes-other");
+        let db = dir.join("s.sqlite");
+        std::os::unix::fs::symlink(other, &db).unwrap();
+        let modes = tighten_store_files(&db);
+        assert!(modes.tightened.is_empty(), "{:?}", modes.tightened);
+        assert_eq!(modes.warnings.len(), 1, "{:?}", modes.warnings);
+        assert!(
+            modes.warnings[0].contains("world readable")
+                && modes.warnings[0].contains(&db.display().to_string()),
+            "{:?}",
+            modes.warnings
+        );
+        assert_eq!(fs::metadata(other).unwrap().mode() & 0o7777, before);
         let _ = fs::remove_dir_all(&dir);
     }
 

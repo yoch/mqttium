@@ -146,9 +146,9 @@ pass on this broker, and the 46 that apply pass on Mosquitto 2.1.4 (the six
 - Shown by tests but not by the acceptance script: Will QoS 1
   (`will_qos_wire`), an empty ClientID on MQTT 3.1.1 (`listeners_wire`),
   `log_dest syslog` (the sink's unit tests), the start-up warnings of a
-  world-readable password, access or store file (`config.rs`,
-  `store_file_modes`), an empty ClientID judged before the credentials
-  (`client_id_rules_wire`).
+  world-readable password or access file (`config.rs`), a store file
+  made 0600 again at start-up (`config.rs`, `store_file_modes`), an
+  empty ClientID judged before the credentials (`client_id_rules_wire`).
 - Run outside the test suites: the privilege drop as root on the `dist`
   binary (the observations are under "Known limits" in the migration
   guide); the suites test its injected interface.

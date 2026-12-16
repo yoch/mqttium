@@ -150,6 +150,7 @@ const OPS_KINDS: &[&str] = &[
     "startup_or_runtime_refused",
     "startup_warning",
     "stopped",
+    "store_file_mode_tightened",
     "store_result_undecided",
     "tls_authenticated",
     "tls_profile",

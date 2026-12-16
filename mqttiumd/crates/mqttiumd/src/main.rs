@@ -535,18 +535,14 @@ fn from_arguments(
     let events = events.or_else(|| {
         (needs_db && !settings.log_dest_none).then(|| db.with_extension("events.jsonl"))
     });
-    // The start-up report: which store, and where; a file of it that
-    // others can read (in the report and the journal).
+    // The start-up report: which store, and where (its files' modes are
+    // settled by the run, as the user it runs as).
     if needs_db {
         mqttiumd::console::err(format_args!(
             "mqttiumd: store: {} at {}",
             storage_mode.mode_name(),
             db.display()
         ));
-        for warning in config::store_files_readable_by_others(&db) {
-            mqttiumd::console::err(format_args!("mqttiumd: warning: {warning}"));
-            settings.startup_warnings.0.push(warning);
-        }
     } else {
         mqttiumd::console::err(format_args!(
             "mqttiumd: store: volatile, in memory: nothing is kept across a restart"
