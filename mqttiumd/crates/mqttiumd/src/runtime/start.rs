@@ -975,8 +975,8 @@ pub(super) struct Acceptor {
     accepted: std::sync::mpsc::Receiver<Result<std::net::TcpStream, ()>>,
     /// What the lane may hold for the coordinator to read: each item sent,
     /// counted before it is sent and uncounted when it is taken, and the
-    /// end of the acceptor's thread, counted when its loop ends, before
-    /// its lane closes. At zero the lane is open and empty, and a pass
+    /// end of the acceptor's thread, counted when its loop ends, once its
+    /// lane is closed, and signalled (`LaneEnd`). At zero the lane is open and empty, and a pass
     /// does not read it (`accept_lane`). `None`: not counted, always read.
     queued: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub(super) handle: thread::JoinHandle<()>,
@@ -1005,10 +1005,11 @@ impl Acceptor {
         let handle = thread::Builder::new()
             .name("mqttiumd-acceptor".into())
             .spawn(move || {
-                // Dropped when the loop ends, however it ends, and before
-                // the sender: the coordinator then reads the lane until it
-                // finds it closed.
-                let _end = LaneEnd(Arc::clone(&counted));
+                // Dropped when the loop ends, however it ends, and after the
+                // sender (declared after it): the coordinator it wakes reads
+                // the lane and finds it closed.
+                let _end = LaneEnd(Arc::clone(&counted), wake.clone());
+                let sender = sender;
                 while !cancel.load(Ordering::Relaxed) {
                     let item = match listener.accept() {
                         #[cfg(test)]
@@ -1604,12 +1605,16 @@ pub(super) fn accept_some(
     Ok(Some(drained))
 }
 
-/// The end of an acceptor's thread, counted in its lane's `queued`.
-struct LaneEnd(Arc<std::sync::atomic::AtomicUsize>);
+/// The end of an acceptor's thread, counted in its lane's `queued` once
+/// its lane is closed, then signalled to the coordinator, which may be
+/// waiting with nothing else to do: it reads the lane, finds it closed, and
+/// fails the run (`accept_failed`) unless the run is stopping.
+struct LaneEnd(Arc<std::sync::atomic::AtomicUsize>, crate::wake::Wake);
 
 impl Drop for LaneEnd {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::Relaxed);
+        self.1.wake();
     }
 }
 
