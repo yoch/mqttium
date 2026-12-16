@@ -50,7 +50,7 @@ const WIRE_PROGRESS_SLOTS: usize = OUTPUT_SLOTS + 1 + 8;
 #[cfg(test)]
 const POLL: Duration = Duration::from_millis(20);
 const RESULT_WAIT: Duration = Duration::from_millis(100);
-const PARTIAL_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const PARTIAL_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Bytes one reactor thread scratch read buffer holds per turn.
 pub(crate) const READ_BUFFER: usize = 32_768;
