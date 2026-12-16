@@ -75,10 +75,38 @@ impl Broker {
         assert!(status.success(), "kill {name}");
     }
 
-    /// Runs `during` with the broker stopped for `STALL`. Returns when the
-    /// stop was sent and when the continue was sent.
+    /// Waits until every thread of the broker is stopped (state `T` in
+    /// `/proc/<pid>/task/<tid>/stat`). `kill` returns once the stop is
+    /// sent; the threads stop only once one of them runs to take it, and
+    /// on a loaded machine the others go on meanwhile, for milliseconds:
+    /// a PINGREQ written then is heard before the stall, and a correct
+    /// broker closes the connection after it, the peer silent for the
+    /// whole stall.
+    fn wait_stopped(&self) {
+        let tasks = format!("/proc/{}/task", self.child.id());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let all = std::fs::read_dir(&tasks).expect("task list").all(|task| {
+                let stat = std::fs::read_to_string(task.expect("task").path().join("stat"))
+                    .unwrap_or_default();
+                // `tid (name) state …`; the name may hold spaces and parentheses.
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| rest.starts_with('T'))
+            });
+            if all {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the broker did not stop");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Runs `during` with the broker stopped for `STALL`, from the instant
+    /// every one of its threads is stopped. Returns that instant and when
+    /// the continue was sent.
     fn stalled(&self, during: impl FnOnce()) -> (Instant, Instant) {
         self.signal("-STOP");
+        self.wait_stopped();
         let stopped = Instant::now();
         during();
         thread::sleep(STALL);
