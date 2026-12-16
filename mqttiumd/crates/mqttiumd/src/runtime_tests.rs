@@ -12083,3 +12083,59 @@ mod writer_budget;
 // --- L17 slice D ---
 #[path = "runtime_tests/assigned_client_id.rs"]
 mod assigned_client_id;
+
+/// The count of an acceptor's lane, refreshed by every event that changes
+/// what the lane holds: a transport sent is counted, taken and uncounted;
+/// an empty lane is not read; the end of the acceptor's thread is counted,
+/// so that its closed lane is read, under the stop, as the stop.
+#[test]
+fn acceptor_lane_count_follows_sends_takes_and_the_end() {
+    with_runtime(16, |runtime, _| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let acceptor = super::start::Acceptor::spawn(
+            ListenerId(0),
+            listener,
+            Arc::clone(&cancel),
+            runtime.wake.clone(),
+        )
+        .unwrap();
+        let acceptors = std::slice::from_ref(&acceptor);
+        let counted = |acceptor: &super::start::Acceptor, n: usize| {
+            let deadline = Instant::now() + PATIENCE;
+            while acceptor.queued_for_test() != Some(n) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            acceptor.queued_for_test() == Some(n)
+        };
+        assert_eq!(acceptor.queued_for_test(), Some(0));
+        let peers = runtime.peers.len();
+        assert_eq!(
+            super::start::accept_some(runtime, acceptors, &cancel).unwrap(),
+            Some(true)
+        );
+        assert_eq!(runtime.peers.len(), peers);
+        let _client = TcpStream::connect(acceptor.address).unwrap();
+        assert!(counted(&acceptor, 1), "a transport sent is counted");
+        assert_eq!(
+            super::start::accept_some(runtime, acceptors, &cancel).unwrap(),
+            Some(true)
+        );
+        assert_eq!(runtime.peers.len(), peers + 1, "the counted lane is read");
+        assert_eq!(acceptor.queued_for_test(), Some(0), "taken, uncounted");
+        // The stop: one more connection ends the blocking accept, which
+        // reads the stop and ends without sending.
+        cancel.store(true, Ordering::Relaxed);
+        let _last = TcpStream::connect(acceptor.address).unwrap();
+        assert!(counted(&acceptor, 1), "the end of the thread is counted");
+        let deadline = Instant::now() + PATIENCE;
+        while !acceptor.handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            super::start::accept_some(runtime, acceptors, &cancel).unwrap(),
+            None,
+            "the closed lane is read as the stop"
+        );
+    });
+}

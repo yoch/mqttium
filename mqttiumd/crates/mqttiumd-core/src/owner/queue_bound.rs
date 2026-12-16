@@ -59,6 +59,14 @@ impl Owner {
         self.queue.limit = limit;
     }
 
+    /// Whether a bound is set (`set_queue_limit`): without one, no
+    /// receiver is ever skipped.
+    #[inline]
+    #[must_use]
+    pub fn queue_bounded(&self) -> bool {
+        self.queue.limit != 0
+    }
+
     /// Marks this owner as a delivery shard's: its completions are
     /// reported to the coordinator (`Self::take_completions`).
     pub(super) fn report_queue_completions(&mut self) {

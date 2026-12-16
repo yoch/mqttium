@@ -2400,7 +2400,10 @@ impl Runtime<'_> {
         if self.shards.is_some() {
             self.drain_shard_notices()?;
         }
-        self.drain_auth_results()?;
+        // Without a password check waiting, no verdict can serve a CONNECT.
+        if self.auth.has_waiting() {
+            self.drain_auth_results()?;
+        }
         self.reload_if_asked()?;
         if !self.owner.outbox_is_empty() {
             self.dispatch()?;
@@ -7300,7 +7303,11 @@ impl Runtime<'_> {
         Ok(())
     }
     fn drain_inputs(&mut self) -> Result<(), Failure> {
-        self.journal_queue_dropped()?;
+        // Without a queue bound nothing is skipped, so nothing is
+        // journalled (the bound is set once, at start).
+        if self.owner.queue_bounded() || !self.queue_dropped.pending.is_empty() {
+            self.journal_queue_dropped()?;
+        }
         // Clock observations support actual work; an empty or blocked ready
         // set must not manufacture owner transitions on every reactor poll.
         // Work that appears later in the drain (a retry its own dispatch

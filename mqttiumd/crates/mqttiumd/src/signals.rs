@@ -61,9 +61,12 @@ impl ReloadRequest {
         *self.0.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake.clone());
     }
 
-    /// Whether a reload was asked for since the last call.
+    /// Whether a reload was asked for since the last call. Read first,
+    /// taken only when set: `raise` stores before it wakes, so a request
+    /// raised after the read wakes the coordinator, whose next pass reads
+    /// it.
     pub fn take(&self) -> bool {
-        self.0.0.swap(false, Ordering::SeqCst)
+        self.0.0.load(Ordering::SeqCst) && self.0.0.swap(false, Ordering::SeqCst)
     }
 
     /// Whether a reload waits to be taken (read without taking it).

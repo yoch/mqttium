@@ -836,6 +836,12 @@ fn trace_report(stopped_journalled: bool, result_ok: bool) -> crate::model_trace
 /// at its listener's handshake bound never holds another listener's.
 pub(super) struct Acceptor {
     accepted: std::sync::mpsc::Receiver<Result<std::net::TcpStream, ()>>,
+    /// What the lane may hold for the coordinator to read: each item sent,
+    /// counted before it is sent and uncounted when it is taken, and the
+    /// end of the acceptor's thread, counted when its loop ends, before
+    /// its lane closes. At zero the lane is open and empty, and a pass
+    /// does not read it (`accept_lane`). `None`: not counted, always read.
+    queued: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub(super) handle: thread::JoinHandle<()>,
     /// The listener the socket belongs to.
     pub(super) listener: security::ListenerId,
@@ -844,7 +850,7 @@ pub(super) struct Acceptor {
 }
 
 impl Acceptor {
-    fn spawn(
+    pub(super) fn spawn(
         id: security::ListenerId,
         listener: TcpListener,
         cancel: Arc<AtomicBool>,
@@ -857,9 +863,15 @@ impl Acceptor {
             .local_addr()
             .map_err(|_| Failure::plain("listen_address"))?;
         let (sender, accepted) = std::sync::mpsc::sync_channel(4);
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&queued);
         let handle = thread::Builder::new()
             .name("mqttiumd-acceptor".into())
             .spawn(move || {
+                // Dropped when the loop ends, however it ends, and before
+                // the sender: the coordinator then reads the lane until it
+                // finds it closed.
+                let _end = LaneEnd(Arc::clone(&counted));
                 while !cancel.load(Ordering::Relaxed) {
                     let item = match listener.accept() {
                         Ok((stream, _)) => Ok(stream),
@@ -879,6 +891,10 @@ impl Acceptor {
                         break;
                     }
                     let failed = item.is_err();
+                    // Counted before it is sent: the coordinator that takes
+                    // it finds it counted, and the wake below makes its next
+                    // pass read the count.
+                    counted.fetch_add(1, Ordering::Relaxed);
                     if sender.send(item).is_err() {
                         break;
                     }
@@ -891,6 +907,7 @@ impl Acceptor {
             .map_err(|_| Failure::plain("acceptor_spawn"))?;
         Ok(Self {
             accepted,
+            queued: Some(queued),
             handle,
             listener: id,
             address,
@@ -904,10 +921,19 @@ impl Acceptor {
     ) -> Self {
         Self {
             accepted,
+            queued: None,
             handle: thread::spawn(|| {}),
             listener: security::ListenerId(0),
             address: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
         }
+    }
+
+    /// The lane's count (`queued`).
+    #[cfg(test)]
+    pub(super) fn queued_for_test(&self) -> Option<usize> {
+        self.queued
+            .as_ref()
+            .map(|queued| queued.load(Ordering::Relaxed))
     }
 
     /// The cancel flag is already set. One local connection ends the
@@ -1431,18 +1457,48 @@ pub(super) fn accept_some(
     Ok(Some(drained))
 }
 
-/// `accept_some` on the lane of one acceptor.
+/// The end of an acceptor's thread, counted in its lane's `queued`.
+struct LaneEnd(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for LaneEnd {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `accept_some` on the lane of one acceptor. A lane its count says is
+/// open and empty is not read: the answer is the one `accept_from` gives
+/// when it finds the lane empty, whether the listener admits another
+/// handshake.
 fn accept_lane(
     runtime: &mut Runtime<'_>,
     acceptor: &Acceptor,
     cancel: &AtomicBool,
 ) -> Result<Option<bool>, Failure> {
+    if acceptor
+        .queued
+        .as_ref()
+        .is_some_and(|queued| queued.load(Ordering::Relaxed) == 0)
+    {
+        return Ok(Some(runtime.admits_handshake(acceptor.listener)));
+    }
+    let taken = || {
+        if let Some(queued) = &acceptor.queued {
+            queued.fetch_sub(1, Ordering::Relaxed);
+        }
+    };
     accept_from(
         runtime,
         acceptor.listener,
         || match acceptor.accepted.try_recv() {
-            Ok(Ok(stream)) => Ok(AcceptLane::Accepted(stream)),
-            Ok(Err(())) => Err(Failure::plain("accept_failed")),
+            Ok(Ok(stream)) => {
+                taken();
+                Ok(AcceptLane::Accepted(stream))
+            }
+            Ok(Err(())) => {
+                taken();
+                Err(Failure::plain("accept_failed"))
+            }
             Err(TryRecvError::Empty) => Ok(AcceptLane::Empty),
             // The acceptor closes its lane when it reads the stop, possibly
             // after this loop read it clear: a closed lane under a stop is
