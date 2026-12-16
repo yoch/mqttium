@@ -533,8 +533,20 @@ recorded. Separate
 reader/writer tasks serve each connection. SQLite runs on its exclusive worker,
 never in the owner reactor. Partial packets have a 5-second deadline
 (`mqttiumd_partial_packet_timeout`), CONNECT 3 seconds
-(`mqttiumd_connect_timeout`), and each entire write an absolute 250 ms
-budget even if partial writes progress. A deadline charged to the peer (partial packet, Keep
+(`mqttiumd_connect_timeout`), and each active write (a frame, a coalesced
+batch, or a TLS control output) one absolute 250 ms budget from its
+activation, never renewed by partial progress. That budget is judged only
+immediately after a non-blocking write attempt that leaves bytes
+outstanding (refused, interrupted, or short): a write whose every byte the
+socket accepted is complete whatever the clock reads, and an overdue write
+gets at most one more attempt, so a broker that stalled past the deadline
+while the peer drained its window sends the write instead of closing the
+connection. A plain write is activated when an immediate write leaves bytes
+outstanding, or before the first attempt of a frame with message expiry (an
+immediate write that completes has no budget); an encrypted frame before it
+is sealed; a TLS control output at its first attempt. Cancellation, and a
+frame's message expiry before its first byte, are still checked before each
+attempt. A deadline charged to the peer (partial packet, Keep
 Alive, TLS handshake) is judged only after the bytes that have already
 arrived are read: a broker that stalled past it (a slow disk, a stopped
 process, a coordinator busy in the single-owner mode) reads what the peer
