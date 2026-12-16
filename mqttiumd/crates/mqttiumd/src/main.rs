@@ -449,10 +449,11 @@ fn from_arguments(
     mqttiumd::net::configure_io_mode_reason(reason);
 
     // A file that chose no store keeps the volatile one, as Mosquitto; a
-    // store the command line names is the durable one, as without a file.
+    // store the command line names is the durable one and takes precedence
+    // over the file's `persistence`, as without a file.
     if (db_cli_set || existing_db_cli_set)
         && storage_mode_from_file.is_some()
-        && loaded.as_ref().is_some_and(|c| c.storage_by_default)
+        && loaded.as_ref().is_some_and(|c| c.storage_by_persistence)
     {
         storage_mode_from_file = Some(StorageMode::Durable);
     }
@@ -495,6 +496,19 @@ fn from_arguments(
             }
         }
     };
+    // An existing store is opened only to be kept: the volatile store
+    // without snapshots would read it and never save a change.
+    if require_existing_db
+        && storage_mode
+            == (StorageMode::Volatile {
+                snapshot_interval: None,
+            })
+    {
+        return Err(
+            "an existing store (--existing-db, mqttiumd_existing_db) needs a store that saves it: the durable or log store, or the volatile store with snapshots (--snapshot-interval)"
+                .to_owned(),
+        );
+    }
     if !hooks.pause.is_empty() && hooks.directory.is_none() {
         return Err("test pause requires --test-control".to_owned());
     }

@@ -116,12 +116,12 @@ pub struct ParsedConfig {
     pub db: Option<PathBuf>,
     pub require_existing_db: bool,
     pub storage_mode: StorageMode,
-    /// Nothing in the file chose the store (no `persistence` line, no
-    /// `mqttiumd_storage_mode`, `mqttiumd_db` or `mqttiumd_existing_db`):
-    /// the volatile store, Mosquitto's default (`persistence false`). A
-    /// store the command line names (`--db`, `--existing-db`) is then the
-    /// durable one, as without a file.
-    pub storage_by_default: bool,
+    /// The file chose the store by its `persistence` line alone, or not at
+    /// all (no `mqttiumd_storage_mode`, `mqttiumd_db` or
+    /// `mqttiumd_existing_db`). A store the command line names (`--db`,
+    /// `--existing-db`) is then the durable one and takes precedence, as
+    /// without a file, whatever `persistence` says.
+    pub storage_by_persistence: bool,
     pub events: Option<PathBuf>,
     /// The journal's outputs besides its file (`log_dest stdout|stderr|syslog`).
     pub sinks: Vec<Target>,
@@ -2657,8 +2657,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
 
     let listeners = resolve_listeners(&mut acc);
     resolve_security(&mut acc, &listeners);
-    let storage_by_default = acc.persistence.is_none()
-        && acc.explicit_storage_mode.is_none()
+    let storage_by_persistence = acc.explicit_storage_mode.is_none()
         && acc.explicit_db.is_none()
         && !acc.require_existing_db;
     let (storage_mode, db) = resolve_storage(&mut acc);
@@ -2695,7 +2694,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
             db,
             require_existing_db: acc.require_existing_db,
             storage_mode,
-            storage_by_default,
+            storage_by_persistence,
             events: acc.events,
             sinks: acc.sinks,
             event_level: acc.event_level.unwrap_or(default_level),
