@@ -45,7 +45,7 @@ use serde_json::json;
 use super::{Failure, Request, Runtime, event_failure};
 use crate::auth::acl::{AclPolicy, AclRules};
 use crate::auth::gate::{ListenerAuth, ScopedPolicy};
-use crate::config::ParsedConfig;
+use crate::config::{ListenerTransport, ParsedConfig};
 use crate::signals::ReloadRequest;
 
 /// The coordinator's side of reloads: where a SIGHUP is read, the file it
@@ -55,6 +55,11 @@ use crate::signals::ReloadRequest;
 pub(super) struct Reload {
     pub(super) request: ReloadRequest,
     pub(super) source: Option<Source>,
+    /// The configuration the run uses for what a reload does not apply:
+    /// the file as read at start-up, taken at the first reload. A
+    /// directive that needs a restart is compared with it, never with
+    /// the last file read.
+    pub(super) running: Option<ParsedConfig>,
     /// Incremented by each reload that parsed.
     pub(super) generation: u64,
     pub(super) event: Option<Box<Event>>,
@@ -222,7 +227,11 @@ impl Runtime<'_> {
                 return Ok(carried);
             }
         };
-        let restart = restart_required(&source.loaded, &parsed);
+        let running = self
+            .reload
+            .running
+            .get_or_insert_with(|| source.loaded.clone());
+        let restart = restart_required(running, &parsed);
         if !restart.is_empty() {
             self.events
                 .emit(
@@ -920,6 +929,50 @@ pub(crate) fn affected<'a, K: Copy>(
     out
 }
 
+/// What a listener's transport holds of each TLS directive, `None` where
+/// it holds nothing of it.
+type TlsField = fn(&ListenerTransport) -> Option<TlsValue<'_>>;
+
+/// A value one TLS directive gives a listener.
+#[derive(PartialEq)]
+enum TlsValue<'a> {
+    Path(&'a std::path::Path),
+    Floor(crate::config::TlsFloor),
+    Flag(bool),
+}
+
+/// The TLS directives, each with what it gives a listener's transport:
+/// TLS itself and its certificate (`certfile`), its key, its lowest
+/// version, client certificates required, their authority and their
+/// pinned identities.
+const TLS_DIRECTIVES: [(&str, TlsField); 6] = [
+    ("certfile", |t| match t {
+        ListenerTransport::Plain => None,
+        ListenerTransport::ServerOnly { cert, .. } => Some(TlsValue::Path(cert.as_path())),
+        ListenerTransport::Pinned(files) => Some(TlsValue::Path(&files.cert)),
+    }),
+    ("keyfile", |t| match t {
+        ListenerTransport::Plain => None,
+        ListenerTransport::ServerOnly { key, .. } => Some(TlsValue::Path(key.as_path())),
+        ListenerTransport::Pinned(files) => Some(TlsValue::Path(&files.key)),
+    }),
+    ("tls_version", |t| match t {
+        ListenerTransport::ServerOnly { floor, .. } => Some(TlsValue::Floor(*floor)),
+        _ => None,
+    }),
+    ("require_certificate", |t| {
+        Some(TlsValue::Flag(matches!(t, ListenerTransport::Pinned(_))))
+    }),
+    ("cafile", |t| match t {
+        ListenerTransport::Pinned(files) => Some(TlsValue::Path(&files.client_ca)),
+        _ => None,
+    }),
+    ("mqttiumd_identities", |t| match t {
+        ListenerTransport::Pinned(files) => Some(TlsValue::Path(&files.identities)),
+        _ => None,
+    }),
+];
+
 /// The directives whose change a reload cannot apply, as the families the
 /// file sets them by: each is left as it was and named in a
 /// `restart_required` record. Everything but `allow_anonymous`,
@@ -938,24 +991,20 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         .iter()
         .map(|l| (l.port, &l.bind))
         .eq(new.listeners.iter().map(|l| (l.port, &l.bind)));
-    let transports_differ = !old
-        .listeners
-        .iter()
-        .map(|l| &l.transport)
-        .eq(new.listeners.iter().map(|l| &l.transport));
-    let ids = |c: &ParsedConfig| {
-        c.listeners
-            .iter()
-            .map(|l| {
-                (
-                    l.security.allow_zero_length_clientid,
-                    l.security.auto_id_prefix.clone(),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
+    // Each listener's own directives, listener by listener (a listener
+    // added or removed is `listener`).
+    let pairs = || old.listeners.iter().zip(&new.listeners);
+    let any = |differs: &dyn Fn(
+        &crate::config::ParsedListener,
+        &crate::config::ParsedListener,
+    ) -> bool| { pairs().any(|(a, b)| differs(a, b)) };
     check(listeners_differ, "listener");
-    check(transports_differ, "certfile");
+    for (name, field) in TLS_DIRECTIVES {
+        check(
+            any(&|a, b| field(&a.transport) != field(&b.transport)),
+            name,
+        );
+    }
     check(
         old.db != new.db
             || old.storage_mode != new.storage_mode
@@ -983,7 +1032,14 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         old.delivery_shards != new.delivery_shards,
         "mqttiumd_delivery_shards",
     );
-    check(ids(old) != ids(new), "allow_zero_length_clientid");
+    check(
+        any(&|a, b| a.security.allow_zero_length_clientid != b.security.allow_zero_length_clientid),
+        "allow_zero_length_clientid",
+    );
+    check(
+        any(&|a, b| a.security.auto_id_prefix != b.security.auto_id_prefix),
+        "auto_id_prefix",
+    );
     check(old.user != new.user, "user");
     let (s, t) = (&old.settings, &new.settings);
     // `log_dest none` is a setting named with `log_dest` above.
