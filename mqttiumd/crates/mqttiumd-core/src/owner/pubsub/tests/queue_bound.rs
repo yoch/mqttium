@@ -302,7 +302,10 @@ fn a_session_a_replay_took_above_its_bound_admits_again_once_below() {
         let _ = drain(owner);
         admitted.names_target
     };
-    assert!(!publish_once(&mut owner), "above the bound after the replay");
+    assert!(
+        !publish_once(&mut owner),
+        "above the bound after the replay"
+    );
     assert_eq!(owner.queued_count(TARGET), Some(cap + 3));
     expire(&mut owner, 3);
     assert_eq!(owner.queued_count(TARGET), Some(cap));
