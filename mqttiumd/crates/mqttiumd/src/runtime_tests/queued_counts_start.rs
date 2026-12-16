@@ -41,6 +41,7 @@ fn queued_counts_requests(max_queued_messages: u32) -> u32 {
         Vec::new(),
         None,
         crate::runtime::reload::Reload::default(),
+        None,
     );
     super::super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| seam.borrow_mut().take());
     finish_startup_writer(&mut writer);

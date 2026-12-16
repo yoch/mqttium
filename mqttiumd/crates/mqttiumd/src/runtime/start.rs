@@ -85,11 +85,133 @@ fn paths_collide_with_db(events: &std::path::Path, db: &std::path::Path) -> bool
         || resolved.ancestors().any(|a| a == temp_dir)
 }
 
+/// What a file of the run is, for a refusal that names it, and whether
+/// another file of the run may take its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The store, or one of its side files: the journal is checked against
+    /// it by `paths_collide_with_db`.
+    Store,
+    /// The journal or its previous segment.
+    Journal,
+    /// A file the run reads and never writes, or a Mosquitto database.
+    Kept,
+}
+
+/// A file of the run (`protected_files`).
+struct Protected {
+    kind: Kind,
+    what: &'static str,
+    path: PathBuf,
+}
+
+/// The files of a run another file of it may not take the place of: the
+/// store and its side files (when the store is on disk), the journal and
+/// its previous segment, the password and access files, and a Mosquitto
+/// database found where Mosquitto would read it.
+fn protected_files(config: &Config, store_on_disk: bool) -> Vec<Protected> {
+    let mut files = Vec::new();
+    let mut add = |kind, what, path: PathBuf| files.push(Protected { kind, what, path });
+    if store_on_disk {
+        add(Kind::Store, "the store", config.db.clone());
+        for suffix in [
+            "-wal",
+            "-shm",
+            ".mlog",
+            ".mlog.next",
+            ".writer-lock",
+            ".mqttiumd-tmp",
+        ] {
+            add(
+                Kind::Store,
+                "a file of the store",
+                path_with_suffix(&config.db, suffix),
+            );
+        }
+    }
+    if let Some(journal) = &config.events {
+        add(Kind::Journal, "the journal", journal.clone());
+        add(
+            Kind::Journal,
+            "the journal's previous segment",
+            path_with_suffix(journal, ".previous"),
+        );
+    }
+    for listener in &config.listeners {
+        if let Some(path) = &listener.security.password_file {
+            add(Kind::Kept, "the password file", path.clone());
+        }
+        if let Some(path) = &listener.security.acl_file {
+            add(Kind::Kept, "the access file", path.clone());
+        }
+    }
+    if let Some(found) = &config.settings.mosquitto_db {
+        add(Kind::Kept, "the Mosquitto database", found.clone());
+    }
+    files
+}
+
+/// Whether `a` and `b` name one file: the same path once their directory
+/// and their links are resolved, or the same existing file.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let forms = |path| {
+        [
+            normalize_path_for_collision(path),
+            resolve_for_collision(path),
+        ]
+    };
+    let (a_forms, b_forms) = (forms(a), forms(b));
+    a_forms.iter().any(|form| b_forms.contains(form))
+        || matches!(
+            (std::fs::metadata(a), std::fs::metadata(b)),
+            (Ok(x), Ok(y)) if (x.dev(), x.ino()) == (y.dev(), y.ino())
+        )
+}
+
+/// Whether `path` names `file`, or lies inside it (the store's temporary
+/// directory).
+fn names(path: &std::path::Path, file: &Protected) -> bool {
+    path.ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .any(|ancestor| same_file(ancestor, &file.path))
+}
+
+/// The paths a run must not write, decided before anything is written: the
+/// `pid_file` may name no file of the run (`protected_files`), and the
+/// journal no file of the store on disk. A collision refuses the start,
+/// naming both.
+fn check_written_paths(config: &Config, store_on_disk: bool) -> Result<(), Failure> {
+    let files = protected_files(config, store_on_disk);
+    let refuse = |what: &str, path: &std::path::Path, file: &Protected, code| {
+        eprintln!(
+            "mqttiumd: {what} {} is {} {}: name another path",
+            path.display(),
+            file.what,
+            file.path.display()
+        );
+        Err(Failure::plain(code))
+    };
+    if let Some(pid_file) = &config.settings.pid_file
+        && let Some(file) = files.iter().find(|file| names(pid_file, file))
+    {
+        return refuse("pid_file", pid_file, file, "pid_file_refused");
+    }
+    if let Some(journal) = &config.events {
+        if store_on_disk && paths_collide_with_db(journal, &config.db) {
+            let store = &files[0];
+            return refuse("the journal", journal, store, "events_db_path_collision");
+        }
+    }
+    Ok(())
+}
+
 /// Prepares the process right after the configuration is read and before
 /// anything is opened: started as root, the broker drops to `user` (by
 /// default `mosquitto`) in the fixed order of `privileges`; otherwise
-/// `user` has no effect. The `pid_file` is written next, as the user the
-/// drop left; the value returned removes it when the run ends.
+/// `user` has no effect. The `pid_file` returned is written once the
+/// listeners are bound, as the user the drop left (`run_inner_with`), and
+/// removed when the run ends.
 fn prepare_process(config: &Config) -> Result<Option<crate::privileges::PidFile>, Failure> {
     use crate::privileges::{Refused, System, start_process};
     match start_process(
@@ -102,11 +224,13 @@ fn prepare_process(config: &Config) -> Result<Option<crate::privileges::PidFile>
             eprintln!("mqttiumd: {reason}");
             Err(Failure::plain("privilege_drop_refused"))
         }
-        Err(Refused::PidFile(reason)) => {
-            eprintln!("mqttiumd: {reason}");
-            Err(Failure::plain("pid_file_refused"))
-        }
+        Err(Refused::PidFile(reason)) => pid_file_refused(&reason),
     }
+}
+
+fn pid_file_refused<T>(reason: &str) -> Result<T, Failure> {
+    eprintln!("mqttiumd: {reason}");
+    Err(Failure::plain("pid_file_refused"))
 }
 
 /// The listener with pinned client certificates is the only listener of
@@ -420,9 +544,9 @@ fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Resul
 
 pub fn run(config: Config) -> Result<(), Failure> {
     // The privilege drop comes first: before any thread (the signal waiter
-    // below) and before anything is opened. The `pid_file` follows it and
-    // lives as long as the run.
-    let _pid_file = prepare_process(&config)?;
+    // below) and before anything is opened. The `pid_file` is written once
+    // the listeners are bound and lives as long as the run.
+    let mut pid_file = prepare_process(&config)?;
     // Before any thread of the run exists.
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = crate::wake::StopWaiter::default();
@@ -441,12 +565,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
                 snapshot_interval: Some(_),
             }
     ) || config.require_existing_db;
-    if disk_db_active
-        && let Some(file) = &config.events
-        && paths_collide_with_db(file, &config.db)
-    {
-        return Err(Failure::plain("events_db_path_collision"));
-    }
+    check_written_paths(&config, disk_db_active)?;
     let limits = config.limits.with_settings(config.settings.applied());
     let journal = crate::events::Journal {
         file: config.events.clone(),
@@ -555,6 +674,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             config.auth.clone(),
             config.access.clone(),
             reload,
+            pid_file.as_mut(),
         );
         if let Err(failure) = &result {
             let _ = events.emit("startup_or_runtime_refused", failure.fields());
@@ -601,6 +721,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         config.auth,
         config.access.clone(),
         reload,
+        pid_file.as_mut(),
     );
     finish_threaded_within(
         &mut writer,
@@ -1842,6 +1963,7 @@ pub(super) fn run_inner(
         Vec::new(),
         None,
         super::reload::Reload::default(),
+        None,
     )
 }
 
@@ -1863,6 +1985,7 @@ pub(super) fn run_inner_with(
     auth: Vec<crate::auth::gate::ListenerAuth>,
     access: Option<mqttiumd_contract::access::SharedAccess>,
     reload: super::reload::Reload,
+    pid_file: Option<&mut crate::privileges::PidFile>,
 ) -> Result<(), Failure> {
     let _ = &hooks;
     // The single-owner prototype serves plain TCP without delivery shards
@@ -2106,6 +2229,16 @@ pub(super) fn run_inner_with(
         );
         check_startup_cancel(&cancel)?;
         let sockets = bind_listeners(&binds)?;
+        // Once the listeners are bound: an instance refused its port never
+        // touches the `pid_file` of the one that holds it.
+        if let Some(pid_file) = pid_file
+            && let Err(
+                crate::privileges::Refused::PidFile(reason)
+                | crate::privileges::Refused::Drop(reason),
+            ) = pid_file.write(&mut crate::privileges::System)
+        {
+            return pid_file_refused(&reason);
+        }
         let mut bound = Vec::with_capacity(sockets.len());
         for (id, socket) in &sockets {
             let address = socket

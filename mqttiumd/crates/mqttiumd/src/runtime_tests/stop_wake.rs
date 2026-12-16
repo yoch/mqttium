@@ -51,6 +51,7 @@ fn a_stop_raised_after_the_last_cancel_check_signals_the_coordinator() {
         Vec::new(),
         None,
         crate::runtime::reload::Reload::default(),
+        None,
     );
     super::super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| seam.borrow_mut().take());
     finish_startup_writer(&mut writer);
@@ -90,25 +91,28 @@ fn an_acceptor_thread_that_ends_wakes_the_waiting_coordinator() {
     let (seam_stop, seam_cancel, seam_ended, seam_armed) =
         (stop.clone(), cancel.clone(), ended.clone(), armed.clone());
     super::super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| {
-        *seam.borrow_mut() = Some(Box::new(move |_: &super::super::start::Acceptor, address| {
-            if seam_armed.replace(true) {
-                return;
-            }
-            super::super::start::ACCEPTOR_UNWINDS
-                .lock()
-                .unwrap()
-                .push(address);
-            let (stop, cancel, ended) = (seam_stop.clone(), seam_cancel.clone(), seam_ended.clone());
-            std::thread::spawn(move || {
-                // The coordinator is waiting by now, with an empty lane.
-                std::thread::sleep(Duration::from_millis(300));
-                *ended.lock().unwrap() = Some(Instant::now());
-                let _ = std::net::TcpStream::connect(address);
-                // A run that did not react is stopped.
-                std::thread::sleep(Duration::from_secs(3));
-                stop.stop(&cancel);
-            });
-        }));
+        *seam.borrow_mut() = Some(Box::new(
+            move |_: &super::super::start::Acceptor, address| {
+                if seam_armed.replace(true) {
+                    return;
+                }
+                super::super::start::ACCEPTOR_UNWINDS
+                    .lock()
+                    .unwrap()
+                    .push(address);
+                let (stop, cancel, ended) =
+                    (seam_stop.clone(), seam_cancel.clone(), seam_ended.clone());
+                std::thread::spawn(move || {
+                    // The coordinator is waiting by now, with an empty lane.
+                    std::thread::sleep(Duration::from_millis(300));
+                    *ended.lock().unwrap() = Some(Instant::now());
+                    let _ = std::net::TcpStream::connect(address);
+                    // A run that did not react is stopped.
+                    std::thread::sleep(Duration::from_secs(3));
+                    stop.stop(&cancel);
+                });
+            },
+        ));
     });
     let result = super::super::start::run_inner_with(
         super::super::start::Endpoint::single("127.0.0.1:0".parse().unwrap(), None),
@@ -124,13 +128,17 @@ fn an_acceptor_thread_that_ends_wakes_the_waiting_coordinator() {
         Vec::new(),
         None,
         crate::runtime::reload::Reload::default(),
+        None,
     );
     let returned = Instant::now();
     UNCAPPED_IDLE.with(|flag| flag.set(uncapped));
     SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.set(skipped));
     super::super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| seam.borrow_mut().take());
     finish_startup_writer(&mut writer);
-    let ended = ended.lock().unwrap().expect("the acceptor thread was ended");
+    let ended = ended
+        .lock()
+        .unwrap()
+        .expect("the acceptor thread was ended");
     assert_eq!(
         result.err().map(|failure| failure.code),
         Some("accept_failed"),
