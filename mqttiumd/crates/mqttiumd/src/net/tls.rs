@@ -855,23 +855,18 @@ impl Task {
         })))
     }
 
-    /// The first write of a record sealed into the scratch (`Next::Sealed`),
-    /// checked against its deadline first, as a boxed frame's first attempt
-    /// is (`output_turn`). Taken whole, it completes its frames and nothing
-    /// was boxed. Otherwise its frames are boxed with what remains and the
-    /// same deadline (`spill`); the outcome is that of a boxed frame's first
-    /// attempt.
+    /// The first write of a record sealed into the scratch (`Next::Sealed`).
+    /// Taken whole, it completes its frames and nothing was boxed, whatever
+    /// the clock reads. Otherwise its frames are boxed with what remains and
+    /// the same deadline (`spill`), judged after this attempt as a boxed
+    /// frame's are (`unfinished`).
     fn write_sealed(
         &mut self,
         output: &mut Option<Box<Encoded>>,
         scratch: &mut ReactorScratch,
         deadline: Instant,
     ) -> Result<bool, &'static str> {
-        if self.core.write_now() >= deadline {
-            *output = Some(spill(scratch, 0, deadline));
-            return Err("tls_write_timeout");
-        }
-        let count = match self.core.send_bytes(&scratch.ciphertext, &[]) {
+        let (count, progress) = match self.core.send_bytes(&scratch.ciphertext, &[]) {
             Ok(count) if count == scratch.ciphertext.len() => {
                 for f in scratch.write_batch.drain(..) {
                     super::Task::push_completion(
@@ -887,19 +882,27 @@ impl Task {
                 *output = Some(spill(scratch, 0, deadline));
                 return Err("tls_write_zero");
             }
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
-            Err(error) if retryable(&error) => {
-                *output = Some(spill(scratch, 0, deadline));
-                return Ok(false);
-            }
+            Ok(count) => (count, true),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (0, true),
+            Err(error) if retryable(&error) => (0, false),
             Err(_) => {
                 *output = Some(spill(scratch, 0, deadline));
                 return Err("tls_write_io");
             }
         };
         *output = Some(spill(scratch, count, deadline));
-        Ok(true)
+        self.unfinished(deadline, progress)
+    }
+
+    /// The outcome of an attempt that left ciphertext outstanding, whether
+    /// it advanced (`progress`): the write budget is judged here only, never
+    /// before an attempt nor once every byte left, so an overdue write gets
+    /// at most one attempt.
+    fn unfinished(&self, deadline: Instant, progress: bool) -> Result<bool, &'static str> {
+        if self.core.write_now() >= deadline {
+            return Err("tls_write_timeout");
+        }
+        Ok(progress)
     }
 
     /// One attempt at the output: the control records, or the next
@@ -961,9 +964,6 @@ impl Task {
                 Err(WriteFailure::Failed(code)) => return Err(code),
             }
         }
-        if self.core.write_now() >= encoded.deadline {
-            return Err("tls_write_timeout");
-        }
         let ciphertext = &encoded.ciphertext[encoded.offset..];
         #[cfg(feature = "test-hooks")]
         let ciphertext = if encoded.offset == 0 && encoded.fragment {
@@ -974,10 +974,12 @@ impl Task {
         let count = match self.core.send_bytes(ciphertext, &[]) {
             Ok(0) => return Err("tls_write_zero"),
             Ok(count) => count,
-            // Nothing left: the next attempt, at once, checks the expiry of
-            // an unstarted frame and the deadline first.
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(true),
-            Err(error) if retryable(&error) => return Ok(false),
+            // Nothing left: within the budget, the next attempt, at once,
+            // checks the expiry of an unstarted frame first.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                return self.unfinished(encoded.deadline, true);
+            }
+            Err(error) if retryable(&error) => return self.unfinished(encoded.deadline, false),
             Err(_) => return Err("tls_write_io"),
         };
         let first = encoded.offset == 0;
@@ -997,25 +999,26 @@ impl Task {
             }
             encoded.deadline = self.core.write_now() + WRITE_TIMEOUT;
         }
-        if encoded.offset == encoded.ciphertext.len() {
-            if encoded.batch.is_empty() {
+        if encoded.offset < encoded.ciphertext.len() {
+            return self.unfinished(encoded.deadline, true);
+        }
+        if encoded.batch.is_empty() {
+            super::Task::push_completion(
+                &mut scratch.reports_batch,
+                encoded.frame.correlation,
+                encoded.frame.report,
+                encoded.frame.total_len(),
+            );
+            *output = None;
+        } else {
+            let completed = output.take().expect("encoded batch");
+            for (correlation, report, bytes) in completed.batch {
                 super::Task::push_completion(
                     &mut scratch.reports_batch,
-                    encoded.frame.correlation,
-                    encoded.frame.report,
-                    encoded.frame.total_len(),
+                    correlation,
+                    report,
+                    bytes,
                 );
-                *output = None;
-            } else {
-                let completed = output.take().expect("encoded batch");
-                for (correlation, report, bytes) in completed.batch {
-                    super::Task::push_completion(
-                        &mut scratch.reports_batch,
-                        correlation,
-                        report,
-                        bytes,
-                    );
-                }
             }
         }
         Ok(true)
