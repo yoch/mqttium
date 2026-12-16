@@ -6829,10 +6829,16 @@
       "mutant_does": "A taken-over MQTT 5 connection is sent DISCONNECT 0x8E and left open",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Awaiting an independent reading again: its mutant changed. It left the old connection open only in the step of the take-over: the connection, not closing, was then taken over again by every later pass of the pump of pending CONNECTs (`ensure_takeover_closing`), each queuing another DISCONNECT 0x8E until the output refused one and the connection was closed, so the witness could fail at `takeover-disconnect-0x8e` instead of its own assertion. The mutant now records the connection it leaves open (`mutant::takeover_kept_open`), and `start_takeover` leaves such a connection as it is on every later path (`mutant::taken_over_left_open`): one DISCONNECT 0x8E, and the connection stays open. The witness is unchanged. The claim was reviewed sound at cb04a51e."
+        "source": "audit:L16-CLAIMS",
+        "note": "Sound. Precondition: an MQTT 5 client is connected under the ClientID when a second connection sends a CONNECT with it. Observation: the old connection reads DISCONNECT 0x8E, then its end (EOF or reset) within 3 s by a passive read; the test writes nothing more to it, so the close is the server's. The mutant queues the 0x8E as the product does and skips only the closing decision (`set_closing`) in `start_takeover`; every later take-over path (the pump of pending CONNECTs and a blocked open through `ensure_takeover_closing`, the owner's close through `takeover_close`) reaches `start_takeover` and leaves the recorded connection alone, and the successor's open, hence the owner's close, never comes while the incumbent is live and not closing. Played at 5bfc69aac: baseline and switched-off pass, the mutant is reached and fails at `takeover-old-connection-closed` after 3 s of silence."
       },
-      "excludes": "Excludes leaving the old MQTT 5 connection open after sending it DISCONNECT 0x8E on ClientId takeover."
+      "excludes": "Excludes sending the existing MQTT 5 client DISCONNECT 0x8E on a ClientID takeover and then leaving its network connection open (no end of stream or reset within 3 s, read passively).",
+      "reviewed": {
+        "by": "independent review, L16-CLAIMS",
+        "at": "5bfc69aac",
+        "witness": "07a32975d4b5a62637c39e2e0f43884e8fa65c7f37e2891e2ac2c8a2f27b151c",
+        "mutant": "8dc9186de18e0fac05dc837ab9e98308cf7253d02c4b3e7f15e94c3910023ac6"
+      }
     },
     {
       "version": "5.0",
