@@ -11978,3 +11978,6 @@ mod writer_budget;
 
 #[path = "runtime_tests/keep_alive_read_record.rs"]
 mod keep_alive_read_record;
+
+#[path = "runtime_tests/keep_alive_tls_turn.rs"]
+mod keep_alive_tls_turn;

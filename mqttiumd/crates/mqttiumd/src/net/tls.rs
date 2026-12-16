@@ -1093,6 +1093,13 @@ impl Task {
         }
         if reading {
             self.core.reading.store(false, Ordering::Release);
+            #[cfg(test)]
+            {
+                let hook = self.core.after_read_turn.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
         }
         super::ConnCore::park_unpaid_ack(
             &mut self.stalled,

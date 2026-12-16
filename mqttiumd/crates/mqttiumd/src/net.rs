@@ -55,7 +55,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Bytes one reactor thread scratch read buffer holds per turn.
 pub(crate) const READ_BUFFER: usize = 32_768;
 /// Packets or frames one turn may move before other tasks are served.
-const BURST: usize = 64;
+pub(crate) const BURST: usize = 64;
 /// Bytes one output turn writes before it ends: 64 frames of 64 KiB cost
 /// one turn 18 ms on the reference x86 host, which every other task of the
 /// thread waited for. The turn reports progress and the reactor runs the
@@ -1114,6 +1114,10 @@ pub(super) struct ConnCore {
     /// packet, after its reads and before the packet is recorded heard.
     #[cfg(test)]
     before_heard: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// What a test does once, at the end of the next TLS input turn that
+    /// may read, once the turn no longer counts as reading.
+    #[cfg(test)]
+    after_read_turn: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// `model-trace`: the run this connection's steps are recorded for
     /// (`transport-credit`), 0 for none.
     #[cfg(feature = "model-trace")]
@@ -1572,6 +1576,8 @@ impl ConnCore {
             on_interrupted_write: Mutex::new(None),
             #[cfg(test)]
             before_heard: Mutex::new(None),
+            #[cfg(test)]
+            after_read_turn: Mutex::new(None),
             #[cfg(feature = "model-trace")]
             trace_run: AtomicU64::new(0),
             #[cfg(test)]
@@ -4120,6 +4126,13 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn before_heard(&self, hook: impl FnOnce() + Send + 'static) {
         *self.core.before_heard.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Runs `hook` once on the transport's thread, at the end of its next
+    /// TLS input turn that may read, after the turn cleared `reading`.
+    #[cfg(test)]
+    pub(crate) fn after_read_turn(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.core.after_read_turn.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Scripts the next TLS `recv` calls of this transport.
