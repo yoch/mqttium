@@ -134,9 +134,11 @@ const LIFECYCLE_RESOLVE_IN_FLIGHT: usize = mqttiumd_core::owner::PROMPT_OPEN_RES
 // probe at the writer holds a permit until its answer is disposed of.
 const _: () = assert!(crate::writer::permits::Pool::Resolve.total() <= LIFECYCLE_RESOLVE_IN_FLIGHT);
 
-/// The time a connection has to be established, from its acceptance to
-/// its CONNACK: a connection still pending after it is closed, silently
-/// when no answer for its session open is known.
+/// The CONNECT timeout: a connection's CONNECT must be received within it
+/// of the acceptance, and what the broker does for a CONNECT it has taken,
+/// up to the CONNACK, has the same budget from the take
+/// (`Peer::connect_since`). A connection still pending past it is closed,
+/// silently when no answer for its session open is known.
 pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 /// Bounded fallback deadline for retiring a closing peer whose terminal
 /// `DISCONNECT` / refusal `CONNACK` frame cannot flush onto a genuinely
@@ -779,6 +781,10 @@ impl PeerCold {
 struct Peer {
     io: net::Connection,
     created_ns: u64,
+    /// The instant the coordinator took its CONNECT, never before
+    /// `created_ns`, in nanoseconds since `Runtime::started`; `u64::MAX`
+    /// until then (`Peer::connect_since`).
+    connect_taken_ns: u64,
     last_packet_ns: u64,
     ingress: u64,
     opened_by_seq: u64,
@@ -803,11 +809,12 @@ struct Peer {
     /// An entry of `Runtime::peer_deadlines` fired: the next visit runs
     /// the connection's checks.
     deadline_due: bool,
-    /// Keep Alive past its deadline, deferred to read what the peer sent
-    /// (`Runtime::peer_deadline_check`): the last packet heard the deadline
-    /// runs from, and the first deferral past it, in nanoseconds since
+    /// A deadline charged to the peer (Keep Alive, or the CONNECT deadline
+    /// before the take) past its instant, deferred to read what the peer
+    /// sent (`Runtime::peer_deadline_check`): the instant the deadline runs
+    /// from, and the first deferral past it, in nanoseconds since
     /// `Runtime::started`.
-    keep_alive_deferred: (u64, u64),
+    read_deferred: (u64, u64),
     /// The last visit that found the connection active, in nanoseconds
     /// since `Runtime::started`.
     active_ns: u64,
@@ -945,6 +952,28 @@ impl Peer {
         started + Duration::from_nanos(self.created_ns)
     }
 
+    /// Whether the coordinator has taken its CONNECT.
+    #[inline]
+    fn connect_taken(&self) -> bool {
+        self.connect_taken_ns != u64::MAX
+    }
+
+    /// The instant the CONNECT deadline runs from: the acceptance until
+    /// the coordinator takes the CONNECT, then the take. The peer meets its
+    /// part when its CONNECT is received within the deadline of the
+    /// acceptance; what the broker does for a CONNECT it has taken (the
+    /// password check, a hold for a policy reload, the session open) has
+    /// the same duration from the take.
+    #[inline]
+    fn connect_since(&self, started: Instant) -> Instant {
+        let since = if self.connect_taken() {
+            self.connect_taken_ns
+        } else {
+            self.created_ns
+        };
+        started + Duration::from_nanos(since)
+    }
+
     #[inline]
     fn last_packet_instant(&self, started: Instant) -> Instant {
         started + Duration::from_nanos(self.last_packet_ns)
@@ -959,21 +988,22 @@ impl Peer {
             .unwrap_or_else(|| self.last_packet_instant(started))
     }
 
-    /// Whether Keep Alive, past its deadline counted from `basis`, may
-    /// still wait at `now` for the transport to read what the peer sent:
-    /// for `PARTIAL_PACKET_TIMEOUT` from the first deferral past that
-    /// deadline, not from the deadline. A packet heard since moves `basis`
-    /// and starts a new grace at the next deadline it misses.
-    fn keep_alive_grace(&mut self, basis: Instant, now: Instant, started: Instant) -> bool {
+    /// Whether a deadline charged to the peer (Keep Alive, or the CONNECT
+    /// deadline before the take), past its instant counted from `basis`,
+    /// may still wait at `now` for the transport to read what the peer
+    /// sent: for `PARTIAL_PACKET_TIMEOUT` from the first deferral past that
+    /// deadline, not from the deadline. A packet heard since moves a Keep
+    /// Alive `basis` and starts a new grace at the next deadline it misses.
+    fn read_grace(&mut self, basis: Instant, now: Instant, started: Instant) -> bool {
         let ns = |at: Instant| {
             u64::try_from(at.saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX)
         };
         let (basis, now) = (ns(basis), ns(now));
-        if self.keep_alive_deferred.0 != basis {
-            self.keep_alive_deferred = (basis, now);
+        if self.read_deferred.0 != basis {
+            self.read_deferred = (basis, now);
             return true;
         }
-        Duration::from_nanos(now.saturating_sub(self.keep_alive_deferred.1))
+        Duration::from_nanos(now.saturating_sub(self.read_deferred.1))
             <= net::PARTIAL_PACKET_TIMEOUT
     }
 
@@ -4637,7 +4667,7 @@ impl Runtime<'_> {
             owe(
                 PeerDeadline::Connect,
                 fire_instant(
-                    peer.created_instant(self.started),
+                    peer.connect_since(self.started),
                     self.limits.settings.bounds.connect,
                     true,
                 ),
@@ -4901,6 +4931,7 @@ impl Runtime<'_> {
             Peer {
                 io,
                 created_ns: now_ns,
+                connect_taken_ns: u64::MAX,
                 last_packet_ns: now_ns,
                 ingress: 0,
                 opened_by_seq: 0,
@@ -4919,7 +4950,7 @@ impl Runtime<'_> {
                 shrink_listed: false,
                 armed: 0,
                 deadline_due: false,
-                keep_alive_deferred: (u64::MAX, 0),
+                read_deferred: (u64::MAX, 0),
                 active_ns: now_ns,
                 listener,
                 source,
@@ -10732,11 +10763,12 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: codec::Connect,
     ) -> Result<(), Failure> {
+        self.take_connect(generation);
         let Some(peer) = self.peers.get(&generation) else {
             return Ok(());
         };
         let (listener, source) = (peer.listener.index(), peer.source);
-        let deadline = peer.created_instant(self.started) + self.limits.settings.bounds.connect;
+        let deadline = peer.connect_since(self.started) + self.limits.settings.bounds.connect;
         match self
             .auth
             .submit(generation, listener, connect, source, deadline, &self.wake)
@@ -11192,11 +11224,24 @@ impl Runtime<'_> {
         self.access = policy;
     }
 
+    /// The coordinator takes the CONNECT of `generation`: from now on its
+    /// CONNECT deadline runs from this instant (`Peer::connect_since`). A
+    /// CONNECT served after its password check keeps its first take.
+    fn take_connect(&mut self, generation: ConnectionGeneration) {
+        let now_ns = self.elapsed_ns(crate::mono::now());
+        if let Some(peer) = self.peers.get_mut(&generation)
+            && !peer.connect_taken()
+        {
+            peer.connect_taken_ns = now_ns.max(peer.created_ns);
+        }
+    }
+
     fn connect(
         &mut self,
         generation: ConnectionGeneration,
         connect: codec::Connect,
     ) -> Result<(), Failure> {
+        self.take_connect(generation);
         if let Some(peer) = self.peers.get_mut(&generation) {
             if peer.version.is_some() {
                 return self.close(generation, "second_connect");
@@ -13419,7 +13464,7 @@ impl Runtime<'_> {
         let expired = if let Some((code, since)) = closing {
             (now.saturating_duration_since(since) > CLOSE_FLUSH_FALLBACK).then_some(code)
         } else if (p.pending || !p.connected)
-            && now.saturating_duration_since(p.created_instant(self.started))
+            && now.saturating_duration_since(p.connect_since(self.started))
                 > self.limits.settings.bounds.connect
         {
             Some("connect_deadline")
@@ -13472,17 +13517,27 @@ impl Runtime<'_> {
         // recorded yet, or a packet recorded since `heard_mark`, defer the
         // judgment to a later pass (`Connection::may_have_heard_since`).
         // The deferral lets the broker read; it lasts the grace of
-        // `Peer::keep_alive_grace` unless a packet is recorded: bytes that
-        // frame no packet (TLS records without application data) do not
-        // hold it.
+        // `Peer::read_grace` unless a packet is recorded: bytes that frame
+        // no packet (TLS records without application data) do not hold it.
+        // Until the coordinator takes the CONNECT, the CONNECT deadline is
+        // the peer's and is judged the same way; a packet the transport
+        // has recorded heard is the CONNECT, received, and defers it too,
+        // in the input lane or about to be. Once taken, the deadline is
+        // the broker's budget from the take, deferred by nothing.
         let started = self.started;
-        let expired = expired.filter(|&code| {
-            code != "keep_alive"
-                || !self.peers.get_mut(&generation).is_some_and(|p| {
-                    p.io.may_have_heard_since(heard_mark)
-                        && (p.keep_alive_grace(last_heard_or_pkt, now, started)
-                            || p.io.heard_mark() != heard_mark)
-                })
+        let expired = expired.filter(|&code| match code {
+            "keep_alive" => !self.peers.get_mut(&generation).is_some_and(|p| {
+                p.io.may_have_heard_since(heard_mark)
+                    && (p.read_grace(last_heard_or_pkt, now, started)
+                        || p.io.heard_mark() != heard_mark)
+            }),
+            "connect_deadline" => !self.peers.get_mut(&generation).is_some_and(|p| {
+                !p.connect_taken()
+                    && (heard_mark != 0 || p.io.may_have_heard_since(heard_mark))
+                    && (p.read_grace(p.created_instant(started), now, started)
+                        || p.io.heard_mark() != heard_mark)
+            }),
+            _ => true,
         });
         // A CONNECT held for a policy reload is answered busy at its
         // deadline, not closed silently.

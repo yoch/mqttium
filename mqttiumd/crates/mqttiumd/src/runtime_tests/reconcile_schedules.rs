@@ -445,11 +445,11 @@ fn reconcile_stalled_retry_idempotent() {
         let (held, mut client) = accepted_peer(runtime);
         runtime.connect(held, connect_packet(b"held")).unwrap();
         assert!(runtime.reload_holds(held));
-        let created = runtime.peers[&held].created_instant(runtime.started);
+        let taken = runtime.peers[&held].connect_since(runtime.started);
         for _ in 0..3 {
             runtime.turn_at(clock.now()).unwrap();
         }
-        clock.advance(created + CONNECT_DEADLINE - clock.now());
+        clock.advance(taken + CONNECT_DEADLINE - clock.now());
         runtime.turn_at(clock.now()).unwrap();
         assert!(runtime.reload_holds(held), "answered before its deadline");
         clock.advance(Duration::from_millis(1));
@@ -802,8 +802,8 @@ fn reconcile_hash_in_flight_across_sighup_retry_hold_busy() {
             |r| r.reload_holds(v5) && r.reload_holds(v311),
         );
         assert_eq!(runtime.auth.pool_counts().0, 7);
-        let created = runtime.peers[&v5].created_instant(runtime.started);
-        clock.advance(created + CONNECT_DEADLINE - clock.now());
+        let taken = runtime.peers[&v5].connect_since(runtime.started);
+        clock.advance(taken + CONNECT_DEADLINE - clock.now());
         runtime.turn_at(clock.now()).unwrap();
         assert!(runtime.reload_holds(v5), "answered before its deadline");
         clock.advance(Duration::from_millis(1));

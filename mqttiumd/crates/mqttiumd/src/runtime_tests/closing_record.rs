@@ -301,7 +301,7 @@ fn a_successor_behind_a_withheld_open_is_closed_at_its_connect_deadline() {
             runtime.turn_at(clock.now()).unwrap();
             thread::sleep(Duration::from_millis(1));
         }
-        let due = runtime.peers[&b].created_instant(runtime.started) + CONNECT_DEADLINE;
+        let due = runtime.peers[&b].connect_since(runtime.started) + CONNECT_DEADLINE;
         clock.advance(due - Duration::from_millis(1) - clock.now());
         runtime.turn_at(clock.now()).unwrap();
         let now = clock.now();

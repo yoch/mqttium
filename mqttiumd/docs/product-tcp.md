@@ -104,7 +104,7 @@ in its `restart_required` record.
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
 | `mqttiumd_startup_timeout` | Wait for the store to open and the broker epoch to be written before the start is refused with `startup_deadline` | 10 s | 10 to 600 s | Raising lets a large `log` replay or a slow disk finish its start-up; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_stop_timeout` | Wait for the store to stop (in `log` mode, a final checkpoint) before the stop is reported incomplete (`shutdown_incomplete`, `writer_deadline`) | 5 s | 5 to 600 s | Raising lets a large final checkpoint end cleanly; it also delays the exit of a broker whose store does not answer |
-| `mqttiumd_connect_timeout` | Time from a connection's acceptance to its CONNACK; a connection still pending then is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and a CONNECT that waits for a password check or a reload is answered Server busy at it | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner |
+| `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it up to the CONNACK; a connection still pending past either is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and a CONNECT that waits for a password check or a reload is answered Server busy at it | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
 | `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner |
 | `mqttiumd_tls_handshake_timeout` | Time a TLS handshake may take from the accept, on every TLS listener, before `tls_handshake_deadline` closes it | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a handshake place longer for a client that never finishes; lowering frees places sooner |
@@ -254,9 +254,10 @@ a lost answer cannot cause a second replacement. The durable attachment token
 and transport generation guard later closes independently of reusable ClientID.
 A takeover closes the old transport first. An old zero-retention session ends
 before Clean Start handling, so Clean Start 0 then creates a new session/SP0.
-The successor's 3 s CONNECT deadline runs from its acceptance, and the old
-connection's close may take up to its 2 s flush fallback when its output cannot
-be written: the store then has about 1 s to answer the open. If it does not,
+The successor's 3 s CONNECT deadline runs from the instant the broker takes its
+CONNECT, and the old connection's close may take up to its 2 s flush fallback
+when its output cannot be written: the store then has about 1 s to answer the
+open. If it does not,
 the successor is closed silently with cause `connect_deadline` and no CONNACK;
 the old connection is gone by then, so the client's retry waits for no flush
 (an accepted limit, [open conditions](reception/open-conditions.md)).
@@ -545,9 +546,15 @@ frames what its last read decrypted before it ends, so a packet whose last
 record that read took is recorded heard in that turn. Past the Keep Alive
 deadline that wait lasts at most the partial-packet timeout from its first
 deferral: a peer whose bytes frame no packet (TLS records with no application
-data) is then closed for Keep Alive. The
-CONNECT deadline, 3 s from acceptance, is not yet judged that way: a CONNECT
-sent during a broker stall of 3 s or more can be closed without a CONNACK. Cancellation closes both socket halves. A started frame
+data) is then closed for Keep Alive. The CONNECT deadline has two parts. The
+peer's: its CONNECT received within 3 s of the acceptance, judged the same
+way (bytes in the socket, a transport reading them, or a packet the transport
+framed and the broker has not taken yet defer it, for at most the
+partial-packet timeout from the first deferral). The broker's: once it has
+taken the CONNECT, the password check, a hold for a policy reload and the
+session open have 3 s from the take; an open still undecided then is closed
+silently. A CONNECT sent during a broker stall of 3 s or more is answered once
+the broker runs again. Cancellation closes both socket halves. A started frame
 completes or its transport closes.
 
 The bounded Outbox retains effects with the same identity until acceptance or

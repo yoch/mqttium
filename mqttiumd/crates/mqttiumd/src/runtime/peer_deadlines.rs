@@ -97,7 +97,8 @@ pub(super) enum PeerDeadline {
     /// A TLS connection in its terminal grace (`TLS_TERMINAL_GRACE` from
     /// its closing instant, not strict).
     TlsGrace,
-    /// A connection not yet established (`CONNECT_DEADLINE`, strict).
+    /// A connection not yet established (`CONNECT_DEADLINE` from its
+    /// acceptance, then from the take of its CONNECT, strict).
     Connect,
     /// A publication waiting for a window held by an unreported write
     /// (`WIRE_PROGRESS`, strict).
@@ -163,7 +164,7 @@ pub(super) fn deadline_of(
             .and_then(|d| fire_instant(d.since, WIRE_PROGRESS, true)),
         _ if closing.is_some() => None,
         PeerDeadline::Connect => (peer.pending || !peer.connected)
-            .then(|| fire_instant(peer.created_instant(started), bounds.connect, true))
+            .then(|| fire_instant(peer.connect_since(started), bounds.connect, true))
             .flatten(),
         PeerDeadline::CapacityWait => cold
             .and_then(|c| c.capacity_wait)

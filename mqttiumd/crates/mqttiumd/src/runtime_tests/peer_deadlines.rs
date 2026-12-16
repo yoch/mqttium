@@ -225,13 +225,12 @@ fn keep_alive_closes_a_connection_whose_open_is_held() {
 /// The CONNECT deadline holds until the CONNACK enters the connection's
 /// output queue, after the session open committed: a connection whose
 /// output queue is full when its open commits is closed one nanosecond
-/// after three seconds.
+/// after three seconds from the take of its CONNECT.
 #[test]
 fn a_blocked_connack_keeps_the_connect_deadline() {
     with_runtime(128, |runtime, _| {
         let clock = crate::mono::Frozen::at(Instant::now());
         let (generation, _socket) = peer(runtime);
-        let created = runtime.peers[&generation].created_instant(runtime.started);
         let peer = &runtime.peers[&generation];
         peer.io.hold_output(true);
         let mut filler = 0;
@@ -258,6 +257,7 @@ fn a_blocked_connack_keeps_the_connect_deadline() {
                 },
             )
             .unwrap();
+        let taken = runtime.peers[&generation].connect_since(runtime.started);
         let deadline = Instant::now() + PATIENCE;
         while !runtime.session_requests.is_empty() {
             assert!(Instant::now() < deadline, "the open did not commit");
@@ -271,7 +271,7 @@ fn a_blocked_connack_keeps_the_connect_deadline() {
             runtime.peers[&generation].pending,
             "the CONNACK found room in a full output queue"
         );
-        clock.advance(created + CONNECT_DEADLINE - clock.now());
+        clock.advance(taken + CONNECT_DEADLINE - clock.now());
         runtime.turn_at(clock.now()).unwrap();
         assert!(!ended(runtime, generation), "closed at three seconds");
         clock.advance(Duration::from_nanos(1));
