@@ -104,7 +104,7 @@ impl Credentials {
 thread_local! {
     /// Whether the listener of the CONNECT being decoded offers credentials
     /// (`offer_credentials`): the decoder runs on the coordinator, which
-    /// sets it before each packet. False by default: today's profile.
+    /// sets it before each CONNECT. False by default: today's profile.
     static CREDENTIALS_OFFERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
