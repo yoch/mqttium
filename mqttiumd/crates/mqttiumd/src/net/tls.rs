@@ -1060,6 +1060,12 @@ impl Task {
         };
         progressed |= !scratch.incoming_batch.is_empty();
         let limit = scratch.incoming_batch.len() + parse;
+        // Bytes this turn takes from the socket are not yet recorded heard
+        // (`Connection::may_have_heard_since`).
+        let reading = self.machine.read_owed;
+        if reading {
+            self.core.reading.store(true, Ordering::SeqCst);
+        }
         let mut heard_packet = false;
         let mut cached_fixed: Option<FrameObservation> = None;
         let mut parse_err: Option<&'static str> = None;
@@ -1139,6 +1145,9 @@ impl Task {
         }
         if heard_packet {
             record_heard(&self.core);
+        }
+        if reading {
+            self.core.reading.store(false, Ordering::Release);
         }
         super::ConnCore::park_unpaid_ack(
             &mut self.stalled,
