@@ -546,11 +546,17 @@ frames what its last read decrypted before it ends, so a packet whose last
 record that read took is recorded heard in that turn. Past the Keep Alive
 deadline that wait lasts at most the partial-packet timeout from its first
 deferral: a peer whose bytes frame no packet (TLS records with no application
-data) is then closed for Keep Alive. The CONNECT deadline has two parts. The
+data) is then closed for Keep Alive. During the wait the broker judges the
+deadline again every 20 ms and at the end of the wait, not at every pass: a
+deferred deadline costs at most about 250 judgments of its connection, and a
+peer that keeps one deferred does not keep the broker busy. A packet that
+arrives meanwhile is served at once, as any packet is; a peer whose bytes have
+all been read, a byte of a packet and silence included, is not deferred and is
+closed at its deadline. The CONNECT deadline has two parts. The
 peer's: its CONNECT received within 3 s of the acceptance, judged the same
 way (bytes in the socket, a transport reading them, or a packet the transport
 framed and the broker has not taken yet defer it, for at most the
-partial-packet timeout from the first deferral). The broker's: once it has
+partial-packet timeout from the first deferral, judged again every 20 ms). The broker's: once it has
 taken the CONNECT, the password check, a hold for a policy reload and the
 session open have 3 s from the take; an open still undecided then is closed
 silently. A CONNECT sent during a broker stall of 3 s or more is answered once
