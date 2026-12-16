@@ -109,6 +109,81 @@ fn the_wait_ends_when_a_deferred_page_is_due() {
     });
 }
 
+/// A second SIGHUP read while the first event's page is out: when that
+/// page is answered the first event ends and the second begins in the
+/// same pass, and with no further traffic the second also ends.
+#[test]
+fn a_second_sighup_taken_at_the_end_of_the_first_event_completes() {
+    with_direct_runtime(|runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        quiesce(runtime);
+        write_config_of(directory, &[ALICE], Some("topic read a\n"));
+        runtime.reload.request.raise();
+        runtime.turn_at(Instant::now()).unwrap();
+        assert_eq!(
+            runtime.reload_pages().map(|p| p.0),
+            Some(true),
+            "the first event's page is not out"
+        );
+        write_config_of(directory, &[ALICE], Some("topic read b\n"));
+        runtime.reload.request.raise();
+        assert!(
+            served_until(runtime, QUIET, |_| {
+                records(directory, "policy_reload_completed").len() == 2
+            }),
+            "the second event did not end: {:?}, completed {:?}",
+            runtime.reload_pages(),
+            records(directory, "policy_reload_completed")
+        );
+    });
+}
+
+/// A reload removes a user who holds an offline session: the event ends
+/// once that session is revoked, though the revocation commits in the
+/// drain of a pass, after the event's step of that pass ran.
+#[test]
+fn a_reload_ends_after_revoking_the_session_of_a_removed_user() {
+    with_direct_runtime(|runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        let (generation, mut client) = peer(runtime);
+        {
+            let peer = runtime.peers.get_mut(&generation).unwrap();
+            peer.version = Some(codec::Version::V5);
+            peer.auth =
+                crate::security::PeerAuth::User(SharedBytes::copy_from(b"alice", 64).unwrap());
+        }
+        runtime
+            .connect_admitted(generation, alice(b"alice-c", codec::Version::V5))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        runtime.close(generation, "test_offline").unwrap();
+        until(runtime, |r| {
+            r.owner
+                .session_owners()
+                .any(|(_, owner, bound)| !bound && owner.is_some_and(|o| o.as_slice() == b"alice"))
+        });
+        quiesce(runtime);
+        write_config_of(directory, &[BOB], None);
+        runtime.reload.request.raise();
+        assert!(
+            served_until(runtime, QUIET, |_| {
+                records(directory, "policy_reload_completed").len() == 1
+            }),
+            "the event did not end: {:?}, sessions {:?}",
+            runtime.reload_pages(),
+            runtime.owner.session_owners().count()
+        );
+        assert!(
+            runtime
+                .owner
+                .session_owners()
+                .all(|(_, owner, _)| owner.is_none_or(|o| o.as_slice() != b"alice")),
+            "a session of the removed user is left"
+        );
+    });
+}
+
 /// A QoS 1 publication of `t` with a Message Expiry Interval of 1 s.
 fn expiring(packet_id: u16) -> Vec<u8> {
     let [high, low] = packet_id.to_be_bytes();
