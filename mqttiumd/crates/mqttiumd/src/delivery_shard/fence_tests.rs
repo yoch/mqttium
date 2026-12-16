@@ -926,7 +926,7 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
             terminal_inputs: &mut worker.terminal_inputs,
             terminal_by_conn: &mut worker.terminal_by_conn,
             events: &worker.events,
-            limits: worker.limits,
+            limits: &worker.limits,
             close_notices: &mut close_notices,
             error: None,
         };
@@ -1052,7 +1052,7 @@ fn a_stale_pubrel_fails_before_the_shards_full_binding_table() {
         terminal_inputs: &mut worker.terminal_inputs,
         terminal_by_conn: &mut worker.terminal_by_conn,
         events: &worker.events,
-        limits: worker.limits,
+        limits: &worker.limits,
         close_notices: &mut close_notices,
         error: None,
     };

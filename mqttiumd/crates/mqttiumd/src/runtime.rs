@@ -7674,7 +7674,7 @@ impl Runtime<'_> {
                     let (outcome, wake_control) = {
                         let mut sink = Sink {
                             writer: &mut self.writer,
-                            limits: self.limits,
+                            limits: &self.limits,
                             peers: &mut self.peers,
                             sessions: &self.sessions,
                             events: self.events.counted(&self.local_tallies),
@@ -9633,7 +9633,7 @@ impl Runtime<'_> {
         let aside = self.aside_ordinary();
         let mut sink = Sink {
             writer: &mut self.writer,
-            limits: self.limits,
+            limits: &self.limits,
             peers: &mut self.peers,
             sessions: &self.sessions,
             events: self.events.counted(&self.local_tallies),
@@ -14250,7 +14250,8 @@ struct Sink<'a, 'b> {
     shards_active: bool,
     shard_attach_ready: &'a mut Vec<ConnectionKey>,
     shard_suback_ready: &'a mut Vec<SessionId>,
-    limits: Limits,
+    /// Read, never copied: the sink is built at every step.
+    limits: &'a Limits,
     close: &'a mut Vec<(ConnectionGeneration, &'static str)>,
     output_ended: &'a mut Vec<ConnectionGeneration>,
     mark_pending_peers: &'a mut Vec<ConnectionGeneration>,
