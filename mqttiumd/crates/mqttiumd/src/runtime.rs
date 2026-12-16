@@ -11790,7 +11790,10 @@ impl Runtime<'_> {
         }
         // A CONNECT's credentials are read only on a listener that offers
         // them; elsewhere the decoder refuses them as outside the profile.
-        codec::offer_credentials(self.credentials_offered(generation));
+        // Only the decoding of a CONNECT reads the flag.
+        if first >> 4 == 1 {
+            codec::offer_credentials(self.credentials_offered(generation));
+        }
         let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),
             first,
