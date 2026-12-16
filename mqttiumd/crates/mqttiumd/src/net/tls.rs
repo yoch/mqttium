@@ -3062,6 +3062,43 @@ mod tests {
         assert_eq!(task.machine.control_pending, None);
     }
 
+    /// A close while an encrypted frame waits overdue with part of its
+    /// ciphertext gone: the transport attempts no further write, the frame
+    /// fails with the close's reason, which stays the transport's, and no
+    /// alert follows the incomplete ciphertext.
+    #[test]
+    fn a_close_makes_no_attempt_at_an_overdue_encrypted_write() {
+        let pki = pki();
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        let start = Instant::now();
+        connection.script_writes(&[
+            super::ScriptedWrite::AtMost(5),
+            super::ScriptedWrite::WouldBlock,
+        ]);
+        connection.set_write_clock(&[start]);
+        connection.try_send_outgoing(timed(1)).unwrap();
+        task.turn(&mut scratch).unwrap();
+        assert_eq!(
+            task.machine.output.as_ref().map(|encoded| encoded.offset),
+            Some(5)
+        );
+        connection.set_write_clock(&[start + WRITE_TIMEOUT + NS]);
+        connection.close();
+        let before = connection.socket_writes();
+        let code = task.turn(&mut scratch).unwrap_err();
+        assert_eq!(
+            (code, connection.socket_writes() - before),
+            ("cancelled", 0)
+        );
+        Box::new(task).finish(code);
+        assert_eq!(
+            receipt_names(&connection),
+            ["Started 1", "Failed 1 cancelled"]
+        );
+        assert_eq!(connection.terminal_reason(), Some("cancelled"));
+        assert_eq!(raw_to_end(&mut client).len(), 5);
+    }
+
     /// A TLS transport of `pool` on `server` with the test hooks `hooks`,
     /// its events written to `events`.
     #[cfg(feature = "test-hooks")]

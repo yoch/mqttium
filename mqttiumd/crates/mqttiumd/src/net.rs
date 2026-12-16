@@ -9051,6 +9051,72 @@ mod tests {
         );
     }
 
+    /// Close and credit stay independent of a late completion. The receipt
+    /// of a write that left whole past its deadline, refused by a full
+    /// lane, keeps the refused receipts' own budget, counted from the
+    /// refusal and not extended by the write; it ends the task when that
+    /// budget runs out, the frame reported complete once. A close makes
+    /// the task attempt no overdue write: its frames fail with the close's
+    /// reason, which stays the task's.
+    #[test]
+    fn a_late_completion_extends_neither_the_receipt_budget_nor_a_close() {
+        let (connection, _peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        fill_written_lane(&connection);
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        task.active = Some(Box::new(active_write(late_frames(false), 1, deadline)));
+        task.watermark.took(1);
+        connection.set_write_clock(&[deadline + NS]);
+        let turn = task.turn(&mut ReactorScratch::new()).unwrap();
+        assert!(task.active.is_none(), "the write did not complete");
+        let stalled = task.stalled.as_ref().expect("the receipt was refused");
+        assert_eq!(stalled.reports.len(), 1);
+        let since = stalled.stalled_since.expect("the refusal's instant");
+        assert_eq!(turn.deadline, Some(since + RESULT_WAIT));
+        // The core collects nothing for the whole wait.
+        task.stalled.as_mut().unwrap().stalled_since = Some(
+            Instant::now()
+                .checked_sub(RESULT_WAIT)
+                .expect("a monotonic clock older than the wait"),
+        );
+        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
+        assert_eq!(code, "write_result_queue_full");
+        Box::new(task).finish(code);
+        let mut written = Vec::new();
+        connection.drain_written(&mut written, WRITTEN_SLOTS + 2);
+        assert!(
+            matches!(&written[WRITTEN_SLOTS..], [
+                Written::Complete { correlation: first, bytes: 4 },
+            ] if *first == correlation(1)),
+            "{:?}",
+            &written[WRITTEN_SLOTS..]
+        );
+        // A close while an overdue write waits for room.
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        task.active = Some(Box::new(active_write(late_frames(true), 1, deadline)));
+        task.watermark.took(2);
+        connection.set_write_clock(&[deadline + NS]);
+        connection.close();
+        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
+        assert_eq!((code, connection.socket_writes()), ("cancelled", 0));
+        Box::new(task).finish(code);
+        let mut written = Vec::new();
+        connection.drain_written(&mut written, 8);
+        assert!(
+            matches!(written.as_slice(), [
+                Written::Failed { correlation: first, code: "cancelled" },
+                Written::Failed { correlation: second, code: "cancelled" },
+            ] if *first == correlation(1) && *second == correlation(2)),
+            "{written:?}"
+        );
+        assert_eq!(connection.terminal_reason(), Some("cancelled"));
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert!(received.is_empty(), "{received:?} left after the close");
+    }
+
     /// Q1's frames and the correlation each was submitted with.
     #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
     fn q1_submitted() -> [(&'static str, Option<(EffectId, ConnectionKey)>); 3] {
