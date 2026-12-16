@@ -5666,8 +5666,8 @@ impl Active {
     /// write whose every byte left: they were written, whatever happens to
     /// the rest (SO3). For a coalesced batch the frames left are the
     /// unwritten ones; a single frame is retired when its last byte left
-    /// (the deadline `write_attempt` checks after the write). Returns
-    /// whether a frame of the write is left unwritten.
+    /// (and the report of its first byte found no room). Returns whether a
+    /// frame of the write is left unwritten.
     fn retire_written(&mut self, reports: &mut Vec<Report>) -> bool {
         if self.batch.is_empty() {
             let total = self.frame.total_len();
@@ -5711,16 +5711,20 @@ impl Active {
     }
 }
 
-/// One attempt to write the rest of a frame. Expiry is checked immediately
-/// before each attempt made while no byte has left: an unsuccessful attempt
-/// may consume the rest of the lifetime. `started` runs once, on the first
-/// accepted byte.
+/// One attempt to write the rest of a frame. Cancellation, and expiry while
+/// no byte has left, are checked immediately before each attempt: an
+/// unsuccessful attempt may consume the rest of the lifetime. The write
+/// budget is judged only immediately after an attempt that leaves bytes
+/// outstanding, never before an attempt and never once every byte left: an
+/// overdue write gets at most this one attempt, and a write the transport
+/// takes whole is complete whatever the clock reads. `started` runs once,
+/// on the first accepted byte.
 fn write_attempt(
     active: &mut Active,
     cancelled: &AtomicBool,
     clock: &dyn SessionClock,
     now: &impl Fn() -> Instant,
-    write: &mut impl FnMut(&[u8], &[u8], Duration) -> io::Result<usize>,
+    write: &mut impl FnMut(&[u8], &[u8]) -> io::Result<usize>,
     started: &mut impl FnMut() -> bool,
 ) -> Result<Attempt, WriteFailure> {
     let total = active.frame.total_len();
@@ -5737,10 +5741,6 @@ fn write_attempt(
             && let Some(expiry) = active.frame.expiry.as_deref().copied()
         {
             prepare_expiry(&mut active.frame.bytes, expiry, clock)?;
-        }
-        let remaining = active.deadline.saturating_duration_since(now());
-        if remaining.is_zero() {
-            return Err(WriteFailure::Failed("write_timeout"));
         }
         let hdr_len = active.frame.bytes.len();
         let (first_part, second_part): (&[u8], &[u8]) = if active.offset < hdr_len {
@@ -5760,7 +5760,7 @@ fn write_attempt(
                 .map_or(&[][..], SharedBytes::as_slice);
             (&pay[active.offset - hdr_len..], &[])
         };
-        match write(first_part, second_part, remaining) {
+        let attempt = match write(first_part, second_part) {
             Ok(0) => return Err(WriteFailure::Failed("write_zero")),
             Ok(count) => {
                 if count > total - active.offset {
@@ -5771,19 +5771,19 @@ fn write_attempt(
                 if first && !started() {
                     return Err(WriteFailure::Failed("write_result_queue_full"));
                 }
+                if active.offset == total {
+                    return Ok(Attempt::Done);
+                }
+                Attempt::Advanced
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                return Ok(Attempt::Interrupted);
-            }
-            Err(error) if retryable(&error) => return Ok(Attempt::Blocked),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Attempt::Interrupted,
+            Err(error) if retryable(&error) => Attempt::Blocked,
             Err(_) => return Err(WriteFailure::Failed("write_io")),
+        };
+        if now() >= active.deadline {
+            return Err(WriteFailure::Failed("write_timeout"));
         }
-        if active.offset < total {
-            return Ok(Attempt::Advanced);
-        }
-    }
-    if now() >= active.deadline {
-        return Err(WriteFailure::Failed("write_timeout"));
+        return Ok(attempt);
     }
     Ok(Attempt::Done)
 }
@@ -5806,9 +5806,14 @@ fn write_attempts(
         expiry: expiry.map(Box::new),
         report: WriteReport::CompleteAndWireProgress,
     });
+    let deadline = active.deadline;
     let result = loop {
-        let mut bounded =
-            |part: &[u8], _tail: &[u8], remaining: Duration| write(part, remaining.min(POLL));
+        let mut bounded = |part: &[u8], _tail: &[u8]| {
+            write(
+                part,
+                deadline.saturating_duration_since(Instant::now()).min(POLL),
+            )
+        };
         match write_attempt(
             &mut active,
             cancelled,
@@ -6244,7 +6249,7 @@ impl Task {
                     &self.core.cancelled,
                     self.clock.as_ref(),
                     &|| sender.write_now(),
-                    &mut |head, tail, _remaining| {
+                    &mut |head, tail| {
                         let written = sender.send_bytes(head, tail);
                         if let Ok(count) = &written {
                             reactor::note_bytes(*count);
@@ -6276,10 +6281,11 @@ impl Task {
                         continue;
                     }
                     Ok(Attempt::Blocked) => break,
-                    // Runnable at once: the next attempt of this turn checks
-                    // expiry and deadline first. The turn's burst bounds the
-                    // attempts, and its progress has the reactor run the
-                    // task again behind the other ready ones.
+                    // Runnable at once, within the budget (judged after this
+                    // attempt): the next attempt of this turn checks expiry
+                    // first. The turn's burst bounds the attempts, and its
+                    // progress has the reactor run the task again behind the
+                    // other ready ones.
                     Ok(Attempt::Interrupted) => {
                         progressed = true;
                         continue;
@@ -6598,7 +6604,7 @@ impl Driven for Task {
         // The whole frames of the write in progress are reported written,
         // before the failures of the rest, each to its owner: those of a
         // batch the socket took in part, or a single frame whose last byte
-        // left before the deadline ended the task.
+        // left before the task ended.
         let mut written = Vec::new();
         let active = match task.active.take() {
             Some(mut act) => {
@@ -8738,7 +8744,7 @@ mod tests {
                 let mut active = active_write(late_frames(coalesced), 1, deadline);
                 let clock = Cell::new(before);
                 let writes = Cell::new(0);
-                let mut write = |head: &[u8], tail: &[u8], _: Duration| {
+                let mut write = |head: &[u8], tail: &[u8]| {
                     writes.set(writes.get() + 1);
                     clock.set(after);
                     Ok(head.len() + tail.len())
@@ -8876,7 +8882,7 @@ mod tests {
                 let mut active = active_write(late_frames(false), 0, deadline);
                 let clock = Cell::new(deadline - NS - NS);
                 let (writes, starts) = (Cell::new(0), Cell::new(0));
-                let mut write = |_: &[u8], _: &[u8], _: Duration| {
+                let mut write = |_: &[u8], _: &[u8]| {
                     writes.set(writes.get() + 1);
                     clock.set(after);
                     if kind == io::ErrorKind::Other {
@@ -8919,7 +8925,7 @@ mod tests {
             (deadline - NS, Ok(Attempt::Advanced)),
             (deadline, Err(WriteFailure::Failed("write_timeout"))),
         ] {
-            let mut write = |_: &[u8], _: &[u8], _: Duration| {
+            let mut write = |_: &[u8], _: &[u8]| {
                 clock.set(after);
                 Ok(1)
             };
@@ -8955,7 +8961,7 @@ mod tests {
             0,
             deadline,
         );
-        let mut write = |_: &[u8], _: &[u8], _: Duration| -> io::Result<usize> {
+        let mut write = |_: &[u8], _: &[u8]| -> io::Result<usize> {
             panic!("an expired frame reached the socket")
         };
         assert_eq!(
@@ -8972,7 +8978,7 @@ mod tests {
         let mut active = active_write(late_frames(true), 1, deadline);
         let cancelled = control();
         cancelled.store(true, Ordering::Release);
-        let mut write = |_: &[u8], _: &[u8], _: Duration| -> io::Result<usize> {
+        let mut write = |_: &[u8], _: &[u8]| -> io::Result<usize> {
             panic!("a cancelled write reached the socket")
         };
         assert_eq!(
