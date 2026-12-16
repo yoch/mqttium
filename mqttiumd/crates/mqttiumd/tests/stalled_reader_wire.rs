@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -45,9 +45,10 @@ impl Broker {
             "--events",
             dir.join("events.jsonl").to_str().unwrap(),
         ]);
+        let stderr = std::fs::File::create(dir.join("stderr.log")).expect("stderr file");
         let mut child = command
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()
             .expect("spawn mqttiumd");
         let mut line = String::new();
@@ -74,12 +75,37 @@ impl Broker {
         assert!(status.success(), "kill {name}");
     }
 
-    /// Runs `during` with the broker stopped for `STALL`.
-    fn stalled(&self, during: impl FnOnce()) {
+    /// Runs `during` with the broker stopped for `STALL`. Returns when the
+    /// stop was sent and when the continue was sent.
+    fn stalled(&self, during: impl FnOnce()) -> (Instant, Instant) {
         self.signal("-STOP");
+        let stopped = Instant::now();
         during();
         thread::sleep(STALL);
         self.signal("-CONT");
+        (stopped, Instant::now())
+    }
+
+    /// What tells the causes of a failure apart: whether the process has
+    /// ended (its exit status), the close codes journalled, read only once
+    /// the process is known alive and after a grace for a record written
+    /// just after its socket was shut, and the broker's standard error.
+    /// The directory is kept for inspection.
+    fn diagnosis(&mut self) -> String {
+        let status = self.child.try_wait();
+        let mut closes = self.closed();
+        if matches!(status, Ok(None)) {
+            let grace = Instant::now() + Duration::from_secs(1);
+            while closes.is_empty() && Instant::now() < grace {
+                thread::sleep(Duration::from_millis(10));
+                closes = self.closed();
+            }
+        }
+        let stderr = std::fs::read_to_string(self.dir.join("stderr.log")).unwrap_or_default();
+        format!(
+            "exit status {status:?} (None: running), closes {closes:?}, journal kept in {}, standard error:\n{stderr}",
+            self.dir.display()
+        )
     }
 
     /// The close codes recorded so far, in order.
@@ -99,7 +125,9 @@ impl Drop for Broker {
         let _ = self.signal_quietly();
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -220,17 +248,24 @@ fn a_split_publish_completed_during_a_broker_stall_is_acknowledged() {
 #[test]
 fn a_pingreq_sent_during_a_broker_stall_is_answered() {
     for mode in MODES {
-        let broker = Broker::start(mode);
+        let mut broker = Broker::start(mode);
         let mut stream = client(&broker);
         stream.write_all(&connect(b"late-ping", 1)).unwrap();
         let (first, body) = read_packet(&mut stream).unwrap();
+        let connack = Instant::now();
         assert!(first == 0x20 && body[1] == 0, "{mode:?}: CONNACK");
-        broker.stalled(|| stream.write_all(&[0xc0, 0]).unwrap());
+        let (stopped, continued) = broker.stalled(|| stream.write_all(&[0xc0, 0]).unwrap());
         let answer = read_packet(&mut stream);
-        assert!(
-            matches!(&answer, Ok((0xd0, _))),
-            "{mode:?}: {answer:?}, closes {:?}",
-            broker.closed()
-        );
+        let answered = Instant::now();
+        if !matches!(&answer, Ok((0xd0, _))) {
+            panic!(
+                "{mode:?}: {answer:?}; stopped {:?} after the CONNACK (Keep Alive bound 1.5 s), \
+                 stalled {:?}, answer read {:?} after the continue; {}",
+                stopped - connack,
+                continued - stopped,
+                answered - continued,
+                broker.diagnosis()
+            );
+        }
     }
 }
