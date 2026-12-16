@@ -84,7 +84,8 @@ One listener per `listener` line, plus the default listener of `port` or
 without client certificate; the privilege drop before anything is opened;
 an empty ClientID assigned `auto_id_prefix` and 128 random bits. Tests:
 `listeners_wire`, `pinned_listener_alone`, the unit tests of `privileges.rs`
-(an injected interface: the drop itself is not run as root).
+(an injected interface), and the drop run as root on the `dist` binary
+(see the known limits of the migration guide).
 
 ### E
 
@@ -147,5 +148,6 @@ pass on this broker, and the 46 that apply pass on Mosquitto 2.1.4 (the six
   `log_dest syslog` (the sink's unit tests), the start-up warnings of a
   world-readable password, access or store file (`config.rs`,
   `store_file_modes`).
-- Not run: the privilege drop as root; only its injected interface is
-  tested.
+- Run outside the test suites: the privilege drop as root on the `dist`
+  binary (the observations are under "Known limits" in the migration
+  guide); the suites test its injected interface.
