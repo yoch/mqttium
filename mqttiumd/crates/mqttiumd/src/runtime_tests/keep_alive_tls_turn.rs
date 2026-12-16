@@ -1,0 +1,129 @@
+//! Keep Alive and the TLS input turn. A turn reads ciphertext and frames
+//! the plaintext it decrypts; Keep Alive, judged between two turns, finds
+//! the socket empty and no turn reading. Whatever the turn read must then
+//! be recorded heard: a turn that leaves its loop after a read and before
+//! the parser has framed what it decrypted leaves a healthy client's packet
+//! unrecorded with nothing left to read, and the client is closed as
+//! silent.
+use super::*;
+
+/// A TLS peer connected with Keep Alive 1, its CONNACK read and its
+/// transport at rest.
+fn quiet_tls_peer(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    client_id: &[u8],
+) -> (
+    ConnectionGeneration,
+    rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+) {
+    let (generation, mut client) = tls_test_peer(runtime, directory);
+    runtime
+        .connect(
+            generation,
+            codec::Connect {
+                keep_alive: 1,
+                ..connect_packet(client_id)
+            },
+        )
+        .unwrap();
+    until(runtime, |r| {
+        r.session_requests.is_empty() && r.frames.is_empty()
+    });
+    assert_eq!(read_frame(&mut client).0, 0x20, "CONNACK");
+    until(runtime, |r| !r.peers[&generation].io.has_pending_written());
+    thread::sleep(Duration::from_millis(50));
+    pump(runtime);
+    assert!(
+        runtime.peers[&generation].io.last_heard().is_none(),
+        "the transport heard a packet before the test's records"
+    );
+    (generation, client)
+}
+
+/// Seals one record per `chunk` on `client` without sending it: the
+/// ciphertext, and the length of each record.
+fn records(
+    client: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    chunks: impl IntoIterator<Item = Vec<u8>>,
+) -> (Vec<u8>, Vec<usize>) {
+    let (mut wire, mut lengths) = (Vec::new(), Vec::new());
+    for chunk in chunks {
+        client.conn.writer().write_all(&chunk).unwrap();
+        let mut record = Vec::new();
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut record).unwrap();
+        }
+        lengths.push(record.len());
+        wire.extend_from_slice(&record);
+    }
+    (wire, lengths)
+}
+
+/// Stops the transport at the end of its next TLS input turn that may
+/// read: the first receiver says it got there, the sender lets it go on.
+fn stop_after_read_turn(
+    runtime: &Runtime<'_>,
+    generation: ConnectionGeneration,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (reached, at_end) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    runtime.peers[&generation].io.after_read_turn(move || {
+        let _ = reached.send(());
+        let _ = released.recv_timeout(PATIENCE);
+    });
+    (at_end, release)
+}
+
+fn closed(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
+    !runtime.peers.contains_key(&generation)
+        || runtime.closing_generations.contains_key(&generation)
+        || runtime.peers[&generation].closing().is_some()
+}
+
+/// A PUBLISH that spans one burst of records, each read by its own `recv`:
+/// the last read of the turn takes its last record and empties the socket.
+/// The turn frames the PUBLISH before it ends, so Keep Alive, judged past
+/// its deadline once the turn has ended, finds the packet heard.
+#[test]
+fn a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = quiet_tls_peer(runtime, directory, b"tls-last-read");
+        // 1024 bytes of QoS 0 PUBLISH, in `BURST` records of 16 bytes.
+        let mut publish = vec![0x30, 0xfd, 0x07, 0, 1, b't'];
+        publish.resize(1024, b'p');
+        let (wire, lengths) = records(
+            &mut client,
+            publish.chunks(publish.len() / net::BURST).map(<[u8]>::to_vec),
+        );
+        assert_eq!(lengths.len(), net::BURST);
+        let reads: Vec<_> = lengths
+            .iter()
+            .map(|&length| net::ScriptedRead::AtMost(length))
+            .collect();
+        runtime.peers[&generation].io.script_reads(&reads);
+        let before = runtime.peers[&generation].io.socket_reads();
+        let (at_end, release) = stop_after_read_turn(runtime, generation);
+        // One and a half Keep Alive pass since the CONNECT was taken, then
+        // the PUBLISH arrives.
+        thread::sleep(Duration::from_millis(keep_alive_ms(1) + 100));
+        client.sock.write_all(&wire).unwrap();
+        at_end
+            .recv_timeout(PATIENCE)
+            .expect("the transport ended a turn that read the records");
+        let reads = runtime.peers[&generation].io.socket_reads() - before;
+        runtime
+            .peer_deadline_check(generation, crate::mono::now(), false, false)
+            .unwrap();
+        let closed = closed(runtime, generation);
+        release.send(()).unwrap();
+        assert_eq!(reads, net::BURST, "one read per record, in one turn");
+        assert!(
+            !closed,
+            "Keep Alive closed a peer whose PUBLISH its TLS turn had read"
+        );
+    });
+}

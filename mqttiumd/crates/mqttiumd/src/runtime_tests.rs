@@ -12142,3 +12142,6 @@ fn acceptor_lane_count_follows_sends_takes_and_the_end() {
 
 #[path = "runtime_tests/keep_alive_read_record.rs"]
 mod keep_alive_read_record;
+
+#[path = "runtime_tests/keep_alive_tls_turn.rs"]
+mod keep_alive_tls_turn;
