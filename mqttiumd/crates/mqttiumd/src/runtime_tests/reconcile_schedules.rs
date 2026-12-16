@@ -7,7 +7,7 @@ use super::*;
 
 /// Anonymous clients may publish on `t` and read only `nothing/#`: a
 /// subscriber of `t` that could read it under `AllowAll` can no longer.
-fn narrowing_rules() -> Arc<crate::auth::acl::AclPolicy> {
+pub(super) fn narrowing_rules() -> Arc<crate::auth::acl::AclPolicy> {
     Arc::new(crate::auth::acl::AclPolicy::new(
         crate::auth::acl::AclRules::parse(b"topic write t\ntopic read nothing/#\n").unwrap(),
     ))
@@ -15,7 +15,10 @@ fn narrowing_rules() -> Arc<crate::auth::acl::AclPolicy> {
 
 /// One step of the run and one of the event, until `condition`.
 #[track_caller]
-fn until_reconciled(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>) -> bool) {
+pub(super) fn until_reconciled(
+    runtime: &mut Runtime<'_>,
+    condition: impl Fn(&Runtime<'_>) -> bool,
+) {
     let deadline = Instant::now() + PATIENCE;
     while !condition(runtime) && Instant::now() < deadline {
         pump(runtime);
@@ -25,7 +28,7 @@ fn until_reconciled(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>) 
     assert!(condition(runtime), "the event did not progress");
 }
 
-fn obligations(directory: &Path) -> usize {
+pub(super) fn obligations(directory: &Path) -> usize {
     mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
         .unwrap()
         .obligations
@@ -244,7 +247,7 @@ fn rules(text: &[u8]) -> Arc<crate::auth::acl::AclPolicy> {
 }
 
 /// The journal's records of `kind`.
-fn records(directory: &Path, kind: &str) -> Vec<String> {
+pub(super) fn records(directory: &Path, kind: &str) -> Vec<String> {
     let pattern = format!("\"kind\":\"{kind}\"");
     std::fs::read_to_string(directory.join("events.jsonl"))
         .unwrap_or_default()
@@ -333,7 +336,7 @@ fn reconcile_retained_in_flight_ordering() {
 /// An offline anonymous subscriber of `t` (QoS 1) with `copies` QoS 1
 /// publications queued for it by an anonymous publisher, still connected.
 /// Returns the subscriber's session and the publisher.
-fn queued_for_offline(
+pub(super) fn queued_for_offline(
     runtime: &mut Runtime<'_>,
     copies: u16,
 ) -> (
@@ -659,7 +662,7 @@ fn reconcile_crash_mid_event_startup_total() {
 
 /// A password-file line as `mosquitto_passwd` 2.1.4 writes it (`$7$`,
 /// 20,000 iterations): the made-up user `alice`, password `alice-pw`.
-const ALICE: &str = "alice:$7$20000$Oifmzs3wOfsje4ifDGqqMqvKt08nzIlJGNuhfrNdgMHMynERxI3VTW7iWQnQBDbuVdRAa+2iugKTZQAs/WXXSg==$tnf2AkZpiMRTtHxKEOgcC1Yh55bElsczUbivDMSCvER3GhBTgKGlQU4IPB7ckAgTwZuBXtAkPveBZdIfiLriqA==";
+pub(super) const ALICE: &str = "alice:$7$20000$Oifmzs3wOfsje4ifDGqqMqvKt08nzIlJGNuhfrNdgMHMynERxI3VTW7iWQnQBDbuVdRAa+2iugKTZQAs/WXXSg==$tnf2AkZpiMRTtHxKEOgcC1Yh55bElsczUbivDMSCvER3GhBTgKGlQU4IPB7ckAgTwZuBXtAkPveBZdIfiLriqA==";
 
 /// The configuration file of a run that reloads: one listener, anonymous
 /// access off, `alice` in the password file, and `acl` (access rules) as
@@ -669,7 +672,7 @@ fn write_config(directory: &Path, acl: Option<&str>) -> PathBuf {
 }
 
 /// `write_config` with the password-file `lines`.
-fn write_config_of(directory: &Path, lines: &[&str], acl: Option<&str>) -> PathBuf {
+pub(super) fn write_config_of(directory: &Path, lines: &[&str], acl: Option<&str>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let passwd = directory.join("passwd");
     std::fs::write(&passwd, lines.join("\n") + "\n").unwrap();
@@ -691,7 +694,7 @@ fn write_config_of(directory: &Path, lines: &[&str], acl: Option<&str>) -> PathB
 
 /// Gives the run the configuration of `conf` as the one in force, and the
 /// file a SIGHUP reads again.
-fn configure(runtime: &mut Runtime<'_>, conf: &Path) {
+pub(super) fn configure(runtime: &mut Runtime<'_>, conf: &Path) {
     let (report, parsed) = crate::config::check_file(conf).unwrap();
     let parsed = parsed.unwrap_or_else(|| panic!("{:?}", report.errors));
     runtime.auth = crate::auth::gate::AuthState::new(parsed.auth.clone(), CONNECT_DEADLINE);
@@ -702,7 +705,7 @@ fn configure(runtime: &mut Runtime<'_>, conf: &Path) {
 }
 
 /// `alice`'s CONNECT of `client`, with her password, at `version`.
-fn alice(client: &[u8], version: codec::Version) -> codec::Connect {
+pub(super) fn alice(client: &[u8], version: codec::Version) -> codec::Connect {
     codec::Connect {
         version,
         credentials: codec::Credentials {
@@ -716,7 +719,7 @@ fn alice(client: &[u8], version: codec::Version) -> codec::Connect {
 
 /// Full turns of the run at `now()` until `condition`.
 #[track_caller]
-fn turns_until(
+pub(super) fn turns_until(
     runtime: &mut Runtime<'_>,
     now: impl Fn() -> Instant,
     condition: impl Fn(&Runtime<'_>) -> bool,
@@ -918,10 +921,10 @@ fn reconcile_will_page_in_flight_at_sighup() {
 
 /// A password-file line as `mosquitto_passwd` 2.1.4 writes it: the
 /// made-up user `bob`, password `b0b:pw$x`.
-const BOB: &str = "bob:$7$20000$unXuLqYg36Y6YA+bMxYmhIqbosLQzzeCc4fzlRJ8Exy3SwdGBjyliyIq2BoVgPoziA4UuFMJxLsJkhs5bHVuqQ==$ErlbzefzE95aIEAafAmp97BN9/q8r/rd8op3jeJQFndi9NiltJKe+1V9jxlyP9JQxrOiWzG4XQhgCmDBIvlDYg==";
+pub(super) const BOB: &str = "bob:$7$20000$unXuLqYg36Y6YA+bMxYmhIqbosLQzzeCc4fzlRJ8Exy3SwdGBjyliyIq2BoVgPoziA4UuFMJxLsJkhs5bHVuqQ==$ErlbzefzE95aIEAafAmp97BN9/q8r/rd8op3jeJQFndi9NiltJKe+1V9jxlyP9JQxrOiWzG4XQhgCmDBIvlDYg==";
 
 /// The journal's records of `kind`, read as JSON.
-fn journal_of(directory: &Path, kind: &str) -> Vec<serde_json::Value> {
+pub(super) fn journal_of(directory: &Path, kind: &str) -> Vec<serde_json::Value> {
     records(directory, kind)
         .iter()
         .map(|line| serde_json::from_str(line).unwrap())
