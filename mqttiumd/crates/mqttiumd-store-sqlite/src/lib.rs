@@ -4475,9 +4475,13 @@ impl DurableStore for SqliteStore {
                 Ok(page)
             }
             Txn::ReadFailed(error) => Err(error),
+            // The page may be durable: the purge keeps no receipt to
+            // answer its removals again, and the same page sent again
+            // finds nothing. The run stops (the next start counts what is
+            // queued); a deferral is only for a page not written.
             Txn::NotWritten(UnknownCause::Commit) => {
                 self.caches.get_mut().clear_after_uncertain_commit();
-                Err(ReadError::Unavailable)
+                Err(ReadError::Io)
             }
             Txn::NotWritten(_) => Err(ReadError::Unavailable),
         }
