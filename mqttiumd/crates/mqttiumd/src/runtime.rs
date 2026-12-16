@@ -10006,6 +10006,13 @@ impl Runtime<'_> {
                 if self.message_expiry_request != Some((now, after)) {
                     return self.ignore_message_expiry_result(now, after, "stale_unknown");
                 }
+                // The page may have committed: sent again, it finds
+                // nothing, and under a queue bound the copies it removed
+                // would stay counted. The run stops; the next start's
+                // recovery counts what is queued.
+                if self.owner.queue_bounded() {
+                    return Err(Failure::plain("message_expiry_result_unknown"));
+                }
                 self.message_expiry_retry = true;
                 self.message_scan_left = true;
                 self.scalars_moved();
