@@ -10089,6 +10089,65 @@ fn overlapping_takeovers_preserve_incumbent_disconnect_0x8e() {
     });
 }
 
+/// A take-over decides the incumbent's close in the step of the CONNECT
+/// that takes it over (`start_takeover`): its DISCONNECT 0x8E is queued and
+/// the incumbent is closing from then on. While that notice is still
+/// unwritten, every later path that closes an incumbent "still open and not
+/// closing" (the pump of pending CONNECTs, a blocked open's
+/// `ensure_takeover_closing`, the owner's `takeover_close`) leaves it
+/// alone and the pending CONNECT is not due: the incumbent reads exactly
+/// one DISCONNECT 0x8E, then the end of stream.
+#[test]
+fn a_closing_incumbent_is_taken_over_once_by_every_later_path() {
+    with_runtime(128, |runtime, _| {
+        let (incumbent, mut inc_client) = connected(runtime, b"single-takeover");
+        until(runtime, |r| !r.peers[&incumbent].io.has_pending_written());
+        runtime.peers[&incumbent].io.hold_output(true);
+
+        let (successor, _successor_client) = peer(runtime);
+        runtime
+            .connect(successor, connect_packet(b"single-takeover"))
+            .unwrap();
+        assert_eq!(
+            runtime.peers[&incumbent].closing().map(|(code, _)| code),
+            Some("session_taken_over"),
+            "the CONNECT's step decides the incumbent's close"
+        );
+        let now = runtime.clock_now();
+        assert!(
+            runtime
+                .will_connect_due(successor, &runtime.will_connects[&successor], now)
+                .is_none(),
+            "a pending CONNECT is not due while its incumbent is closing"
+        );
+        for _ in 0..3 {
+            runtime.pump_will_connects().unwrap();
+            runtime.ensure_takeover_closing(incumbent).unwrap();
+            runtime.takeover_close(incumbent).unwrap();
+        }
+        assert!(
+            runtime.peers[&incumbent].retire_code().is_none(),
+            "no later path closes the incumbent before its notice is written"
+        );
+
+        runtime.peers[&incumbent].io.hold_output(false);
+        assert_eq!(
+            served_frame(runtime, &mut inc_client),
+            (0xe0, vec![0x8e, 0]),
+            "the incumbent's one DISCONNECT 0x8E"
+        );
+        until(runtime, |r| !r.peers.contains_key(&incumbent));
+        inc_client.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut extra = [0u8; 1];
+        // An orderly end only: the incumbent's client sent nothing, so
+        // nothing unread can turn the close into a reset.
+        match inc_client.read(&mut extra) {
+            Ok(0) => {}
+            other => panic!("one DISCONNECT 0x8E, then the end of stream, got {other:?}"),
+        }
+    });
+}
+
 /// On TLS, when a terminal close completion arrives while an earlier frame
 /// fact of the same connection is still queued in `terminal_inputs`, the
 /// connection pass does not remove it, and the flush the watermark marks

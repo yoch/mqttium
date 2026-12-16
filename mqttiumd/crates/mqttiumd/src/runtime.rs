@@ -10483,6 +10483,10 @@ impl Runtime<'_> {
     }
 
     fn start_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
+        #[cfg(feature = "mutants")]
+        if crate::mutant::taken_over_left_open(old.get()) {
+            return Ok(());
+        }
         // What the old transport decoded before comes first: its client's
         // DISCONNECT, or a protocol error, decides its close, and the
         // take-over writes no notice then.
@@ -10518,7 +10522,7 @@ impl Runtime<'_> {
                 .is_ok()
             {
                 #[cfg(feature = "mutants")]
-                let kept_open = crate::mutant::active(crate::mutant::Mutant::TakeoverKeptOpen);
+                let kept_open = crate::mutant::takeover_kept_open(old.get());
                 #[cfg(not(feature = "mutants"))]
                 let kept_open = false;
                 if !kept_open {
