@@ -10489,6 +10489,21 @@ fn tls_test_peer(
     ConnectionGeneration,
     rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
 ) {
+    let (generation, mut client) = tls_test_client(runtime, directory);
+    while client.conn.is_handshaking() {
+        client.conn.complete_io(&mut client.sock).unwrap();
+    }
+    (generation, client)
+}
+
+/// `tls_test_peer` before its handshake: the client has sent nothing.
+fn tls_test_client(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+) -> (
+    ConnectionGeneration,
+    rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+) {
     let pki = directory.join("pki");
     let status = std::process::Command::new("python3")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
@@ -10551,11 +10566,7 @@ fn tls_test_peer(
     runtime.retiring.push(previous);
     let client =
         rustls::ClientConnection::new(Arc::new(config), "127.0.0.1".try_into().unwrap()).unwrap();
-    let mut client = rustls::StreamOwned::new(client, socket);
-    while client.conn.is_handshaking() {
-        client.conn.complete_io(&mut client.sock).unwrap();
-    }
-    (generation, client)
+    (generation, rustls::StreamOwned::new(client, socket))
 }
 
 /// TLS counterpart of `a_shard_connection_without_ack_credit_still_reads_what_needs_none`:
@@ -12160,3 +12171,6 @@ mod connect_take_budget;
 
 #[path = "runtime_tests/read_deferral_wait.rs"]
 mod read_deferral_wait;
+
+#[path = "runtime_tests/connect_tls_handshake.rs"]
+mod connect_tls_handshake;

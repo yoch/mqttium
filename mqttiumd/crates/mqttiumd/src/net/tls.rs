@@ -702,6 +702,13 @@ impl Task {
         // taken application records after an earlier one saw EAGAIN, and no
         // edge will report them. The first active turn owes a read.
         self.machine.read_owed = true;
+        #[cfg(test)]
+        {
+            let hook = self.core.after_read_turn.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         // Application data may already be decrypted: the next turn reads it.
         Ok(Turn {
             progress: true,
