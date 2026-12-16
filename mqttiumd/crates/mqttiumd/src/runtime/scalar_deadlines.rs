@@ -1,7 +1,8 @@
 //! The coordinator's obligations that hold at most one instant each, the
 //! scalar ones: receipt maintenance, the Will discovery, the retries of
 //! the Will barriers, the snapshot of a direct volatile store, the
-//! message-expiry sweep and the expiry of a parked page's row. Each instant is computed from the fields the
+//! message-expiry sweep, the expiry of a parked page's row and the page of
+//! a policy reload the store deferred. Each instant is computed from the fields the
 //! step that acts on it reads, so the wait after a pass ends when that
 //! step would act (`Runtime::wait_until`), and no tick has to find it.
 //!
@@ -22,7 +23,8 @@
 //! instant (`StoredScalars`), which a change of one of those inputs
 //! discards (`Runtime::scalars_moved`). The others are read at each wait:
 //! the Will discovery (the owner's Will inventory), the direct store's
-//! snapshot (its dirty flag), the parked page's expiry (a field already),
+//! snapshot (its dirty flag), the parked page's expiry and the reload's
+//! deferred page (fields already),
 //! and whether an empty sweep is skipped (the owner's and the store's
 //! expiring messages), and the receipt maintenance owed (it also reads the
 //! control lane and the owner's receipt window). The Will barriers are kept
@@ -50,17 +52,19 @@ pub(crate) enum Scalar {
     DirectSnapshot,
     MessageExpiry,
     ParkedPage,
+    PolicyReload,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
 impl Scalar {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Maintenance,
         Self::WillDiscovery,
         Self::WillBarrier,
         Self::DirectSnapshot,
         Self::MessageExpiry,
         Self::ParkedPage,
+        Self::PolicyReload,
     ];
 }
 
@@ -172,6 +176,7 @@ impl Runtime<'_> {
                 Scalar::DirectSnapshot => "direct-snapshot",
                 Scalar::MessageExpiry => "message-expiry",
                 Scalar::ParkedPage => "parked-page",
+                Scalar::PolicyReload => "policy-reload",
             })
             .collect()
     }
@@ -192,6 +197,8 @@ impl Runtime<'_> {
             Scalar::MessageExpiry => self.message_expiry_due(now),
             // `take_up_expired_parked_pages`, at the start of a drain.
             Scalar::ParkedPage => self.parked_page_due,
+            // `reload_progress`, which sends the deferred page again.
+            Scalar::PolicyReload => self.reload_due(),
         }
     }
 
@@ -213,6 +220,11 @@ impl Runtime<'_> {
                 .and_then(|(last, interval, _)| last.checked_add(interval)),
             Scalar::MessageExpiry => self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP),
             Scalar::ParkedPage => self.parked_page_due.or(Some(self.last_message_clock_sync)),
+            Scalar::PolicyReload => self
+                .reload
+                .event
+                .as_deref()
+                .and_then(|event| event.retry_at),
         }
     }
 
@@ -574,6 +586,16 @@ impl Runtime<'_> {
             });
         if expiring_row {
             owed.push((Scalar::ParkedPage, self.parked_page_due.unwrap_or(now)));
+        }
+        // The page of a policy reload the store deferred: sent again by
+        // `reload_progress` at its instant, unless a page is out, the
+        // purge is done, or the writer's lane refused it (its next answer
+        // wakes the coordinator).
+        if let Some(event) = self.reload.event.as_deref()
+            && !(event.page_out || event.purge_done || event.page_blocked)
+            && let Some(at) = event.retry_at
+        {
+            owed.push((Scalar::PolicyReload, at));
         }
         owed
     }

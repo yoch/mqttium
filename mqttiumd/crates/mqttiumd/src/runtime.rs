@@ -263,7 +263,8 @@ impl PassEnd {
 /// Why a pass is followed by another at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Runnable {
-    /// A message-expiry page or a session-expiry batch can go on.
+    /// A message-expiry page or a session-expiry batch can go on, or a
+    /// policy reload's step can act (`Runtime::reload_immediate_work`).
     ScanLeft,
     /// The pass made progress and left work.
     Progress,
@@ -2680,6 +2681,7 @@ impl Runtime<'_> {
             && self.terminal_inputs.is_empty()
             && self.lifecycle.is_empty()
             && self.message_expiry_input.is_none()
+            && !self.reload_immediate_work()
             && self.deferred_retries == 0
             && self.deferred_inputs.is_empty()
             && self.pending_work.is_empty()
@@ -2773,7 +2775,7 @@ impl Runtime<'_> {
     /// without the wait's bound, which only a pass that waits needs.
     #[inline]
     pub(super) fn pass_runnable(&self, idle: bool, accepts_drained: bool) -> Option<Runnable> {
-        if self.message_scan_left || self.session_scan_left {
+        if self.message_scan_left || self.session_scan_left || self.reload_immediate_work() {
             return Some(Runnable::ScanLeft);
         }
         if !idle && !(accepts_drained && self.settled()) {
@@ -3454,6 +3456,7 @@ impl Runtime<'_> {
         self.closes_may_settle();
         self.terminal_inputs.forget_refusals();
         self.message_expiry_refused = false;
+        self.reload_forget_refusal();
         self.last_refusal = None;
     }
 
@@ -5282,8 +5285,13 @@ impl Runtime<'_> {
         }
         if *expiry_turn && self.message_expiry_input.is_some() {
             *expiry_turn = false;
+            self.reload.expired_taken = false;
             self.scalars_moved();
             return Ok(self.message_expiry_input.take());
+        }
+        // The deliveries a policy reload purged, apart from the sweep's.
+        if let Some(expired) = self.reload_expired_take() {
+            return Ok(Some(expired));
         }
         Ok(self.pop_ordinary_input())
     }
@@ -7365,6 +7373,7 @@ impl Runtime<'_> {
             && self.terminal_inputs.is_empty()
             && self.lifecycle.is_empty()
             && self.message_expiry_input.is_none()
+            && !self.reload_expired_ready()
             && self.deferred_retries.min(self.deferred_inputs.len()) == 0)
         {
             clock_read = true;
@@ -7400,6 +7409,7 @@ impl Runtime<'_> {
             + terminal_budget
             + usize::from(!self.lifecycle.is_empty())
             + usize::from(self.message_expiry_input.is_some())
+            + usize::from(self.reload_expired_ready())
             + self.deferred_retries)
             .min(self.limits.drain_steps);
         #[cfg(test)]
@@ -7434,6 +7444,7 @@ impl Runtime<'_> {
                     && self.terminal_inputs.is_empty()
                     && self.lifecycle.is_empty()
                     && self.message_expiry_input.is_none()
+                    && !self.reload_expired_ready()
                 {
                     self.pop_ordinary_input()
                 } else {
@@ -9360,6 +9371,11 @@ impl Runtime<'_> {
             closing.undisposed_inputs += 1;
         }
         match input {
+            Input::MessagesExpired { deliveries }
+                if std::mem::take(&mut self.reload.expired_taken) =>
+            {
+                self.reload_expired_refused(deliveries);
+            }
             expiry @ Input::MessagesExpired { .. } => {
                 self.message_expiry_input = Some(expiry);
                 self.message_expiry_refused = true;

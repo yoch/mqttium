@@ -305,7 +305,8 @@ impl Runtime<'_> {
         let sweep = stored.fresh_sweep.filter(|_| !self.empty_sweep_skipped());
         let discovery = self.will_discovery_due();
         let snapshot = self.writer.next_snapshot_due();
-        let parked = self.parked_page_due;
+        // A parked page's row expiry, and a reload's deferred page.
+        let parked = earliest(self.parked_page_due, self.reload_due());
         #[cfg(test)]
         let (sweep, discovery, snapshot, parked) = (
             planted(Source::SkippedSweep, sweep),
