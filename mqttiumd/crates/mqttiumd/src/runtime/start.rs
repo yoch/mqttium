@@ -874,6 +874,10 @@ impl Acceptor {
                 let _end = LaneEnd(Arc::clone(&counted));
                 while !cancel.load(Ordering::Relaxed) {
                     let item = match listener.accept() {
+                        #[cfg(test)]
+                        Ok(_) if ACCEPTOR_UNWINDS.lock().unwrap().contains(&address) => {
+                            panic!("the acceptor of {address} unwinds (test)")
+                        }
                         Ok((stream, _)) => Ok(stream),
                         Err(error)
                             if matches!(
@@ -1282,6 +1286,12 @@ fn before_shard_stop(
 /// the cancel flag clear and before it reads the acceptor's lane.
 #[cfg(test)]
 pub(super) type ServeSeam = Box<dyn FnMut(&Acceptor, SocketAddr)>;
+
+/// The addresses whose acceptor thread unwinds at its next accepted
+/// connection, without a word on its lane (tests).
+#[cfg(test)]
+pub(super) static ACCEPTOR_UNWINDS: std::sync::Mutex<Vec<SocketAddr>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 thread_local! {
