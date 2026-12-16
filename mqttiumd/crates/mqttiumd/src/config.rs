@@ -2383,7 +2383,7 @@ fn resolve_storage(acc: &mut Accumulator) -> (StorageMode, Option<PathBuf>) {
         let found = dir.join(name);
         if fs::symlink_metadata(&found).is_ok() {
             acc.warnings.push(format!(
-                "a Mosquitto database was found at {} and is not read: sessions, subscriptions and retained messages start empty",
+                "a Mosquitto database was found at {} and is not read: nothing is imported from it",
                 found.display()
             ));
             acc.settings.mosquitto_db = Some(found);
