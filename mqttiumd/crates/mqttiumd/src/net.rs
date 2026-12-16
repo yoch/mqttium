@@ -1106,6 +1106,17 @@ pub(super) struct ConnCore {
     /// nothing, for the tests of the write turn.
     #[cfg(test)]
     interrupted_writes: AtomicUsize,
+    /// Socket writes attempted, counted for the tests of the write turn.
+    #[cfg(test)]
+    socket_writes: AtomicUsize,
+    /// Results the next socket writes give instead of the socket's, for
+    /// the tests of the write turn.
+    #[cfg(test)]
+    scripted_writes: Mutex<VecDeque<ScriptedWrite>>,
+    /// The readings of the write budgets' clock a test gives
+    /// (`ConnCore::write_now`): each read takes the first, the last stays.
+    #[cfg(test)]
+    write_clock: Mutex<VecDeque<Instant>>,
     /// What a test does at each interrupted write, before the next
     /// attempt (a scripted clock advanced past an expiry).
     #[cfg(test)]
@@ -1416,6 +1427,18 @@ pub(crate) enum ScriptedRead {
     TimedOut,
 }
 
+/// One scripted socket write (`ConnCore::scripted_writes`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScriptedWrite {
+    /// Writes to the socket at most this many bytes of the first buffer.
+    AtMost(usize),
+    /// Fails with `WouldBlock`, writing nothing.
+    WouldBlock,
+    /// Fails with `Interrupted`, writing nothing.
+    Interrupted,
+}
+
 /// One coordinator turn can inspect batches until it encounters backpressure.
 /// The producer counts the inspected packets against its input capacity until
 /// the coordinator returns the ordered suffix and releases consumed slots.
@@ -1481,14 +1504,50 @@ impl ConnCore {
         interrupted
     }
 
+    /// What a test makes of this socket write of `head` first: counted,
+    /// then interrupted (`interrupt_writes`) or scripted (`script_writes`);
+    /// `None` leaves it to the socket.
+    #[cfg(test)]
+    fn test_write(&self, head: &[u8]) -> Option<io::Result<usize>> {
+        self.socket_writes.fetch_add(1, Ordering::SeqCst);
+        if self.write_interrupted() {
+            return Some(Err(io::Error::from(io::ErrorKind::Interrupted)));
+        }
+        let scripted = self.scripted_writes.lock().unwrap().pop_front()?;
+        Some(match scripted {
+            ScriptedWrite::AtMost(most) => (&self.stream).write(&head[..most.min(head.len())]),
+            ScriptedWrite::WouldBlock => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            ScriptedWrite::Interrupted => Err(io::Error::from(io::ErrorKind::Interrupted)),
+        })
+    }
+
+    /// The monotonic reading the write budgets are counted on
+    /// (`WRITE_TIMEOUT`); a test may give its readings (`set_write_clock`).
+    #[inline]
+    fn write_now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            let mut readings = self.write_clock.lock().unwrap();
+            let reading = if readings.len() > 1 {
+                readings.pop_front()
+            } else {
+                readings.front().copied()
+            };
+            if let Some(reading) = reading {
+                return reading;
+            }
+        }
+        Instant::now()
+    }
+
     /// One socket write of `head`, then `tail`. An interruption by a
     /// signal is returned: the frame's attempt asks again at once, after
     /// its expiry and deadline checks (`Attempt::Interrupted`).
     #[inline]
     fn send_bytes(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
         #[cfg(test)]
-        if self.write_interrupted() {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        if let Some(result) = self.test_write(head) {
+            return result;
         }
         if tail.is_empty() {
             (&self.stream).write(head)
@@ -1572,6 +1631,12 @@ impl ConnCore {
             scripted_reads: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             interrupted_writes: AtomicUsize::new(0),
+            #[cfg(test)]
+            socket_writes: AtomicUsize::new(0),
+            #[cfg(test)]
+            scripted_writes: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            write_clock: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             on_interrupted_write: Mutex::new(None),
             #[cfg(test)]
@@ -4143,6 +4208,30 @@ impl Connection {
         *self.core.on_interrupted_write.lock().unwrap() = Some(Box::new(hook));
     }
 
+    /// Scripts the next socket writes of this transport, after those
+    /// `interrupt_writes` interrupts.
+    #[cfg(test)]
+    pub(crate) fn script_writes(&self, writes: &[ScriptedWrite]) {
+        self.core
+            .scripted_writes
+            .lock()
+            .unwrap()
+            .extend(writes.iter().copied());
+    }
+
+    /// Socket writes this transport attempted so far.
+    #[cfg(test)]
+    pub(crate) fn socket_writes(&self) -> usize {
+        self.core.socket_writes.load(Ordering::SeqCst)
+    }
+
+    /// The readings the write budgets of this transport take from now on,
+    /// in order, the last one staying; none: the monotonic clock.
+    #[cfg(test)]
+    pub(crate) fn set_write_clock(&self, readings: &[Instant]) {
+        *self.core.write_clock.lock().unwrap() = readings.iter().copied().collect();
+    }
+
     /// Runs `hook` once on the transport's thread, in its next plain input
     /// turn that frames a packet, after the turn's reads and before the
     /// packet is recorded heard.
@@ -5630,6 +5719,7 @@ fn write_attempt(
     active: &mut Active,
     cancelled: &AtomicBool,
     clock: &dyn SessionClock,
+    now: &impl Fn() -> Instant,
     write: &mut impl FnMut(&[u8], &[u8], Duration) -> io::Result<usize>,
     started: &mut impl FnMut() -> bool,
 ) -> Result<Attempt, WriteFailure> {
@@ -5648,7 +5738,7 @@ fn write_attempt(
         {
             prepare_expiry(&mut active.frame.bytes, expiry, clock)?;
         }
-        let remaining = active.deadline.saturating_duration_since(Instant::now());
+        let remaining = active.deadline.saturating_duration_since(now());
         if remaining.is_zero() {
             return Err(WriteFailure::Failed("write_timeout"));
         }
@@ -5692,7 +5782,7 @@ fn write_attempt(
             return Ok(Attempt::Advanced);
         }
     }
-    if Instant::now() >= active.deadline {
+    if now() >= active.deadline {
         return Err(WriteFailure::Failed("write_timeout"));
     }
     Ok(Attempt::Done)
@@ -5719,7 +5809,14 @@ fn write_attempts(
     let result = loop {
         let mut bounded =
             |part: &[u8], _tail: &[u8], remaining: Duration| write(part, remaining.min(POLL));
-        match write_attempt(&mut active, cancelled, clock, &mut bounded, &mut started) {
+        match write_attempt(
+            &mut active,
+            cancelled,
+            clock,
+            &Instant::now,
+            &mut bounded,
+            &mut started,
+        ) {
             Ok(Attempt::Done) => break Ok(()),
             Ok(_) => {}
             Err(failure) => break Err(failure),
@@ -6146,6 +6243,7 @@ impl Task {
                     active,
                     &self.core.cancelled,
                     self.clock.as_ref(),
+                    &|| sender.write_now(),
                     &mut |head, tail, _remaining| {
                         let written = sender.send_bytes(head, tail);
                         if let Ok(count) = &written {
@@ -8602,7 +8700,14 @@ mod tests {
                 taken = head.len() + tail.len();
                 Ok(taken)
             };
-            let result = write_attempt(&mut active, &cancelled, &clock, &mut write, &mut || true);
+            let result = write_attempt(
+                &mut active,
+                &cancelled,
+                &clock,
+                &Instant::now,
+                &mut write,
+                &mut || true,
+            );
             if taken == 0 {
                 assert_eq!(result, Err(WriteFailure::Failed("write_timeout")));
                 continue;
@@ -8657,7 +8762,14 @@ mod tests {
                 taken = head.len() + tail.len();
                 Ok(taken)
             };
-            let result = write_attempt(&mut active, &cancelled, &clock, &mut write, &mut || true);
+            let result = write_attempt(
+                &mut active,
+                &cancelled,
+                &clock,
+                &Instant::now,
+                &mut write,
+                &mut || true,
+            );
             if taken == 0 {
                 assert_eq!(result, Err(WriteFailure::Failed("write_timeout")));
                 continue;

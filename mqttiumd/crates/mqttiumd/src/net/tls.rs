@@ -190,8 +190,11 @@ impl io::Write for CiphertextOut<'_> {
 
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
         #[cfg(test)]
-        if self.core.write_interrupted() {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        if let Some(result) = self
+            .core
+            .test_write(bufs.iter().find(|buf| !buf.is_empty()).map_or(&[], |buf| buf))
+        {
+            return result;
         }
         (&self.core.stream).write_vectored(bufs)
     }
@@ -553,11 +556,9 @@ impl Task {
             return Ok(Flush::Sent(0));
         }
         if matches!(self.machine.phase, Phase::Active) {
-            let first = *self
-                .machine
-                .control_pending
-                .get_or_insert_with(Instant::now);
-            if first.elapsed() >= WRITE_TIMEOUT {
+            let now = self.core.write_now();
+            let first = *self.machine.control_pending.get_or_insert(now);
+            if now >= first + WRITE_TIMEOUT {
                 return Err("tls_control_write_timeout");
             }
         }
@@ -745,7 +746,7 @@ impl Task {
             || (scratch.write_batch[0].expiry.is_none()
                 && scratch.write_batch[0].total_len() <= RECORD_BODY)
         {
-            let deadline = Instant::now() + WRITE_TIMEOUT;
+            let deadline = self.core.write_now() + WRITE_TIMEOUT;
             let sealed = if let [frame] = scratch.write_batch.as_slice() {
                 frame_ciphertext(
                     &mut self.state,
@@ -774,9 +775,9 @@ impl Task {
             return Ok(Next::Sealed(deadline));
         }
         #[cfg(feature = "test-hooks")]
-        let mut deadline = Instant::now() + WRITE_TIMEOUT;
+        let mut deadline = self.core.write_now() + WRITE_TIMEOUT;
         #[cfg(not(feature = "test-hooks"))]
-        let deadline = Instant::now() + WRITE_TIMEOUT;
+        let deadline = self.core.write_now() + WRITE_TIMEOUT;
         let (frame, ciphertext) = {
             let mut frame = scratch.write_batch.pop().expect("len == 1");
             if let Some(expiry) = frame.expiry.as_deref().copied() {
@@ -839,7 +840,7 @@ impl Task {
                     self.machine.unsealed.push(frame.correlation);
                     return Err(code);
                 }
-                deadline = Instant::now() + WRITE_TIMEOUT;
+                deadline = self.core.write_now() + WRITE_TIMEOUT;
             }
         }
         Ok(Next::Boxed(Box::new(Encoded {
@@ -865,7 +866,7 @@ impl Task {
         scratch: &mut ReactorScratch,
         deadline: Instant,
     ) -> Result<bool, &'static str> {
-        if Instant::now() >= deadline {
+        if self.core.write_now() >= deadline {
             *output = Some(spill(scratch, 0, deadline));
             return Err("tls_write_timeout");
         }
@@ -959,7 +960,7 @@ impl Task {
                 Err(WriteFailure::Failed(code)) => return Err(code),
             }
         }
-        if Instant::now() >= encoded.deadline {
+        if self.core.write_now() >= encoded.deadline {
             return Err("tls_write_timeout");
         }
         let ciphertext = &encoded.ciphertext[encoded.offset..];
@@ -993,7 +994,7 @@ impl Task {
             if self.core.is_cancelled() {
                 return Err("cancelled");
             }
-            encoded.deadline = Instant::now() + WRITE_TIMEOUT;
+            encoded.deadline = self.core.write_now() + WRITE_TIMEOUT;
         }
         if encoded.offset == encoded.ciphertext.len() {
             if encoded.batch.is_empty() {
@@ -1244,11 +1245,9 @@ impl Task {
             .watermark
             .advance(&self.core, in_progress, held);
         if self.machine.output.is_none() && self.state.wants_write() {
-            let first = self
-                .machine
-                .control_pending
-                .get_or_insert_with(Instant::now);
-            if first.elapsed() >= WRITE_TIMEOUT {
+            let now = self.core.write_now();
+            let first = *self.machine.control_pending.get_or_insert(now);
+            if now >= first + WRITE_TIMEOUT {
                 return Err("tls_control_write_timeout");
             }
         } else {
