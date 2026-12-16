@@ -669,7 +669,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
@@ -704,7 +704,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
@@ -1625,7 +1625,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Second claim, awaiting review (`configured_connect_wire.rs::a_keep_alive_other_than_the_clients_is_announced`, `other-keep-alive-announced`): under `max_keepalive 1`, an MQTT 5 client that asked for 60 s, and one that asked for 0, is closed within 2.5 s of silence (guard: a Keep Alive other than the client's is used) and its CONNACK announced it as the Server Keep Alive 1. Runtime mutant `server-keep-alive-unannounced`: the CONNACK omits it. A client that asks for at most `max_keepalive` (and not 0) is told nothing and keeps its value (`session_bounds_wire.rs::max_keepalive_announces_and_refuses_as_mosquitto`, without a timing). Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::the_client_keep_alive_is_the_one_enforced`): a CONNECT with Keep Alive 1 s gets a CONNACK without Server Keep Alive (guard); after a last PINGREQ the silent client is closed between 1.5 s and 2.5 s later (the bounds of the runtime Keep Alive tests, with margin) (`client-keep-alive-used`). Runtime mutant `keep-alive-factor-doubled`. (`runtime.rs:keep_alive_ms`, used by both the deadline queue and the deadline check). Exact deadlines are bucketed, per the mission. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connect, mqttiumd/crates/mqttiumd/src/runtime.rs:connections) No Server Keep Alive is sent and the client's value is the one enforced; the enforcement itself is not tested (MQTT-3.1.2-22)."
       },
       {
@@ -5518,7 +5518,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
@@ -5553,7 +5553,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
@@ -5719,7 +5719,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Witness moved, awaiting review: the command line refuses every zero-byte ClientId whatever CleanSession says, so its refusal no longer showed the rule of this statement; the witness is now a listener of a configuration file that serves them (`allow_zero_length_clientid` true, the default). On the wire (`crates/mqttiumd/tests/configured_connect_wire.rs::a_legacy_empty_client_id_with_clean_session_0_is_refused_where_empty_ids_are_served`): a level-4 zero-byte ClientId with CleanSession 1 is served with return code 0 (guard); with CleanSession 0 it is answered by exactly [0x00, 0x02], then the connection is closed with nothing written after the CONNECT (`empty-id-code-2`). Runtime mutant `empty-client-id-not-authorized` (in `codec::check_client_id`): return code 5. Previous note: Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected`): a level-4 CONNECT with CleanSession 0 and a zero-byte ClientId is answered by exactly [0x00, 0x02] (`empty-id-code-2`), then the connection is closed (second CONNECT answered by EOF). Runtime mutant `empty-client-id-not-authorized`: return code 5. Previous note: A zero-length ClientID with CleanSession 0 is answered with return code 0x02, asserted on the encoder; the socket path that writes it and closes is asserted with an MQTT 5 refusal only."
       },
       {
