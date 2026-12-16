@@ -13,9 +13,11 @@
 //! what the broker creates belongs to the broker alone.
 //!
 //! The `pid_file` is written after the drop, as the user the broker runs
-//! as: nothing is created as root. A directory that user cannot write
-//! refuses to start, naming the path; the file is removed when the run
-//! ends.
+//! as: nothing is created as root. It is written once the listeners are
+//! bound, so that a second instance refused its port never touches the
+//! first one's file. A directory that user cannot write refuses to start,
+//! naming the path; the file is removed when the run ends, if it still
+//! holds the run's own process identifier.
 //!
 //! The system calls go through [`ProcessIdentity`] so that the order can be
 //! tested without root.
@@ -112,30 +114,56 @@ pub enum Refused {
     PidFile(String),
 }
 
-/// The `pid_file` of a run, removed when this value is dropped.
-#[derive(Debug)]
-pub struct PidFile(PathBuf);
+/// What `pid_file` holds: the process identifier and a newline.
+fn pid_line() -> String {
+    format!("{}\n", std::process::id())
+}
 
-impl Drop for PidFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// The `pid_file` of a run: written by [`PidFile::write`] once the
+/// listeners are bound, and removed when this value is dropped, only if
+/// the file still holds what the run wrote.
+#[derive(Debug)]
+pub struct PidFile {
+    path: PathBuf,
+    written: bool,
+}
+
+impl PidFile {
+    /// Writes the file, as the user the drop left.
+    pub fn write(&mut self, system: &mut impl ProcessIdentity) -> Result<(), Refused> {
+        system
+            .write_pid_file(&self.path)
+            .map_err(Refused::PidFile)?;
+        self.written = true;
+        Ok(())
     }
 }
 
-/// The start of the broker's process: the privilege drop, then the
-/// `pid_file`, written as the user the drop left. A failed drop writes
-/// nothing.
+impl Drop for PidFile {
+    fn drop(&mut self) {
+        // Another process may have written the file since: it is then
+        // that process's.
+        if self.written && std::fs::read_to_string(&self.path).is_ok_and(|held| held == pid_line())
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The start of the broker's process: the privilege drop, and the
+/// `pid_file` the run writes once its listeners are bound, as the user the
+/// drop left (`PidFile::write`). A failed drop writes nothing.
 pub fn start_process(
     system: &mut impl ProcessIdentity,
     user: Option<&str>,
     pid_file: Option<&Path>,
 ) -> Result<(Dropped, Option<PidFile>), Refused> {
     let dropped = drop_privileges(system, user).map_err(Refused::Drop)?;
-    let Some(path) = pid_file else {
-        return Ok((dropped, None));
-    };
-    system.write_pid_file(path).map_err(Refused::PidFile)?;
-    Ok((dropped, Some(PidFile(path.to_path_buf()))))
+    let pid_file = pid_file.map(|path| PidFile {
+        path: path.to_path_buf(),
+        written: false,
+    });
+    Ok((dropped, pid_file))
 }
 
 /// The process's own identity, through `nix`.
@@ -176,7 +204,7 @@ impl ProcessIdentity for System {
     }
 
     fn write_pid_file(&mut self, path: &Path) -> Result<(), String> {
-        std::fs::write(path, format!("{}\n", std::process::id()))
+        std::fs::write(path, pid_line())
             .map_err(|error| format!("pid_file {} cannot be written: {error}", path.display()))
     }
 }
@@ -373,7 +401,8 @@ mod tests {
         let mut system = Fake::root();
         let (dropped, pid_file) = start_process(&mut system, Some("broker"), Some(path)).unwrap();
         assert!(matches!(dropped, Dropped::To { uid: 990, .. }));
-        assert!(pid_file.is_some());
+        assert_eq!(system.calls, ["groups=[]", "gid=991", "uid=990", "regain?"]);
+        pid_file.unwrap().write(&mut system).unwrap();
         assert_eq!(
             system.calls,
             [
@@ -395,8 +424,9 @@ mod tests {
 
         let mut system = Fake::root();
         system.fail = Some("pid_file");
+        let (_, pid_file) = start_process(&mut system, None, Some(path)).unwrap();
         assert!(matches!(
-            start_process(&mut system, None, Some(path)),
+            pid_file.unwrap().write(&mut system),
             Err(Refused::PidFile(_))
         ));
 
@@ -407,7 +437,8 @@ mod tests {
     }
 
     /// Not root: the real interface writes the file as this user, names a
-    /// path it cannot write, and the file goes with its value.
+    /// path it cannot write, and the file goes with its value, unless
+    /// another process wrote it since; a file never written is left alone.
     #[test]
     fn the_real_pid_file_is_written_and_removed() {
         if nix::unistd::geteuid().is_root() {
@@ -419,14 +450,29 @@ mod tests {
         let path = dir.join("m.pid");
         let (dropped, pid_file) = start_process(&mut System, None, Some(&path)).unwrap();
         assert!(matches!(dropped, Dropped::NotRoot { .. }));
+        let mut pid_file = pid_file.unwrap();
+        pid_file.write(&mut System).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             format!("{}\n", std::process::id())
         );
         drop(pid_file);
         assert!(!path.exists());
+        // Written over by another process: that process's file.
+        let (_, pid_file) = start_process(&mut System, None, Some(&path)).unwrap();
+        let mut pid_file = pid_file.unwrap();
+        pid_file.write(&mut System).unwrap();
+        std::fs::write(&path, "1\n").unwrap();
+        drop(pid_file);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n");
+        // Never written: left alone.
+        let (_, pid_file) = start_process(&mut System, None, Some(&path)).unwrap();
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        drop(pid_file);
+        assert!(path.exists());
         let missing = dir.join("missing").join("m.pid");
-        let Err(Refused::PidFile(reason)) = start_process(&mut System, None, Some(&missing)) else {
+        let (_, pid_file) = start_process(&mut System, None, Some(&missing)).unwrap();
+        let Err(Refused::PidFile(reason)) = pid_file.unwrap().write(&mut System) else {
             panic!("an unwritable pid_file was accepted");
         };
         assert!(reason.contains(&missing.display().to_string()), "{reason}");
