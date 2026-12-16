@@ -2448,54 +2448,144 @@ fn withheld_lifecycle_answer(runtime: &mut Runtime<'_>) -> ControlResponse {
     }
 }
 
-/// An open of a session for a user the reload removes, sent to the store
-/// before SIGHUP and answered only once the event's purge is done: the
-/// event ends only after that open is answered and its session revoked.
-/// No session of the removed user remains after the reload.
-#[test]
-fn reconcile_waits_for_an_open_in_flight_of_a_removed_user() {
-    with_runtime(128, |runtime, directory| {
-        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
-        let (again, _client) = peer(runtime);
-        {
-            let peer = runtime.peers.get_mut(&again).unwrap();
-            peer.version = Some(codec::Version::V5);
-            peer.auth =
-                crate::security::PeerAuth::User(SharedBytes::copy_from(b"alice", 64).unwrap());
-        }
-        runtime
-            .connect_admitted(again, alice(b"fresh", codec::Version::V5))
-            .unwrap();
-        let answer = withheld_lifecycle_answer(runtime);
-        assert_eq!(runtime.owner.lifecycle_count(), 1, "the open is in flight");
-        // SIGHUP: alice is removed.
-        write_config_of(directory, &[BOB], None);
-        runtime.reload.request.raise();
-        runtime.reload_if_asked().unwrap();
-        let wait = Instant::now() + Duration::from_secs(1);
-        while runtime.reload.event.is_some() && Instant::now() < wait {
-            runtime.turn_at(Instant::now()).unwrap();
-            thread::sleep(Duration::from_millis(1));
-        }
-        let ended_with_the_open_in_flight = runtime.reload.event.is_none();
-        runtime.apply_control_response(answer).unwrap();
-        turns_until(runtime, Instant::now, |r| {
+/// Whether `alice`, removed by the reload, owns a session open in flight.
+fn alice_opening(runtime: &Runtime<'_>) -> bool {
+    runtime
+        .owner
+        .opening_owners()
+        .any(|owner| owner.is_some_and(|o| o.as_slice() == b"alice"))
+}
+
+/// Whether the core holds a session of `alice`.
+fn alice_holds_a_session(runtime: &Runtime<'_>) -> bool {
+    runtime
+        .owner
+        .session_owners()
+        .any(|(_, owner, _)| owner.is_some_and(|o| o.as_slice() == b"alice"))
+}
+
+/// A CONNECT of `alice` admitted, its session open sent to the store and
+/// its answer withheld; then SIGHUP with a file that removes `alice`. The
+/// run's clock is frozen (`clock`, taken before the open): no deadline of
+/// the open passes unless the test moves it. The connection and the
+/// withheld answer are returned.
+fn reload_removing_a_user_whose_open_is_in_flight(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+) -> (ConnectionGeneration, ControlResponse) {
+    configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+    let (again, _client) = peer(runtime);
+    {
+        let peer = runtime.peers.get_mut(&again).unwrap();
+        peer.version = Some(codec::Version::V5);
+        peer.auth = crate::security::PeerAuth::User(SharedBytes::copy_from(b"alice", 64).unwrap());
+    }
+    runtime
+        .connect_admitted(again, alice(b"fresh", codec::Version::V5))
+        .unwrap();
+    let answer = withheld_lifecycle_answer(runtime);
+    assert_eq!(runtime.owner.lifecycle_count(), 1, "the open is in flight");
+    // SIGHUP: alice is removed.
+    write_config_of(directory, &[BOB], None);
+    runtime.reload.request.raise();
+    runtime.reload_if_asked().unwrap();
+    (again, answer)
+}
+
+/// Turns of the run at the frozen instant until the event's own work is
+/// done (its request answered to its last page), then a few more: the
+/// event is still in force, the open of `alice` still in flight and
+/// unresolved.
+fn event_held_by_the_open(runtime: &mut Runtime<'_>, clock: &crate::mono::Frozen) {
+    turns_until(
+        runtime,
+        || clock.now(),
+        |r| {
+            r.reload
+                .event
+                .as_deref()
+                .is_none_or(|event| event.purge_done && !event.page_out)
+        },
+    );
+    for _ in 0..8 {
+        runtime.turn_at(clock.now()).unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        alice_opening(runtime) && runtime.owner.lifecycle_count() == 1,
+        "the open of the removed user is no longer in flight"
+    );
+    assert!(
+        runtime.reload.event.is_some(),
+        "the reload ended while an open of the removed user was in flight"
+    );
+}
+
+/// The withheld answer applied, the run settles: the event has ended, the
+/// connection is gone, and no session of the removed user remains.
+fn settles_without_a_session_of_the_removed_user(
+    runtime: &mut Runtime<'_>,
+    clock: &crate::mono::Frozen,
+    again: ConnectionGeneration,
+    answer: ControlResponse,
+) {
+    runtime.apply_control_response(answer).unwrap();
+    turns_until(
+        runtime,
+        || clock.now(),
+        |r| {
             r.reload.event.is_none()
                 && r.lifecycle.is_empty()
                 && r.owner.lifecycle_count() == 0
                 && r.session_requests.is_empty()
                 && !r.peers.contains_key(&again)
-        });
-        assert!(
-            runtime
-                .owner
-                .session_owners()
-                .all(|(_, owner, _)| owner.is_none_or(|o| o.as_slice() != b"alice")),
-            "a session of the removed user exists after the reload"
+        },
+    );
+    assert!(
+        !alice_holds_a_session(runtime),
+        "a session of the removed user exists after the reload"
+    );
+}
+
+/// An open of a session for a user the reload removes, sent to the store
+/// before SIGHUP and answered only once the event's own work is done: the
+/// event ends only after that open is answered and its session revoked.
+/// No session of the removed user remains after the reload. The clock is
+/// frozen: the open's prompt resolution never comes.
+#[test]
+fn reconcile_waits_for_an_open_in_flight_of_a_removed_user() {
+    with_runtime(128, |runtime, directory| {
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (again, answer) = reload_removing_a_user_whose_open_is_in_flight(runtime, directory);
+        event_held_by_the_open(runtime, &clock);
+        settles_without_a_session_of_the_removed_user(runtime, &clock, again, answer);
+    });
+}
+
+/// The same open, its answer lost: once the open resolution delay passes,
+/// its prompt resolution finds the open committed, the core holds its
+/// session, and the event revokes it. The event ends then, before the lost
+/// answer arrives, and at no step with an open or a session of the removed
+/// user left; the late answer leaves no session of that user.
+#[test]
+fn reconcile_ends_once_a_resolved_open_of_a_removed_user_is_revoked() {
+    with_runtime(128, |runtime, directory| {
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (again, answer) = reload_removing_a_user_whose_open_is_in_flight(runtime, directory);
+        event_held_by_the_open(runtime, &clock);
+        clock.advance(crate::runtime::OPEN_RESOLUTION_DELAY);
+        turns_until(
+            runtime,
+            || clock.now(),
+            |r| {
+                let ended = r.reload.event.is_none();
+                assert!(
+                    !ended || !(alice_opening(r) || alice_holds_a_session(r)),
+                    "the reload ended with an open or a session of the removed user"
+                );
+                ended
+            },
         );
-        assert!(
-            !ended_with_the_open_in_flight,
-            "the reload ended while an open of the removed user was in flight"
-        );
+        settles_without_a_session_of_the_removed_user(runtime, &clock, again, answer);
     });
 }
