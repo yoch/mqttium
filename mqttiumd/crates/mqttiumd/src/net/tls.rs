@@ -1076,8 +1076,7 @@ impl Task {
         // and the task may rest without a confirming EAGAIN; otherwise the
         // next turn reads again.
         let mut short = false;
-        while scratch.incoming_batch.len() < limit && iterations < BURST {
-            iterations += 1;
+        while scratch.incoming_batch.len() < limit {
             let starved_before = self.machine.parser.starved_partial();
             let parsed = self.machine.parser.packet(
                 &mut Plaintext(&mut self.state),
@@ -1113,6 +1112,13 @@ impl Task {
                 }
                 break;
             }
+            // At most `BURST` reads a turn, each followed by the parser:
+            // what the last one decrypted is framed, and recorded heard,
+            // before the turn ends.
+            if iterations == BURST {
+                break;
+            }
+            iterations += 1;
             match self.read_ciphertext(READ_CHUNK, false) {
                 Ok(CipherRead::Drained) => {}
                 Ok(CipherRead::Retry) => {
