@@ -1,6 +1,7 @@
 //! Who a connecting client is, on the wire: a user name that no password
 //! file verified never stands for a user that one does, and the
-//! credentials are decided before anything about the Client Identifier.
+//! credentials are decided before anything about the Client Identifier
+//! that reads stored state; only the identifier's own rules precede them.
 //!
 //! Two listeners under `per_listener_settings true`: the first allows
 //! anonymous access and has no password file, the second verifies names
@@ -540,13 +541,16 @@ fn connack(addr: SocketAddr, packet: &[u8]) -> (u8, bool) {
     (body[1], assigned)
 }
 
-/// The credentials are decided before anything about the Client
-/// Identifier: a client that is not admitted gets the credential refusal
-/// (MQTT 5 0x87, 3.1.1 return code 5) whatever its identifier, empty
-/// included, where empty identifiers are refused (0x85 / 2 only once
-/// admitted) or assigned (none is assigned to it).
+/// An empty Client Identifier's own rules, which read only the CONNECT and
+/// its listener's settings, are judged before the credentials (MQTT 3.1.1
+/// MQTT-3.1.3-8; Mosquitto's order): where empty identifiers are refused,
+/// and on MQTT 3.1.1 with CleanSession 0, a client gets 0x85 / return code
+/// 2 whatever its credentials. What reads stored state is decided after
+/// them: where empty identifiers are assigned, a client that is not
+/// admitted gets the credential refusal (MQTT 5 0x87, 3.1.1 return code 5)
+/// and no identifier.
 #[test]
-fn credentials_are_decided_before_the_client_identifier() {
+fn an_empty_client_identifier_is_judged_before_the_credentials_and_assigned_after() {
     let broker = Broker::start(
         "per_listener_settings true\n\
          listener 0 127.0.0.1\n\
@@ -565,6 +569,11 @@ fn credentials_are_decided_before_the_client_identifier() {
         let bad_id = if version == V5 { 0x85 } else { 2 };
         for addr in [strict, assigning] {
             for clean in [true, false] {
+                let want = if addr == strict || (version == V311 && !clean) {
+                    bad_id
+                } else {
+                    refusal
+                };
                 // No credentials, a wrong password, a user without one.
                 for (user, password) in [
                     (None, None),
@@ -576,13 +585,14 @@ fn credentials_are_decided_before_the_client_identifier() {
                         connack(addr, &connect(version, "", clean, user, password));
                     assert_eq!(
                         (code, assigned),
-                        (refusal, false),
+                        (want, false),
                         "v{version} {addr} clean {clean} {user:?} {password:?}"
                     );
                 }
             }
         }
-        // Admitted, the identifier is judged as before.
+        // Admitted: refused where empty identifiers are, assigned where
+        // they are served.
         let (code, _) = connack(
             strict,
             &connect(version, "", true, Some("alice"), Some("a-pw")),
