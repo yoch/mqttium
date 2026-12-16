@@ -184,12 +184,12 @@ fn names(path: &std::path::Path, file: &Protected) -> bool {
 fn check_written_paths(config: &Config, store_on_disk: bool) -> Result<(), Failure> {
     let files = protected_files(config, store_on_disk);
     let refuse = |what: &str, path: &std::path::Path, file: &Protected, code| {
-        eprintln!(
+        crate::console::err(format_args!(
             "mqttiumd: {what} {} is {} {}: name another path",
             path.display(),
             file.what,
             file.path.display()
-        );
+        ));
         Err(Failure::plain(code))
     };
     if let Some(pid_file) = &config.settings.pid_file
@@ -237,7 +237,7 @@ fn prepare_process(config: &Config) -> Result<Option<crate::privileges::PidFile>
     ) {
         Ok((_, pid_file)) => Ok(pid_file),
         Err(Refused::Drop(reason)) => {
-            eprintln!("mqttiumd: {reason}");
+            crate::console::err(format_args!("mqttiumd: {reason}"));
             Err(Failure::plain("privilege_drop_refused"))
         }
         Err(Refused::PidFile(reason)) => pid_file_refused(&reason),
@@ -245,7 +245,7 @@ fn prepare_process(config: &Config) -> Result<Option<crate::privileges::PidFile>
 }
 
 fn pid_file_refused<T>(reason: &str) -> Result<T, Failure> {
-    eprintln!("mqttiumd: {reason}");
+    crate::console::err(format_args!("mqttiumd: {reason}"));
     Err(Failure::plain("pid_file_refused"))
 }
 
@@ -354,7 +354,7 @@ fn prepare_listeners(
     use crate::config::{BindTo, ListenerTransport, TlsFloor};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
     if let Err(reason) = pinned_alone(listeners, auth, access) {
-        eprintln!("mqttiumd: {reason}");
+        crate::console::err(format_args!("mqttiumd: {reason}"));
         return Err(Failure::plain("pinned_listener_not_alone"));
     }
     let mut endpoints = Vec::with_capacity(listeners.len());
@@ -389,7 +389,9 @@ fn prepare_listeners(
                 addresses.sort_by_key(|address| (matches!(address.ip(), IpAddr::V6(_)), *address));
                 addresses.dedup();
                 if addresses.is_empty() {
-                    eprintln!("mqttiumd: listener {port}: the host name `{host}` does not resolve");
+                    crate::console::err(format_args!(
+                        "mqttiumd: listener {port}: the host name `{host}` does not resolve"
+                    ));
                     return Err(Failure::plain("listen_host_unresolved"));
                 }
                 (addresses, false)
@@ -492,10 +494,10 @@ fn bind_listeners(binds: &[Bind]) -> Result<Vec<(security::ListenerId, TcpListen
                         && (error.kind() == std::io::ErrorKind::AddrNotAvailable
                             || error.raw_os_error() == Some(nix::libc::EAFNOSUPPORT)) => {}
                 Err(error) => {
-                    eprintln!(
+                    crate::console::err(format_args!(
                         "mqttiumd: listener {address}: {}",
                         crate::privileges::bind_refusal(address.port(), &error)
-                    );
+                    ));
                     return Err(Failure::plain(
                         if error.kind() == std::io::ErrorKind::PermissionDenied
                             && address.port() < 1024
@@ -2430,19 +2432,19 @@ pub(super) fn run_inner_with(
         };
         match storage_mode {
             crate::writer::StorageMode::Durable => {
-                println!("mqttiumd ready {address} ({profile}{shards})");
+                crate::console::out(format_args!("mqttiumd ready {address} ({profile}{shards})"));
             }
             crate::writer::StorageMode::Log => {
-                println!(
+                crate::console::out(format_args!(
                     "mqttiumd ready {address} ({profile}, storage=log, durability={}{shards})",
                     storage_mode.durability_guarantee()
-                );
+                ));
             }
             crate::writer::StorageMode::Volatile { .. } => {
-                println!(
+                crate::console::out(format_args!(
                     "mqttiumd ready {address} ({profile}, storage=volatile, durability={}{shards})",
                     storage_mode.durability_guarantee()
-                );
+                ));
             }
         }
         // The start-up report: what each socket exposes, and how. It

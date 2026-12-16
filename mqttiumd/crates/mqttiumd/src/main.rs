@@ -187,7 +187,7 @@ fn load_configuration(path: &Path) -> Result<Loaded, String> {
     let (report, parsed) = config::check_file(path)?;
     // The start-up report: what starts without being read or honoured.
     for warning in &report.warnings {
-        eprintln!("mqttiumd: warning: {warning}");
+        mqttiumd::console::err(format_args!("mqttiumd: warning: {warning}"));
     }
     let Some(parsed) = parsed else {
         let mut details = Vec::new();
@@ -538,17 +538,19 @@ fn from_arguments(
     // The start-up report: which store, and where; a file of it that
     // others can read (in the report and the journal).
     if needs_db {
-        eprintln!(
+        mqttiumd::console::err(format_args!(
             "mqttiumd: store: {} at {}",
             storage_mode.mode_name(),
             db.display()
-        );
+        ));
         for warning in config::store_files_readable_by_others(&db) {
-            eprintln!("mqttiumd: warning: {warning}");
+            mqttiumd::console::err(format_args!("mqttiumd: warning: {warning}"));
             settings.startup_warnings.0.push(warning);
         }
     } else {
-        eprintln!("mqttiumd: store: volatile, in memory: nothing is kept across a restart");
+        mqttiumd::console::err(format_args!(
+            "mqttiumd: store: volatile, in memory: nothing is kept across a restart"
+        ));
     }
     Ok(Config {
         db,
@@ -580,22 +582,22 @@ fn main() {
     if args.peek().is_some_and(|arg| arg == "check-config") {
         let paths: Vec<String> = args.skip(1).collect();
         let [path] = paths.as_slice() else {
-            eprintln!("usage: mqttiumd check-config CONFIG_PATH");
+            mqttiumd::console::err(format_args!("usage: mqttiumd check-config CONFIG_PATH"));
             std::process::exit(2);
         };
         match config::check_file(Path::new(path)) {
             Ok((report, _)) => {
-                println!(
+                mqttiumd::console::out(format_args!(
                     "{}",
                     serde_json::to_string_pretty(&report.to_json())
                         .unwrap_or_else(|_| "{\"ok\":false}".to_owned())
-                );
+                ));
                 if !report.ok {
                     std::process::exit(2);
                 }
             }
             Err(error) => {
-                eprintln!("mqttiumd check-config refused: {error}");
+                mqttiumd::console::err(format_args!("mqttiumd check-config refused: {error}"));
                 std::process::exit(2);
             }
         }
@@ -604,7 +606,9 @@ fn main() {
     if args.peek().is_some_and(|arg| arg == "initialize-secure-db") {
         let paths = args.skip(1).map(PathBuf::from).collect::<Vec<_>>();
         let [db, cert, key, client_ca, identities] = paths.as_slice() else {
-            eprintln!("usage: mqttiumd initialize-secure-db DB CERT KEY CLIENT_CA IDENTITIES");
+            mqttiumd::console::err(format_args!(
+                "usage: mqttiumd initialize-secure-db DB CERT KEY CLIENT_CA IDENTITIES"
+            ));
             std::process::exit(2);
         };
         let files = TlsFiles {
@@ -617,7 +621,7 @@ fn main() {
             .map_err(writer::Failure::plain)
             .and_then(|security| writer::initialize_secured(db, security.policy.storage()));
         if let Err(error) = result {
-            eprintln!("{}", error.fields());
+            mqttiumd::console::err(format_args!("{}", error.fields()));
             std::process::exit(2);
         }
         return;
@@ -625,7 +629,9 @@ fn main() {
     if args.peek().is_some_and(|arg| arg == "check-security") {
         let paths = args.skip(1).map(PathBuf::from).collect::<Vec<_>>();
         let [cert, key, client_ca, identities] = paths.as_slice() else {
-            eprintln!("usage: mqttiumd check-security CERT KEY CLIENT_CA IDENTITIES");
+            mqttiumd::console::err(format_args!(
+                "usage: mqttiumd check-security CERT KEY CLIENT_CA IDENTITIES"
+            ));
             std::process::exit(2);
         };
         let files = TlsFiles {
@@ -635,7 +641,7 @@ fn main() {
             identities: identities.clone(),
         };
         if let Err(reason) = Security::load(&files) {
-            eprintln!("mqttiumd refused: {reason}");
+            mqttiumd::console::err(format_args!("mqttiumd refused: {reason}"));
             std::process::exit(2);
         }
         return;
@@ -646,13 +652,13 @@ fn main() {
     let config = match parse_arguments(args) {
         Ok(c) => c,
         Err(Refusal::Configuration(e)) => {
-            eprintln!("mqttiumd: {e}");
+            mqttiumd::console::err(format_args!("mqttiumd: {e}"));
             std::process::exit(2);
         }
         Err(Refusal::Usage(e)) => {
-            eprintln!(
+            mqttiumd::console::err(format_args!(
                 "mqttiumd: {e}\nusage: mqttiumd [-c CONFIG_PATH] (--db PATH | --existing-db PATH) --listen ADDRESS [--events NEW_JSONL_PATH (default: beside the store, or standard error)] [--storage-mode durable|log|volatile] [--snapshot-interval SECS] [--io-threads N (0: single-owner, experimental, plain TCP without delivery shards; default: single-owner for plain TCP without delivery shards, otherwise 2 to 4 reactor threads)] [--delivery-shards N (experimental when N >= 1)] [--max-connections N] [--max-queued-messages N (default 1000, as Mosquitto; 0: no bound)] [--event-level audit|ops] [--tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH]"
-            );
+            ));
             std::process::exit(2);
         }
     };
@@ -660,14 +666,14 @@ fn main() {
     // waiting thread (SIGHUP reloads), blocked here before any other
     // thread exists.
     if let Err(reason) = mqttiumd::signals::block() {
-        eprintln!("mqttiumd refused: {reason}");
+        mqttiumd::console::err(format_args!("mqttiumd refused: {reason}"));
         std::process::exit(2);
     }
     // `run` writes `pid_file` after the privilege drop, as the user the
     // broker runs as, and removes it when it returns.
     let result = run(config);
     if let Err(failure) = result {
-        eprintln!("mqttiumd refused: {}", failure.fields());
+        mqttiumd::console::err(format_args!("mqttiumd refused: {}", failure.fields()));
         std::process::exit(2);
     }
 }
