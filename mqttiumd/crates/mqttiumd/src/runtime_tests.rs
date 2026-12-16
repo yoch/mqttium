@@ -796,7 +796,7 @@ fn peer_with_budget(
             shrink_listed: false,
             armed: 0,
             deadline_due: false,
-            read_deferred: (u64::MAX, 0),
+            read_deferred: ReadDeferral::NONE,
             active_ns: now_ns,
             listener: crate::security::ListenerId(0),
             source: None,

@@ -24,7 +24,7 @@
 //! The strict checks (`now - base > span`) fire at `base + span + 1 ns`
 //! (`fire_instant`): on the nanosecond clock of `Instant` the two are the
 //! same condition, and a wake at exactly `base + span` does not spin.
-use super::{CLOSE_FLUSH_FALLBACK, ConnectionGeneration, Peer, PeerTable, keep_alive_ms};
+use super::{CLOSE_FLUSH_FALLBACK, ConnectionGeneration, Peer, PeerTable};
 use crate::settings::Bounds;
 use mqttiumd_contract::packet::InboundPacket;
 use std::cmp::Reverse;
@@ -164,20 +164,12 @@ pub(super) fn deadline_of(
             .and_then(|d| fire_instant(d.since, WIRE_PROGRESS, true)),
         _ if closing.is_some() => None,
         PeerDeadline::Connect => (peer.pending || !peer.connected)
-            .then(|| fire_instant(peer.connect_since(started), bounds.connect, true))
+            .then(|| peer.connect_at(started, bounds.connect))
             .flatten(),
         PeerDeadline::CapacityWait => cold
             .and_then(|c| c.capacity_wait)
             .and_then(|since| fire_instant(since.max(credit_progress), bounds.credit, true)),
-        PeerDeadline::KeepAlive => (peer.keep_alive != 0)
-            .then(|| {
-                fire_instant(
-                    peer.last_heard_or_packet(started),
-                    Duration::from_millis(keep_alive_ms(peer.keep_alive)),
-                    true,
-                )
-            })
-            .flatten(),
+        PeerDeadline::KeepAlive => peer.keep_alive_at(peer.last_heard_or_packet(started), started),
         PeerDeadline::IdleShrink => peer
             .shrink_eligible()
             .then(|| fire_instant(peer.idle_since(started), IDLE_SHRINK, false))
