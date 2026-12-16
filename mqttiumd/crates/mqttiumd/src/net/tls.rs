@@ -550,27 +550,37 @@ impl Task {
 
     /// One attempt at the queued control records. Once active, the attempts
     /// of one control output share one write budget, counted from the first
-    /// (`Machine::control_pending`) and checked before each; the
-    /// handshake's deadline bounds its own (`handshake_turn`).
+    /// (`Machine::control_pending`) and judged only after an attempt that
+    /// leaves some outstanding; drained, the output's budget ends with it.
+    /// The handshake's deadline bounds its own (`handshake_turn`).
     fn flush_control(&mut self) -> Result<Flush, &'static str> {
         if !self.state.wants_write() {
             return Ok(Flush::Sent(0));
         }
-        if matches!(self.machine.phase, Phase::Active) {
-            let now = self.core.write_now();
-            let first = *self.machine.control_pending.get_or_insert(now);
-            if now >= first + WRITE_TIMEOUT {
+        let active = matches!(self.machine.phase, Phase::Active);
+        if active && self.machine.control_pending.is_none() {
+            self.machine.control_pending = Some(self.core.write_now());
+        }
+        let mut writer = CiphertextOut { core: &self.core };
+        let flushed = match self.state.write_tls(&mut writer) {
+            Ok(0) => return Err("tls_write_zero"),
+            Ok(count) => Flush::Sent(count),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Flush::Interrupted,
+            Err(error) if retryable(&error) => Flush::Sent(0),
+            Err(_) => return Err("tls_write_io"),
+        };
+        if active {
+            if !self.state.wants_write() {
+                self.machine.control_pending = None;
+            } else if self
+                .machine
+                .control_pending
+                .is_some_and(|first| self.core.write_now() >= first + WRITE_TIMEOUT)
+            {
                 return Err("tls_control_write_timeout");
             }
         }
-        let mut writer = CiphertextOut { core: &self.core };
-        match self.state.write_tls(&mut writer) {
-            Ok(0) => Err("tls_write_zero"),
-            Ok(count) => Ok(Flush::Sent(count)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(Flush::Interrupted),
-            Err(error) if retryable(&error) => Ok(Flush::Sent(0)),
-            Err(_) => Err("tls_write_io"),
-        }
+        Ok(flushed)
     }
 
     /// RFC 8446 §6.1: close_notify precedes the end of the write side unless
@@ -1248,13 +1258,11 @@ impl Task {
         self.machine
             .watermark
             .advance(&self.core, in_progress, held);
-        if self.machine.output.is_none() && self.state.wants_write() {
-            let now = self.core.write_now();
-            let first = *self.machine.control_pending.get_or_insert(now);
-            if now >= first + WRITE_TIMEOUT {
-                return Err("tls_control_write_timeout");
-            }
-        } else {
+        // A control output's budget starts at its first attempt and is
+        // judged after each (`flush_control`), not at the end of a burst:
+        // an answer still queued is attempted by the next turn, which its
+        // timer (`deadline`) or an unsettled turn brings.
+        if self.machine.output.is_some() || !self.state.wants_write() {
             self.machine.control_pending = None;
         }
         progress |= self.input_turn(scratch)?;
