@@ -65,10 +65,7 @@ fn records(
 fn stop_after_read_turn(
     runtime: &Runtime<'_>,
     generation: ConnectionGeneration,
-) -> (
-    std::sync::mpsc::Receiver<()>,
-    std::sync::mpsc::Sender<()>,
-) {
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
     let (reached, at_end) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     runtime.peers[&generation].io.after_read_turn(move || {
@@ -97,7 +94,9 @@ fn a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn() {
         publish.resize(1024, b'p');
         let (wire, lengths) = records(
             &mut client,
-            publish.chunks(publish.len() / net::BURST).map(<[u8]>::to_vec),
+            publish
+                .chunks(publish.len() / net::BURST)
+                .map(<[u8]>::to_vec),
         );
         assert_eq!(lengths.len(), net::BURST);
         let reads: Vec<_> = lengths
@@ -138,10 +137,7 @@ fn a_tls_input_turn_reads_at_most_one_burst() {
         // 2048 bytes of QoS 0 PUBLISH, in `2 * BURST` records of 16 bytes.
         let mut publish = vec![0x30, 0xfd, 0x0f, 0, 1, b't'];
         publish.resize(2048, b'p');
-        let (wire, lengths) = records(
-            &mut client,
-            publish.chunks(16).map(<[u8]>::to_vec),
-        );
+        let (wire, lengths) = records(&mut client, publish.chunks(16).map(<[u8]>::to_vec));
         assert_eq!(lengths.len(), 2 * net::BURST);
         let reads: Vec<_> = lengths
             .iter()
