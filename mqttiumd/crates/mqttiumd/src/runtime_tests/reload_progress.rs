@@ -64,6 +64,51 @@ fn with_direct_runtime(test: impl FnOnce(&mut Runtime<'_>, &Path)) {
     );
 }
 
+/// The store defers the first page of the purge: in a run with nothing
+/// else to do, the page is sent again after its pause and the event ends,
+/// on the direct store and with the threaded writer.
+#[test]
+fn a_deferred_page_is_sent_again_in_a_quiet_run() {
+    fn case(runtime: &mut Runtime<'_>, layout: &str) {
+        runtime.reload.test_deferrals = 1;
+        runtime.reload_begin_rules(narrowing_rules());
+        assert!(
+            served_until(runtime, QUIET, |r| r.reload.event.is_none()),
+            "{layout}: the event stalled: {:?}",
+            runtime.reload_pages()
+        );
+    }
+    with_direct_runtime(|runtime, _| {
+        quiesce(runtime);
+        case(runtime, "direct store");
+    });
+    with_runtime(128, |runtime, _| case(runtime, "threaded writer"));
+}
+
+/// While a deferred page waits for its pause, the wait the coordinator
+/// computes ends no later than the instant the page is sent again (the
+/// oracle of the wait's bound requires the same instant from every
+/// source).
+#[test]
+fn the_wait_ends_when_a_deferred_page_is_due() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        runtime.reload.test_deferrals = 1;
+        runtime.reload_begin_rules(narrowing_rules());
+        until_reconciled(runtime, |r| r.reload_pages().is_some_and(|p| p.3));
+        let now = Instant::now();
+        // Nothing else bounds the wait meanwhile.
+        runtime.message_expiry_scan = now + Duration::from_secs(60);
+        runtime.scalars_moved();
+        let until = runtime.wait_until(now);
+        assert!(
+            until.is_some_and(|until| until <= now + Duration::from_millis(50)),
+            "the wait ends in {:?} with a page due within 50 ms",
+            until.map(|until| until.saturating_duration_since(now))
+        );
+    });
+}
+
 /// A QoS 1 publication of `t` with a Message Expiry Interval of 1 s.
 fn expiring(packet_id: u16) -> Vec<u8> {
     let [high, low] = packet_id.to_be_bytes();
