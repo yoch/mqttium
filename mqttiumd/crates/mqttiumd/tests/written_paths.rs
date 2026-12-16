@@ -198,3 +198,72 @@ fn a_pid_file_naming_a_file_the_broker_manages_refuses_the_start() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// The journal (`log_dest file`) and the store the command line chooses
+/// may take the name of no file the broker must leave as it is: a
+/// Mosquitto database found where Mosquitto would read it, named as the
+/// journal, as the journal's previous segment, or as the store by `--db`,
+/// and an access file named as the journal. The start is refused before
+/// anything is written, the message naming both, and the file is left as
+/// it was.
+#[test]
+fn a_journal_or_store_naming_a_file_the_broker_must_not_write_refuses_the_start() {
+    let found = "persistence true\npersistence_location ./\n";
+    let mut failures = Vec::new();
+    for (name, file, body, args, code) in [
+        (
+            "journal-is-mosquitto-db",
+            "mosquitto.db",
+            format!("{found}log_dest file ./mosquitto.db\n"),
+            &[][..],
+            "events_db_path_collision",
+        ),
+        (
+            "journal-previous-is-mosquitto-db",
+            "j.log.previous",
+            format!("{found}persistence_file j.log.previous\nlog_dest file ./j.log\n"),
+            &[][..],
+            "events_db_path_collision",
+        ),
+        (
+            "journal-is-access-file",
+            "access",
+            "acl_file ./access\nlog_dest file ./access\n".to_owned(),
+            &[][..],
+            "events_db_path_collision",
+        ),
+        (
+            "store-is-mosquitto-db",
+            "mosquitto.db",
+            format!("{found}log_dest none\n"),
+            &["--db", "mosquitto.db"][..],
+            "store_path_collision",
+        ),
+    ] {
+        let dir = temp_dir(name);
+        let sentinel: &[u8] = if name == "journal-is-access-file" {
+            b"topic readwrite #\n"
+        } else {
+            b"\x00\xb5\x00mosquitto db fixture"
+        };
+        std::fs::write(dir.join(file), sentinel).unwrap();
+        // A journal of an earlier run: opening the journal rotates it.
+        std::fs::write(dir.join("j.log"), b"{}\n").unwrap();
+        std::fs::write(
+            dir.join("m.conf"),
+            format!("listener 0 127.0.0.1\nallow_anonymous true\n{body}"),
+        )
+        .unwrap();
+        let mut command = vec!["-c", "m.conf"];
+        command.extend_from_slice(args);
+        let (exit, stderr) = refused_start(&dir, &command);
+        let after = std::fs::read(dir.join(file)).ok();
+        if after.as_deref() != Some(sentinel) {
+            failures.push(format!("{name}: {file} became {after:?}: {stderr}"));
+        } else if exit != Some(2) || !stderr.contains(code) || !stderr.contains(file) {
+            failures.push(format!("{name}: exit {exit:?}: {stderr}"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
