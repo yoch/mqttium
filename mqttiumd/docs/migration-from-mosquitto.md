@@ -161,7 +161,8 @@ Refusals after the file is read print `mqttiumd: MESSAGE`, then
 ## Start-up report
 
 On standard error, before anything is bound: one line per warning, then the
-store.
+store. A line that cannot be written (a stream closed, a pipe nobody reads)
+is dropped and the start goes on.
 
 ```text
 mqttiumd: warning: WARNING

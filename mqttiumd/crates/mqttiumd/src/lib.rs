@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod codec;
 pub mod config;
+pub mod console;
 pub mod delivery_shard;
 pub(crate) mod emission;
 
