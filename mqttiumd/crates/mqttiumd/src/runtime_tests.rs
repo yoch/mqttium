@@ -12157,3 +12157,6 @@ mod connect_read_record;
 
 #[path = "runtime_tests/connect_take_budget.rs"]
 mod connect_take_budget;
+
+#[path = "runtime_tests/read_deferral_wait.rs"]
+mod read_deferral_wait;
