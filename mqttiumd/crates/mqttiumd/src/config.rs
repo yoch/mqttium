@@ -3327,6 +3327,42 @@ log_dest file ./events.jsonl
         }
     }
 
+    /// `use_identity_as_username` or `use_subject_as_username` before the
+    /// first `listener` line, without `port`, applies to the default
+    /// listener, which is not started: refused like the other settings
+    /// written there, whatever the kind of the first listener and the
+    /// value. With `port`, the default listener is started and plain: the
+    /// line is accepted and changes nothing there.
+    #[test]
+    fn certificate_identity_settings_before_the_first_listener_are_not_lost() {
+        let pinned = "listener 8883\ncertfile s.pem\nkeyfile k.pem\ncafile ca.pem\nrequire_certificate true\nmqttiumd_identities ids.json\n";
+        let server_only = "listener 8883\ncertfile s.pem\nkeyfile k.pem\n";
+        let plain = "listener 1883\nallow_anonymous true\n";
+        for option in ["use_identity_as_username", "use_subject_as_username"] {
+            for value in ["true", "false"] {
+                for (kind, first) in [("plain", plain), ("tls", server_only), ("pinned", pinned)] {
+                    let name = format!("{option}-{value}-before-{kind}");
+                    let report = refused(&name, &format!("{option} {value}\n{first}"));
+                    assert!(
+                        report
+                            .errors
+                            .iter()
+                            .any(|e| e.contains(&format!("`{option}` before the first `listener`"))),
+                        "{name}: {:?}",
+                        report.errors
+                    );
+                }
+                for (kind, first) in [("plain", plain), ("tls", server_only)] {
+                    let parsed = accepted(
+                        &format!("{option}-{value}-with-port-before-{kind}"),
+                        &format!("port 1884\nallow_anonymous true\n{option} {value}\n{first}"),
+                    );
+                    assert_eq!(parsed.listeners.len(), 2);
+                }
+            }
+        }
+    }
+
     /// Access files that differ across listeners: `check-config` reports
     /// the refusal the start gives, with the same message.
     #[test]
