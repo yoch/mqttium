@@ -298,3 +298,29 @@ fn a_pingreq_sent_during_a_broker_stall_is_answered() {
         }
     }
 }
+
+/// A CONNECT sent in time, while the broker is stopped past the CONNECT
+/// deadline (3 s), is answered: the peer's CONNECT arrived in time, and the
+/// session open has its own budget from the instant the broker takes it.
+#[test]
+fn a_connect_sent_during_a_broker_stall_is_answered() {
+    for mode in MODES {
+        let mut broker = Broker::start(mode);
+        let mut stream = client(&broker);
+        // The connection is accepted before the stall.
+        thread::sleep(Duration::from_millis(300));
+        let (stopped, continued) =
+            broker.stalled(|| stream.write_all(&connect(b"late-connect", 30)).unwrap());
+        let answer = read_packet(&mut stream);
+        let answered = Instant::now();
+        if !matches!(&answer, Ok((0x20, body)) if body[1] == 0) {
+            panic!(
+                "{mode:?}: {answer:?}; stalled {:?} (CONNECT deadline 3 s), answer read {:?} \
+                 after the continue; {}",
+                continued - stopped,
+                answered - continued,
+                broker.diagnosis()
+            );
+        }
+    }
+}

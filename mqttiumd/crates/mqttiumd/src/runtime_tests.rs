@@ -12150,3 +12150,6 @@ mod keep_alive_read_record;
 
 #[path = "runtime_tests/keep_alive_tls_turn.rs"]
 mod keep_alive_tls_turn;
+
+#[path = "runtime_tests/connect_read_record.rs"]
+mod connect_read_record;
