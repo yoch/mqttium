@@ -10838,29 +10838,45 @@ impl Runtime<'_> {
         true
     }
 
-    /// Settles the Client Identifier of a CONNECT (an assigned one for an
-    /// empty identifier). Today the identifier is taken as sent.
-    #[allow(clippy::unnecessary_wraps)]
-    fn connect_identify(
+    /// Judges an empty ClientID by the rules that read only the CONNECT
+    /// and its listener's settings, before the credentials: MQTT 3.1.1
+    /// MQTT-3.1.3-8 answers return code 2 to a zero-byte ClientId with
+    /// CleanSession 0 whoever sends it, as Mosquitto judges the ClientID
+    /// first. Nothing stored and no other client is read here: the
+    /// identifier assigned, and whether a session exists, are decided
+    /// after the credentials (`connect_identify`).
+    fn connect_client_id_rules(
         &mut self,
         generation: ConnectionGeneration,
-        connect: &mut codec::Connect,
+        connect: &codec::Connect,
     ) -> Result<bool, Failure> {
         if !connect.client_id.is_empty() {
             return Ok(true);
         }
-        // The listener's setting decides; the pinned-certificate mode binds
-        // ClientIDs to certificates and assigns none.
-        let listener = self
+        #[cfg(feature = "mutants")]
+        if crate::mutant::active(crate::mutant::Mutant::ClientIdJudgedAfterCredentials) {
+            return Ok(true);
+        }
+        self.empty_client_id_allowed(generation, connect)
+    }
+
+    /// Whether the listener of `generation` serves this empty ClientID
+    /// (`codec::check_client_id`); otherwise refuses it. The listener's
+    /// setting decides; the pinned-certificate mode binds ClientIDs to
+    /// certificates and assigns none.
+    fn empty_client_id_allowed(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &codec::Connect,
+    ) -> Result<bool, Failure> {
+        let allowed = self
             .peers
             .get(&generation)
-            .and_then(|peer| self.listeners.get(peer.listener.index()));
-        let allowed = listener.is_some_and(|listener| {
-            !listener.mode.is_pinned() && listener.scope.allow_zero_length_clientid != Some(false)
-        });
-        let prefix = listener
-            .and_then(|listener| listener.scope.auto_id_prefix.clone())
-            .unwrap_or_else(|| crate::config::DEFAULT_AUTO_ID_PREFIX.to_owned());
+            .and_then(|peer| self.listeners.get(peer.listener.index()))
+            .is_some_and(|listener| {
+                !listener.mode.is_pinned()
+                    && listener.scope.allow_zero_length_clientid != Some(false)
+            });
         if let Err(error) = codec::check_client_id(
             connect.version,
             connect.clean_start,
@@ -10870,6 +10886,33 @@ impl Runtime<'_> {
             self.connect_refused(generation, error)?;
             return Ok(false);
         }
+        Ok(true)
+    }
+
+    /// Settles the Client Identifier of a CONNECT: an empty one is
+    /// assigned an identifier held by no session nor pending CONNECT.
+    fn connect_identify(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &mut codec::Connect,
+    ) -> Result<bool, Failure> {
+        if !connect.client_id.is_empty() {
+            return Ok(true);
+        }
+        // The mutant judges the ClientID's own rules here, once the
+        // credentials admitted the client.
+        #[cfg(feature = "mutants")]
+        if crate::mutant::active(crate::mutant::Mutant::ClientIdJudgedAfterCredentials)
+            && !self.empty_client_id_allowed(generation, connect)?
+        {
+            return Ok(false);
+        }
+        let prefix = self
+            .peers
+            .get(&generation)
+            .and_then(|peer| self.listeners.get(peer.listener.index()))
+            .and_then(|listener| listener.scope.auto_id_prefix.clone())
+            .unwrap_or_else(|| crate::config::DEFAULT_AUTO_ID_PREFIX.to_owned());
         // 128 random bits; an identifier held by a live or detached
         // session, or by a pending session request, is drawn again, at most
         // four times: an assigned identifier never takes over a session.
@@ -10953,9 +10996,10 @@ impl Runtime<'_> {
     }
 
     /// Decides the CONNECT's credentials and sets the connection's
-    /// principal: the first hook, so that nothing about the Client
-    /// Identifier (its validity, its assignment, whether its session
-    /// exists) is computed or told before the client is admitted.
+    /// principal: before anything about the Client Identifier that reads
+    /// stored state or another client (its assignment, whether its session
+    /// exists or whose it is) is computed or told; only the ClientID's own
+    /// rules precede it (`connect_client_id_rules`).
     fn connect_credentials(
         &mut self,
         generation: ConnectionGeneration,
@@ -11162,7 +11206,8 @@ impl Runtime<'_> {
         // The hooks run in this order; each returns false once it has
         // refused or closed the connection.
         let mut connect = connect;
-        if !self.connect_credentials(generation, &connect)?
+        if !self.connect_client_id_rules(generation, &connect)?
+            || !self.connect_credentials(generation, &connect)?
             || !self.connect_identify(generation, &mut connect)?
             || !self.connect_authorize(generation, &connect)?
             || !self.connect_settings(generation, &mut connect)?

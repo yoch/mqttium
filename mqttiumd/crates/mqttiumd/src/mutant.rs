@@ -154,6 +154,8 @@ mutants! {
         "An MQTT 3.1.1 CONNECT with an empty ClientId is refused with return code 5 (Not authorized) instead of 2 (MQTT 3.1.1 MQTT-3.1.3-8).";
     LegacyLongClientIdNotAuthorized => "legacy-long-client-id-not-authorized",
         "An MQTT 3.1.1 ClientId longer than the profile is refused with return code 5 (Not authorized) instead of 2 (MQTT 3.1.1 MQTT-3.1.3-9).";
+    ClientIdJudgedAfterCredentials => "client-id-judged-after-credentials",
+        "An empty ClientId's own rules (MQTT 3.1.1 CleanSession 0, `allow_zero_length_clientid false`) are judged only once the credentials admit the client: one whose credentials fail is refused with return code 5 (Not authorized) instead of 2 (MQTT 3.1.1 MQTT-3.1.3-8).";
     LegacyRefusalKeptOpen => "legacy-refusal-kept-open",
         "An MQTT 3.1.1 CONNACK refusal is written but the connection stays open (MQTT 3.1.1 MQTT-3.2.2-5).";
     LegacyConnackSuccessCode => "legacy-connack-success-code",
