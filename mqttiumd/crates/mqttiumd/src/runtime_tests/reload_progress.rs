@@ -319,3 +319,59 @@ fn a_setting_that_needs_a_restart_is_compared_with_the_running_value() {
         assert_eq!(restarts(directory), vec![(1, named.clone()), (2, named)]);
     });
 }
+
+/// The message-expiry sweep's answer is lost after its page committed
+/// (the writer's seam that drops a successful answer; the store itself
+/// answers an uncertain commit with a failure). Under a queue bound the
+/// same page sent again finds nothing, and the copies it removed would
+/// stay counted: the lost answer stops the run instead. Without a bound
+/// the page is sent again (the cases of the retry).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_lost_sweep_answer_under_a_queue_bound_stops_the_run() {
+    let reading = |tick| SessionClockReading {
+        domain: [0x60; 32],
+        tick,
+    };
+    const START: u64 = 1_000_000_000_000;
+    let clock = Arc::new(FakeClock::new(reading(START)));
+    let controls = Directory::new();
+    let hooks = Hooks {
+        directory: Some(controls.0.clone()),
+        pause: vec![],
+    };
+    with_runtime_clock_hooks(128, clock.clone(), hooks, |runtime, directory| {
+        let (session, (source, mut publisher)) = queued_for_offline(runtime, 0);
+        runtime.packet(source, 0x32, expiring(1)).unwrap();
+        until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+        assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        assert_eq!(runtime.owner.queued_count(session), Some(1));
+        clock.set(reading(START + 2_000_000_000));
+        std::fs::write(controls.0.join("drop-next-message-expire-result"), b"drop").unwrap();
+        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.expire_messages().unwrap();
+        let unknown = next_control_reply(runtime);
+        assert!(matches!(
+            unknown,
+            ControlResponse::MessageExpiryUnknown { .. }
+        ));
+        assert_eq!(obligations(directory), 0, "the page did not commit");
+        match runtime.apply_control_response(unknown) {
+            Err(failure) => assert_eq!(failure.code, "message_expiry_result_unknown"),
+            Ok(()) => {
+                // The page is sent again and finds nothing.
+                runtime.expire_messages().unwrap();
+                let reply = next_control_reply(runtime);
+                runtime.apply_control_response(reply).unwrap();
+                until(runtime, |r| {
+                    r.inputs.is_empty() && r.message_expiry_input.is_none()
+                });
+                assert_eq!(
+                    runtime.owner.queued_count(session),
+                    Some(0),
+                    "a copy the store removed is still counted"
+                );
+            }
+        }
+    });
+}
