@@ -2032,6 +2032,20 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             ("tls_version", default.tls_version.is_some()),
             ("mqttiumd_identities", default.identities.is_some()),
             (
+                "use_identity_as_username",
+                default
+                    .identity
+                    .iter()
+                    .any(|&(option, ..)| option == IdentityOption::Identity),
+            ),
+            (
+                "use_subject_as_username",
+                default
+                    .identity
+                    .iter()
+                    .any(|&(option, ..)| option == IdentityOption::Subject),
+            ),
+            (
                 "security settings (per_listener_settings true)",
                 default.security != SecurityScope::default(),
             ),
