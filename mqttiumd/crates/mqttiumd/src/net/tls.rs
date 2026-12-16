@@ -2977,6 +2977,91 @@ mod tests {
         }
     }
 
+    /// The answer to a key update has one write budget, from its first
+    /// attempt, judged only after an attempt that leaves it outstanding.
+    /// Refused at once, it keeps the transport's timer at that budget with
+    /// no readiness to come. Drained by an attempt past its deadline, it
+    /// completes: the transport goes on and its pending state is cleared,
+    /// so a second answer has a budget of its own. Still outstanding after
+    /// an attempt at its deadline (refused, short, interrupted), it ends
+    /// the transport after that attempt. An answer whose last attempt of a
+    /// burst was judged in time is not failed at the end of the burst.
+    #[test]
+    fn a_key_update_answer_has_one_budget_judged_after_its_attempts() {
+        use super::ScriptedWrite::{AtMost, Interrupted, WouldBlock};
+        let pki = pki();
+        // Refused, then drained past its deadline.
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        queue_key_update_answer(&mut task, &mut client, &mut scratch);
+        let start = Instant::now();
+        let deadline = start + WRITE_TIMEOUT;
+        connection.script_writes(&[WouldBlock]);
+        // The origin and the attempt's judgment, then past the deadline.
+        connection.set_write_clock(&[start, start, deadline + NS]);
+        let turn = task.turn(&mut scratch).unwrap();
+        assert_eq!(task.machine.control_pending, Some(start));
+        assert!(!turn.settled && turn.deadline == Some(deadline), "{turn:?}");
+        let before = connection.socket_writes();
+        task.turn(&mut scratch).unwrap();
+        assert_eq!(connection.socket_writes() - before, 1);
+        assert!(!task.state.wants_write(), "the answer is still queued");
+        assert_eq!(task.machine.control_pending, None);
+        // The client reads the frames sealed under the transport's new keys.
+        connection.try_send_outgoing(pingresp()).unwrap();
+        task.turn(&mut scratch).unwrap();
+        let mut frame = [0u8; 2];
+        client.read_exact(&mut frame).unwrap();
+        assert_eq!(frame, [0xd0, 0]);
+        // A second answer, ten budgets later, has its own budget.
+        queue_key_update_answer(&mut task, &mut client, &mut scratch);
+        let later = start + 10 * WRITE_TIMEOUT;
+        connection.script_writes(&[WouldBlock]);
+        connection.set_write_clock(&[later]);
+        task.turn(&mut scratch).unwrap();
+        assert_eq!(task.machine.control_pending, Some(later));
+        // Still outstanding after an attempt at its deadline.
+        for (kind, after, ends) in [
+            (WouldBlock, deadline - NS, false),
+            (WouldBlock, deadline, true),
+            (AtMost(1), deadline, true),
+            (Interrupted, deadline, true),
+            (Interrupted, deadline + NS, true),
+        ] {
+            let what = format!("{kind:?} at {after:?} for {deadline:?}");
+            let (mut task, connection, mut client, mut scratch) = direct(&pki);
+            queue_key_update_answer(&mut task, &mut client, &mut scratch);
+            connection.script_writes(&[WouldBlock, kind]);
+            connection.set_write_clock(&[start, start, after]);
+            task.turn(&mut scratch).unwrap();
+            let before = connection.socket_writes();
+            let turn = task.turn(&mut scratch);
+            assert_eq!(connection.socket_writes() - before, 1, "{what}");
+            if ends {
+                assert_eq!(turn.unwrap_err(), "tls_control_write_timeout", "{what}");
+            } else {
+                assert!(turn.is_ok(), "{what}: {turn:?}");
+                assert_eq!(task.machine.control_pending, Some(start), "{what}");
+            }
+        }
+        // A burst whose attempts were each judged in time: one refused, then
+        // a short write and a refusal. Its end reads the clock past the
+        // deadline; the answer waits for its next attempt, which drains it.
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        queue_key_update_answer(&mut task, &mut client, &mut scratch);
+        connection.script_writes(&[WouldBlock]);
+        connection.set_write_clock(&[start, start, start, start, deadline]);
+        task.turn(&mut scratch).unwrap();
+        connection.script_writes(&[AtMost(1), WouldBlock]);
+        let before = connection.socket_writes();
+        let turn = task.turn(&mut scratch);
+        assert_eq!(connection.socket_writes() - before, 2);
+        assert!(turn.is_ok(), "{turn:?}");
+        assert!(task.state.wants_write() && task.machine.control_pending == Some(start));
+        task.turn(&mut scratch).unwrap();
+        assert!(!task.state.wants_write());
+        assert_eq!(task.machine.control_pending, None);
+    }
+
     /// A TLS transport of `pool` on `server` with the test hooks `hooks`,
     /// its events written to `events`.
     #[cfg(feature = "test-hooks")]
