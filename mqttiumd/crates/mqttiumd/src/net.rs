@@ -1044,6 +1044,10 @@ pub(super) struct ConnCore {
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     pub(super) heard: AtomicU64,
+    /// An input turn may have taken bytes from the socket whose packets
+    /// are not yet recorded in `heard`: set before a turn that may read,
+    /// cleared after its record (`Connection::may_have_heard_since`).
+    pub(super) reading: AtomicBool,
     /// The watermark: every frame admitted up to this sequence number
     /// (`OutgoingState::admitted`) finished on the wire, written or expired
     /// before its first byte, and the receipt it asked for is in its
@@ -1505,6 +1509,7 @@ impl ConnCore {
             wake,
             ready,
             heard: AtomicU64::new(0),
+            reading: AtomicBool::new(false),
             published_seq: AtomicU64::new(0),
             flush_target: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
@@ -4505,18 +4510,26 @@ impl Connection {
         }
     }
 
-    /// Whether the peer's socket holds bytes the transport has not read
-    /// (one non-blocking peek); if so the transport is asked to run. Keep
-    /// Alive is judged only after these are read: a broker that stalled
-    /// hears what arrived in time before it judges the peer silent. Packets
-    /// already framed count from the instant they were read (`last_heard`),
-    /// taken by the core or not.
-    pub fn holds_unread_bytes(&self) -> bool {
-        let unread = matches!(self.core.stream.peek(&mut [0u8; 1]), Ok(count) if count > 0);
-        if unread {
+    /// Whether the transport may have heard the peer since `mark`, a
+    /// `heard_mark` read before: the peer's socket holds bytes the
+    /// transport has not read (one non-blocking peek; the transport is then
+    /// asked to run), an input turn is between a read and the record of
+    /// what it framed, or a packet was recorded heard since `mark`. Keep
+    /// Alive is judged only when none holds: a broker that stalled hears
+    /// what arrived in time before it judges the peer silent, including
+    /// bytes its transport, running on another thread, has just taken
+    /// from the socket. Packets already framed count from the instant they
+    /// were read (`last_heard`), taken by the core or not.
+    ///
+    /// The order makes the answer exact: bytes taken from the socket
+    /// before the peek were taken by a turn that had set `reading`, and
+    /// clears it only after its record in `heard`.
+    pub fn may_have_heard_since(&self, mark: u64) -> bool {
+        if matches!(self.core.stream.peek(&mut [0u8; 1]), Ok(count) if count > 0) {
             self.core.link.notify();
+            return true;
         }
-        unread
+        self.core.reading.load(Ordering::SeqCst) || self.core.heard.load(Ordering::Acquire) != mark
     }
 
     /// Ends the connection. A plain task is stopped here: its socket is
@@ -6174,6 +6187,12 @@ impl Task {
             return Ok(progressed);
         };
         progressed |= !scratch.incoming_batch.is_empty();
+        // Bytes this turn takes from the socket are not yet recorded heard
+        // (`Connection::may_have_heard_since`).
+        let reading = self.read_owed;
+        if reading {
+            self.core.reading.store(true, Ordering::SeqCst);
+        }
         let mut heard_packet = false;
         let mut cached_fixed: Option<FrameObservation> = None;
         let mut source = ScratchSource {
@@ -6232,6 +6251,9 @@ impl Task {
                 }
             }
             record_heard(&self.core);
+        }
+        if reading {
+            self.core.reading.store(false, Ordering::Release);
         }
         ConnCore::park_unpaid_ack(
             &mut self.stalled,

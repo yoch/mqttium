@@ -12307,6 +12307,9 @@ impl Runtime<'_> {
         };
         let closing = p.closing();
         let capacity_wait = p.cold.as_deref().and_then(|c| c.capacity_wait);
+        // Read before the instant Keep Alive runs from: a packet recorded
+        // after it defers the judgment.
+        let heard_mark = p.io.heard_mark();
         let last_heard_or_pkt = p.last_heard_or_packet(self.started);
         let expired = if let Some((code, since)) = closing {
             (now.saturating_duration_since(since) > CLOSE_FLUSH_FALLBACK).then_some(code)
@@ -12356,16 +12359,17 @@ impl Runtime<'_> {
             }
             None
         };
-        // Keep Alive is judged only once what the peer sent has been read:
-        // bytes still in its socket are read first (the transport is asked
-        // to run), and the deadline is checked again on a later pass
-        // (`Connection::holds_unread_bytes`).
+        // Keep Alive is judged only once what the peer sent has been read
+        // and recorded: bytes still in its socket are read first (the
+        // transport is asked to run), bytes its transport took and has not
+        // recorded yet, or a packet recorded since `heard_mark`, defer the
+        // judgment to a later pass (`Connection::may_have_heard_since`).
         let expired = expired.filter(|&code| {
             code != "keep_alive"
                 || !self
                     .peers
                     .get(&generation)
-                    .is_some_and(|p| p.io.holds_unread_bytes())
+                    .is_some_and(|p| p.io.may_have_heard_since(heard_mark))
         });
         if let Some(code) = expired {
             self.close_decided(generation, code)?;
