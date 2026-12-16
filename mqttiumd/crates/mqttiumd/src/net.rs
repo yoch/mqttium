@@ -8664,135 +8664,192 @@ mod tests {
         .to_string()
     }
 
-    /// A resumed coalesced write whose last byte the socket takes as the
-    /// write's budget runs out: the clock check after the write ends the
-    /// task with `write_timeout`, every byte gone, and `Task::finish`
-    /// retires every frame of the write Complete (`retire_written`), none
-    /// Failed. The socket's write returns once the budget it was given has
-    /// passed on the monotonic clock, so the check after it sees the
-    /// deadline whatever the scheduling; an attempt whose budget ran out
-    /// before it wrote is made again.
-    #[test]
-    fn a_coalesced_write_whose_last_byte_meets_its_deadline_retires_every_frame() {
-        let clock = SystemClock::new().unwrap();
-        let cancelled = AtomicBool::new(false);
-        for _ in 0..1000 {
+    /// One nanosecond of the write budgets' monotonic clock.
+    const NS: Duration = Duration::from_nanos(1);
+
+    /// A frame of `bytes`, correlated `sequence`, reported complete.
+    fn tracked(sequence: u64, bytes: &[u8]) -> Write {
+        Write {
+            correlation: correlation(sequence),
+            bytes: FrameBytes::from_slice(bytes),
+            payload: None,
+            expiry: None,
+            report: WriteReport::Complete,
+        }
+    }
+
+    /// The active write of `frames`, coalesced when there are several,
+    /// `offset` of its bytes gone, its budget ending at `deadline`.
+    fn active_write(frames: Vec<Write>, offset: usize, deadline: Instant) -> Active {
+        let mut active = if let [_] = frames.as_slice() {
+            Active::new(frames.into_iter().next().expect("one frame"))
+        } else {
+            let mut bytes = Vec::new();
+            for frame in &frames {
+                frame.append_to_vec(&mut bytes);
+            }
             let mut active = Active::new(Write {
                 correlation: None,
-                bytes: FrameBytes::from(vec![0x30; 5]),
+                bytes: FrameBytes::from(bytes),
                 payload: None,
                 expiry: None,
                 report: WriteReport::None,
             });
-            active.batch = vec![
-                (correlation(1), WriteReport::Complete, 2),
-                (correlation(2), WriteReport::Complete, 3),
-            ];
-            // The first byte left in an earlier turn.
-            active.offset = 1;
-            active.deadline = Instant::now() + Duration::from_millis(1);
-            let mut taken = 0usize;
-            let mut write = |head: &[u8], tail: &[u8], budget: Duration| {
-                let called = Instant::now();
-                while called.elapsed() < budget {
-                    std::hint::spin_loop();
-                }
-                taken = head.len() + tail.len();
-                Ok(taken)
-            };
-            let result = write_attempt(
-                &mut active,
-                &cancelled,
-                &clock,
-                &Instant::now,
-                &mut write,
-                &mut || true,
-            );
-            if taken == 0 {
-                assert_eq!(result, Err(WriteFailure::Failed("write_timeout")));
-                continue;
-            }
-            assert_eq!(taken, 4);
-            assert_eq!(result, Err(WriteFailure::Failed("write_timeout")));
-            assert_eq!(active.offset, active.frame.total_len());
-            let mut reports = Vec::new();
-            active.retire_written(&mut reports);
-            assert!(
-                active.batch.is_empty(),
-                "no frame of the write is left to fail"
-            );
-            let retired: Vec<_> = reports
+            active.batch = frames
                 .iter()
-                .map(|report| match report {
-                    Report::Written(Written::Complete { correlation, .. }) => *correlation,
-                    _ => panic!("not a completion"),
-                })
+                .map(|frame| (frame.correlation, frame.report, frame.total_len()))
                 .collect();
-            assert_eq!(retired, [correlation(1), correlation(2)]);
-            return;
-        }
-        panic!("no attempt wrote before its budget ran out");
+            active
+        };
+        active.offset = offset;
+        active.deadline = deadline;
+        active
     }
 
-    /// The same deadline for a single tracked frame: the socket takes its
-    /// last byte, the check after the write ends the task with
-    /// `write_timeout`, and the peer has the whole frame. `Task::finish`
-    /// reports it Complete to its owner, not Failed.
-    #[test]
-    fn a_single_frame_whose_last_byte_meets_its_deadline_is_reported_complete() {
-        let clock = SystemClock::new().unwrap();
-        let cancelled = AtomicBool::new(false);
-        for _ in 0..1000 {
-            let mut active = Active::new(Write {
-                correlation: correlation(1),
-                bytes: FrameBytes::from(vec![0x62, 2, 0, 1]),
-                payload: None,
-                expiry: None,
-                report: WriteReport::Complete,
-            });
-            // The first byte left in an earlier turn.
-            active.offset = 1;
-            active.deadline = Instant::now() + Duration::from_millis(1);
-            let mut taken = 0usize;
-            let mut write = |head: &[u8], tail: &[u8], budget: Duration| {
-                let called = Instant::now();
-                while called.elapsed() < budget {
-                    std::hint::spin_loop();
-                }
-                taken = head.len() + tail.len();
-                Ok(taken)
-            };
-            let result = write_attempt(
-                &mut active,
-                &cancelled,
-                &clock,
-                &Instant::now,
-                &mut write,
-                &mut || true,
-            );
-            if taken == 0 {
-                assert_eq!(result, Err(WriteFailure::Failed("write_timeout")));
-                continue;
-            }
-            assert_eq!(taken, 3);
-            assert_eq!(result, Err(WriteFailure::Failed("write_timeout")));
-            assert_eq!(active.offset, active.frame.total_len());
-            let (connection, _peer) = manual_pair();
-            let mut task = manual_task(&connection);
-            task.active = Some(Box::new(active));
-            Box::new(task).finish("write_timeout");
-            let mut written = Vec::new();
-            connection.drain_written(&mut written, 8);
-            assert!(
-                matches!(
-                    written.as_slice(),
-                    [Written::Complete { correlation: done, bytes: 4 }] if *done == correlation(1)
-                ),
-                "the frame the peer received whole: {written:?}"
-            );
-            return;
+    /// One PUBREL, or two coalesced, correlated from 1.
+    fn late_frames(coalesced: bool) -> Vec<Write> {
+        let mut frames = vec![tracked(1, &[0x62, 2, 0, 1])];
+        if coalesced {
+            frames.push(tracked(2, &[0x62, 2, 0, 2]));
         }
-        panic!("no attempt wrote before its budget ran out");
+        frames
+    }
+
+    /// A write the socket takes whole is complete whatever the clock reads
+    /// after it, and an overdue write is attempted before it is judged: the
+    /// budget is judged only after an attempt that leaves bytes. Single
+    /// and coalesced; the deadline crossed during the write, or before it
+    /// while the broker did not run and the peer drained its window.
+    #[test]
+    fn a_write_the_socket_takes_whole_completes_whatever_the_clock_reads() {
+        let session = FakeClock::new(reading(100));
+        let cancelled = control();
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        // The clock's reading before the attempt, and after it.
+        let schedules = [
+            (deadline - NS, deadline - NS),
+            (deadline - NS, deadline),
+            (deadline - NS, deadline + NS),
+            (deadline, deadline),
+            (deadline + NS, deadline + NS),
+        ];
+        for coalesced in [false, true] {
+            for (before, after) in schedules {
+                let mut active = active_write(late_frames(coalesced), 1, deadline);
+                let clock = Cell::new(before);
+                let writes = Cell::new(0);
+                let mut write = |head: &[u8], tail: &[u8], _: Duration| {
+                    writes.set(writes.get() + 1);
+                    clock.set(after);
+                    Ok(head.len() + tail.len())
+                };
+                let result = write_attempt(
+                    &mut active,
+                    &cancelled,
+                    &session,
+                    &|| clock.get(),
+                    &mut write,
+                    &mut || true,
+                );
+                let case = (before.duration_since(deadline - NS), after);
+                assert_eq!(
+                    (result, writes.get()),
+                    (Ok(Attempt::Done), 1),
+                    "coalesced {coalesced}, {case:?}"
+                );
+                assert_eq!(active.offset, active.frame.total_len());
+            }
+        }
+    }
+
+    /// A late completion at the task, run as the single-owner pass runs it
+    /// and under a reactor thread: a write whose budget ran out while the broker did
+    /// not run is resumed with room in the socket and leaves whole. Each of
+    /// its frames is reported complete once, the connection goes on, and
+    /// the next frame leaves.
+    #[test]
+    fn a_late_complete_write_keeps_the_connection_and_reports_each_frame_once() {
+        for coalesced in [false, true] {
+            for threaded in [false, true] {
+                let what = format!("coalesced {coalesced}, threaded {threaded}");
+                let frames = late_frames(coalesced);
+                let count = frames.len();
+                let mut expected: Vec<u8> = Vec::new();
+                for frame in &frames {
+                    frame.append_to_vec(&mut expected);
+                }
+                let deadline = Instant::now() + WRITE_TIMEOUT;
+                let active = active_write(frames, 1, deadline);
+                let (server, mut peer) = socket_pair();
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let pool = Reactors::new(1).unwrap();
+                let (core, connection) = if threaded {
+                    open_on(&pool, server, Wake::new(), None, false).unwrap()
+                } else {
+                    open(server, Wake::new(), None, false).unwrap()
+                };
+                // The broker resumes one nanosecond past the deadline.
+                connection.set_write_clock(&[deadline + NS]);
+                let mut task = manual_task(&connection);
+                task.active = Some(Box::new(active));
+                task.watermark.took(count);
+                let mut manual = None;
+                if threaded {
+                    pool.register(&core.link, Box::new(task));
+                } else {
+                    manual = Some(task);
+                }
+                let mut scratch = ReactorScratch::new();
+                // The single-owner pass runs the task's turns on its own
+                // thread, as here; a reactor thread runs them on its own.
+                let mut run = || {
+                    if let Some(task) = manual.as_mut() {
+                        for _ in 0..2 {
+                            if let Err(code) = task.turn(&mut scratch) {
+                                panic!("{what}: the task ended with {code}");
+                            }
+                        }
+                    }
+                };
+                run();
+                let mut received = vec![0; expected.len() - 1];
+                peer.read_exact(&mut received)
+                    .unwrap_or_else(|e| panic!("{what}: {e}: {:?}", connection.terminal_reason()));
+                assert_eq!(received, expected[1..], "{what}");
+                let mut written = Vec::new();
+                let end = Instant::now() + Duration::from_secs(2);
+                while written.len() < count && Instant::now() < end {
+                    run();
+                    connection.drain_written(&mut written, 8);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(
+                    completed(&written),
+                    (1..=count as u64).map(correlation).collect::<Vec<_>>(),
+                    "{what}"
+                );
+                assert_eq!(connection.terminal_reason(), None, "{what}");
+                // The next frame leaves, with its own receipt.
+                connection
+                    .try_send_outgoing(tracked(9, &[0xd0, 0]))
+                    .unwrap();
+                run();
+                let mut next = [0u8; 2];
+                peer.read_exact(&mut next)
+                    .unwrap_or_else(|e| panic!("{what}: {e}: {:?}", connection.terminal_reason()));
+                assert_eq!(next, [0xd0, 0], "{what}");
+                written.clear();
+                let end = Instant::now() + Duration::from_secs(2);
+                while written.is_empty() && Instant::now() < end {
+                    run();
+                    connection.drain_written(&mut written, 8);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(completed(&written), [correlation(9)], "{what}");
+                assert_eq!(connection.terminal_reason(), None, "{what}");
+                connection.close();
+            }
+        }
     }
 
     /// Q1's frames and the correlation each was submitted with.
