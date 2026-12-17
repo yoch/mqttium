@@ -150,7 +150,7 @@ pub(crate) const READ_DEFER_STEP: Duration = Duration::from_millis(20);
 /// `DISCONNECT` / refusal `CONNACK` frame cannot flush onto a genuinely
 /// stalled socket; healthy sockets retire immediately upon that frame's own
 /// `Written::Complete` receipt.
-const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
+pub(crate) const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
 /// How long a maintenance request a `log` store deferred (its log at the
 /// cap of its second segment while the checkpoint image is written) waits
 /// before it is sent again.
