@@ -31,6 +31,8 @@ use crate::wake::Wake;
 
 #[cfg(test)]
 mod half_close_tests;
+#[cfg(all(loom, test))]
+mod loom_tests;
 pub(crate) mod reactor;
 mod tls;
 
