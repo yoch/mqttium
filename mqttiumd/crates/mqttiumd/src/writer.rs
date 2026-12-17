@@ -3671,13 +3671,16 @@ pub(crate) enum StartupAnswer {
     ClosedCollection,
 }
 
+/// What a test does before a start-up answer (`BEFORE_STARTUP_ANSWER`).
+#[cfg(test)]
+pub(crate) type StartupAnswerSeam = Box<dyn FnMut(StartupAnswer)>;
+
 #[cfg(test)]
 thread_local! {
     /// What a test does on its thread's writer right before the writer
     /// answers a `StartupAnswer` request: it may hold the answer.
-    pub(crate) static BEFORE_STARTUP_ANSWER: std::cell::RefCell<
-        Option<Box<dyn FnMut(StartupAnswer)>>,
-    > = const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_STARTUP_ANSWER: std::cell::RefCell<Option<StartupAnswerSeam>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The writer is about to answer `answer` (`BEFORE_STARTUP_ANSWER`).
