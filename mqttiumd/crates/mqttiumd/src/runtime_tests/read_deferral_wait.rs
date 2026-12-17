@@ -134,8 +134,14 @@ impl ArmedLater {
     }
 }
 
-/// A connection with Keep Alive 1, its CONNACK read and its transport at
-/// rest.
+/// The Keep Alive of the connections of these cases, in seconds: long
+/// enough that a connection whose CONNACK waits in real time (behind a
+/// transport thread another test holds) is not closed before the frozen
+/// clock reaches its deadline.
+const KEEP_ALIVE: u16 = 10;
+
+/// A connection with Keep Alive `KEEP_ALIVE`, its CONNACK read and its
+/// transport at rest.
 fn keep_alive_peer(
     runtime: &mut Runtime<'_>,
     client_id: &[u8],
@@ -145,7 +151,7 @@ fn keep_alive_peer(
         .connect(
             generation,
             codec::Connect {
-                keep_alive: 1,
+                keep_alive: KEEP_ALIVE,
                 ..connect_packet(client_id)
             },
         )
@@ -272,7 +278,7 @@ fn a_packet_recorded_before_the_grace_ends_keeps_the_rate_bounded() {
         let clock = frozen_at(keep_alive_due(runtime, generation));
         let first = clock.now();
         let heard = first + net::PARTIAL_PACKET_TIMEOUT - Duration::from_millis(10);
-        let end = first + Duration::from_secs(8);
+        let end = heard + Duration::from_millis(keep_alive_ms(KEEP_ALIVE)) + Duration::from_secs(3);
         let mut renewed = false;
         let mut armed_later = ArmedLater::new(generation, PeerDeadline::KeepAlive);
         let passes = served_passes(runtime, &clock, end, |runtime, now| {
