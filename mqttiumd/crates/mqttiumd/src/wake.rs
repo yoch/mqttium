@@ -1657,7 +1657,8 @@ mod tests {
 /// condvar wait never times out, so a signal lost between a waiter's last
 /// check and its sleep is a deadlock, which Loom reports. Bounds: two
 /// threads, lanes of one place, two values at most; each harness has its
-/// missing-recheck mutant.
+/// missing-recheck mutant. The publication harnesses (`publication_seen`)
+/// run the consumer and two producers at most, from a signal pending.
 #[cfg(all(loom, test))]
 pub(crate) mod loom_tests {
     use super::*;
@@ -1818,5 +1819,250 @@ pub(crate) mod loom_tests {
             "wake::loom_tests::loom_request_space_late_registration_mutant_fails",
             || request_space(true),
         );
+    }
+
+    /// One producer's publication followed by its signal (`Wake::wake`).
+    type Publish = Box<dyn FnOnce() + Send>;
+    /// The consumer's look at every lane of the kind: how many
+    /// publications it has read so far.
+    type Look = Box<dyn FnMut() -> usize>;
+    /// A kind of publication the broker makes before it signals: the
+    /// publish of each of `producers` producers and the consumer's look.
+    type Kind = fn(producers: usize, wake: &Wake) -> (Vec<Publish>, Look);
+
+    /// A count raised by a relaxed read-modify-write and read relaxed (a
+    /// counted lane's count).
+    fn relaxed_count(producers: usize, wake: &Wake) -> (Vec<Publish>, Look) {
+        let count = Arc::new(crate::sync::AtomicUsize::new(0));
+        let publish = (0..producers)
+            .map(|_| {
+                let (count, wake) = (Arc::clone(&count), wake.clone());
+                Box::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    wake.wake();
+                }) as Publish
+            })
+            .collect();
+        (publish, Box::new(move || count.load(Ordering::Relaxed)))
+    }
+
+    /// A flag of each producer, stored with release and loaded with
+    /// acquire (a pending flag, an end marker).
+    fn released_flag(producers: usize, wake: &Wake) -> (Vec<Publish>, Look) {
+        let flags: Vec<_> = (0..producers)
+            .map(|_| Arc::new(AtomicBool::new(false)))
+            .collect();
+        let publish = flags
+            .iter()
+            .map(|flag| {
+                let (flag, wake) = (Arc::clone(flag), wake.clone());
+                Box::new(move || {
+                    flag.store(true, Ordering::Release);
+                    wake.wake();
+                }) as Publish
+            })
+            .collect();
+        let look = move || {
+            flags
+                .iter()
+                .filter(|flag| flag.load(Ordering::Acquire))
+                .count()
+        };
+        (publish, Box::new(look))
+    }
+
+    /// A signalled lane of each producer: a mutex-backed queue whose
+    /// consumer skips the lock while `has_items` reads clear (acquire).
+    fn signalled_lane(producers: usize, wake: &Wake) -> (Vec<Publish>, Look) {
+        let (lanes, receivers): (Vec<_>, Vec<_>) =
+            (0..producers).map(|_| signalled::<u32>(1, wake)).unzip();
+        let publish = lanes
+            .into_iter()
+            .map(|lane| {
+                Box::new(move || {
+                    lane.try_send(7).unwrap();
+                }) as Publish
+            })
+            .collect();
+        let mut taken = Vec::new();
+        let look = move || {
+            for receiver in &receivers {
+                receiver.drain_into(&mut taken, 1);
+            }
+            taken.len()
+        };
+        (publish, Box::new(look))
+    }
+
+    /// A mutex-backed queue the consumer locks only while a count, raised
+    /// relaxed before the push, reads non-zero (an acceptor's lane).
+    fn counted_queue(producers: usize, wake: &Wake) -> (Vec<Publish>, Look) {
+        let queue = Arc::new((
+            crate::sync::AtomicUsize::new(0),
+            Mutex::new(VecDeque::new()),
+        ));
+        let publish = (0..producers)
+            .map(|_| {
+                let (queue, wake) = (Arc::clone(&queue), wake.clone());
+                Box::new(move || {
+                    queue.0.fetch_add(1, Ordering::Relaxed);
+                    queue.1.lock().unwrap().push_back(7_u32);
+                    wake.wake();
+                }) as Publish
+            })
+            .collect();
+        let mut taken = 0;
+        let look = move || {
+            while queue.0.load(Ordering::Relaxed) != 0 {
+                let Some(_) = queue.1.lock().unwrap().pop_front() else {
+                    break;
+                };
+                queue.0.fetch_sub(1, Ordering::Relaxed);
+                taken += 1;
+            }
+            taken
+        };
+        (publish, Box::new(look))
+    }
+
+    /// How the consumer sleeps after a look that found nothing new.
+    #[derive(Clone, Copy)]
+    enum Sleep {
+        /// The coordinator's wait (`Wake::wait_until`) with no bound.
+        Until,
+        /// A wait for a signal only (`Wake::wait_for`).
+        For,
+        /// The single owner's wait (`net::reactor::inline_wait`): it marks
+        /// itself sleeping, polls without blocking while a signal is
+        /// pending (`Wake::is_pending`) and otherwise blocks on its
+        /// eventfd, which a producer's alert writes while it sleeps; it
+        /// then consumes the signal (`Wake::take_pending`).
+        Inline,
+    }
+
+    /// The single owner's eventfd and `sleeping` flag (`Sleep::Inline`).
+    struct Owner {
+        sleeping: AtomicBool,
+        readable: Mutex<bool>,
+        written: Condvar,
+    }
+
+    impl Owner {
+        fn new() -> Self {
+            Self {
+                sleeping: AtomicBool::new(false),
+                readable: Mutex::new(false),
+                written: Condvar::new(),
+            }
+        }
+
+        /// `Shared::alert`: writes the eventfd if the owner sleeps.
+        fn alert(&self) {
+            if self.sleeping.load(Ordering::SeqCst) {
+                *self.readable.lock().unwrap() = true;
+                self.written.notify_one();
+            }
+        }
+
+        /// `inline_wait`'s poll (`Shared::sleep`) and its consumption of
+        /// the signal.
+        fn wait(&self, wake: &Wake) {
+            self.sleeping.store(true, Ordering::SeqCst);
+            let pending = wake.is_pending();
+            let mut readable = self.readable.lock().unwrap();
+            if !pending {
+                while !*readable {
+                    readable = self.written.wait(readable).unwrap();
+                }
+            }
+            *readable = false;
+            drop(readable);
+            self.sleeping.store(false, Ordering::SeqCst);
+            let _ = wake.take_pending();
+        }
+    }
+
+    /// For every publication and every sleep of its consumer: the consumer
+    /// never sleeps for good with a publication it has not read. Another
+    /// source's signal is pending when the producers start, so a producer's
+    /// own signal may coalesce into it; the consumer looks at the lanes,
+    /// sleeps after a look that found nothing new, and looks again.
+    fn publication_seen(kind: Kind, producers: usize, sleep: Sleep) {
+        model(move || {
+            let wake = Wake::new();
+            let owner = Arc::new(Owner::new());
+            if let Sleep::Inline = sleep {
+                let owner = Arc::clone(&owner);
+                wake.set_alert(std::sync::Arc::new(move || owner.alert()));
+            }
+            // Another source's signal, not consumed yet.
+            wake.wake();
+            let (publish, mut look) = kind(producers, &wake);
+            let threads: Vec<_> = publish.into_iter().map(loom::thread::spawn).collect();
+            while look() < producers {
+                match sleep {
+                    Sleep::Until => {
+                        wake.wait_until(None);
+                    }
+                    Sleep::For => {
+                        wake.wait_for(None);
+                    }
+                    Sleep::Inline => owner.wait(&wake),
+                }
+            }
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn loom_relaxed_count_one_producer_is_seen() {
+        publication_seen(relaxed_count, 1, Sleep::Until);
+    }
+
+    #[test]
+    fn loom_relaxed_count_two_producers_are_seen() {
+        publication_seen(relaxed_count, 2, Sleep::Until);
+    }
+
+    #[test]
+    fn loom_released_flag_one_producer_is_seen() {
+        publication_seen(released_flag, 1, Sleep::For);
+    }
+
+    #[test]
+    fn loom_released_flag_two_producers_are_seen() {
+        publication_seen(released_flag, 2, Sleep::For);
+    }
+
+    #[test]
+    fn loom_signalled_lane_one_producer_is_seen() {
+        publication_seen(signalled_lane, 1, Sleep::For);
+    }
+
+    #[test]
+    fn loom_signalled_lane_two_producers_are_seen() {
+        publication_seen(signalled_lane, 2, Sleep::For);
+    }
+
+    #[test]
+    fn loom_counted_queue_one_producer_is_seen() {
+        publication_seen(counted_queue, 1, Sleep::Until);
+    }
+
+    #[test]
+    fn loom_counted_queue_two_producers_are_seen() {
+        publication_seen(counted_queue, 2, Sleep::Until);
+    }
+
+    #[test]
+    fn loom_inline_owner_relaxed_count_two_producers_are_seen() {
+        publication_seen(relaxed_count, 2, Sleep::Inline);
+    }
+
+    #[test]
+    fn loom_inline_owner_signalled_lane_two_producers_are_seen() {
+        publication_seen(signalled_lane, 2, Sleep::Inline);
     }
 }
