@@ -11919,6 +11919,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
 mod boot_timer_stop;
 #[path = "runtime_tests/business_room.rs"]
 mod business_room;
+#[path = "runtime_tests/client_id_before_check.rs"]
+mod client_id_before_check;
 #[path = "runtime_tests/closing_coverage.rs"]
 mod closing_coverage;
 #[path = "runtime_tests/closing_record.rs"]
