@@ -785,7 +785,7 @@ fn peer_with_budget(
             shrink_listed: false,
             armed: 0,
             deadline_due: false,
-            keep_alive_deferred: (u64::MAX, 0),
+            keep_alive_deferred: ReadDeferral::NONE,
             active_ns: now_ns,
         },
     );

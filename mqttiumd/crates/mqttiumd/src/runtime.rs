@@ -138,6 +138,12 @@ const _: () = assert!(crate::writer::permits::Pool::Resolve.total() <= LIFECYCLE
 /// its CONNACK: a connection still pending after it is closed, silently
 /// when no answer for its session open is known.
 pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
+/// How long Keep Alive, deferred to read what the peer sent, waits before
+/// it is judged again (`Peer::keep_alive_grace`): the coordinator's passes
+/// for one such deadline are bounded by one per step over its grace, and a
+/// packet recorded meanwhile is served at the signal of its lane, not at
+/// the step.
+pub(crate) const READ_DEFER_STEP: Duration = Duration::from_millis(20);
 /// Bounded fallback deadline for retiring a closing peer whose terminal
 /// `DISCONNECT` / refusal `CONNACK` frame cannot flush onto a genuinely
 /// stalled socket; healthy sockets retire immediately upon that frame's own
@@ -715,14 +721,49 @@ struct Peer {
     /// the connection's checks.
     deadline_due: bool,
     /// Keep Alive past its deadline, deferred to read what the peer sent
-    /// (`Runtime::peer_deadline_check`): the last packet heard the deadline
-    /// runs from, and the first deferral past it, in nanoseconds since
-    /// `Runtime::started`.
-    keep_alive_deferred: (u64, u64),
+    /// (`Runtime::peer_deadline_check`). Kept here rather than in `cold`: a
+    /// cold part allocated for a deferral would stay until something
+    /// cleared it, and a peer with one leaves the fast paths that require
+    /// none.
+    keep_alive_deferred: ReadDeferral,
     /// The last visit that found the connection active, in nanoseconds
     /// since `Runtime::started`.
     active_ns: u64,
 }
+/// Keep Alive deferred to read what the peer sent
+/// (`Peer::keep_alive_grace`), in nanoseconds since `Runtime::started`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadDeferral {
+    /// The last packet heard the deferred deadline runs from; `u64::MAX`
+    /// for none.
+    basis: u64,
+    /// The first deferral past it, from which the grace runs.
+    first: u64,
+    /// The instant the deadline is judged again: later than the last
+    /// deferral, and never earlier than before it.
+    recheck: u64,
+}
+
+impl ReadDeferral {
+    const NONE: Self = Self {
+        basis: u64::MAX,
+        first: 0,
+        recheck: 0,
+    };
+}
+
+/// `at` in nanoseconds since `started`.
+#[inline]
+fn ns_since(started: Instant, at: Instant) -> u64 {
+    u64::try_from(at.saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// `span` in nanoseconds.
+#[inline]
+fn span_ns(span: Duration) -> u64 {
+    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// The packets kept behind a waiting publication: one more lane of them,
 /// and no more bytes than one packet of the largest size.
 const BEHIND_PACKETS: usize = net::INPUT_SLOTS;
@@ -862,17 +903,54 @@ impl Peer {
     /// for `PARTIAL_PACKET_TIMEOUT` from the first deferral past that
     /// deadline, not from the deadline. A packet heard since moves `basis`
     /// and starts a new grace at the next deadline it misses.
+    ///
+    /// The deadline is judged again one `READ_DEFER_STEP` later, and at the
+    /// end of the grace at the latest (`keep_alive_at`); past the grace, a
+    /// deferral (a packet recorded meanwhile) waits one step. The instant
+    /// is later than `now` and never moves earlier: the coordinator's wait
+    /// ends there, not at once.
     fn keep_alive_grace(&mut self, basis: Instant, now: Instant, started: Instant) -> bool {
-        let ns = |at: Instant| {
-            u64::try_from(at.saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX)
-        };
-        let (basis, now) = (ns(basis), ns(now));
-        if self.keep_alive_deferred.0 != basis {
-            self.keep_alive_deferred = (basis, now);
-            return true;
+        let (basis, now) = (ns_since(started, basis), ns_since(started, now));
+        if self.keep_alive_deferred.basis != basis {
+            self.keep_alive_deferred = ReadDeferral {
+                basis,
+                first: now,
+                recheck: now,
+            };
         }
-        Duration::from_nanos(now.saturating_sub(self.keep_alive_deferred.1))
-            <= net::PARTIAL_PACKET_TIMEOUT
+        let grace_end = self
+            .keep_alive_deferred
+            .first
+            .saturating_add(span_ns(net::PARTIAL_PACKET_TIMEOUT))
+            .saturating_add(1);
+        let step = now.saturating_add(span_ns(READ_DEFER_STEP));
+        let within = now < grace_end;
+        let recheck = if within { step.min(grace_end) } else { step };
+        self.keep_alive_deferred.recheck = self.keep_alive_deferred.recheck.max(recheck);
+        within
+    }
+
+    /// The instant Keep Alive, running from `basis` (the last packet heard
+    /// or taken), is judged at: strict, and, while it is deferred
+    /// (`keep_alive_grace`), at the deferral's next judgment when later.
+    /// The index arms it at this instant (`peer_deadlines::deadline_of`)
+    /// and the check decides on it (`Runtime::peer_deadline_check`). `None`
+    /// without Keep Alive or when not representable.
+    #[inline]
+    fn keep_alive_at(&self, basis: Instant, started: Instant) -> Option<Instant> {
+        if self.keep_alive == 0 {
+            return None;
+        }
+        let fire = peer_deadlines::fire_instant(
+            basis,
+            Duration::from_millis(keep_alive_ms(self.keep_alive)),
+            true,
+        )?;
+        let deferral = self.keep_alive_deferred;
+        if deferral.basis == u64::MAX || deferral.basis != ns_since(started, basis) {
+            return Some(fire);
+        }
+        Some(fire.max(started + Duration::from_nanos(deferral.recheck)))
     }
 
     /// Whether the queues of this connection are shrunk once it has been
@@ -4437,16 +4515,10 @@ impl Runtime<'_> {
                 fire_instant(since.max(self.credit_progress), CAPACITY_WAIT, true),
             );
         }
-        if peer.keep_alive != 0 {
-            owe(
-                PeerDeadline::KeepAlive,
-                fire_instant(
-                    peer.last_heard_or_packet(self.started),
-                    Duration::from_millis(keep_alive_ms(peer.keep_alive)),
-                    true,
-                ),
-            );
-        }
+        owe(
+            PeerDeadline::KeepAlive,
+            peer.keep_alive_at(peer.last_heard_or_packet(self.started), self.started),
+        );
         if peer.shrink_listed && peer.connected && !peer.pending && cold.is_none() {
             owe(
                 PeerDeadline::IdleShrink,
@@ -4668,7 +4740,7 @@ impl Runtime<'_> {
                 shrink_listed: false,
                 armed: 0,
                 deadline_due: false,
-                keep_alive_deferred: (u64::MAX, 0),
+                keep_alive_deferred: ReadDeferral::NONE,
                 active_ns: now_ns,
             },
         );
@@ -12349,16 +12421,15 @@ impl Runtime<'_> {
             now.saturating_duration_since(since.max(self.credit_progress)) > CAPACITY_WAIT
         }) {
             Some("input_capacity")
-        } else if p.keep_alive != 0
-                // The clock runs from the last complete packet the
-                // transport received, taken by the core or not: a peer
-                // the broker keeps hearing is not silent, a packet the
-                // broker holds does not stop the clock, and taking an
-                // old packet does not restart it. The time the core
-                // took a packet stands in only for a transport that
-                // has reported no reception.
-                && now.saturating_duration_since(last_heard_or_pkt)
-                    > Duration::from_millis(keep_alive_ms(p.keep_alive))
+        } else if p
+            // The clock runs from the last complete packet the transport
+            // received, taken by the core or not: a peer the broker keeps
+            // hearing is not silent, a packet the broker holds does not
+            // stop the clock, and taking an old packet does not restart
+            // it. The time the core took a packet stands in only for a
+            // transport that has reported no reception.
+            .keep_alive_at(last_heard_or_pkt, self.started)
+            .is_some_and(|at| now >= at)
         {
             Some("keep_alive")
         } else {
@@ -12395,7 +12466,11 @@ impl Runtime<'_> {
         // The deferral lets the broker read; it lasts the grace of
         // `Peer::keep_alive_grace` unless a packet is recorded: bytes that
         // frame no packet (TLS records without application data) do not
-        // hold it.
+        // hold it. A deferred deadline is judged again a step later
+        // (`READ_DEFER_STEP`), not at the next pass: its instant, the same
+        // here and in the index (`Peer::keep_alive_at`), moves past `now`,
+        // and the coordinator waits for it or for a signal, such as the
+        // lane's of a packet the peer sent meanwhile.
         let started = self.started;
         let expired = expired.filter(|&code| {
             code != "keep_alive"

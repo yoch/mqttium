@@ -492,7 +492,13 @@ frames what its last read decrypted before it ends, so a packet whose last
 record that read took is recorded heard in that turn. Past the Keep Alive
 deadline that wait lasts at most the partial-packet timeout from its first
 deferral: a peer whose bytes frame no packet (TLS records with no application
-data) is then closed for Keep Alive. The
+data) is then closed for Keep Alive. During the wait the broker judges the
+deadline again every 20 ms and at the end of the wait, not at every pass: a
+deferred deadline costs at most about 250 judgments of its connection, and a
+peer that keeps one deferred does not keep the broker busy. A packet that
+arrives meanwhile is served at once, as any packet is; a peer whose bytes have
+all been read, a byte of a packet and silence included, is not deferred and is
+closed at its deadline. The
 CONNECT deadline, 3 s from acceptance, is not yet judged that way: a CONNECT
 sent during a broker stall of 3 s or more can be closed without a CONNACK. Cancellation closes both socket halves. A started frame
 completes or its transport closes.
