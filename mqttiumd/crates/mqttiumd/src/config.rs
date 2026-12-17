@@ -2676,6 +2676,9 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     let limits = resolve_limits(&mut acc, any_tls, &listeners);
     let auth = resolve_auth(&mut acc, &listeners);
     resolve_warnings(&mut acc, &listeners);
+    if let Some(refusal) = acc.settings.bounds.tls_handshake_refusal(any_tls) {
+        acc.errors.push(refusal);
+    }
     acc.settings.startup_warnings = crate::settings::StartupWarnings(acc.warnings.clone());
 
     if let Some(facility) = acc.log_facility {

@@ -440,6 +440,11 @@ fn from_arguments(
     let tls = listeners
         .iter()
         .any(|listener| !matches!(listener.transport, config::ListenerTransport::Plain));
+    // The file's check saw only its own listeners: the command line's TLS
+    // options may make one a TLS listener.
+    if let Some(refusal) = settings.bounds.tls_handshake_refusal(tls) {
+        return Err(refusal);
+    }
     let (mode, reason) = serving_mode(io_threads, tls, delivery_shards)?;
     match mode {
         IoMode::SingleOwner => mqttiumd::net::configure_single_owner(),
