@@ -11957,6 +11957,8 @@ mod boot_timer_stop;
 mod business_room;
 #[path = "runtime_tests/check_deadline_busy.rs"]
 mod check_deadline_busy;
+#[path = "runtime_tests/check_retry_order.rs"]
+mod check_retry_order;
 #[path = "runtime_tests/client_id_before_check.rs"]
 mod client_id_before_check;
 #[path = "runtime_tests/closing_coverage.rs"]
