@@ -3991,8 +3991,11 @@ pub(crate) fn spawn_with_ready(
     )
 }
 
+/// `spawn_with_ready` on `pool` (tests): a test that stops the task in a
+/// hook stops a thread of a pool of its own, not one another test's
+/// connections share.
 #[cfg(test)]
-fn spawn_with_ready_on(
+pub(crate) fn spawn_with_ready_on(
     pool: &Reactors,
     stream: TcpStream,
     clock: Arc<dyn SessionClock>,
