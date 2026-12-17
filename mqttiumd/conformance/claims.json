@@ -1733,13 +1733,26 @@
         "source": "audit:L17-CLAIMS",
         "note": "The MUST of MQTT-3.1.3-8 has no condition on the credentials; the MAY and SHOULD of section 3.1.4 do not override it, and return code 2 satisfies both. The wrong password (checked off the coordinator) and the absent credentials (refused at once) take two distinct paths, both asserted; admitted credentials are the statement's other claim (empty-id-code-2)."
       },
-      "excludes": "Excludes a broker that, on a listener with a password file, no anonymous access and zero-byte ClientIds served (the default), answers a zero-byte ClientId with CleanSession 0 sent with a wrong password, or with no credentials, otherwise than by a CONNACK of exactly Session Present 0 and return code 2 followed by closing the connection.",
-      "reviewed": {
-        "by": "independent review, L17-CLAIMS",
-        "at": "e6f80e8c",
-        "witness": "1db31b4621bb1b4155d5eea764f72e97e133d3bab2e1269e838de1d019f866f5",
-        "mutant": "56500d2448f2ba0cb1dd3ed45a6be902c4f00919909c9f0adf220435725e4b20"
-      }
+      "excludes": "Excludes a broker that, on a listener with a password file, no anonymous access and zero-byte ClientIds served (the default), answers a zero-byte ClientId with CleanSession 0 sent with a wrong password, or with no credentials, otherwise than by a CONNACK of exactly Session Present 0 and return code 2 followed by closing the connection."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.3-8",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/client_id_busy_wire.rs",
+        "test": "a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected_while_checks_are_busy",
+        "package": "mqttiumd",
+        "target": "client_id_busy_wire",
+        "path": "a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected_while_checks_are_busy"
+      },
+      "assertion": "empty-id-code-2-busy-queue",
+      "mutant": {
+        "runtime": "client-id-judged-after-check-queued"
+      },
+      "mutant_does": "The password check of a CONNECT is queued before its empty ClientId's own rules are judged: while the check cannot be queued, a zero-byte ClientId with CleanSession 0 sent with a user name and a password is answered busy, return code 3, instead of 2",
+      "excludes": "Excludes a broker that, on a listener with a password file and no anonymous access, while the password checks of the client's address cannot be queued (shown by an ordinary ClientId answered return code 3), answers a zero-byte ClientId with CleanSession 0 sent with a user name and a password otherwise than by a CONNACK of exactly Session Present 0 and return code 2 followed by closing the connection.",
+      "needs": "review"
     },
     {
       "version": "3.1.1",
