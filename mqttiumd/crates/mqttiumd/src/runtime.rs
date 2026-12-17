@@ -8090,8 +8090,11 @@ impl Runtime<'_> {
                         // An absorbed input (a stale, repeated or unretained
                         // result) returned nothing anyone waits for.
                         if (facts.wakes_business || facts.returns_credit) && !absorbed {
+                            // Read from the clock, not the pass's reading:
+                            // a process stopped since that reading would
+                            // charge the stop to the waiting connections.
                             if self.capacity_waiters != 0 {
-                                self.credit_progress = self.clock_now();
+                                self.credit_progress = crate::mono::now();
                             }
                             // What the deferred packets wait for may be there
                             // now, whatever receipt pressure another input
