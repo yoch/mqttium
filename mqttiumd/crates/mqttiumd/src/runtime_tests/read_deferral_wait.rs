@@ -482,3 +482,174 @@ fn a_byte_and_silence_is_closed_at_the_connect_deadline() {
         );
     });
 }
+
+/// How long the whole process stops inside a pass in the witnesses below:
+/// longer than the grace.
+const STOP: Duration = READ_DEFER_GRACE.saturating_add(Duration::from_secs(1));
+
+/// The check of `generation` in a pass whose clock was read at `pass`,
+/// the process having stopped since then until the frozen clock: what a
+/// stop between the pass's clock read and the check leaves.
+fn checked_after_a_stop(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    pass: Instant,
+) {
+    runtime.pass_now = Some(pass);
+    let checked = runtime.peer_deadline_check(generation, pass, false, false);
+    runtime.pass_now = None;
+    checked.unwrap();
+}
+
+/// The process stops for longer than the grace after a pass read its
+/// clock, past the Keep Alive of a peer whose PINGREQ, sent in time, its
+/// transport read and has not recorded, and before the pass's check
+/// reaches the peer: the deferral the check records gives the grace from
+/// when the broker runs again, not from the pass's stale clock. The next
+/// pass defers the judgment again, and the PINGREQ is served in the pass
+/// its lane's signal causes.
+#[test]
+fn a_stop_inside_a_pass_does_not_spend_the_read_grace() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = keep_alive_peer(runtime, &pool, b"defer-stopped");
+        let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
+        let pass = keep_alive_due(runtime, generation);
+        let clock = frozen_at(pass + STOP);
+        checked_after_a_stop(runtime, generation, pass);
+        assert!(!ended(runtime, generation), "closed in its deferral");
+        runtime.turn_at(clock.now()).unwrap();
+        let open = !ended(runtime, generation);
+        drop(release);
+        assert!(
+            open,
+            "a stop inside a pass spent the grace of a PINGREQ sent in time"
+        );
+        served_on_signal(runtime, &clock, |r| {
+            readable(&mut client) || ended(r, generation)
+        });
+        assert_eq!(read_frame(&mut client), (0xD0, Vec::new()), "PINGRESP");
+        assert!(!ended(runtime, generation));
+    });
+}
+
+/// The same stop past the CONNECT deadline of a peer whose CONNECT, sent
+/// in time, its transport read and has not recorded: the CONNECT is taken
+/// and answered after the stop.
+#[test]
+fn a_stop_inside_a_pass_does_not_spend_the_connect_read_grace() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = accepted_peer_on(runtime, &pool);
+        let accepted = runtime.peers[&generation].created_instant(runtime.started);
+        let release = held_after_read(
+            runtime,
+            generation,
+            &mut client,
+            &connect_v311(b"connect-defer-stopped", true),
+        );
+        let pass = accepted + CONNECT_DEADLINE + Duration::from_nanos(1);
+        let clock = frozen_at(pass + STOP);
+        checked_after_a_stop(runtime, generation, pass);
+        assert!(!ended(runtime, generation), "closed in its deferral");
+        runtime.turn_at(clock.now()).unwrap();
+        let open = !ended(runtime, generation);
+        drop(release);
+        assert!(
+            open,
+            "a stop inside a pass spent the grace of a CONNECT sent in time"
+        );
+        served_on_signal(runtime, &clock, |r| {
+            r.peers.get(&generation).is_some_and(Peer::connect_taken) || ended(r, generation)
+        });
+        served_on_signal(runtime, &clock, |r| {
+            readable(&mut client) || ended(r, generation)
+        });
+        assert_eq!(read_frame(&mut client), (0x20, vec![0, 0]), "CONNACK");
+    });
+}
+
+/// After the same stop, a peer whose transport never records what it
+/// read is still closed for Keep Alive once the grace has passed from
+/// when the broker ran again: the stop moves the grace's start, not its
+/// bound.
+#[test]
+fn a_stop_inside_a_pass_leaves_the_read_grace_bounded() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = keep_alive_peer(runtime, &pool, b"defer-stopped-held");
+        let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
+        let pass = keep_alive_due(runtime, generation);
+        let clock = frozen_at(pass + STOP);
+        let resumed = clock.now();
+        checked_after_a_stop(runtime, generation, pass);
+        let mut closed_at = None;
+        served_passes(
+            runtime,
+            &clock,
+            resumed + READ_DEFER_GRACE + Duration::from_secs(1),
+            |r, now| {
+                if closed_at.is_none() && ended(r, generation) {
+                    closed_at = Some(now);
+                }
+            },
+        );
+        drop(release);
+        let closed_at = closed_at.expect("the grace held a peer that recorded nothing");
+        assert!(
+            closed_at > resumed + READ_DEFER_GRACE,
+            "closed {:?} after the broker ran again, within its grace",
+            closed_at - resumed
+        );
+        assert!(
+            closed_at <= resumed + READ_DEFER_GRACE + READ_DEFER_STEP,
+            "closed {:?} after the broker ran again",
+            closed_at - resumed
+        );
+    });
+}
+
+/// A CONNECT deferred at its deadline, then recorded by its transport
+/// within the grace, before a later pass's check reads the mark, and the
+/// process stops inside that pass past the grace: the grace is judged at
+/// the pass's clock, at which the CONNECT was received within it, and the
+/// next pass takes the CONNECT from its lane and answers it.
+#[test]
+fn a_connect_recorded_within_the_grace_is_answered_after_a_stop() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = accepted_peer_on(runtime, &pool);
+        let accepted = runtime.peers[&generation].created_instant(runtime.started);
+        let release = held_after_read(
+            runtime,
+            generation,
+            &mut client,
+            &connect_v311(b"connect-recorded-stopped", true),
+        );
+        let first = accepted + CONNECT_DEADLINE + Duration::from_nanos(1);
+        let clock = frozen_at(first);
+        let first = clock.now();
+        runtime.turn_at(first).unwrap();
+        assert!(!ended(runtime, generation), "closed in its deferral");
+        let mark = runtime.peers[&generation].io.heard_mark();
+        drop(release);
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.peers[&generation].io.heard_mark() == mark {
+            assert!(Instant::now() < deadline, "the transport did not record");
+            thread::sleep(Duration::from_millis(1));
+        }
+        clock.advance(STOP);
+        checked_after_a_stop(runtime, generation, first + Duration::from_secs(1));
+        assert!(
+            !ended(runtime, generation),
+            "closed although its CONNECT was received within the grace"
+        );
+        served_on_signal(runtime, &clock, |r| {
+            r.peers.get(&generation).is_some_and(Peer::connect_taken) || ended(r, generation)
+        });
+        served_on_signal(runtime, &clock, |r| {
+            readable(&mut client) || ended(r, generation)
+        });
+        assert_eq!(read_frame(&mut client), (0x20, vec![0, 0]), "CONNACK");
+    });
+}
