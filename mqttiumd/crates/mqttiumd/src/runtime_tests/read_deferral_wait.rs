@@ -12,10 +12,12 @@
 //! The run is served as the served loop serves it, with no periodic pass,
 //! on a frozen clock that each wait moves to the instant it ends at: the
 //! transport, held between its read and its record of the packet, raises
-//! no signal.
+//! no signal. It runs on a reactor of the test's own: holding it holds no
+//! other test's connection.
 use super::peer_deadlines::Uncapped;
 use super::*;
 use crate::mono::Frozen;
+use crate::net::reactor::Reactors;
 
 /// The passes a served run may make over a simulated second while one
 /// deadline is deferred: one per 20 ms of the deferral, and a few for the
@@ -135,13 +137,47 @@ impl ArmedLater {
     }
 }
 
+/// Moves the transport of `generation` to `pool`, a reactor of the
+/// test's own, on a new connection the test made: the client's end.
+fn on_own_reactor(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    pool: &Reactors,
+) -> TcpStream {
+    let (client, socket) = test_connection();
+    let io = net::spawn_with_ready_on(
+        pool,
+        socket,
+        runtime.clock.clone(),
+        runtime.wake.clone(),
+        (runtime.ready_peers.clone(), generation.get()),
+        runtime.system_clock,
+    )
+    .unwrap();
+    let previous = std::mem::replace(&mut runtime.peers.get_mut(&generation).unwrap().io, io);
+    previous.close();
+    runtime.retiring.push(previous);
+    client
+}
+
+/// `accepted_peer`, its transport on `pool`.
+fn accepted_peer_on(
+    runtime: &mut Runtime<'_>,
+    pool: &Reactors,
+) -> (ConnectionGeneration, TcpStream) {
+    let (generation, _) = accepted_peer(runtime);
+    (generation, on_own_reactor(runtime, generation, pool))
+}
+
 /// A connection with Keep Alive 1, its CONNACK read and its transport at
-/// rest.
+/// rest, on `pool`.
 fn keep_alive_peer(
     runtime: &mut Runtime<'_>,
+    pool: &Reactors,
     client_id: &[u8],
 ) -> (ConnectionGeneration, TcpStream) {
-    let (generation, mut client) = peer(runtime);
+    let (generation, _) = peer(runtime);
+    let mut client = on_own_reactor(runtime, generation, pool);
     runtime
         .connect(
             generation,
@@ -241,8 +277,9 @@ fn readable(client: &mut TcpStream) -> bool {
 /// after another at the same instant.
 #[test]
 fn a_deferred_keep_alive_is_judged_again_at_a_bounded_rate() {
+    let pool = Reactors::new(1).unwrap();
     with_runtime(128, |runtime, _| {
-        let (generation, mut client) = keep_alive_peer(runtime, b"defer-rate");
+        let (generation, mut client) = keep_alive_peer(runtime, &pool, b"defer-rate");
         let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
         let clock = frozen_at(keep_alive_due(runtime, generation));
         let end = clock.now() + Duration::from_secs(1);
@@ -265,8 +302,9 @@ fn a_deferred_keep_alive_is_judged_again_at_a_bounded_rate() {
 /// holds the CONNECT it read and has not recorded: the same bounded rate.
 #[test]
 fn a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate() {
+    let pool = Reactors::new(1).unwrap();
     with_runtime(128, |runtime, _| {
-        let (generation, mut client) = accepted_peer(runtime);
+        let (generation, mut client) = accepted_peer_on(runtime, &pool);
         let accepted = runtime.peers[&generation].created_instant(runtime.started);
         let release = held_after_read(
             runtime,
@@ -297,8 +335,9 @@ fn a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate() {
 /// peer is not closed meanwhile.
 #[test]
 fn a_packet_recorded_before_the_grace_ends_keeps_the_rate_bounded() {
+    let pool = Reactors::new(1).unwrap();
     with_runtime(128, |runtime, _| {
-        let (generation, mut client) = keep_alive_peer(runtime, b"defer-renewed");
+        let (generation, mut client) = keep_alive_peer(runtime, &pool, b"defer-renewed");
         let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
         let clock = frozen_at(keep_alive_due(runtime, generation));
         let first = clock.now();
@@ -341,8 +380,9 @@ fn a_packet_recorded_before_the_grace_ends_keeps_the_rate_bounded() {
 /// deferral's step delays no healthy peer.
 #[test]
 fn a_packet_arriving_during_a_keep_alive_deferral_is_served_at_once() {
+    let pool = Reactors::new(1).unwrap();
     with_runtime(128, |runtime, _| {
-        let (generation, mut client) = keep_alive_peer(runtime, b"defer-healthy");
+        let (generation, mut client) = keep_alive_peer(runtime, &pool, b"defer-healthy");
         let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
         let clock = frozen_at(keep_alive_due(runtime, generation));
         runtime.turn_at(clock.now()).unwrap();
@@ -361,8 +401,9 @@ fn a_packet_arriving_during_a_keep_alive_deferral_is_served_at_once() {
 /// answered without the clock moving.
 #[test]
 fn a_connect_arriving_during_its_deadline_deferral_is_served_at_once() {
+    let pool = Reactors::new(1).unwrap();
     with_runtime(128, |runtime, _| {
-        let (generation, mut client) = accepted_peer(runtime);
+        let (generation, mut client) = accepted_peer_on(runtime, &pool);
         let accepted = runtime.peers[&generation].created_instant(runtime.started);
         let release = held_after_read(
             runtime,
@@ -388,8 +429,9 @@ fn a_connect_arriving_during_its_deadline_deferral_is_served_at_once() {
 /// closed for Keep Alive at its deadline, not at the end of a grace.
 #[test]
 fn a_byte_and_silence_is_closed_at_the_keep_alive_deadline() {
+    let pool = Reactors::new(1).unwrap();
     with_runtime(128, |runtime, _| {
-        let (generation, mut client) = keep_alive_peer(runtime, b"defer-one-byte");
+        let (generation, mut client) = keep_alive_peer(runtime, &pool, b"defer-one-byte");
         client.write_all(&[0xC0]).unwrap();
         let deadline = Instant::now() + PATIENCE;
         let io = &runtime.peers[&generation].io;
