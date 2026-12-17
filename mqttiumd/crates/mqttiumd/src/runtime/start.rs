@@ -3101,3 +3101,317 @@ mod collision_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Loom harnesses of the counted acceptor lanes (ADR 0072): the count
+/// (`Acceptor::queued`), the lane's end (`LaneEnd`) and the wake, against a
+/// coordinator that reads the lane only when its count is not zero
+/// (`accept_lane`) and otherwise waits on the wake with no time bound. The
+/// lane is `wake::bounded`, Loom-instrumented, in place of the `mpsc` lane
+/// Loom cannot see. Bounds: two threads (acceptor, coordinator), a lane of
+/// two places, two items at most, then the acceptor's end, a signal of
+/// another source pending when the acceptor starts; or two acceptors of
+/// one item each; three preemptions (`BOUND`).
+#[cfg(all(loom, test))]
+mod loom_tests {
+    use super::{LaneCount, LaneEnd, lane_is_quiet, publish_counted, send_counted, uncount};
+    use crate::auth::pool::loom_tests::model_preempting;
+    use crate::sync::{AtomicUsize, Ordering};
+    use crate::wake::loom_tests::lost_signal;
+    use crate::wake::{LaneReceiver, LaneSender, Wake, bounded};
+    use std::sync::mpsc::TryRecvError;
+
+    /// The preemptions of an execution: every interleaving with at most
+    /// three is explored.
+    const BOUND: usize = 3;
+
+    /// How the acceptor counts, publishes and wakes; `Code` is the code.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Variant {
+        Code,
+        /// Relaxed on the count, no fence.
+        RelaxedNoFence,
+        /// Release on the count, Acquire on its reading, no fence.
+        ReleaseAcquireNoFence,
+        /// The item counted after it is sent.
+        CountedAfterSend,
+        /// The end signalled without being counted.
+        EndNotCounted,
+        /// The end dropped before the sender.
+        EndBeforeSender,
+    }
+
+    fn quiet(mode: Variant, queued: &AtomicUsize) -> bool {
+        match mode {
+            Variant::RelaxedNoFence => queued.load(Ordering::Relaxed) == 0,
+            Variant::ReleaseAcquireNoFence => queued.load(Ordering::Acquire) == 0,
+            _ => lane_is_quiet(queued),
+        }
+    }
+
+    fn send(mode: Variant, queued: &AtomicUsize, wake: &Wake, lane: &LaneSender<u32>, item: u32) {
+        match mode {
+            Variant::RelaxedNoFence | Variant::ReleaseAcquireNoFence => {
+                let order = if mode == Variant::RelaxedNoFence {
+                    Ordering::Relaxed
+                } else {
+                    Ordering::Release
+                };
+                queued.fetch_add(1, order);
+                lane.send(item).unwrap();
+                wake.wake();
+            }
+            Variant::CountedAfterSend => {
+                lane.send(item).unwrap();
+                queued.fetch_add(1, Ordering::Relaxed);
+                publish_counted(wake);
+            }
+            _ => assert!(send_counted(queued, wake, || lane.send(item).is_ok())),
+        }
+    }
+
+    /// The end of the acceptor's thread under `mode`.
+    struct End(Variant, LaneCount, Wake);
+
+    impl Drop for End {
+        fn drop(&mut self) {
+            match self.0 {
+                Variant::RelaxedNoFence => {
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                    self.2.wake();
+                }
+                Variant::ReleaseAcquireNoFence => {
+                    self.1.fetch_add(1, Ordering::Release);
+                    self.2.wake();
+                }
+                Variant::EndNotCounted => publish_counted(&self.2),
+                _ => drop(LaneEnd(LaneCount::clone(&self.1), self.2.clone())),
+            }
+        }
+    }
+
+    /// The coordinator's passes (`accept_lane`) until it has taken `items`
+    /// and, when `end`, seen the lane closed; it waits on `wake` after a
+    /// pass that found nothing.
+    fn coordinate(
+        mode: Variant,
+        queued: &AtomicUsize,
+        lane: &LaneReceiver<u32>,
+        wake: &Wake,
+        items: usize,
+        end: bool,
+    ) -> Vec<u32> {
+        let mut taken = Vec::new();
+        let mut closed = false;
+        loop {
+            if !quiet(mode, queued) {
+                loop {
+                    match lane.try_recv() {
+                        Ok(item) => {
+                            assert!(uncount(queued) > 0, "an item taken before it was counted");
+                            taken.push(item);
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if taken.len() == items && closed == end {
+                return taken;
+            }
+            wake.wait_for(None);
+        }
+    }
+
+    /// An acceptor sends `items` items and keeps its lane open.
+    fn items(mode: Variant, items: u32, prior_signal: bool) {
+        model_preempting(BOUND, move || {
+            let wake = Wake::new();
+            if prior_signal {
+                wake.wake();
+            }
+            let queued = LaneCount::new(AtomicUsize::new(0));
+            let (sender, lane) = bounded::<u32>(2);
+            let acceptor = {
+                let (queued, wake) = (LaneCount::clone(&queued), wake.clone());
+                loom::thread::spawn(move || {
+                    for item in 0..items {
+                        send(mode, &queued, &wake, &sender, item);
+                    }
+                    sender
+                })
+            };
+            let taken = coordinate(mode, &queued, &lane, &wake, items as usize, false);
+            drop(acceptor.join().unwrap());
+            assert_eq!(taken, (0..items).collect::<Vec<_>>());
+            assert_eq!(queued.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    /// Two acceptors, each with its own lane and count and one item, wake
+    /// one coordinator: either one's wake may find the other's signal
+    /// pending and leave it as it is. The coordinator's pass reads both
+    /// lanes (`accept_some`). Bounds: three threads, one item per lane.
+    fn two_acceptors(mode: Variant) {
+        model_preempting(BOUND, move || {
+            let wake = Wake::new();
+            let lanes: Vec<_> = (0..2)
+                .map(|n| {
+                    let queued = LaneCount::new(AtomicUsize::new(0));
+                    let (sender, lane) = bounded::<u32>(1);
+                    let acceptor = {
+                        let (queued, wake) = (LaneCount::clone(&queued), wake.clone());
+                        loom::thread::spawn(move || {
+                            send(mode, &queued, &wake, &sender, n);
+                            sender
+                        })
+                    };
+                    (queued, lane, acceptor)
+                })
+                .collect();
+            let mut taken = [false; 2];
+            while taken != [true; 2] {
+                for (n, (queued, lane, _)) in lanes.iter().enumerate() {
+                    if !taken[n] && !quiet(mode, queued) {
+                        if let Ok(item) = lane.try_recv() {
+                            assert_eq!(item, n as u32);
+                            assert!(uncount(queued) > 0, "an item taken before it was counted");
+                            taken[n] = true;
+                        }
+                    }
+                }
+                if taken != [true; 2] {
+                    wake.wait_for(None);
+                }
+            }
+            for (queued, _, acceptor) in lanes {
+                drop(acceptor.join().unwrap());
+                assert_eq!(queued.load(Ordering::Relaxed), 0);
+            }
+        });
+    }
+
+    /// An acceptor sends `items` items, then its thread ends: the sender is
+    /// dropped before the end (declared after it), as in `Acceptor::spawn`.
+    fn end(mode: Variant, items: u32, prior_signal: bool) {
+        model_preempting(BOUND, move || {
+            let wake = Wake::new();
+            if prior_signal {
+                wake.wake();
+            }
+            let queued = LaneCount::new(AtomicUsize::new(0));
+            let (sender, lane) = bounded::<u32>(2);
+            let acceptor = {
+                let (queued, wake) = (LaneCount::clone(&queued), wake.clone());
+                loom::thread::spawn(move || {
+                    if mode == Variant::EndBeforeSender {
+                        let sender = sender;
+                        let _end = End(mode, LaneCount::clone(&queued), wake.clone());
+                        for item in 0..items {
+                            send(mode, &queued, &wake, &sender, item);
+                        }
+                    } else {
+                        let _end = End(mode, LaneCount::clone(&queued), wake.clone());
+                        let sender = sender;
+                        for item in 0..items {
+                            send(mode, &queued, &wake, &sender, item);
+                        }
+                    }
+                })
+            };
+            let taken = coordinate(mode, &queued, &lane, &wake, items as usize, true);
+            acceptor.join().unwrap();
+            assert_eq!(taken, (0..items).collect::<Vec<_>>());
+        });
+    }
+
+    /// A signal of another source is pending when the acceptor sends its
+    /// item: its wake leaves it as it is, and the coordinator consumes it
+    /// before it reads the count.
+    #[test]
+    fn loom_acceptor_lane_delivers_item_across_zero_skip_and_wake() {
+        items(Variant::Code, 1, true);
+    }
+
+    #[test]
+    fn loom_acceptor_lanes_of_two_acceptors_deliver_both_items() {
+        two_acceptors(Variant::Code);
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_acceptor_lanes_of_two_acceptors_relaxed_without_fence_lose_an_item() {
+        lost_signal(
+            "runtime::start::loom_tests::loom_acceptor_lanes_of_two_acceptors_relaxed_without_fence_lose_an_item",
+            || two_acceptors(Variant::RelaxedNoFence),
+        );
+    }
+
+    #[test]
+    fn loom_acceptor_lane_delivers_two_items() {
+        items(Variant::Code, 2, false);
+    }
+
+    #[test]
+    fn loom_acceptor_lane_end_wakes_and_reports_disconnect() {
+        end(Variant::Code, 0, true);
+    }
+
+    #[test]
+    fn loom_acceptor_lane_end_after_an_item_reports_disconnect() {
+        end(Variant::Code, 1, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_acceptor_lane_relaxed_without_fence_loses_an_item() {
+        lost_signal(
+            "runtime::start::loom_tests::loom_acceptor_lane_relaxed_without_fence_loses_an_item",
+            || items(Variant::RelaxedNoFence, 1, true),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_acceptor_lane_release_acquire_without_fence_loses_an_item() {
+        lost_signal(
+            "runtime::start::loom_tests::loom_acceptor_lane_release_acquire_without_fence_loses_an_item",
+            || items(Variant::ReleaseAcquireNoFence, 1, true),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_acceptor_lane_relaxed_without_fence_misses_the_end() {
+        lost_signal(
+            "runtime::start::loom_tests::loom_acceptor_lane_relaxed_without_fence_misses_the_end",
+            || end(Variant::RelaxedNoFence, 0, true),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "taken before it was counted")]
+    fn loom_acceptor_lane_counted_after_send_mutant_fails() {
+        items(Variant::CountedAfterSend, 2, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_acceptor_lane_end_without_count_increment_misses_disconnect() {
+        lost_signal(
+            "runtime::start::loom_tests::loom_acceptor_lane_end_without_count_increment_misses_disconnect",
+            || end(Variant::EndNotCounted, 0, false),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_acceptor_lane_end_dropped_before_sender_misses_disconnect() {
+        lost_signal(
+            "runtime::start::loom_tests::loom_acceptor_lane_end_dropped_before_sender_misses_disconnect",
+            || end(Variant::EndBeforeSender, 0, false),
+        );
+    }
+}
