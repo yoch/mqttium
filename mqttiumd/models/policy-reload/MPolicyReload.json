@@ -1,0 +1,212 @@
+{
+  "module": "MPolicyReload.tla",
+  "status": "refinement",
+  "summary": "The event of a configuration reload (SIGHUP): the request flag, the coordinator's pass (writer_results, reload_if_asked, dispatch, reload_progress, drain_inputs, then another pass or a wait bounded by wait_bound), the writer's ordinary lane with the drafted admission and the pages of the purge, the store's claim fence (begin_policy_purge, lowered only by a page answering that none follow), store deferrals and their retry instant, the purged deliveries handed to the core, the removed principal's session (an open in flight, a close, a revocation), the touched principal's CONNECT (held where it is read, held again where its open would go on, carried into a pending SIGHUP's event), the Will gate and the message-expiry sweep's answer. The repaired configuration (the code on this head) keeps every safety invariant and, in a quiet system, every event completes, a SIGHUP raised during an event starts one that completes, a held CONNECT is released or refused and the sweep is answered. Each released configuration puts back alone one defect as it was shipped and keeps its counterexample.",
+  "issues": [
+    685
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/purge_claim_fence.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/ownership.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/ownership.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+      "test": "a_deferred_page_is_sent_again_in_a_quiet_run"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+      "test": "the_wait_ends_when_a_deferred_page_is_due"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+      "test": "a_second_sighup_taken_at_the_end_of_the_first_event_completes"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+      "test": "a_reload_ends_after_revoking_the_session_of_a_removed_user"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+      "test": "a_purge_page_read_before_a_sweeps_answer_loses_neither"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_claims_nothing_new_for_a_narrowed_subscriber_during_the_purge"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/purge_claim_fence.rs",
+      "test": "purge_claims_nothing_new_between_pages_in_log_storage"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/purge_claim_fence.rs",
+      "test": "purge_claims_nothing_new_while_its_first_page_is_deferred"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/purge_claim_fence.rs",
+      "test": "purge_claims_nothing_new_while_its_first_page_is_deferred_in_log_storage"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/ownership.rs",
+      "test": "ownership_conformance_on_the_log_store"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/ownership.rs",
+      "test": "ownership_conformance_on_the_volatile_store"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/ownership.rs",
+      "test": "ownership_conformance_on_sqlite"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_waits_for_an_open_in_flight_of_a_removed_user"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_ends_once_a_resolved_open_of_a_removed_user_is_revoked"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_second_sighup_refuses_a_held_connect_its_file_removes"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_second_sighup_holds_a_held_connect_its_file_narrows"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_a_user_connecting_between_swap_and_purge_is_held"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_completes_while_a_client_does_not_read"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_completes_while_a_client_that_does_not_read_keeps_writing"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_flushes_drafted_persist_behind_refused_frame"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_selection_before_swap_commits_before_purge"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_claimed_finishes_unclaimed_purged"
+    }
+  ],
+  "not_replayed": "The open of a removed principal applied in the drain after the event's step (the second shape of released-late-commit-not-runnable) has no test of its own: the replays cover the revocation shape (a_reload_ends_after_revoking_the_session_of_a_removed_user) and an open answered after the event's work (reconcile_waits_for_an_open_in_flight_of_a_removed_user), which drives passes by hand. ReleaseHeldBeforeNext is replayed by the two second-SIGHUP schedules, which check the outcome under the second file, not the instant of the release. The guard mutant NoBusinessDrain was never shipped; reconcile_selection_before_swap_commits_before_purge shows the order the guard keeps. The model is not tied to the runtime by a trace check yet.",
+  "configs": [
+    {
+      "config": "MPolicyReload-repaired-safety.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoForbiddenClaim",
+        "OldPolicyAdmitsBeforePurge",
+        "NoTouchedConnectAdmittedDuringReload",
+        "NoRemovedSessionAfterEventEnd",
+        "WillGatedExactlyDuringEvent",
+        "OneEventAtATime",
+        "WaitBoundCoversRetry",
+        "NoSleepOverImmediateWork",
+        "NoSweepAnswerDiscarded"
+      ]
+    },
+    {
+      "config": "MPolicyReload-repaired-liveness.cfg",
+      "expect": "pass",
+      "property": "QuietProgress"
+    },
+    {
+      "config": "MPolicyReload-repaired-liveness-full-lane.cfg",
+      "expect": "pass",
+      "property": "QuietProgress"
+    },
+    {
+      "config": "MPolicyReload-reach-claim-in-window.cfg",
+      "expect": "violation",
+      "invariant": "NeverClaimInWindow"
+    },
+    {
+      "config": "MPolicyReload-released-missing-retry-instant.cfg",
+      "expect": "violation",
+      "invariant": "WaitBoundCoversRetry"
+    },
+    {
+      "config": "MPolicyReload-released-missing-retry-instant-liveness.cfg",
+      "expect": "liveness",
+      "property": "QuietProgress"
+    },
+    {
+      "config": "MPolicyReload-released-second-request-not-runnable.cfg",
+      "expect": "liveness",
+      "property": "QuietProgress"
+    },
+    {
+      "config": "MPolicyReload-released-late-commit-not-runnable.cfg",
+      "expect": "liveness",
+      "property": "QuietProgress"
+    },
+    {
+      "config": "MPolicyReload-released-shared-expiry-slot.cfg",
+      "expect": "violation",
+      "invariant": "NoSweepAnswerDiscarded"
+    },
+    {
+      "config": "MPolicyReload-released-fence-absent.cfg",
+      "expect": "violation",
+      "invariant": "NoForbiddenClaim"
+    },
+    {
+      "config": "MPolicyReload-released-fence-on-page-answer.cfg",
+      "expect": "violation",
+      "invariant": "NoForbiddenClaim"
+    },
+    {
+      "config": "MPolicyReload-released-ignore-opening.cfg",
+      "expect": "violation",
+      "invariant": "NoRemovedSessionAfterEventEnd"
+    },
+    {
+      "config": "MPolicyReload-released-no-waiting-open-hold.cfg",
+      "expect": "violation",
+      "invariant": "NoTouchedConnectAdmittedDuringReload"
+    },
+    {
+      "config": "MPolicyReload-released-release-held-before-next.cfg",
+      "expect": "violation",
+      "invariant": "NoTouchedConnectAdmittedDuringReload"
+    },
+    {
+      "config": "MPolicyReload-released-no-connect-hold.cfg",
+      "expect": "violation",
+      "invariant": "NoTouchedConnectAdmittedDuringReload"
+    },
+    {
+      "config": "MPolicyReload-released-flush-waits-for-frames.cfg",
+      "expect": "liveness",
+      "property": "QuietProgress"
+    },
+    {
+      "config": "MPolicyReload-mut-no-business-drain.cfg",
+      "expect": "violation",
+      "invariant": "OldPolicyAdmitsBeforePurge"
+    }
+  ]
+}
