@@ -1,0 +1,357 @@
+//! The waits of Keep Alive while it is deferred for the transport to read
+//! what the peer sent. The deferral lasts at most the partial-packet
+//! timeout from its first instant, and the coordinator judges the deadline
+//! again during it at a bounded rate: the instant the deadline is armed at
+//! after a deferral at `now` is later than `now` and never moves earlier,
+//! so the wait the coordinator computes does not end at once. A peer whose
+//! packet arrives during the deferral is served in the pass its lane's
+//! signal causes, and a peer that sent a byte and stopped is closed at its
+//! deadline.
+//!
+//! The run is served as the served loop serves it, with no periodic pass,
+//! on a frozen clock that each wait moves to the instant it ends at: the
+//! transport, held between its read and its record of the packet, raises
+//! no signal.
+use super::peer_deadlines::Uncapped;
+use super::*;
+use crate::mono::Frozen;
+
+/// The passes a served run may make over a simulated second while Keep
+/// Alive is deferred: one per 20 ms of the deferral, and a few for the
+/// run's other deadlines.
+const PASSES_PER_SECOND: usize = 1000 / 20 + 20;
+/// The passes after which a served run stops at the same instant: the
+/// wait it computes would end at once for ever.
+const CAP: usize = 2_000;
+
+/// Whether the connection is closed or closing for a reason.
+fn ended(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
+    runtime
+        .peers
+        .get(&generation)
+        .is_none_or(|peer| peer.closing().is_some() || peer.retire_code().is_some())
+        || runtime.closing_generations.contains_key(&generation)
+}
+
+/// The earliest entry the deadline index holds for `generation` and
+/// `kind`.
+fn armed(
+    runtime: &Runtime<'_>,
+    generation: ConnectionGeneration,
+    kind: PeerDeadline,
+) -> Option<Instant> {
+    runtime
+        .peer_deadlines
+        .entries()
+        .filter(|&(_, g, k)| g == generation && k == kind)
+        .map(|(at, ..)| at)
+        .min()
+}
+
+/// Serves the run on `clock` until it reaches `until`, or for `CAP`
+/// passes at most: each pass ends in another pass, or in the wait it
+/// computes, to whose instant the clock moves. `each` runs after every
+/// pass with its instant. The instants of the passes.
+fn served_passes(
+    runtime: &mut Runtime<'_>,
+    clock: &Frozen,
+    until: Instant,
+    mut each: impl FnMut(&Runtime<'_>, Instant),
+) -> Vec<Instant> {
+    let _uncapped = Uncapped::on();
+    let mut passes = Vec::new();
+    while clock.now() < until && passes.len() < CAP {
+        let now = clock.now();
+        let before = runtime.progress;
+        runtime.turn_at(now).unwrap();
+        passes.push(now);
+        let end = runtime.end_pass(runtime.progress == before, true, now);
+        each(runtime, now);
+        if let Some(wait) = end.wait_until() {
+            let at = wait.map_or(until, |at| at.min(until));
+            if at > now {
+                clock.advance(at - now);
+            }
+        }
+    }
+    passes
+}
+
+/// The largest number of passes in one second of the run, counted from
+/// its first pass.
+fn most_per_second(passes: &[Instant]) -> usize {
+    let Some(&first) = passes.first() else {
+        return 0;
+    };
+    let mut seconds: BTreeMap<u64, usize> = BTreeMap::new();
+    for &at in passes {
+        *seconds.entry((at - first).as_secs()).or_default() += 1;
+    }
+    seconds.into_values().max().unwrap_or(0)
+}
+
+/// After every pass that left the connection open, its deadline of `kind`
+/// is armed later than the pass, and never earlier than after the pass
+/// before (the index's entry is a lower bound the coordinator's wait
+/// ends at). The first pass that breaks it, recorded.
+struct ArmedLater {
+    generation: ConnectionGeneration,
+    kind: PeerDeadline,
+    last: Option<Instant>,
+    broken: Option<String>,
+}
+
+impl ArmedLater {
+    fn new(generation: ConnectionGeneration, kind: PeerDeadline) -> Self {
+        Self {
+            generation,
+            kind,
+            last: None,
+            broken: None,
+        }
+    }
+
+    fn check(&mut self, runtime: &Runtime<'_>, now: Instant) {
+        if self.broken.is_some() || ended(runtime, self.generation) {
+            return;
+        }
+        let kind = self.kind;
+        let at = armed(runtime, self.generation, kind);
+        if !at.is_some_and(|at| at > now) {
+            self.broken = Some(format!(
+                "{kind:?} is armed at now - {:?} after a pass that deferred it",
+                at.map(|at| now.saturating_duration_since(at))
+            ));
+        } else if !self.last.is_none_or(|last| at.is_some_and(|at| at >= last)) {
+            self.broken = Some(format!("{kind:?} armed earlier than after the pass before"));
+        }
+        self.last = at;
+    }
+
+    #[track_caller]
+    fn holds(self) {
+        assert_eq!(self.broken, None);
+    }
+}
+
+/// A connection with Keep Alive 1, its CONNACK read and its transport at
+/// rest.
+fn keep_alive_peer(
+    runtime: &mut Runtime<'_>,
+    client_id: &[u8],
+) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut client) = peer(runtime);
+    runtime
+        .connect(
+            generation,
+            codec::Connect {
+                keep_alive: 1,
+                ..connect_packet(client_id)
+            },
+        )
+        .unwrap();
+    until(runtime, |r| {
+        r.session_requests.is_empty() && r.frames.is_empty()
+    });
+    assert_eq!(read_frame(&mut client).0, 0x20, "CONNACK");
+    until(runtime, |r| !r.peers[&generation].io.has_pending_written());
+    pump(runtime);
+    (generation, client)
+}
+
+/// Lets a held transport go on when dropped, on return or on unwind.
+struct Release(std::sync::mpsc::Sender<()>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Writes `bytes` from `client` and stops the transport after the read
+/// that takes them from the socket, before it records the packet they
+/// frame heard. Dropping the guard lets it go on.
+fn held_after_read(
+    runtime: &Runtime<'_>,
+    generation: ConnectionGeneration,
+    client: &mut TcpStream,
+    bytes: &[u8],
+) -> Release {
+    let (reached, at_record) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    runtime.peers[&generation].io.before_heard(move || {
+        let _ = reached.send(());
+        let _ = released.recv_timeout(PATIENCE);
+    });
+    client.write_all(bytes).unwrap();
+    at_record
+        .recv_timeout(PATIENCE)
+        .expect("the transport framed the packet");
+    Release(release)
+}
+
+/// The instant the Keep Alive of `generation` is first due.
+fn keep_alive_due(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> Instant {
+    let peer = &runtime.peers[&generation];
+    peer.last_heard_or_packet(runtime.started)
+        + Duration::from_millis(keep_alive_ms(peer.keep_alive))
+        + Duration::from_nanos(1)
+}
+
+/// A frozen clock at `at`, or at the real instant if that is later.
+fn frozen_at(at: Instant) -> Frozen {
+    Frozen::at(at.max(Instant::now()))
+}
+
+/// Waits, in real time, for a signal of the coordinator's `Wake`, then
+/// serves passes at the frozen instant until `done`: the clock does not
+/// move.
+fn served_on_signal(
+    runtime: &mut Runtime<'_>,
+    clock: &Frozen,
+    mut done: impl FnMut(&mut Runtime<'_>) -> bool,
+) {
+    let now = clock.now();
+    let deadline = Instant::now() + PATIENCE;
+    while !done(runtime) {
+        assert!(
+            Instant::now() < deadline,
+            "the pass after the signal served nothing"
+        );
+        runtime
+            .wake
+            .wait_until(Some(Instant::now() + Duration::from_millis(5)));
+        runtime.turn_at(now).unwrap();
+    }
+    assert_eq!(clock.now(), now, "the clock moved");
+}
+
+/// Whether `client` has a byte to read now.
+fn readable(client: &mut TcpStream) -> bool {
+    client.set_nonblocking(true).unwrap();
+    let ready = client.peek(&mut [0u8; 1]).is_ok_and(|count| count > 0);
+    client.set_nonblocking(false).unwrap();
+    ready
+}
+
+/// Keep Alive past its deadline, deferred while the transport holds a
+/// PINGREQ it read and has not recorded: over a simulated second the
+/// coordinator makes about one pass per step of the deferral, not one
+/// after another at the same instant.
+#[test]
+fn a_deferred_keep_alive_is_judged_again_at_a_bounded_rate() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = keep_alive_peer(runtime, b"defer-rate");
+        let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
+        let clock = frozen_at(keep_alive_due(runtime, generation));
+        let end = clock.now() + Duration::from_secs(1);
+        let mut armed_later = ArmedLater::new(generation, PeerDeadline::KeepAlive);
+        let passes = served_passes(runtime, &clock, end, |r, now| armed_later.check(r, now));
+        let open = !ended(runtime, generation);
+        drop(release);
+        assert!(
+            passes.len() <= PASSES_PER_SECOND,
+            "{} passes over {:?} of a deferred Keep Alive",
+            passes.len(),
+            clock.now() - passes[0]
+        );
+        assert!(open, "the peer was closed within its grace");
+        armed_later.holds();
+    });
+}
+
+/// A packet recorded just before the end of the grace moves the basis of
+/// Keep Alive, and the next deadline it misses starts a new grace: the
+/// rate stays bounded in every second across both deferrals, and the
+/// peer is not closed meanwhile.
+#[test]
+fn a_packet_recorded_before_the_grace_ends_keeps_the_rate_bounded() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = keep_alive_peer(runtime, b"defer-renewed");
+        let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
+        let clock = frozen_at(keep_alive_due(runtime, generation));
+        let first = clock.now();
+        let heard = first + net::PARTIAL_PACKET_TIMEOUT - Duration::from_millis(10);
+        let end = first + Duration::from_secs(8);
+        let mut renewed = false;
+        let mut armed_later = ArmedLater::new(generation, PeerDeadline::KeepAlive);
+        let passes = served_passes(runtime, &clock, end, |runtime, now| {
+            if !renewed && now >= heard {
+                runtime.peers[&generation].io.heard_at(now);
+                renewed = true;
+            } else {
+                armed_later.check(runtime, now);
+            }
+        });
+        let open = !ended(runtime, generation);
+        drop(release);
+        assert!(
+            renewed,
+            "the run stopped before the packet: {} passes",
+            passes.len()
+        );
+        assert!(
+            most_per_second(&passes) <= PASSES_PER_SECOND,
+            "{} passes in one second of a deferred Keep Alive ({} over {:?})",
+            most_per_second(&passes),
+            passes.len(),
+            clock.now() - first
+        );
+        assert!(
+            open,
+            "the peer was closed though a packet moved its deadline"
+        );
+        armed_later.holds();
+    });
+}
+
+/// A PINGREQ the transport releases during the deferral is taken in the
+/// pass that the signal of its lane causes, at the same instant: the
+/// deferral's step delays no healthy peer.
+#[test]
+fn a_packet_arriving_during_a_keep_alive_deferral_is_served_at_once() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = keep_alive_peer(runtime, b"defer-healthy");
+        let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
+        let clock = frozen_at(keep_alive_due(runtime, generation));
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(!ended(runtime, generation), "closed in its deferral");
+        drop(release);
+        served_on_signal(runtime, &clock, |r| {
+            readable(&mut client) || ended(r, generation)
+        });
+        assert_eq!(read_frame(&mut client), (0xD0, Vec::new()), "PINGRESP");
+        assert!(!ended(runtime, generation));
+    });
+}
+
+/// A peer that sent one byte of a PINGREQ and stopped, the byte read, is
+/// closed for Keep Alive at its deadline, not at the end of a grace.
+#[test]
+fn a_byte_and_silence_is_closed_at_the_keep_alive_deadline() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = keep_alive_peer(runtime, b"defer-one-byte");
+        client.write_all(&[0xC0]).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        let io = &runtime.peers[&generation].io;
+        while io.may_have_heard_since(io.heard_mark()) {
+            assert!(Instant::now() < deadline, "the transport did not read");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let due = keep_alive_due(runtime, generation);
+        let clock = frozen_at(due - Duration::from_nanos(1));
+        assert_eq!(
+            clock.now(),
+            due - Duration::from_nanos(1),
+            "the test ran late"
+        );
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(!ended(runtime, generation), "closed before its deadline");
+        clock.advance(Duration::from_nanos(1));
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(
+            ended(runtime, generation),
+            "a byte and silence held Keep Alive"
+        );
+    });
+}

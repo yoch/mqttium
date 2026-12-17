@@ -12041,3 +12041,6 @@ mod keep_alive_read_record;
 
 #[path = "runtime_tests/keep_alive_tls_turn.rs"]
 mod keep_alive_tls_turn;
+
+#[path = "runtime_tests/read_deferral_wait.rs"]
+mod read_deferral_wait;
