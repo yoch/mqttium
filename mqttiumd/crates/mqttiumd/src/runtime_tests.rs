@@ -12045,6 +12045,8 @@ mod session_deadlines;
 mod session_debt;
 #[path = "runtime_tests/set_up_connect.rs"]
 mod set_up_connect;
+#[path = "runtime_tests/settings_relations.rs"]
+mod settings_relations;
 #[path = "runtime_tests/settle_gate.rs"]
 mod settle_gate;
 #[path = "runtime_tests/settled_latch.rs"]
