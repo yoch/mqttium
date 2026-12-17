@@ -543,10 +543,10 @@ fn listener_mode(listener: &ListenerRuntime) -> String {
 /// The start-up pass of the access policy over the recovered store, after
 /// recovery and receipt registration and before any delivery or listener
 /// starts (`Runtime::reload_startup_begin`): bounded by the start-up
-/// deadline, it fails closed.
+/// timeout (`mqttiumd_startup_timeout`), it fails closed.
 fn reconcile_at_startup(runtime: &mut Runtime<'_>, cancel: &AtomicBool) -> Result<(), Failure> {
     runtime.reload_startup_begin()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + runtime.limits.settings.bounds.startup;
     while runtime.reload.event.is_some() {
         if Instant::now() >= deadline {
             return Err(Failure::plain("startup_reconcile_deadline"));
@@ -1407,7 +1407,8 @@ pub(super) fn registration_pass(
 }
 /// How long the coordinator waits for the writer's boot (its store opened
 /// and its epoch written) before it refuses the start-up with
-/// `startup_deadline`.
+/// `startup_deadline`, and for each answer it waits for after it (the
+/// default of `mqttiumd_startup_timeout`).
 pub(crate) const STARTUP_BOUND: Duration = Duration::from_secs(10);
 
 /// How long the coordinator waits for the writer to stop
@@ -2119,7 +2120,7 @@ pub(super) fn run_inner_with(
                     startup_reply(
                         &w.receiver,
                         &cancel,
-                        Instant::now() + Duration::from_secs(10),
+                        Instant::now() + runtime.limits.settings.bounds.startup,
                         "recovery_deadline",
                     )?
                 }
@@ -2145,7 +2146,7 @@ pub(super) fn run_inner_with(
                     startup_reply(
                         &w.receiver,
                         &cancel,
-                        Instant::now() + Duration::from_secs(10),
+                        Instant::now() + runtime.limits.settings.bounds.startup,
                         "queued_counts_deadline",
                     )?
                 }
@@ -2161,7 +2162,7 @@ pub(super) fn run_inner_with(
         }
         if collect_closed {
             let collection = closed_collection(epoch)?;
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + runtime.limits.settings.bounds.startup;
             let mut completed = false;
             for _ in 0..128 {
                 check_startup_cancel(&cancel)?;
