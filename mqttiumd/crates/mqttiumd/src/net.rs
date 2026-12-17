@@ -3912,7 +3912,8 @@ pub(crate) fn spawn_with_ready(
     )
 }
 
-fn spawn_with_ready_on(
+/// `spawn_with_ready` on `pool`.
+pub(crate) fn spawn_with_ready_on(
     pool: &Reactors,
     stream: TcpStream,
     clock: Arc<dyn SessionClock>,
