@@ -293,8 +293,8 @@ python ../tools/formal/run_tlc.py --models-dir models/auth-pool
 
 25 configurations, one TLC worker. The largest explores 930,539 states
 (`repaired-safety-single`), the temporal ones at most 179,810. On a
-loaded four-core machine each repaired configuration took two to five
-minutes and the whole directory about 25 minutes; the defective and
+loaded four-core machine the whole directory took 15 minutes, the
+repaired configurations two to five minutes each; the defective and
 witness configurations take seconds.
 
 ## Correspondence
