@@ -1043,11 +1043,11 @@ pub(super) struct ConnCore {
     pub(super) link: Arc<Link>,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
-    pub(super) heard: AtomicU64,
+    pub(super) heard: crate::sync::AtomicU64,
     /// An input turn may have taken bytes from the socket whose packets
     /// are not yet recorded in `heard`: set before a turn that may read,
     /// cleared after its record (`Connection::may_have_heard_since`).
-    pub(super) reading: AtomicBool,
+    pub(super) reading: crate::sync::AtomicBool,
     /// The watermark: every frame admitted up to this sequence number
     /// (`OutgoingState::admitted`) finished on the wire, written or expired
     /// before its first byte, and the receipt it asked for is in its
@@ -1572,8 +1572,8 @@ impl ConnCore {
             link,
             wake,
             ready,
-            heard: AtomicU64::new(0),
-            reading: AtomicBool::new(false),
+            heard: crate::sync::AtomicU64::new(0),
+            reading: crate::sync::AtomicBool::new(false),
             published_seq: AtomicU64::new(0),
             flush_target: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
@@ -4698,7 +4698,7 @@ impl Connection {
             self.core.link.notify();
             return true;
         }
-        self.core.reading.load(Ordering::SeqCst) || self.core.heard.load(Ordering::Acquire) != mark
+        reading_or_heard_since(&self.core.reading, &self.core.heard, mark)
     }
 
     /// Ends the connection. A plain task is stopped here: its socket is
@@ -4855,7 +4855,37 @@ fn epoch() -> Instant {
 #[inline]
 fn record_heard(core: &ConnCore) {
     let since = u64::try_from(epoch().elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
-    core.heard.store(since + 1, Ordering::Relaxed);
+    store_heard(&core.heard, since);
+}
+
+/// Records in `heard` a packet heard `since` nanoseconds after `epoch`.
+///
+/// Relaxed is enough: the record is sequenced before the turn's clear of
+/// `reading` (`Release`), and the coordinator reads `heard` after a load of
+/// `reading` (`reading_or_heard_since`) that sees either that clear, which
+/// orders the record before its read of `heard`, or a set, which defers
+/// the judgment without reading `heard`. A record of its own publishes no
+/// other data: Release here and Acquire in `heard_mark` would order
+/// nothing the coordinator reads (the Loom harnesses of `net::loom_tests`
+/// pass with this store and the coordinator's loads of `heard` all
+/// Relaxed, and fail once the clear or the load of `reading` is).
+#[inline]
+fn store_heard(heard: &crate::sync::AtomicU64, since: u64) {
+    heard.store(since + 1, Ordering::Relaxed);
+}
+
+/// What `Connection::may_have_heard_since` answers once its peek found the
+/// socket empty: a turn that took bytes before the peek set `reading`
+/// before its read and clears it only after its record, so either the
+/// load sees it reading, or it sees the clear (`Release`, read here with
+/// at least Acquire), and with it the record.
+#[inline]
+fn reading_or_heard_since(
+    reading: &crate::sync::AtomicBool,
+    heard: &crate::sync::AtomicU64,
+    mark: u64,
+) -> bool {
+    reading.load(Ordering::SeqCst) || heard.load(Ordering::Acquire) != mark
 }
 
 /// Whether a retryable read error proves the socket drained (EAGAIN).

@@ -13,10 +13,12 @@
 use std::io::{self, Write};
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+// Loom's atomics under `cfg(all(loom, test))` (ADR 0072).
+use crate::sync::{AtomicU64, Ordering};
 
 /// Lines a sink holds for its thread.
 pub const QUEUE_LINES: usize = 4_096;
@@ -93,6 +95,27 @@ impl Counts {
         self.pending.fetch_add(1, Ordering::Relaxed);
         self.total.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Writes resumed: the drops pending become owed.
+    fn resume(&self) {
+        if self.pending.load(Ordering::Relaxed) != 0 {
+            let resumed = self.pending.swap(0, Ordering::Relaxed);
+            self.owed.fetch_add(resumed, Ordering::Relaxed);
+        }
+    }
+
+    /// See `Sink::take_owed`.
+    fn take_owed(&self, now_ns: u64) -> u64 {
+        if self.owed.load(Ordering::Relaxed) == 0
+            || now_ns < self.next_announce_ns.load(Ordering::Relaxed)
+        {
+            return 0;
+        }
+        let interval = u64::try_from(ANNOUNCE_INTERVAL.as_nanos()).unwrap_or(u64::MAX);
+        self.next_announce_ns
+            .store(now_ns.saturating_add(interval), Ordering::Relaxed);
+        self.owed.swap(0, Ordering::Relaxed)
+    }
 }
 
 /// A bounded, non-blocking output of the journal.
@@ -150,13 +173,8 @@ impl Sink {
             return;
         };
         match sender.try_send(Queued { severity, line }) {
-            Ok(()) => {
-                // The queue had room: the thread wrote since the drops.
-                if self.counts.pending.load(Ordering::Relaxed) != 0 {
-                    let resumed = self.counts.pending.swap(0, Ordering::Relaxed);
-                    self.counts.owed.fetch_add(resumed, Ordering::Relaxed);
-                }
-            }
+            // The queue had room: the thread wrote since the drops.
+            Ok(()) => self.counts.resume(),
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => self.counts.drop_one(),
         }
     }
@@ -165,16 +183,7 @@ impl Sink {
     /// none owed, or the previous announcement was less than
     /// [`ANNOUNCE_INTERVAL`] ago.
     pub(crate) fn take_owed(&self, now_ns: u64) -> u64 {
-        if self.counts.owed.load(Ordering::Relaxed) == 0
-            || now_ns < self.counts.next_announce_ns.load(Ordering::Relaxed)
-        {
-            return 0;
-        }
-        let interval = u64::try_from(ANNOUNCE_INTERVAL.as_nanos()).unwrap_or(u64::MAX);
-        self.counts
-            .next_announce_ns
-            .store(now_ns.saturating_add(interval), Ordering::Relaxed);
-        self.counts.owed.swap(0, Ordering::Relaxed)
+        self.counts.take_owed(now_ns)
     }
 
     /// Records dropped and not announced yet (tests).
@@ -357,7 +366,7 @@ mod tests {
     use std::io::Read;
     use std::time::Instant;
 
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     const SECOND: u64 = 1_000_000_000;
 
     fn line(index: usize) -> Vec<u8> {

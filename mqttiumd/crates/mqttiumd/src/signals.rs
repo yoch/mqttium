@@ -20,11 +20,13 @@
 //! the handler is installed once, by the first run, and a signal reaches
 //! every run of the process that has not returned.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{OnceLock, PoisonError};
 
 use nix::sys::signal::{SigSet, Signal};
 
+// Loom's primitives under `cfg(all(loom, test))` (ADR 0072). A run's
+// cancel flag is the standard one its stop waiter sets.
+use crate::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering};
 use crate::wake::{StopWaiter, Wake};
 
 fn answered() -> SigSet {
@@ -78,15 +80,63 @@ impl ReloadRequest {
 
 /// Where the signals of the process go: a live run's stop and reload.
 struct Route {
-    cancel: Arc<AtomicBool>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: StopWaiter,
     reload: ReloadRequest,
 }
 
 /// The live runs of the process, by registration number: a signal reaches
 /// every one of them.
-static ROUTES: Mutex<Vec<(u64, Route)>> = Mutex::new(Vec::new());
-static NEXT_ROUTE: AtomicU64 = AtomicU64::new(0);
+struct Registry {
+    routes: Mutex<Vec<(u64, Route)>>,
+    next: AtomicU64,
+}
+
+impl Registry {
+    /// Adds `route`: a signal delivered from now on reaches it.
+    fn register(&self, route: Route) -> u64 {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        self.routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((number, route));
+        number
+    }
+
+    /// Removes the route registered as `number`, and no other.
+    fn remove(&self, number: u64) {
+        self.routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(registered, _)| *registered != number);
+    }
+
+    /// What the waiting thread or the handler does with `signal`.
+    fn deliver(&self, signal: Signal) {
+        let routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, route) in routes.iter() {
+            if signal == Signal::SIGHUP {
+                route.reload.raise();
+            } else {
+                route.stop.stop(&route.cancel);
+            }
+        }
+    }
+}
+
+#[cfg(not(all(loom, test)))]
+static ROUTES: Registry = Registry {
+    routes: Mutex::new(Vec::new()),
+    next: AtomicU64::new(0),
+};
+// A Loom static is created again for each explored execution.
+#[cfg(all(loom, test))]
+loom::lazy_static! {
+    static ref ROUTES: Registry = Registry {
+        routes: Mutex::new(Vec::new()),
+        next: AtomicU64::new(0),
+    };
+}
 static WAITER: OnceLock<std::io::Result<()>> = OnceLock::new();
 static HANDLER: OnceLock<Result<(), ()>> = OnceLock::new();
 
@@ -100,16 +150,9 @@ pub fn block() -> Result<(), &'static str> {
     answered().thread_block().map_err(|_| "signal_mask")
 }
 
-/// What the waiting thread or the handler does with `signal`.
+/// Delivers `signal` to the live runs of the process.
 fn deliver(signal: Signal) {
-    let routes = ROUTES.lock().unwrap_or_else(PoisonError::into_inner);
-    for (_, route) in routes.iter() {
-        if signal == Signal::SIGHUP {
-            route.reload.raise();
-        } else {
-            route.stop.stop(&route.cancel);
-        }
-    }
+    ROUTES.deliver(signal);
 }
 
 /// A run's registration for the signals: dropped when the run ends, so a
@@ -120,10 +163,7 @@ pub struct Routed(u64);
 
 impl Drop for Routed {
     fn drop(&mut self) {
-        ROUTES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(number, _)| *number != self.0);
+        ROUTES.remove(self.0);
     }
 }
 
@@ -137,7 +177,7 @@ impl Drop for Routed {
 /// The mask cannot be read, or the waiting thread or the handler cannot be
 /// installed.
 pub fn install(
-    cancel: &Arc<AtomicBool>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: &StopWaiter,
     reload: &ReloadRequest,
 ) -> Result<Routed, &'static str> {
@@ -146,16 +186,11 @@ pub fn install(
     // The route exists before anything can take a signal: one that was
     // pending while the caller blocked it, taken by the waiting thread the
     // moment it starts, finds this run. Dropped on an error below.
-    let number = NEXT_ROUTE.fetch_add(1, Ordering::Relaxed);
-    ROUTES.lock().unwrap_or_else(PoisonError::into_inner).push((
-        number,
-        Route {
-            cancel: cancel.clone(),
-            stop: stop.clone(),
-            reload: reload.clone(),
-        },
-    ));
-    let routed = Routed(number);
+    let routed = Routed(ROUTES.register(Route {
+        cancel: cancel.clone(),
+        stop: stop.clone(),
+        reload: reload.clone(),
+    }));
     if waited {
         let started = WAITER.get_or_init(|| {
             std::thread::Builder::new()
@@ -190,7 +225,7 @@ mod tests {
     /// sends real signals to a broker process.
     #[test]
     fn signals_hup_raises_reload_term_stops() {
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = StopWaiter::default();
         let reload = ReloadRequest::default();
         block().unwrap();
