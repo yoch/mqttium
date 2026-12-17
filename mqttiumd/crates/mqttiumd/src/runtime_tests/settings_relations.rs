@@ -196,3 +196,63 @@ fn the_startup_timeout_bounds_the_collection_of_closed_receipts() {
 fn the_startup_timeout_bounds_the_reconciliation_at_start_up() {
     a_start_up_slower_than_ten_seconds_at(StartupAnswer::PolicyReconcile);
 }
+
+/// Whether the connection is closed or closing for a reason.
+fn ended(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
+    runtime
+        .peers
+        .get(&generation)
+        .is_none_or(|peer| peer.retire_code().is_some())
+}
+
+/// Waits, in real time, until the transport of `generation` has framed a
+/// packet and recorded it heard.
+fn until_heard(runtime: &Runtime<'_>, generation: ConnectionGeneration) {
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.peers[&generation].io.last_heard().is_none() {
+        assert!(Instant::now() < deadline, "the transport framed nothing");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The deferral of a deadline charged to the peer, while the transport
+/// reads what the peer sent, lasts a fixed 5 s from its first deferral,
+/// whatever `mqttiumd_partial_packet_timeout` is (1 to 120 s): a peer
+/// cannot hold an unauthenticated connection for the partial-packet
+/// timeout past its CONNECT deadline.
+#[test]
+fn the_read_deferral_lasts_five_seconds_whatever_the_partial_packet_timeout() {
+    for partial in [Duration::from_secs(1), Duration::from_secs(120)] {
+        with_runtime(128, |runtime, _| {
+            let bounds = crate::settings::Bounds {
+                partial_packet: partial,
+                ..crate::settings::Bounds::DEFAULT
+            };
+            runtime.limits.settings.bounds = bounds;
+            runtime.peer_deadlines.bounds = bounds;
+            let (generation, mut client) = accepted_peer(runtime);
+            let accepted = runtime.peers[&generation].created_instant(runtime.started);
+            client
+                .write_all(&connect_v311(b"read-deferral-grace", true))
+                .unwrap();
+            until_heard(runtime, generation);
+            let first = accepted + CONNECT_DEADLINE + Duration::from_nanos(1);
+            let grace = Duration::from_secs(5);
+            for (at, closes) in [
+                (first, false),
+                (first + grace, false),
+                (first + grace + Duration::from_nanos(1), true),
+            ] {
+                runtime
+                    .peer_deadline_check(generation, at, false, false)
+                    .unwrap();
+                assert_eq!(
+                    ended(runtime, generation),
+                    closes,
+                    "{:?} past the deadline, under a partial-packet timeout of {partial:?}",
+                    at - first
+                );
+            }
+        });
+    }
+}
