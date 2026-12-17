@@ -1,0 +1,173 @@
+{
+  "module": "MReadDeferral.tla",
+  "status": "refinement",
+  "summary": "One connection's deadline charged to the peer (Keep Alive, or the CONNECT deadline before the take) judged by the coordinator while its transport, plain TCP or TLS, reads on another thread: the input turn's reading flag around read, parse and record_heard; the TLS handshake turn carrying the flag to the first active turn; the read bound of a TLS turn; Runtime::peer_deadline_check with Connection::may_have_heard_since and Peer::read_grace; Peer::keep_alive_at and Peer::connect_at; Runtime::take_connect; the deadline index's take_due, re-arming and settle gate. The broker may stop at any point, inside a pass included. Safety: no close of a peer whose packet was sent in time before the judgment accounted it; the wait after a pass is armed later than the pass; a deferral with nothing recorded since its mark is decided within the grace; the wait ends at the connection's deadline and never after it. Progress: a packet sent in time is served and a peer that sends none is closed. Each defect as it shipped keeps its counterexample: judged between read and record, the TLS handshake turn clearing the flag, the TLS read bound ending a turn before the parser, the deferral armed in the past, the grace not bounded, the take without a touch, and the grace counted from the pass's clock.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_read_record.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_tls_handshake.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_read_record.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+    "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_read_record.rs",
+      "test": "a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_read_record.rs",
+      "test": "a_connect_read_and_not_yet_recorded_defers_the_connect_deadline"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_tls_handshake.rs",
+      "test": "a_connect_sent_with_the_last_handshake_flight_is_received_in_time"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+      "test": "a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+      "test": "a_tls_input_turn_reads_at_most_one_burst"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+      "test": "a_deferred_keep_alive_is_judged_again_at_a_bounded_rate"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+      "test": "a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+      "test": "records_without_application_bytes_defer_keep_alive_for_a_bounded_grace"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_read_record.rs",
+      "test": "a_connect_never_taken_defers_the_connect_deadline_for_a_bounded_grace"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
+      "test": "the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
+      "test": "a_pingreq_sent_during_a_broker_stall_is_answered"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
+      "test": "a_connect_sent_during_a_broker_stall_is_answered"
+    }
+  ],
+  "not_replayed": "released-grace-from-the-pass-clock and released-connect-grace-from-the-pass-clock (a stop inside a pass, between the pass reading its clock and the first deferral) have no replaying test yet: REPLAY-TEST-PENDING (runtime_tests/read_deferral_wait.rs). The wire tests stop the whole broker at a point they do not choose and replay the read and record race only by chance.",
+  "configs": [
+    {
+      "config": "MReadDeferral-repaired-ka-plain.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoCloseOfPacketReadInTime",
+        "NoSpinAfterPass",
+        "DeferralWithinGrace",
+        "ArmedAtTheDeadline",
+        "DeadlineBound"
+      ]
+    },
+    {
+      "config": "MReadDeferral-repaired-ka-tls.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoCloseOfPacketReadInTime",
+        "NoSpinAfterPass",
+        "DeferralWithinGrace",
+        "ArmedAtTheDeadline",
+        "DeadlineBound"
+      ]
+    },
+    {
+      "config": "MReadDeferral-repaired-connect-plain.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoCloseOfPacketReadInTime",
+        "NoSpinAfterPass",
+        "DeferralWithinGrace",
+        "ArmedAtTheDeadline",
+        "DeadlineBound"
+      ]
+    },
+    {
+      "config": "MReadDeferral-repaired-connect-tls.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoCloseOfPacketReadInTime",
+        "NoSpinAfterPass",
+        "DeferralWithinGrace",
+        "ArmedAtTheDeadline",
+        "DeadlineBound"
+      ]
+    },
+    {
+      "config": "MReadDeferral-repaired-liveness-ka-tls.cfg",
+      "expect": "pass",
+      "property": "Progress"
+    },
+    {
+      "config": "MReadDeferral-repaired-liveness-connect-tls.cfg",
+      "expect": "pass",
+      "property": "Progress"
+    },
+    {
+      "config": "MReadDeferral-released-judged-between-read-and-record.cfg",
+      "expect": "violation",
+      "invariant": "NoCloseOfPacketReadInTime"
+    },
+    {
+      "config": "MReadDeferral-released-connect-judged-between-read-and-record.cfg",
+      "expect": "violation",
+      "invariant": "NoCloseOfPacketReadInTime"
+    },
+    {
+      "config": "MReadDeferral-released-tls-handshake-turn-without-flag.cfg",
+      "expect": "violation",
+      "invariant": "NoCloseOfPacketReadInTime"
+    },
+    {
+      "config": "MReadDeferral-released-burst-bound-before-parser.cfg",
+      "expect": "violation",
+      "invariant": "NoCloseOfPacketReadInTime"
+    },
+    {
+      "config": "MReadDeferral-released-armed-in-the-past.cfg",
+      "expect": "violation",
+      "invariant": "NoSpinAfterPass"
+    },
+    {
+      "config": "MReadDeferral-released-grace-not-bounded.cfg",
+      "expect": "violation",
+      "invariant": "DeferralWithinGrace"
+    },
+    {
+      "config": "MReadDeferral-released-take-without-touch.cfg",
+      "expect": "violation",
+      "invariant": "ArmedAtTheDeadline"
+    },
+    {
+      "config": "MReadDeferral-released-grace-from-the-pass-clock.cfg",
+      "expect": "violation",
+      "invariant": "NoCloseOfPacketReadInTime"
+    },
+    {
+      "config": "MReadDeferral-released-connect-grace-from-the-pass-clock.cfg",
+      "expect": "violation",
+      "invariant": "NoCloseOfPacketReadInTime"
+    }
+  ]
+}
