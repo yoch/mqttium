@@ -2654,7 +2654,7 @@ pub(super) fn runtime_on_boot<'a>(
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
-            resolution_delay: LogicalDuration::new(10000),
+            resolution_delay: super::RESOLUTION_DELAY,
             retained_operations: nz(128),
             remembered_connections: nz(8),
         },
