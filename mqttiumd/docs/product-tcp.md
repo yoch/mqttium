@@ -543,7 +543,10 @@ sent in time and does not close the connection for its own lateness. With
 reactor threads, Keep Alive also waits for a transport that has taken bytes
 from the socket and not yet recorded the packet they frame. A TLS input turn
 frames what its last read decrypted before it ends, so a packet whose last
-record that read took is recorded heard in that turn. Past the Keep Alive
+record that read took is recorded heard in that turn. A CONNECT a TLS client
+sends with the last flight of its handshake, read by the turn that completes
+the handshake, counts as being read until the first turn after it frames
+and records it. Past the Keep Alive
 deadline that wait lasts at most the partial-packet timeout from its first
 deferral: a peer whose bytes frame no packet (TLS records with no application
 data) is then closed for Keep Alive. During the wait the broker judges the
