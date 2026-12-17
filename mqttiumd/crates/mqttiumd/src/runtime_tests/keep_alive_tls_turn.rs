@@ -6,18 +6,22 @@
 //! unrecorded with nothing left to read, and the client is closed as
 //! silent.
 use super::*;
+use crate::mono::Frozen;
+use crate::net::reactor::Reactors;
 
 /// A TLS peer connected with Keep Alive 1, its CONNACK read and its
-/// transport at rest.
+/// transport at rest; on `pool` when one is given, a reactor of the
+/// test's own.
 fn quiet_tls_peer(
     runtime: &mut Runtime<'_>,
     directory: &Path,
+    pool: Option<&Reactors>,
     client_id: &[u8],
 ) -> (
     ConnectionGeneration,
     rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
 ) {
-    let (generation, mut client) = tls_test_peer(runtime, directory);
+    let (generation, mut client) = tls_test_peer_on(runtime, directory, pool);
     runtime
         .connect(
             generation,
@@ -88,7 +92,7 @@ fn closed(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
 #[test]
 fn a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn() {
     with_runtime(128, |runtime, directory| {
-        let (generation, mut client) = quiet_tls_peer(runtime, directory, b"tls-last-read");
+        let (generation, mut client) = quiet_tls_peer(runtime, directory, None, b"tls-last-read");
         // 1024 bytes of QoS 0 PUBLISH, in `BURST` records of 16 bytes.
         let mut publish = vec![0x30, 0xfd, 0x07, 0, 1, b't'];
         publish.resize(1024, b'p');
@@ -133,7 +137,7 @@ fn a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn() {
 #[test]
 fn a_tls_input_turn_reads_at_most_one_burst() {
     with_runtime(128, |runtime, directory| {
-        let (generation, mut client) = quiet_tls_peer(runtime, directory, b"tls-one-burst");
+        let (generation, mut client) = quiet_tls_peer(runtime, directory, None, b"tls-one-burst");
         // 2048 bytes of QoS 0 PUBLISH, in `2 * BURST` records of 16 bytes.
         let mut publish = vec![0x30, 0xfd, 0x0f, 0, 1, b't'];
         publish.resize(2048, b'p');
@@ -159,17 +163,30 @@ fn a_tls_input_turn_reads_at_most_one_burst() {
     });
 }
 
+/// Lets a stopped transport go on when dropped, on return or on unwind.
+struct Release(std::sync::mpsc::Sender<()>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
 /// A peer that sends TLS records carrying no application byte (key
 /// updates, empty application data) and no MQTT packet keeps ciphertext in
 /// its socket: Keep Alive, past its deadline, defers to read it, and the
 /// records frame nothing. The deferral lasts at most the partial-packet
 /// timeout from the first one: the peer, silent at the MQTT level, is
 /// then closed for Keep Alive. Here the transport stops after a turn that
-/// read some of the records, the rest still in the socket.
+/// read some of the records, the rest still in the socket, on a reactor
+/// of the test's own; the deadline is judged on a frozen clock moved one
+/// step at a time, over the grace and two seconds past it.
 #[test]
 fn records_without_application_bytes_defer_keep_alive_for_a_bounded_grace() {
+    let pool = Reactors::new(1).unwrap();
     with_runtime(128, |runtime, directory| {
-        let (generation, mut client) = quiet_tls_peer(runtime, directory, b"tls-empty-records");
+        let (generation, mut client) =
+            quiet_tls_peer(runtime, directory, Some(&pool), b"tls-empty-records");
         let (mut wire, mut lengths) = (Vec::new(), Vec::new());
         for _ in 0..20 {
             client.conn.refresh_traffic_keys().unwrap();
@@ -187,28 +204,35 @@ fn records_without_application_bytes_defer_keep_alive_for_a_bounded_grace() {
         reads.push(net::ScriptedRead::Interrupted);
         runtime.peers[&generation].io.script_reads(&reads);
         let (at_end, release) = stop_after_read_turn(runtime, generation);
+        let release = Release(release);
         client.sock.write_all(&wire).unwrap();
         at_end
             .recv_timeout(PATIENCE)
             .expect("the transport ended a turn that read the records");
         // Past one and a half Keep Alive since the CONNECT was taken, the
         // deadline is checked as passes do, until the peer is closed.
-        thread::sleep(Duration::from_millis(keep_alive_ms(1) + 100));
-        let first = Instant::now();
+        let peer = &runtime.peers[&generation];
+        let due = peer.last_heard_or_packet(runtime.started)
+            + Duration::from_millis(keep_alive_ms(1))
+            + Duration::from_nanos(1);
+        let clock = Frozen::at(due.max(Instant::now()));
+        let first = clock.now();
         let give_up = first + net::PARTIAL_PACKET_TIMEOUT + Duration::from_secs(2);
-        while !closed(runtime, generation) && Instant::now() < give_up {
+        while !closed(runtime, generation) && clock.now() < give_up {
             runtime
-                .peer_deadline_check(generation, crate::mono::now(), false, false)
+                .peer_deadline_check(generation, clock.now(), false, false)
                 .unwrap();
-            thread::sleep(Duration::from_millis(20));
+            if !closed(runtime, generation) {
+                clock.advance(Duration::from_millis(20));
+            }
         }
-        let after = first.elapsed();
+        let after = clock.now() - first;
         let code = runtime
             .peers
             .get(&generation)
             .and_then(|p| p.closing())
             .map(|(code, _)| code);
-        release.send(()).unwrap();
+        drop(release);
         assert!(
             closed(runtime, generation),
             "a peer that sent no MQTT packet for {after:?} past its Keep Alive is open"

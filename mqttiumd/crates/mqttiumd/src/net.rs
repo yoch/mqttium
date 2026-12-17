@@ -3987,6 +3987,39 @@ pub(crate) fn spawn_tls(
     Ok(connection)
 }
 
+/// `spawn_tls` on `pool` (tests): a test that stops the task in a hook
+/// stops a thread of a pool of its own, not one another test's
+/// connections share.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_tls_on(
+    pool: &Reactors,
+    stream: TcpStream,
+    config: Arc<rustls::ServerConfig>,
+    policy: Arc<Policy>,
+    clock: Arc<dyn SessionClock>,
+    wake: Wake,
+    ready: Option<(Arc<ReadyQueue>, u64)>,
+    #[cfg(feature = "test-hooks")] trace: (crate::writer::Hooks, crate::events::Events),
+) -> io::Result<Connection> {
+    let (core, connection) = open_on(pool, stream, wake, ready, true)?;
+    let state = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
+    let mut task = tls::Task {
+        core: core.clone(),
+        state,
+        clock,
+        policy,
+        stalled: None,
+        machine: tls::Machine::new(),
+        #[cfg(feature = "test-hooks")]
+        trace,
+    };
+    task.state
+        .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
+    pool.register(&core.link, Box::new(task));
+    Ok(connection)
+}
+
 impl Connection {
     /// `recv` calls the transport made on this socket so far.
     #[cfg(test)]
