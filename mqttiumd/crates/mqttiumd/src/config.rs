@@ -3918,4 +3918,50 @@ log_dest file ./events.jsonl
             &format!("{}{tls}", handshake_and_connect(2, 3)),
         );
     }
+
+    /// The start-up report warns of a CONNECT timeout of 2 s or less (the
+    /// closing flush of a connection a takeover replaces may outlast it),
+    /// and of an explicit `mqttiumd_tls_max_handshakes` above a TLS
+    /// listener's `max_connections` (the smaller bound holds there); the
+    /// start goes on.
+    #[test]
+    fn the_report_warns_of_bounds_a_relation_makes_shorter() {
+        for (connect, warned) in [(1, true), (2, true), (3, false)] {
+            let (report, parsed) = parse(
+                "connect-warning",
+                &format!(
+                    "mqttiumd_connect_timeout {connect}\nlistener 1883\nallow_anonymous true\n"
+                ),
+            );
+            assert!(report.ok && parsed.is_some(), "{:?}", report.errors);
+            let warning = format!(
+                "mqttiumd_connect_timeout {connect} s is 2 s or less: a CONNECT that takes over a session whose previous connection cannot write its close (allowed up to 2 s) can reach its deadline before the takeover ends"
+            );
+            assert_eq!(
+                report.warnings.contains(&warning),
+                warned,
+                "{connect} s: {:?}",
+                report.warnings
+            );
+        }
+        let warning = "listener 8883 (address 127.0.0.1): mqttiumd_tls_max_handshakes 16 is above this listener's max_connections 10: at most 10 TLS handshakes are in progress at once there";
+        let tls = "listener 8883 127.0.0.1\ncertfile s.pem\nkeyfile k.pem\nallow_anonymous true\nmax_connections 10\n";
+        let plain = "listener 8883 127.0.0.1\nallow_anonymous true\nmax_connections 10\n";
+        for (body, warned) in [
+            (format!("mqttiumd_tls_max_handshakes 16\n{tls}"), true),
+            (format!("mqttiumd_tls_max_handshakes 10\n{tls}"), false),
+            // The default (64) is not the operator's: the smaller bound holds unwarned.
+            (tls.to_owned(), false),
+            (format!("mqttiumd_tls_max_handshakes 16\n{plain}"), false),
+        ] {
+            let (report, parsed) = parse("handshakes-warning", &body);
+            assert!(report.ok && parsed.is_some(), "{:?}", report.errors);
+            assert_eq!(
+                report.warnings.iter().any(|w| w == warning),
+                warned,
+                "{body}: {:?}",
+                report.warnings
+            );
+        }
+    }
 }
