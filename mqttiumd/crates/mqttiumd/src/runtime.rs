@@ -1738,6 +1738,8 @@ pub enum ConnectAdmission {
     Ready,
     /// Waits for the verdict on its credentials.
     Pending,
+    /// Refused by its ClientID's own rules, before any credential.
+    Answered,
 }
 
 struct Runtime<'a> {
@@ -10836,8 +10838,10 @@ impl Runtime<'_> {
     /// Whether a CONNECT can be served now, before `connect`: `Pending`
     /// when its password must be checked off the coordinator (the verdict
     /// comes back through `drain_auth_results`). A second CONNECT is served
-    /// at once: `connect` refuses it.
-    #[allow(clippy::unnecessary_wraps)]
+    /// at once: `connect` refuses it. The ClientID's own rules are judged
+    /// here, once for every first CONNECT and before its password check is
+    /// queued: a CONNECT they refuse is answered (`Answered`) and causes no
+    /// check.
     fn admit_connect(
         &mut self,
         generation: ConnectionGeneration,
@@ -10849,15 +10853,24 @@ impl Runtime<'_> {
         if peer.version.is_some() || self.auth.is_waiting(generation) {
             return Ok(ConnectAdmission::Ready);
         }
-        Ok(
-            match self
-                .auth
-                .decide(peer.listener.index(), &connect.credentials)
-            {
-                crate::auth::gate::Decision::Check => ConnectAdmission::Pending,
-                _ => ConnectAdmission::Ready,
-            },
-        )
+        let decision = self
+            .auth
+            .decide(peer.listener.index(), &connect.credentials);
+        // The mutant queues the password check first: the ClientID's own
+        // rules are judged in `connect`, once the check is decided.
+        #[cfg(feature = "mutants")]
+        if matches!(decision, crate::auth::gate::Decision::Check)
+            && crate::mutant::active(crate::mutant::Mutant::ClientIdJudgedAfterCheckQueued)
+        {
+            return Ok(ConnectAdmission::Pending);
+        }
+        if !self.connect_client_id_rules(generation, connect)? {
+            return Ok(ConnectAdmission::Answered);
+        }
+        Ok(match decision {
+            crate::auth::gate::Decision::Check => ConnectAdmission::Pending,
+            _ => ConnectAdmission::Ready,
+        })
     }
 
     /// Queues the password check of `connect`, holding the packets behind
@@ -10976,12 +10989,14 @@ impl Runtime<'_> {
     }
 
     /// Judges an empty ClientID by the rules that read only the CONNECT
-    /// and its listener's settings, before the credentials: MQTT 3.1.1
-    /// MQTT-3.1.3-8 answers return code 2 to a zero-byte ClientId with
-    /// CleanSession 0 whoever sends it, as Mosquitto judges the ClientID
-    /// first. Nothing stored and no other client is read here: the
-    /// identifier assigned, and whether a session exists, are decided
-    /// after the credentials (`connect_identify`).
+    /// and its listener's settings, before the credentials and before a
+    /// password check is queued (`admit_connect`): MQTT 3.1.1 MQTT-3.1.3-8
+    /// answers return code 2 to a zero-byte ClientId with CleanSession 0
+    /// whoever sends it, as Mosquitto judges the ClientID first, and a
+    /// check that cannot be queued never answers in its place. Nothing
+    /// stored and no other client is read here: the identifier assigned,
+    /// and whether a session exists, are decided after the credentials
+    /// (`connect_identify`).
     fn connect_client_id_rules(
         &mut self,
         generation: ConnectionGeneration,
@@ -11020,6 +11035,12 @@ impl Runtime<'_> {
             allowed,
             connect.max_packet_size,
         ) {
+            // Judged before `connect` (`admit_connect`): the CONNECT is
+            // taken here, and answered in its own version.
+            self.take_connect(generation);
+            if let Some(peer) = self.peers.get_mut(&generation) {
+                peer.version = Some(connect.version);
+            }
             self.connect_refused(generation, error)?;
             return Ok(false);
         }
@@ -11359,10 +11380,16 @@ impl Runtime<'_> {
             peer.version = Some(connect.version);
         }
         // The hooks run in this order; each returns false once it has
-        // refused or closed the connection.
+        // refused or closed the connection. The ClientID's own rules were
+        // judged once before, at the CONNECT's admission (`admit_connect`).
         let mut connect = connect;
-        if !self.connect_client_id_rules(generation, &connect)?
-            || !self.connect_credentials(generation, &connect)?
+        #[cfg(feature = "mutants")]
+        if crate::mutant::active(crate::mutant::Mutant::ClientIdJudgedAfterCheckQueued)
+            && !self.connect_client_id_rules(generation, &connect)?
+        {
+            return Ok(());
+        }
+        if !self.connect_credentials(generation, &connect)?
             || !self.connect_identify(generation, &mut connect)?
             || !self.connect_authorize(generation, &connect)?
             || !self.connect_settings(generation, &mut connect)?
@@ -12308,6 +12335,7 @@ impl Runtime<'_> {
                 ConnectAdmission::Ready => self.connect(generation, connect),
                 // The CONNECT waits for its verdict (`drain_auth_results`).
                 ConnectAdmission::Pending => self.wait_for_credentials(generation, connect),
+                ConnectAdmission::Answered => Ok(()),
             },
             Packet::Requests {
                 packet_id,
