@@ -411,6 +411,10 @@ impl AuthState {
         for verdict in verdicts {
             let Some(waiting) = self.waiting.remove(&verdict.connection) else {
                 // The connection has gone since.
+                #[cfg(all(loom, test))]
+                if PLANTED_STOP_AT_GONE.with(std::cell::Cell::get) {
+                    break;
+                }
                 continue;
             };
             // A verdict counts only under the table it was computed
@@ -488,6 +492,12 @@ impl AuthState {
         }
     }
 
+    /// The checks `source` has waiting or running (tests).
+    #[cfg(all(loom, test))]
+    pub(crate) fn source_held_for_test(&self, source: IpAddr) -> u8 {
+        self.sources.held(source)
+    }
+
     /// Checks computed and jobs dropped unhashed since the start.
     #[must_use]
     pub fn pool_counts(&self) -> (u64, u64) {
@@ -495,6 +505,15 @@ impl AuthState {
             .as_ref()
             .map_or((0, 0), |(pool, _)| (pool.hashed(), pool.dropped()))
     }
+}
+
+#[cfg(all(loom, test))]
+thread_local! {
+    /// The planted defect of the Loom harness of the gate: `settle` stops
+    /// at a verdict whose connection has gone, and the verdicts read after
+    /// it are lost.
+    pub(crate) static PLANTED_STOP_AT_GONE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// The broker's access policy: the rules of its `acl_file` (`AllowAll`
