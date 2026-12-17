@@ -562,8 +562,11 @@ record that read took is recorded heard in that turn. A CONNECT a TLS client
 sends with the last flight of its handshake, read by the turn that completes
 the handshake, counts as being read until the first turn after it frames
 and records it. Past the Keep Alive
-deadline that wait lasts at most 5 s from its first deferral, a fixed
-grace that `mqttiumd_partial_packet_timeout` does not change (a longer
+deadline that wait lasts at most 5 s from its first deferral, counted from
+the instant the broker records that deferral, not from the clock reading of
+the pass that made it (a process stopped in the middle of a pass does not
+spend the grace of a packet sent in time), a fixed grace that
+`mqttiumd_partial_packet_timeout` does not change (a longer
 partial-packet timeout would let a peer hold its connection that much
 longer past its deadline): a peer whose bytes frame no packet (TLS records with no application
 data) is then closed for Keep Alive. During the wait the broker judges the
