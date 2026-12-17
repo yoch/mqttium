@@ -17,7 +17,10 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+
+// Loom's primitives under `cfg(all(loom, test))` (ADR 0072): a check's
+// cancel flag is shared with the hashing workers.
+use crate::sync::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mqttiumd_contract::access::{AccessCheck, SharedAccess};
@@ -188,7 +191,7 @@ pub struct Waiting {
     pub listener: usize,
     pub source: Option<IpAddr>,
     pub deadline: Instant,
-    cancel: Arc<AtomicBool>,
+    cancel: crate::sync::Arc<AtomicBool>,
 }
 
 /// Why a CONNECT could not be queued for its check: it is answered
@@ -334,7 +337,7 @@ impl AuthState {
             listener,
             source,
             deadline,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: crate::sync::Arc::new(AtomicBool::new(false)),
         };
         match self.enqueue(connection, &waiting, wake) {
             Ok(()) => {
@@ -376,7 +379,7 @@ impl AuthState {
             user,
             password,
             deadline: waiting.deadline,
-            cancel: Arc::clone(&waiting.cancel),
+            cancel: crate::sync::Arc::clone(&waiting.cancel),
         })
         // `Full` or `Stopped`: the CONNECT is answered busy.
         .map_err(|_| ())
@@ -550,5 +553,5 @@ fn max_iterations(scopes: &[ListenerAuth]) -> u32 {
         .unwrap_or(1)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;
