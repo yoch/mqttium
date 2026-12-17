@@ -31,12 +31,51 @@ fn connect_body(level: u8, client: &[u8], clean: bool, password: &[u8]) -> Vec<u
     body
 }
 
+/// The longest a CONNECT of these tests may wait for its answer. The run
+/// answers one within its CONNECT deadline and one hash (a check that cannot
+/// start in time is answered busy at the deadline), and the test turns it
+/// every millisecond: an answer this late is a defect, reported with where
+/// its time went, not waited for until the harness's patience runs out.
+const SLOW_ANSWER: Duration = Duration::from_secs(10);
+
 /// Turns of the run until `client` has bytes to read, then its next packet.
-fn answer(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u8>) {
-    let deadline = Instant::now() + PATIENCE;
+/// Fails at `SLOW_ANSWER` with the phase that held the answer: the verdict
+/// not yet taken (with the pool's counts), a turn that blocked, or the
+/// verdict taken and its answer not on the socket.
+fn answer(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    client: &mut TcpStream,
+) -> (u8, Vec<u8>) {
+    let start = Instant::now();
+    let mut taken = None;
+    let mut longest_turn = Duration::ZERO;
+    let mut turns = 0_u64;
     client.set_nonblocking(true).unwrap();
-    while client.peek(&mut [0u8; 1]).is_err() && Instant::now() < deadline {
-        runtime.turn_at(Instant::now()).unwrap();
+    loop {
+        match client.peek(&mut [0u8; 1]) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("the client's socket failed: {error}"),
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= SLOW_ANSWER {
+            let (hashed, dropped) = runtime.auth.pool_counts();
+            panic!(
+                "no answer after {elapsed:?} ({turns} turns, the longest {longest_turn:?}): \
+                 verdict taken after {taken:?}, still waiting {}, checks hashed {hashed}, \
+                 dropped {dropped}, connection known {}",
+                runtime.auth.is_waiting(generation),
+                runtime.peers.contains_key(&generation),
+            );
+        }
+        let before = Instant::now();
+        runtime.turn_at(before).unwrap();
+        longest_turn = longest_turn.max(before.elapsed());
+        turns += 1;
+        if taken.is_none() && !runtime.auth.is_waiting(generation) {
+            taken = Some(start.elapsed());
+        }
         thread::sleep(Duration::from_millis(1));
     }
     client.set_nonblocking(false).unwrap();
@@ -49,7 +88,7 @@ fn answer(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u8>) {
 fn ask(runtime: &mut Runtime<'_>, body: Vec<u8>) -> ((u8, Vec<u8>), ConnectionGeneration, u64) {
     let (generation, mut client) = peer(runtime);
     runtime.packet(generation, 0x10, body).unwrap();
-    let answer = answer(runtime, &mut client);
+    let answer = answer(runtime, generation, &mut client);
     let (hashed, dropped) = runtime.auth.pool_counts();
     (answer, generation, hashed + dropped)
 }
