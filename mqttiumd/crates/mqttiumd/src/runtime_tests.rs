@@ -12174,3 +12174,6 @@ mod read_deferral_wait;
 
 #[path = "runtime_tests/connect_tls_handshake.rs"]
 mod connect_tls_handshake;
+
+#[path = "runtime_tests/connect_take_settle.rs"]
+mod connect_take_settle;
