@@ -56,8 +56,12 @@ counter, and the model has none:
   expiry (`ConnCore::pop_outgoing_batch`): they complete together; when
   the plain task ends during the write, the frames whose every byte left
   are reported Complete and the rest Failed (`Active::retire_written`,
-  the model's `FinishRetire`): every frame, when the socket took the last
-  byte and the check of the write's budget after it ended the task;
+  the model's `FinishRetire`). The write's budget (`WRITE_TIMEOUT`) is
+  judged only after an attempt that leaves bytes outstanding: a write the
+  socket takes whole is complete whatever the clock reads, and the
+  connection goes on. The released rule judged it after the last byte
+  too, ended the task then and retired every frame of the write
+  (`mut-deadline-after-last-byte`);
 - a receipt refused for `RESULT_WAIT`, like a write that exceeds
   `WRITE_TIMEOUT`, ends the task.
 
@@ -71,15 +75,15 @@ python ../tools/formal/run_tlc.py --models-dir models/transport-credit --list
 python ../tools/formal/run_tlc.py --models-dir models/transport-credit
 ```
 
-38 configurations, the whole directory in about twenty-five minutes on
+39 configurations, the whole directory in about twenty-five minutes on
 the four-core ARM board shared with other work, one worker; the largest,
 `safety-shard-flush` (three frames, a shard and the flush together),
-explores 3,506,416 distinct states, and the three liveness configurations
-with a shard and the flush (two frames) 222,150 states each. With three
+explores 2,813,594 distinct states, and the three liveness configurations
+with a shard and the flush (two frames) 181,318 states each. With three
 frames the liveness configurations exceed the board's budget: their
 constants stop at two, which covers one frame of each producer, not two
-frames of the same one behind the target. The four mutations of the
-deadline after the last byte, the end in two steps, the close that waits
+frames of the same one behind the target. The five mutations of the
+released write budget (two), the end in two steps, the close that waits
 for publications only and the reply's clock read at the next visit run
 with one or two frames: each is found within a few hundred states.
 
@@ -97,11 +101,15 @@ untracked one. Its receipts wait in `reports`; `stalledN` counts those the
 lane has refused. A turn's flush routes the receipts of the shard's frames
 to its inbox and offers the coordinator's to the lane. The task ends on
 cancellation, on one of its deadlines, on frames it took and cannot start,
-or on a transport error at any time. The plain task may also observe
-the write's budget once the last byte of a write left
-(`TaskDeadlineAfterLastByte`): every frame of that write, a single one
-included, is on the wire and none has its receipt yet; `FinishRetire`
-reports each Complete.
+or on a transport error at any time. The write's budget ends the task
+only after an attempt that leaves bytes of the write outstanding
+(`TaskDeadline`); a write the socket takes whole is `TaskComplete`
+whatever the clock reads. The released rule judged the budget after the
+last byte too (`TaskDeadlineAfterLastByte`, taken only by the mutations
+`DeadlineAfterLastByte` and `SingleFrameFailedAtDeadline`): every frame of
+that write, a single one included, was on the wire with no receipt yet,
+the task ended with `write_timeout`, and `FinishRetire` reported each
+Complete.
 
 `ConnCore::finish_task` is two steps. `FinishSeal`, under the output lock:
 the queue stops accepting (`OutgoingState::accepting_frames`) and its
@@ -243,6 +251,7 @@ read (a poisoned lock), which is not modelled.
 | `FlushCoversAdmitted` | (I1b) A flush that ended as done left no frame of its target unwritten. |
 | `CloseFactsImmutable` | (I2) The close facts of a removed peer are those of the first decision: the cause and the clock it was taken at. |
 | `ShardWritesCleanOnFinish` | A finished task left no reservation of the shard without its receipt. |
+| `WholeWriteNotTimedOut` | The write's budget never ends the task once every byte of the write left: that write is complete and the connection goes on. |
 | `EveryFrameResolved`, `EveryShardFrameResolved` | Under weak fairness of the task, its deadlines, the core's reads and the shard's, every tracked frame gets its terminal outcome at its owner. |
 | `ClosingEventuallyRetires` | Under the same fairness and the fallback's, a closing connection is removed. |
 
@@ -281,7 +290,8 @@ with another frame waiting, and one frame written while another failed.
 | `mut-coord-only-cutoff` | The flush is done once the coordinator's table holds nothing up to the target: untracked frames and the shard's are not seen. | `FlushCoversAdmitted` |
 | `mut-unlatched-refusal-observed-at` | A closing reply latches its code and leaves the clock to the retirement. | `CloseFactsImmutable` |
 | `mut-timeout-overwrites-cause` | The failure of a write during the flush replaces the latched code. | `CloseFactsImmutable` |
-| `mut-single-frame-failed-at-deadline` | `Task::finish` retires only the frames of a coalesced write: a single frame whose last byte left before the budget was observed (`write_timeout`) is failed. | `WireOutcomeExact` |
+| `mut-single-frame-failed-at-deadline` | On the released rule of the write's budget, `Task::finish` retires only the frames of a coalesced write: a single frame whose last byte left before the budget was observed (`write_timeout`) is failed. | `WireOutcomeExact` |
+| `mut-deadline-after-last-byte` | The released rule of the write's budget: it is judged after the attempt that took the last byte of the write too, and a deadline observed then ends the task with `write_timeout`, every frame on the wire. | `WholeWriteNotTimedOut` |
 | `mut-end-facts-after-drain` | `on_input_ended` keeps the end's facts in a local variable while it applies the queued inputs and writes them only if the peer did not begin its retirement meanwhile: a refusal whose reply was written before its flush was armed retires under its own code. | `CloseFactsImmutable` |
 | `mut-close-waits-for-publications-only` | The close waits for the transport only while a publication remains: a PUBLISH's peer, a PUBREL or an acknowledgement whose receipt the task still holds is failed by the sweep, its Complete published after the peer is removed. | `WireOutcomeExact` |
 | `mut-reply-clock-at-next-visit` | A closing reply (`Peer::set_closing`) records its code and instant; the session clock is read at the connection's next visit, after the clock moved. | `CloseFactsImmutable` |
@@ -297,7 +307,8 @@ end of a task, each a deterministic test that fails on the released code:
 | `CoordOnlyCutoff` | `an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close`, `a_shard_pubrel_queued_before_the_peers_end_is_written_before_the_close` (`runtime_tests/input_end_flush.rs`) |
 | `UnlatchedRefusalObservedAt` | `a_refusals_close_instant_is_the_decision_not_the_end_of_its_flush` (`runtime_tests/input_end_flush.rs`) |
 | `TimeoutOverwritesCause` | `a_write_timeout_during_the_flush_keeps_the_latched_close_code` (`runtime_tests/input_end_flush.rs`) |
-| `SingleFrameFailedAtDeadline` | `a_single_frame_whose_last_byte_meets_its_deadline_is_reported_complete` (`net.rs`): `write_attempt` with a socket stand-in, then `Task::finish` |
+| `SingleFrameFailedAtDeadline` | None on the code: it needs the released rule of the write's budget, which the code no longer has. Its witness ran on that rule and was replaced with it |
+| `DeadlineAfterLastByte` | `a_write_the_socket_takes_whole_completes_whatever_the_clock_reads` (`net.rs`): `write_attempt` with a socket stand-in, single and coalesced, the clock at, one nanosecond before and after the deadline, before and after the attempt; `a_late_complete_write_keeps_the_connection_and_reports_each_frame_once` (`net.rs`): at the task, single owner and reactor thread, each frame Complete once, no terminal reason, the next frame written |
 | `EndFactsAfterDrain` | `a_refusal_written_before_its_flush_is_armed_keeps_the_ends_close_code` (`runtime_tests/input_end_flush.rs`): the transport writes the refusal before the flush is armed (`Connection::write_before_arm`, tests) |
 | `CloseWaitsForPublicationsOnly` | `a_pubrel_written_before_the_close_is_complete_at_its_owner` (`runtime_tests/input_end_flush.rs`): the PUBREL's receipt held by the task (`Connection::pause_wire_progress`) across the close |
 | `ReplyClockAtNextVisit` | `a_takeovers_session_clock_is_the_decision_not_the_incumbents_next_visit`, `a_header_refused_during_a_takeover_latches_the_session_clock_of_the_decision` (`runtime_tests/input_end_flush.rs`), with a fake session clock |
@@ -407,12 +418,15 @@ a write whose every byte left retiring every frame (accepted by the model,
 not this run's claim), and a legal run that retires no frame refused for
 coverage only.
 
-**Not covered.** A recorded run whose last byte leaves as the write's
-budget runs out (every frame retired): no real socket gives it without a
-wait on the clock; the model admits it, and the product's path is
-witnessed by the unit test
-`a_coalesced_write_whose_last_byte_meets_its_deadline_retires_every_frame`
-(`write_attempt` with a socket stand-in, then `retire_written`). TLS (`net/tls.rs`), delivery shards (`MShardAckRoute`),
+**Not covered.** A write whose last byte leaves as its budget runs out:
+the code completes it whatever the clock reads (`TaskComplete`; replayed
+by `a_write_the_socket_takes_whole_completes_whatever_the_clock_reads`
+and `a_late_complete_write_keeps_the_connection_and_reports_each_frame_once`),
+and no recorded run gives it. The model still lets any end of the task
+during a write of several frames retire every one of them
+(`FinishRetire` in phase `started`), a superset of the code, in which a
+write the socket took whole has completed before the task can end; the
+selftest of a write whose every byte left relies on it. TLS (`net/tls.rs`), delivery shards (`MShardAckRoute`),
 read-behind and the QoS 0 window (`flow-pressure`), wire progress, a
 receipt lane that refuses (`Flush` with receipts held back is recorded
 but no run exercises it), expiry and Started, cancellation by the core,
@@ -443,11 +457,11 @@ the runtime's frame table and close.
 | `TaskRelease` | None: only the mutant `DoubleReceipt` reaches it | No deterministic replay |
 | `TaskFlush` | `ConnCore::flush_reports`, the shard's receipts to its inbox first (`ConnCore::route_written`); the watermark at the end of the turn (`Watermark::advance`, `ConnCore::advance_published_seq`) | `fresh_reports_preserve_lane_capacity_and_retry_in_order` (`net.rs`): the refused receipts lead, in order; `a_turn_offers_its_receipts_together_and_takes_no_frame_while_one_is_refused` |
 | `TaskCancelled` | `is_cancelled()` at the start of `turn` of both tasks, and before a write of the plain task (`output_turn`, `write_attempt`) | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more`, `cancellation_reports_every_accepted_output_frame` (`net.rs`) |
-| `TaskDeadline` | `Active::deadline` in `write_attempt` and `Encoded::deadline` in the TLS task; `StalledState::stalled_since` against `RESULT_WAIT` in `flush_reports` | `nonreading_peer_expires_one_absolute_write_budget` (`net.rs`) for the write; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane` (`net.rs`) for the receipt, with the start of the wait set by the test |
+| `TaskDeadline` | `Active::deadline` in `write_attempt`, judged after an attempt that leaves bytes outstanding, and `Encoded::deadline` in the TLS task; `StalledState::stalled_since` against `RESULT_WAIT` in `flush_reports` | `nonreading_peer_expires_one_absolute_write_budget` (`net.rs`) for the write; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane` (`net.rs`) for the receipt, with the start of the wait set by the test |
 | `TaskTransportError` | Any other `Err` of `turn` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) |
-| `TaskDeadlineAfterLastByte` | `write_attempt`'s check of the budget after the socket took the last byte of a write (`write_timeout`), plain task only | `a_coalesced_write_whose_last_byte_meets_its_deadline_retires_every_frame` (`net.rs`) |
+| `TaskDeadlineAfterLastByte` | None on the code: the released `write_attempt` checked the budget after the socket took the last byte of a write too (`write_timeout`); only `DeadlineAfterLastByte` and `SingleFrameFailedAtDeadline` take it | `a_write_the_socket_takes_whole_completes_whatever_the_clock_reads`, `a_late_complete_write_keeps_the_connection_and_reports_each_frame_once` (`net.rs`) fail on the released rule |
 | `TaskSealFails` | `WriteFailure::Failed` of `prepare_expiry` in `write_attempt`, the frame staying in `Task::active`; `next_write` in `net/tls.rs`, which keeps the frames in `Machine::unsealed` when `prepare_expiry` or `frame_ciphertext` fails | `a_frame_that_cannot_start_fails_once_and_the_frame_before_it_keeps_its_completion` (`net.rs`) for the plain task; no test makes a TLS frame fail to seal |
-| `FinishRetire` | `Task::finish`, `Active::retire_written`: the whole frames of a write the socket took in part, or every frame of a write, one or several, when `write_attempt`'s check of the budget after the last byte ended the task, before `finish_task`; the TLS task retires none (it reports a record's frames at the attempt that wrote its last byte) | `a_failed_write_after_a_partial_batch_reports_its_whole_frames_written` (`net.rs`); `a_coalesced_write_whose_last_byte_meets_its_deadline_retires_every_frame` (`net.rs`) for every frame; the trace check (`trace/`) |
+| `FinishRetire` | `Task::finish`, `Active::retire_written`: the whole frames of a write the socket took in part (on the released rule of the budget, every frame of a write the socket took whole), before `finish_task`; the TLS task retires none (it reports a record's frames at the attempt that wrote its last byte) | `a_failed_write_after_a_partial_batch_reports_its_whole_frames_written` (`net.rs`); the trace check (`trace/`) |
 | `FinishSeal`, `FinishPublish` | `ConnCore::finish_task`, called by `Driven::finish` of both tasks | `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once`, `cancellation_reports_every_accepted_output_frame`; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_its_facts_go_past_the_full_lane` for a lane with no room (`mut-drop-at-finish`); `a_retired_shard_frame_reaches_its_shard_complete_and_the_rest_fails_once` for the routing of a shard's receipts |
 | `FinishFlag` | `retire` in `net/reactor.rs`: `finished.store(true)` after `task.finish(code)` | `a_link_does_not_read_finished_while_its_task_publishes_its_terminal_facts` (`net/reactor.rs`) |
 | `SocketChanges` | The peer reads or does not | `nonreading_peer_expires_one_absolute_write_budget` |
