@@ -376,3 +376,6 @@ impl ResultLane {
 
 #[cfg(all(test, not(loom)))]
 mod tests;
+
+#[cfg(all(loom, test))]
+pub(crate) mod loom_tests;
