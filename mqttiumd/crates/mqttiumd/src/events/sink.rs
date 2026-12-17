@@ -572,3 +572,62 @@ mod tests {
         assert_eq!(severity("connection_opened"), SEVERITY_INFO);
     }
 }
+
+/// Loom harness of the drop counts (ADR 0072): the sink's thread counts
+/// failed writes while the emitting thread drops a line, resumes and takes
+/// what is owed. Bounds: two threads, three drops, one resume, two takes.
+#[cfg(all(loom, test))]
+mod loom_tests {
+    use super::*;
+    use crate::delivery_shard::loom_tests::model;
+
+    /// The emitter's resume: the product's, or (mutant) a read then a
+    /// separate clear of `pending`, which erases a drop counted between
+    /// them.
+    fn conservation(load_then_store: bool) {
+        model(move || {
+            let counts = crate::sync::Arc::new(Counts::default());
+            let thread_counts = crate::sync::Arc::clone(&counts);
+            // `drain`: two writes fail.
+            let drain = loom::thread::spawn(move || {
+                thread_counts.drop_one();
+                thread_counts.drop_one();
+            });
+            // `offer`: a line finds the queue full, the next is accepted;
+            // the journal then takes what is owed.
+            counts.drop_one();
+            if load_then_store {
+                let resumed = counts.pending.load(Ordering::Relaxed);
+                counts.pending.store(0, Ordering::Relaxed);
+                counts.owed.fetch_add(resumed, Ordering::Relaxed);
+            } else {
+                counts.resume();
+            }
+            let mut taken = counts.take_owed(0);
+            drain.join().unwrap();
+            counts.resume();
+            taken += counts.take_owed(u64::MAX);
+            let pending = counts.pending.load(Ordering::Relaxed);
+            let owed = counts.owed.load(Ordering::Relaxed);
+            let total = counts.total.load(Ordering::Relaxed);
+            assert_eq!(total, 3);
+            assert_eq!(
+                pending + owed + taken,
+                total,
+                "drop count broken: pending {pending}, owed {owed}, taken {taken}"
+            );
+            assert_eq!(pending + owed, 0, "a drop was never announced");
+        });
+    }
+
+    #[test]
+    fn loom_sink_counts_drop_resume_conservation() {
+        conservation(false);
+    }
+
+    #[test]
+    #[should_panic(expected = "drop count broken")]
+    fn loom_sink_counts_load_then_store_resume_mutant_fails() {
+        conservation(true);
+    }
+}
