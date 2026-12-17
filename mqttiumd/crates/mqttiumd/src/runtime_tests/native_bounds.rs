@@ -197,6 +197,56 @@ fn the_credit_timeout_closes_a_connection_waiting_for_a_credit() {
     });
 }
 
+/// The process stops for longer than the credit wait after a pass read
+/// its clock, and that pass then returns a credit (a connection's close
+/// applied): the progress is the instant the credit returned, after the
+/// stop, and a connection waiting for a credit is not closed at the next
+/// pass for a wait the stop made.
+#[test]
+fn a_stop_inside_a_pass_does_not_spend_the_credit_wait() {
+    with_runtime(128, |runtime, _| {
+        let credit = Duration::from_secs(1);
+        bounded(
+            runtime,
+            crate::settings::Bounds {
+                credit,
+                ..crate::settings::Bounds::DEFAULT
+            },
+        );
+        let (other, _other_client) = connected(runtime, b"credit-returned");
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, _socket) = peer(runtime);
+        runtime.turn_at(clock.now()).unwrap();
+        let since = clock.now();
+        runtime
+            .peers
+            .get_mut(&generation)
+            .unwrap()
+            .cold_mut()
+            .capacity_wait = Some(since);
+        runtime.capacity_waiters += 1;
+        runtime.pending_peers.insert(generation);
+        let pass = since + credit / 2;
+        clock.advance(credit * 3);
+        runtime.pass_now = Some(pass);
+        let returned = runtime
+            .queue(Input::ConnectionClosed { connection: other })
+            .and_then(|()| runtime.drain_inputs());
+        runtime.pass_now = None;
+        returned.unwrap();
+        assert_eq!(
+            runtime.credit_progress,
+            clock.now(),
+            "the credit progress is not the instant the credit returned"
+        );
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(
+            !ended(runtime, generation),
+            "a stop inside a pass spent the credit wait"
+        );
+    });
+}
+
 /// `mqttiumd_tls_max_handshakes`: with the configured count (8) of TLS
 /// handshakes in progress on a listener, the next transport of that
 /// listener is held back, while another TLS listener still admits one;
