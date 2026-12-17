@@ -11324,6 +11324,9 @@ impl Runtime<'_> {
             peer.connect_taken_ns = now_ns.max(peer.created_ns);
             // The peer's part is met: a deferral of it ends here.
             peer.read_deferred = ReadDeferral::NONE;
+            // The deadline moved later without a visit when the password
+            // check is queued: the next wait settles it again.
+            self.peer_deadlines.touch(generation);
         }
     }
 
