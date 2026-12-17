@@ -168,12 +168,19 @@ pub(crate) fn open_resolution_delay() -> LogicalDuration {
     LogicalDuration::new(u64::try_from(OPEN_RESOLUTION_DELAY.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// How long the owner waits for a store answer before it resolves the
+/// operation (`OwnerConfig::resolution_delay`), in milliseconds: fixed.
+pub(crate) const RESOLUTION_DELAY: LogicalDuration = LogicalDuration::new(10_000);
+
 /// The delay before the one prompt resolution of a session open under a
 /// CONNECT deadline of `connect` (`mqttiumd_connect_timeout`): a third of
 /// it, so a resolution answered at once still reaches the client in time
-/// (one second under the default [`CONNECT_DEADLINE`]).
+/// (one second under the default [`CONNECT_DEADLINE`]), and never longer
+/// than [`RESOLUTION_DELAY`], so that the prompt resolution never comes
+/// after the fallback it precedes, whatever the CONNECT timeout.
 pub(crate) fn open_resolution_delay_for(connect: Duration) -> LogicalDuration {
-    LogicalDuration::new(u64::try_from(connect.as_millis() / 3).unwrap_or(u64::MAX))
+    let third = u64::try_from(connect.as_millis() / 3).unwrap_or(u64::MAX);
+    LogicalDuration::new(third.min(RESOLUTION_DELAY.get()))
 }
 /// The observed acknowledgements selected in a row while an ordinary
 /// input waits to be selected too (`Runtime::pop_ordinary_input`): the
