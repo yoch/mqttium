@@ -10504,6 +10504,19 @@ fn tls_test_client(
     ConnectionGeneration,
     rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
 ) {
+    tls_test_client_on(runtime, directory, None)
+}
+
+/// `tls_test_client` with its transport on `pool` when one is given, a
+/// reactor of the test's own, instead of the process's shared pool.
+fn tls_test_client_on(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    pool: Option<&crate::net::reactor::Reactors>,
+) -> (
+    ConnectionGeneration,
+    rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+) {
     let pki = directory.join("pki");
     let status = std::process::Command::new("python3")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
@@ -10547,19 +10560,38 @@ fn tls_test_client(
     let (server, _) = listener.accept().unwrap();
     let (generation, previous_client) = peer(runtime);
     drop(previous_client);
-    let io = net::spawn_tls(
-        server,
-        security.tls,
-        Some(security.policy),
-        rustls::ProtocolVersion::TLSv1_3,
-        crate::security::HANDSHAKE_TIMEOUT,
-        crate::net::PARTIAL_PACKET_TIMEOUT,
-        runtime.clock.clone(),
-        runtime.wake.clone(),
-        Some((runtime.ready_peers.clone(), generation.get())),
-        #[cfg(feature = "test-hooks")]
-        (runtime.hooks.clone(), runtime.events.clone()),
-    )
+    let ready = Some((runtime.ready_peers.clone(), generation.get()));
+    #[cfg(feature = "test-hooks")]
+    let trace = (runtime.hooks.clone(), runtime.events.clone());
+    let io = match pool {
+        None => net::spawn_tls(
+            server,
+            security.tls,
+            Some(security.policy),
+            rustls::ProtocolVersion::TLSv1_3,
+            crate::security::HANDSHAKE_TIMEOUT,
+            crate::net::PARTIAL_PACKET_TIMEOUT,
+            runtime.clock.clone(),
+            runtime.wake.clone(),
+            ready,
+            #[cfg(feature = "test-hooks")]
+            trace,
+        ),
+        Some(pool) => net::spawn_tls_on(
+            pool,
+            server,
+            security.tls,
+            Some(security.policy),
+            rustls::ProtocolVersion::TLSv1_3,
+            crate::security::HANDSHAKE_TIMEOUT,
+            crate::net::PARTIAL_PACKET_TIMEOUT,
+            runtime.clock.clone(),
+            runtime.wake.clone(),
+            ready,
+            #[cfg(feature = "test-hooks")]
+            trace,
+        ),
+    }
     .unwrap();
     let previous = std::mem::replace(&mut runtime.peers.get_mut(&generation).unwrap().io, io);
     previous.close();
