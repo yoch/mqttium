@@ -215,6 +215,9 @@ pub fn install(
     Ok(routed)
 }
 
+#[cfg(all(loom, test))]
+mod loom_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
