@@ -39,9 +39,11 @@ CONSTANTS
     Mode,      \* "current" or "repaired"
     Ticked,    \* TRUE: every wait is capped by TickLen
     TickLen,
+    DeferStep, \* how far a deferred obligation is judged again
+    MaxDefers, \* deferrals in a run
     Mutation   \* "none" or the name of a model mutation
 
-Mutations == {"none", "EarlierNoWake", "FlagNoNotify"}
+Mutations == {"none", "EarlierNoWake", "FlagNoNotify", "DeferInPast", "SourceMissing"}
 
 Obligations == Locals \cup Remotes
 NoDue == MaxTime + 1   \* no obligation; as a D: wait for an event only
@@ -50,6 +52,7 @@ ASSUME /\ Locals \cap Remotes = {} /\ Obligations # {}
        /\ MaxTime \in Nat \ {0} /\ Budget \in Nat \ {0}
        /\ MaxWork \in Nat /\ MaxFills \in Nat /\ TickLen \in Nat \ {0}
        /\ Mode \in {"current", "repaired"} /\ Ticked \in BOOLEAN
+       /\ DeferStep \in Nat \ {0} /\ MaxDefers \in Nat
        /\ Mutation \in Mutations
 
 Min(a, b) == IF a < b THEN a ELSE b
@@ -69,15 +72,18 @@ VARIABLES
     phase,     \* "run", "decide" (pass over), "prepare", "sleep"
     passClock, \* the clock reading of the last pass
     progress,  \* whether the last pass made progress
-    armed      \* D of the wait being prepared or slept
+    armed,     \* D of the wait being prepared or slept
+    defers,    \* deferrals so far
+    overBudget \* the last pass left due tokens unfired (more than Budget)
 
 vars == <<clock, due, life, timers, inbox, residue, res, fills, worked, wake, phase,
-          passClock, progress, armed>>
+          passClock, progress, armed, defers, overBudget>>
 
 \* Computed from the obligations, never from the thread's timers.
 EarliestDue == MinOf({due[o] : o \in {x \in Obligations : life[x] = "live"}})
 Runnable == inbox > 0 \/ (residue > 0 /\ res = "free")
 TimerMin == MinOf({timers[o] : o \in Obligations} \ {NoDue})
+LocalTimerMin == MinOf({timers[o] : o \in Locals} \ {NoDue})
 
 Init ==
     /\ clock = 0
@@ -86,7 +92,7 @@ Init ==
     /\ timers = [o \in Obligations |-> NoDue]
     /\ inbox = 0 /\ residue = 0 /\ res = "free" /\ fills = 0 /\ worked = 0
     /\ wake = FALSE /\ phase = "run" /\ passClock = 0 /\ progress = FALSE
-    /\ armed = NoDue
+    /\ armed = NoDue /\ defers = 0 /\ overBudget = FALSE
 
 (***************************************************************************)
 (* The signal of another thread after it published: as in MReadyWork.      *)
@@ -106,14 +112,14 @@ Tick ==
     /\ clock < MaxTime
     /\ clock' = clock + 1
     /\ UNCHANGED <<due, life, timers, inbox, residue, res, fills, worked, wake, phase,
-                   passClock, progress, armed>>
+                   passClock, progress, armed, defers, overBudget>>
 
 \* The wait times out at D.
 Fire ==
     /\ phase = "sleep" /\ armed <= clock
     /\ phase' = "run"
     /\ UNCHANGED <<clock, due, life, timers, inbox, residue, res, fills, worked, wake,
-                   passClock, progress, armed>>
+                   passClock, progress, armed, defers, overBudget>>
 
 (***************************************************************************)
 (* Obligations.                                                            *)
@@ -129,7 +135,7 @@ LocalArm(o, t) ==
     /\ due' = [due EXCEPT ![o] = t]
     /\ timers' = [timers EXCEPT ![o] = t]
     /\ UNCHANGED <<clock, inbox, residue, res, fills, worked, wake, phase, passClock,
-                   progress, armed>>
+                   progress, armed, defers, overBudget>>
 
 \* Cancelled by the thread's own step: the token stays and is ignored
 \* when it fires.
@@ -138,7 +144,7 @@ LocalCancel(o) ==
     /\ life' = [life EXCEPT ![o] = "done"]
     /\ due' = [due EXCEPT ![o] = NoDue]
     /\ UNCHANGED <<clock, timers, inbox, residue, res, fills, worked, wake, phase,
-                   passClock, progress, armed>>
+                   passClock, progress, armed, defers, overBudget>>
 
 \* Another thread publishes an obligation, or moves it earlier, then
 \* signals. EarlierNoWake publishes without a signal.
@@ -150,7 +156,7 @@ RemoteArm(o, t) ==
     /\ due' = [due EXCEPT ![o] = t]
     /\ IF Mutation = "EarlierNoWake" THEN UNCHANGED <<wake, phase>> ELSE Signal
     /\ UNCHANGED <<clock, timers, inbox, residue, res, fills, worked, passClock, progress,
-                   armed>>
+                   armed, defers, overBudget>>
 
 \* A later or cancelled remote obligation needs no wake: waking at a
 \* stale earlier time is safe.
@@ -159,7 +165,7 @@ RemoteCancel(o) ==
     /\ life' = [life EXCEPT ![o] = "done"]
     /\ due' = [due EXCEPT ![o] = NoDue]
     /\ UNCHANGED <<clock, timers, inbox, residue, res, fills, worked, wake, phase,
-                   passClock, progress, armed>>
+                   passClock, progress, armed, defers, overBudget>>
 
 (***************************************************************************)
 (* Work and the resource.                                                  *)
@@ -168,14 +174,15 @@ ArriveWork ==
     /\ worked < MaxWork
     /\ worked' = worked + 1 /\ inbox' = inbox + 1
     /\ Signal
-    /\ UNCHANGED <<clock, due, life, timers, residue, res, fills, passClock, progress, armed>>
+    /\ UNCHANGED <<clock, due, life, timers, residue, res, fills, passClock, progress, armed,
+                   defers, overBudget>>
 
 \* Another user of the lane takes its last slot.
 Fill ==
     /\ res = "free" /\ fills < MaxFills
     /\ res' = "full" /\ fills' = fills + 1
     /\ UNCHANGED <<clock, due, life, timers, inbox, residue, worked, wake, phase, passClock,
-                   progress, armed>>
+                   progress, armed, defers, overBudget>>
 
 \* The thread that drains the lane frees a slot. Today it signals only a
 \* blocked sender; the repaired adapter registered as a space waiter.
@@ -184,7 +191,7 @@ Release ==
     /\ res' = "free"
     /\ IF Mode = "repaired" THEN Signal ELSE UNCHANGED <<wake, phase>>
     /\ UNCHANGED <<clock, due, life, timers, inbox, residue, fills, worked, passClock,
-                   progress, armed>>
+                   progress, armed, defers, overBudget>>
 
 (***************************************************************************)
 (* The thread.                                                             *)
@@ -204,18 +211,34 @@ Pass ==
                     ELSE CHOOSE F \in SUBSET dueNow : Cardinality(F) = Budget
            completes == {o \in fired : life[o] = "live" /\ due[o] <= clock}
            work == residue + inbox
-       IN /\ timers' = [o \in Obligations |-> IF o \in fired THEN NoDue ELSE intake[o]]
-          /\ life' = [o \in Obligations |-> IF o \in completes THEN "done" ELSE life[o]]
-          /\ due' = [o \in Obligations |-> IF o \in completes THEN NoDue ELSE due[o]]
+           \* A deferred obligation is judged again DeferStep later
+           \* (Peer::read_grace); DeferInPast leaves it at its past instant.
+           later == [o \in Obligations |->
+                       IF Mutation = "DeferInPast" THEN due[o]
+                       ELSE Min(clock + DeferStep, MaxTime)]
+       IN /\ \E deferred \in SUBSET (completes \cap Locals) :
+                /\ \/ deferred = {}
+                   \/ defers + Cardinality(deferred) <= MaxDefers /\ clock < MaxTime
+                /\ timers' = [o \in Obligations |->
+                                IF o \in deferred THEN later[o]
+                                ELSE IF o \in fired THEN NoDue ELSE intake[o]]
+                /\ life' = [o \in Obligations |->
+                              IF o \in completes \ deferred THEN "done" ELSE life[o]]
+                /\ due' = [o \in Obligations |->
+                             IF o \in completes \ deferred THEN NoDue
+                             ELSE IF o \in deferred THEN later[o] ELSE due[o]]
+                /\ defers' = defers + Cardinality(deferred)
           /\ inbox' = 0
           /\ residue' = IF res = "free" THEN 0 ELSE work
           /\ progress' = (fired # {} \/ inbox > 0 \/ (res = "free" /\ work > 0))
+          /\ overBudget' = (Cardinality(dueNow) > Budget)
     /\ passClock' = clock
     /\ phase' = "decide"
     /\ UNCHANGED <<clock, res, fills, worked, wake, armed>>
 
 \* Runtime::after_pass, Runtime::settled and Runtime::idle_until; or the
-\* repaired decision.
+\* repaired decision. SourceMissing: the bound leaves the remote
+\* obligations' instants out (an owed source missing from the wait).
 Decide ==
     /\ phase = "decide"
     /\ LET settled == residue = 0 /\ inbox = 0
@@ -223,11 +246,13 @@ Decide ==
            waits == IF Mode = "current" THEN ~progress \/ settled ELSE ~Runnable
        IN IF waits
           THEN /\ phase' = "prepare"
-               /\ armed' = IF Mode = "current" THEN Min(TimerMin, cap) ELSE TimerMin
+               /\ armed' = IF Mode = "current" THEN Min(TimerMin, cap)
+                           ELSE IF Mutation = "SourceMissing" THEN LocalTimerMin
+                           ELSE TimerMin
           ELSE /\ phase' = "run"
                /\ UNCHANGED armed
     /\ UNCHANGED <<clock, due, life, timers, inbox, residue, res, fills, worked, wake,
-                   passClock, progress>>
+                   passClock, progress, defers, overBudget>>
 
 \* Wake::wait_until: a signal pending ends the wait at once.
 Block ==
@@ -236,7 +261,7 @@ Block ==
        THEN wake' = FALSE /\ phase' = "run"
        ELSE phase' = "sleep" /\ UNCHANGED wake
     /\ UNCHANGED <<clock, due, life, timers, inbox, residue, res, fills, worked, passClock,
-                   progress, armed>>
+                   progress, armed, defers, overBudget>>
 
 \* Time has run out, nothing is owed and the thread waits for an event
 \* that will not come.
@@ -292,6 +317,7 @@ TypeOK ==
     /\ phase \in {"run", "decide", "prepare", "sleep"}
     /\ passClock \in 0..MaxTime /\ progress \in BOOLEAN
     /\ armed \in 0..NoDue
+    /\ defers \in 0..MaxDefers /\ overBudget \in BOOLEAN
 
 \* Whenever the thread sleeps, D is at most the earliest live due time:
 \* an obligation created or moved earlier while it sleeps woke it, or is
@@ -301,6 +327,12 @@ DeadlineBound == phase = "sleep" => armed <= EarliestDue
 \* A thread asleep with work it could do now sleeps until a time already
 \* reached, not longer.
 NoSleepOverRunnable == (phase = "sleep" /\ Runnable) => armed <= clock
+
+\* The dual of DeadlineBound: after a pass that fired every due token, the
+\* thread sleeps until a time later than the pass. An obligation the pass
+\* handled is done or judged again later; one left at or before the pass
+\* would end the wait at once and the thread would spin at zero time.
+NoSpinAfterPass == (phase = "sleep" /\ ~overBudget) => armed > passClock
 
 (***************************************************************************)
 (* Progress under FairSpec: every live obligation fires or is cancelled,  *)

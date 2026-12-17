@@ -130,11 +130,29 @@ thread, of time, of the timer of the wait, and of one release of a full
 resource. Nothing is assumed of new obligations, new inputs or other
 traffic.
 
+A pass may also defer a local obligation it finds due instead of
+completing it, as `Peer::read_grace` defers a deadline charged to the peer
+while the peer may have been heard (`../read-deferral` models that
+deferral itself): the obligation stays live and is judged again
+`DeferStep` later, at most `MaxDefers` times in a run. `DeadlineBound` and
+`NoSleepOverRunnable` guard against sleeping too long; their dual,
+`NoSpinAfterPass`, against not sleeping at all: after a pass that fired
+every due token (`overBudget` false), the thread sleeps until a time later
+than the pass. A deferral that leaves its obligation at or before the pass
+passes both of the first two and spins at zero time, which is what the
+product did before `126c45b12`.
+
+`mut-source-missing` asks the other question of the bound: an obligation
+owed but missing from D (the instants of one class of obligations left out
+of the wait, as the dropped-copies journal was left out of the scalar
+oracle and the policy reload's retry out of the census of wait sources).
+
 | Configuration | Constants | Expected |
 | - | - | - |
-| `repaired-safety` | local {1}, remote {2}, MaxTime 3, Budget 1, 2 inputs, 1 fill | `TypeOK`, `DeadlineBound`, `NoSleepOverRunnable` hold |
-| `repaired-safety-two-locals` | locals {1, 3}: two due tokens, a pass fires one; 1 input, no fill | the same hold |
+| `repaired-safety` | local {1}, remote {2}, MaxTime 3, Budget 1, 2 inputs, 1 fill, one deferral of step 1 | `TypeOK`, `DeadlineBound`, `NoSleepOverRunnable`, `NoSpinAfterPass` hold |
+| `repaired-safety-two-locals` | locals {1, 3}: two due tokens, a pass fires one; 1 input, no fill, one deferral | the same hold |
 | `repaired-liveness` | 1 input, `FairSpec` | `Progress` holds |
+| `repaired-liveness-deferral` | no input, no fill, one deferral, `FairSpec` | `Progress` holds: a deferred obligation still completes |
 | `current-infinite-cap` | `current`, no tick | `NoSleepOverRunnable` violated: a pass without progress leaves an input behind a full lane and the thread sleeps; the release signals nobody |
 | `current-infinite-cap-liveness` | the same, `FairSpec` | `Progress` violated |
 | `current-ticked-liveness` | `current`, tick of 1 | `Progress` holds: the tick hides the missing wake |
@@ -144,6 +162,23 @@ traffic.
 | `reach-blocked-sleep` | `repaired` | the thread sleeps with inputs behind a full resource: reached |
 | `mut-earlier-no-wake` | a remote obligation published without a signal | `DeadlineBound` violated; `Progress` violated |
 | `mut-flag-no-notify` | the signal sets `pending` and does not notify a sleeper | `DeadlineBound` violated; `Progress` violated |
+| `mut-defer-in-past` | as `repaired-safety`; a deferred obligation keeps its past instant | `NoSpinAfterPass` violated |
+| `mut-source-missing` | as `repaired-safety`, no deferral; D leaves the remote obligations out | `DeadlineBound` violated |
+
+The configurations without a deferral set `MaxDefers = 0`: their verdicts
+are those they had before the deferral was added.
+
+`mut-defer-in-past`, the trace TLC reports (5 states): `LocalArm(1, 0)` at
+clock 0; `Pass`: the token is due and the pass defers it, leaving it at 0;
+`Decide`: nothing runnable, D = 0; `Block`: asleep with D = 0, the pass's
+clock, `overBudget` false. The wait ends at once, the next pass finds the
+same obligation, and the thread spins at zero time.
+
+`mut-source-missing` (8 states): `RemoteArm(2, 1)` and its signal; a pass
+takes the token into the timers; `Decide` computes D from the local timers
+only (none: D is "no deadline"); `Block` consumes the signal; a second pass
+and decision; `Block`: asleep with no deadline while obligation 2 is due
+at 1.
 
 With `Ticked` the cap is clamped at `MaxTime`, where time stops: a model
 artefact, so that a tick is still taken at the end of the clock.
@@ -177,6 +212,17 @@ test with the idle cap removed, a pass that finds the writer's request lane
 full, the lane drained by one slot with every other producer silent, and
 progress required; `mut-earlier-no-wake` and `mut-flag-no-notify` need the
 remote obligation protocol, which does not exist yet.
+
+`mut-defer-in-past` is replayed at the runtime by
+`a_deferred_keep_alive_is_judged_again_at_a_bounded_rate` and
+`a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate`
+(`runtime_tests/read_deferral_wait.rs`), which bound the passes a deferred
+deadline causes. `mut-source-missing` is replayed, for the sources the
+oracles know, by the planted omissions of `runtime_tests/scalar_oracle.rs`
+(`the_oracle_catches_each_defect_of_receipt_maintenance` and the tests
+after it) and `runtime_tests/wait_bound_oracle.rs`; no test plants the
+omission of the dropped-copies journal or of the policy reload's retry:
+owed.
 
 ## Left out
 
@@ -222,5 +268,5 @@ python ../tools/formal/run_tlc.py --models-dir models/ready-deadline
 | `ArriveWork` (MDeadlineWait) | a producer publishes an input, then signals | none: owed |
 | `Fill` (MDeadlineWait) | another sender takes the last slot of a lane the coordinator `try_send`s to (the writer's request lane) | none: owed |
 | `Release` (MDeadlineWait) | the writer drains a slot (`LaneReceiver::try_recv`): `not_full` only for blocked senders today | none: owed |
-| `Pass` (MDeadlineWait) | `Runtime::turn_at`: `Runtime::due_deadlines_at` fires due tokens, inputs taken and served | none: owed |
-| `Decide` (MDeadlineWait) | `Runtime::after_pass`, `Runtime::settled`, `Runtime::idle_until` (current); the repaired decision | `a_message_expiry_page_left_eligible_is_started_before_a_wait` (the forced continuation only) |
+| `Pass` (MDeadlineWait) | `Runtime::turn_at`: `Runtime::due_deadlines_at` fires due tokens, inputs taken and served; a deadline deferred by `Peer::read_grace` | `a_deferred_keep_alive_is_judged_again_at_a_bounded_rate` (the deferral only) |
+| `Decide` (MDeadlineWait) | `Runtime::after_pass`, `Runtime::settled`, `Runtime::idle_until` (current); the repaired decision; D from `Runtime::wait_bound` | `a_message_expiry_page_left_eligible_is_started_before_a_wait` (the forced continuation only); `the_oracle_catches_each_defect_of_receipt_maintenance` (a source missing) |

@@ -1,11 +1,14 @@
 {
   "module": "MDeadlineWait.tla",
   "status": "specification",
-  "summary": "A thread that sleeps until an event or until D (the coordinator's served loop: turn_at, after_pass, Wake::wait_until): obligations with due times on a logical clock are armed, moved earlier and cancelled by the thread's own steps (Runtime::timers, a cancelled token left to fire and be ignored) or published by another thread, which then signals; a pass fires at most Budget due tokens; inputs wait for a resource another thread releases. Safety: asleep, D is at most the earliest live due time computed from the obligations (DeadlineBound), and work that could run now is never slept over past the current time (NoSleepOverRunnable). The current decision (wait after a pass without progress, or settled; D = min(timers, tick)) with an infinite cap keeps its counterexample, a no-progress pass leaving inputs behind a full resource whose release signals nobody, for safety and progress; with the tick it satisfies progress (the tick hides it); with no such resource it satisfies both safety invariants. The repaired decision (run again while work is runnable, else D = min(timers) with no cap, the resource's release signalling the Wake) passes safety and progress; two mutants (a remote obligation published without a signal, a signal flag set without notifying the sleeper) violate DeadlineBound and progress.",
+  "summary": "A thread that sleeps until an event or until D (the coordinator's served loop: turn_at, after_pass, Wake::wait_until): obligations with due times on a logical clock are armed, moved earlier and cancelled by the thread's own steps (Runtime::timers, a cancelled token left to fire and be ignored) or published by another thread, which then signals; a pass fires at most Budget due tokens; inputs wait for a resource another thread releases. Safety: asleep, D is at most the earliest live due time computed from the obligations (DeadlineBound), and work that could run now is never slept over past the current time (NoSleepOverRunnable). The current decision (wait after a pass without progress, or settled; D = min(timers, tick)) with an infinite cap keeps its counterexample, a no-progress pass leaving inputs behind a full resource whose release signals nobody, for safety and progress; with the tick it satisfies progress (the tick hides it); with no such resource it satisfies both safety invariants. The repaired decision (run again while work is runnable, else D = min(timers) with no cap, the resource's release signalling the Wake) passes safety and progress; two mutants (a remote obligation published without a signal, a signal flag set without notifying the sleeper) violate DeadlineBound and progress. A pass may also defer a due local obligation, judged again DeferStep later (Peer::read_grace): the dual of DeadlineBound, NoSpinAfterPass (after a pass that fired every due token, the thread sleeps until a time later than the pass), holds in the repaired configurations with a deferral, and a deferral that keeps its past instant (as shipped before the recheck step) violates it; an owed source left out of D violates DeadlineBound.",
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/scalar_oracle.rs"
+  ],
   "configs": [
     {
       "config": "MDeadlineWait-repaired-safety.cfg",
@@ -13,7 +16,8 @@
       "invariants": [
         "TypeOK",
         "DeadlineBound",
-        "NoSleepOverRunnable"
+        "NoSleepOverRunnable",
+        "NoSpinAfterPass"
       ]
     },
     {
@@ -22,11 +26,17 @@
       "invariants": [
         "TypeOK",
         "DeadlineBound",
-        "NoSleepOverRunnable"
+        "NoSleepOverRunnable",
+        "NoSpinAfterPass"
       ]
     },
     {
       "config": "MDeadlineWait-repaired-liveness.cfg",
+      "expect": "pass",
+      "property": "Progress"
+    },
+    {
+      "config": "MDeadlineWait-repaired-liveness-deferral.cfg",
       "expect": "pass",
       "property": "Progress"
     },
@@ -88,6 +98,30 @@
       "config": "MDeadlineWait-mut-flag-no-notify-liveness.cfg",
       "expect": "liveness",
       "property": "Progress"
+    },
+    {
+      "config": "MDeadlineWait-mut-defer-in-past.cfg",
+      "expect": "violation",
+      "invariant": "NoSpinAfterPass"
+    },
+    {
+      "config": "MDeadlineWait-mut-source-missing.cfg",
+      "expect": "violation",
+      "invariant": "DeadlineBound"
+    }
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+      "test": "a_deferred_keep_alive_is_judged_again_at_a_bounded_rate"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+      "test": "a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/scalar_oracle.rs",
+      "test": "the_oracle_catches_each_defect_of_receipt_maintenance"
     }
   ]
 }
