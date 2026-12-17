@@ -148,6 +148,24 @@ impl Default for Bounds {
     }
 }
 
+impl Bounds {
+    /// The refusal of a TLS handshake timeout not shorter than the CONNECT
+    /// timeout on a broker with a TLS listener (`any_tls`), or `None`: the
+    /// CONNECT deadline counts from the accept, the TLS handshake included,
+    /// so it would close a handshake before the handshake's own timeout.
+    /// `check-config` and the start call it.
+    #[must_use]
+    pub fn tls_handshake_refusal(&self, any_tls: bool) -> Option<String> {
+        (any_tls && self.tls_handshake >= self.connect).then(|| {
+            format!(
+                "mqttiumd_tls_handshake_timeout {} s must be shorter than mqttiumd_connect_timeout {} s on a broker with a TLS listener: the CONNECT deadline counts from the accept, the TLS handshake included",
+                self.tls_handshake.as_secs(),
+                self.connect.as_secs()
+            )
+        })
+    }
+}
+
 /// A native setting (`mqttiumd_*`) that opens a value this version fixed
 /// before: its default is that value, and a value outside its bounds
 /// refuses the configuration.
