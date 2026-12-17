@@ -626,7 +626,34 @@ impl Task {
         }
     }
 
-    fn handshake_turn(
+    /// One turn of the handshake. Its reads may take the client's last
+    /// flight and, behind it, the records of its first packets (its
+    /// CONNECT), which the TLS state decrypts and only the first input turn
+    /// of the active phase frames and records heard: from its first read
+    /// the turn counts as reading (`Connection::may_have_heard_since`), and
+    /// it still does when it ends the handshake with plaintext waiting, the
+    /// read owed then making that input turn clear it once it has recorded
+    /// what it framed. Every other end of the turn clears it: one waiting
+    /// for the client, a failure (the transport then ends), or the switch
+    /// to the active phase with nothing decrypted.
+    fn handshake_turn(&mut self, start: Instant, received: usize) -> Result<Turn, &'static str> {
+        let turn = self.handshake_steps(start, received);
+        let carried =
+            turn.is_ok() && matches!(self.machine.phase, Phase::Active) && !self.state.wants_read();
+        if !carried {
+            self.core.reading.store(false, Ordering::Release);
+        }
+        #[cfg(test)]
+        if turn.is_ok() && matches!(self.machine.phase, Phase::Active) {
+            let hook = self.core.after_read_turn.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        turn
+    }
+
+    fn handshake_steps(
         &mut self,
         start: Instant,
         mut received: usize,
@@ -651,6 +678,7 @@ impl Task {
                     });
                 }
             };
+            self.core.reading.store(true, Ordering::SeqCst);
             let read = match self.read_ciphertext(HANDSHAKE_BYTES - received, true)? {
                 CipherRead::Bytes { count, .. } => count,
                 CipherRead::Drained => 0,
@@ -714,13 +742,6 @@ impl Task {
         // taken application records after an earlier one saw EAGAIN, and no
         // edge will report them. The first active turn owes a read.
         self.machine.read_owed = true;
-        #[cfg(test)]
-        {
-            let hook = self.core.after_read_turn.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
         // Application data may already be decrypted: the next turn reads it.
         Ok(Turn {
             progress: true,
