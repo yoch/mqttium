@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token, Waker};
 
+// `Link::dirty`, which the Loom harnesses of `Link::notify` model.
+use crate::sync::AtomicU64 as SyncAtomicU64;
 use crate::wake::Wake;
 
 /// Consecutive turns one task may take before the others are served, if
@@ -180,7 +182,7 @@ pub(crate) struct Link {
     /// thread that asked it woke the reactor after its push, otherwise the
     /// mark of the thread that asked it under its hold (`thread_mark`),
     /// whose wake-up waits for the end of that hold.
-    dirty: AtomicU64,
+    dirty: SyncAtomicU64,
     owed: AtomicBool,
     finished: AtomicBool,
     /// The runs of the task completed so far, whether one is queued or in
@@ -330,17 +332,7 @@ impl Link {
         } else {
             ASKED
         };
-        let mut seen = self.dirty.load(Ordering::SeqCst);
-        if seen == 0 {
-            match self
-                .dirty
-                .compare_exchange(0, mark, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return self.ask_run(),
-                Err(now) => seen = now,
-            }
-        }
-        if seen != ASKED && seen != mark {
+        if run_wanted(&self.dirty, mark) {
             self.ask_run();
         }
     }
@@ -668,6 +660,30 @@ static POOLS: AtomicUsize = AtomicUsize::new(1);
 /// `Link::dirty` of a run whose wake-up its thread gave after the push.
 const ASKED: u64 = 1;
 
+/// `Link::notify`'s side of `dirty`: whether the calling thread, asking
+/// under `mark`, queues a run. A run asked with its wake-up given
+/// (`ASKED`) or under this thread's own hold coalesces; one another
+/// thread asked under its hold waits for that hold, so this thread asks
+/// one of its own.
+#[inline]
+fn run_wanted(dirty: &SyncAtomicU64, mark: u64) -> bool {
+    let mut seen = dirty.load(Ordering::SeqCst);
+    if seen == 0 {
+        match dirty.compare_exchange(0, mark, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => seen = now,
+        }
+    }
+    seen != ASKED && seen != mark
+}
+
+/// The reactor took the asked run of a task, which it runs next: the next
+/// `Link::notify` asks another.
+#[inline]
+fn run_taken(dirty: &SyncAtomicU64) {
+    dirty.store(0, Ordering::SeqCst);
+}
+
 thread_local! {
     /// This thread's mark in `Link::dirty`, 0 until it is first needed.
     static MARK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -828,7 +844,7 @@ impl Reactors {
             shared: self.threads[index].0.clone(),
             wake,
             slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-            dirty: AtomicU64::new(0),
+            dirty: SyncAtomicU64::new(0),
             owed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             #[cfg(test)]
@@ -997,7 +1013,7 @@ fn apply_message(
             if link.slot_gen.load(Ordering::SeqCst) != UNREGISTERED_GEN {
                 link.mark_busy();
             }
-            link.dirty.store(0, Ordering::SeqCst);
+            run_taken(&link.dirty);
             let packed = link.slot_gen.load(Ordering::SeqCst);
             if packed != UNREGISTERED_GEN {
                 let raw_slot = (packed as u32) as usize;
@@ -1014,7 +1030,7 @@ fn apply_message(
         }
         Message::RunSlot(packed) => {
             if let Some(entry) = Loop::runnable_slot(slots, ready, packed) {
-                entry.link.dirty.store(0, Ordering::SeqCst);
+                run_taken(&entry.link.dirty);
             }
         }
         #[cfg(test)]
@@ -2143,7 +2159,7 @@ impl InlineHarness {
             shared: shared.clone(),
             wake: Wake::new(),
             slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-            dirty: AtomicU64::new(0),
+            dirty: SyncAtomicU64::new(0),
             owed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             #[cfg(test)]
@@ -2494,7 +2510,7 @@ mod tests {
                 shared: shared.clone(),
                 wake: Wake::new(),
                 slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-                dirty: AtomicU64::new(0),
+                dirty: SyncAtomicU64::new(0),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
                 #[cfg(test)]
@@ -2720,7 +2736,7 @@ mod tests {
                 shared: shared.clone(),
                 wake: Wake::new(),
                 slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-                dirty: AtomicU64::new(0),
+                dirty: SyncAtomicU64::new(0),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
                 #[cfg(test)]
@@ -2788,7 +2804,7 @@ mod tests {
                 shared: shared.clone(),
                 wake: Wake::new(),
                 slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-                dirty: AtomicU64::new(0),
+                dirty: SyncAtomicU64::new(0),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
                 #[cfg(test)]
@@ -3327,7 +3343,7 @@ mod tests {
                 shared: Arc::clone(shared),
                 wake: Wake::new(),
                 slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-                dirty: AtomicU64::new(0),
+                dirty: SyncAtomicU64::new(0),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
                 runs: AtomicU64::new(0),
@@ -3465,7 +3481,7 @@ mod tests {
                 shared: Arc::clone(&self.shared),
                 wake: Wake::new(),
                 slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-                dirty: AtomicU64::new(0),
+                dirty: SyncAtomicU64::new(0),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
                 runs: AtomicU64::new(0),
@@ -3596,5 +3612,138 @@ mod tests {
             ["O", "P", "B"],
             "a reused epoch let B run at the place of the retired A"
         );
+    }
+}
+
+/// Loom harnesses of `Link::notify` against the reactor's take of the run
+/// (ADR 0072): for every publication made before a notification and every
+/// sleep of the reactor, the reactor never sleeps for good with the
+/// publication unread. A run another thread asked is queued and not taken
+/// when the producers start, so a producer's notification may coalesce
+/// into it. The reactor takes the queued runs (`run_taken`), runs the task,
+/// which looks at what was published, and sleeps until a run is queued.
+#[cfg(all(loom, test))]
+mod loom_tests {
+    use super::{ASKED, run_taken, run_wanted};
+    use crate::delivery_shard::loom_tests::model;
+    use crate::sync::{Arc, AtomicBool, AtomicUsize, Condvar, Mutex, Ordering};
+
+    /// One task's `dirty` and its reactor's queue of runs.
+    struct Reactor {
+        dirty: super::SyncAtomicU64,
+        runs: Mutex<usize>,
+        queued: Condvar,
+    }
+
+    impl Reactor {
+        fn new() -> Self {
+            Self {
+                dirty: super::SyncAtomicU64::new(0),
+                runs: Mutex::new(0),
+                queued: Condvar::new(),
+            }
+        }
+
+        /// `Link::notify` from a thread without a hold: queues a run and
+        /// wakes the reactor (`Shared::send`) unless one coalesces.
+        fn notify(&self) {
+            if run_wanted(&self.dirty, ASKED) {
+                *self.runs.lock().unwrap() += 1;
+                self.queued.notify_one();
+            }
+        }
+    }
+
+    /// One producer's publication followed by its notification.
+    type Publish = Box<dyn FnOnce() + Send>;
+    /// The task's look at what was published: how many publications it
+    /// has read so far.
+    type Look = Box<dyn FnMut() -> usize>;
+    type Kind = fn(producers: usize, reactor: &Arc<Reactor>) -> (Vec<Publish>, Look);
+
+    /// A flag of each producer stored with release and loaded with
+    /// acquire (`ConnCore`'s outgoing flag, a cancellation).
+    fn released_flag(producers: usize, reactor: &Arc<Reactor>) -> (Vec<Publish>, Look) {
+        let flags: Vec<_> = (0..producers)
+            .map(|_| Arc::new(AtomicBool::new(false)))
+            .collect();
+        let publish = flags
+            .iter()
+            .map(|flag| {
+                let (flag, reactor) = (Arc::clone(flag), Arc::clone(reactor));
+                Box::new(move || {
+                    flag.store(true, Ordering::Release);
+                    reactor.notify();
+                }) as Publish
+            })
+            .collect();
+        let look = move || {
+            flags
+                .iter()
+                .filter(|flag| flag.load(Ordering::Acquire))
+                .count()
+        };
+        (publish, Box::new(look))
+    }
+
+    /// A count raised by a relaxed read-modify-write and read relaxed.
+    fn relaxed_count(producers: usize, reactor: &Arc<Reactor>) -> (Vec<Publish>, Look) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let publish = (0..producers)
+            .map(|_| {
+                let (count, reactor) = (Arc::clone(&count), Arc::clone(reactor));
+                Box::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    reactor.notify();
+                }) as Publish
+            })
+            .collect();
+        (publish, Box::new(move || count.load(Ordering::Relaxed)))
+    }
+
+    fn publication_run(kind: Kind, producers: usize) {
+        model(move || {
+            let reactor = Arc::new(Reactor::new());
+            // Another thread's run, queued and not taken yet.
+            reactor.notify();
+            let (publish, mut look) = kind(producers, &reactor);
+            let threads: Vec<_> = publish.into_iter().map(loom::thread::spawn).collect();
+            loop {
+                let runs = std::mem::take(&mut *reactor.runs.lock().unwrap());
+                for _ in 0..runs {
+                    run_taken(&reactor.dirty);
+                }
+                if look() == producers {
+                    break;
+                }
+                let mut runs = reactor.runs.lock().unwrap();
+                while *runs == 0 {
+                    runs = reactor.queued.wait(runs).unwrap();
+                }
+            }
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn loom_link_released_flag_one_producer_is_run() {
+        publication_run(released_flag, 1);
+    }
+
+    #[test]
+    fn loom_link_released_flag_two_producers_are_run() {
+        publication_run(released_flag, 2);
+    }
+
+    #[test]
+    fn loom_link_relaxed_count_one_producer_is_run() {
+        publication_run(relaxed_count, 1);
+    }
+
+    #[test]
+    fn loom_link_relaxed_count_two_producers_are_run() {
+        publication_run(relaxed_count, 2);
     }
 }
