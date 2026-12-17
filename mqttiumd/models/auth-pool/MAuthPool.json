@@ -1,0 +1,214 @@
+{
+  "module": "MAuthPool.tla",
+  "status": "refinement",
+  "summary": "The password check of a CONNECT made off the coordinator (auth/pool.rs, auth/gate.rs, runtime.rs): submission (one slot of the source, one job in the bounded queue, then the entry of AuthState::waiting, or busy), two workers that drop a job whose connection has gone or whose deadline has passed without sending anything and otherwise push the verdict then wake the coordinator, the pass (the drain of the lane only when a CONNECT waits, settle and its retry under a reloaded table, the reload's install, the takes and the CONNECT deadlines) and its sleep in both serving modes (served_end then Wake::wait_until; the single owner's sleeping flag, pending check and eventfd). The implementation's order passes, in both modes: at most PerSource checks per source and the source counts equal to what waits; no CONNECT decided under a table no longer in force; every check has never two outcomes and never none (a job dropped as late leaves none only once its deadline, which closes the CONNECT, is reached); a verdict of a waiting CONNECT never lies on the lane while the coordinator blocks without a signal on its way; every check ends in a quiet system, and every verdict is taken without the help of time. Defective variants keep their counterexample: the wake before the push and no wake (a lost wake-up, which the CONNECT budget still bounds), the waiting entry inserted after the gate, a late drop with the wait not bounded by the CONNECT deadline (a check that never ends), a stale verdict discarded with its CONNECT left waiting, a stale verdict accepted, a decision used after a reload of the same pass, and a retry that does not give its source's slot back.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/auth/pool/tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_budget.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
+    "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+    "mqttiumd/crates/mqttiumd/src/wake.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/auth/pool/tests.rs",
+      "test": "verdicts_name_connection_and_table"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/auth/pool/tests.rs",
+      "test": "expired_jobs_dropped_unhashed"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/auth/pool/tests.rs",
+      "test": "full_queue_answers_busy"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/auth/pool/tests.rs",
+      "test": "per_source_cap"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/auth/pool/tests.rs",
+      "test": "a_cancelled_check_stops_while_running"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_hash_in_flight_across_sighup_retry_hold_busy"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_ones_check"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+      "test": "reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_budget.rs",
+      "test": "a_password_check_runs_on_the_take_clock"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
+      "test": "the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+      "test": "per_source_bound_answers_busy"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
+      "test": "a_flood_of_costly_connects_does_not_starve_a_good_one"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/wake.rs",
+      "test": "a_signal_raised_before_the_wait_is_consumed_without_waiting"
+    }
+  ],
+  "not_replayed": "No deterministic test replays the three lost wake-ups (mut-wake-before-push, mut-no-wake, mut-insert-late): the runtime tests drive the coordinator by turns (turns_until) and never sleep on its Wake, and the wire tests run the served loop without forcing the interleaving. mut-use-after-reload is not replayed: the tests install a reload outside the pass, so the window between the drain and the reload of one pass is never forced. mut-leak-source-on-retry-fail is not replayed: no test reads SourceCounts after a retry that is busy or decided without a hash. mut-late-drop-no-budget is pinned in two halves (a_password_check_runs_on_the_take_clock: the deadline closes a CONNECT whose check is pending; the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again: the wait is bounded by it); no test drops a job as late and then requires the close. mut-accept-stale-generation and mut-discard-stale-verdict make the two reconcile_schedules reload tests fail. The single-owner sleep has no replay of its own.",
+  "configs": [
+    {
+      "config": "MAuthPool-repaired-safety.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesWaiting",
+        "NoStaleTableDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup"
+      ]
+    },
+    {
+      "config": "MAuthPool-repaired-safety-single.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesWaiting",
+        "NoStaleTableDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup"
+      ]
+    },
+    {
+      "config": "MAuthPool-repaired-progress.cfg",
+      "expect": "pass",
+      "property": "QuietAuthProgress"
+    },
+    {
+      "config": "MAuthPool-repaired-progress-single.cfg",
+      "expect": "pass",
+      "property": "QuietAuthProgress"
+    },
+    {
+      "config": "MAuthPool-repaired-prompt.cfg",
+      "expect": "pass",
+      "property": "VerdictTaken"
+    },
+    {
+      "config": "MAuthPool-repaired-prompt-single.cfg",
+      "expect": "pass",
+      "property": "VerdictTaken"
+    },
+    {
+      "config": "MAuthPool-reach-retry.cfg",
+      "expect": "violation",
+      "invariant": "NoRetryWitness"
+    },
+    {
+      "config": "MAuthPool-reach-late-drop.cfg",
+      "expect": "violation",
+      "invariant": "NoLateDropWitness"
+    },
+    {
+      "config": "MAuthPool-reach-lingering.cfg",
+      "expect": "violation",
+      "invariant": "NoLingeringWitness"
+    },
+    {
+      "config": "MAuthPool-reach-hashless.cfg",
+      "expect": "violation",
+      "invariant": "NoHashlessWitness"
+    },
+    {
+      "config": "MAuthPool-mut-wake-before-push.cfg",
+      "expect": "violation",
+      "invariant": "NoLostWakeup"
+    },
+    {
+      "config": "MAuthPool-mut-wake-before-push-single.cfg",
+      "expect": "violation",
+      "invariant": "NoLostWakeup"
+    },
+    {
+      "config": "MAuthPool-mut-wake-before-push-prompt.cfg",
+      "expect": "liveness",
+      "property": "VerdictTaken"
+    },
+    {
+      "config": "MAuthPool-mut-wake-before-push-progress.cfg",
+      "expect": "pass",
+      "property": "QuietAuthProgress"
+    },
+    {
+      "config": "MAuthPool-mut-no-wake.cfg",
+      "expect": "violation",
+      "invariant": "NoLostWakeup"
+    },
+    {
+      "config": "MAuthPool-mut-no-wake-single.cfg",
+      "expect": "violation",
+      "invariant": "NoLostWakeup"
+    },
+    {
+      "config": "MAuthPool-mut-no-wake-prompt.cfg",
+      "expect": "liveness",
+      "property": "VerdictTaken"
+    },
+    {
+      "config": "MAuthPool-mut-no-wake-progress.cfg",
+      "expect": "pass",
+      "property": "QuietAuthProgress"
+    },
+    {
+      "config": "MAuthPool-mut-insert-late.cfg",
+      "expect": "violation",
+      "invariant": "NoLostWakeup"
+    },
+    {
+      "config": "MAuthPool-mut-insert-late-prompt.cfg",
+      "expect": "liveness",
+      "property": "VerdictTaken"
+    },
+    {
+      "config": "MAuthPool-mut-late-drop-no-budget.cfg",
+      "expect": "liveness",
+      "property": "QuietAuthProgress"
+    },
+    {
+      "config": "MAuthPool-mut-discard-stale-verdict.cfg",
+      "expect": "violation",
+      "invariant": "NeverNoOutcome"
+    },
+    {
+      "config": "MAuthPool-mut-accept-stale-generation.cfg",
+      "expect": "violation",
+      "invariant": "NoStaleTableDecision"
+    },
+    {
+      "config": "MAuthPool-mut-use-after-reload.cfg",
+      "expect": "violation",
+      "invariant": "NoStaleTableDecision"
+    },
+    {
+      "config": "MAuthPool-mut-leak-source-on-retry-fail.cfg",
+      "expect": "violation",
+      "invariant": "SourceCountMatchesWaiting"
+    }
+  ]
+}
