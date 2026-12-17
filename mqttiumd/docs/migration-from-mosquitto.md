@@ -139,6 +139,7 @@ File-level errors, printed after the directives:
 | TLS settings of a listener | `NAME: TLS requires both` `` `certfile` and `keyfile` ``; ``NAME: `require_certificate true` requires `cafile` and `mqttiumd_identities` (pinned client certificates)``; ``NAME: `allow_anonymous true` / `password_file` / `acl_file` cannot be combined with pinned client certificates``; ``NAME: `OPTION true` identifies clients by their client certificate, which this listener does not ask for (only a listener with `require_certificate true` and `mqttiumd_identities` takes client certificates): remove the line or set it false``; ``NAME: `OPTION false` would identify clients by their User Name; on the pinned-certificate listener each client is identified by its certificate (`mqttiumd_identities`): remove the line or set it true`` (OPTION: `use_identity_as_username` or `use_subject_as_username`) |
 | The pinned-certificate listener with another | ``the pinned-certificate listener (`require_certificate true` with `mqttiumd_identities`) cannot be combined with another listener`` |
 | Access files that differ across listeners | `listener port P (BIND) has acl_file PATH and listener port Q (BIND) has no acl_file: every listener must have the same acl_file (or none has one); per-listener access rules are not supported` |
+| A TLS handshake timeout not shorter than the CONNECT timeout, with a TLS listener (the file's, or one the command line's TLS options make) | `mqttiumd_tls_handshake_timeout H s must be shorter than mqttiumd_connect_timeout C s on a broker with a TLS listener: the CONNECT deadline counts from the accept, the TLS handshake included` (H and C the values in force; `check-config` reports it in `errors`; when the command line's TLS options make the listener, it is refused as an error of the command line) |
 | Settings before the first `listener` with no `port` | `` `NAME` before the first `listener` line applies to no listener (no `port` starts the default listener) `` |
 
 Refusals after the file is read print `mqttiumd: MESSAGE`, then
@@ -198,6 +199,8 @@ start.
 | `ACLFILE: ACL pattern 'PATTERN' does not contain '%c' or '%u'` | As Mosquitto |
 | `a Mosquitto database was found at PATH and is not read: nothing is imported from it` | `mosquitto.db` (or `persistence_file`) in `persistence_location`, or in the working directory with `persistence true` |
 | `persistent_client_expiration VALUE is read as Ns`; `max_keepalive VALUE is read as N` | A value Mosquitto reads other than it shows |
+| `mqttiumd_connect_timeout C s is 2 s or less: a CONNECT that takes over a session whose previous connection cannot write its close (allowed up to 2 s) can reach its deadline before the takeover ends` | `mqttiumd_connect_timeout` 1 or 2 |
+| `listener P (BIND): mqttiumd_tls_max_handshakes M is above this listener's max_connections N: at most N TLS handshakes are in progress at once there` | `mqttiumd_tls_max_handshakes` written above the `max_connections` of a TLS listener (the default, 64, is not warned) |
 
 BIND is `every interface (IPv4 and IPv6)`, `address IP`, ``every address of
 `HOST` (resolved at start-up)`` or `the loopback addresses 127.0.0.1 and
