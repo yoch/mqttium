@@ -1,0 +1,269 @@
+//! Loom harnesses of the read record (ADR 0072): a transport's input turn
+//! takes bytes from the socket, records the packet heard and clears
+//! `reading`, while the coordinator, about to judge Keep Alive or the
+//! CONNECT deadline, reads the mark, peeks and asks
+//! `Connection::may_have_heard_since`.
+//!
+//! The socket's receive queue is a Loom mutex holding the packets it has
+//! not given yet: the kernel serializes a read and a peek of one socket on
+//! the socket's lock. The record and the coordinator's answer after the
+//! peek are the product's (`store_heard`, `reading_or_heard_since`); the
+//! transport's set and clear of `reading` are written as
+//! `ConnectionTask::input_turn` and the TLS turns (`net/tls.rs`) write
+//! them, and the coordinator's first load as `Connection::heard_mark`.
+//!
+//! Bounds: two threads (a transport, the coordinator), a queue of one or
+//! two packets, one or two turns, one judgment. The property: the
+//! coordinator never answers "nothing heard since the mark" when a packet
+//! was taken from the socket before its peek and recorded after its mark.
+
+use super::*;
+use crate::delivery_shard::loom_tests::model;
+use crate::sync::{Arc, AtomicBool, AtomicU64, Mutex};
+
+use Ordering::{Acquire, Relaxed, Release, SeqCst};
+
+/// The orderings of the protocol, or one of its defects.
+#[derive(Clone, Copy)]
+struct Orderings {
+    /// `reading = true` before the read; `None`: never set (the shipped
+    /// Keep Alive race).
+    set: Option<Ordering>,
+    /// The record in `heard`; `None`: the product's `store_heard`.
+    record: Option<Ordering>,
+    /// `reading = false` after the record.
+    clear: Ordering,
+    /// The coordinator's mark (`heard_mark`).
+    mark: Ordering,
+    /// The coordinator's loads after the peek; `None`: the product's
+    /// `reading_or_heard_since`.
+    after_peek: Option<(Ordering, Ordering)>,
+}
+
+/// The product: the transport's turns and `Connection::heard_mark` as
+/// written, the record and the answer by the product's functions.
+const PRODUCT: Orderings = Orderings {
+    set: Some(SeqCst),
+    record: None,
+    clear: Release,
+    mark: Relaxed,
+    after_peek: None,
+};
+
+/// The weakest orderings the interleaving argument needs: Release on the
+/// set and the clear, Acquire on the load of `reading`, every access of
+/// `heard` Relaxed.
+const MINIMAL: Orderings = Orderings {
+    set: Some(Release),
+    record: Some(Relaxed),
+    clear: Release,
+    mark: Relaxed,
+    after_peek: Some((Acquire, Relaxed)),
+};
+
+struct Conn {
+    /// The packets the socket holds.
+    socket: Mutex<u32>,
+    reading: AtomicBool,
+    heard: AtomicU64,
+}
+
+impl Conn {
+    fn new(packets: u32, heard: u64) -> Arc<Self> {
+        Arc::new(Self {
+            socket: Mutex::new(packets),
+            reading: AtomicBool::new(false),
+            heard: AtomicU64::new(heard),
+        })
+    }
+
+    /// A read: takes one packet if the socket holds one.
+    fn take(&self) -> bool {
+        let mut held = self.socket.lock().unwrap();
+        let took = *held > 0;
+        if took {
+            *held -= 1;
+        }
+        took
+    }
+
+    fn set_reading(&self, o: Orderings) {
+        if let Some(order) = o.set {
+            self.reading.store(true, order);
+        }
+    }
+
+    /// Records the packet heard, as `heard` value `value`.
+    fn record(&self, o: Orderings, value: u64) {
+        match o.record {
+            None => store_heard(&self.heard, value - 1),
+            Some(order) => self.heard.store(value, order),
+        }
+    }
+
+    /// One plain input turn that reads one packet and records it as
+    /// `value`.
+    fn input_turn(&self, o: Orderings, value: u64) {
+        self.set_reading(o);
+        if self.take() {
+            self.record(o, value);
+        }
+        self.reading.store(false, o.clear);
+    }
+
+    /// The coordinator: the mark, then `may_have_heard_since(mark)`.
+    fn judge(&self, o: Orderings) -> (u64, bool) {
+        let mark = self.heard.load(o.mark);
+        if *self.socket.lock().unwrap() > 0 {
+            return (mark, true);
+        }
+        let heard = match o.after_peek {
+            None => reading_or_heard_since(&self.reading, &self.heard, mark),
+            Some((flag, heard)) => self.reading.load(flag) || self.heard.load(heard) != mark,
+        };
+        (mark, heard)
+    }
+}
+
+/// The transport runs `turns` input turns over a socket holding as many
+/// packets (heard values 2, 3), racing one judgment. Unless the mark
+/// already holds the last record, the judgment defers.
+fn read_record(o: Orderings, turns: u32) {
+    model(move || {
+        let conn = Conn::new(turns, 1);
+        let transport = {
+            let conn = Arc::clone(&conn);
+            loom::thread::spawn(move || {
+                for turn in 0..turns {
+                    conn.input_turn(o, 2 + u64::from(turn));
+                }
+            })
+        };
+        let (mark, heard) = conn.judge(o);
+        transport.join().unwrap();
+        assert!(
+            mark == 1 + u64::from(turns) || heard,
+            "judged silent: a packet read before the peek, recorded after mark {mark}"
+        );
+    });
+}
+
+#[test]
+fn loom_read_record_window_always_defers() {
+    read_record(PRODUCT, 1);
+}
+
+/// Two turns in a row: the second turn's set is ordered after the first
+/// turn's clear, so a judgment that sees the first clear while the
+/// second turn holds a packet does not exist (no ABA).
+#[test]
+fn loom_read_record_two_turns_always_defer() {
+    read_record(PRODUCT, 2);
+}
+
+/// The ordering audit: the weakest orderings the argument needs suffice,
+/// `heard` Relaxed throughout.
+#[test]
+fn loom_read_record_minimal_orderings_suffice() {
+    read_record(MINIMAL, 1);
+    read_record(MINIMAL, 2);
+}
+
+#[test]
+#[should_panic(expected = "judged silent")]
+fn loom_missing_reading_flag_closes_between_read_and_record() {
+    read_record(
+        Orderings {
+            set: None,
+            ..PRODUCT
+        },
+        1,
+    );
+}
+
+/// `reading`'s clear and load both Relaxed: a load that sees the clear no
+/// longer orders the record before the load of `heard`.
+#[test]
+#[should_panic(expected = "judged silent")]
+fn loom_relaxed_reading_flag_fails_dekker() {
+    read_record(
+        Orderings {
+            clear: Relaxed,
+            after_peek: Some((Relaxed, Acquire)),
+            ..PRODUCT
+        },
+        1,
+    );
+}
+
+/// The clear alone Relaxed, the loads as in the product.
+#[test]
+#[should_panic(expected = "judged silent")]
+fn loom_read_record_relaxed_clear_mutant_fails() {
+    read_record(
+        Orderings {
+            clear: Relaxed,
+            ..PRODUCT
+        },
+        1,
+    );
+}
+
+/// The load of `reading` alone Relaxed, the clear as in the product.
+#[test]
+#[should_panic(expected = "judged silent")]
+fn loom_read_record_relaxed_flag_load_mutant_fails() {
+    read_record(
+        Orderings {
+            after_peek: Some((Relaxed, Acquire)),
+            ..PRODUCT
+        },
+        1,
+    );
+}
+
+/// A TLS connection's handshake turn reads the client's last flight and,
+/// behind it, the records of its CONNECT, which only the first input turn
+/// of the active phase frames and records: the handshake turn keeps
+/// `reading` set when it ends with plaintext waiting (`carried`), and that
+/// input turn sets it again, records the packet and clears it. Nothing
+/// was heard before (mark 0); the coordinator never answers "nothing
+/// heard since 0" once the socket is empty. `clear_when_carried`: the
+/// handshake turn clears `reading` at its end whatever it carries.
+fn tls_handshake_carry(clear_when_carried: bool) {
+    model(move || {
+        let conn = Conn::new(1, 0);
+        let transport = {
+            let conn = Arc::clone(&conn);
+            loom::thread::spawn(move || {
+                // `TlsTask::handshake_steps`, then `handshake_turn`.
+                conn.set_reading(PRODUCT);
+                assert!(conn.take());
+                if clear_when_carried {
+                    conn.reading.store(false, Release);
+                }
+                // The first input turn of the active phase (`read_owed`).
+                conn.set_reading(PRODUCT);
+                conn.record(PRODUCT, 1);
+                conn.reading.store(false, PRODUCT.clear);
+            })
+        };
+        let (mark, heard) = conn.judge(PRODUCT);
+        transport.join().unwrap();
+        assert!(
+            mark == 1 || heard,
+            "judged silent: the CONNECT read in the handshake, not yet recorded"
+        );
+    });
+}
+
+#[test]
+fn loom_tls_handshake_carry_always_defers() {
+    tls_handshake_carry(false);
+}
+
+#[test]
+#[should_panic(expected = "judged silent")]
+fn loom_tls_handshake_clearing_reading_when_carried_fails() {
+    tls_handshake_carry(true);
+}
