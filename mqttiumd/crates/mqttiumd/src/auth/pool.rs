@@ -12,11 +12,26 @@
 //! a reload has replaced.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::JoinHandle;
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
+
+// Loom's primitives under `cfg(all(loom, test))` (ADR 0072), and its
+// threads; the verdict lane is then `wake::bounded`, which Loom sees, in
+// place of the `mpsc` lane, which it does not.
+#[cfg(all(loom, test))]
+use crate::wake::{LaneReceiver as Receiver, LaneSender as SyncSender, bounded as sync_channel};
+#[cfg(all(loom, test))]
+use loom::sync::MutexGuard;
+#[cfg(all(loom, test))]
+use loom::thread::{Builder, JoinHandle};
+#[cfg(not(all(loom, test)))]
+use std::sync::MutexGuard;
+#[cfg(not(all(loom, test)))]
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+#[cfg(not(all(loom, test)))]
+use std::thread::{Builder, JoinHandle};
+
+use crate::sync::{Arc, AtomicBool, AtomicU64, Condvar, Mutex, Ordering};
 
 use mqttiumd_contract::ids::ConnectionGeneration;
 use zeroize::Zeroizing;
@@ -49,7 +64,7 @@ pub struct Job<V> {
     pub connection: ConnectionGeneration,
     /// The generation of `table`: a reload increments it.
     pub table_generation: u64,
-    pub table: Arc<V>,
+    pub table: std::sync::Arc<V>,
     pub user: Box<str>,
     pub password: Zeroizing<Vec<u8>>,
     /// The CONNECT deadline: past it the job is dropped unhashed.
@@ -85,9 +100,9 @@ struct Shared<V> {
     queue: Mutex<Queue<V>>,
     ready: Condvar,
     /// Hashes computed, for the tests and the statistics.
-    hashed: std::sync::atomic::AtomicU64,
+    hashed: AtomicU64,
     /// Jobs dropped unhashed (connection gone or deadline passed).
-    dropped: std::sync::atomic::AtomicU64,
+    dropped: AtomicU64,
 }
 
 impl<V> Shared<V> {
@@ -133,8 +148,8 @@ impl<V: Verifier> Pool<V> {
                 stopped: false,
             }),
             ready: Condvar::new(),
-            hashed: std::sync::atomic::AtomicU64::new(0),
-            dropped: std::sync::atomic::AtomicU64::new(0),
+            hashed: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
         });
         let mut pool = Self {
             shared,
@@ -143,7 +158,7 @@ impl<V: Verifier> Pool<V> {
         for index in 0..WORKERS {
             let shared = Arc::clone(&pool.shared);
             let results = results.clone();
-            let handle = std::thread::Builder::new()
+            let handle = Builder::new()
                 .name(format!("mqttiumd-auth-{index}"))
                 .spawn(move || work(&shared, &results))?;
             pool.workers.push(handle);
@@ -359,5 +374,5 @@ impl ResultLane {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;

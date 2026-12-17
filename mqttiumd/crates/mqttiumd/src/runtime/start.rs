@@ -1015,7 +1015,7 @@ pub(super) struct Acceptor {
     /// end of the acceptor's thread, counted when its loop ends, once its
     /// lane is closed, and signalled (`LaneEnd`). At zero the lane is open and empty, and a pass
     /// does not read it (`accept_lane`). `None`: not counted, always read.
-    queued: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    queued: Option<LaneCount>,
     pub(super) handle: thread::JoinHandle<()>,
     /// The listener the socket belongs to.
     pub(super) listener: security::ListenerId,
@@ -1037,15 +1037,15 @@ impl Acceptor {
             .local_addr()
             .map_err(|_| Failure::plain("listen_address"))?;
         let (sender, accepted) = std::sync::mpsc::sync_channel(4);
-        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = Arc::clone(&queued);
+        let queued = LaneCount::new(crate::sync::AtomicUsize::new(0));
+        let counted = LaneCount::clone(&queued);
         let handle = thread::Builder::new()
             .name("mqttiumd-acceptor".into())
             .spawn(move || {
                 // Dropped when the loop ends, however it ends, and after the
                 // sender (declared after it): the coordinator it wakes reads
                 // the lane and finds it closed.
-                let _end = LaneEnd(Arc::clone(&counted), wake.clone());
+                let _end = LaneEnd(LaneCount::clone(&counted), wake.clone());
                 let sender = sender;
                 while !cancel.load(Ordering::Relaxed) {
                     let item = match listener.accept() {
@@ -1070,14 +1070,9 @@ impl Acceptor {
                         break;
                     }
                     let failed = item.is_err();
-                    // Counted before it is sent: the coordinator that takes
-                    // it finds it counted, and the wake below makes its next
-                    // pass read the count.
-                    counted.fetch_add(1, Ordering::Relaxed);
-                    if sender.send(item).is_err() {
+                    if !send_counted(&counted, &wake, || sender.send(item).is_ok()) {
                         break;
                     }
-                    wake.wake();
                     if failed {
                         break;
                     }
@@ -1647,13 +1642,51 @@ pub(super) fn accept_some(
 /// its lane is closed, then signalled to the coordinator, which may be
 /// waiting with nothing else to do: it reads the lane, finds it closed, and
 /// fails the run (`accept_failed`) unless the run is stopping.
-struct LaneEnd(Arc<std::sync::atomic::AtomicUsize>, crate::wake::Wake);
+struct LaneEnd(LaneCount, crate::wake::Wake);
 
 impl Drop for LaneEnd {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::Relaxed);
-        self.1.wake();
+        publish_counted(&self.1);
     }
+}
+
+/// An acceptor lane's count (`Acceptor::queued`), shared by the acceptor's
+/// thread and the coordinator.
+type LaneCount = crate::sync::Arc<crate::sync::AtomicUsize>;
+
+/// Sends one item on an acceptor's lane (`send`: whether the lane took it)
+/// and wakes the coordinator for it. Counted before it is sent: the
+/// coordinator that takes it finds it counted, and the wake makes its next
+/// pass read the count.
+fn send_counted(
+    counted: &crate::sync::AtomicUsize,
+    wake: &crate::wake::Wake,
+    send: impl FnOnce() -> bool,
+) -> bool {
+    counted.fetch_add(1, Ordering::Relaxed);
+    if !send() {
+        return false;
+    }
+    publish_counted(wake);
+    true
+}
+
+/// Wakes the coordinator for what the acceptor has just counted and
+/// published on its lane (an item, or the lane's end).
+fn publish_counted(wake: &crate::wake::Wake) {
+    wake.wake();
+}
+
+/// Whether the lane is open and holds nothing, by its count: a pass then
+/// does not read it.
+fn lane_is_quiet(queued: &crate::sync::AtomicUsize) -> bool {
+    queued.load(Ordering::Relaxed) == 0
+}
+
+/// One item taken from the lane: the count it held before.
+fn uncount(queued: &crate::sync::AtomicUsize) -> usize {
+    queued.fetch_sub(1, Ordering::Relaxed)
 }
 
 /// `accept_some` on the lane of one acceptor. A lane its count says is
@@ -1668,13 +1701,13 @@ fn accept_lane(
     if acceptor
         .queued
         .as_ref()
-        .is_some_and(|queued| queued.load(Ordering::Relaxed) == 0)
+        .is_some_and(|queued| lane_is_quiet(queued))
     {
         return Ok(Some(runtime.admits_handshake(acceptor.listener)));
     }
     let taken = || {
         if let Some(queued) = &acceptor.queued {
-            queued.fetch_sub(1, Ordering::Relaxed);
+            uncount(queued);
         }
     };
     accept_from(
