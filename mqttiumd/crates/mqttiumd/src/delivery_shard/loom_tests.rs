@@ -445,3 +445,70 @@ fn loom_shard_stop_missing_redrain_mutant_fails() {
         assert_eq!(received, vec![42], "message lost across stop");
     });
 }
+
+/// Harness 3a (`InlineClaimLease::completed`: the deliveries a shard
+/// finished, which the coordinator takes off the session's queue bound).
+///
+/// Bounds: 2 threads, one lease, two completions reported one at a time,
+/// two coordinator passes. The shard adds what it finished
+/// (`DeliveryShard::report_completions`, `fetch_add(count, Release)`); a
+/// coordinator pass reads the count where a receiver is at its bound
+/// (`ShardPool::completed`, `load(Acquire)`) and subtracts what it read
+/// when the change is applied (`ShardPool::consume_completed`,
+/// `fetch_sub(read, AcqRel)`). The lease belongs to the session, not to
+/// its connection (`ShardPool::lease_of`, removed by `retire_session`
+/// only): between the two passes the session detaches and reconnects, and
+/// the second pass finds the same lease, which the shard kept. In every
+/// interleaving each completion is subtracted exactly once: never more
+/// than reported (no wrap below zero), and what the passes took plus what
+/// remains is the number reported.
+fn completed_conservation(clear: bool) {
+    model(move || {
+        let mut leases = std::collections::HashMap::new();
+        let lease = InlineClaimLease::new();
+        leases.insert(1u64, SyncArc::clone(&lease));
+        let shard_lease = lease;
+        let shard = loom::thread::spawn(move || {
+            for _ in 0..2 {
+                shard_lease.completed.fetch_add(1, SyncOrdering::Release);
+            }
+        });
+        let mut consumed = 0u32;
+        for _pass in 0..2 {
+            // Detached and reconnected after the first pass: the session's
+            // lease is found again by its key.
+            let lease = SyncArc::clone(&leases[&1]);
+            let read = lease.completed.load(SyncOrdering::Acquire);
+            if read > 0 {
+                if clear {
+                    lease.completed.store(0, SyncOrdering::Release);
+                } else {
+                    let before = lease.completed.fetch_sub(read, SyncOrdering::AcqRel);
+                    assert!(before >= read, "completion count wrapped below zero");
+                }
+                consumed += read;
+            }
+        }
+        shard.join().unwrap();
+        let left = leases[&1].completed.load(SyncOrdering::Acquire);
+        assert_eq!(
+            consumed + left,
+            2,
+            "completion lost or counted twice: consumed {consumed}, left {left}"
+        );
+    });
+}
+
+#[test]
+fn loom_inline_lease_completed_conservation() {
+    completed_conservation(false);
+}
+
+/// Harness 3b (mutant of 3a): the coordinator clears the count with
+/// `store(0)` instead of subtracting what it read; a completion reported
+/// between the read and the clear is lost.
+#[test]
+#[should_panic(expected = "completion lost")]
+fn loom_inline_lease_completed_clear_mutant_fails() {
+    completed_conservation(true);
+}
