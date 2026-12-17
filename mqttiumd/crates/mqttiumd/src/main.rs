@@ -939,4 +939,43 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The TLS options of the command line make the file's listener a TLS
+    /// listener: a TLS handshake timeout the file sets not shorter than its
+    /// CONNECT timeout is refused then, as in a file with a TLS listener.
+    #[test]
+    fn a_tls_listener_from_the_command_line_keeps_the_handshake_shorter_than_connect() {
+        let dir = std::env::temp_dir().join(format!("mqttiumd-handshake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("plain.conf");
+        std::fs::write(
+            &conf,
+            "mqttiumd_tls_handshake_timeout 5\nmqttiumd_connect_timeout 3\nlistener 0 127.0.0.1\n",
+        )
+        .unwrap();
+        let file = ["-c".to_owned(), conf.to_string_lossy().into_owned()];
+        assert!(parse_arguments(file.clone().into_iter()).is_ok());
+        let mut tls = file.to_vec();
+        for (option, name) in [
+            ("--tls-cert", "s.pem"),
+            ("--tls-key", "k.pem"),
+            ("--client-ca", "ca.pem"),
+            ("--identities", "ids.json"),
+        ] {
+            tls.extend([
+                option.to_owned(),
+                dir.join(name).to_string_lossy().into_owned(),
+            ]);
+        }
+        assert_eq!(
+            parse_arguments(tls.into_iter())
+                .err()
+                .as_ref()
+                .map(Refusal::message),
+            Some(
+                "mqttiumd_tls_handshake_timeout 5 s must be shorter than mqttiumd_connect_timeout 3 s on a broker with a TLS listener: the CONNECT deadline counts from the accept, the TLS handshake included"
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
