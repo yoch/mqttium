@@ -308,6 +308,21 @@ home_restart() {
 # --- edge.conf: plain TCP and TLS without client certificate, access rules ----
 edge_check_config() { check_config "$(render edge.conf)"; }
 edge_start() { start edge.conf; }
+# edge.conf with a TLS handshake timeout not shorter than its CONNECT timeout:
+# check-config and the start refuse it, naming both settings and their values.
+edge_relation_check_config() {
+  local conf message
+  conf=$(render edge.conf)
+  printf 'mqttiumd_tls_handshake_timeout 3\nmqttiumd_connect_timeout 3\n' | cat - "$conf" > "$dir/edge-relation.conf"
+  message='mqttiumd_tls_handshake_timeout 3 s must be shorter than mqttiumd_connect_timeout 3 s on a broker with a TLS listener'
+  ! "$bin" check-config "$dir/edge-relation.conf" > "$dir/edge-relation.json" || return 1
+  cat "$dir/edge-relation.json"
+  grep -q "$message" "$dir/edge-relation.json" || return 1
+  timeout 10 "$bin" -c "$dir/edge-relation.conf" > /dev/null 2> "$dir/edge-relation.err"
+  local code=$?
+  echo "exit $code"; cat "$dir/edge-relation.err"
+  [ $code -ne 0 ] && [ $code -ne 124 ] && grep -q "$message" "$dir/edge-relation.err"
+}
 edge_tls_receives_plain() {
   sub_receives "-h $lan -p $tls --cafile $dir/ca.crt -u ha -P ha-pw -t home/# -C 1" \
     "-h $lan -p $plain -u sensor -P s-pw -t home/hall/temp -m 19 -q 1" "19"
@@ -573,6 +588,7 @@ check edge-owner edge_owner
 check edge-reload-rule edge_reload_rule
 check edge-reload-narrow edge_reload_narrow
 stop_all
+check edge-relation-check-config edge_relation_check_config
 
 check dev-check-config dev_check_config
 check dev-start dev_start
