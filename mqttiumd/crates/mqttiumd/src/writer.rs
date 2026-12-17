@@ -3274,8 +3274,16 @@ fn business_response(
     let _ = (hooks, cancel, &state);
     match request {
         Request::Stop => Response::Stopped,
-        Request::Recovery(cursor) => Response::Recovery(store.recover(cursor, 64)),
-        Request::QueuedCounts => Response::QueuedCounts(store.queued_counts()),
+        Request::Recovery(cursor) => {
+            #[cfg(test)]
+            before_startup_answer(StartupAnswer::Recovery);
+            Response::Recovery(store.recover(cursor, 64))
+        }
+        Request::QueuedCounts => {
+            #[cfg(test)]
+            before_startup_answer(StartupAnswer::QueuedCounts);
+            Response::QueuedCounts(store.queued_counts())
+        }
         Request::Session { request, client } => Response::Session {
             request,
             result: session(store, client),
@@ -3285,6 +3293,8 @@ fn business_response(
             effect_response(store, effect, work, events, hooks, cancel, state)
         }
         Request::PolicyReconcile(reconcile) => {
+            #[cfg(test)]
+            before_startup_answer(StartupAnswer::PolicyReconcile);
             swap_access(store, &reconcile.policy);
             let purges = !matches!(
                 &reconcile.scope,
@@ -3644,6 +3654,40 @@ thread_local! {
     /// owner: the owner reads its answers while the pass goes on.
     pub(crate) static CONTROL_ANSWERED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// A request the coordinator's start-up waits for the answer of, within its
+/// start-up bound (`BEFORE_STARTUP_ANSWER`).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StartupAnswer {
+    /// A page of the recovery.
+    Recovery,
+    /// The queued messages of each session.
+    QueuedCounts,
+    /// A page of the access policy's reconciliation.
+    PolicyReconcile,
+    /// The collection of the receipts of closed epochs.
+    ClosedCollection,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does on its thread's writer right before the writer
+    /// answers a `StartupAnswer` request: it may hold the answer.
+    pub(crate) static BEFORE_STARTUP_ANSWER: std::cell::RefCell<
+        Option<Box<dyn FnMut(StartupAnswer)>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// The writer is about to answer `answer` (`BEFORE_STARTUP_ANSWER`).
+#[cfg(test)]
+fn before_startup_answer(answer: StartupAnswer) {
+    BEFORE_STARTUP_ANSWER.with(|seam| {
+        if let Some(seam) = seam.borrow_mut().as_mut() {
+            seam(answer);
+        }
+    });
 }
 
 /// A control answer was handed to its owner (`CONTROL_ANSWERED`).
@@ -5536,12 +5580,16 @@ fn control_response(
             }
         }
         ControlRequest::Barrier => ControlResponse::Barrier,
-        ControlRequest::Closed(collection) => ControlResponse::Closed {
-            collection,
-            result: store
-                .collect_closed_receipts(collection)
-                .map_err(|e| Failure::read(e, ReadPhase::Maintenance)),
-        },
+        ControlRequest::Closed(collection) => {
+            #[cfg(test)]
+            before_startup_answer(StartupAnswer::ClosedCollection);
+            ControlResponse::Closed {
+                collection,
+                result: store
+                    .collect_closed_receipts(collection)
+                    .map_err(|e| Failure::read(e, ReadPhase::Maintenance)),
+            }
+        }
         ControlRequest::Collect {
             effect,
             collection,
