@@ -34,7 +34,10 @@
 (*     are Complete and the rest Failed (`Active::retire_written`);        *)
 (*   - a receipt refused for RESULT_WAIT ends the task                     *)
 (*     ("write_result_queue_full"), as a write that exceeds WRITE_TIMEOUT  *)
-(*     does.                                                               *)
+(*     does. The write's budget is judged only after an attempt that      *)
+(*     leaves bytes outstanding: a write the socket takes whole is        *)
+(*     complete whatever the clock reads (DeadlineAfterLastByte is the    *)
+(*     released rule, which judged it after the last byte too).           *)
 (*                                                                         *)
 (* A frame is tracked when it asks for its receipt (a correlation and a    *)
 (* report other than `WriteReport::None`): it gets Started at its first    *)
@@ -98,7 +101,8 @@ Mutations == {"none", "DoubleReceipt", "LostReceiptOnClose", "NoCloseSweep",
               "UnroutedStalledShard", "SingleChunkBeforeSweep", "CoordOnlyCutoff",
               "UnlatchedRefusalObservedAt", "TimeoutOverwritesCause",
               "SingleFrameFailedAtDeadline", "EndFactsAfterDrain",
-              "CloseWaitsForPublicationsOnly", "ReplyClockAtNextVisit"}
+              "CloseWaitsForPublicationsOnly", "ReplyClockAtNextVisit",
+              "DeadlineAfterLastByte"}
 
 ASSUME /\ NumFrames \in Nat \ {0} /\ OutSlots \in Nat \ {0}
        /\ WrittenCap \in Nat \ {0}
@@ -661,8 +665,11 @@ End ==
 \* `is_cancelled()` at the start of a turn or before a write.
 TaskCancelled == tpc = "run" /\ cancelled /\ End
 
-\* A deadline the task holds: WRITE_TIMEOUT of the write in progress, or
-\* RESULT_WAIT of a receipt the lane refused.
+\* A deadline the task holds: WRITE_TIMEOUT of the write in progress,
+\* judged after an attempt that leaves bytes of it outstanding (a short
+\* write, a refusal, an interruption: an attempt that changes no variable
+\* here, or follows TaskStart), or RESULT_WAIT of a receipt the lane
+\* refused.
 TaskDeadline ==
     /\ tpc = "run"
     /\ active # <<>> \/ stalledN > 0
@@ -671,13 +678,20 @@ TaskDeadline ==
 \* End of file, a read or write error, a malformed packet: at any time.
 TaskTransportError == tpc = "run" /\ End
 
-\* The plain task's `write_attempt` checks the write's budget after the
-\* socket took bytes: the last byte of the write left, and the deadline
-\* observed then ends the task with `write_timeout`. Every frame of the
-\* write, one or several, is on the wire ("wired"), and none of them got
-\* its receipt. The TLS task reports the frames of a record at the
-\* attempt that wrote its last byte, which is TaskComplete.
+\* The released rule of the write's budget: the plain task's
+\* `write_attempt` checked it after every attempt, the one that took the
+\* last byte of the write included, and the deadline observed then ended
+\* the task with `write_timeout`. Every frame of the write, one or
+\* several, was on the wire ("wired"), and none of them had its receipt.
+\* The code judges the budget only after an attempt that leaves bytes
+\* outstanding (TaskDeadline): a write the socket takes whole is
+\* TaskComplete whatever the clock reads, so only the mutations of the
+\* released rule take this step. The TLS task reported the frames of a
+\* record at the attempt that wrote its last byte, which is TaskComplete.
+ReleasedDeadline == Mutation \in {"DeadlineAfterLastByte", "SingleFrameFailedAtDeadline"}
+
 TaskDeadlineAfterLastByte ==
+    /\ ReleasedDeadline
     /\ tpc = "run" /\ active # <<>> /\ phase = "started" /\ writable
     /\ hWireDone' = [f \in Frames |-> hWireDone[f] \/ \E i \in 1..Len(active) : active[i] = f]
     /\ phase' = "wired"
@@ -709,9 +723,10 @@ TaskSealFails ==
 \* the failures of the rest; they are handed to `finish_task` with the
 \* receipts the task held. Of a write of several frames, any prefix may
 \* have left when the task ends; of a write whose last byte left
-\* ("wired"), every frame, a single one included.
-\* SingleFrameFailedAtDeadline retires only the frames of a write of
-\* several: a single frame written whole is failed.
+\* ("wired", the released rule of the budget only), every frame, a single
+\* one included. SingleFrameFailedAtDeadline, on the released rule,
+\* retires only the frames of a write of several: a single frame written
+\* whole is failed.
 Retirable ==
     IF phase = "wired"
     THEN (IF Mutation = "SingleFrameFailedAtDeadline" /\ Len(active) = 1
@@ -946,6 +961,11 @@ WireOutcomeExact ==
     \A f \in Frames :
         hWireDone[f] => /\ result[f] \in {"none", "Complete", "NotStarted"}
                         /\ shardResult[f] \in {"none", "Complete", "NotStarted"}
+
+\* The write's budget never ends the task once every byte of the write
+\* left: such a write is complete and the connection goes on. "wired" is
+\* the end of the task by the budget of a write the socket took whole.
+WholeWriteNotTimedOut == phase # "wired"
 
 \* I1b. The watermark covers only frames that finished on the wire and
 \* whose receipt, if they asked for one, is in its owner's lane.
