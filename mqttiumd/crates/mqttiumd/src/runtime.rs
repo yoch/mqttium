@@ -146,6 +146,14 @@ pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 /// over its grace, and a packet recorded meanwhile is served at the
 /// signal of its lane, not at the step.
 pub(crate) const READ_DEFER_STEP: Duration = Duration::from_millis(20);
+/// How long a deadline charged to the peer, past its instant, may wait
+/// for the transport to read what the peer sent (`Peer::read_grace`),
+/// from its first deferral. Fixed, and independent of the partial-packet
+/// timeout (`mqttiumd_partial_packet_timeout`, up to 120 s), although
+/// both default to 5 s: tied to it, a 120 s setting would let a peer hold
+/// an unauthenticated connection, or one past its Keep Alive, 120 s past
+/// its deadline.
+pub(crate) const READ_DEFER_GRACE: Duration = Duration::from_secs(5);
 /// Bounded fallback deadline for retiring a closing peer whose terminal
 /// `DISCONNECT` / refusal `CONNACK` frame cannot flush onto a genuinely
 /// stalled socket; healthy sockets retire immediately upon that frame's own
@@ -321,7 +329,8 @@ pub(crate) enum Blocked {
 }
 /// How long a packet may wait for a credit while the broker returns none
 /// and applies no answer of the store, before its connection is closed
-/// with `input_capacity`: as long as the budget of a partial packet.
+/// with `input_capacity` (the default of `mqttiumd_credit_timeout`,
+/// independent of the partial-packet timeout).
 pub(crate) const CAPACITY_WAIT: Duration = Duration::from_secs(5);
 /// A summary of the observations counted is written this long after the
 /// first pass that found one unwritten.
@@ -1038,7 +1047,7 @@ impl Peer {
     /// Whether a deadline charged to the peer (Keep Alive, or the CONNECT
     /// deadline before the take), past its instant counted from `basis`,
     /// may still wait at `now` for the transport to read what the peer
-    /// sent: for `PARTIAL_PACKET_TIMEOUT` from the first deferral past that
+    /// sent: for `READ_DEFER_GRACE` from the first deferral past that
     /// deadline, not from the deadline. A packet heard since moves a Keep
     /// Alive `basis` and starts a new grace at the next deadline it misses.
     ///
@@ -1059,7 +1068,7 @@ impl Peer {
         let grace_end = self
             .read_deferred
             .first
-            .saturating_add(span_ns(net::PARTIAL_PACKET_TIMEOUT))
+            .saturating_add(span_ns(READ_DEFER_GRACE))
             .saturating_add(1);
         let step = now.saturating_add(span_ns(READ_DEFER_STEP));
         let within = now < grace_end;
