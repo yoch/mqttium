@@ -12123,6 +12123,8 @@ mod unread_answers;
 mod unread_output;
 #[path = "runtime_tests/wait_bound_oracle.rs"]
 mod wait_bound_oracle;
+#[path = "runtime_tests/wait_bound_registry.rs"]
+mod wait_bound_registry;
 #[path = "runtime_tests/will_barrier_quiet.rs"]
 mod will_barrier_quiet;
 #[path = "runtime_tests/will_barrier_wake.rs"]
