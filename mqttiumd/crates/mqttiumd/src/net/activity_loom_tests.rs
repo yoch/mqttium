@@ -15,7 +15,7 @@ use super::{raise_activity, take_activity_flag};
 use crate::delivery_shard::loom_tests::model;
 use crate::sync::{Arc, AtomicBool, Mutex, Ordering};
 use crate::wake::Wake;
-use crate::wake::loom_tests::model_bounded;
+use crate::wake::loom_tests::{lost_signal, model_bounded};
 
 /// One connection: its `activity` flag and a transport's pending flag
 /// (`ConnCore::in_pending`).
@@ -104,4 +104,19 @@ fn loom_activity_one_transport_is_visited() {
 #[test]
 fn loom_activity_two_transports_are_visited() {
     activity_seen(2);
+}
+
+/// The publication rule's mutant (`PLANTED_UNFENCED`): without its fences
+/// the transport's raise coalesces into the flag already set, and the
+/// coordinator's visit misses the publication.
+#[test]
+#[should_panic(expected = "lost signal")]
+fn loom_activity_unfenced_mutant_fails() {
+    lost_signal(
+        "net::activity_loom_tests::loom_activity_unfenced_mutant_fails",
+        || {
+            crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
+            activity_seen(1);
+        },
+    );
 }
