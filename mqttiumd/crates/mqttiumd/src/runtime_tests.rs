@@ -11959,6 +11959,8 @@ mod business_room;
 mod check_deadline_busy;
 #[path = "runtime_tests/check_pool_shutdown.rs"]
 mod check_pool_shutdown;
+#[path = "runtime_tests/check_retry_busy.rs"]
+mod check_retry_busy;
 #[path = "runtime_tests/check_retry_order.rs"]
 mod check_retry_order;
 #[path = "runtime_tests/client_id_before_check.rs"]
