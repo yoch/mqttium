@@ -529,6 +529,18 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+impl Drop for AuthState {
+    /// The coordinator's end of the verdict lane goes before the pool
+    /// stops: a worker waiting to send on a full lane gets an error and
+    /// ends, and the stop's join of every worker returns.
+    fn drop(&mut self) {
+        if let Some((pool, lane)) = self.pool.take() {
+            drop(lane);
+            drop(pool);
+        }
+    }
+}
+
 /// The broker's access policy: the rules of its `acl_file` (`AllowAll`
 /// without one) and its listener scopes, which say who is admitted at all.
 /// One snapshot, installed at start-up and swapped whole by a reload.
