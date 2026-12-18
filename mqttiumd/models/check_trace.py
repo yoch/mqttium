@@ -66,7 +66,13 @@ A trace gets one of five verdicts:
     without TLC's final account, or an error of TLC.
 
 ``--expect VERDICT`` (default ``accepted``) succeeds only on that verdict;
-an inconclusive check never satisfies it. ``--record`` runs the replay
+an inconclusive check never satisfies it. ``--kept`` judges every kept
+trace against its fixture, the one list of kept traces and their verdicts
+(``ALL_RECORDED``, filled by each family's ``register``, the list
+``--record`` compares with): of its family and run, with its verdict, and
+credited; it fails too on a missing kept trace and on a ``.ndjson`` file
+under a ``trace/`` directory that no family keeps. ``--kept --list``
+prints the list. ``--record`` runs the replay
 tests that record R2, its planted missing re-drain and its failed
 ``stopped`` record, and R1, its refused control and R1 under the runtime
 that applies an undecided answer as a refusal (``cargo test -p mqttiumd
@@ -1296,24 +1302,7 @@ def judge_all_recorded(
                 print(f"FAIL {name}: not recorded", file=sys.stderr)
                 failures += 1
                 continue
-            text = path.read_text(encoding="utf-8")
-            family, run = _run_of(text, fixture)
-            verdict = judge(text)
-            ok = (
-                verdict.kind == fixture.verdict
-                and family == fixture.family
-                and all(_same(run.get(key), value) for key, value in fixture.run.items())
-            )
-            if ok and fixture.credit is not None:
-                why = fixture.credit(text)
-                if why is not None:
-                    ok = False
-                    verdict = Verdict(verdict.kind, f"{verdict.account}; not credited: {why}")
-            failures += not ok
-            print(
-                f"{'ok  ' if ok else 'FAIL'} {name} ({family} {run}): "
-                f"{verdict.kind}, expected {fixture.verdict}: {verdict.account}"
-            )
+            failures += not judge_fixture(path, name, fixture)
     if failures:
         return 1
     for kept, recorded in sets:
@@ -1325,6 +1314,62 @@ def judge_all_recorded(
             ):
                 print(f"FAIL {name}: differs from the kept trace", file=sys.stderr)
                 failures += 1
+    return 1 if failures else 0
+
+
+def judge_fixture(path: Path, label: str, fixture: Fixture) -> bool:
+    """Whether the trace at ``path`` is of its fixture's family and run and
+    gets its verdict, credited; one line says so."""
+    text = path.read_text(encoding="utf-8")
+    family, run = _run_of(text, fixture)
+    verdict = judge(text)
+    ok = (
+        verdict.kind == fixture.verdict
+        and family == fixture.family
+        and all(_same(run.get(key), value) for key, value in fixture.run.items())
+    )
+    if ok and fixture.credit is not None:
+        why = fixture.credit(text)
+        if why is not None:
+            ok = False
+            verdict = Verdict(verdict.kind, f"{verdict.account}; not credited: {why}")
+    print(
+        f"{'ok  ' if ok else 'FAIL'} {label} ({family} {run}): "
+        f"{verdict.kind}, expected {fixture.verdict}: {verdict.account}"
+    )
+    return ok
+
+
+def kept_traces() -> list[tuple[Path, Fixture]]:
+    """Every kept trace with what it must be: the one list, ``ALL_RECORDED``,
+    that ``--record`` also compares with."""
+    return [
+        (kept / name, fixture)
+        for kept, recorded in ALL_RECORDED
+        for name, fixture in recorded.items()
+    ]
+
+
+def judge_kept(root: Path = MODELS, listing: bool = False) -> int:
+    """Judge every kept trace against its fixture; a trace file under a
+    ``trace/`` directory that no family keeps, and a kept trace that is
+    missing, fail too."""
+    kept = kept_traces()
+    failures = 0
+    named = {path.resolve() for path, _ in kept}
+    for stray in sorted(root.glob("*/trace/*.ndjson")):
+        if stray.resolve() not in named:
+            print(f"FAIL {stray.relative_to(root)}: kept by no trace family", file=sys.stderr)
+            failures += 1
+    for path, fixture in kept:
+        label = str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+        if listing:
+            print(f"{fixture.verdict:<14} {label}")
+        elif not path.is_file():
+            print(f"FAIL {label}: kept by {fixture.family}, does not exist", file=sys.stderr)
+            failures += 1
+        else:
+            failures += not judge_fixture(path, label, fixture)
     return 1 if failures else 0
 
 
@@ -1381,7 +1426,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--update", action="store_true", help="with --record: keep the new traces"
     )
+    parser.add_argument(
+        "--kept",
+        action="store_true",
+        help="judge every kept trace against the verdict its family declares",
+    )
+    parser.add_argument(
+        "--list", action="store_true", help="with --kept: print each kept trace and its verdict"
+    )
     args = parser.parse_args(argv)
+    if args.kept:
+        if args.traces or args.record or args.expect != "accepted":
+            parser.error("--kept takes no trace, --expect or --record")
+        return judge_kept(listing=args.list)
+    if args.list:
+        parser.error("--list goes with --kept")
     if args.record:
         return record(args.update)
     if not args.traces:

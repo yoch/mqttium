@@ -21,6 +21,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from collections.abc import Callable
 from pathlib import Path
 
@@ -1109,6 +1110,74 @@ from test_trace_transport_credit import TransportCredit  # noqa: E402, F401
 from test_trace_inline_lease import InlineLease  # noqa: E402, F401
 from test_trace_shard_detach import ShardDetach  # noqa: E402, F401
 from test_trace_takeover import Takeover  # noqa: E402, F401
+
+
+class Kept(unittest.TestCase):
+    """``--kept``: the one list of kept traces, judged without TLC here."""
+
+    def judged(self, files: dict[str, str], verdicts: dict[str, str]) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            trace = root / "family" / "trace"
+            trace.mkdir(parents=True)
+            for name, family in files.items():
+                header = {"family": family, "scope": {"replay": "r", "planted": name}}
+                (trace / name).write_text(json.dumps(header) + "\n", encoding="utf-8")
+            recorded = {
+                name: check_trace.Fixture("fam", {"replay": "r", "planted": name}, verdict)
+                for name, verdict in (("a.ndjson", "accepted"), ("b.ndjson", "model-refused"))
+            }
+
+            def judge(text: str) -> check_trace.Verdict:
+                planted = json.loads(text.split("\n", 1)[0])["scope"]["planted"]
+                return check_trace.Verdict(verdicts.get(planted, "accepted"), "judged")
+
+            out = io.StringIO()
+            with (
+                unittest.mock.patch.object(check_trace, "ALL_RECORDED", ((trace, recorded),)),
+                unittest.mock.patch.object(check_trace, "judge", judge),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(out),
+            ):
+                code = check_trace.judge_kept(root)
+            return code, out.getvalue()
+
+    def test_every_kept_trace_gets_its_verdict(self) -> None:
+        files = {"a.ndjson": "fam", "b.ndjson": "fam"}
+        code, out = self.judged(files, {"b.ndjson": "model-refused"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok   family/trace/b.ndjson", out)
+
+    def test_a_kept_trace_with_another_verdict_fails(self) -> None:
+        code, out = self.judged({"a.ndjson": "fam", "b.ndjson": "fam"}, {})
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL family/trace/b.ndjson", out)
+
+    def test_a_trace_of_another_family_fails(self) -> None:
+        files = {"a.ndjson": "other", "b.ndjson": "fam"}
+        code, out = self.judged(files, {"b.ndjson": "model-refused"})
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL family/trace/a.ndjson", out)
+
+    def test_a_missing_or_unkept_trace_fails(self) -> None:
+        code, out = self.judged({"a.ndjson": "fam"}, {})
+        self.assertIn("family/trace/b.ndjson: kept by fam, does not exist", out)
+        self.assertEqual(code, 1)
+        files = {"a.ndjson": "fam", "b.ndjson": "fam", "stray.ndjson": "fam"}
+        code, out = self.judged(files, {"b.ndjson": "model-refused"})
+        self.assertEqual(code, 1)
+        self.assertIn("family/trace/stray.ndjson: kept by no trace family", out)
+
+    def test_the_list_names_every_kept_trace_once(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(check_trace.main(["--kept", "--list"]), 0)
+        lines = out.getvalue().splitlines()
+        kept = sorted(path.relative_to(HERE) for path in HERE.glob("*/trace/*.ndjson"))
+        self.assertEqual(sorted(Path(line.split()[1]) for line in lines), kept)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            check_trace.main(["--kept", "shard-stop/trace/r2.ndjson"])
+
 
 if __name__ == "__main__":
     unittest.main()
