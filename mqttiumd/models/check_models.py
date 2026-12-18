@@ -65,7 +65,9 @@ from __future__ import annotations
 
 import functools
 import importlib.util
+import os
 import re
+import subprocess  # nosec B404 - runs git with a fixed argv only
 import sys
 from pathlib import Path
 
@@ -76,6 +78,22 @@ CRATES = MODELS.parent / "crates"
 # Types of the standard library and of dependencies that a README names with
 # a member: they are not looked for under ``crates/``.
 EXTERNAL_TYPES = frozenset({"Shutdown", "TransactionBehavior"})
+
+# Where ``fixed_by`` commits and the legacy list's origin are looked up.
+GIT_ROOT = REPOSITORY
+# The legacy list may only name modules whose sidecar existed here.
+LEGACY_ORIGIN = "ae54e8a4a989d02de6e1c1983a89c1bd26c96c76"
+LEGACY_LIST = "acceptance-legacy.txt"
+# Set by the gate: a skipped check and "proposed" are defects, "pending" is refused.
+GATE = "MQTTIUM_MODELS_GATE"
+# Set off the gate only: a dated "pending" stands in for a replay.
+ALLOW_PENDING = "MQTTIUM_MODELS_ALLOW_PENDING"
+
+KINDS = frozenset({"repaired", "released", "guard", "comparison", "reach"})
+APPLIES_TO = frozenset({"head", "proposed"})
+_WITNESS = re.compile(r"^No\w+Witness$")
+_SHA = re.compile(r"^[0-9a-f]{7,40}$")
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _SPEC = importlib.util.spec_from_file_location(
     "run_tlc", REPOSITORY / "tools" / "formal" / "run_tlc.py"
@@ -332,6 +350,8 @@ def check_sidecar(sidecar: dict[str, object]) -> list[str]:
     for missing in sorted(str(item) for item in violated - satisfied):
         defects.append(f"{name}: no configuration must satisfy the property {missing}")
     defects.extend(check_correspondence(path.parent, module_text))
+    if sidecar.get("acceptance") == 2:
+        defects.extend(check_acceptance(name, sidecar, path.parent, module_text))
     return defects
 
 
@@ -391,6 +411,334 @@ def check_replays(name: str, sidecar: dict[str, object], tests: list[str]) -> li
     return defects
 
 
+# --- Acceptance 2 -----------------------------------------------------------
+
+# What a run could not check (no git, a shallow clone, a pending replay):
+# printed on stdout as SKIPPED or PENDING, a defect under the gate.
+SKIPPED: list[str] = []
+
+
+def _switch(name: str) -> bool:
+    return os.environ.get(name) == "1"
+
+
+def _skip(message: str) -> list[str]:
+    """A check that could not run: a defect under the gate, else printed."""
+    if _switch(GATE):
+        return [f"{message} (a skipped check fails under {GATE}=1)"]
+    SKIPPED.append(f"SKIPPED {message}")
+    return []
+
+
+def _git(*args: str) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(  # nosec B603 B607 - fixed argv, no shell
+            ["git", "-C", str(GIT_ROOT), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def commit_state(sha: str) -> str:
+    """``ancestor``, ``not-ancestor``, ``absent``, or why it cannot be told."""
+    return _commit_state(str(GIT_ROOT), sha)
+
+
+@functools.cache
+def _commit_state(root: str, sha: str) -> str:
+    inside = _git("rev-parse", "--is-inside-work-tree")
+    if inside is None or inside.returncode != 0 or inside.stdout.strip() != "true":
+        return "skip: not a git checkout"
+    if _git("cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:  # type: ignore[union-attr]
+        shallow = _git("rev-parse", "--is-shallow-repository")
+        if shallow is not None and shallow.stdout.strip() == "true":
+            return "skip: absent from a shallow clone"
+        return "absent"
+    ancestor = _git("merge-base", "--is-ancestor", sha, "HEAD")
+    return "ancestor" if ancestor is not None and ancestor.returncode == 0 else "not-ancestor"
+
+
+def _test_function(file: str, test: str) -> bool:
+    path = REPOSITORY / file
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    return re.search(rf"^\s*(?:pub\s+)?fn\s+{re.escape(test)}\s*\(", text, re.MULTILINE) is not None
+
+
+def _evidence(where: str, key: str, items: object, tests: list[str]) -> list[str]:
+    """``replayed_by`` (a file of 'tests') or ``verified_by``: functions that exist."""
+    if (
+        not isinstance(items, list)
+        or not items
+        or not all(
+            isinstance(item, dict)
+            and isinstance(item.get("file"), str)
+            and isinstance(item.get("test"), str)
+            for item in items
+        )
+    ):
+        return [f"{where}: '{key}' is a non-empty list of {{file, test}}"]
+    defects = []
+    for item in items:
+        file, test = item["file"], item["test"]
+        if key == "replayed_by" and file not in tests:
+            defects.append(f"{where}: {key} file {file} is not in 'tests'")
+        elif not _test_function(file, test):
+            defects.append(f"{where}: {key} {test} is not a test of {file}")
+    return defects
+
+
+def _reasons(value: object) -> bool:
+    return isinstance(value, dict) and all(
+        isinstance(name, str) and isinstance(reason, str) and reason.strip()
+        for name, reason in value.items()
+    )
+
+
+def _pending(where: str, value: object) -> list[str]:
+    if (
+        not isinstance(value, dict)
+        or not isinstance(value.get("date"), str)
+        or not _DATE.match(value["date"])
+        or not isinstance(value.get("reason"), str)
+        or not value["reason"].strip()
+    ):
+        return [f"{where}: 'pending' is {{date: YYYY-MM-DD, reason}}"]
+    if _switch(GATE) or not _switch(ALLOW_PENDING):
+        return [
+            f"{where}: 'pending' replay since {value['date']} is refused; "
+            f"it is accepted only with {ALLOW_PENDING}=1 and never under {GATE}=1"
+        ]
+    SKIPPED.append(f"PENDING {where}: since {value['date']}: {value['reason']}")
+    return []
+
+
+def _kind_rules(where: str, kind: str, entry: dict[str, object]) -> list[str]:
+    expect = entry["expect"]
+    if kind == "repaired" and expect != "pass":
+        return [f"{where}: a repaired configuration expects pass"]
+    if kind in ("released", "guard") and expect == "pass":
+        return [f"{where}: a {kind} configuration keeps a counterexample, it does not pass"]
+    if kind == "reach" and (
+        expect != "violation" or not _WITNESS.match(str(entry.get("invariant")))
+    ):
+        return [f"{where}: a reach configuration expects a violation of a No<Event>Witness"]
+    return []
+
+
+def _deadlock_rules(
+    where: str, kind: str, entry: dict[str, object], sections: dict[str, list[str]]
+) -> list[str]:
+    no_deadlock = sections.get("CHECK_DEADLOCK") == ["FALSE"]
+    allow = entry.get("allow_deadlock")
+    if no_deadlock and kind == "repaired":
+        return [f"{where}: a repaired configuration keeps deadlock checking on"]
+    if no_deadlock and not (isinstance(allow, str) and allow.strip()):
+        return [f"{where}: CHECK_DEADLOCK FALSE needs 'allow_deadlock' with its reason"]
+    if not no_deadlock and allow is not None:
+        return [f"{where}: 'allow_deadlock' on a configuration that checks deadlock"]
+    return []
+
+
+def _disabled_rules(
+    where: str, kind: str, entry: dict[str, object], actions: list[str]
+) -> list[str]:
+    disabled = entry.get("disabled_actions")
+    if disabled is None:
+        return []
+    if kind != "repaired":
+        return [f"{where}: 'disabled_actions' belongs to a repaired configuration"]
+    if not _reasons(disabled):
+        return [f"{where}: 'disabled_actions' maps each action to its reason"]
+    assert isinstance(disabled, dict)
+    return [
+        f"{where}: disabled action {action} is not an action of Next"
+        for action in sorted(disabled)
+        if not _is_action(action, actions)
+    ]
+
+
+def _is_action(name: str, actions: list[str]) -> bool:
+    """An operator of ``Next``, or ``Name@L``: how coverage reports a disjunct
+    of ``Name`` starting on line ``L`` that TLC cannot name otherwise."""
+    found = re.fullmatch(r"(\w+)@\d+", name)
+    return name in actions or (found is not None and found.group(1) == "Next")
+
+
+def _fixed_by_rules(where: str, kind: str, entry: dict[str, object], applies: str) -> list[str]:
+    if kind != "released":
+        if "fixed_by" in entry:
+            return [f"{where}: 'fixed_by' belongs to a released configuration"]
+        return []
+    fixed_by = entry.get("fixed_by", "")
+    if fixed_by is None:
+        if applies != "proposed":
+            return [f"{where}: 'fixed_by' is null only while applies_to is proposed"]
+        return []
+    if not isinstance(fixed_by, str) or not _SHA.match(fixed_by):
+        return [f"{where}: 'fixed_by' names the commit of the repair"]
+    state = commit_state(fixed_by)
+    if state.startswith("skip"):
+        return _skip(f"{where}: fixed_by {fixed_by}: {state[6:]}")
+    if state == "absent":
+        return [f"{where}: fixed_by {fixed_by} is not a commit"]
+    if state == "not-ancestor":
+        return [f"{where}: fixed_by {fixed_by} is not an ancestor of HEAD"]
+    return []
+
+
+def _evidence_rules(where: str, kind: str, entry: dict[str, object], tests: list[str]) -> list[str]:
+    defects = []
+    evidence = [key for key in ("replayed_by", "verified_by") if key in entry]
+    for key in evidence:
+        defects.extend(_evidence(where, key, entry[key], tests))
+    if "non_product" in entry:
+        reason = entry["non_product"]
+        if kind != "comparison":
+            defects.append(f"{where}: 'non_product' belongs to a comparison configuration")
+        elif not (isinstance(reason, str) and reason.strip()):
+            defects.append(f"{where}: 'non_product' states its reason")
+        else:
+            evidence.append("non_product")
+    if "pending" in entry:
+        found = _pending(where, entry["pending"])
+        defects.extend(found)
+        if not found:
+            evidence.append("pending")
+    if kind in ("released", "guard", "comparison") and not evidence:
+        accepted = "replayed_by or verified_by"
+        if kind == "comparison":
+            accepted += " or non_product"
+        defects.append(f"{where}: a {kind} configuration names its evidence: {accepted}")
+    return defects
+
+
+def check_entry(
+    name: str,
+    entry: dict[str, object],
+    applies: str,
+    sections: dict[str, list[str]],
+    actions: list[str],
+    tests: list[str],
+) -> list[str]:
+    """The fields of one configuration of an acceptance-2 sidecar."""
+    where = f"{name}/{entry['config']}"
+    kind = entry.get("kind")
+    if not isinstance(kind, str) or kind not in KINDS:
+        return [f"{where}: 'kind' is one of {', '.join(sorted(KINDS))}"]
+    return [
+        *_kind_rules(where, kind, entry),
+        *_deadlock_rules(where, kind, entry, sections),
+        *_disabled_rules(where, kind, entry, actions),
+        *_fixed_by_rules(where, kind, entry, applies),
+        *_evidence_rules(where, kind, entry, tests),
+    ]
+
+
+def check_acceptance(
+    name: str, sidecar: dict[str, object], directory: Path, module_text: str
+) -> list[str]:
+    """The rules a sidecar declaring ``"acceptance": 2`` is held to."""
+    defects = []
+    applies = sidecar.get("applies_to")
+    if applies not in APPLIES_TO:
+        defects.append(f"{name}: 'applies_to' is head or proposed")
+        applies = "head"
+    elif applies == "proposed" and _switch(GATE):
+        defects.append(f"{name}: applies_to is proposed; the gate accepts head only")
+    actions = actions_of(module_text)
+    mutant_actions = sidecar.get("mutant_actions", {})
+    if not _reasons(mutant_actions):
+        defects.append(f"{name}: 'mutant_actions' maps each action to its reason")
+    else:
+        for action in sorted(a for a in mutant_actions if not _is_action(a, actions)):  # type: ignore[union-attr]
+            defects.append(f"{name}: mutant action {action} is not an action of Next")
+    tests = sidecar.get("tests")
+    tests = tests if isinstance(tests, list) else []
+    configs = sidecar["configs"]
+    assert isinstance(configs, list)
+    invariants: set[str] = set()
+    head = False
+    for entry in configs:
+        sections = read_config((directory / str(entry["config"])).read_text(encoding="utf-8"))
+        entry_applies = entry.get("applies_to", applies)
+        if entry_applies not in APPLIES_TO:
+            defects.append(f"{name}/{entry['config']}: 'applies_to' is head or proposed")
+            entry_applies = "head"
+        elif entry_applies == "proposed" and _switch(GATE):
+            defects.append(
+                f"{name}/{entry['config']}: applies_to is proposed; the gate accepts head only"
+            )
+        head = head or entry_applies == "head"
+        defects.extend(check_entry(name, entry, str(entry_applies), sections, actions, tests))
+        if entry.get("kind") != "reach":
+            invariants.update(sections.get("INVARIANT", []))
+    if applies == "head" or head:
+        path = sidecar["_path"]
+        assert isinstance(path, Path)
+        for source in (path, directory / "README.md"):
+            if source.is_file() and "REPLAY-TEST-PENDING" in source.read_text(encoding="utf-8"):
+                defects.append(
+                    f"{name}: {source.name} says REPLAY-TEST-PENDING under applies_to head"
+                )
+    return defects
+
+
+def check_legacy(root: Path, sidecars: dict[str, dict[str, object]]) -> tuple[list[str], list[str]]:
+    """The ratchet: (defects, legacy modules). ``sidecars`` is keyed by dir/Module."""
+    listed_path = root / LEGACY_LIST
+    if not listed_path.is_file():
+        return [f"{LEGACY_LIST}: missing"], []
+    listed = [
+        line.strip()
+        for line in listed_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    defects = []
+    for key in sorted(set(listed)):
+        sidecar = sidecars.get(key)
+        if sidecar is None:
+            defects.append(f"{LEGACY_LIST}: {key} names no module; remove the line")
+        elif sidecar.get("acceptance") == 2:
+            defects.append(f"{LEGACY_LIST}: {key} declares acceptance 2; remove the line")
+        else:
+            state = _legacy_origin(key)
+            if state.startswith("skip"):
+                defects.extend(_skip(f"{LEGACY_LIST}: {key}: {state[6:]}"))
+            elif state != "present":
+                defects.append(
+                    f"{LEGACY_LIST}: {key} did not exist at {LEGACY_ORIGIN[:9]}: "
+                    'the list never grows; declare "acceptance": 2'
+                )
+    for key, sidecar in sorted(sidecars.items()):
+        value = sidecar.get("acceptance")
+        if value is not None and value != 2:
+            defects.append(f"{key}: 'acceptance' is 2 or absent")
+        elif value is None and key not in listed:
+            defects.append(f'{key}: declares no "acceptance": 2 and is not in {LEGACY_LIST}')
+    legacy = sorted(
+        key for key in set(listed) if key in sidecars and sidecars[key].get("acceptance") != 2
+    )
+    return defects, legacy
+
+
+def _legacy_origin(key: str) -> str:
+    """Whether the sidecar of ``dir/Module`` existed at the list's origin."""
+    return _origin_has(str(GIT_ROOT), key)
+
+
+@functools.cache
+def _origin_has(root: str, key: str) -> str:
+    state = commit_state(LEGACY_ORIGIN)
+    if state.startswith("skip") or state == "absent":
+        return state
+    found = _git("cat-file", "-e", f"{LEGACY_ORIGIN}:mqttiumd/models/{key}.json")
+    return "present" if found is not None and found.returncode == 0 else "absent"
+
+
 def check_directory(directory: Path) -> list[str]:
     try:
         sidecars = run_tlc.load_sidecars(directory)
@@ -425,12 +773,33 @@ def model_directories(root: Path) -> list[Path]:
     )
 
 
+def all_sidecars(directories: list[Path]) -> dict[str, dict[str, object]]:
+    """Every readable sidecar, keyed ``directory/Module``."""
+    found: dict[str, dict[str, object]] = {}
+    for directory in directories:
+        try:
+            sidecars = run_tlc.load_sidecars(directory)
+        except run_tlc.SidecarError:
+            continue  # reported by check_directory
+        for sidecar in sidecars:
+            path = sidecar["_path"]
+            assert isinstance(path, Path)
+            found[f"{directory.name}/{path.stem}"] = sidecar
+    return found
+
+
 def main(root: Path = MODELS) -> int:
+    SKIPPED.clear()
     directories = model_directories(root)
     if not directories:
         print(f"no model directory under {root}", file=sys.stderr)
         return 1
     defects = [defect for directory in directories for defect in check_directory(directory)]
+    ratchet, legacy = check_legacy(root, all_sidecars(directories))
+    defects.extend(ratchet)
+    print(f"legacy modules ({len(legacy)}, not held to acceptance 2): {', '.join(legacy)}")
+    for line in SKIPPED:
+        print(line)
     for defect in defects:
         print(defect, file=sys.stderr)
     if defects:

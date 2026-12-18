@@ -1,0 +1,39 @@
+# Legacy modules: not held to the acceptance rules that a sidecar declaring
+# "acceptance": 2 opts into (README.md, "Acceptance of a model"). One module
+# per line, as <directory>/<Module>. The list only shrinks: an entry is
+# removed when its sidecar declares "acceptance": 2, and an entry must name a
+# module whose sidecar existed at the commit the list was introduced from.
+
+flow-pressure/MQos0Window
+flow-pressure/MReadBehind
+flow-pressure/MReadBehindEnd
+flow-pressure/MSessionQuota
+gc/MReceiptClosure
+group-commit/MGroupCommit
+inline-lease/MInlineLease
+lifecycle-batch/MLifecycleBatch
+m1/M1Answers
+m1/M1a
+m1/M1aAccept
+m1/M1b
+message-expiry/MMessageExpiry
+pi-reuse/MPacketReuse
+reactor-wake/MLaneOwed
+reactor-wake/MReactorWake
+reactor-wake/MWake
+reactor-wake/MWakeHold
+ready-deadline/MDeadlineWait
+ready-deadline/MReadyWork
+retained/MRetainedOwnership
+scan-frontier/MScanFrontier
+session-expiry/MSessionExpiry
+session-lifecycle/MSessionLifecycle
+session-open-batch/MSessionOpenBatch
+shard-ack-route/MShardAckRoute
+shard-detach/MShardDetach
+shard-stop/MShardStop
+takeover/MDisconnectQueue
+takeover/MTakeoverInFlight
+transport-credit/MTransportCredit
+wildcard-routing/MWildcardRouting
+will/MWill
