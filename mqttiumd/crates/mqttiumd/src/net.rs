@@ -29,6 +29,8 @@ use crate::security::{Policy, Principal};
 use crate::session_time::{SessionClock, SystemClock, TimeError};
 use crate::wake::Wake;
 
+#[cfg(all(loom, test))]
+mod activity_loom_tests;
 #[cfg(test)]
 mod half_close_tests;
 pub(crate) mod reactor;
@@ -1063,7 +1065,7 @@ pub(super) struct ConnCore {
     /// take that leaves a place signals it (`mark_active`), whether or not
     /// the frames taken report their write.
     coordinator_waiter: AtomicBool,
-    activity: AtomicBool,
+    activity: crate::sync::AtomicBool,
     /// A queue's backing array is above `IDLE_QUEUE_CAPACITY`: set by
     /// the producer that grew it, cleared by the shrink that releases it.
     grown: AtomicBool,
@@ -1520,7 +1522,7 @@ impl ConnCore {
             closing: AtomicBool::new(false),
             outgoing_waiter: AtomicBool::new(false),
             coordinator_waiter: AtomicBool::new(false),
-            activity: AtomicBool::new(initial_activity),
+            activity: crate::sync::AtomicBool::new(initial_activity),
             grown: AtomicBool::new(false),
             in_pending: AtomicBool::new(false),
             input_ended: AtomicBool::new(false),
@@ -1635,9 +1637,7 @@ impl ConnCore {
     #[inline]
     #[cfg_attr(test, track_caller)]
     pub(super) fn mark_active(&self) {
-        let push_ready = if !self.activity.load(Ordering::SeqCst)
-            && !self.activity.swap(true, Ordering::SeqCst)
-        {
+        let push_ready = if raise_activity(&self.activity) {
             self.ready.as_ref()
         } else {
             None
@@ -4202,8 +4202,7 @@ impl Connection {
     /// the last check.
     #[inline]
     pub fn take_activity(&self) -> bool {
-        let active = self.core.activity.load(Ordering::SeqCst)
-            && self.core.activity.swap(false, Ordering::SeqCst);
+        let active = take_activity_flag(&self.core.activity);
         active || self.has_pending()
     }
 
@@ -12125,4 +12124,18 @@ mod tests {
             assert_eq!(takes, 2, "run {run_a}: {records_a:?}");
         }
     }
+}
+
+/// `ConnCore::mark_active`'s side of `activity`: whether this publication
+/// raises the flag, and then queues the connection for the coordinator.
+#[inline]
+fn raise_activity(activity: &crate::sync::AtomicBool) -> bool {
+    !activity.load(Ordering::SeqCst) && !activity.swap(true, Ordering::SeqCst)
+}
+
+/// `Connection::take_activity`'s side of `activity`: whether a publication
+/// raised it since the last take.
+#[inline]
+fn take_activity_flag(activity: &crate::sync::AtomicBool) -> bool {
+    activity.load(Ordering::SeqCst) && activity.swap(false, Ordering::SeqCst)
 }
