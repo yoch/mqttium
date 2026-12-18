@@ -215,3 +215,129 @@ fn an_open_of_a_removed_user_applied_after_the_events_step_ends_the_event() {
         );
     });
 }
+
+/// What the second file of two SIGHUPs does to `alice`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecondFile {
+    /// Her line is gone.
+    Removes,
+    /// She may read less again.
+    Narrows,
+}
+
+/// The first event holds `alice`'s CONNECT and a second SIGHUP is
+/// pending. Pass by pass up to the one that ends the first event, the
+/// CONNECT is neither admitted nor answered; at that pass it is judged
+/// under the second file: held by the second event (narrowed), or refused
+/// (removed). It is never admitted under the first file.
+fn a_held_connect_is_carried_into_the_next_event(second: SecondFile) {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        runtime.reload.test_deferrals = u32::MAX;
+        write_config_of(
+            directory,
+            &[ALICE, BOB],
+            Some("user alice\ntopic read nothing/#\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "the reload did not begin");
+        let (held, mut client) = peer(runtime);
+        runtime
+            .wait_for_credentials(held, alice(b"a", codec::Version::V5))
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| r.reload_holds(held));
+        let lines: &[&str] = match second {
+            SecondFile::Removes => &[BOB],
+            SecondFile::Narrows => &[ALICE, BOB],
+        };
+        write_config_of(directory, lines, Some("user alice\ntopic read nothing/x\n"));
+        runtime.reload.request.raise();
+        runtime.turn_at(Instant::now()).unwrap();
+        assert!(runtime.reload.pending, "the second SIGHUP was not kept");
+        let first = runtime.reload.generation + 1;
+        let admitted = |r: &Runtime<'_>| {
+            r.session_requests
+                .values()
+                .any(|pending| pending.connection == held)
+                || r.will_connects.contains_key(&held)
+        };
+        // The first event ends; the second stalls on its first page.
+        runtime.reload.test_deferrals = 0;
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(Instant::now() < deadline, "the first event did not end");
+            runtime.turn_at(Instant::now()).unwrap();
+            assert!(!admitted(runtime), "admitted between the two events");
+            if runtime.reload.generation == first {
+                break;
+            }
+            assert!(
+                runtime.reload_holds(held),
+                "released before the first's end"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The pass that ended the first event began the second.
+        runtime.reload.test_deferrals = u32::MAX;
+        assert!(
+            runtime.reload.event.is_some() && !runtime.reload.pending,
+            "the second event did not begin with the first's end"
+        );
+        let refused = !records(directory, "credentials_refused").is_empty();
+        match second {
+            SecondFile::Narrows => {
+                assert!(
+                    runtime.reload_holds(held) && !refused,
+                    "not held by the second event"
+                );
+                client
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                assert!(
+                    try_read_frame(&mut client).is_err(),
+                    "answered between the two events"
+                );
+                runtime.reload.test_deferrals = 0;
+                turns_until(runtime, Instant::now, |r| {
+                    r.reload.event.is_none() && r.session_requests.is_empty()
+                });
+                client.set_read_timeout(Some(PATIENCE)).unwrap();
+                let (kind, body) = read_frame(&mut client);
+                assert_eq!(
+                    (kind, body.get(1)),
+                    (0x20, Some(&0)),
+                    "accepted at the second's end"
+                );
+            }
+            SecondFile::Removes => {
+                assert!(
+                    !runtime.reload_holds(held) && refused,
+                    "not refused under the second file"
+                );
+                client.set_read_timeout(Some(PATIENCE)).unwrap();
+                let (kind, body) = read_frame(&mut client);
+                assert_eq!(
+                    (kind, body.get(1)),
+                    (0x20, Some(&crate::auth::gate::REFUSAL)),
+                    "refused at the second's beginning"
+                );
+                runtime.reload.test_deferrals = 0;
+                turns_until(runtime, Instant::now, |r| {
+                    r.reload.event.is_none() && r.session_requests.is_empty()
+                });
+                assert_eq!(alice_has_or_opens_a_session(runtime), (false, false));
+            }
+        }
+    });
+}
+
+#[test]
+fn a_held_connect_stays_held_into_a_second_event_whose_file_narrows_it() {
+    a_held_connect_is_carried_into_the_next_event(SecondFile::Narrows);
+}
+
+#[test]
+fn a_held_connect_is_refused_by_a_second_event_whose_file_removes_it() {
+    a_held_connect_is_carried_into_the_next_event(SecondFile::Removes);
+}
