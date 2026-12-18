@@ -1988,18 +1988,27 @@ pub(crate) mod loom_tests {
     /// own signal may coalesce into it; the consumer looks at the lanes,
     /// sleeps after a look that found nothing new, and looks again.
     fn publication_seen(kind: Kind, producers: usize, sleep: Sleep) {
-        model(move || {
+        items_seen(kind, producers, producers, true, sleep);
+    }
+
+    /// `publication_seen` for `items` publications of `producers`
+    /// producers, from another source's signal pending when `prior`. With
+    /// two producers the exploration is bounded (`model_bounded`).
+    fn items_seen(kind: Kind, producers: usize, items: usize, prior: bool, sleep: Sleep) {
+        let harness = move || {
             let wake = Wake::new();
             let owner = Arc::new(Owner::new());
             if let Sleep::Inline = sleep {
                 let owner = Arc::clone(&owner);
                 wake.set_alert(std::sync::Arc::new(move || owner.alert()));
             }
-            // Another source's signal, not consumed yet.
-            wake.wake();
+            if prior {
+                // Another source's signal, not consumed yet.
+                wake.wake();
+            }
             let (publish, mut look) = kind(producers, &wake);
             let threads: Vec<_> = publish.into_iter().map(loom::thread::spawn).collect();
-            while look() < producers {
+            while look() < items {
                 match sleep {
                     Sleep::Until => {
                         wake.wait_until(None);
@@ -2013,7 +2022,69 @@ pub(crate) mod loom_tests {
             for thread in threads {
                 thread.join().unwrap();
             }
-        });
+        };
+        if producers > 1 {
+            model_bounded(harness);
+        } else {
+            model(harness);
+        }
+    }
+
+    /// `model` with a preemption bound of 3, for the harnesses with two
+    /// producers: their unbounded exploration does not end within hours.
+    pub(crate) fn model_bounded<F>(f: F)
+    where
+        F: Fn() + Sync + Send + 'static,
+    {
+        let mut builder = loom::model::Builder::new();
+        builder.max_permutations = None;
+        builder.max_duration = None;
+        builder.preemption_bound = Some(3);
+        builder.checkpoint_file = None;
+        builder.checkpoint_interval = 20_000;
+        builder.max_branches = 1_000;
+        builder.check(f);
+    }
+
+    /// A mutex-backed queue gated by a relaxed count, as `counted_queue`,
+    /// to which each producer publishes two items, signalling after each:
+    /// its second signal may find its own first one still pending.
+    fn counted_queue_twice(producers: usize, wake: &Wake) -> (Vec<Publish>, Look) {
+        let queue = Arc::new((
+            crate::sync::AtomicUsize::new(0),
+            Mutex::new(VecDeque::new()),
+        ));
+        let publish = (0..producers)
+            .map(|_| {
+                let (queue, wake) = (Arc::clone(&queue), wake.clone());
+                Box::new(move || {
+                    for item in [7_u32, 8] {
+                        queue.0.fetch_add(1, Ordering::Relaxed);
+                        queue.1.lock().unwrap().push_back(item);
+                        wake.wake();
+                    }
+                }) as Publish
+            })
+            .collect();
+        let mut taken = 0;
+        let look = move || {
+            while queue.0.load(Ordering::Relaxed) != 0 {
+                let Some(_) = queue.1.lock().unwrap().pop_front() else {
+                    break;
+                };
+                queue.0.fetch_sub(1, Ordering::Relaxed);
+                taken += 1;
+            }
+            taken
+        };
+        (publish, Box::new(look))
+    }
+
+    /// One producer, two items, no other source: the producer's second
+    /// signal finds its first one pending while the consumer consumes it.
+    #[test]
+    fn loom_counted_queue_one_producer_two_items_are_seen() {
+        items_seen(counted_queue_twice, 1, 2, false, Sleep::Until);
     }
 
     #[test]
@@ -2021,6 +2092,7 @@ pub(crate) mod loom_tests {
         publication_seen(relaxed_count, 1, Sleep::Until);
     }
 
+    /// Preemption bound 3 (`model_bounded`).
     #[test]
     fn loom_relaxed_count_two_producers_are_seen() {
         publication_seen(relaxed_count, 2, Sleep::Until);
@@ -2031,6 +2103,7 @@ pub(crate) mod loom_tests {
         publication_seen(released_flag, 1, Sleep::For);
     }
 
+    /// Preemption bound 3 (`model_bounded`).
     #[test]
     fn loom_released_flag_two_producers_are_seen() {
         publication_seen(released_flag, 2, Sleep::For);
@@ -2041,6 +2114,7 @@ pub(crate) mod loom_tests {
         publication_seen(signalled_lane, 1, Sleep::For);
     }
 
+    /// Preemption bound 3 (`model_bounded`).
     #[test]
     fn loom_signalled_lane_two_producers_are_seen() {
         publication_seen(signalled_lane, 2, Sleep::For);
@@ -2051,16 +2125,19 @@ pub(crate) mod loom_tests {
         publication_seen(counted_queue, 1, Sleep::Until);
     }
 
+    /// Preemption bound 3 (`model_bounded`).
     #[test]
     fn loom_counted_queue_two_producers_are_seen() {
         publication_seen(counted_queue, 2, Sleep::Until);
     }
 
+    /// Preemption bound 3 (`model_bounded`).
     #[test]
     fn loom_inline_owner_relaxed_count_two_producers_are_seen() {
         publication_seen(relaxed_count, 2, Sleep::Inline);
     }
 
+    /// Preemption bound 3 (`model_bounded`).
     #[test]
     fn loom_inline_owner_signalled_lane_two_producers_are_seen() {
         publication_seen(signalled_lane, 2, Sleep::Inline);
