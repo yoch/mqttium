@@ -12902,7 +12902,8 @@ fn raise_activity(activity: &crate::sync::AtomicBool) -> bool {
 /// raised it since the last take.
 #[inline]
 fn take_activity_flag(activity: &crate::sync::AtomicBool) -> bool {
-    let taken = activity.load(Ordering::SeqCst) && activity.swap(false, Ordering::SeqCst);
+    // Acquire-release: the fence that follows a taken flag orders it.
+    let taken = activity.load(Ordering::SeqCst) && activity.swap(false, Ordering::AcqRel);
     if taken {
         crate::wake::publication_fence();
     }
