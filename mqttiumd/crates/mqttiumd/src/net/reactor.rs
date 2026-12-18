@@ -33,7 +33,7 @@ use mio::{Events, Interest, Poll, Token, Waker};
 
 // `Link::dirty`, which the Loom harnesses of `Link::notify` model.
 use crate::sync::AtomicU64 as SyncAtomicU64;
-use crate::wake::Wake;
+use crate::wake::{Wake, publication_fence};
 
 /// Consecutive turns one task may take before the others are served, if
 /// the pass has not spent [`BURST_TIME`] first.
@@ -667,7 +667,15 @@ const ASKED: u64 = 1;
 /// one of its own.
 #[inline]
 fn run_wanted(dirty: &SyncAtomicU64, mark: u64) -> bool {
-    let mut seen = dirty.load(Ordering::SeqCst);
+    // The publication rule of `Wake::wake`, enforced here and by the
+    // reactor's fence after it cleared the mark (`run_taken`): for every
+    // publication P made for the task before this call and every sleep of
+    // the reactor preceded by the run that follows its last take, either
+    // this fence comes first and that run reads P, or the reactor's comes
+    // first and the load below reads the mark cleared or set again after
+    // it: a run is queued, and the reactor does not sleep for good.
+    publication_fence();
+    let mut seen = dirty.load(Ordering::Relaxed);
     if seen == 0 {
         match dirty.compare_exchange(0, mark, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => return true,
@@ -682,6 +690,7 @@ fn run_wanted(dirty: &SyncAtomicU64, mark: u64) -> bool {
 #[inline]
 fn run_taken(dirty: &SyncAtomicU64) {
     dirty.store(0, Ordering::SeqCst);
+    publication_fence();
 }
 
 thread_local! {
@@ -3754,5 +3763,32 @@ mod loom_tests {
     #[test]
     fn loom_link_relaxed_count_two_producers_are_run() {
         publication_run(relaxed_count, 2);
+    }
+
+    /// The publication rule's mutant: without its fences a notification
+    /// coalesces into the run asked before it, and that run's look misses
+    /// the publication.
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_link_released_flag_unfenced_mutant_fails() {
+        crate::wake::loom_tests::lost_signal(
+            "net::reactor::loom_tests::loom_link_released_flag_unfenced_mutant_fails",
+            || {
+                crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
+                publication_run(released_flag, 2);
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_link_relaxed_count_unfenced_mutant_fails() {
+        crate::wake::loom_tests::lost_signal(
+            "net::reactor::loom_tests::loom_link_relaxed_count_unfenced_mutant_fails",
+            || {
+                crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
+                publication_run(relaxed_count, 2);
+            },
+        );
     }
 }
