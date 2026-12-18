@@ -9,20 +9,32 @@ its tests.
 
 | Module | Status | Question |
 | - | - | - |
-| `MReadDeferral` | refinement | Can the coordinator close a peer whose packet arrived in time, spin at zero time on a deferred deadline, or defer for longer than its grace? |
+| `MReadDeferral` | refinement | Can the coordinator close a peer whose packet arrived in time, spin at zero time on a deferred deadline, defer for longer than its grace, or wait past the deadline? |
+
+The sidecar declares `"applies_to": "proposed"`: the repaired configurations
+include the bounded retry of an interrupted peek, which is not committed
+yet (see `released-interrupted-peek-as-empty`). Every other repaired
+behaviour is the code with the read grace counted from when its first
+deferral is recorded (`1ae650249`).
 
 ## What is modelled
 
 The transport (`crates/mqttiumd/src/net.rs`, `net/tls.rs`). An input turn
-that owes a read sets `ConnCore::reading` before its first read, frames what
-it read, records a packet heard (`ConnCore::heard` changes: a mark), puts it
-in the connection's input lane, signals, and clears the flag. A turn reads
-at most `BURST` times (one read here), and every read is followed by the
-parser. A TLS handshake turn (`Task::handshake_turn`) reads the client's
-last flight and the CONNECT behind it, finishes the handshake with that
-CONNECT decrypted, and keeps the flag set until the first active input turn
+that owes a read sets `ConnCore::reading` before its first read and frames
+what it read. At the end of the turn, in this order and as separate steps:
+it records a packet heard (`record_heard`: `ConnCore::heard` changes, a
+mark), clears the flag, and publishes the packet in the connection's input
+lane (`ConnCore::push_incoming_batch`), which signals the coordinator or,
+with no room, holds the packet (`StalledState`) until a later turn flushes
+it. A turn reads at most `BURST` times (one read here), and every read is
+followed by the parser. A TLS handshake turn (`Task::handshake_steps`) sets
+the flag before it reads the client's last flight and the CONNECT behind
+it; ending the handshake with that CONNECT decrypted (`Task::handshake_turn`,
+`carried`), it keeps the flag set until the first active input turn
 records it. Bytes that frame no packet (TLS records without application
-data, a partial packet) may arrive at any time.
+data, a partial packet) may arrive at any time, again and again. A Keep
+Alive peer may send a second PINGREQ after its first was recorded
+(`MaxPkts = 2`), which moves the basis a deferral was opened for.
 
 The coordinator (`crates/mqttiumd/src/runtime.rs`). A pass reads its clock
 (`Runtime::turn_at`), takes the index entries due at that instant
@@ -38,7 +50,7 @@ queued for its password check is taken without a visit
 from a clock read of its own, ends a deferral of the peer's part and touches
 the entry.
 
-The check reads the heard mark, then the instant Keep Alive runs from, and
+The check reads the heard mark and the instant Keep Alive runs from, and
 judges the deadline as `Peer::keep_alive_at` / `Peer::connect_at` give it
 (`Peer::read_deferred_at`: the instant, or the deferral's recheck when
 later). Past it, the code's predicates:
@@ -46,102 +58,137 @@ later). Past it, the code's predicates:
 - Keep Alive defers iff `may_have_heard_since(mark) && (read_grace(last heard) || heard_mark() != mark)`;
 - the CONNECT deadline defers iff `!connect_taken && (mark != 0 || may_have_heard_since(mark)) && (read_grace(acceptance) || heard_mark() != mark)`;
 
-where `Connection::may_have_heard_since` is the socket peek, then the flag,
-then the mark again, and `Peer::read_grace` opens a deferral at its first
-call for a basis, is within the grace while `now < first + GRACE + 1`, and
-moves the recheck to `min(now + STEP, first + GRACE + 1)` (past the grace:
-`now + STEP`), never earlier than before. The model has the same
-short-circuits: the grace is consulted only when the conjuncts before it
-hold. Once taken, the CONNECT deadline is the broker's budget from the take
-and is deferred by nothing.
+where `Connection::may_have_heard_since` is three observations, three
+steps of the model: the socket peek (`DecidePeek`), the flag (`DecideFlag`),
+then the mark again (`Decide`). `Peer::read_grace` as fixed by `1ae650249`:
+a first call for a basis reads the clock (`from = max(now, mono::now())`)
+and opens the deferral with `first = recheck = from`; the check is within
+the grace while the pass's `now < first + GRACE + 1`; the recheck moves to
+`min(from + STEP, first + GRACE + 1)` (past the grace: `from + STEP`), never
+earlier than before; a later call for the same basis takes `from = now`.
+The model has the same short-circuits.
 
-Time is a logical clock `0..MaxClock` (6). One tick stands for the step of
-a deferral (`READ_DEFER_STEP`) and the cell of the settle gate
-(`SETTLE_GRID`); the deadline is 2 ticks from its basis, the broker's
-budget 2, the grace (`READ_DEFER_GRACE`) 2.
+The settle gate (`PeerDeadlines::settle`): kept when the last settle was
+less than `SETTLE_GRID` before, the head is the one it left and is not due,
+the connection was not touched and, a Keep Alive, its transport heard
+nothing since. Otherwise `PeerDeadlines::settle_head` keeps the head when
+its deadline is not later, or later within the same cell of `SETTLE_GRID`
+(`same_cell`), and moves it to the deadline otherwise.
 
-Assumptions, each stated in the module:
+Time is a logical clock `0..MaxClock` (6). One tick is the step of a
+deferral (`READ_DEFER_STEP`); the grid is 2 ticks (`GridSize`, larger than
+the step as in production: 100 ms against 20 ms); the deadline is 2 ticks
+from its basis, the broker's budget 2 (3 in the grid configurations, so the
+take crosses a cell), the grace (`READ_DEFER_GRACE`) 2, larger than the
+step. The production ratios (a grace of 250 steps, a deadline of at least
+15 cells) are not kept: the model keeps their order, not their size.
 
-- The transport reads and records the peer's packet before the grace a
-  deferral opened ends: `Tick` is disabled while the packet is in the
-  socket, read and not framed, or framed and not recorded, once the next
-  tick would end the grace. That is what the grace is for; before a
-  deferral opens, the transport may lag for any time.
-- With `Stalls = "inside"` (every safety configuration) the whole broker
-  may stop at any point for any time, between the pass reading its clock
-  and the check reaching the deferral included. The liveness
-  configurations use `"none"` (time passes only while the coordinator waits
-  for a later instant): with the logical clock bounded, a stop that eats
-  the clock would leave a deferral beyond the end of time, which is not a
-  defect.
-- `reading`, the mark and the peek are sequentially consistent: one step
-  reads all three. Their memory orderings are a separate question, for a
-  model checker of the Rust atomics.
+Time passes at any point (`Stalls = "inside"` in every safety
+configuration): inside a pass, between the pass reading its clock and the
+check reaching the deferral, and while the transport holds a packet it read
+or recorded. The clock action forbids no state. The grace is named by the
+safety property instead: a ghost, `realFirstDefer`, is the clock when the
+first deferral of the current basis was decided, reset when the basis
+moves (a record for Keep Alive, the take for the CONNECT); it is read from
+the clock, never from the code's `ReadDeferral`. The liveness
+configurations use `Stalls = "none"`: time passes only while the
+coordinator waits for a later instant, and the transport may still lag
+behind it.
+
+Assumptions:
+
+- A packet is in time when sent before its deadline: one sent at the very
+  instant of the deadline races the judgment, which closes at `now >= at`.
+- The marks of two records differ (`marks` counts records). The code's mark
+  is the record's clock plus one, so two records in the same nanosecond
+  give the same mark: that is a hardening, not a defect (see Equal marks).
+- The three observations of `may_have_heard_since` are sequentially
+  consistent steps; their memory orderings are for the Loom harnesses of
+  the read record.
 
 Invariants:
 
 - `NoCloseOfPacketReadInTime`: a close is never decided while a packet the
-  peer sent at or before its deadline, before the judgment, is unaccounted
-  (Keep Alive: the judgment's mark predates the packet's record; CONNECT:
-  not taken).
+  peer sent in time is unaccounted by the judgment (Keep Alive: the
+  judgment's mark predates its record; CONNECT: not taken), unless the
+  grace from the first real deferral of its basis ran out at the pass's
+  instant (`GraceSpent`: a transport that records nothing for the grace).
 - `NoSpinAfterPass`: asleep, the wait is armed later than the pass's own
-  instant. A deferred deadline never leaves the wait at or before `now`, so
-  consecutive passes have increasing instants.
+  instant. A deferred deadline never leaves the wait at or before `now`.
 - `DeferralWithinGrace`: a deferral with nothing recorded since the
-  judgment's mark is decided within the grace from the first deferral.
-- `ArmedAtTheDeadline`: the wait ends at the connection's deadline as the
-  last settle computed it. `DeadlineBound`: it never ends after the
-  deadline the connection has now.
+  judgment's mark is decided within the grace from the first real
+  deferral, never past it.
+- `ArmedWithinGrid`: asleep, the wait never ends after the connection's
+  deadline, and ends at the deadline the connection had when the wait was
+  armed, or early within its cell of `SETTLE_GRID`. (A record moves a Keep
+  Alive later without a visit: that wait ends early once and `take_due`
+  slides the entry.)
 
 `Progress` (under `FairSpec`: weak fairness of each transport step, of the
-coordinator and of time; nothing of the peer): a packet sent in time is
-served (Keep Alive: recorded heard; CONNECT: taken), and a peer that sends
-no packet is closed, by its deadline or, sending bytes that frame none, at
-the end of the grace.
+coordinator and of time; nothing of the peer):
+
+- `PktOut ~> (Served \/ graceClose)`: every packet sent in time is served
+  (Keep Alive: recorded heard; CONNECT: taken) or, its transport recording
+  nothing for the grace from the first deferral, the peer is closed. That
+  second exit is the bound the grace exists for, and
+  `NoCloseOfPacketReadInTime` (checked in the same configurations) holds
+  on it; `reach-grace-close` shows it happens.
+- `~PktOut ~> (closed \/ PktOut)`: a peer that sends no packet is closed,
+  by its deadline or, sending bytes that frame none, at the end of the
+  grace.
 
 ## Configurations
 
-| Configuration | Constants | Expected | Shows |
-| - | - | - | - |
-| `repaired-ka-plain` | Keep Alive, plain | every safety invariant holds | |
-| `repaired-ka-tls` | Keep Alive, TLS | the same | |
-| `repaired-connect-plain` | CONNECT, plain | the same | the take without a visit included |
-| `repaired-connect-tls` | CONNECT, TLS | the same | the handshake turn included |
-| `repaired-liveness-ka-tls` | Keep Alive, TLS, no stop | `Progress` holds | |
-| `repaired-liveness-connect-tls` | CONNECT, TLS, no stop | `Progress` holds | |
-| `released-judged-between-read-and-record` | Keep Alive, plain, no flag | `NoCloseOfPacketReadInTime` violated | the check runs between the transport's read and its record (fixed by `4b0cc9fc7`) |
-| `released-connect-judged-between-read-and-record` | CONNECT, plain, no flag | the same | the same for the CONNECT |
-| `released-tls-handshake-turn-without-flag` | CONNECT, TLS | the same | the handshake turn ends with the CONNECT decrypted and the flag clear (`4e43dee48`) |
-| `released-burst-bound-before-parser` | Keep Alive, TLS | the same | the read bound ends a turn after a read, before the parser (`f97c4960a`) |
-| `released-armed-in-the-past` | Keep Alive, plain | `NoSpinAfterPass` violated | a deferral leaves the deadline at its past instant (`126c45b12`) |
-| `released-grace-not-bounded` | Keep Alive, TLS | `DeferralWithinGrace` violated | bytes that frame no packet defer without end (`ddf270ae4`) |
-| `released-take-without-touch` | CONNECT, plain | `ArmedAtTheDeadline` violated | the take moves the deadline later and the settle gate keeps the old head (`e6f80e8c4`) |
-| `released-grace-from-the-pass-clock` | Keep Alive, plain | `NoCloseOfPacketReadInTime` violated | the first deferral counts its grace from the pass's clock, read before a stop |
-| `released-connect-grace-from-the-pass-clock` | CONNECT, plain | the same | the same for the CONNECT |
+Constants unless stated: `MaxClock = 6`, `Span = 2`, `BrokerSpan = 2`,
+`GraceSpan = 2`, `DeferStep = 1`, `GridSize = 2`, `MaxPkts = 1`,
+`MaxCreditHolds = 0`, `Stalls = "inside"`. Every configuration checks
+deadlocks.
 
-The repaired configurations encode the code as it is, except for the grace
-of the first deferral: it counts from a clock read when the deferral is
-recorded, while whether the check is within the grace and the recheck are
-judged at the pass's `now`. Judging `within` on that fresh clock as well
-would close a CONNECT recorded in time behind the pass's intake when the
-broker stops inside the pass: the record is not taken by this pass, the
-stop ends the grace on the fresh clock, and the mark read after the record
-has not moved. With `within` at the pass's `now` the check defers and the
-next pass takes the CONNECT.
+| Configuration | Kind | Constants | Expected | Shows |
+| - | - | - | - | - |
+| `repaired-ka-plain` | repaired | Keep Alive, plain | every safety invariant holds | (TLS is the same for Keep Alive but for the read bound's mutant) |
+| `repaired-ka-two-packets` | repaired | Keep Alive, `MaxPkts = 2` | the same | a second PINGREQ moves the basis of a deferral |
+| `repaired-connect-plain` | repaired | CONNECT, plain | the same | the take without a visit included |
+| `repaired-connect-tls` | repaired | CONNECT, TLS | the same | the handshake turn included |
+| `repaired-connect-held` | repaired | CONNECT, plain, `MaxCreditHolds = 1` | the same | the lane refuses the recorded CONNECT once |
+| `repaired-connect-grid` | repaired | CONNECT, plain, `BrokerSpan = 3` | the same | the take crosses a cell of the grid |
+| `repaired-liveness-ka-tls` | repaired | Keep Alive, TLS, no stop | `Progress` and `NoCloseOfPacketReadInTime` hold | |
+| `repaired-liveness-connect-tls` | repaired | CONNECT, TLS, no stop | the same | |
+| `released-judged-between-read-and-record` | released | Keep Alive, plain, no flag | `NoCloseOfPacketReadInTime` violated | the check runs between the transport's read and its record (fixed by `4b0cc9fc7`) |
+| `released-connect-judged-between-read-and-record` | released | CONNECT, plain, no flag | the same | the same for the CONNECT (`46b1d5e6c`) |
+| `released-tls-handshake-turn-without-flag` | released | CONNECT, TLS | the same | the handshake turn ends with the CONNECT decrypted and the flag clear (`4e43dee48`) |
+| `released-burst-bound-before-parser` | released | Keep Alive, TLS | the same | the read bound ends a turn after a read, before the parser (`f97c4960a`) |
+| `released-armed-in-the-past` | released | Keep Alive, plain | `NoSpinAfterPass` violated | a deferral leaves the deadline at its past instant (`126c45b12`) |
+| `released-grace-not-bounded` | released | Keep Alive, TLS | `DeferralWithinGrace` violated | bytes that frame no packet defer without end (`ddf270ae4`) |
+| `released-take-without-touch` | released | CONNECT, plain, `BrokerSpan = 3` | `ArmedWithinGrid` violated | the take moves the deadline a cell later and the settle gate keeps the old head (`e6f80e8c4`) |
+| `released-grace-from-the-pass-clock` | released | Keep Alive, plain | `NoCloseOfPacketReadInTime` violated | the first deferral counts its grace from the pass's clock, read before a stop (`1ae650249`) |
+| `released-connect-grace-from-the-pass-clock` | released | CONNECT, plain | the same | the same for the CONNECT (`1ae650249`) |
+| `released-interrupted-peek-as-empty` | released | Keep Alive, plain | `NoCloseOfPacketReadInTime` violated | an interrupted peek answers an empty socket (fix not committed yet) |
+| `released-connect-interrupted-peek-as-empty` | released | CONNECT, plain | the same | the same for the CONNECT |
+| `reach-packet-sent` | reach | Keep Alive, plain | `NoPacketWitness` violated | the antecedent of `Progress`'s first clause |
+| `reach-silent-peer` | reach | Keep Alive, plain | `NoSilentPeerWitness` violated (initial state) | the antecedent of its second clause |
+| `reach-second-packet-resets-basis` | reach | Keep Alive, `MaxPkts = 2` | `NoBasisResetWitness` violated | a deferral for the first PINGREQ's basis, then one for the second's |
+| `reach-gap-after-record` | reach | CONNECT, plain, `MaxCreditHolds = 1` | `NoGapJudgedWitness` violated | the judgment reads the mark after the record, the flag clear, the CONNECT not in the lane |
+| `reach-lasting-noise` | reach | Keep Alive, TLS | `NoNoiseCloseWitness` violated | bytes that frame no packet defer a silent peer, which is closed at the end of the grace |
+| `reach-served-after-deferral` | reach | Keep Alive, plain | `NoServedAfterDeferralWitness` violated | a PINGREQ deferred for is recorded |
+| `reach-connect-served-after-deferral` | reach | CONNECT, TLS | the same | a CONNECT deferred for is taken |
+| `reach-held-then-served` | reach | CONNECT, plain, `MaxCreditHolds = 1` | `NoHeldThenServedWitness` violated | a CONNECT the lane refused is taken |
+| `reach-grace-close` | reach | Keep Alive, plain | `NoGraceCloseWitness` violated | a peer whose transport records nothing for the grace is closed |
 
 The other instants a pass takes from its clock were asked the same
 question, with a stop inside the pass allowed in every safety
 configuration. The judgment that the deadline has passed, at a stale `now`,
-can only be late. The recheck at `now + STEP` may already be past when the
-wait starts: the wait then ends once, and the next pass has a fresh `now`,
-so it is not a spin (`NoSpinAfterPass` holds). The take of the CONNECT
-reads its own clock. None closes a peer wrongly or spins.
+can only be late. Whether the check is within the grace is judged at the
+pass's `now`: judging it on a fresh clock would close a CONNECT recorded in
+time behind the pass's intake when the broker stops inside the pass
+(`a_connect_recorded_within_the_grace_is_answered_after_a_stop`). The take
+of the CONNECT reads its own clock. None closes a peer wrongly or spins.
 
 ## Counterexamples
 
-Variables that changed, per step. Constants: deadline at 2, grace 2, step 1.
+The steps of each trace TLC reports.
 
-`released-judged-between-read-and-record` (10 states):
+`released-judged-between-read-and-record`:
 
 ```
 PeerSendPacket  the PINGREQ is in the socket
@@ -150,90 +197,119 @@ TxRead          the socket is read empty; the packet is not framed yet
 Tick, Tick      clock = 2
 Resume, Intake  the pass at 2 pops the Keep Alive entry
 JudgeMark       mark = 1 (the CONNECT's), basis 0
-Decide          socket empty, flag clear, mark unchanged: closed
+DecidePeek, DecideFlag, Decide  socket empty, flag clear, mark unchanged: closed
 ```
 
 `released-connect-judged-between-read-and-record` is the same with the
 CONNECT (mark 0).
 
-`released-tls-handshake-turn-without-flag` (9 states):
+`released-tls-handshake-turn-without-flag`:
 
 ```
 PeerSendPacket  the last flight and the CONNECT are in the socket
-HsRead          the handshake turn reads them, finishes with the CONNECT
-                decrypted and clears the flag
-Tick, Tick      clock = 2
-Resume, Intake, JudgeMark  mark = 0
-Decide          socket empty, flag clear, mark 0: closed
+HsBegin         the handshake turn sets the flag and reads
+HsFinish        it finishes with the CONNECT decrypted and clears the flag
+Tick, Tick, Resume, Intake, JudgeMark   mark = 0
+DecidePeek, DecideFlag, Decide          socket empty, flag clear: closed
 ```
 
-`released-burst-bound-before-parser` (11 states):
+`released-burst-bound-before-parser`:
 
 ```
 PeerSendPacket  the PINGREQ is in the socket
-TxBegin         the flag is set
-TxRead          the last read of the turn decrypts the PINGREQ
-TxEnd           the turn ends at its read bound, before the parser: the
-                flag is cleared, nothing recorded
-Tick, Tick, Resume, Intake, JudgeMark (mark 1)
+TxBegin, TxRead the last read of the turn decrypts the PINGREQ
+TxRecord        the turn ends at its read bound, before the parser: nothing recorded
+TxClearReading  the flag is cleared
+Tick, Tick, Resume, Intake, JudgeMark (mark 1), DecidePeek, DecideFlag
 Decide          closed
 ```
 
-`released-armed-in-the-past` (9 states):
+`released-armed-in-the-past`:
 
 ```
 PeerSendPacket  the PINGREQ is in the socket
 Tick, Tick, Resume, Intake, JudgeMark (now = 2)
-Decide          the socket holds bytes: deferred, first 2
+DecidePeek      bytes in the socket
+DecideFlag, Decide  deferred, first 2
 Settle          the deadline stays at 2: the wait is armed at 2 <= now
 ```
 
-`released-grace-not-bounded` (16 states):
+`released-grace-not-bounded`:
 
 ```
 PeerSendNoise   a TLS record without application data in the socket
-Tick, Tick, Resume, Intake, JudgeMark
+Tick, Tick, Resume, Intake, JudgeMark, DecidePeek, DecideFlag
 Decide          deferred at 2, first 2, recheck 3
-Settle          armed 3
-Tick x3         clock = 5, the end of the grace
-Resume, Intake, JudgeMark
+Settle, Tick x3 clock = 5, the end of the grace
+Resume, Intake, JudgeMark, DecidePeek, DecideFlag
 Decide          the socket still holds the record: deferred again at 5,
                 nothing recorded since the mark
 ```
 
-`released-take-without-touch` (16 states):
+`released-take-without-touch` (`BrokerSpan = 3`):
 
 ```
 PeerSendPacket, TxBegin, TxRead, TxParse   the CONNECT is framed
+TxRecord, TxClearReading   recorded (mark 1), the flag cleared
 Tick, Tick, Resume, Intake   the pass at 2 pops the CONNECT entry
-TxEnd           the CONNECT is recorded and published; a signal
-JudgeMark, Decide  mark 1: deferred, recheck 3
+TxPublish       the CONNECT is published; a signal
+JudgeMark, DecidePeek, DecideFlag
+Decide          mark 1: deferred, recheck 3
 Settle          the settle gate records its head 3 at 2
 Resume          the signal: a pass at 2
 IntakeQueued    the CONNECT is taken for its password check, no visit,
-                no touch: its deadline is now 2 + 2 = 4
-Settle          the gate keeps the head 3: the wait ends where nothing is due
+                no touch: its deadline is now 2 + 3 = 5, the next cell
+Settle          the gate keeps the head 3: the wait ends a cell early
 ```
 
-`released-grace-from-the-pass-clock` (16 states), the defect found by this
-model:
+`released-grace-from-the-pass-clock`:
 
 ```
 PeerSendPacket  the PINGREQ is in the socket
 Tick, Tick      clock = 2
 Resume, Intake  the pass reads its clock: now = 2
 JudgeMark       mark 1, past the deadline
-Tick x3         the broker stops inside the pass until 5
-Decide          the socket holds bytes: deferred, first = now = 2
-Settle, Resume  the recheck 3 is past: a pass at 5
-Intake, JudgeMark
-Decide          5 >= 2 + 2 + 1: past the grace, the mark unchanged: closed,
-                the PINGREQ still unread
+DecidePeek      bytes in the socket
+DecideFlag
+Tick            the broker stops inside the pass until 3
+Decide          deferred, first = now = 2 (the real first deferral is at 3)
+Settle, Tick, Tick, Resume   a pass at 5
+Intake, JudgeMark, DecidePeek, DecideFlag
+Decide          5 >= 2 + 2 + 1: past the grace by the pass's clock, the
+                mark unchanged: closed, 2 ticks after the real first
+                deferral, the PINGREQ still unread
 ```
 
 `released-connect-grace-from-the-pass-clock` is the same with the CONNECT.
 
+`released-interrupted-peek-as-empty`:
+
+```
+PeerSendPacket  the PINGREQ is in the socket
+Tick, Tick, Resume, Intake, JudgeMark   past the deadline at 2, mark 1
+DecidePeek      the peek is interrupted: an empty socket
+DecideFlag      no turn reading
+Decide          mark unchanged: closed, the PINGREQ in the socket
+```
+
+`released-connect-interrupted-peek-as-empty` is the same with the CONNECT.
+
+## Equal marks
+
+`record_heard` stores the record's clock in nanoseconds plus one, so two
+records in the same nanosecond store the same mark. No configuration shows
+a defect from it: the mark and `Connection::last_heard` are the same value,
+so an equal mark is an equal basis. A judgment that read the first record's
+mark and misses the second judges the deadline from the instant the second
+packet was heard as well, and its close at that deadline is right; the
+settle gate's mark compare misses no move of the deadline for the same
+reason; a CONNECT's record never gives the mark 0. A strictly increasing
+mark is a hardening, and the model's `marks` counts records.
+
 ## Replays
+
+The runtime tests are under `crates/mqttiumd/src/runtime_tests/`, the wire
+tests under `crates/mqttiumd/tests/`.
 
 | Configuration | Replayed by |
 | - | - |
@@ -243,20 +319,29 @@ Decide          5 >= 2 + 2 + 1: past the grace, the mark unchanged: closed,
 | `released-burst-bound-before-parser` | `keep_alive_tls_turn.rs`: `a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn`, `a_tls_input_turn_reads_at_most_one_burst` |
 | `released-armed-in-the-past` | `read_deferral_wait.rs`: `a_deferred_keep_alive_is_judged_again_at_a_bounded_rate`, `a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate` |
 | `released-grace-not-bounded` | `keep_alive_tls_turn.rs`: `records_without_application_bytes_defer_keep_alive_for_a_bounded_grace`; `connect_read_record.rs`: `a_connect_never_taken_defers_the_connect_deadline_for_a_bounded_grace` |
-| `released-take-without-touch` | `connect_take_settle.rs`: `the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again` |
-| `released-grace-from-the-pass-clock`, `released-connect-grace-from-the-pass-clock` | none yet: REPLAY-TEST-PENDING in `read_deferral_wait.rs` |
+| `released-take-without-touch` | `connect_take_settle.rs`: `the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again` (a take without a deferral before it; the schedule above, a take after a deferral, is not replayed yet) |
+| `released-grace-from-the-pass-clock` | `read_deferral_wait.rs`: `a_stop_inside_a_pass_does_not_spend_the_read_grace`, `a_stop_inside_a_pass_leaves_the_read_grace_bounded` |
+| `released-connect-grace-from-the-pass-clock` | `read_deferral_wait.rs`: `a_stop_inside_a_pass_does_not_spend_the_connect_read_grace`, `a_connect_recorded_within_the_grace_is_answered_after_a_stop` |
+| `released-interrupted-peek-as-empty`, `released-connect-interrupted-peek-as-empty` | pending with the fix: a test that makes the peek fail with `Interrupted` while the socket holds the packet |
 
-The runtime tests are under `crates/mqttiumd/src/runtime_tests/` and the wire
-test under `crates/mqttiumd/tests/`.
+Schedules still owed a deterministic replay: the gap after the record
+(`reach-gap-after-record`: a transport stopped after `record_heard` and the
+flag's clear, before `push_incoming_batch`, with the lane full, and after
+the last read of a TLS turn); the take without a touch after a deferral;
+the interrupted peek.
 
 ## Left out
 
-Several connections and the order of the index heap (`runtime_tests/peer_deadlines.rs`),
-the index's lower bounds within a cell of `SETTLE_GRID` (one tick here:
-exact), the memory orderings of `reading` and `heard`, the TLS handshake's
-own deadline and byte bound, the partial-packet timeout, the session open
-after the take and the answer busy to a CONNECT held for a policy reload,
-more than one packet from the peer, and more than one read per turn.
+Several connections and the order of the index heap
+(`runtime_tests/peer_deadlines.rs`), the memory orderings of `reading`,
+`heard` and the peek (Loom harnesses of the read record), errors of the
+peek other than an interruption (a reset peer), the TLS handshake's own
+deadline and byte bound, the partial-packet timeout, the session open after
+the take and the answer busy to a CONNECT held for a policy reload, more
+than one read per turn, and the two loads of `ConnCore::heard` in the check
+(the mark, then `last_heard`): one step here, which loses nothing, since a
+record between them moves the basis to the record's instant, never before
+the pass's `now`, and the deadline judged from it is not yet due.
 
 ## Running
 
@@ -267,8 +352,8 @@ python models/check_models.py
 python ../tools/formal/run_tlc.py --models-dir models/read-deferral
 ```
 
-15 configurations; the largest explores 53,519 distinct states
-(`repaired-connect-plain`), each runs in under 30 seconds.
+28 configurations; the largest explores 446,727 distinct states
+(`repaired-connect-held`), each runs in under four minutes with coverage.
 
 ## Correspondence
 
@@ -276,16 +361,21 @@ python ../tools/formal/run_tlc.py --models-dir models/read-deferral
 | - | - | - |
 | `PeerSendPacket` | the peer writes its PINGREQ, or its last handshake flight and its CONNECT | every test of the table above |
 | `PeerSendNoise` | TLS records without application data, or a partial packet | `records_without_application_bytes_defer_keep_alive_for_a_bounded_grace` |
-| `HsRead` | `Task::handshake_turn` and `Task::handshake_steps` (`net/tls.rs`): reading from the first read, carried to the first active turn | `a_connect_sent_with_the_last_handshake_flight_is_received_in_time` |
+| `HsBegin` | `Task::handshake_steps` (`net/tls.rs`): `ConnCore::reading` set before `Task::read_ciphertext` | `a_connect_sent_with_the_last_handshake_flight_is_received_in_time` |
+| `HsFinish` | the last flight read, the handshake finished, `Task::handshake_turn` keeping the flag when carried | `a_connect_sent_with_the_last_handshake_flight_is_received_in_time` |
 | `TxBegin` | `Task::input_turn` (`net.rs`, `net/tls.rs`) with a read owed: `ConnCore::reading` set | `a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive` |
 | `TxRead` | the read of the socket (`Task::read_ciphertext` in TLS) | `a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive` |
 | `TxParse` | the parser frames a packet | `a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn` |
-| `TxEnd` | `record_heard` into `ConnCore::heard`, the input lane, the flag cleared; the read bound `BURST` | `a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn` |
+| `TxRecord` | the parser loop ends (the read bound `BURST`); `record_heard` into `ConnCore::heard` | `a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn` |
+| `TxClearReading` | `ConnCore::reading` cleared after the record | `a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive` |
+| `TxPublish` | `ConnCore::push_incoming_batch`: the lane takes the batch and signals, or `StalledState` holds it | `a_connect_read_and_not_yet_recorded_defers_the_connect_deadline` |
 | `Resume` | `Wake::wait_until` returns; `Runtime::turn_at` reads the clock | `a_deferred_keep_alive_is_judged_again_at_a_bounded_rate` |
 | `Intake` | `PeerDeadlines::take_due`, the visit of `Runtime::connections_at` (`PeerDeadlines::touch`, the lane taken, `Runtime::take_connect`) | `a_connect_read_and_not_yet_recorded_defers_the_connect_deadline` |
 | `IntakeQueued` | `Runtime::wait_for_credentials`: `Runtime::take_connect` without a visit | `the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again` |
 | `JudgeMark` | `Runtime::peer_deadline_check`: `Connection::heard_mark`, `Connection::last_heard`, `Peer::keep_alive_at`, `Peer::connect_at` | `a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive` |
-| `Decide` | `Connection::may_have_heard_since`, `Peer::read_grace` (`ReadDeferral::first`, `ReadDeferral::recheck`), the close; `PeerDeadlines::arm` | `a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate`, `a_connect_never_taken_defers_the_connect_deadline_for_a_bounded_grace` |
-| `Settle` | `Runtime::settle_wait`, `PeerDeadlines::settle` and its gate, then the wait | `the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again` |
-| `Tick` | time; a stop of the broker | `a_pingreq_sent_during_a_broker_stall_is_answered` (whole broker, at a point it does not choose) |
+| `DecidePeek` | `Connection::may_have_heard_since`: the peek of the socket | `a_connect_read_and_not_yet_recorded_defers_the_connect_deadline` |
+| `DecideFlag` | `Connection::may_have_heard_since`: the load of `ConnCore::reading` | `a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive` |
+| `Decide` | `Connection::may_have_heard_since`: the mark again; `Peer::read_grace` (`ReadDeferral::first`, `ReadDeferral::recheck`), the close; `PeerDeadlines::arm` | `a_stop_inside_a_pass_does_not_spend_the_read_grace`, `a_connect_never_taken_defers_the_connect_deadline_for_a_bounded_grace` |
+| `Settle` | `Runtime::settle_wait`, `PeerDeadlines::settle` and its gate, `PeerDeadlines::settle_head`, then the wait | `the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again` |
+| `Tick` | time; a stop of the broker | `a_stop_inside_a_pass_does_not_spend_the_read_grace` |
 | `Quiescent` | the end of the logical clock | none |
