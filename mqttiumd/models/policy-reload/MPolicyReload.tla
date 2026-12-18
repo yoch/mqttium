@@ -62,7 +62,9 @@ Mutations == {
     "DropPending",               \* guard removed: reload_complete drops a pending SIGHUP
     "NoWillGate",                \* guard removed: reload_begin leaves the Wills ungated
     "WillStaysGated",            \* guard removed: reload_complete leaves the Wills gated
-    "NoReleaseWake"              \* guard removed: the answer that frees the core's room does not wake
+    "NoReleaseWake",             \* guard removed: the answer that frees the core's room does not wake
+    "RevokeInFlightQueueable"    \* a revocation the core holds in flight is queueable again
+                                 \* (before 079d5d198)
 }
 ASSUME Mutation \in Mutations
 ASSUME MaxGen \in 1..2 /\ Pages \in 1..2 /\ MaxDefers \in 0..2
@@ -121,6 +123,7 @@ VARIABLES
     lcRoom,         \* the lifecycle's room: "free", "full", "answered" (its answer
                     \* sent), "read" (read by writer_results, applied by the drain)
     lcFills,
+    handed,         \* revocations of rs handed to the core (the drain's take)
     tc,             \* a CONNECT of a principal the reload touches
     tcDuring,       \* its open went on while an event was in force or pending
     sweep,          \* the sweep's request: "out", "answered", "taken", "lost", "done"
@@ -136,7 +139,7 @@ vars == <<clock, passNow, rsStart, phase, wake, armed, prog, reqFlag, sighups, p
           pageOut, cursor, purgeDone, retryAt, pageBlocked, expiredN,
           expiredRefused, willGated, willPending, willDuring, lane, laneFull,
           fills, refusedFrame, ans, defers, storeGen, purging, oldBiz,
-          bizAfterPurge, deliv, rs, lcAnswer, lcRoom, lcFills, tc, tcDuring,
+          bizAfterPurge, deliv, rs, lcAnswer, lcRoom, lcFills, handed, tc, tcDuring,
           sweep, slot, slotRefused, sawRefusal, coreFull, coreAns, refusals>>
 
 eventVars == <<eventActive, eventGen, swapped, pageOut, cursor, purgeDone,
@@ -144,7 +147,7 @@ eventVars == <<eventActive, eventGen, swapped, pageOut, cursor, purgeDone,
 reqVars == <<reqFlag, sighups, pending, acceptedReqs, failedReads>>
 willVars == <<willGated, willPending, willDuring>>
 storeVars == <<defers, storeGen, purging, oldBiz, bizAfterPurge, deliv>>
-rsVars == <<rs, lcAnswer, lcRoom, lcFills>>
+rsVars == <<rs, lcAnswer, lcRoom, lcFills, handed>>
 sweepVars == <<sweep, slot, slotRefused, sawRefusal>>
 coreVars == <<coreFull, coreAns, refusals>>
 
@@ -177,7 +180,7 @@ TypeOK ==
     /\ oldBiz \in {"none", "drafted", "in_lane", "committed"}
     /\ bizAfterPurge \in BOOLEAN
     /\ deliv \in [1..Pages -> DelivStates]
-    /\ rs \in RsStates /\ lcAnswer \in {"none", "sent", "read"}
+    /\ rs \in RsStates /\ lcAnswer \in {"none", "sent", "read"} /\ handed \in 0..2
     /\ lcRoom \in {"free", "full", "answered", "read"} /\ lcFills \in 0..MaxLcFills
     /\ passNow \in 0..MaxDefers /\ rsStart \in RsStates
     /\ tc \in TcStates /\ tcDuring \in BOOLEAN
@@ -218,8 +221,19 @@ Opening(r) == r = "opening"
 
 \* The step queues a revocation (after the swap, `revocation_queueable`):
 \* an unbound session whose revocation the lifecycle does not hold, with
-\* room among the lifecycle's expiries.
-CanQueueRevoke(sw, r, lcr) == sw /\ r = "held" /\ lcr = "free"
+\* no close of it waiting in the lifecycle queue (`closes_session`) and no
+\* operation of its incarnation in flight in the core
+\* (`session_operation_in_flight`), with room among the lifecycle's
+\* expiries. Before 079d5d198 the code asked the lifecycle queue for the
+\* revocation only: one the drain took to the core, its close not
+\* answered ("revoking"), was queued again (the core leaves it waiting
+\* behind the first) and made the pass runnable; so was one while the
+\* session's own close was owed ("closing", which `rs` cannot hold
+\* together with a queued revocation: not put back).
+CanQueueRevoke(sw, r, lcr) ==
+    /\ sw /\ lcr = "free"
+    /\ \/ r = "held"
+       \/ (Mutation = "RevokeInFlightQueueable" /\ r = "revoking" /\ lcAnswer = "none")
 
 \* `Runtime::reload_done`.
 Done(sw, po, pd, en, r) ==
@@ -293,7 +307,7 @@ Init ==
     /\ deliv = [p \in 1..Pages |-> "queued"]
     /\ rs \in (IF Removed THEN {"opening", "bound", "held"} ELSE {"none"})
     /\ rsStart = rs /\ passNow = 0
-    /\ lcAnswer = "none" /\ lcRoom = "free" /\ lcFills = 0
+    /\ lcAnswer = "none" /\ lcRoom = "free" /\ lcFills = 0 /\ handed = 0
     /\ tc = "absent" /\ tcDuring = FALSE
     /\ sweep = IF Sweep THEN "out" ELSE "done"
     /\ slot = "empty" /\ slotRefused = FALSE /\ sawRefusal = FALSE
@@ -393,7 +407,7 @@ CoordHead ==
           ELSE UNCHANGED <<oldBiz, lane>>
     /\ UNCHANGED <<clock, passNow, rsStart, wake, armed, sighups, gen, willPending, willDuring,
                    laneFull, fills, refusedFrame, defers, storeGen, purging,
-                   bizAfterPurge, deliv, lcFills, tc,
+                   bizAfterPurge, deliv, lcFills, handed, tc,
                    tcDuring, sawRefusal, refusals>>
 
 \* What `connect_admitted` does with a CONNECT: its Will barrier is sent,
@@ -465,7 +479,7 @@ CoordStep ==
                  /\ UNCHANGED <<reqFlag, sighups, acceptedReqs>>
     /\ UNCHANGED <<clock, passNow, rsStart, wake, armed, willPending, willDuring, laneFull, fills,
                    refusedFrame, ans, storeVars, lcAnswer, lcRoom, lcFills,
-                   tcDuring, sweep, sawRefusal, coreVars>>
+                   handed, tcDuring, sweep, sawRefusal, coreVars>>
 
 \* `drain_inputs`, then the end of the pass. In the drain: the lifecycle's
 \* answers applied (rs's operation, other expiries); the queued revocation
@@ -506,6 +520,7 @@ CoordDrain ==
                   THEN (IF heldAtOpen THEN {"held"} ELSE {"admitted"})
                   ELSE {tc} :
        /\ rs' = rs2 /\ lcRoom' = lcr1
+       /\ handed' = IF rs1 = "revoke_queued" THEN handed + 1 ELSE handed
        /\ lcAnswer' = IF lcAnswer = "read" THEN "none" ELSE lcAnswer
        /\ tc' = tc1
        /\ tcDuring' = (tcDuring \/ (opens /\ tc1 = "admitted" /\ (eventActive \/ pending)))
@@ -606,7 +621,7 @@ StoreAnswers ==
     /\ lcAnswer' = "sent" /\ wake' = TRUE
     /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen, willVars,
                    lane, laneFull, fills, refusedFrame, ans, storeVars, rs,
-                   lcRoom, lcFills, tc, tcDuring, sweepVars, coreVars>>
+                   lcRoom, lcFills, handed, tc, tcDuring, sweepVars, coreVars>>
 
 \* Other session expiries take the lifecycle's room; the store's answer to
 \* them frees it (read by the drain) and wakes.
@@ -615,14 +630,14 @@ LcFills ==
     /\ lcRoom' = "full" /\ lcFills' = lcFills + 1
     /\ UNCHANGED <<clock, passNow, rsStart, phase, wake, armed, prog, reqVars, eventVars, gen,
                    willVars, lane, laneFull, fills, refusedFrame, ans, storeVars,
-                   rs, lcAnswer, tc, tcDuring, sweepVars, coreVars>>
+                   rs, lcAnswer, handed, tc, tcDuring, sweepVars, coreVars>>
 
 LcFrees ==
     /\ lcRoom = "full"
     /\ lcRoom' = "answered" /\ wake' = TRUE
     /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen, willVars,
                    lane, laneFull, fills, refusedFrame, ans, storeVars, rs,
-                   lcAnswer, lcFills, tc, tcDuring, sweepVars, coreVars>>
+                   lcAnswer, lcFills, handed, tc, tcDuring, sweepVars, coreVars>>
 
 \* Other work takes the core's room; an answer that frees it comes back to
 \* the coordinator and wakes it (`writer_results` reads it: progress).
@@ -757,6 +772,12 @@ NoTouchedConnectAdmittedDuringReload == ~tcDuring
 \* No session of a removed principal exists once the event that removed it
 \* ended.
 NoRemovedSessionAfterEventEnd == (gen >= 1 /\ ~eventActive) => ~RemovedSessionExists
+
+\* The removed principal's session is revoked by one input to the core: no
+\* second revocation is handed over while the first is in flight (a
+\* revocation the core refuses at admission goes back to the lifecycle
+\* queue, which hands the same input over again: not modelled).
+OneRevocationHandedOver == handed <= 1
 
 \* No Will is published while an event is in force.
 NoWillPublishedDuringEvent == ~willDuring

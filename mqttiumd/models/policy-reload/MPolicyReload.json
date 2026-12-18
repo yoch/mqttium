@@ -9,6 +9,7 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_revocation.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/purge_claim_fence.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/ownership.rs",
@@ -16,6 +17,10 @@
     "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs"
   ],
   "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_revocation.rs",
+      "test": "a_revocation_in_flight_is_handed_to_the_core_once"
+    },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
       "test": "a_deferred_page_is_sent_again_in_a_quiet_run"
@@ -169,7 +174,8 @@
         "WaitBoundCoversRetry",
         "NoSleepOverImmediateWork",
         "NoSweepAnswerDiscarded",
-        "RespMatchesActiveEvent"
+        "RespMatchesActiveEvent",
+        "OneRevocationHandedOver"
       ],
       "disabled_actions": {
         "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
@@ -446,6 +452,19 @@
         }
       ],
       "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
+    },
+    {
+      "config": "MPolicyReload-released-revoke-in-flight-queueable.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "OneRevocationHandedOver",
+      "fixed_by": "079d5d198",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_revocation.rs",
+          "test": "a_revocation_in_flight_is_handed_to_the_core_once"
+        }
+      ]
     },
     {
       "config": "MPolicyReload-released-shared-expiry-slot.cfg",
