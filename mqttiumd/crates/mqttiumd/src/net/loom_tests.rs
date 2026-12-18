@@ -12,6 +12,10 @@
 //! `ConnectionTask::input_turn` and the TLS turns (`net/tls.rs`) write
 //! them, and the coordinator's first load as `Connection::heard_mark`.
 //!
+//! The peek, where a harness scripts it, fails with `Interrupted` a given
+//! number of times before it looks at the queue, and the coordinator's
+//! answer over it is the product's (`peeked_or_heard_since`).
+//!
 //! Bounds: two threads (a transport, the coordinator), a queue of one or
 //! two packets, one or two turns, one judgment. The property: the
 //! coordinator never answers "nothing heard since the mark" when a packet
@@ -120,6 +124,35 @@ impl Conn {
         let heard = match o.after_peek {
             None => reading_or_heard_since(&self.reading, &self.heard, mark),
             Some((flag, heard)) => self.reading.load(flag) || self.heard.load(heard) != mark,
+        };
+        (mark, heard)
+    }
+}
+
+impl Conn {
+    /// The coordinator with its peek scripted: the first `interrupted`
+    /// peeks fail with `Interrupted`, the next ones look at the queue
+    /// ("would block" when it is empty). `released`: the answer of the
+    /// released code, which took a failed peek for an empty socket.
+    fn judge_peeking(&self, interrupted: u32, released: bool) -> (u64, bool) {
+        let mark = self.heard.load(PRODUCT.mark);
+        let mut left = interrupted;
+        let mut peek = || -> io::Result<usize> {
+            if left > 0 {
+                left -= 1;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if *self.socket.lock().unwrap() > 0 {
+                Ok(1)
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        };
+        let heard = if released {
+            matches!(peek(), Ok(count) if count > 0)
+                || reading_or_heard_since(&self.reading, &self.heard, mark)
+        } else {
+            peeked_or_heard_since(peek, || (), &self.reading, &self.heard, mark)
         };
         (mark, heard)
     }
@@ -266,4 +299,40 @@ fn loom_tls_handshake_carry_always_defers() {
 #[should_panic(expected = "judged silent")]
 fn loom_tls_handshake_clearing_reading_when_carried_fails() {
     tls_handshake_carry(true);
+}
+
+/// One input turn races a judgment whose peek is interrupted
+/// `interrupted` times in a row: an interrupted peek proves nothing of the
+/// socket, and the judgment defers unless the mark holds the record.
+fn interrupted_peeks(interrupted: u32, released: bool) {
+    model(move || {
+        let conn = Conn::new(1, 1);
+        let transport = {
+            let conn = Arc::clone(&conn);
+            loom::thread::spawn(move || conn.input_turn(PRODUCT, 2))
+        };
+        let (mark, heard) = conn.judge_peeking(interrupted, released);
+        transport.join().unwrap();
+        assert!(
+            mark == 2 || heard,
+            "judged silent: a packet in the socket behind {interrupted} interrupted peek(s)"
+        );
+    });
+}
+
+/// Interrupted peeks retried until one answers, and interrupted up to
+/// the bound, where the answer is that the peer may have been heard.
+#[test]
+fn loom_interrupted_peeks_always_defer() {
+    for interrupted in [1, PEEK_ATTEMPTS - 1, PEEK_ATTEMPTS] {
+        interrupted_peeks(interrupted, false);
+    }
+}
+
+/// The released code: an interrupted peek taken for an empty socket judges
+/// silent a peer whose packet waits in it, unread.
+#[test]
+#[should_panic(expected = "judged silent")]
+fn loom_interrupted_peek_taken_for_an_empty_socket_fails() {
+    interrupted_peeks(1, true);
 }
