@@ -12,7 +12,8 @@
     "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/purge_claim_fence.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/ownership.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/ownership.rs"
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/ownership.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs"
   ],
   "replays": [
     {
@@ -347,7 +348,17 @@
       "config": "MPolicyReload-reach-initial-offline-revoked.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoInitialOfflineRevokedWitness"
+      "invariant": "NoInitialOfflineRevokedWitness",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+          "test": "a_reload_ends_after_revoking_the_session_of_a_removed_user"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
+          "test": "a_reload_revokes_many_sessions_of_a_removed_user_within_the_bound_of_a_pass"
+        }
+      ]
     },
     {
       "config": "MPolicyReload-reach-due-crossed-in-pass.cfg",
@@ -420,6 +431,10 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
           "test": "a_reload_ends_after_revoking_the_session_of_a_removed_user"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
+          "test": "an_open_of_a_removed_user_applied_after_the_events_step_ends_the_event"
         }
       ],
       "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
@@ -533,6 +548,14 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
           "test": "reconcile_second_sighup_holds_a_held_connect_its_file_narrows"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
+          "test": "a_held_connect_is_refused_by_a_second_event_whose_file_removes_it"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
+          "test": "a_held_connect_stays_held_into_a_second_event_whose_file_narrows_it"
         }
       ]
     },
@@ -580,6 +603,10 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
           "test": "reconcile_selection_before_swap_commits_before_purge"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
+          "test": "an_admission_drafted_under_the_old_policy_reaches_the_writer_before_the_page"
         }
       ]
     },
@@ -592,6 +619,10 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
           "test": "a_second_sighup_taken_at_the_end_of_the_first_event_completes"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
+          "test": "a_second_sighup_pending_at_the_first_events_end_completes_as_generation_two"
         }
       ],
       "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
@@ -601,20 +632,24 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoWillPublishedDuringEvent",
-      "pending": {
-        "date": "2026-12-18",
-        "reason": "a runtime test that makes a Will due during an event and observes it published only after reload_complete"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
+          "test": "a_will_due_during_an_event_is_published_once_the_event_ends"
+        }
+      ]
     },
     {
       "config": "MPolicyReload-mut-will-stays-gated.cfg",
       "kind": "guard",
       "expect": "liveness",
       "property": "QuietProgress",
-      "pending": {
-        "date": "2026-12-18",
-        "reason": "a runtime test that observes a Will made due during an event published once the event ends"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
+          "test": "a_will_due_during_an_event_is_published_once_the_event_ends"
+        }
+      ],
       "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
     },
     {
@@ -622,10 +657,12 @@
       "kind": "guard",
       "expect": "liveness",
       "property": "QuietProgress",
-      "pending": {
-        "date": "2026-12-18",
-        "reason": "a runtime test in which the core refuses a batch of purged deliveries, nothing else moves, and the answer that frees the core's room alone ends the event"
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_replays.rs",
+          "test": "a_refused_batch_of_purged_deliveries_goes_on_at_the_signal_of_a_writer_answer"
+        }
+      ],
       "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
     }
   ]
