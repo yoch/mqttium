@@ -4743,10 +4743,18 @@ fn record_heard(core: &ConnCore) {
     store_heard(&core.heard, since);
 }
 
-/// Records in `heard` a packet heard `since` nanoseconds after `epoch`.
+/// Records in `heard` a packet heard `since` nanoseconds after `epoch`:
+/// `since + 1`, or the previous mark + 1 when that is larger, so that the
+/// mark changes at every record (`Connection::heard_mark`), two records in
+/// one tick of the clock among them. The load and the store are not one
+/// atomic step: the transport's input turn is the only writer outside
+/// the tests' `Connection::heard_at` (`record_heard` is called only from
+/// the input turns of `Task` and `tls::Task`, which hold their task by
+/// `&mut self`).
 #[inline]
 fn store_heard(heard: &AtomicU64, since: u64) {
-    heard.store(since + 1, Ordering::Relaxed);
+    let next = (since + 1).max(heard.load(Ordering::Relaxed).saturating_add(1));
+    heard.store(next, Ordering::Relaxed);
 }
 
 /// The peeks of a socket `peeked_or_heard_since` makes while each is
