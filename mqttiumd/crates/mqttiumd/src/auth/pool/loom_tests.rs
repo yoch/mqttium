@@ -371,3 +371,99 @@ fn loom_auth_pool_stop_notify_before_stopped_mutant_fails() {
         || pool_stop(Stop::NotifyFirst, false),
     );
 }
+
+fn job(n: u64, cancel: &Arc<AtomicBool>) -> Job<AtOnce> {
+    Job {
+        connection: ConnectionGeneration::new(n),
+        table_generation: 1,
+        table: std::sync::Arc::new(AtOnce),
+        user: "alice".into(),
+        password: Zeroizing::new(b"alice-pw".to_vec()),
+        deadline: crate::mono::now() + Duration::from_secs(60),
+        cancel: Arc::clone(cancel),
+    }
+}
+
+/// The order in which the coordinator's pool and verdict lane are dropped
+/// (`AuthState::pool`, a tuple dropped field by field).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Teardown {
+    /// The lane first: a worker waiting for room on it is refused and
+    /// ends, then the pool's stop joins it.
+    LaneFirst,
+    /// The pool first: its stop joins a worker that waits for room on a
+    /// lane nobody reads any more.
+    PoolFirst,
+}
+
+/// The pool's two workers answer two jobs on a lane of ONE place that the
+/// coordinator never reads, so the second worker may wait for room when
+/// the coordinator drops the pool and the lane. The stop ends in every
+/// interleaving only when the lane goes first. Bounds: three threads, a
+/// queue of two jobs, a lane of one place, two preemptions.
+fn full_lane_teardown(order: Teardown) {
+    model_preempting(2, move || {
+        let (results, lane) = result_lane(1, Wake::new());
+        let pool = Pool::<AtOnce>::start(2, results).unwrap();
+        for n in 1..=2 {
+            assert!(pool.submit(job(n, &Arc::new(AtomicBool::new(false)))).is_ok());
+        }
+        match order {
+            Teardown::LaneFirst => drop((lane, pool)),
+            Teardown::PoolFirst => drop((pool, lane)),
+        }
+    });
+}
+
+#[test]
+fn loom_auth_pool_stop_with_a_full_lane_drops_the_lane_first() {
+    full_lane_teardown(Teardown::LaneFirst);
+}
+
+/// The pool dropped before its lane: the stop waits for ever on a worker
+/// that waits for room on the lane.
+#[test]
+#[should_panic(expected = "lost signal")]
+fn loom_auth_pool_stop_with_a_full_lane_pool_first_mutant_fails() {
+    lost_signal(
+        "auth::pool::loom_tests::loom_auth_pool_stop_with_a_full_lane_pool_first_mutant_fails",
+        || full_lane_teardown(Teardown::PoolFirst),
+    );
+}
+
+/// A connection goes (`forget`: its cancel flag set, Release) while its
+/// check is queued, hashed, or about to be pushed: the worker reads the
+/// flag (Acquire) before the hash and again after it, before the push.
+/// Whatever it reads, the connection is never decided: a verdict pushed
+/// after all is discarded by `settle`, and the source's slot is back at
+/// once. Bounds: three threads (coordinator, two workers), one connection,
+/// two preemptions.
+#[test]
+fn loom_auth_cancel_after_the_hash_never_decides() {
+    model_preempting(2, || {
+        let wake = Wake::new();
+        let mut auth = AuthState::new(
+            vec![ListenerAuth {
+                offered: true,
+                allow_anonymous: false,
+                passwords: Some(table()),
+            }],
+            Duration::from_secs(60),
+        );
+        let source = std::net::IpAddr::from([192, 0, 2, 1]);
+        let gone = ConnectionGeneration::new(1);
+        let deadline = crate::mono::now() + Duration::from_secs(60);
+        assert!(
+            auth.submit(gone, 0, connect(), Some(source), deadline, &wake)
+                .is_ok()
+        );
+        auth.forget(gone);
+        assert_eq!(auth.source_held_for_test(source), 0);
+        assert!(!auth.has_waiting());
+        // Whatever the worker pushed or will push decides nothing.
+        assert!(auth.settle().unwrap().is_empty());
+        let (hashed, dropped) = auth.pool_counts();
+        assert!(hashed + dropped <= 1);
+        drop(auth);
+    });
+}
