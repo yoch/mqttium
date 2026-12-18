@@ -386,7 +386,7 @@ python ../tools/formal/run_tlc.py --models-dir models/read-deferral
 ```
 
 30 configurations; the largest explores 1,036,698 distinct states
-(`repaired-ka-two-packets`, about six minutes with coverage on an idle
+(`repaired-ka-two-packets`, about eight minutes with coverage on an idle
 machine), the others at most 379,395 (`repaired-ka-held`).
 
 ## Correspondence
