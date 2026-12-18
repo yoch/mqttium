@@ -1047,3 +1047,47 @@ fn a_tls_close_whose_terminal_write_is_held_flushes_without_grace() {
         until(runtime, |r| !r.peers.contains_key(&generation));
     });
 }
+
+/// The process stops for longer than the credit wait after a pass read
+/// its clock, and that pass then returns a credit (a connection's close
+/// applied): the progress is the instant the credit returned, after the
+/// stop, and a connection waiting for a credit is not closed at the next
+/// pass for a wait the stop made.
+#[test]
+fn a_stop_inside_a_pass_does_not_spend_the_credit_wait() {
+    with_runtime(128, |runtime, _| {
+        let (other, _other_client) = connected(runtime, b"credit-returned");
+        let (generation, _client) = connected(runtime, b"credit-waiting");
+        let clock = crate::mono::Frozen::at(Instant::now());
+        runtime.turn_at(clock.now()).unwrap();
+        let since = clock.now();
+        runtime
+            .peers
+            .get_mut(&generation)
+            .unwrap()
+            .cold_mut()
+            .capacity_wait = Some(since);
+        runtime.capacity_waiters += 1;
+        runtime.pending_peers.insert(generation);
+        // The stop is longer than the wait; the waiting connection's Keep
+        // Alive (15 s) is not reached.
+        let pass = since + CAPACITY_WAIT / 2;
+        clock.advance(CAPACITY_WAIT + Duration::from_secs(3));
+        runtime.pass_now = Some(pass);
+        let returned = runtime
+            .queue(Input::ConnectionClosed { connection: other })
+            .and_then(|()| runtime.drain_inputs());
+        runtime.pass_now = None;
+        returned.unwrap();
+        assert_eq!(
+            runtime.credit_progress,
+            clock.now(),
+            "the credit progress is not the instant the credit returned"
+        );
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(
+            !ended(runtime, generation),
+            "a stop inside a pass spent the credit wait"
+        );
+    });
+}
