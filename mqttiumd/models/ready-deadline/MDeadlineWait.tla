@@ -411,14 +411,16 @@ Quiescent == Terminal /\ UNCHANGED vars
 Next ==
     \/ Tick
     \/ Fire
-    \/ \E o \in Obligations, t \in 0..MaxTime : TimerArm(o, t)
-    \/ \E o \in Obligations : TimerCancel(o)
-    \/ \E o \in Obligations, t \in 0..MaxTime : PeerArm(o, t)
-    \/ \E o \in Obligations, t \in 0..MaxTime : PeerSlideLater(o, t)
-    \/ \E o \in Obligations : PeerCancel(o)
+    \* Each quantified over its own set: an action whose set a configuration
+    \* leaves empty is absent from it (TLC reports no coverage line for it).
+    \/ \E o \in CoreTimers, t \in 0..MaxTime : TimerArm(o, t)
+    \/ \E o \in CoreTimers : TimerCancel(o)
+    \/ \E o \in Peers, t \in 0..MaxTime : PeerArm(o, t)
+    \/ \E o \in Peers, t \in 0..MaxTime : PeerSlideLater(o, t)
+    \/ \E o \in Peers : PeerCancel(o)
     \/ \E s \in Scalars, t \in 0..MaxTime : ScalarArm(s, t)
-    \/ \E o \in Obligations, t \in 0..MaxTime : RemoteArm(o, t)
-    \/ \E o \in Obligations : RemoteCancel(o)
+    \/ \E o \in Remotes, t \in 0..MaxTime : RemoteArm(o, t)
+    \/ \E o \in Remotes : RemoteCancel(o)
     \/ ArriveWork
     \/ Fill
     \/ Release
