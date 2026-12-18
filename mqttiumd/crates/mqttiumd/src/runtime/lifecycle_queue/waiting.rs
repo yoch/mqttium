@@ -404,6 +404,12 @@ impl LifecycleQueue {
         }
     }
 
+    /// Whether a close of `session` waits, planned or being stepped
+    /// included.
+    pub(in crate::runtime) fn closes_session(&self, session: SessionId) -> bool {
+        self.blocked(Some(session))
+    }
+
     fn blocked(&self, session: Option<SessionId>) -> bool {
         session.is_some_and(|s| self.blocking.get(&s).is_some_and(|n| *n > 0))
     }
