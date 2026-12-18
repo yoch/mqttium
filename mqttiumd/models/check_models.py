@@ -91,9 +91,13 @@ ALLOW_PENDING = "MQTTIUM_MODELS_ALLOW_PENDING"
 
 KINDS = frozenset({"repaired", "released", "guard", "comparison", "reach"})
 APPLIES_TO = frozenset({"head", "proposed"})
+LINT_RULES = frozenset({"case-guards", "mutant-only-state"})
 _WITNESS = re.compile(r"^No\w+Witness$")
 _SHA = re.compile(r"^[0-9a-f]{7,40}$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+sys.path.insert(0, str(MODELS))
+import tla_lint  # noqa: E402
 
 _SPEC = importlib.util.spec_from_file_location(
     "run_tlc", REPOSITORY / "tools" / "formal" / "run_tlc.py"
@@ -678,6 +682,35 @@ def check_witnesses(name: str, sidecar: dict[str, object], module_text: str) -> 
     return defects
 
 
+def check_lints(
+    name: str, sidecar: dict[str, object], module_text: str, invariants: set[str]
+) -> list[str]:
+    """The static findings on the module, less the reasoned exceptions."""
+    found = [("case-guards", *f) for f in tla_lint.case_findings(module_text)]
+    found += [
+        ("mutant-only-state", *f) for f in tla_lint.mutant_only_findings(module_text, invariants)
+    ]
+    exceptions = sidecar.get("lint_exceptions", [])
+    if not isinstance(exceptions, list) or not all(
+        isinstance(e, dict)
+        and e.get("rule") in LINT_RULES
+        and isinstance(e.get("subject"), str)
+        and isinstance(e.get("reason"), str)
+        and e["reason"].strip()
+        for e in exceptions
+    ):
+        return [f"{name}: 'lint_exceptions' is a list of {{rule, subject, reason}}"]
+    excused = {(e["rule"], e["subject"]) for e in exceptions}
+    defects = [
+        f"{name}: {rule}: {message}"
+        for rule, subject, message in found
+        if (rule, subject) not in excused
+    ]
+    for rule, subject in sorted(excused - {(rule, subject) for rule, subject, _ in found}):
+        defects.append(f"{name}: lint exception {rule} {subject} matches no finding")
+    return defects
+
+
 def check_acceptance(
     name: str, sidecar: dict[str, object], directory: Path, module_text: str
 ) -> list[str]:
@@ -725,6 +758,7 @@ def check_acceptance(
                     f"{name}: {source.name} says REPLAY-TEST-PENDING under applies_to head"
                 )
     defects.extend(check_witnesses(name, sidecar, module_text))
+    defects.extend(check_lints(name, sidecar, module_text, invariants))
     return defects
 
 
