@@ -2039,6 +2039,19 @@ pub(crate) mod loom_tests {
     /// producers, from another source's signal pending when `prior`. With
     /// two producers the exploration is bounded (`model_bounded`).
     fn items_seen(kind: Kind, producers: usize, items: usize, prior: bool, sleep: Sleep) {
+        let bound = (producers > 1).then_some(3);
+        items_seen_at(kind, producers, items, prior, sleep, bound);
+    }
+
+    /// `items_seen` at the preemption bound `bound` (`None`: unbounded).
+    fn items_seen_at(
+        kind: Kind,
+        producers: usize,
+        items: usize,
+        prior: bool,
+        sleep: Sleep,
+        bound: Option<usize>,
+    ) {
         let harness = move || {
             let wake = Wake::new();
             let owner = Arc::new(Owner::new());
@@ -2067,10 +2080,9 @@ pub(crate) mod loom_tests {
                 thread.join().unwrap();
             }
         };
-        if producers > 1 {
-            model_bounded(harness);
-        } else {
-            model(harness);
+        match bound {
+            Some(bound) => model_at(bound, harness),
+            None => model(harness),
         }
     }
 
@@ -2080,10 +2092,18 @@ pub(crate) mod loom_tests {
     where
         F: Fn() + Sync + Send + 'static,
     {
+        model_at(3, f);
+    }
+
+    /// `model` with the preemption bound `bound`.
+    fn model_at<F>(bound: usize, f: F)
+    where
+        F: Fn() + Sync + Send + 'static,
+    {
         let mut builder = loom::model::Builder::new();
         builder.max_permutations = None;
         builder.max_duration = None;
-        builder.preemption_bound = Some(3);
+        builder.preemption_bound = Some(bound);
         builder.checkpoint_file = None;
         builder.checkpoint_interval = 20_000;
         builder.max_branches = 1_000;
@@ -2122,6 +2142,17 @@ pub(crate) mod loom_tests {
             taken
         };
         (publish, Box::new(look))
+    }
+
+    /// The single owner over two cycles at preemption bound 4: the
+    /// interleaving that needs four preemptions (a producer paused between
+    /// its raise of `pending` and its alert, the owner between its take of
+    /// the signal and its look, the second producer in the middle of its
+    /// publication, the owner again between its `sleeping` store and its
+    /// check of `pending`) is within the bound.
+    #[test]
+    fn loom_inline_owner_two_cycles_at_bound_four() {
+        items_seen_at(relaxed_count, 2, 2, true, Sleep::Inline, Some(4));
     }
 
     /// One producer, two items, no other source: the producer's second
