@@ -3068,3 +3068,12 @@ mod collision_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Tests: the coordinator steps a single-owner pass may take
+/// (`OWNER_STEPS`).
+#[cfg(test)]
+pub(super) const OWNER_STEPS_FOR_TEST: usize = OWNER_STEPS;
+/// Tests: the longest wait of deferred write completions
+/// (`DEFERRED_WAIT`).
+#[cfg(test)]
+pub(super) const DEFERRED_WAIT_FOR_TEST: Duration = DEFERRED_WAIT;
