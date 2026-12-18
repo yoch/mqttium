@@ -245,6 +245,18 @@ BIND is `every interface (IPv4 and IPv6)`, `address IP`, ``every address of
   has opened its session and is closed without CONNACK 3 s after the
   broker took it. Up to sixteen openings of distinct clients are committed
   together (record [0069](decisions/0069-concurrent-distinct-session-open-batching.md)).
+- **`mosquitto_pub -l` at QoS 1.** This is a limit of the Mosquitto client,
+  not of a broker. `mosquitto_pub -l -q 1` (2.1.4) stops sending the lines
+  of its standard input when acknowledgements take a few milliseconds,
+  closes its connection and exits with status 0: most lines are never
+  published
+  ([mosquitto#3880](https://github.com/eclipse-mosquitto/mosquitto/issues/3880)).
+  It does so against Mosquitto itself behind a link that delays the
+  acknowledgements by 20 ms, and against this broker with a store, which
+  commits a QoS 1 publication before it acknowledges it. The broker does
+  not acknowledge earlier to hide it: a script that pipes lines into
+  `mosquitto_pub -l -q 1` must not take its exit status as proof that they
+  were published.
 
 The broker's own protocol profile and bounds are in the
 [product guide](product-tcp.md); the scenario-by-scenario comparison with
