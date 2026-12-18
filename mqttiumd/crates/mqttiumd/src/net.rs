@@ -4304,7 +4304,10 @@ impl Connection {
 
     /// Runs `hook` once on the transport's thread, at the end of its next
     /// TLS input turn that may read, after the turn cleared `reading`, or
-    /// at the end of the handshake turn that completes the handshake.
+    /// at the end of the handshake turn that completes the handshake; on a
+    /// plain transport, at the end of its next input turn that frames a
+    /// packet, after its record and the clear of `reading`. In both, before
+    /// what the turn framed is offered to the coordinator's input lane.
     #[cfg(test)]
     pub(crate) fn after_read_turn(&self, hook: impl FnOnce() + Send + 'static) {
         *self.core.after_read_turn.lock().unwrap() = Some(Box::new(hook));
@@ -6664,6 +6667,13 @@ impl Task {
         }
         if reading {
             self.core.reading.store(false, Ordering::Release);
+            #[cfg(test)]
+            if heard_packet {
+                let hook = self.core.after_read_turn.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
         }
         ConnCore::park_unpaid_ack(
             &mut self.stalled,
