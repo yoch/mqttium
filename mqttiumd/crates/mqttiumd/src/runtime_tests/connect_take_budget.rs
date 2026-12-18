@@ -104,8 +104,7 @@ fn a_password_check_runs_on_the_take_clock() {
             clock.advance(at - clock.now());
             runtime.connections_at(clock.now()).unwrap();
             assert_eq!(
-                ended(runtime, generation)
-                    || runtime.peers[&generation].closing().is_some(),
+                ended(runtime, generation) || runtime.peers[&generation].closing().is_some(),
                 closed,
                 "{:?} after the acceptance, {:?} after the take",
                 at - accepted,

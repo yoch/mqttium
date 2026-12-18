@@ -45,7 +45,10 @@ fn cheap_line(user: &str, password: &str) -> String {
 fn cheap_auth(runtime: &mut Runtime<'_>, directory: &Path) -> AuthState {
     let line = cheap_line("alice", "alice-pw");
     configure(runtime, &write_config_of(directory, &[&line], None));
-    std::mem::replace(&mut runtime.auth, AuthState::new(Vec::new(), CONNECT_DEADLINE))
+    std::mem::replace(
+        &mut runtime.auth,
+        AuthState::new(Vec::new(), CONNECT_DEADLINE),
+    )
 }
 
 /// Queues alice's checks, as the takes of one pass do, until `until`
@@ -108,7 +111,10 @@ fn orphaned_verdicts_and_a_wave_fill_the_lane_until_the_next_read() {
         let gone = queue_checks(&mut auth, runtime, &mut next, |_, n| n == orphans);
         let patience = Instant::now() + PATIENCE;
         while auth.pool_counts().0 < orphans as u64 {
-            assert!(Instant::now() < patience, "the first checks were not hashed");
+            assert!(
+                Instant::now() < patience,
+                "the first checks were not hashed"
+            );
             thread::sleep(Duration::from_millis(1));
         }
         thread::sleep(Duration::from_millis(50));
