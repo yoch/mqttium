@@ -333,11 +333,27 @@ What the model does not prove, and which test must carry it:
   not yet integrated; until then, `simultaneous_expiries_beyond_a_pass_take_two_passes_without_a_wait`
   (`ScanLeft`) and `a_single_owner_step_that_left_an_untried_input_is_followed_by_another`
   (`Again`) cover one branch each.
-- The control lane's room: the code counts only its untried inputs
-  (`Runtime::control_room`), so a refusal also returns room; the model
-  frees it on consumption only. A token whose room returns that way is
-  queued by the next pass, after the zero wait `timers_due_from` then
-  gives (the same path as `reach-room-leftover`).
+- The control lane's room returning on a refusal. The code counts only
+  the control inputs no attempt refused (`Runtime::control_room`,
+  `runtime.rs:3004-3012`); the model frees that room on consumption only.
+  So the model is safe for `Progress` and against an unbounded spin, but
+  not strictly pessimistic for the single-pass `NoSpinAfterPass`: when
+  untried control inputs fill the lane at the due scan, a due maintenance
+  token stays in the timers (`Runtime::due_deadlines_at`,
+  `runtime.rs:9757-9766`); if the drain then refuses all of them (nothing
+  consumed, an idle pass), the untried count drops to zero, room
+  reappears, and `Runtime::timers_due_from` (`runtime.rs:4370-4388`) ends
+  that pass with a zero wait, with no consumption in between. The model
+  cannot show that pass. It is one extra immediate pass per due
+  maintenance token, never a loop: refusals are forgotten only by a
+  productive pass (`Runtime::turn_at`, `runtime.rs:2540-2541`) or a
+  returned room (`runtime.rs:3060, 3088, 3106`), so the next pass's scan
+  finds the room and moves the token into the control inputs, out of the
+  timers; and the control lane, no longer empty, keeps the coordinator
+  unsettled (`Runtime::settled_core`, `runtime.rs:2853`), so `Progress`
+  is not hidden. Pending (2026-12-18), not yet on a branch:
+  `runtime_tests/loop_exits.rs::a_due_maintenance_deadline_without_control_room_is_queued_once_room_returns`
+  pins this scan-level behaviour.
 - A token armed already due after the due scan (`reach-late-armed`): owed
   runtime test, a pass whose `drain_inputs` arms a deadline at or before
   the pass's clock; observe the served wait end at once (a zero wait, not
