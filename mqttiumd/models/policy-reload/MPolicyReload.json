@@ -1,7 +1,9 @@
 {
   "module": "MPolicyReload.tla",
   "status": "refinement",
-  "summary": "The event of a configuration reload (SIGHUP): the request flag, the coordinator's pass (writer_results, reload_if_asked, dispatch, reload_progress, drain_inputs, then another pass or a wait bounded by wait_bound), the writer's ordinary lane with the drafted admission and the pages of the purge, the store's claim fence (begin_policy_purge, lowered only by a page answering that none follow), store deferrals and their retry instant, the purged deliveries handed to the core, the removed principal's session (an open in flight, a close, a revocation), the touched principal's CONNECT (held where it is read, held again where its open would go on, carried into a pending SIGHUP's event), the Will gate and the message-expiry sweep's answer. The repaired configuration (the code on this head) keeps every safety invariant and, in a quiet system, every event completes, a SIGHUP raised during an event starts one that completes, a held CONNECT is released or refused and the sweep is answered. Each released configuration puts back alone one defect as it was shipped and keeps its counterexample.",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The event of a configuration reload (SIGHUP): the request flag and its counters (requests taken, events begun and completed, reads that failed), the coordinator's pass (writer_results, reload_if_asked, dispatch, reload_progress with its early return before the swap, drain_inputs, the productive pass that forgets the refusals, then another pass or a wait bounded by wait_bound), the writer's ordinary lane with the drafted admission and the pages of the purge, the writer's execution of a page and the later delivery of its answer, which the coordinator checks against the event's generation and page out, the store's claim fence, store deferrals and their retry instant, the purged deliveries handed to a core that may have no room and an answer that frees it, the lifecycle's room for a revocation, the removed principal's session (an open in flight, a close, a queued revocation), the touched principal's CONNECT (held where it is read, held again where its open would go on, carried into a pending SIGHUP's event), a Will made due during an event and discovered once the gate opens, an unread frame in the outbox and the message-expiry sweep's answer. The repaired configurations (the code on this head) keep every safety invariant and, in a quiet system, every event completes, every request taken ends in a completed event or a failed read, a SIGHUP pending at an event's end begins a newer one or fails its read, a held CONNECT goes on or is refused, a due Will is published and the sweep's answer is taken by the core. Each released configuration puts back one defect as it was shipped and keeps its counterexample; each guard configuration removes one step of this head.",
   "issues": [
     685
   ],
@@ -111,9 +113,22 @@
     }
   ],
   "not_replayed": "The open of a removed principal applied in the drain after the event's step (the second shape of released-late-commit-not-runnable) has no test of its own: the replays cover the revocation shape (a_reload_ends_after_revoking_the_session_of_a_removed_user) and an open answered after the event's work (reconcile_waits_for_an_open_in_flight_of_a_removed_user), which drives passes by hand. ReleaseHeldBeforeNext is replayed by the two second-SIGHUP schedules, which check the outcome under the second file, not the instant of the release. The guard mutant NoBusinessDrain was never shipped; reconcile_selection_before_swap_commits_before_purge shows the order the guard keeps. The model is not tied to the runtime by a trace check yet.",
+  "witnesses": {
+    "QuietProgress": [
+      "MPolicyReload-reach-last-event.cfg",
+      "MPolicyReload-reach-all-accepted.cfg",
+      "MPolicyReload-reach-pending-during-event.cfg",
+      "MPolicyReload-reach-request.cfg",
+      "MPolicyReload-reach-held-connect.cfg",
+      "MPolicyReload-reach-gated-will.cfg",
+      "MPolicyReload-reach-sweep-answered.cfg"
+    ]
+  },
+  "mutant_actions": {},
   "configs": [
     {
-      "config": "MPolicyReload-repaired-safety.cfg",
+      "config": "MPolicyReload-repaired-safety-purge.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -121,92 +136,479 @@
         "OldPolicyAdmitsBeforePurge",
         "NoTouchedConnectAdmittedDuringReload",
         "NoRemovedSessionAfterEventEnd",
-        "WillGatedExactlyDuringEvent",
+        "NoWillPublishedDuringEvent",
         "OneEventAtATime",
         "WaitBoundCoversRetry",
         "NoSleepOverImmediateWork",
-        "NoSweepAnswerDiscarded"
-      ]
+        "NoSweepAnswerDiscarded",
+        "RespMatchesActiveEvent"
+      ],
+      "disabled_actions": {
+        "StoreAnswers": "no removed principal has a session (Removed = FALSE)",
+        "LcFills": "the lifecycle's room is never taken (MaxLcFills = 0)",
+        "LcFrees": "the lifecycle's room is never taken (MaxLcFills = 0)",
+        "ConnectArrives": "no touched CONNECT arrives (Touched = FALSE)",
+        "BarrierAnswered": "no touched CONNECT arrives (Touched = FALSE)",
+        "WillDue": "no Will becomes due (Wills = FALSE)",
+        "FrameFlushed": "no unread frame (Frames = FALSE)"
+      }
     },
     {
-      "config": "MPolicyReload-repaired-liveness.cfg",
+      "config": "MPolicyReload-repaired-safety-sessions.cfg",
+      "kind": "repaired",
       "expect": "pass",
-      "property": "QuietProgress"
+      "invariants": [
+        "TypeOK",
+        "NoForbiddenClaim",
+        "OldPolicyAdmitsBeforePurge",
+        "NoTouchedConnectAdmittedDuringReload",
+        "NoRemovedSessionAfterEventEnd",
+        "NoWillPublishedDuringEvent",
+        "OneEventAtATime",
+        "WaitBoundCoversRetry",
+        "NoSleepOverImmediateWork",
+        "NoSweepAnswerDiscarded",
+        "RespMatchesActiveEvent"
+      ],
+      "disabled_actions": {
+        "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
+        "SweepAnswers": "no sweep request is out (Sweep = FALSE)",
+        "Tick": "no page is deferred, so no instant to wait for (MaxDefers = 0)",
+        "ConnectArrives": "no touched CONNECT arrives (Touched = FALSE)",
+        "BarrierAnswered": "no touched CONNECT arrives (Touched = FALSE)",
+        "WillDue": "no Will becomes due (Wills = FALSE)",
+        "FrameFlushed": "no unread frame (Frames = FALSE)"
+      }
     },
     {
-      "config": "MPolicyReload-repaired-liveness-full-lane.cfg",
+      "config": "MPolicyReload-repaired-safety-connects.cfg",
+      "kind": "repaired",
       "expect": "pass",
-      "property": "QuietProgress"
+      "invariants": [
+        "TypeOK",
+        "NoForbiddenClaim",
+        "OldPolicyAdmitsBeforePurge",
+        "NoTouchedConnectAdmittedDuringReload",
+        "NoRemovedSessionAfterEventEnd",
+        "NoWillPublishedDuringEvent",
+        "OneEventAtATime",
+        "WaitBoundCoversRetry",
+        "NoSleepOverImmediateWork",
+        "NoSweepAnswerDiscarded",
+        "RespMatchesActiveEvent"
+      ],
+      "disabled_actions": {
+        "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
+        "SweepAnswers": "no sweep request is out (Sweep = FALSE)",
+        "StoreAnswers": "no removed principal has a session (Removed = FALSE)",
+        "LcFills": "the lifecycle's room is never taken (MaxLcFills = 0)",
+        "LcFrees": "the lifecycle's room is never taken (MaxLcFills = 0)",
+        "CoreFills": "the core's room is never taken (MaxRefusals = 0)",
+        "CoreFrees": "the core's room is never taken (MaxRefusals = 0)",
+        "Tick": "no page is deferred, so no instant to wait for (MaxDefers = 0)"
+      }
+    },
+    {
+      "config": "MPolicyReload-repaired-liveness-sessions.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "QuietProgress",
+      "disabled_actions": {
+        "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
+        "SweepAnswers": "no sweep request is out (Sweep = FALSE)",
+        "CoreFills": "the core's room is never taken (MaxRefusals = 0)",
+        "CoreFrees": "the core's room is never taken (MaxRefusals = 0)",
+        "LaneFills": "the writer's lane is never filled (MaxFills = 0)",
+        "WriterFrees": "the writer's lane is never filled (MaxFills = 0)",
+        "Tick": "no page is deferred, so no instant to wait for (MaxDefers = 0)",
+        "ConnectArrives": "no touched CONNECT arrives (Touched = FALSE)",
+        "BarrierAnswered": "no touched CONNECT arrives (Touched = FALSE)",
+        "WillDue": "no Will becomes due (Wills = FALSE)",
+        "FrameFlushed": "no unread frame (Frames = FALSE)"
+      }
+    },
+    {
+      "config": "MPolicyReload-repaired-liveness-connects.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "QuietProgress",
+      "disabled_actions": {
+        "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
+        "SweepAnswers": "no sweep request is out (Sweep = FALSE)",
+        "StoreAnswers": "no removed principal has a session (Removed = FALSE)",
+        "LcFills": "the lifecycle's room is never taken (MaxLcFills = 0)",
+        "LcFrees": "the lifecycle's room is never taken (MaxLcFills = 0)",
+        "CoreFills": "the core's room is never taken (MaxRefusals = 0)",
+        "CoreFrees": "the core's room is never taken (MaxRefusals = 0)",
+        "LaneFills": "the writer's lane is never filled (MaxFills = 0)",
+        "WriterFrees": "the writer's lane is never filled (MaxFills = 0)",
+        "Tick": "no page is deferred, so no instant to wait for (MaxDefers = 0)",
+        "FrameFlushed": "no unread frame (Frames = FALSE)"
+      }
+    },
+    {
+      "config": "MPolicyReload-repaired-liveness-sweep.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "QuietProgress",
+      "disabled_actions": {
+        "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
+        "StoreAnswers": "no removed principal has a session (Removed = FALSE)",
+        "LcFills": "the lifecycle's room is never taken (MaxLcFills = 0)",
+        "LcFrees": "the lifecycle's room is never taken (MaxLcFills = 0)",
+        "LaneFills": "the writer's lane is never filled (MaxFills = 0)",
+        "WriterFrees": "the writer's lane is never filled (MaxFills = 0)",
+        "Tick": "no page is deferred, so no instant to wait for (MaxDefers = 0)",
+        "ConnectArrives": "no touched CONNECT arrives (Touched = FALSE)",
+        "BarrierAnswered": "no touched CONNECT arrives (Touched = FALSE)",
+        "WillDue": "no Will becomes due (Wills = FALSE)",
+        "FrameFlushed": "no unread frame (Frames = FALSE)"
+      }
+    },
+    {
+      "config": "MPolicyReload-repaired-liveness-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "QuietProgress",
+      "disabled_actions": {
+        "Claim": "no shard claims a copy (Claims = FALSE): the configuration checks other parts",
+        "SweepAnswers": "no sweep request is out (Sweep = FALSE)",
+        "StoreAnswers": "no removed principal has a session (Removed = FALSE)",
+        "LcFills": "the lifecycle's room is never taken (MaxLcFills = 0)",
+        "LcFrees": "the lifecycle's room is never taken (MaxLcFills = 0)",
+        "CoreFills": "the core's room is never taken (MaxRefusals = 0)",
+        "CoreFrees": "the core's room is never taken (MaxRefusals = 0)",
+        "ConnectArrives": "no touched CONNECT arrives (Touched = FALSE)",
+        "BarrierAnswered": "no touched CONNECT arrives (Touched = FALSE)",
+        "WillDue": "no Will becomes due (Wills = FALSE)"
+      }
     },
     {
       "config": "MPolicyReload-reach-claim-in-window.cfg",
+      "kind": "reach",
       "expect": "violation",
-      "invariant": "NeverClaimInWindow"
+      "invariant": "NoClaimInWindowWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-refused-frame-complete.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusedFrameCompleteWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-sweep-done-after-refusal.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSweepDoneAfterRefusalWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-last-event.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLastEventWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-all-accepted.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoAllAcceptedWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-pending-during-event.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPendingDuringEventWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-request.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRequestWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-held-connect.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHeldConnectWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-gated-will.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGatedWillWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-sweep-answered.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSweepAnsweredWitness"
     },
     {
       "config": "MPolicyReload-released-missing-retry-instant.cfg",
+      "kind": "released",
       "expect": "violation",
-      "invariant": "WaitBoundCoversRetry"
+      "invariant": "WaitBoundCoversRetry",
+      "fixed_by": "d80757ada",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+          "test": "a_deferred_page_is_sent_again_in_a_quiet_run"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+          "test": "the_wait_ends_when_a_deferred_page_is_due"
+        }
+      ]
     },
     {
       "config": "MPolicyReload-released-missing-retry-instant-liveness.cfg",
+      "kind": "released",
       "expect": "liveness",
-      "property": "QuietProgress"
+      "property": "QuietProgress",
+      "fixed_by": "d80757ada",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+          "test": "a_deferred_page_is_sent_again_in_a_quiet_run"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+          "test": "the_wait_ends_when_a_deferred_page_is_due"
+        }
+      ],
+      "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
     },
     {
       "config": "MPolicyReload-released-second-request-not-runnable.cfg",
+      "kind": "released",
       "expect": "liveness",
-      "property": "QuietProgress"
+      "property": "QuietProgress",
+      "fixed_by": "d80757ada",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+          "test": "a_second_sighup_taken_at_the_end_of_the_first_event_completes"
+        }
+      ],
+      "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
     },
     {
       "config": "MPolicyReload-released-late-commit-not-runnable.cfg",
+      "kind": "released",
       "expect": "liveness",
-      "property": "QuietProgress"
+      "property": "QuietProgress",
+      "fixed_by": "d80757ada",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+          "test": "a_reload_ends_after_revoking_the_session_of_a_removed_user"
+        }
+      ],
+      "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
     },
     {
       "config": "MPolicyReload-released-shared-expiry-slot.cfg",
+      "kind": "released",
       "expect": "violation",
-      "invariant": "NoSweepAnswerDiscarded"
+      "invariant": "NoSweepAnswerDiscarded",
+      "fixed_by": "d80757ada",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+          "test": "a_purge_page_read_before_a_sweeps_answer_loses_neither"
+        }
+      ],
+      "allow_deadlock": "the shipped defect also stalls the event (its batch never reaches the core) before the sweep's answer is discarded on some schedules"
     },
     {
       "config": "MPolicyReload-released-fence-absent.cfg",
+      "kind": "released",
       "expect": "violation",
-      "invariant": "NoForbiddenClaim"
+      "invariant": "NoForbiddenClaim",
+      "fixed_by": "023449919",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/purge_claim_fence.rs",
+          "test": "purge_claims_nothing_new_between_pages_in_log_storage"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_claims_nothing_new_for_a_narrowed_subscriber_during_the_purge"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/ownership.rs",
+          "test": "ownership_conformance_on_the_log_store"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/ownership.rs",
+          "test": "ownership_conformance_on_the_volatile_store"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/ownership.rs",
+          "test": "ownership_conformance_on_sqlite"
+        }
+      ]
     },
     {
       "config": "MPolicyReload-released-fence-on-page-answer.cfg",
+      "kind": "released",
       "expect": "violation",
-      "invariant": "NoForbiddenClaim"
+      "invariant": "NoForbiddenClaim",
+      "fixed_by": "023449919",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/purge_claim_fence.rs",
+          "test": "purge_claims_nothing_new_while_its_first_page_is_deferred"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/purge_claim_fence.rs",
+          "test": "purge_claims_nothing_new_while_its_first_page_is_deferred_in_log_storage"
+        }
+      ]
     },
     {
       "config": "MPolicyReload-released-ignore-opening.cfg",
+      "kind": "released",
       "expect": "violation",
-      "invariant": "NoRemovedSessionAfterEventEnd"
+      "invariant": "NoRemovedSessionAfterEventEnd",
+      "fixed_by": "c7ad704ae",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_waits_for_an_open_in_flight_of_a_removed_user"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_ends_once_a_resolved_open_of_a_removed_user_is_revoked"
+        }
+      ]
     },
     {
       "config": "MPolicyReload-released-no-waiting-open-hold.cfg",
+      "kind": "released",
       "expect": "violation",
-      "invariant": "NoTouchedConnectAdmittedDuringReload"
+      "invariant": "NoTouchedConnectAdmittedDuringReload",
+      "fixed_by": "ceb1bacc3",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge"
+        }
+      ]
     },
     {
-      "config": "MPolicyReload-released-release-held-before-next.cfg",
-      "expect": "violation",
-      "invariant": "NoTouchedConnectAdmittedDuringReload"
+      "config": "MPolicyReload-comparison-release-held-before-next.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "NoTouchedConnectAdmittedDuringReload"
+      ],
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_second_sighup_refuses_a_held_connect_its_file_removes"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_second_sighup_holds_a_held_connect_its_file_narrows"
+        }
+      ]
     },
     {
       "config": "MPolicyReload-released-no-connect-hold.cfg",
+      "kind": "released",
       "expect": "violation",
-      "invariant": "NoTouchedConnectAdmittedDuringReload"
+      "invariant": "NoTouchedConnectAdmittedDuringReload",
+      "fixed_by": "3df097fc8",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_a_user_connecting_between_swap_and_purge_is_held"
+        }
+      ]
     },
     {
       "config": "MPolicyReload-released-flush-waits-for-frames.cfg",
+      "kind": "released",
       "expect": "liveness",
-      "property": "QuietProgress"
+      "property": "QuietProgress",
+      "fixed_by": "1c386f985",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_completes_while_a_client_does_not_read"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_completes_while_a_client_that_does_not_read_keeps_writing"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_flushes_drafted_persist_behind_refused_frame"
+        }
+      ],
+      "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
     },
     {
       "config": "MPolicyReload-mut-no-business-drain.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "OldPolicyAdmitsBeforePurge"
+      "invariant": "OldPolicyAdmitsBeforePurge",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_selection_before_swap_commits_before_purge"
+        }
+      ]
+    },
+    {
+      "config": "MPolicyReload-mut-drop-pending.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "QuietProgress",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
+          "test": "a_second_sighup_taken_at_the_end_of_the_first_event_completes"
+        }
+      ],
+      "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
+    },
+    {
+      "config": "MPolicyReload-mut-no-will-gate.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoWillPublishedDuringEvent",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "a runtime test that makes a Will due during an event and observes it published only after reload_complete"
+      }
+    },
+    {
+      "config": "MPolicyReload-mut-will-stays-gated.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "QuietProgress",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "a runtime test that observes a Will made due during an event published once the event ends"
+      },
+      "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
+    },
+    {
+      "config": "MPolicyReload-mut-no-release-wake.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "QuietProgress",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "a runtime test in which the core refuses a batch of purged deliveries, nothing else moves, and the answer that frees the core's room alone ends the event"
+      },
+      "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
     }
   ]
 }
