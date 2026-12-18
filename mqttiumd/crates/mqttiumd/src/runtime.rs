@@ -909,13 +909,21 @@ impl Peer {
     /// deferral (a packet recorded meanwhile) waits one step. The instant
     /// is later than `now` and never moves earlier: the coordinator's wait
     /// ends there, not at once.
+    ///
+    /// The first deferral's instant is read from the clock when it is
+    /// recorded, not taken from `now`: the pass read `now` before the
+    /// process may have stopped, and a grace counted from it could be spent
+    /// before the broker runs again to read. Whether the deferral is within
+    /// the grace is judged at `now`, the instant the pass read what it saw.
     fn keep_alive_grace(&mut self, basis: Instant, now: Instant, started: Instant) -> bool {
         let (basis, now) = (ns_since(started, basis), ns_since(started, now));
+        let mut from = now;
         if self.keep_alive_deferred.basis != basis {
+            from = now.max(ns_since(started, crate::mono::now()));
             self.keep_alive_deferred = ReadDeferral {
                 basis,
-                first: now,
-                recheck: now,
+                first: from,
+                recheck: from,
             };
         }
         let grace_end = self
@@ -923,7 +931,7 @@ impl Peer {
             .first
             .saturating_add(span_ns(net::PARTIAL_PACKET_TIMEOUT))
             .saturating_add(1);
-        let step = now.saturating_add(span_ns(READ_DEFER_STEP));
+        let step = from.saturating_add(span_ns(READ_DEFER_STEP));
         let within = now < grace_end;
         let recheck = if within { step.min(grace_end) } else { step };
         self.keep_alive_deferred.recheck = self.keep_alive_deferred.recheck.max(recheck);

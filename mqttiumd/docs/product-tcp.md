@@ -491,7 +491,9 @@ from the socket and not yet recorded the packet they frame. A TLS input turn
 frames what its last read decrypted before it ends, so a packet whose last
 record that read took is recorded heard in that turn. Past the Keep Alive
 deadline that wait lasts at most the partial-packet timeout from its first
-deferral: a peer whose bytes frame no packet (TLS records with no application
+deferral, counted from the instant the broker records that deferral, not
+from the clock reading of the pass that made it (a process stopped in the
+middle of a pass does not spend the grace of a packet sent in time): a peer whose bytes frame no packet (TLS records with no application
 data) is then closed for Keep Alive. During the wait the broker judges the
 deadline again every 20 ms and at the end of the wait, not at every pass: a
 deferred deadline costs at most about 250 judgments of its connection, and a
