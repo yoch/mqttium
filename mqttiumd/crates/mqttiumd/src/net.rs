@@ -4740,7 +4740,13 @@ fn epoch() -> Instant {
 #[inline]
 fn record_heard(core: &ConnCore) {
     let since = u64::try_from(epoch().elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
-    core.heard.store(since + 1, Ordering::Relaxed);
+    store_heard(&core.heard, since);
+}
+
+/// Records in `heard` a packet heard `since` nanoseconds after `epoch`.
+#[inline]
+fn store_heard(heard: &AtomicU64, since: u64) {
+    heard.store(since + 1, Ordering::Relaxed);
 }
 
 /// The peeks of a socket `peeked_or_heard_since` makes while each is
@@ -6789,6 +6795,19 @@ mod tests {
         let (server, peer) = socket_pair();
         let (_, connection) = open(server, Wake::new(), None, false).unwrap();
         (connection, peer)
+    }
+
+    /// The mark changes at every record (`Connection::heard_mark`), two
+    /// records read on a frozen clock, at the same instant, among them.
+    #[test]
+    fn two_records_at_one_instant_give_two_marks() {
+        let heard = AtomicU64::new(0);
+        store_heard(&heard, 41);
+        let first = heard.load(Ordering::Relaxed);
+        store_heard(&heard, 41);
+        let second = heard.load(Ordering::Relaxed);
+        assert_ne!(second, first, "two records left the mark unchanged");
+        assert_eq!(first, 42, "the first record stores its instant");
     }
 
     /// Every connection keeps the place of a shard route, whatever the
