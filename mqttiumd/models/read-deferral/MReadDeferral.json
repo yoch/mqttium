@@ -1,6 +1,8 @@
 {
   "module": "MReadDeferral.tla",
   "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "proposed",
   "summary": "One connection's deadline charged to the peer (Keep Alive, or the CONNECT deadline before the take) judged by the coordinator while its transport, plain TCP or TLS, reads on another thread: the input turn's reading flag around read, parse and record_heard; the TLS handshake turn carrying the flag to the first active turn; the read bound of a TLS turn; Runtime::peer_deadline_check with Connection::may_have_heard_since and Peer::read_grace; Peer::keep_alive_at and Peer::connect_at; Runtime::take_connect; the deadline index's take_due, re-arming and settle gate. The broker may stop at any point, inside a pass included. Safety: no close of a peer whose packet was sent in time before the judgment accounted it; the wait after a pass is armed later than the pass; a deferral with nothing recorded since its mark is decided within the grace; the wait ends at the connection's deadline and never after it. Progress: a packet sent in time is served and a peer that sends none is closed. Each defect as it shipped keeps its counterexample: judged between read and record, the TLS handshake turn clearing the flag, the TLS read bound ending a turn before the parser, the deferral armed in the past, the grace not bounded, the take without a touch, and the grace counted from the pass's clock.",
   "issues": [
     648
@@ -20,8 +22,16 @@
       "test": "a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive"
     },
     {
+      "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
+      "test": "a_pingreq_sent_during_a_broker_stall_is_answered"
+    },
+    {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_read_record.rs",
       "test": "a_connect_read_and_not_yet_recorded_defers_the_connect_deadline"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
+      "test": "a_connect_sent_during_a_broker_stall_is_answered"
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_tls_handshake.rs",
@@ -56,118 +66,376 @@
       "test": "the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
-      "test": "a_pingreq_sent_during_a_broker_stall_is_answered"
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+      "test": "a_stop_inside_a_pass_does_not_spend_the_read_grace"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
-      "test": "a_connect_sent_during_a_broker_stall_is_answered"
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+      "test": "a_stop_inside_a_pass_leaves_the_read_grace_bounded"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+      "test": "a_stop_inside_a_pass_does_not_spend_the_connect_read_grace"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+      "test": "a_connect_recorded_within_the_grace_is_answered_after_a_stop"
     }
   ],
-  "not_replayed": "released-grace-from-the-pass-clock and released-connect-grace-from-the-pass-clock (a stop inside a pass, between the pass reading its clock and the first deferral) have no replaying test yet: REPLAY-TEST-PENDING (runtime_tests/read_deferral_wait.rs). The wire tests stop the whole broker at a point they do not choose and replay the read and record race only by chance.",
+  "witnesses": {
+    "Progress": [
+      "MReadDeferral-reach-packet-sent.cfg",
+      "MReadDeferral-reach-silent-peer.cfg"
+    ]
+  },
+  "mutant_actions": {},
+  "lint_exceptions": [
+    {
+      "rule": "mutant-only-state",
+      "subject": "Mutation",
+      "reason": "DueWith is peer_deadlines::deadline_of; DeferInPast is the deadline function as shipped, which ignored the deferral's recheck, and every invariant that reads the deadline reads it through DueWith"
+    }
+  ],
   "configs": [
     {
       "config": "MReadDeferral-repaired-ka-plain.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
         "NoCloseOfPacketReadInTime",
         "NoSpinAfterPass",
         "DeferralWithinGrace",
-        "ArmedAtTheDeadline",
-        "DeadlineBound"
-      ]
+        "ArmedWithinGrid"
+      ],
+      "disabled_actions": {
+        "HsBegin": "the TLS handshake turn: TLS CONNECT configurations only",
+        "HsFinish": "the TLS handshake turn: TLS CONNECT configurations only",
+        "IntakeQueued": "a CONNECT taken for its password check: CONNECT configurations only"
+      }
     },
     {
-      "config": "MReadDeferral-repaired-ka-tls.cfg",
+      "config": "MReadDeferral-repaired-ka-two-packets.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
         "NoCloseOfPacketReadInTime",
         "NoSpinAfterPass",
         "DeferralWithinGrace",
-        "ArmedAtTheDeadline",
-        "DeadlineBound"
-      ]
+        "ArmedWithinGrid"
+      ],
+      "disabled_actions": {
+        "HsBegin": "the TLS handshake turn: TLS CONNECT configurations only",
+        "HsFinish": "the TLS handshake turn: TLS CONNECT configurations only",
+        "IntakeQueued": "a CONNECT taken for its password check: CONNECT configurations only"
+      }
     },
     {
       "config": "MReadDeferral-repaired-connect-plain.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
         "NoCloseOfPacketReadInTime",
         "NoSpinAfterPass",
         "DeferralWithinGrace",
-        "ArmedAtTheDeadline",
-        "DeadlineBound"
-      ]
+        "ArmedWithinGrid"
+      ],
+      "disabled_actions": {
+        "HsBegin": "the TLS handshake turn: TLS CONNECT configurations only",
+        "HsFinish": "the TLS handshake turn: TLS CONNECT configurations only"
+      }
     },
     {
       "config": "MReadDeferral-repaired-connect-tls.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
         "NoCloseOfPacketReadInTime",
         "NoSpinAfterPass",
         "DeferralWithinGrace",
-        "ArmedAtTheDeadline",
-        "DeadlineBound"
+        "ArmedWithinGrid"
       ]
     },
     {
-      "config": "MReadDeferral-repaired-liveness-ka-tls.cfg",
+      "config": "MReadDeferral-repaired-connect-held.cfg",
+      "kind": "repaired",
       "expect": "pass",
-      "property": "Progress"
+      "invariants": [
+        "TypeOK",
+        "NoCloseOfPacketReadInTime",
+        "NoSpinAfterPass",
+        "DeferralWithinGrace",
+        "ArmedWithinGrid"
+      ],
+      "disabled_actions": {
+        "HsBegin": "the TLS handshake turn: TLS CONNECT configurations only",
+        "HsFinish": "the TLS handshake turn: TLS CONNECT configurations only"
+      }
+    },
+    {
+      "config": "MReadDeferral-repaired-connect-grid.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoCloseOfPacketReadInTime",
+        "NoSpinAfterPass",
+        "DeferralWithinGrace",
+        "ArmedWithinGrid"
+      ],
+      "disabled_actions": {
+        "HsBegin": "the TLS handshake turn: TLS CONNECT configurations only",
+        "HsFinish": "the TLS handshake turn: TLS CONNECT configurations only"
+      }
+    },
+    {
+      "config": "MReadDeferral-repaired-liveness-ka-tls.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "Progress",
+      "invariants": [
+        "NoCloseOfPacketReadInTime"
+      ],
+      "disabled_actions": {
+        "HsBegin": "the TLS handshake turn: TLS CONNECT configurations only",
+        "HsFinish": "the TLS handshake turn: TLS CONNECT configurations only",
+        "IntakeQueued": "a CONNECT taken for its password check: CONNECT configurations only"
+      }
     },
     {
       "config": "MReadDeferral-repaired-liveness-connect-tls.cfg",
+      "kind": "repaired",
       "expect": "pass",
-      "property": "Progress"
+      "property": "Progress",
+      "invariants": [
+        "NoCloseOfPacketReadInTime"
+      ]
     },
     {
       "config": "MReadDeferral-released-judged-between-read-and-record.cfg",
+      "kind": "released",
+      "fixed_by": "4b0cc9fc7",
       "expect": "violation",
-      "invariant": "NoCloseOfPacketReadInTime"
+      "invariant": "NoCloseOfPacketReadInTime",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_read_record.rs",
+          "test": "a_packet_read_and_not_yet_recorded_heard_defers_the_keep_alive"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
+          "test": "a_pingreq_sent_during_a_broker_stall_is_answered"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-released-connect-judged-between-read-and-record.cfg",
+      "kind": "released",
+      "fixed_by": "46b1d5e6c",
       "expect": "violation",
-      "invariant": "NoCloseOfPacketReadInTime"
+      "invariant": "NoCloseOfPacketReadInTime",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_read_record.rs",
+          "test": "a_connect_read_and_not_yet_recorded_defers_the_connect_deadline"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs",
+          "test": "a_connect_sent_during_a_broker_stall_is_answered"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-released-tls-handshake-turn-without-flag.cfg",
+      "kind": "released",
+      "fixed_by": "4e43dee48",
       "expect": "violation",
-      "invariant": "NoCloseOfPacketReadInTime"
+      "invariant": "NoCloseOfPacketReadInTime",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_tls_handshake.rs",
+          "test": "a_connect_sent_with_the_last_handshake_flight_is_received_in_time"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-released-burst-bound-before-parser.cfg",
+      "kind": "released",
+      "fixed_by": "f97c4960a",
       "expect": "violation",
-      "invariant": "NoCloseOfPacketReadInTime"
+      "invariant": "NoCloseOfPacketReadInTime",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+          "test": "a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+          "test": "a_tls_input_turn_reads_at_most_one_burst"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-released-armed-in-the-past.cfg",
+      "kind": "released",
+      "fixed_by": "126c45b12",
       "expect": "violation",
-      "invariant": "NoSpinAfterPass"
+      "invariant": "NoSpinAfterPass",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "a_deferred_keep_alive_is_judged_again_at_a_bounded_rate"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-released-grace-not-bounded.cfg",
+      "kind": "released",
+      "fixed_by": "ddf270ae4",
       "expect": "violation",
-      "invariant": "DeferralWithinGrace"
+      "invariant": "DeferralWithinGrace",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+          "test": "records_without_application_bytes_defer_keep_alive_for_a_bounded_grace"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_read_record.rs",
+          "test": "a_connect_never_taken_defers_the_connect_deadline_for_a_bounded_grace"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-released-take-without-touch.cfg",
+      "kind": "released",
+      "fixed_by": "e6f80e8c4",
       "expect": "violation",
-      "invariant": "ArmedAtTheDeadline"
+      "invariant": "ArmedWithinGrid",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
+          "test": "the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-released-grace-from-the-pass-clock.cfg",
+      "kind": "released",
+      "fixed_by": "1ae650249",
       "expect": "violation",
-      "invariant": "NoCloseOfPacketReadInTime"
+      "invariant": "NoCloseOfPacketReadInTime",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "a_stop_inside_a_pass_does_not_spend_the_read_grace"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "a_stop_inside_a_pass_leaves_the_read_grace_bounded"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-released-connect-grace-from-the-pass-clock.cfg",
+      "kind": "released",
+      "fixed_by": "1ae650249",
       "expect": "violation",
-      "invariant": "NoCloseOfPacketReadInTime"
+      "invariant": "NoCloseOfPacketReadInTime",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "a_stop_inside_a_pass_does_not_spend_the_connect_read_grace"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "a_connect_recorded_within_the_grace_is_answered_after_a_stop"
+        }
+      ]
+    },
+    {
+      "config": "MReadDeferral-released-interrupted-peek-as-empty.cfg",
+      "kind": "released",
+      "fixed_by": null,
+      "expect": "violation",
+      "invariant": "NoCloseOfPacketReadInTime",
+      "applies_to": "proposed",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "the bounded retry of an interrupted peek in Connection::may_have_heard_since is not committed yet; fixed_by and the test that injects an interrupted peek follow it"
+      }
+    },
+    {
+      "config": "MReadDeferral-released-connect-interrupted-peek-as-empty.cfg",
+      "kind": "released",
+      "fixed_by": null,
+      "expect": "violation",
+      "invariant": "NoCloseOfPacketReadInTime",
+      "applies_to": "proposed",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "the bounded retry of an interrupted peek in Connection::may_have_heard_since is not committed yet; fixed_by and the test that injects an interrupted peek follow it"
+      }
+    },
+    {
+      "config": "MReadDeferral-reach-packet-sent.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPacketWitness"
+    },
+    {
+      "config": "MReadDeferral-reach-silent-peer.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSilentPeerWitness"
+    },
+    {
+      "config": "MReadDeferral-reach-second-packet-resets-basis.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoBasisResetWitness"
+    },
+    {
+      "config": "MReadDeferral-reach-gap-after-record.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGapJudgedWitness"
+    },
+    {
+      "config": "MReadDeferral-reach-lasting-noise.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoNoiseCloseWitness"
+    },
+    {
+      "config": "MReadDeferral-reach-served-after-deferral.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoServedAfterDeferralWitness"
+    },
+    {
+      "config": "MReadDeferral-reach-connect-served-after-deferral.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoServedAfterDeferralWitness"
+    },
+    {
+      "config": "MReadDeferral-reach-held-then-served.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHeldThenServedWitness"
+    },
+    {
+      "config": "MReadDeferral-reach-grace-close.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGraceCloseWitness"
     }
   ]
 }
