@@ -1205,5 +1205,17 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     changed
 }
 
+/// Tests: the event's batches of purged deliveries not yet with the core,
+/// and whether the core refused the first since the last productive pass.
+#[cfg(test)]
+impl Runtime<'_> {
+    pub(super) fn reload_expired_held(&self) -> Option<(usize, bool)> {
+        self.reload
+            .event
+            .as_deref()
+            .map(|event| (event.expired.len(), event.expired_refused))
+    }
+}
+
 #[cfg(test)]
 mod tests;

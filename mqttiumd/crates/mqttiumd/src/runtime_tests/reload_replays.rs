@@ -490,3 +490,123 @@ fn a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room() {
         assert_eq!(obligations(directory), 0);
     });
 }
+
+thread_local! {
+    /// The core refuses the deliveries a purge removed (`refuse_purged`).
+    static REFUSE_PURGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The refusal `force_result_slots` plants: the purged deliveries while
+/// `REFUSE_PURGED`.
+fn refuse_purged(input: &Input) -> bool {
+    matches!(input, Input::MessagesExpired { .. }) && REFUSE_PURGED.with(std::cell::Cell::get)
+}
+
+/// The QoS 1 copies the store holds for `session`.
+fn stored_for(directory: &Path, session: mqttiumd_contract::ids::SessionId) -> usize {
+    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+        .unwrap()
+        .obligations
+        .values()
+        .filter(|obligation| obligation.target == session)
+        .count()
+}
+
+/// The model's `CoreFills` and `CoreFrees`, the release by hand: an offline subscriber of `t` and of
+/// `nothing/x` holds three copies the reload's rules no longer let it
+/// read and two it may. The core refuses the batch of the three purged:
+/// it goes back to the event, which waits for a release rather than
+/// spins; after the release a later pass applies it, once. The session's
+/// queue count ends equal to the store's.
+#[test]
+fn a_refused_batch_of_purged_deliveries_is_applied_once_after_a_release() {
+    with_runtime(128, |runtime, directory| {
+        runtime.owner.set_queue_limit(1000);
+        let (subscriber, mut sub) = connected(runtime, b"narrowed");
+        let mut subscribe = vec![0, 1, 0, 0, 1, b't', 1, 0, 9];
+        subscribe.extend_from_slice(b"nothing/x");
+        subscribe.push(1);
+        runtime.packet(subscriber, 0x82, subscribe).unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut sub).0, 0x90);
+        runtime.close(subscriber, "test_offline").unwrap();
+        runtime.drain_inputs().unwrap();
+        let session = runtime
+            .owner
+            .session_owners()
+            .next()
+            .map(|(guard, _, _)| guard.session)
+            .unwrap();
+        let (source, mut publisher) = connected(runtime, b"publisher");
+        for id in 1..=5u16 {
+            let body = if id <= 3 {
+                publish_body(id)
+            } else {
+                let [high, low] = id.to_be_bytes();
+                let mut body = vec![0, 9];
+                body.extend_from_slice(b"nothing/x");
+                body.extend_from_slice(&[high, low, 0, b'v']);
+                body
+            };
+            runtime.packet(source, 0x32, body).unwrap();
+            until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+            assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        }
+        assert_eq!(runtime.owner.queued_count(session), Some(5));
+        let clock = Frozen::at(Instant::now());
+        REFUSE_PURGED.with(|refuse| refuse.set(true));
+        runtime.force_result_slots = Some(refuse_purged);
+        runtime.reload_begin_rules(narrowing_rules());
+        // Until the event holds its refused batch and the run waits.
+        let mut released = false;
+        let served = served_frozen(
+            runtime,
+            &clock,
+            false,
+            |r| r.reload.event.is_none(),
+            |r, until| {
+                let Some((held, true)) = r.reload_expired_held() else {
+                    return;
+                };
+                assert_eq!(held, 1, "the refused batch is not given back to the event");
+                if released || until.is_none() {
+                    return;
+                }
+                assert_eq!(
+                    (
+                        r.owner.queued_count(session),
+                        stored_for(directory, session)
+                    ),
+                    (Some(5), 2),
+                    "the refused batch was applied, or the store did not purge"
+                );
+                assert!(
+                    !r.reload_immediate_work(),
+                    "a refused batch is retried at once"
+                );
+                // The release: what made the core refuse is freed, and the
+                // coordinator is signalled.
+                REFUSE_PURGED.with(|refuse| refuse.set(false));
+                r.reload_forget_refusal();
+                r.wake.wake();
+                released = true;
+            },
+        );
+        runtime.force_result_slots = None;
+        REFUSE_PURGED.with(|refuse| refuse.set(false));
+        assert!(served.is_ok(), "the event did not end: {served:?}");
+        assert!(released, "the event never held a refused batch");
+        until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+        assert_eq!(stored_for(directory, session), 2);
+        assert_eq!(
+            runtime.owner.queued_count(session),
+            Some(2),
+            "the session's count is not the store's"
+        );
+        let completed = records(directory, "policy_reload_completed");
+        assert!(
+            completed[0].contains("\"purged_obligations\":3"),
+            "{completed:?}"
+        );
+    });
+}
