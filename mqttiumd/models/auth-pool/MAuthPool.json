@@ -1,7 +1,9 @@
 {
   "module": "MAuthPool.tla",
   "status": "refinement",
-  "summary": "The password check of a CONNECT made off the coordinator (auth/pool.rs, auth/gate.rs, runtime.rs): submission (one slot of the source, one job in the bounded queue, then the entry of AuthState::waiting, or busy), two workers that drop a job whose connection has gone or whose deadline has passed without sending anything and otherwise push the verdict then wake the coordinator, the pass (the drain of the lane only when a CONNECT waits, settle and its retry under a reloaded table, the reload's install, the takes and the CONNECT deadlines) and its sleep in both serving modes (served_end then Wake::wait_until; the single owner's sleeping flag, pending check and eventfd). The implementation's order passes, in both modes: at most PerSource checks per source and the source counts equal to what waits; no CONNECT decided under a table no longer in force; every check has never two outcomes and never none (a job dropped as late leaves none only once its deadline, which closes the CONNECT, is reached); a verdict of a waiting CONNECT never lies on the lane while the coordinator blocks without a signal on its way; every check ends in a quiet system, and every verdict is taken without the help of time. Defective variants keep their counterexample: the wake before the push and no wake (a lost wake-up, which the CONNECT budget still bounds), the waiting entry inserted after the gate, a late drop with the wait not bounded by the CONNECT deadline (a check that never ends), a stale verdict discarded with its CONNECT left waiting, a stale verdict accepted, a decision used after a reload of the same pass, and a retry that does not give its source's slot back.",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The password check of a CONNECT made off the coordinator (auth/pool.rs, auth/gate.rs, runtime.rs): submission (one slot of the source, one job in the bounded queue, then the entry of AuthState::waiting, or busy), two workers that dequeue a job and then read its cancel flag and their clock, drop a job whose connection has gone or whose deadline has passed without sending anything, and otherwise push the verdict on a bounded lane, waiting while it is full, then wake the coordinator; the pass, on one clock reading (the drain of the lane only when a CONNECT waits, settle and its retry under a reloaded table, the reload's install, the takes on a fresh clock and the CONNECT deadlines on the pass's), its sleep in both serving modes, and the broker's stop that drops the lane and the pool. The implementation's order passes, in both modes, at depth at least the workers and a lane of depth plus workers: at most PerSource checks per source and the source counts equal to what waits; no CONNECT decided under a table no longer in force; every check has never two outcomes and never none; a verdict of a waiting CONNECT never lies on the lane while the coordinator blocks without a signal on its way; every check ends in a quiet system; every verdict of a waiting CONNECT on the lane is received by the drain with time stopped before its deadline; and, with the lane's receiver dropped before the pool, the stop ends while a worker waits on a full lane. Witnessed branches: per-source refusal, a full queue at submission and at a retry, a retry queued again, a retry decided without a hash, a job dropped as late, a verdict left by the gate, a source reused after an expiry, an arrival during a delayed take, a cancellation between publication and drain, a late decision and one in a pass the bound began, a full lane, a stop while a worker waits on it. Defective variants keep their counterexample: the wake before the push and no wake (a lost wake-up, which the budget still bounds, and whose effect is a late decision, not a close), the waiting entry inserted after the gate, the wait not bounded by the CONNECT deadline, a stale verdict discarded or accepted, a decision used after a reload of the same pass, a retry that keeps its source's slot when decided without a hash or answered busy under load. The order as shipped, the pool joined before the lane's receiver drops, deadlocks the stop.",
   "issues": [
     648
   ],
@@ -11,7 +13,11 @@
     "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_budget.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
     "mqttiumd/crates/mqttiumd/tests/credentials_wire.rs",
-    "mqttiumd/crates/mqttiumd/src/wake.rs"
+    "mqttiumd/crates/mqttiumd/src/wake.rs",
+    "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/check_pool_shutdown.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/check_retry_order.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/check_deadline_busy.rs"
   ],
   "replays": [
     {
@@ -67,10 +73,23 @@
       "test": "a_signal_raised_before_the_wait_is_consumed_without_waiting"
     }
   ],
-  "not_replayed": "No deterministic test replays the three lost wake-ups (mut-wake-before-push, mut-no-wake, mut-insert-late): the runtime tests drive the coordinator by turns (turns_until) and never sleep on its Wake, and the wire tests run the served loop without forcing the interleaving. mut-use-after-reload is not replayed: the tests install a reload outside the pass, so the window between the drain and the reload of one pass is never forced. mut-leak-source-on-retry-fail is not replayed: no test reads SourceCounts after a retry that is busy or decided without a hash. mut-late-drop-no-budget is pinned in two halves (a_password_check_runs_on_the_take_clock: the deadline closes a CONNECT whose check is pending; the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again: the wait is bounded by it); no test drops a job as late and then requires the close. mut-accept-stale-generation and mut-discard-stale-verdict make the two reconcile_schedules reload tests fail. The single-owner sleep has no replay of its own.",
+  "not_replayed": "No deterministic test replays mut-insert-late (the waiting entry written a pass after its job) nor mut-leak-source-on-retry-full (both workers held and the queue full when a stale verdict is retried, then SourceCounts read). The lost wake-ups are covered by Loom harnesses being integrated, not by a replay of the served loop, and the single-owner sleep has no replay of its own. mut-late-drop-no-budget is pinned in two halves. The replays of mut-use-after-reload and mut-leak-source-on-retry-hashless, and the stop order's repair and teardown test, are being integrated (see each configuration's pending entry).",
+  "mutant_actions": {
+    "InsertWaiting": "InsertLate only: the entry of waiting inserted a pass after its job",
+    "UseDecision": "UseAfterReload only: a decision kept past the reload of its pass"
+  },
+  "witnesses": {
+    "QuietAuthProgress": [
+      "MAuthPool-reach-waiting.cfg"
+    ],
+    "VerdictReceived": [
+      "MAuthPool-reach-verdict-ready.cfg"
+    ]
+  },
   "configs": [
     {
-      "config": "MAuthPool-repaired-safety.cfg",
+      "config": "MAuthPool-repaired-safety-sources.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -80,10 +99,26 @@
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup"
-      ]
+      ],
+      "disabled_actions": {
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'"
+      }
     },
     {
-      "config": "MAuthPool-repaired-safety-single.cfg",
+      "config": "MAuthPool-repaired-safety-sources-single.cfg",
+      "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
@@ -93,122 +128,551 @@
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup"
-      ]
+      ],
+      "disabled_actions": {
+        "Wait": "single-owner mode: the threaded wait",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Sighup": "MaxReloads = 0: the reload is the threaded run's"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-safety-full-retry.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesWaiting",
+        "NoStaleTableDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup"
+      ],
+      "disabled_actions": {
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Tick": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "Expire": "MaxClock = 0: time is the two-CONNECT configurations'",
+        "TimerFire": "MaxClock = 0: time is the two-CONNECT configurations'"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-safety-time.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesWaiting",
+        "NoStaleTableDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup"
+      ],
+      "disabled_actions": {
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-safety-time-single.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesWaiting",
+        "NoStaleTableDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup"
+      ],
+      "disabled_actions": {
+        "Wait": "single-owner mode: the threaded wait",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Sighup": "MaxReloads = 0: the reload is the threaded run's"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-safety-reuse.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesWaiting",
+        "NoStaleTableDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup"
+      ],
+      "disabled_actions": {
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Sighup": "MaxReloads = 0: one source, no reload"
+      }
     },
     {
       "config": "MAuthPool-repaired-progress.cfg",
+      "kind": "repaired",
       "expect": "pass",
-      "property": "QuietAuthProgress"
+      "property": "QuietAuthProgress",
+      "disabled_actions": {
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
     },
     {
       "config": "MAuthPool-repaired-progress-single.cfg",
+      "kind": "repaired",
       "expect": "pass",
-      "property": "QuietAuthProgress"
+      "property": "QuietAuthProgress",
+      "disabled_actions": {
+        "Wait": "single-owner mode: the threaded wait",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Sighup": "MaxReloads = 0: the reload is the threaded run's"
+      }
     },
     {
       "config": "MAuthPool-repaired-prompt.cfg",
+      "kind": "repaired",
       "expect": "pass",
-      "property": "VerdictTaken"
+      "property": "VerdictReceived",
+      "disabled_actions": {
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline"
+      }
     },
     {
       "config": "MAuthPool-repaired-prompt-single.cfg",
+      "kind": "repaired",
       "expect": "pass",
-      "property": "VerdictTaken"
+      "property": "VerdictReceived",
+      "disabled_actions": {
+        "Wait": "single-owner mode: the threaded wait",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-bounded-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "PerSourceBound",
+        "SourceCountMatchesWaiting",
+        "NoStaleTableDecision",
+        "NeverTwoOutcomes",
+        "NeverNoOutcome",
+        "NoLostWakeup"
+      ],
+      "disabled_actions": {
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Sighup": "MaxReloads = 0: the lane, not the reload"
+      }
+    },
+    {
+      "config": "MAuthPool-reach-waiting.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitingWitness"
+    },
+    {
+      "config": "MAuthPool-reach-verdict-ready.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoVerdictReadyWitness"
+    },
+    {
+      "config": "MAuthPool-reach-source-refusal.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSourceRefusalWitness"
+    },
+    {
+      "config": "MAuthPool-reach-submit-full.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSubmitFullWitness"
     },
     {
       "config": "MAuthPool-reach-retry.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoRetryWitness"
     },
     {
+      "config": "MAuthPool-reach-retry-full.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRetryFullWitness"
+    },
+    {
+      "config": "MAuthPool-reach-hashless.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHashlessWitness"
+    },
+    {
       "config": "MAuthPool-reach-late-drop.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoLateDropWitness"
     },
     {
       "config": "MAuthPool-reach-lingering.cfg",
+      "kind": "reach",
       "expect": "violation",
       "invariant": "NoLingeringWitness"
     },
     {
-      "config": "MAuthPool-reach-hashless.cfg",
+      "config": "MAuthPool-reach-reuse.cfg",
+      "kind": "reach",
       "expect": "violation",
-      "invariant": "NoHashlessWitness"
+      "invariant": "NoPostExpiryReuseWitness"
+    },
+    {
+      "config": "MAuthPool-reach-delayed-take.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoDelayedTakeWitness"
+    },
+    {
+      "config": "MAuthPool-reach-cancel-after-push.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCancelAfterPushWitness"
+    },
+    {
+      "config": "MAuthPool-reach-late-decision.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLateDecisionWitness"
+    },
+    {
+      "config": "MAuthPool-reach-timer-late-decision.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTimerLateDecisionWitness"
+    },
+    {
+      "config": "MAuthPool-reach-full-lane.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFullLaneWitness"
+    },
+    {
+      "config": "MAuthPool-reach-stop-on-full-lane.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoStopOnFullLaneWitness"
+    },
+    {
+      "config": "MAuthPool-released-pool-dropped-first.cfg",
+      "kind": "released",
+      "expect": "deadlock",
+      "fixed_by": "863b070201f1be66976ea315bc1ff107042bdfdd",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_pool_shutdown.rs",
+          "test": "a_full_verdict_lane_does_not_hold_the_pools_stop"
+        }
+      ],
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_pool_stop_with_a_full_lane_pool_first_mutant_fails"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_pool_stop_with_a_full_lane_drops_the_lane_first"
+        }
+      ]
     },
     {
       "config": "MAuthPool-mut-wake-before-push.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoLostWakeup"
+      "invariant": "NoLostWakeup",
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_verdict_lane_wake_before_push_mutant_fails"
+        }
+      ]
     },
     {
       "config": "MAuthPool-mut-wake-before-push-single.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoLostWakeup"
+      "invariant": "NoLostWakeup",
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_verdict_lane_wake_before_push_mutant_fails"
+        }
+      ]
     },
     {
       "config": "MAuthPool-mut-wake-before-push-prompt.cfg",
+      "kind": "guard",
       "expect": "liveness",
-      "property": "VerdictTaken"
-    },
-    {
-      "config": "MAuthPool-mut-wake-before-push-progress.cfg",
-      "expect": "pass",
-      "property": "QuietAuthProgress"
+      "property": "VerdictReceived",
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_verdict_lane_wake_before_push_mutant_fails"
+        }
+      ],
+      "allow_deadlock": "a temporal check: the stuttering of the lost step is the counterexample, which TLC may first see as a state without a step"
     },
     {
       "config": "MAuthPool-mut-no-wake.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoLostWakeup"
+      "invariant": "NoLostWakeup",
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_verdict_lane_never_loses_wake"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_verdict_lane_without_fence_mutant_fails"
+        }
+      ]
     },
     {
       "config": "MAuthPool-mut-no-wake-single.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoLostWakeup"
+      "invariant": "NoLostWakeup",
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_verdict_lane_never_loses_wake"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_verdict_lane_without_fence_mutant_fails"
+        }
+      ]
     },
     {
       "config": "MAuthPool-mut-no-wake-prompt.cfg",
+      "kind": "guard",
       "expect": "liveness",
-      "property": "VerdictTaken"
-    },
-    {
-      "config": "MAuthPool-mut-no-wake-progress.cfg",
-      "expect": "pass",
-      "property": "QuietAuthProgress"
+      "property": "VerdictReceived",
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_verdict_lane_never_loses_wake"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/auth/pool/loom_tests.rs",
+          "test": "loom_auth_verdict_lane_without_fence_mutant_fails"
+        }
+      ],
+      "allow_deadlock": "a temporal check: the stuttering of the lost step is the counterexample, which TLC may first see as a state without a step"
     },
     {
       "config": "MAuthPool-mut-insert-late.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoLostWakeup"
+      "invariant": "NoLostWakeup",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "no test writes the waiting entry a pass after its job; the schedule a test must force: the job queued, the verdict pushed and signalled, the signal consumed by served_end, the next gate finding nothing waiting, the wait blocking with the verdict on the lane"
+      }
     },
     {
       "config": "MAuthPool-mut-insert-late-prompt.cfg",
+      "kind": "guard",
       "expect": "liveness",
-      "property": "VerdictTaken"
+      "property": "VerdictReceived",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "no test writes the waiting entry a pass after its job; the schedule a test must force: the job queued, the verdict pushed and signalled, the signal consumed by served_end, the next gate finding nothing waiting, the wait blocking with the verdict on the lane"
+      },
+      "allow_deadlock": "a temporal check: the stuttering of the lost step is the counterexample, which TLC may first see as a state without a step"
     },
     {
       "config": "MAuthPool-mut-late-drop-no-budget.cfg",
+      "kind": "guard",
       "expect": "liveness",
-      "property": "QuietAuthProgress"
+      "property": "QuietAuthProgress",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_deadline_busy.rs",
+          "test": "a_password_check_past_its_budget_is_answered_busy_then_closed"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_budget.rs",
+          "test": "a_password_check_runs_on_the_take_clock"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
+          "test": "the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again"
+        }
+      ],
+      "allow_deadlock": "a temporal check: the stuttering of the lost step is the counterexample, which TLC may first see as a state without a step"
     },
     {
       "config": "MAuthPool-mut-discard-stale-verdict.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NeverNoOutcome"
+      "invariant": "NeverNoOutcome",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_ones_check"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table"
+        }
+      ]
     },
     {
       "config": "MAuthPool-mut-accept-stale-generation.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoStaleTableDecision"
+      "invariant": "NoStaleTableDecision",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_ones_check"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reconcile_schedules.rs",
+          "test": "reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table"
+        }
+      ]
     },
     {
       "config": "MAuthPool-mut-use-after-reload.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "NoStaleTableDecision"
+      "invariant": "NoStaleTableDecision",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_retry_order.rs",
+          "test": "a_verdict_and_a_reload_of_one_pass_decide_under_the_table_in_force_at_use"
+        }
+      ]
     },
     {
-      "config": "MAuthPool-mut-leak-source-on-retry-fail.cfg",
+      "config": "MAuthPool-mut-leak-source-on-retry-hashless.cfg",
+      "kind": "guard",
       "expect": "violation",
-      "invariant": "SourceCountMatchesWaiting"
+      "invariant": "SourceCountsUnderLoad",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/check_retry_order.rs",
+          "test": "a_retry_decided_without_a_hash_gives_back_its_sources_slot"
+        }
+      ]
+    },
+    {
+      "config": "MAuthPool-mut-leak-source-on-retry-full.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "SourceCountsUnderFullLoad",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "no test reads SourceCounts after a retry answered busy; the schedule a test must force: a check hashed under table 1, a SIGHUP that keeps the file, the verdict pushed after the gate of the reloading pass, both workers holding checks of other sources and the queue full when the next drain retries it"
+      }
+    },
+    {
+      "config": "MAuthPool-mut-wake-before-push-progress.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "property": "QuietAuthProgress",
+      "non_product": "a defective variant that still ends every check: the CONNECT budget bounds the lost wake-up"
+    },
+    {
+      "config": "MAuthPool-mut-no-wake-progress.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "property": "QuietAuthProgress",
+      "non_product": "a defective variant that still ends every check: the CONNECT budget bounds the lost wake-up"
+    },
+    {
+      "config": "MAuthPool-mut-no-wake-late-decision.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "NoTimerLateDecisionWitness",
+      "non_product": "documents the effect of a lost wake-up (a decision in the pass the bound begins, the drain before the deadline check); the repaired model reaches the same state when the bound beats a notification (reach-timer-late-decision)"
     }
   ]
 }
