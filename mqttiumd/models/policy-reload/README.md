@@ -36,7 +36,12 @@ the repaired configurations are the code on this head.
   latter stating `Runtime::reload_immediate_work` as on this head)
 - Is the sweep's answer ever discarded, and is every page answer the
   coordinator reads the one of its event's page out?
-  (`NoSweepAnswerDiscarded`, `RespMatchesActiveEvent`)
+  (`NoSweepAnswerDiscarded`, `RespMatchesActiveEvent`). The code checks
+  the answer's generation and `page_out` only, and takes the cursor the
+  answer gives; the invariant also states that the answer is to the
+  cursor of the page out, which holds because one page at most is out:
+  the model never feeds the coordinator an answer of an earlier page, and
+  makes no claim about what the code would do with one.
 - In a quiet system (nothing comes from outside after some point): does
   every event complete; does every SIGHUP taken end in a completed event
   or a failed read; does a SIGHUP pending at an event's end begin a newer
@@ -48,8 +53,9 @@ the repaired configurations are the code on this head.
 
 One coordinator, one writer and its store, the signal thread, one
 narrowed live subscriber with one copy queued on each page of the purge,
-one removed principal whose session is bound to a live connection or
-whose open is in flight at the start, one touched client that may connect
+one removed principal whose session, at the start, is bound to a live
+connection, offline (detached before SIGHUP: the step must queue its
+revocation with no answer of the store to start from), or being opened, one touched client that may connect
 at any time, one admission that may be drafted under the old policy, one
 frame a client does not read, one Will that may become due, one sweep
 request. At most two SIGHUPs (`MaxGen`), one deferred page (`MaxDefers`;
@@ -101,7 +107,12 @@ Every other thread acts between any two steps of the model, inside a pass
 as well as between passes: the signal thread, the writer (which executes
 a page, `WriterExec`, and sends its answer later, `WriterDeliverResp`),
 the store's answers, other traffic, a connection, a shard's claim and the
-clock. A pass reads one clock (`turn_from(now)`), as the model does.
+clock. A pass reads one clock at its start (`turn_from(now)`, `passNow`),
+and the step judges a deferred page's instant by it, while the answer's
+retry instant is taken from a fresh reading (`Runtime::clock_now` in
+`Runtime::reconcile_page_done`): an instant that passes during a pass is
+acted on by another pass, which the wait's bound starts
+(`reach-due-crossed-in-pass`).
 
 What makes a refused batch tried again is the code's: a pass that made
 progress (an answer read by `writer_results`, a request or a dispatch the
@@ -113,10 +124,10 @@ makes that pass happen (`mut-no-release-wake`).
 Abstractions, each stated where the code is richer:
 
 - the store's answer to the removed principal's open, close or
-  revocation, and to other expiries, is read and applied in the same
-  drain (the code reads it in `writer_results` and applies it in the
-  drain; an answer that comes later is read by the next pass, which its
-  signal starts);
+  revocation, and to other expiries, is read by `writer_results`
+  (`CoordHead`) and applied by the drain; one that comes after the
+  pass's `writer_results` waits for the next pass, which its signal
+  starts (`reach-late-room-answer`);
 - an open of the removed principal answered during the event gives an
   unbound session (its connection was closed by `reload_begin`); answered
   before it, a bound one. A refused open (no session) is the easier case;
@@ -149,7 +160,7 @@ Abstractions, each stated where the code is richer:
 | `repaired-liveness-connects` | repaired | `none`: two SIGHUPs, touched CONNECT, Will, read failures | `QuietProgress` holds under `FairSpec` |
 | `repaired-liveness-sweep` | repaired | `none`: the sweep, a refused batch, two pages | `QuietProgress` holds under `FairSpec` |
 | `repaired-liveness-lane` | repaired | `none`: deferral, full lane, unread frame, two pages | `QuietProgress` holds under `FairSpec` |
-| `reach-*` (10) | reach | `none` | each `No…Witness` violated: the state is reachable |
+| `reach-*` (13) | reach | `none` | each `No…Witness` violated: the state is reachable |
 | `released-missing-retry-instant` | released | `MissingRetryInstant` (d80757ada) | `WaitBoundCoversRetry` violated |
 | `released-missing-retry-instant-liveness` | released | `MissingRetryInstant` (d80757ada) | `QuietProgress` violated |
 | `released-second-request-not-runnable` | released | `SecondRequestNotRunnable` (d80757ada) | `QuietProgress` violated |
@@ -172,8 +183,13 @@ The witnesses: `reach-claim-in-window` (a claim between SIGHUP and the
 visibility point, under the old policy, which the design lets finish),
 `reach-refused-frame-complete` (an event completes while a frame its
 client does not read is still in the outbox), `reach-sweep-done-after-refusal`
-(the sweep's input is taken after the core refused a batch and an event
-completed), and one for each antecedent of `QuietProgress`
+(the core refuses a purge batch while the sweep's answer is not yet
+taken; the sweep's input is taken afterwards and the event completes),
+`reach-initial-offline-revoked` (a session offline before SIGHUP is
+revoked and the event completes), `reach-due-crossed-in-pass` (a
+deferred page's instant passes during a pass that the step judged by its
+earlier instant), `reach-late-room-answer` (the lifecycle's room freed by
+an answer the drain cannot use yet), and one for each antecedent of `QuietProgress`
 (`reach-last-event`, `reach-all-accepted`, `reach-pending-during-event`,
 `reach-request`, `reach-held-connect`, `reach-gated-will`,
 `reach-sweep-answered`). The antecedent of the third clause is stated for
@@ -196,10 +212,10 @@ released configuration of that commit is `released-no-waiting-open-hold`,
 and the order of the release is compared, not released.
 
 Every configuration gives its declared outcome. The largest are
-`repaired-safety-purge` (447,582 distinct states, about 5 minutes with one
-worker and coverage on a loaded machine), `repaired-safety-sessions`
-(171,971 states, under 3 minutes) and `repaired-safety-connects` (63,086
-states); the liveness configurations have 2,840 to 9,401 states and take
+`repaired-safety-purge` (430,856 distinct states, about 3 minutes with one
+worker and coverage), `repaired-safety-sessions` (407,830 states, under 6
+minutes on a loaded machine) and `repaired-safety-connects` (63,086
+states); the liveness configurations have 2,556 to 24,060 states and take
 under 2 minutes; each released, guard and reach configuration ends in
 under 30 seconds. With `-coverage 1`, every action of `Next` fires in the
 repaired configurations taken together, and each repaired configuration
