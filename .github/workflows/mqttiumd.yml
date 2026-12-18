@@ -169,9 +169,10 @@ jobs:
           path: ${{ runner.temp }}/campaigns
           if-no-files-found: warn
 
-  models:
-    name: models
+  model-files:
+    name: model files and kept traces
     runs-on: ubuntu-24.04
+    # Provisional: to be sized from one timed pass on a quiet machine.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -197,46 +198,82 @@ jobs:
         run: python -B models/check_models.py
       - name: The trace checker refuses what it claims to check
         run: python -B models/test_check_trace.py
-      - name: The kept traces are judged as recorded
-        run: |
-          python -B models/check_trace.py models/shard-stop/trace/r2.ndjson \
-            models/session-open-batch/trace/r1.ndjson \
-            models/session-open-batch/trace/r1-control.ndjson
-          python -B models/check_trace.py --expect model-refused \
-            models/shard-stop/trace/r2-skip-redrain.ndjson \
-            models/shard-stop/trace/r2-stopped-fails.ndjson \
-            models/session-open-batch/trace/r1-undecided-as-refused.ndjson
-      - name: The kept real-thread traces are judged
-        run: |
-          python -B models/check_trace.py models/reactor-wake/trace/wake.ndjson
-          python -B models/check_trace.py --expect model-refused \
-            models/reactor-wake/trace/wake-check-outside-lock.ndjson
-          python -B models/check_trace.py models/transport-credit/trace/credit.ndjson
-          python -B models/check_trace.py --expect model-refused \
-            models/transport-credit/trace/credit-finished-first.ndjson
-          python -B models/check_trace.py models/inline-lease/trace/lease.ndjson
-          python -B models/check_trace.py --expect model-refused \
-            models/inline-lease/trace/lease-skip-cap-check.ndjson
-          python -B models/check_trace.py models/shard-detach/trace/detach.ndjson
-          python -B models/check_trace.py --expect model-refused \
-            models/shard-detach/trace/detach-ignore-finish-inflight.ndjson
-          python -B models/check_trace.py --expect model-refused \
-            models/shard-detach/trace/detach-before-finished.ndjson
-          python -B models/check_trace.py --expect model-refused \
-            models/shard-detach/trace/detach-removed-before-detached.ndjson
-          python -B models/check_trace.py models/takeover/trace/takeover.ndjson
-          python -B models/check_trace.py models/takeover/trace/takeover-write-in-progress.ndjson
-          python -B models/check_trace.py --expect model-refused \
-            models/takeover/trace/takeover-record-before-shutdown.ndjson
+      # The list of kept traces and their verdicts is the trace families'
+      # own (check_trace.py --kept --list prints it); a trace file no
+      # family keeps fails.
+      - name: The kept traces get their verdicts
+        run: python -B models/check_trace.py --kept
+
+  model-directories:
+    name: model directories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      directories: ${{ steps.list.outputs.directories }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - id: list
+        run: echo "directories=$(python3 -B models/check_models.py --directories)" >> "$GITHUB_OUTPUT"
+
+  # One job per model directory, listed from the tree. A configuration
+  # stays within run_tlc.py's budget (--timeout, 900 s by default) and a
+  # directory within this job's: over either it fails, it is never cut
+  # short and counted as passed (models/README.md, "Time budgets").
+  models:
+    name: models (${{ matrix.directory }})
+    needs: model-directories
+    runs-on: ubuntu-24.04
+    # Provisional (largest directory measured about 40 min on a loaded
+    # ARM board); to be sized from one timed pass on a quiet machine.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        directory: ${{ fromJSON(needs.model-directories.outputs.directories) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - run: java -version
+      - run: python ../tools/formal/run_tlc.py --models-dir "models/${{ matrix.directory }}" --list
       # The repaired configurations of a sidecar declaring "acceptance": 2
       # run with -coverage 1 and fail on an action that never fires.
-      - name: Model-check every directory of models, with action coverage
+      - name: Model-check the directory, with action coverage
+        run: python ../tools/formal/run_tlc.py --models-dir "models/${{ matrix.directory }}"
+
+  # The Loom harnesses of the runtime (ADR 0072), each alone, under a bound
+  # of its own; a mutant harness is a should_panic test and judged by
+  # libtest like any other.
+  loom:
+    name: loom
+    runs-on: ubuntu-24.04
+    # Provisional: the slowest debug harness measured by its author took
+    # 737 s; to be sized from one timed pass on a quiet machine.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install the pinned toolchain
         run: |
-          set -euo pipefail
-          for directory in models/*/; do
-            python ../tools/formal/run_tlc.py --models-dir "$directory" --list
-            python ../tools/formal/run_tlc.py --models-dir "$directory"
-          done
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version --verbose
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - name: The Loom runner reads libtest and cargo as it claims
+        run: python -B ../tools/formal/test_run_loom.py
+      - name: Every Loom harness, alone, within its bound
+        run: python -B ../tools/formal/run_loom.py --bound 900
 
   # Everything under mqttiumd/proofs/ is a workspace of its own: the checks
   # of the `contracts` job do not see it, and this job is its only

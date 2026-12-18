@@ -8,6 +8,15 @@ under `<model>/trace/` and its design in that model's README, section
 "Trace check". `test_check_models.py` and `test_check_trace.py` are their
 selftests.
 
+## Kept traces
+
+Each trace family registers its kept traces and the verdict each must get
+(`check_trace.py`, `ALL_RECORDED`); that list is the only one. `python -B
+models/check_trace.py --kept` judges every kept trace against it, and fails
+on a kept trace that is missing and on a `.ndjson` file under a `trace/`
+directory that no family keeps; `--kept --list` prints it. CI runs the
+same command.
+
 ## What a new trace family must meet
 
 A family is added to `check_trace.py` only when it meets each point below,
@@ -117,3 +126,36 @@ operator (a disjunct of `Next` quantified over a variable) is written
    quoted value or `Mutation`) and the reason; an entry that matches no
    finding is refused.
 6. **Deadlock.** No `repaired` configuration sets `CHECK_DEADLOCK FALSE`.
+
+## Time budgets
+
+CI checks each model directory in a job of its own (`models
+(<directory>)`, listed from the tree by `check_models.py --directories`),
+next to one job for the model files and kept traces and one for Loom. A
+configuration stays within 10 minutes on one TLC worker; `run_tlc.py` stops
+it at `--timeout` (900 s by default) and reports `timeout`, a failure. A
+directory stays within 45 minutes; the job's limit is 60 minutes and a
+directory over it fails, it is never cut short and counted as passed. A
+directory that outgrows its budget is split, or its configurations are
+reduced, in the change that makes it grow.
+
+## Before pushing a concurrent mechanism
+
+From `mqttiumd/`, on the head to push:
+
+```bash
+MQTTIUM_MODELS_GATE=1 python -B models/check_models.py   # the acceptance gate
+python ../tools/formal/run_tlc.py --models-dir models/<directory>   # TLC, coverage of repaired configurations
+python ../tools/formal/run_loom.py --bound 900 --prefix <module path or loom_ name>
+```
+
+The first takes seconds; the second runs every configuration of the
+directory and prints its time and, for an accepted sidecar, its action
+counts; the third builds the Loom test binary once (`RUSTFLAGS="--cfg
+loom"`) and runs each selected harness alone, then prints a table of
+harness, kind (`must pass` or `should panic`), outcome and seconds.
+
+CI (`.github/workflows/mqttiumd.yml`) runs on every change under
+`mqttiumd/` or `tools/formal/`: the self-tests of both checkers, the gate,
+`check_trace.py --kept`, `run_tlc.py` on every model directory (one job
+each, `fail-fast: false`), and `run_loom.py` on every harness.
