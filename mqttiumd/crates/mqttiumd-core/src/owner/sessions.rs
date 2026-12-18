@@ -508,6 +508,25 @@ impl Owner {
                 _ => None,
             })
     }
+    /// Whether a lifecycle operation of the incarnation `guard` names is
+    /// in flight: a close, detach, expiry or Will end the store has not
+    /// answered, or an end kept fenced to be issued again. A policy reload
+    /// queues no revocation behind it; a refused operation leaves the
+    /// lifecycle, and the session may be revoked again. Reads the flights,
+    /// not the sessions.
+    #[must_use]
+    pub fn session_operation_in_flight(&self, guard: SessionGuard) -> bool {
+        self.lifecycle.iter().any(|f| {
+            matches!(
+                &f.command.action,
+                SessionAction::Close { guard: g, .. }
+                    | SessionAction::Detach { guard: g, .. }
+                    | SessionAction::Expire { guard: g, .. }
+                    | SessionAction::EndWill { guard: g, .. }
+                    if *g == guard
+            )
+        }) || self.end_fenced(guard.session)
+    }
     /// An accepted opening request, including a transport already closed.
     /// This is an observation for bounded adapter follow-up, not a session grant.
     #[must_use]
@@ -3828,6 +3847,54 @@ mod tests {
         assert!(owner.sessions.is_empty());
     }
 
+    /// A revocation is in flight from its submission to the store's
+    /// answer: committed, the session ends; refused, it is held and may be
+    /// revoked again; fenced, its end stays owed and in flight.
+    #[test]
+    fn a_revocation_is_in_flight_until_the_store_answers_it() {
+        for (label, outcome, held, in_flight) in [
+            (
+                "committed",
+                StoreOutcome::Committed(CommitFacts::SessionLifecycle(closed(1))),
+                false,
+                false,
+            ),
+            (
+                "refused",
+                StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed),
+                true,
+                false,
+            ),
+            (
+                "fenced",
+                StoreOutcome::RejectedCertain(RejectReason::Fenced),
+                true,
+                true,
+            ),
+        ] {
+            let mut owner = world();
+            let first = submit_at(&mut owner, 1, b"kept", SessionExpiry::Never, 0);
+            let (opened_by, _) = known(&mut owner, &first, opened(1, SessionExpiry::Never));
+            let guard = SessionGuard {
+                session: SessionId::new(1),
+                opened_by: Some(opened_by),
+            };
+            detach_at(&mut owner, 1, opened_by, SessionExpiry::Never, 0);
+            assert!(
+                !owner.session_operation_in_flight(guard),
+                "before the revocation"
+            );
+            apply(&mut owner, Input::RevokeSession { guard });
+            assert!(owner.session_operation_in_flight(guard), "submitted");
+            answer(&mut owner, outcome);
+            assert_eq!(owner.sessions.is_empty(), !held, "{label}");
+            assert_eq!(
+                owner.session_operation_in_flight(guard),
+                in_flight,
+                "{label}"
+            );
+        }
+    }
     #[test]
     fn an_expired_open_cannot_claim_session_present_because_the_timer_was_delayed() {
         let mut owner = world();

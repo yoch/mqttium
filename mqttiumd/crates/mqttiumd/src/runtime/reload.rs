@@ -538,9 +538,14 @@ impl Runtime<'_> {
         (self.revoked_sessions(removed), opening)
     }
 
-    /// Whether the revocation of the session `guard` may be queued now.
+    /// Whether the revocation of the session `guard` may be queued now:
+    /// the lifecycle queue holds neither it nor a close of the session,
+    /// and the core no operation of it (from the drain that took one to
+    /// the store's answer).
     fn revocation_queueable(&self, guard: SessionGuard) -> bool {
         !self.lifecycle.holds(&Input::RevokeSession { guard })
+            && !self.lifecycle.closes_session(guard.session)
+            && !self.owner.session_operation_in_flight(guard)
             && self.lifecycle.expiries_waiting() < crate::writer::SESSIONS
     }
 
