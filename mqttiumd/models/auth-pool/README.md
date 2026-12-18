@@ -59,12 +59,18 @@ A coordinator pass (`Runtime::turn_at`, `Runtime::turn_from`) reads the
 clock once (`passNow`) and runs in the code's order:
 
 - the drain, only when `AuthState::has_waiting` (`DrainGate`).
-  `AuthState::settle` reads the whole lane with `ResultLane::try_next` and
-  then judges each verdict (`Settle`). A verdict whose connection no longer
+  `AuthState::settle` reads the lane one verdict at a time with
+  `ResultLane::try_next` until it finds it empty (`ReadVerdict`,
+  `ReadDone`): a worker waiting on a full lane pushes as soon as a verdict
+  is read, and its verdict joins the same batch. Settle then judges each
+  verdict (`Settle`). A verdict whose connection no longer
   waits is discarded. One from a table a reload replaced goes to
   `AuthState::retry`: decided without a hash if the reload removed the
   file, queued again under the current table, or busy if the queue is
-  full. The others are decided, and `Runtime::drain_auth_results` uses
+  full. Its submission is `Pool::submit`'s, like the take's: at depth the
+  jobs of connections that have gone are removed first, so a job of a
+  CONNECT closed since never keeps a retry out (`repaired-retain`,
+  `reach-retained-retry`, `mut-keep-cancelled-on-retry`). The others are decided, and `Runtime::drain_auth_results` uses
   each decision at once (`Runtime::connect`). Without a waiting CONNECT
   the lane is not read: a verdict of a connection that has gone stays
   there until the next drain;
@@ -136,6 +142,7 @@ Connection `c` comes from source `((c - 1) % NumSources) + 1`.
 | `PerSourceBound` | invariant | At most `PerSource` checks pending per source. |
 | `SourceCountMatchesWaiting` | invariant | `SourceCounts` holds exactly the checks waiting from each source, across submit, settle, retry and expiry. |
 | `SourceCountsUnderLoad`, `SourceCountsUnderFullLoad` | invariant | The same, judged while every worker holds a job of another source and the queue holds at least `Depth - 1` of them, or is full (the two leak configurations). |
+| `NoBusyBesideCancelled` | invariant | A CONNECT is answered busy for a full queue, at its submission or at a retry, only when every queued job is of a live connection. |
 | `NoStaleTableDecision` | invariant | No CONNECT is decided on a verdict computed under a table that is no longer in force when the decision is used. |
 | `NeverTwoOutcomes` | invariant | A check gets at most one outcome: decided, decided without a hash, busy (source, full queue, full queue at a retry), or ended by its budget. |
 | `NeverNoOutcome` | invariant | Before the stop, a waiting CONNECT has exactly one thing on its way to its outcome (its job queued or held by a worker, its verdict unpushed, on the lane or read by settle), or none because its job was dropped as late. In that case its deadline, which ends the CONNECT, has been reached by the job's. |
@@ -168,7 +175,9 @@ The bound's pass drains the lane before it judges the deadlines
 (`runtime.rs`: `drain_auth_results` comes before `connections_at` in
 `turn_from`), so the verdict already on the lane is received and the
 CONNECT is decided, late: in the pass the bound began, on a clock past its
-deadline (`mut-no-wake-late-decision`). A lost wake-up shows in the
+deadline (`mut-no-wake-late-decision`, whose witness asks for a verdict
+pushed before the CONNECT deadline, so that the delay is the wake's and
+not a late push's). A lost wake-up shows in the
 product as an answer that comes at the deadline instead of at once.
 
 The repaired order reaches both a late decision and a timer's late
@@ -183,16 +192,20 @@ was dropped as late, it is still queued, hashed, or waiting on a full lane,
 it was queued again by a retry, or its verdict was pushed after that
 pass's drain. The last case leaves the verdict on the lane after the
 CONNECT has gone: a cancellation between publication and drain
-(`reach-cancel-after-push`), discarded by the next drain, or left there
-while nothing waits (`reach-lingering`).
+(`reach-cancel-after-push`, whose witness is recorded at the close: the
+verdict was on the lane when its CONNECT was closed), discarded by the
+next drain, or left there while nothing waits (`reach-lingering`).
 
 What the model proves about a job that gets no verdict: the code sends
 nothing for a job dropped as late (`work` only counts it in `dropped`). The
 CONNECT's wait is ended by its own deadline (`Runtime::peer_deadline_check`).
-Because the job's deadline is the CONNECT's minus one nanosecond, a job can
-be dropped as late only once the deadline that ends the wait is reached.
-`NeverNoOutcome` states this, and `QuietAuthProgress` holds because the
-coordinator's wait is bounded by that deadline. Without the bound
+The job's deadline is the CONNECT's minus one nanosecond: a job is dropped
+as late at most one nanosecond before the deadline that ends the wait
+(`fire_instant`), which the model widens to one unit, so a dropped job's
+CONNECT waits at most one unit more, with nothing on its way.
+`NeverNoOutcome` states this (a CONNECT with nothing on its way has
+reached its job's deadline), and `QuietAuthProgress` holds because the
+coordinator's wait is bounded by the CONNECT deadline. Without the bound
 (`mut-late-drop-no-budget`: the deadline left out of the wait, the check
 in the pass kept) the check never ends.
 
@@ -216,10 +229,12 @@ value. Profiles:
 | sources | 3 | 2 | 1 | 1 | 2 | 1 | the reach configurations of the branches above, with time |
 | full | 3 | 3 | 1 | 1 | 2 | 1 | the reach configurations of a full queue, with time |
 | reuse | 2 | 1 | 1 | 1 | 4 | 0 | non-zero arrivals, a delayed take, a source reused after an expiry |
-| progress | 2 | 1 | 2 | 1 | 2 | 1 | two checks of one source pending at once |
-| progress1 | 2 | 1 | 2 | 1 | 2 | 0 | the same, single owner, without the reload |
-| prompt | 2 | 1 | 2 | 2 | 3 | 1 | the same, time frozen before every job deadline |
+| progress | 2 | 1 | 2 | 1 | 2 | 0 | two checks of one source pending at once, both modes |
+| prompt | 2 | 1 | 2 | 2 | 3 | 0 | the same, time frozen before every job deadline |
+| progressR | 1 | 1 | 1 | 1 | 2 | 1 | one CONNECT across a reload: its retry must end, both modes |
+| promptR | 1 | 1 | 1 | 2 | 3 | 1 | the same, time frozen: the verdict of the new table received |
 | lane | 3 | 3 | 1 | 1 | 2 | 0 | a full lane, the stop (one worker, depth one, lane two) |
+| retain | 2 | 2 | 1 | 1 | 3 | 1 | one worker, depth one: staggered deadlines, a delayed take and a reload; a retry under a queue at depth held by a closed CONNECT's job |
 | mut0 / mut1 | 1 | 1 | 1 | 1 | 2 | 0 / 1 | the shortest defective runs |
 | mutprompt | 1 | 1 | 1 | 2 | 3 | 0 | the same, time frozen |
 | load | 5 | 5 | 1 | 1 | 2 | 1 | a retry that fails while four other sources load the pool (time frozen) |
@@ -228,10 +243,15 @@ value. Profiles:
 horizon that a running clock needs. With three CONNECTs a running clock
 makes the repaired state space too large to cover with coverage counts in
 a few minutes, so time is checked with two CONNECTs (`time`, `time1`,
-`reuse`, `progress`) and the three-CONNECT runs check every interleaving of
+`reuse`, `retain`, `progress`) and the three-CONNECT runs check every interleaving of
 the pool, the lane, the drain and the reload at a fixed time. The reach
 configurations, which stop at their first witness, keep time with three
 CONNECTs.
+
+The temporal properties are checked with two CONNECTs without a reload
+and with one CONNECT across a reload: with the read loop, two CONNECTs
+and a reload under the temporal check take more than a quarter of an
+hour. The safety invariants hold the two together (`time`, `retain`).
 
 The two leak configurations search under the constraint `LoadPath`: only
 the runs where connections 2 to 5 stay pending and only connection 1's
@@ -246,57 +266,64 @@ therefore judged with every worker held and `Depth - 1` jobs queued.
 
 "States" is the number of distinct states TLC found: the whole space for
 a configuration that holds, the states explored up to the counterexample
-for one that is violated. Times are those of one TLC worker on a four-core machine loaded by
-other work (load average 5 to 15), with coverage counts for the repaired
+for one that is violated. Times are those of one TLC worker, one check at a time, on a four-core
+machine loaded by other work, with coverage counts for the repaired
 configurations.
 
 | Configuration | Kind | Profile, mode | Checks | Expected and reported | States | Time |
 | - | - | - | - | - | - | - |
-| `repaired-safety-sources` | repaired | 3 CONNECTs, MaxClock 0, threaded | safety invariants | pass | 128053 | 1m11s |
-| `repaired-safety-sources-single` | repaired | 3 CONNECTs, MaxClock 0, single | safety invariants | pass | 15019 | 21s |
-| `repaired-safety-full-retry` | repaired | 3 CONNECTs, MaxClock 0, threaded | safety invariants | pass | 333009 | 2m03s |
-| `repaired-safety-time` | repaired | 2 CONNECTs, MaxClock 2, threaded | safety invariants | pass | 223106 | 1m04s |
-| `repaired-safety-time-single` | repaired | 2 CONNECTs, MaxClock 2, single | safety invariants | pass | 24881 | 19s |
-| `repaired-safety-reuse` | repaired | 2 CONNECTs, MaxClock 4, threaded | safety invariants | pass | 105770 | 58s |
-| `repaired-progress` | repaired | 2 CONNECTs, MaxClock 2, threaded | `QuietAuthProgress` | pass | 223106 | 9m31s |
-| `repaired-progress-single` | repaired | 2 CONNECTs, MaxClock 2, single | `QuietAuthProgress` | pass | 24881 | 35s |
-| `repaired-prompt` | repaired | 2 CONNECTs, MaxClock 3, threaded | `VerdictReceived` | pass | 82924 | 5m35s |
-| `repaired-prompt-single` | repaired | 2 CONNECTs, MaxClock 3, single | `VerdictReceived` | pass | 122818 | 8m18s |
-| `repaired-bounded-lane` | repaired | 3 CONNECTs, MaxClock 2, threaded | safety invariants | pass | 44548 | 41s |
-| `reach-waiting` | reach | 2 CONNECTs, MaxClock 2, threaded | `NoWaitingWitness` | violation | 42 | 4s |
-| `reach-verdict-ready` | reach | 2 CONNECTs, MaxClock 3, threaded | `NoVerdictReadyWitness` | violation | 433 | 7s |
-| `reach-source-refusal` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoSourceRefusalWitness` | violation | 198 | 4s |
-| `reach-submit-full` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoSubmitFullWitness` | violation | 388 | 5s |
-| `reach-retry` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoRetryWitness` | violation | 93570 | 31s |
-| `reach-retry-full` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoRetryFullWitness` | violation | 263003 | 45s |
-| `reach-hashless` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoHashlessWitness` | violation | 51374 | 23s |
-| `reach-late-drop` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoLateDropWitness` | violation | 275 | 5s |
-| `reach-lingering` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoLingeringWitness` | violation | 68171 | 23s |
-| `reach-reuse` | reach | 2 CONNECTs, MaxClock 4, threaded | `NoPostExpiryReuseWitness` | violation | 6313 | 9s |
-| `reach-delayed-take` | reach | 2 CONNECTs, MaxClock 4, threaded | `NoDelayedTakeWitness` | violation | 14 | 5s |
-| `reach-cancel-after-push` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoCancelAfterPushWitness` | violation | 26659 | 7s |
-| `reach-late-decision` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoLateDecisionWitness` | violation | 12372 | 14s |
-| `reach-timer-late-decision` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoTimerLateDecisionWitness` | violation | 70262 | 22s |
-| `reach-full-lane` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoFullLaneWitness` | violation | 13248 | 11s |
-| `reach-stop-on-full-lane` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoStopOnFullLaneWitness` | violation | 18198 | 12s |
-| `released-pool-dropped-first` | released | 3 CONNECTs, MaxClock 2, threaded | `` | deadlock | 26682 | 9s |
-| `mut-wake-before-push` | guard | 1 CONNECTs, MaxClock 2, threaded | `NoLostWakeup` | violation | 763 | 4s |
-| `mut-wake-before-push-single` | guard | 1 CONNECTs, MaxClock 2, single | `NoLostWakeup` | violation | 964 | 6s |
-| `mut-wake-before-push-prompt` | guard | 1 CONNECTs, MaxClock 3, threaded | `VerdictReceived` | liveness | 509 | 8s |
-| `mut-no-wake` | guard | 1 CONNECTs, MaxClock 2, threaded | `NoLostWakeup` | violation | 449 | 6s |
-| `mut-no-wake-single` | guard | 1 CONNECTs, MaxClock 2, single | `NoLostWakeup` | violation | 597 | 6s |
-| `mut-no-wake-prompt` | guard | 1 CONNECTs, MaxClock 3, threaded | `VerdictReceived` | liveness | 277 | 8s |
-| `mut-insert-late` | guard | 1 CONNECTs, MaxClock 2, threaded | `NoLostWakeup` | violation | 1119 | 7s |
-| `mut-insert-late-prompt` | guard | 1 CONNECTs, MaxClock 3, threaded | `VerdictReceived` | liveness | 1093 | 11s |
-| `mut-late-drop-no-budget` | guard | 1 CONNECTs, MaxClock 2, threaded | `QuietAuthProgress` | liveness | 1032 | 12s |
-| `mut-discard-stale-verdict` | guard | 1 CONNECTs, MaxClock 2, threaded | `NeverNoOutcome` | violation | 4951 | 13s |
-| `mut-accept-stale-generation` | guard | 1 CONNECTs, MaxClock 2, threaded | `NoStaleTableDecision` | violation | 4951 | 12s |
-| `mut-use-after-reload` | guard | 1 CONNECTs, MaxClock 2, threaded | `NoStaleTableDecision` | violation | 3392 | 9s |
-| `mut-leak-source-on-retry-hashless` | guard | 5 CONNECTs, MaxClock 2, threaded | `SourceCountsUnderLoad (LoadPath)` | violation | 209885 | 1m10s |
-| `mut-leak-source-on-retry-full` | guard | 5 CONNECTs, MaxClock 2, threaded | `SourceCountsUnderFullLoad (LoadPath)` | violation | 238522 | 50s |
-| `mut-wake-before-push-progress` | comparison | 1 CONNECTs, MaxClock 2, threaded | `QuietAuthProgress` | pass | 1074 | 10s |
-| `mut-no-wake-progress` | comparison | 1 CONNECTs, MaxClock 2, threaded | `QuietAuthProgress` | pass | 579 | 10s |
-| `mut-no-wake-late-decision` | comparison | 1 CONNECTs, MaxClock 2, threaded | `NoTimerLateDecisionWitness` | violation | 542 | 8s |
+| `repaired-safety-sources` | repaired | 3 CONNECTs, MaxClock 0, threaded | safety invariants | pass | 158138 | 1m34s |
+| `repaired-safety-sources-single` | repaired | 3 CONNECTs, MaxClock 0, single | safety invariants | pass | 17345 | 13s |
+| `repaired-safety-full-retry` | repaired | 3 CONNECTs, MaxClock 0, threaded | safety invariants | pass | 427204 | 1m25s |
+| `repaired-safety-time` | repaired | 2 CONNECTs, MaxClock 2, threaded | safety invariants | pass | 399052 | 2m49s |
+| `repaired-safety-time-single` | repaired | 2 CONNECTs, MaxClock 2, single | safety invariants | pass | 46493 | 28s |
+| `repaired-safety-reuse` | repaired | 2 CONNECTs, MaxClock 4, threaded | safety invariants | pass | 180554 | 1m07s |
+| `repaired-progress` | repaired | 2 CONNECTs, MaxClock 2, threaded | `QuietAuthProgress` | pass | 33575 | 1m04s |
+| `repaired-progress-single` | repaired | 2 CONNECTs, MaxClock 2, single | `QuietAuthProgress` | pass | 46493 | 1m18s |
+| `repaired-progress-reload` | repaired | 1 CONNECT, MaxClock 2, threaded | `QuietAuthProgress` | pass | 15763 | 35s |
+| `repaired-progress-reload-single` | repaired | 1 CONNECT, MaxClock 2, single | `QuietAuthProgress` | pass | 22315 | 51s |
+| `repaired-prompt` | repaired | 2 CONNECTs, MaxClock 3, threaded | `VerdictReceived` | pass | 8032 | 41s |
+| `repaired-prompt-single` | repaired | 2 CONNECTs, MaxClock 3, single | `VerdictReceived` | pass | 10651 | 20s |
+| `repaired-prompt-reload` | repaired | 1 CONNECT, MaxClock 3, threaded | `VerdictReceived` | pass | 7485 | 18s |
+| `repaired-prompt-reload-single` | repaired | 1 CONNECT, MaxClock 3, single | `VerdictReceived` | pass | 10626 | 24s |
+| `repaired-bounded-lane` | repaired | 3 CONNECTs, MaxClock 2, threaded | safety invariants | pass | 71076 | 1m12s |
+| `repaired-retain` | repaired | 2 CONNECTs, MaxClock 3, threaded | safety invariants | pass | 443861 | 1m31s |
+| `reach-waiting` | reach | 2 CONNECTs, MaxClock 2, threaded | `NoWaitingWitness` | violation | 16 | 12s |
+| `reach-verdict-ready` | reach | 2 CONNECTs, MaxClock 3, threaded | `NoVerdictReadyWitness` | violation | 119 | 4s |
+| `reach-source-refusal` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoSourceRefusalWitness` | violation | 198 | 3s |
+| `reach-submit-full` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoSubmitFullWitness` | violation | 388 | 4s |
+| `reach-retry` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoRetryWitness` | violation | 246362 | 22s |
+| `reach-retry-full` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoRetryFullWitness` | violation | 562592 | 58s |
+| `reach-hashless` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoHashlessWitness` | violation | 118792 | 22s |
+| `reach-late-drop` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoLateDropWitness` | violation | 275 | 2s |
+| `reach-lingering` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoLingeringWitness` | violation | 92664 | 13s |
+| `reach-reuse` | reach | 2 CONNECTs, MaxClock 4, threaded | `NoPostExpiryReuseWitness` | violation | 9345 | 7s |
+| `reach-delayed-take` | reach | 2 CONNECTs, MaxClock 4, threaded | `NoDelayedTakeWitness` | violation | 14 | 3s |
+| `reach-cancel-after-push` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoCancelAfterPushWitness` | violation | 38244 | 13s |
+| `reach-late-decision` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoLateDecisionWitness` | violation | 27085 | 10s |
+| `reach-timer-late-decision` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoTimerLateDecisionWitness` | violation | 121978 | 22s |
+| `reach-retained-retry` | reach | 2 CONNECTs, MaxClock 3, threaded | `NoRetainedRetryWitness` | violation | 377680 | 31s |
+| `reach-full-lane` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoFullLaneWitness` | violation | 14472 | 9s |
+| `reach-stop-on-full-lane` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoStopOnFullLaneWitness` | violation | 20151 | 10s |
+| `released-pool-dropped-first` | released | 3 CONNECTs, MaxClock 2, threaded | safety invariants | deadlock | 32074 | 33s |
+| `mut-wake-before-push` | guard | 1 CONNECT, MaxClock 2, threaded | `NoLostWakeup` | violation | 928 | 4s |
+| `mut-wake-before-push-single` | guard | 1 CONNECT, MaxClock 2, single | `NoLostWakeup` | violation | 1144 | 4s |
+| `mut-wake-before-push-prompt` | guard | 1 CONNECT, MaxClock 3, threaded | `VerdictReceived` | liveness | 566 | 6s |
+| `mut-no-wake` | guard | 1 CONNECT, MaxClock 2, threaded | `NoLostWakeup` | violation | 493 | 4s |
+| `mut-no-wake-single` | guard | 1 CONNECT, MaxClock 2, single | `NoLostWakeup` | violation | 647 | 4s |
+| `mut-no-wake-prompt` | guard | 1 CONNECT, MaxClock 3, threaded | `VerdictReceived` | liveness | 304 | 6s |
+| `mut-insert-late` | guard | 1 CONNECT, MaxClock 2, threaded | `NoLostWakeup` | violation | 902 | 5s |
+| `mut-insert-late-prompt` | guard | 1 CONNECT, MaxClock 3, threaded | `VerdictReceived` | liveness | 594 | 7s |
+| `mut-late-drop-no-budget` | guard | 1 CONNECT, MaxClock 2, threaded | `QuietAuthProgress` | liveness | 1472 | 8s |
+| `mut-discard-stale-verdict` | guard | 1 CONNECT, MaxClock 2, threaded | `NeverNoOutcome` | violation | 8036 | 8s |
+| `mut-accept-stale-generation` | guard | 1 CONNECT, MaxClock 2, threaded | `NoStaleTableDecision` | violation | 8036 | 8s |
+| `mut-use-after-reload` | guard | 1 CONNECT, MaxClock 2, threaded | `NoStaleTableDecision` | violation | 5133 | 5s |
+| `mut-leak-source-on-retry-hashless` | guard | 5 CONNECTs, MaxClock 2, threaded | `SourceCountsUnderLoad` (LoadPath) | violation | 260578 | 40s |
+| `mut-leak-source-on-retry-full` | guard | 5 CONNECTs, MaxClock 2, threaded | `SourceCountsUnderFullLoad` (LoadPath) | violation | 288936 | 54s |
+| `mut-keep-cancelled-on-retry` | guard | 2 CONNECTs, MaxClock 3, threaded | `NoBusyBesideCancelled` | violation | 377680 | 47s |
+| `mut-wake-before-push-progress` | comparison | 1 CONNECT, MaxClock 2, threaded | `QuietAuthProgress` | pass | 1311 | 8s |
+| `mut-no-wake-progress` | comparison | 1 CONNECT, MaxClock 2, threaded | `QuietAuthProgress` | pass | 710 | 6s |
+| `mut-no-wake-late-decision` | comparison | 1 CONNECT, MaxClock 2, threaded | `NoOnTimeTimerLateDecisionWitness` | violation | 676 | 4s |
 
 ## Counterexamples
 
@@ -322,18 +349,21 @@ Wait            blocked, the verdict on the lane, no signal on its way
 pending and `Wait` blocks with the verdict on the lane. The single-owner
 traces end the same way in `OwnerCheck` (`blocked`).
 
-`mut-no-wake-late-decision` (20 states): `Take` at clock 0, the worker
-pops and checks the job, `Tick` twice, the worker hashes and pushes without
-a wake; the pass ends with nothing pending and `Wait` finds its bound
-reached (clock 2, the CONNECT's deadline 1): the pass it begins runs
+`mut-no-wake-late-decision` (22 states): `Take` at clock 0, the worker
+pops and checks the job, `Tick`, the worker hashes and pushes at clock 1,
+before the CONNECT deadline, without a wake; `Tick`; the pass ends with
+nothing pending and `Wait` finds its bound reached (clock 2, the CONNECT's
+deadline 1): the pass it begins runs
 `DrainGate` first, and `Settle` decides the CONNECT on its verdict, late,
 before `Expire` could run. With the clock read before the push, the same
 ends in `TimerFire` from `blocked`.
 
-`mut-insert-late`: `Take` queues the job (`insertOwed={1}`); the worker
+`mut-insert-late`: `Take` queues the job, its entry owed; the worker
 pushes and signals; `EndPass` consumes the signal; `DrainGate` finds
-`waiting` empty and does not read the lane; the next `Wait` blocks with
-the verdict on the lane.
+`waiting` empty and does not read the lane; the entry is inserted in
+that pass, which cannot end before it does (`ConnsDone`); the next
+`Wait` blocks with the verdict on the lane. The variant only moves the
+insert after the gate: it never leaves an entry out.
 
 `mut-late-drop-no-budget`: `Take` at clock 0; `Tick` to 1; the worker pops
 and drops the late job; `Wait` blocks without a bound, and nothing ends the
@@ -365,6 +395,17 @@ next drain reads connection 1's verdict of table 1 while workers hold
 connections 3 and 2 and the queue holds 4 and 5: `retry` finds the queue
 full and answers busy, keeping the slot.
 
+`mut-keep-cancelled-on-retry` (41 states; `reach-retained-retry` is the
+same run in the repaired order, where the retry is queued): connection 1
+is taken at clock 0 and its job hashed under table 1; after a tick
+connection 2 is taken; the SIGHUP that keeps the file comes; connection
+1's verdict is pushed and retried under table 2 (queued again, its
+deadline kept); the worker hashes connection 2's job under table 1; after
+another tick the pass closes connection 1 at its budget, its retried job
+still queued; the next drain reads connection 2's verdict of table 1 and
+retries it under a queue at depth held only by that job: removed, the
+retry is queued; without the removal it is answered busy.
+
 `released-pool-dropped-first`: connections 1, 2, 3 are taken in one pass
 while the worker pops, hashes and pushes 1 and 2 (lane full) and pops and
 hashes 3; it waits on the full lane. The broker stops: `PoolStop` sets
@@ -389,17 +430,24 @@ The sidecar names the evidence of each configuration. In short:
   password is admitted, or no CONNACK comes before the budget;
   `reconcile_hash_in_flight_across_sighup_retry_hold_busy` runs the retry
   queued again;
-- `mut-late-drop-no-budget`: `a_password_check_runs_on_the_take_clock`
+- the parts of `mut-late-drop-no-budget` that turns can show, not the
+  served wait: `a_password_check_runs_on_the_take_clock`
   (`runtime_tests/connect_take_budget.rs`, the CONNECT deadline ends a
-  CONNECT whose check is pending, one nanosecond after the job's deadline)
-  and `the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again`
-  (`runtime_tests/connect_take_settle.rs`, the wait is bounded by it);
+  CONNECT whose check is pending, one nanosecond after the job's deadline,
+  driving `connections_at` without a sleep) and
+  `the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again`
+  (`runtime_tests/connect_take_settle.rs`, the deadline index settled at
+  the take);
 - the signal the model assumes: `a_signal_raised_before_the_wait_is_consumed_without_waiting`
   (`wake.rs`, model `MWake`).
 
-- `mut-late-drop-no-budget` also: `a_password_check_past_its_budget_is_answered_busy_then_closed`
+- the busy answer at the budget: `a_password_check_past_its_budget_is_answered_busy_then_closed`
   (`runtime_tests/check_deadline_busy.rs`: the workers hold the jobs past
   the deadline; one nanosecond after the budget each client reads busy);
+- the submission half of `mut-keep-cancelled-on-retry`:
+  `a_flood_of_costly_connects_does_not_starve_a_good_one`
+  (`tests/credentials_wire.rs`: the jobs of closed clients make room for
+  a good CONNECT at its submission);
 - `mut-use-after-reload`: `a_verdict_and_a_reload_of_one_pass_decide_under_the_table_in_force_at_use`,
   and `mut-leak-source-on-retry-hashless`:
   `a_retry_decided_without_a_hash_gives_back_its_sources_slot`
@@ -426,6 +474,13 @@ No test replays these yet; the schedule a test must force:
   blocking with the verdict on the lane;
 - `mut-leak-source-on-retry-full`: both workers held and the queue full
   when a verdict of a replaced table is retried; then `SourceCounts` read;
+- `mut-late-drop-no-budget` in the served loop, both serving modes: a job
+  dropped unhashed as late, no other wake-up, the coordinator asleep; the
+  CONNECT answered busy and closed on the wait's bound alone;
+- `mut-keep-cancelled-on-retry`: a CONNECT hashed under table 1, a SIGHUP
+  that keeps the file, the queue at depth held by the job of a CONNECT
+  closed since, then the drain that retries the first: it is queued again
+  and decided, not answered busy;
 - the lost wake-ups in the served loop itself (the runtime tests drive the
   coordinator by turns and never sleep on its `Wake`; the Loom harnesses
   above cover the lane and the signal), and the single-owner sleep.
@@ -441,7 +496,11 @@ queue's depth recomputed by a reload (`Pool::set_depth`; jobs already
 queued stay). Several listeners: a reload changes one file here, so a
 retry decided without a hash never meets a pool filled by checks of
 another listener. The ClientID rules before the submission. A client's own
-close, which is the same `forget` as `Expire` without time. What a
+close, which is the same `forget` as `Expire` without time: a job of a
+closed CONNECT behind a retry needs the staggered deadlines of
+`repaired-retain` here (a CONNECT taken after another, the first retried
+and closed at its budget while its job is queued again behind the
+second). What a
 decision does after it is used: the hold of a CONNECT by a reload under
 way and its judgement by the next reload are `MPolicyReload`'s. The
 acceptance part of the CONNECT deadline and the read deferral are
@@ -465,7 +524,7 @@ one in which an action fires no step without being listed in its
 `disabled_actions`; `InsertWaiting` and `UseDecision` exist only in a
 defective variant and must not fire in a repaired one. With coverage the
 whole set takes about half an hour of one TLC worker on a loaded
-four-core machine; the progress configurations take the longest.
+four-core machine; no configuration takes more than three minutes.
 
 ## Correspondence
 
@@ -482,13 +541,15 @@ four-core machine; the progress configurations take the longest.
 | `WorkerSwap` | `Wake::wake`: `pending.swap(true)` | `a_signal_raised_before_the_wait_is_consumed_without_waiting` (model MWake) |
 | `WorkerNotify` | `Wake::wake`: lock, `notify_one`; single owner: `Shared::alert` | none: no replay of the interleaving |
 | `WorkerExit` | `auth::pool::work`: the loop's head finds `stopped` and returns | Loom: `loom_auth_pool_stop_wakes_waiting_worker` |
-| `DrainGate` | `Runtime::turn_from`: `AuthState::has_waiting`, then `AuthState::settle` reads the lane (`ResultLane::try_next`) | `reconcile_hash_in_flight_across_sighup_retry_hold_busy` |
+| `DrainGate` | `Runtime::turn_from`: `AuthState::has_waiting`, then `AuthState::settle` | `reconcile_hash_in_flight_across_sighup_retry_hold_busy` |
+| `ReadVerdict` | `AuthState::settle`: one `ResultLane::try_next` that returns a verdict | `orphaned_verdicts_and_a_wave_fill_the_lane_until_the_next_read` |
+| `ReadDone` | `AuthState::settle`: `try_next` finds the lane empty | none |
 | `Settle` | `AuthState::settle`, `AuthState::retry`, `SourceCounts::release`, `Runtime::drain_auth_results`, `Runtime::end_authenticating`, `Runtime::connect` | `reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_ones_check`, `reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table` |
 | `SettleDone` | the end of `Runtime::drain_auth_results` | none |
 | `Reload` | `Runtime::reload_if_asked`, `AuthState::install` | `reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table` |
 | `Take` | `Runtime::admit_connect`, `Runtime::wait_for_credentials`, `Runtime::take_connect`, `AuthState::submit`, `SourceCounts::try_take`, `Pool::submit` | `per_source_bound_answers_busy`, `full_queue_answers_busy`, `per_source_cap` |
 | `Expire` | `Runtime::connections_at` on the pass's `now`, `Runtime::peer_deadline_check` (`connect_deadline`), `Runtime::close_decided`, the busy answer (`Runtime::connect_refusal`), then the close | `a_password_check_past_its_budget_is_answered_busy_then_closed`, `a_password_check_runs_on_the_take_clock` |
-| `InsertWaiting` | defective variant only: the entry of `AuthState::waiting` inserted in a later pass | none: no implementation |
+| `InsertWaiting` | defective variant only: the entry of `AuthState::waiting` inserted in the pass after its job's, before that pass ends | none: no implementation |
 | `UseDecision` | defective variant only: a decision kept past the reload of the pass | none: no implementation |
 | `ConnsDone` | the end of the pass's connection visits | none |
 | `EndPass` | `Runtime::served_end` (`Wake::take_pending`); single owner: `owner_step_end` | none: no replay of the interleaving |

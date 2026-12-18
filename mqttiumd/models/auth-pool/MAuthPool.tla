@@ -83,7 +83,7 @@ Mutations == {"none", "WakeBeforePush", "NoWake", "InsertLate",
               "LateDropNoBudget", "DiscardStaleVerdict",
               "AcceptStaleGeneration", "UseAfterReload",
               "LeakSourceOnRetryHashless", "LeakSourceOnRetryFull",
-              "PoolDroppedFirst"}
+              "PoolDroppedFirst", "KeepCancelledOnRetry"}
 
 \* The production floors: `depth_for` keeps at least one job per worker,
 \* and the lane holds MAX_DEPTH + WORKERS verdicts, MAX_DEPTH bounding the
@@ -153,19 +153,27 @@ VARIABLES
     outcomes,   \* history: outcomes each CONNECT got
     staleUse,   \* history: a decision used under a table no longer in force
     owed,       \* UseAfterReload only: decisions kept for a later step
-    insertOwed, \* InsertLate only: waiting entries not inserted yet
+    insertOwed, \* InsertLate only: waiting entries not inserted yet, [c, aged]:
+                \* aged once the pass of the take has ended
     retried,    \* history: a check was queued again after a reload
     takenVerdict, \* history: per CONNECT, the generation of the last
                   \* verdict settle received for it while it waited
     late,       \* history: "none", "late" (a check decided in a pass past
                 \* its deadline), "timer" (so, in a pass the bound began)
-    timerPass   \* the pass in progress was begun by the wait's bound
+    timerPass,  \* the pass in progress was begun by the wait's bound
+    hist        \* history of the witnesses: [onLane: CONNECTs closed at
+                \* their budget while their verdict was on the lane;
+                \* onTime: CONNECTs whose verdict was pushed before the
+                \* CONNECT deadline; admitted: a retry queued by removing
+                \* jobs of gone connections from a queue at depth;
+                \* busyCancelled: a CONNECT answered busy for a full queue
+                \* that held a job of a gone connection]
 
 vars == <<clock, passNow, conn, taken, waitedTick, waiting, cancel, held,
           queue, wk, lane, batch, pending, sleeping, eventfd, cpc, tableGen,
           filePresent, sighup, reloads, stopped, laneOpen, outcomes,
           staleUse, owed, insertOwed, retried, takenVerdict, late,
-          timerPass>>
+          timerPass, hist>>
 
 Init ==
     /\ clock = 0 /\ passNow = 0
@@ -186,6 +194,8 @@ Init ==
     /\ retried = FALSE
     /\ takenVerdict = [c \in Conns |-> 0]
     /\ late = "none" /\ timerPass = FALSE
+    /\ hist = [onLane |-> {}, onTime |-> {}, admitted |-> FALSE,
+               busyCancelled |-> FALSE]
 
 Deadline(c) == taken[c] + Span          \* Job::deadline
 Late(c) == clock >= Deadline(c)          \* the worker's own reading
@@ -205,7 +215,13 @@ Release(h, s) == [h EXCEPT ![s] = IF @ > 0 THEN @ - 1 ELSE 0]
 Retained == IF Len(queue) >= Depth
             THEN SelectSeq(queue, LAMBDA j : j.c \notin cancel)
             ELSE queue
+\* The queue holds a job of a gone connection.
+HoldsCancelled == \E i \in 1..Len(queue) : queue[i].c \in cancel
 HasRoom == Len(Retained) < Depth
+\* The same at a retry; KeepCancelledOnRetry refuses there without removing
+\* the jobs of gone connections.
+RetainedAtRetry == IF Mutation = "KeepCancelledOnRetry" THEN queue ELSE Retained
+HasRoomAtRetry == Len(RetainedAtRetry) < Depth
 
 \* The history of decisions made in a pass whose clock is past the
 \* CONNECT's deadline.
@@ -242,7 +258,7 @@ Arrive(c) ==
     /\ cpc \notin StopPhases
     /\ conn' = [conn EXCEPT ![c] = "sent"]
     /\ SignalCoordinator
-    /\ UNCHANGED <<clock, passNow, taken, waitedTick, waiting, cancel, held,
+    /\ UNCHANGED <<hist, clock, passNow, taken, waitedTick, waiting, cancel, held,
                    queue, wk, lane, batch, sleeping, tableGen, filePresent,
                    sighup, reloads, stopped, laneOpen, outcomes, staleUse,
                    owed, insertOwed, retried, takenVerdict, late, timerPass>>
@@ -255,7 +271,7 @@ Sighup(keep) ==
     /\ sighup' = IF keep THEN "keep" ELSE "drop"
     /\ reloads' = reloads + 1
     /\ SignalCoordinator
-    /\ UNCHANGED <<clock, passNow, conn, taken, waitedTick, waiting, cancel,
+    /\ UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, waiting, cancel,
                    held, queue, wk, lane, batch, sleeping, tableGen,
                    filePresent, stopped, laneOpen, outcomes, staleUse, owed,
                    insertOwed, retried, takenVerdict, late, timerPass>>
@@ -272,7 +288,7 @@ Tick ==
           \A c \in Conns : conn[c] = "waiting" => clock + 1 < Deadline(c)
     /\ clock' = clock + 1
     /\ waitedTick' = waitedTick \cup {c \in Conns : conn[c] = "sent"}
-    /\ UNCHANGED <<passNow, conn, taken, waiting, cancel, held, queue, wk,
+    /\ UNCHANGED <<hist, passNow, conn, taken, waiting, cancel, held, queue, wk,
                    lane, batch, pending, sleeping, eventfd, cpc, tableGen,
                    filePresent, sighup, reloads, stopped, laneOpen, outcomes,
                    staleUse, owed, insertOwed, retried, takenVerdict, late,
@@ -285,7 +301,7 @@ Tick ==
 ToIdle(w) == wk' = [wk EXCEPT ![w] = Idle]
 
 WorkerUnchanged ==
-    UNCHANGED <<clock, passNow, conn, taken, waitedTick, waiting, cancel,
+    UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, waiting, cancel,
                 held, batch, sleeping, cpc, tableGen, filePresent, sighup,
                 reloads, stopped, laneOpen, outcomes, staleUse, owed,
                 insertOwed, retried, takenVerdict, late, timerPass>>
@@ -329,8 +345,13 @@ WorkerPush(w) ==
     /\ IF Mutation \in {"WakeBeforePush", "NoWake"}
        THEN ToIdle(w)
        ELSE wk' = [wk EXCEPT ![w] = [st |-> "wake", c |-> 0, g |-> 0]]
+    /\ hist' = [hist EXCEPT !.onTime =
+                   IF clock < Deadline(wk[w].c) + 1 THEN @ \cup {wk[w].c} ELSE @]
     /\ UNCHANGED <<queue, pending, eventfd>>
-    /\ WorkerUnchanged
+    /\ UNCHANGED <<clock, passNow, conn, taken, waitedTick, waiting, cancel,
+                   held, batch, sleeping, cpc, tableGen, filePresent, sighup,
+                   reloads, stopped, laneOpen, outcomes, staleUse, owed,
+                   insertOwed, retried, takenVerdict, late, timerPass>>
 
 \* `sender.send` fails once the receiver has gone: the worker returns.
 WorkerPushFail(w) ==
@@ -365,7 +386,7 @@ WorkerNotify(w) ==
     /\ IF Mutation = "WakeBeforePush"
        THEN wk' = [wk EXCEPT ![w].st = "push"]
        ELSE ToIdle(w)
-    /\ UNCHANGED <<clock, passNow, conn, taken, waitedTick, waiting, cancel,
+    /\ UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, waiting, cancel,
                    held, queue, lane, batch, pending, sleeping, tableGen,
                    filePresent, sighup, reloads, stopped, laneOpen, outcomes,
                    staleUse, owed, insertOwed, retried, takenVerdict, late,
@@ -382,19 +403,41 @@ WorkerExit(w) ==
 (* The coordinator's pass.                                                 *)
 (***************************************************************************)
 
-\* `AuthState::has_waiting`, then `settle` reads every verdict of the lane
-\* (its `try_next` loop; a verdict pushed meanwhile is read or left for the
-\* next drain). Without a waiting CONNECT the lane is left as it is.
+\* `AuthState::has_waiting`, then `settle`. Without a waiting CONNECT the
+\* lane is left as it is.
 DrainGate ==
     /\ cpc = "drain"
     /\ IF waiting = {}
        THEN cpc' = "reload" /\ UNCHANGED <<lane, batch>>
-       ELSE cpc' = "settle" /\ batch' = lane /\ lane' = <<>>
-    /\ UNCHANGED <<clock, passNow, conn, taken, waitedTick, waiting, cancel,
+       ELSE cpc' = "read" /\ UNCHANGED <<lane, batch>>
+    /\ UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, waiting, cancel,
                    held, queue, wk, pending, sleeping, eventfd, tableGen,
                    filePresent, sighup, reloads, stopped, laneOpen, outcomes,
                    staleUse, owed, insertOwed, retried, takenVerdict, late,
                    timerPass>>
+
+\* `settle`'s `try_next` loop reads one verdict at a time until the lane is
+\* empty: a worker waiting on a full lane pushes as soon as a verdict is
+\* read, and its verdict joins the same batch.
+ReadVerdict ==
+    /\ cpc = "read" /\ lane # <<>>
+    /\ batch' = Append(batch, Head(lane))
+    /\ lane' = Tail(lane)
+    /\ UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, waiting,
+                   cancel, held, queue, wk, pending, sleeping, eventfd, cpc,
+                   tableGen, filePresent, sighup, reloads, stopped, laneOpen,
+                   outcomes, staleUse, owed, insertOwed, retried,
+                   takenVerdict, late, timerPass>>
+
+\* `try_next` finds the lane empty: the verdicts read are judged.
+ReadDone ==
+    /\ cpc = "read" /\ lane = <<>>
+    /\ cpc' = "settle"
+    /\ UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, waiting,
+                   cancel, held, queue, wk, lane, batch, pending, sleeping,
+                   eventfd, tableGen, filePresent, sighup, reloads, stopped,
+                   laneOpen, outcomes, staleUse, owed, insertOwed, retried,
+                   takenVerdict, late, timerPass>>
 
 \* One verdict judged by `settle` and acted on by `drain_auth_results`, in
 \* the code's order of tests: the connection no longer waits; the verdict
@@ -407,6 +450,12 @@ Settle ==
            stale == v.g # tableGen /\ Mutation # "AcceptStaleGeneration"
        IN
        /\ batch' = Tail(batch)
+       \* `retry` under the current table, at a queue at depth
+       /\ LET retrying == c \in waiting /\ stale /\ filePresent
+                          /\ Mutation # "DiscardStaleVerdict"
+          IN hist' = [hist EXCEPT
+                 !.admitted = @ \/ (retrying /\ HasRoomAtRetry /\ Len(queue) >= Depth),
+                 !.busyCancelled = @ \/ (retrying /\ ~HasRoomAtRetry /\ HoldsCancelled)]
        /\ IF c \notin waiting
           THEN \* The connection has gone since: discarded.
                UNCHANGED <<conn, waiting, held, queue, outcomes, staleUse,
@@ -427,15 +476,15 @@ Settle ==
                                     THEN held ELSE Release(held, Src(c))
                          /\ late' = LateAfter(c)
                          /\ UNCHANGED <<queue, staleUse, owed, retried>>
-                    ELSE IF HasRoom
+                    ELSE IF HasRoomAtRetry
                     THEN \* `retry`: queued again under the current table.
-                         /\ queue' = Append(Retained,
+                         /\ queue' = Append(RetainedAtRetry,
                                             [c |-> c, g |-> tableGen])
                          /\ retried' = TRUE
                          /\ UNCHANGED <<conn, waiting, held, outcomes,
                                         staleUse, owed, late>>
                     ELSE \* `retry`: the queue is full, answered busy.
-                         /\ queue' = Retained
+                         /\ queue' = RetainedAtRetry
                          /\ conn' = [conn EXCEPT ![c] = "busyRetry"]
                          /\ outcomes' = [outcomes EXCEPT ![c] = @ + 1]
                          /\ waiting' = waiting \ {c}
@@ -464,7 +513,7 @@ Settle ==
 SettleDone ==
     /\ cpc = "settle" /\ batch = <<>>
     /\ cpc' = "reload"
-    /\ UNCHANGED <<clock, passNow, conn, taken, waitedTick, waiting, cancel,
+    /\ UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, waiting, cancel,
                    held, queue, wk, lane, batch, pending, sleeping, eventfd,
                    tableGen, filePresent, sighup, reloads, stopped, laneOpen,
                    outcomes, staleUse, owed, insertOwed, retried,
@@ -479,7 +528,7 @@ Reload ==
             /\ sighup' = "none"
        ELSE UNCHANGED <<tableGen, filePresent, sighup>>
     /\ cpc' = "conns"
-    /\ UNCHANGED <<clock, passNow, conn, taken, waitedTick, waiting, cancel,
+    /\ UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, waiting, cancel,
                    held, queue, wk, lane, batch, pending, sleeping, eventfd,
                    reloads, stopped, laneOpen, outcomes, staleUse, owed,
                    insertOwed, retried, takenVerdict, late, timerPass>>
@@ -491,6 +540,9 @@ Take(c) ==
     /\ cpc = "conns" /\ conn[c] = "sent"
     /\ taken' = [taken EXCEPT ![c] = clock]
     /\ waitedTick' = waitedTick \ {c}
+    /\ hist' = [hist EXCEPT !.busyCancelled =
+                   @ \/ (filePresent /\ held[Src(c)] < PerSource /\ ~HasRoom
+                          /\ HoldsCancelled)]
     /\ IF ~filePresent
        THEN /\ conn' = [conn EXCEPT ![c] = "nocheck"]
             /\ UNCHANGED <<waiting, held, queue, outcomes, insertOwed>>
@@ -504,7 +556,8 @@ Take(c) ==
             /\ held' = [held EXCEPT ![Src(c)] = @ + 1]
             /\ conn' = [conn EXCEPT ![c] = "waiting"]
             /\ IF Mutation = "InsertLate"
-               THEN insertOwed' = insertOwed \cup {c} /\ UNCHANGED waiting
+               THEN /\ insertOwed' = insertOwed \cup {[c |-> c, aged |-> FALSE]}
+                    /\ UNCHANGED waiting
                ELSE waiting' = waiting \cup {c} /\ UNCHANGED insertOwed
             /\ UNCHANGED outcomes
        ELSE \* `Pool::submit` refused Full: the slot is given back, busy.
@@ -525,20 +578,24 @@ Expire(c) ==
     /\ outcomes' = [outcomes EXCEPT ![c] = @ + 1]
     /\ cancel' = cancel \cup {c}
     /\ waiting' = waiting \ {c}
-    /\ held' = IF c \in waiting \cup insertOwed
+    /\ held' = IF c \in waiting \cup {e.c : e \in insertOwed}
                THEN Release(held, Src(c)) ELSE held
-    /\ insertOwed' = insertOwed \ {c}
+    /\ insertOwed' = {e \in insertOwed : e.c # c}
+    /\ hist' = [hist EXCEPT !.onLane =
+                   IF \E i \in 1..Len(lane) : lane[i].c = c THEN @ \cup {c} ELSE @]
     /\ UNCHANGED <<clock, passNow, taken, waitedTick, queue, wk, lane, batch,
                    pending, sleeping, eventfd, cpc, tableGen, filePresent,
                    sighup, reloads, stopped, laneOpen, staleUse, owed,
                    retried, takenVerdict, late, timerPass>>
 
-\* InsertLate only: the entry of `waiting` inserted in a later pass.
+\* InsertLate only: the entry of `waiting` inserted in the pass after its
+\* job's, after that pass's gate and before it ends (ConnsDone waits for
+\* it): the reorder alone, not an entry never inserted.
 InsertWaiting(c) ==
-    /\ cpc = "conns" /\ c \in insertOwed
-    /\ insertOwed' = insertOwed \ {c}
+    /\ cpc = "conns" /\ [c |-> c, aged |-> TRUE] \in insertOwed
+    /\ insertOwed' = insertOwed \ {[c |-> c, aged |-> TRUE]}
     /\ waiting' = waiting \cup {c}
-    /\ UNCHANGED <<clock, passNow, conn, taken, waitedTick, cancel, held,
+    /\ UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, cancel, held,
                    queue, wk, lane, batch, pending, sleeping, eventfd, cpc,
                    tableGen, filePresent, sighup, reloads, stopped, laneOpen,
                    outcomes, staleUse, owed, retried, takenVerdict, late,
@@ -552,7 +609,7 @@ UseDecision(d) ==
     /\ conn' = [conn EXCEPT ![d[1]] = "decided"]
     /\ outcomes' = [outcomes EXCEPT ![d[1]] = @ + 1]
     /\ staleUse' = (staleUse \/ d[2] # tableGen)
-    /\ UNCHANGED <<clock, passNow, taken, waitedTick, waiting, cancel, held,
+    /\ UNCHANGED <<hist, clock, passNow, taken, waitedTick, waiting, cancel, held,
                    queue, wk, lane, batch, pending, sleeping, eventfd, cpc,
                    tableGen, filePresent, sighup, reloads, stopped, laneOpen,
                    insertOwed, retried, takenVerdict, late, timerPass>>
@@ -563,11 +620,13 @@ ConnsDone ==
     /\ cpc = "conns"
     /\ \A c \in Conns : conn[c] # "sent" /\ ~Due(c)
     /\ owed = {}
+    /\ \A e \in insertOwed : ~e.aged
+    /\ insertOwed' = {[c |-> e.c, aged |-> TRUE] : e \in insertOwed}
     /\ cpc' = "end"
-    /\ UNCHANGED <<clock, passNow, conn, taken, waitedTick, waiting, cancel,
+    /\ UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, waiting, cancel,
                    held, queue, wk, lane, batch, pending, sleeping, eventfd,
                    tableGen, filePresent, sighup, reloads, stopped, laneOpen,
-                   outcomes, staleUse, owed, insertOwed, retried,
+                   outcomes, staleUse, owed, retried,
                    takenVerdict, late, timerPass>>
 
 (***************************************************************************)
@@ -575,7 +634,7 @@ ConnsDone ==
 (***************************************************************************)
 
 SleepUnchanged ==
-    UNCHANGED <<clock, conn, taken, waitedTick, waiting, cancel, held, queue,
+    UNCHANGED <<hist, clock, conn, taken, waitedTick, waiting, cancel, held, queue,
                 wk, lane, batch, tableGen, filePresent, sighup, reloads,
                 stopped, laneOpen, outcomes, staleUse, owed, insertOwed,
                 retried, takenVerdict, late>>
@@ -655,7 +714,7 @@ TimerFire ==
 (***************************************************************************)
 
 StopUnchanged ==
-    UNCHANGED <<clock, passNow, conn, taken, waitedTick, waiting, cancel,
+    UNCHANGED <<hist, clock, passNow, conn, taken, waitedTick, waiting, cancel,
                 held, wk, lane, batch, pending, sleeping, eventfd, tableGen,
                 filePresent, sighup, reloads, outcomes, staleUse, owed,
                 insertOwed, retried, takenVerdict, late, timerPass>>
@@ -727,6 +786,8 @@ Next ==
     \/ \E w \in Workers : WorkerNotify(w)
     \/ \E w \in Workers : WorkerExit(w)
     \/ DrainGate
+    \/ ReadVerdict
+    \/ ReadDone
     \/ Settle
     \/ SettleDone
     \/ Reload
@@ -755,7 +816,7 @@ WorkerStep(w) ==
     \/ WorkerPushFail(w) \/ WorkerSwap(w) \/ WorkerNotify(w) \/ WorkerExit(w)
 
 CoordinatorStep ==
-    \/ DrainGate \/ Settle \/ SettleDone \/ Reload
+    \/ DrainGate \/ ReadVerdict \/ ReadDone \/ Settle \/ SettleDone \/ Reload
     \/ \E c \in Conns : Take(c) \/ Expire(c)
     \/ \E c \in Conns, g \in Gens : UseDecision(<<c, g>>)
     \/ \E c \in Conns : InsertWaiting(c)
@@ -798,7 +859,7 @@ TypeOK ==
     /\ wk \in [Workers -> [st : WorkerSteps, c : 0..NumConns, g : 0..MaxGen]]
     /\ lane \in Seq(Verdict) /\ Len(lane) <= LaneCap /\ batch \in Seq(Verdict)
     /\ pending \in BOOLEAN /\ sleeping \in BOOLEAN /\ eventfd \in BOOLEAN
-    /\ cpc \in {"drain", "settle", "reload", "conns", "end", "wait",
+    /\ cpc \in {"drain", "read", "settle", "reload", "conns", "end", "wait",
                 "blocked", "sleep", "check", "polled"} \cup StopPhases
     /\ tableGen \in Gens /\ filePresent \in BOOLEAN
     /\ sighup \in {"none", "keep", "drop"} /\ reloads \in 0..MaxReloads
@@ -807,6 +868,9 @@ TypeOK ==
     /\ staleUse \in BOOLEAN /\ retried \in BOOLEAN
     /\ takenVerdict \in [Conns -> 0..MaxGen]
     /\ late \in {"none", "late", "timer"} /\ timerPass \in BOOLEAN
+    /\ insertOwed \subseteq [c : Conns, aged : BOOLEAN]
+    /\ hist \in [onLane : SUBSET Conns, onTime : SUBSET Conns,
+                 admitted : BOOLEAN, busyCancelled : BOOLEAN]
 
 \* At most PerSource checks pending per source.
 PerSourceBound == \A s \in Sources : held[s] <= PerSource
@@ -842,6 +906,11 @@ LoadPath ==
     /\ \A c \in Conns \ {1} : conn[c] \in {"absent", "sent", "waiting"}
     /\ \A i \in 1..Len(lane) : lane[i].c = 1
     /\ \A i \in 1..Len(batch) : batch[i].c = 1
+
+\* A CONNECT is answered busy for a full queue only when every job queued
+\* is of a live connection: `Pool::submit` removes the jobs of gone
+\* connections before it refuses, at the submission and at a retry.
+NoBusyBesideCancelled == ~hist.busyCancelled
 
 \* No CONNECT is decided on a verdict computed under a table that is no
 \* longer in force when the decision is used.
@@ -946,11 +1015,13 @@ NoDelayedTakeWitness ==
                          /\ conn[c] = "sent" /\ conn[d] = "sent"
                          /\ d \in waitedTick /\ c \notin waitedTick
 
-\* A verdict on the lane whose CONNECT was closed at its budget after the
-\* verdict's publication (or published after it): cancellation between
-\* publication and drain.
-NoCancelAfterPushWitness ==
-    ~\E i \in 1..Len(lane) : conn[lane[i].c] = "budget"
+\* A CONNECT closed at its budget while its verdict was on the lane,
+\* recorded at the close: cancellation between publication and drain.
+NoCancelAfterPushWitness == hist.onLane = {}
+
+\* A retry under the current table is queued by removing the job of a gone
+\* connection from a queue at depth.
+NoRetainedRetryWitness == ~hist.admitted
 
 \* A check decided in a pass whose clock is past its CONNECT deadline: the
 \* drain runs before the deadline check.
@@ -959,6 +1030,12 @@ NoLateDecisionWitness == late = "none"
 \* The same in a pass the wait's bound began: a verdict already on the
 \* lane when the timer fires is drained first and decided late.
 NoTimerLateDecisionWitness == late # "timer"
+
+\* A CONNECT decided late in a pass the wait's bound began, on a verdict
+\* pushed before its CONNECT deadline: the delay is the wake's, not the
+\* worker's.
+NoOnTimeTimerLateDecisionWitness ==
+    ~(late = "timer" /\ \E c \in hist.onTime : conn[c] = "decided")
 
 \* A worker waits on a full lane.
 NoFullLaneWitness ==
