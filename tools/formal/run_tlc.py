@@ -57,6 +57,7 @@ import shutil
 import subprocess  # nosec B404 - runs the pinned, hash-verified TLC jar only
 import sys
 import tempfile
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +71,8 @@ TLA2TOOLS_URL = (
 )
 TLA2TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
+# The budget of one configuration: TLC is stopped at it and the
+# configuration fails (``timeout``), it is never counted as passed.
 TIMEOUT_SECONDS = 900
 
 EXPECTATIONS = frozenset({"pass", "violation", "deadlock", "liveness"})
@@ -410,14 +413,16 @@ def run_campaign(
     for check in checks:
         if coverage:
             check = dataclasses.replace(check, coverage=True)
+        started = time.monotonic()
         outcome = run_check(check, jar, java)
+        seconds = time.monotonic() - started
         ok = matches(check, outcome)
         failures += not ok
         expected = _expected(check)
         status = "ok  " if ok else "FAIL"
         print(
             f"{status} {check.model}/{check.config.name}: "
-            f"expected {expected}, got {_describe(outcome)}"
+            f"expected {expected}, got {_describe(outcome)}, {seconds:.1f} s"
         )
         if not ok and (verbose or outcome.kind == "error"):
             print(outcome.output, file=sys.stderr)
@@ -439,12 +444,20 @@ def run_campaign(
 
 
 def main(argv: list[str] | None = None) -> int:
+    global TIMEOUT_SECONDS
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("models", nargs="*", help="model names (default: all)")
     parser.add_argument("--list", action="store_true", help="print the model index and exit")
     parser.add_argument("--verbose", action="store_true", help="print TLC output on mismatch")
     parser.add_argument(
         "--coverage", action="store_true", help="run every configuration with -coverage 1"
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help=f"budget of one configuration; over it, it fails (default {TIMEOUT_SECONDS})",
     )
     parser.add_argument(
         "--models-dir",
@@ -480,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
         print_index(sidecars)
         return 0
 
+    TIMEOUT_SECONDS = args.timeout
     java = shutil.which("java")
     if java is None:
         print("java is required to run TLC", file=sys.stderr)

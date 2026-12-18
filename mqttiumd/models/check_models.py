@@ -106,6 +106,7 @@ from __future__ import annotations
 
 import functools
 import importlib.util
+import json
 import os
 import re
 import subprocess  # nosec B404 - runs git with a fixed argv only
@@ -927,4 +928,8 @@ def main(root: Path = MODELS) -> int:
 
 
 if __name__ == "__main__":
+    # ``--directories``: the model directories as a JSON list, one CI job each.
+    if sys.argv[1:] == ["--directories"]:
+        print(json.dumps([directory.name for directory in model_directories(MODELS)]))
+        raise SystemExit(0)
     raise SystemExit(main())
