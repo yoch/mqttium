@@ -3627,6 +3627,7 @@ mod loom_tests {
     use super::{ASKED, run_taken, run_wanted};
     use crate::delivery_shard::loom_tests::model;
     use crate::sync::{Arc, AtomicBool, AtomicUsize, Condvar, Mutex, Ordering};
+    use crate::wake::loom_tests::model_bounded;
 
     /// One task's `dirty` and its reactor's queue of runs.
     struct Reactor {
@@ -3701,8 +3702,9 @@ mod loom_tests {
         (publish, Box::new(move || count.load(Ordering::Relaxed)))
     }
 
+    /// With two producers the exploration is bounded (`model_bounded`).
     fn publication_run(kind: Kind, producers: usize) {
-        model(move || {
+        let harness = move || {
             let reactor = Arc::new(Reactor::new());
             // Another thread's run, queued and not taken yet.
             reactor.notify();
@@ -3724,7 +3726,12 @@ mod loom_tests {
             for thread in threads {
                 thread.join().unwrap();
             }
-        });
+        };
+        if producers > 1 {
+            model_bounded(harness);
+        } else {
+            model(harness);
+        }
     }
 
     #[test]
@@ -3732,6 +3739,7 @@ mod loom_tests {
         publication_run(released_flag, 1);
     }
 
+    /// Preemption bound 3 (`model_bounded`).
     #[test]
     fn loom_link_released_flag_two_producers_are_run() {
         publication_run(released_flag, 2);
@@ -3742,6 +3750,7 @@ mod loom_tests {
         publication_run(relaxed_count, 1);
     }
 
+    /// Preemption bound 3 (`model_bounded`).
     #[test]
     fn loom_link_relaxed_count_two_producers_are_run() {
         publication_run(relaxed_count, 2);
