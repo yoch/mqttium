@@ -680,3 +680,101 @@ fn an_admission_drafted_under_the_old_policy_reaches_the_writer_before_the_page(
         );
     });
 }
+
+/// The sessions `alice` holds.
+fn sessions_of_alice(runtime: &Runtime<'_>) -> usize {
+    runtime
+        .owner
+        .session_owners()
+        .filter(|(_, owner, _)| owner.is_some_and(|o| o.as_slice() == b"alice"))
+        .count()
+}
+
+/// A reload removes `alice`, who holds more offline sessions than the
+/// event's step may revoke in one pass (`SESSION_EXPIRY_PER_TURN`), on
+/// the direct (volatile) store; they are offline, and the broker quiet,
+/// before the request. The pass that takes the request already revokes
+/// some, with no answer of the store read since. In a quiet run at a frozen instant the
+/// event revokes them over several passes, no pass ending more than that
+/// bound, and ends with none of hers left.
+#[test]
+fn a_reload_revokes_many_sessions_of_a_removed_user_within_the_bound_of_a_pass() {
+    const SESSIONS: usize = 2 * super::super::SESSION_EXPIRY_PER_TURN + 3;
+    let mode = crate::writer::StorageMode::Volatile {
+        snapshot_interval: None,
+    };
+    with_settling_store_in(Limits::BOUNDED, mode, 128, |runtime, _, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        for index in 0..SESSIONS {
+            let (generation, _client) = peer(runtime);
+            {
+                let peer = runtime.peers.get_mut(&generation).unwrap();
+                peer.version = Some(codec::Version::V5);
+                peer.auth =
+                    crate::security::PeerAuth::User(SharedBytes::copy_from(b"alice", 64).unwrap());
+            }
+            let client = format!("alice-{index}");
+            runtime
+                .connect_admitted(generation, alice(client.as_bytes(), codec::Version::V5))
+                .unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            runtime.close(generation, "test_offline").unwrap();
+        }
+        until(runtime, |r| {
+            r.owner
+                .session_owners()
+                .filter(|(_, owner, bound)| {
+                    !bound && owner.is_some_and(|o| o.as_slice() == b"alice")
+                })
+                .count()
+                == SESSIONS
+        });
+        quiesce(runtime);
+        let clock = Frozen::at(Instant::now());
+        write_config_of(directory, &[BOB], None);
+        runtime.reload.request.raise();
+        let mut left = SESSIONS;
+        let mut revoking_passes = 0;
+        let mut passes = 0;
+        let mut first_revoking = None;
+        let served = served_frozen(
+            runtime,
+            &clock,
+            false,
+            |_| records(directory, "policy_reload_completed").len() == 1,
+            |r, _| {
+                passes += 1;
+                let now = sessions_of_alice(r);
+                if now < left && first_revoking.is_none() {
+                    first_revoking = Some(passes);
+                }
+                assert!(
+                    left - now <= super::super::SESSION_EXPIRY_PER_TURN,
+                    "{} sessions revoked in one pass",
+                    left - now
+                );
+                revoking_passes += usize::from(now < left);
+                left = now;
+            },
+        );
+        assert!(served.is_ok(), "the event did not end: {served:?}");
+        assert_eq!(
+            sessions_of_alice(runtime),
+            0,
+            "a session of the removed user remains"
+        );
+        assert!(revoking_passes >= 3, "revoked in {revoking_passes} passes");
+        // The sessions were offline and every answer read before the
+        // request: the pass that takes it revokes, from no fresh answer.
+        assert_eq!(
+            first_revoking,
+            Some(1),
+            "the first revocations waited for another pass"
+        );
+        let completed = records(directory, "policy_reload_completed");
+        assert!(
+            completed[0].contains(&format!("\"closed_sessions\":{SESSIONS}")),
+            "{completed:?}"
+        );
+    });
+}
