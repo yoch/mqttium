@@ -79,6 +79,9 @@ struct Queue<V> {
     jobs: VecDeque<Job<V>>,
     depth: usize,
     stopped: bool,
+    /// The jobs the workers may still take (`None`: any), set by a test.
+    #[cfg(test)]
+    pops: Option<usize>,
 }
 
 struct Shared<V> {
@@ -131,6 +134,8 @@ impl<V: Verifier> Pool<V> {
                 jobs: VecDeque::new(),
                 depth: depth.clamp(1, MAX_DEPTH),
                 stopped: false,
+                #[cfg(test)]
+                pops: None,
             }),
             ready: Condvar::new(),
             hashed: std::sync::atomic::AtomicU64::new(0),
@@ -178,6 +183,20 @@ impl<V: Verifier> Pool<V> {
         drop(queue);
         self.shared.ready.notify_one();
         Ok(())
+    }
+
+    /// Reads the hashes computed so far, from any thread.
+    #[cfg(test)]
+    pub fn hashed_probe(&self) -> impl Fn() -> u64 + use<V> {
+        let shared = Arc::clone(&self.shared);
+        move || shared.hashed.load(Ordering::Relaxed)
+    }
+
+    /// The workers take at most `pops` more jobs (`None`: any).
+    #[cfg(test)]
+    pub fn allow_pops(&self, pops: Option<usize>) {
+        self.shared.lock().pops = pops;
+        self.shared.ready.notify_all();
     }
 
     /// The queue holds nothing from now on: every job submitted is refused
@@ -246,7 +265,15 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
                 if queue.stopped {
                     return;
                 }
-                if let Some(job) = queue.jobs.pop_front() {
+                #[cfg(test)]
+                let held = queue.pops == Some(0);
+                #[cfg(not(test))]
+                let held = false;
+                if !held && let Some(job) = queue.jobs.pop_front() {
+                    #[cfg(test)]
+                    if let Some(pops) = queue.pops.as_mut() {
+                        *pops -= 1;
+                    }
                     break job;
                 }
                 queue = shared
