@@ -677,7 +677,8 @@ fn run_wanted(dirty: &SyncAtomicU64, mark: u64) -> bool {
     publication_fence();
     let mut seen = dirty.load(Ordering::Relaxed);
     if seen == 0 {
-        match dirty.compare_exchange(0, mark, Ordering::SeqCst, Ordering::SeqCst) {
+        // After the fence: acquire-release suffices for the claim.
+        match dirty.compare_exchange(0, mark, Ordering::AcqRel, Ordering::Relaxed) {
             Ok(_) => return true,
             Err(now) => seen = now,
         }
