@@ -119,7 +119,12 @@ fn judge_keep_alive(
 }
 
 /// Serves the run until `client` has read `count` PINGRESPs.
-fn pingresps(runtime: &mut Runtime<'_>, client: &mut TcpStream, count: usize) {
+fn pingresps(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    client: &mut TcpStream,
+    count: usize,
+) {
     for _ in 0..count {
         let deadline = Instant::now() + PATIENCE;
         client.set_nonblocking(true).unwrap();
@@ -128,7 +133,26 @@ fn pingresps(runtime: &mut Runtime<'_>, client: &mut TcpStream, count: usize) {
             thread::sleep(Duration::from_millis(1));
         }
         client.set_nonblocking(false).unwrap();
-        assert_eq!(read_frame(client), (0xD0, Vec::new()), "PINGRESP");
+        answered(runtime, generation, try_read_frame(client));
+    }
+}
+
+/// Asserts that `frame` is a PINGRESP; when the connection ended instead,
+/// says how the run ended it.
+fn answered(
+    runtime: &Runtime<'_>,
+    generation: ConnectionGeneration,
+    frame: std::io::Result<(u8, Vec<u8>)>,
+) {
+    let peer = runtime.peers.get(&generation);
+    let ending = (
+        peer.and_then(Peer::closing),
+        peer.and_then(Peer::retire_code),
+        runtime.closing_generations.contains_key(&generation),
+    );
+    match frame {
+        Ok(frame) => assert_eq!(frame, (0xD0, Vec::new()), "PINGRESP"),
+        Err(error) => panic!("no PINGRESP ({error}); the connection's end: {ending:?}"),
     }
 }
 
@@ -150,15 +174,17 @@ fn keep_alive_judged_after_the_record_of_a_plain_turn_runs_from_it() {
         let io = &runtime.peers[&generation].io;
         let heard = io.last_heard().expect("the PINGREQ is recorded heard");
         assert_eq!(io.queued_incoming(), 0, "the lane was offered the PINGREQ");
-        let clock = Frozen::at(past.max(Instant::now()));
-        let (closed, basis) = judge_keep_alive(runtime, generation, clock.now());
+        let (closed, basis) = {
+            let clock = Frozen::at(past.max(Instant::now()));
+            judge_keep_alive(runtime, generation, clock.now())
+        };
         drop(release);
         assert!(
             !closed,
             "Keep Alive closed a peer whose PINGREQ was recorded heard"
         );
         assert_eq!(basis, heard, "Keep Alive runs from the record");
-        pingresps(runtime, &mut client, 1);
+        pingresps(runtime, generation, &mut client, 1);
     });
 }
 
@@ -190,15 +216,17 @@ fn keep_alive_judged_after_the_record_of_a_packet_the_full_lane_refuses_runs_fro
         assert_ne!(io.heard_mark(), first, "the record moved the mark");
         let heard = io.last_heard().expect("recorded heard");
         assert_eq!(io.queued_incoming(), net::INPUT_SLOTS, "the lane held room");
-        let clock = Frozen::at(past.max(Instant::now()));
-        let (closed, basis) = judge_keep_alive(runtime, generation, clock.now());
+        let (closed, basis) = {
+            let clock = Frozen::at(past.max(Instant::now()));
+            judge_keep_alive(runtime, generation, clock.now())
+        };
         drop(release);
         assert!(
             !closed,
             "Keep Alive closed a peer whose PINGREQ was recorded heard"
         );
         assert_eq!(basis, heard, "Keep Alive runs from the record");
-        pingresps(runtime, &mut client, net::INPUT_SLOTS + 1);
+        pingresps(runtime, generation, &mut client, net::INPUT_SLOTS + 1);
     });
 }
 
@@ -253,8 +281,10 @@ fn keep_alive_judged_after_the_last_read_of_a_tls_turn_runs_from_its_record() {
         let read = io.socket_reads() - before;
         let heard = io.last_heard().expect("the PINGREQ is recorded heard");
         assert_eq!(io.queued_incoming(), 0, "the lane was offered the PINGREQ");
-        let clock = Frozen::at(past.max(Instant::now()));
-        let (closed, basis) = judge_keep_alive(runtime, generation, clock.now());
+        let (closed, basis) = {
+            let clock = Frozen::at(past.max(Instant::now()));
+            judge_keep_alive(runtime, generation, clock.now())
+        };
         drop(release);
         assert!(read >= 2, "{read} reads: the records took one each");
         assert!(
@@ -269,7 +299,7 @@ fn keep_alive_judged_after_the_last_read_of_a_tls_turn_runs_from_its_record() {
             thread::sleep(Duration::from_millis(1));
         }
         client.sock.set_nonblocking(false).unwrap();
-        assert_eq!(read_frame(&mut client), (0xD0, Vec::new()), "PINGRESP");
+        answered(runtime, generation, try_read_frame(&mut client));
     });
 }
 
