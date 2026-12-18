@@ -39,10 +39,7 @@
       "MDeadlineWait-reach-work-owed.cfg"
     ]
   },
-  "mutant_actions": {
-    "RemoteArm": "enabled only by Remotes # {}, the comparison configurations of a remote obligation protocol the product does not have; no repaired configuration can fire it",
-    "RemoteCancel": "enabled only by Remotes # {}, as RemoteArm"
-  },
+  "mutant_actions": {},
   "configs": [
     {
       "config": "MDeadlineWait-repaired-safety-lane.cfg",
@@ -54,14 +51,7 @@
         "NoSleepOverRunnable",
         "NoSpinAfterPass",
         "EveryDeferredStrictlyLater"
-      ],
-      "disabled_actions": {
-        "TimerArm": "no core timer in this configuration: the lane and the scalars are checked here, the deadlines in repaired-safety-deadlines",
-        "TimerCancel": "as TimerArm",
-        "PeerArm": "no connection deadline in this configuration: checked in repaired-safety-deadlines",
-        "PeerSlideLater": "as PeerArm",
-        "PeerCancel": "as PeerArm"
-      }
+      ]
     },
     {
       "config": "MDeadlineWait-repaired-safety-deadlines.cfg",
@@ -92,12 +82,8 @@
         "EveryDeferredStrictlyLater"
       ],
       "disabled_actions": {
-        "PeerArm": "no connection deadline: this configuration checks two core timers against the room of one deadline input",
-        "PeerSlideLater": "as PeerArm",
-        "PeerCancel": "as PeerArm",
-        "ScalarArm": "no scalar: checked in repaired-safety-lane and repaired-safety-deadlines",
-        "ArriveWork": "no input: the lane is checked in repaired-safety-lane",
-        "Fill": "no other sender: the lane is checked in repaired-safety-lane",
+        "ArriveWork": "no input: the lane is checked in repaired-safety-lane and repaired-liveness-lane",
+        "Fill": "no other sender: the lane is checked in repaired-safety-lane and repaired-liveness-lane",
         "Release": "no slot is ever taken without inputs or other senders"
       }
     },
@@ -113,26 +99,16 @@
         "EveryDeferredStrictlyLater"
       ],
       "disabled_actions": {
-        "ScalarArm": "no scalar: checked in repaired-safety-lane and repaired-safety-deadlines",
-        "ArriveWork": "no input: the lane is checked in repaired-safety-lane",
-        "Fill": "no other sender: the lane is checked in repaired-safety-lane",
-        "Release": "no slot is ever taken without inputs or other senders",
-        "TimerArm": "no core timer: this configuration checks two connection deadlines due at one pass, both deferred",
-        "TimerCancel": "as TimerArm"
+        "ArriveWork": "no input: the lane is checked in repaired-safety-lane and repaired-liveness-lane",
+        "Fill": "no other sender: the lane is checked in repaired-safety-lane and repaired-liveness-lane",
+        "Release": "no slot is ever taken without inputs or other senders"
       }
     },
     {
       "config": "MDeadlineWait-repaired-liveness-lane.cfg",
       "kind": "repaired",
       "expect": "pass",
-      "property": "Progress",
-      "disabled_actions": {
-        "TimerArm": "no core timer in this configuration: the lane and the scalars are checked here, the deadlines in repaired-safety-deadlines",
-        "TimerCancel": "as TimerArm",
-        "PeerArm": "no connection deadline in this configuration: checked in repaired-safety-deadlines",
-        "PeerSlideLater": "as PeerArm",
-        "PeerCancel": "as PeerArm"
-      }
+      "property": "Progress"
     },
     {
       "config": "MDeadlineWait-repaired-liveness-deadlines.cfg",

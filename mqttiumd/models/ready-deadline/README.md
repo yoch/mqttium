@@ -149,8 +149,11 @@ The repaired state is split by axis, so that each configuration stays
 small: the lane with both scalars; the deadline sources (a core timer, a
 connection deadline with a deferral, the dropped-copies scalar, no
 input); two core timers due at one pass with room for one; two connection
-deadlines deferred by one pass. Each configuration names the actions it
-switches off and where they are checked (`disabled_actions`).
+deadlines deferred by one pass. Each action of `Next` is quantified over its own set
+(`CoreTimers`, `Peers`, `Scalars`, `Remotes`), so an action over a set a
+configuration leaves empty is absent from it; the actions a configuration
+switches off otherwise are named, with where they are checked, in its
+`disabled_actions`. The remote actions exist only in the comparisons.
 
 | Configuration | Kind | Constants | Expected |
 | - | - | - | - |
