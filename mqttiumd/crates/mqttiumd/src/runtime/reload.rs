@@ -109,7 +109,8 @@ pub(super) struct Event {
     cursor: Option<DeliveryId>,
     pub(super) purge_done: bool,
     /// A page deferred by the store is sent again from here.
-    pub(super) retry_at: Option<Instant>,
+    pub(super) retry_at:
+        super::wait_bound::OwedInstant<{ super::wait_bound::DeadlineSource::PolicyReload as u8 }>,
     /// The writer's lane refused the last page offered: it is offered
     /// again once the writer answers something, which wakes the
     /// coordinator.
@@ -159,7 +160,7 @@ impl Event {
             page_out: false,
             cursor: None,
             purge_done: false,
-            retry_at: None,
+            retry_at: super::wait_bound::OwedInstant::NONE,
             page_blocked: false,
             expired: VecDeque::new(),
             expired_refused: false,
@@ -479,7 +480,7 @@ impl Runtime<'_> {
             event.swapped,
             event.page_out,
             event.purge_done,
-            event.retry_at,
+            event.retry_at.get(),
             event.cursor,
         );
         if !swapped {
@@ -572,7 +573,10 @@ impl Runtime<'_> {
         if !event.swapped {
             return !event.page_blocked && self.owner.outbox().business_persists() == 0;
         }
-        if (!event.page_out && !event.purge_done && !event.page_blocked && event.retry_at.is_none())
+        if (!event.page_out
+            && !event.purge_done
+            && !event.page_blocked
+            && event.retry_at.get().is_none())
             || (!event.expired.is_empty() && !event.expired_refused)
         {
             return true;
@@ -592,7 +596,7 @@ impl Runtime<'_> {
         if event.page_out || event.purge_done || event.page_blocked {
             return None;
         }
-        event.retry_at
+        event.retry_at.get()
     }
 
     /// Whether the event holds purged deliveries the drain may take now.
@@ -667,7 +671,7 @@ impl Runtime<'_> {
                 self.progress = self.progress.wrapping_add(1);
                 let event = self.reload.event.as_deref_mut().expect("an event");
                 event.page_out = true;
-                event.retry_at = None;
+                event.retry_at.set(None);
                 event.page_blocked = false;
                 Ok(true)
             }
@@ -689,7 +693,8 @@ impl Runtime<'_> {
         generation: u64,
         result: Result<PolicyPurgePage, ReadError>,
     ) -> Result<(), Failure> {
-        let retry_at = self.clock_now() + PAGE_RETRY;
+        let judged = self.clock_now();
+        let retry_at = judged + PAGE_RETRY;
         let Some(event) = self
             .reload
             .event
@@ -716,7 +721,7 @@ impl Runtime<'_> {
             // An undecided write: the same page is sent again; the new
             // policy stays in force.
             Err(ReadError::Unavailable) => {
-                event.retry_at = Some(retry_at);
+                event.retry_at.defer(judged, retry_at);
                 let cursor = event.cursor;
                 self.events
                     .emit(
@@ -870,7 +875,7 @@ impl Runtime<'_> {
                 event.page_out,
                 event.cursor.is_some(),
                 event.purged_obligations,
-                event.retry_at.is_some(),
+                event.retry_at.get().is_some(),
             )
         })
     }

@@ -32,6 +32,8 @@
 //! computed again. A test build (and the `test-hooks` feature) computes the whole bound
 //! again at every wait and requires the same instant
 //! (`Runtime::check_wait_bound`).
+#[cfg(test)]
+use super::wait_bound::DeadlineSource;
 use super::{IDLE_TICK, Input, Runtime};
 use std::time::{Duration, Instant};
 
@@ -42,32 +44,6 @@ pub(super) const MESSAGE_EXPIRY_SWEEP: Duration = Duration::from_millis(100);
 // `maintenance_due` reads an empty control lane as one with room.
 const _: () = assert!(crate::writer::CONTROL_QUEUE > 0);
 
-/// A scalar obligation of the coordinator.
-#[cfg(any(test, feature = "test-hooks"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Scalar {
-    Maintenance,
-    WillDiscovery,
-    WillBarrier,
-    DirectSnapshot,
-    MessageExpiry,
-    ParkedPage,
-    PolicyReload,
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-impl Scalar {
-    pub(crate) const ALL: [Self; 7] = [
-        Self::Maintenance,
-        Self::WillDiscovery,
-        Self::WillBarrier,
-        Self::DirectSnapshot,
-        Self::MessageExpiry,
-        Self::ParkedPage,
-        Self::PolicyReload,
-    ];
-}
-
 /// A defect a test plants in the instants of one obligation, to show that
 /// the oracle catches it.
 #[cfg(test)]
@@ -75,9 +51,9 @@ impl Scalar {
 pub(crate) enum Planted {
     None,
     /// The obligation never bounds a wait.
-    Missing(Scalar),
+    Missing(DeadlineSource),
     /// The obligation's instant ignores whether it is owed at all.
-    Unguarded(Scalar),
+    Unguarded(DeadlineSource),
 }
 
 #[cfg(test)]
@@ -141,90 +117,53 @@ impl Drop for ReplayStoreSkips {
 }
 
 impl Runtime<'_> {
-    /// The scalar obligations' part of the bound computed from every
-    /// obligation (the oracle of the stored instants, and the planted
-    /// defects of the tests).
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub(super) fn scalar_due_recomputed(&self, now: Instant) -> Option<Instant> {
-        Scalar::ALL
-            .into_iter()
-            .filter_map(|kind| self.scalar_due_of(kind, now))
-            .min()
-    }
-
-    /// The scalar obligation whose instant is `until` (tests: the wake
-    /// census).
+    /// The instant a defect planted in the scalar obligation `source`
+    /// gives it, if one is planted in it (tests).
     #[cfg(test)]
-    pub(super) fn scalar_source(&self, now: Instant, until: Instant) -> &'static str {
-        self.scalar_sources(now, until)
-            .first()
-            .copied()
-            .unwrap_or("scalar")
-    }
-
-    /// Every scalar obligation whose instant is `until`, by the names of
-    /// `scalar_source` (tests: the deadlines tied at a wait's bound).
-    #[cfg(test)]
-    pub(super) fn scalar_sources(&self, now: Instant, until: Instant) -> Vec<&'static str> {
-        Scalar::ALL
-            .into_iter()
-            .filter(|kind| self.scalar_due_of(*kind, now) == Some(until))
-            .map(|kind| match kind {
-                Scalar::Maintenance => "maintenance",
-                Scalar::WillDiscovery => "will-discovery",
-                Scalar::WillBarrier => "will-barrier",
-                Scalar::DirectSnapshot => "direct-snapshot",
-                Scalar::MessageExpiry => "message-expiry",
-                Scalar::ParkedPage => "parked-page",
-                Scalar::PolicyReload => "policy-reload",
-            })
-            .collect()
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub(super) fn scalar_due_of(&self, kind: Scalar, now: Instant) -> Option<Instant> {
-        #[cfg(test)]
+    pub(super) fn planted_scalar(&self, source: DeadlineSource) -> Option<Option<Instant>> {
         match PLANTED.with(std::cell::Cell::get) {
-            Planted::Missing(planted) if planted == kind => return None,
-            Planted::Unguarded(planted) if planted == kind => return self.unguarded(kind),
-            _ => {}
-        }
-        match kind {
-            Scalar::Maintenance => self.maintenance_due(now),
-            Scalar::WillDiscovery => self.will_discovery_due(),
-            Scalar::WillBarrier => self.will_barrier_due(now),
-            Scalar::DirectSnapshot => self.writer.next_snapshot_due(),
-            Scalar::MessageExpiry => self.message_expiry_due(now),
-            // `take_up_expired_parked_pages`, at the start of a drain.
-            Scalar::ParkedPage => self.parked_page_due,
-            // `reload_progress`, which sends the deferred page again.
-            Scalar::PolicyReload => self.reload_due(),
+            Planted::Missing(planted) if planted == source => Some(None),
+            Planted::Unguarded(planted) if planted == source => Some(self.unguarded(source)),
+            _ => None,
         }
     }
 
     /// The instant `kind` would have if it were always owed (tests).
     #[cfg(test)]
-    fn unguarded(&self, kind: Scalar) -> Option<Instant> {
+    fn unguarded(&self, kind: DeadlineSource) -> Option<Instant> {
         match kind {
-            Scalar::Maintenance => self.last_maintenance_flush.checked_add(IDLE_TICK),
-            Scalar::WillDiscovery if self.will_read_prompt() => Some(self.last_will_scan),
-            Scalar::WillDiscovery => self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE),
-            Scalar::WillBarrier => self
+            DeadlineSource::CoreTimers
+            | DeadlineSource::PeerDeadlines
+            | DeadlineSource::CountersSummary
+            | DeadlineSource::QueueDropped
+            | DeadlineSource::SessionExpiry
+            | DeadlineSource::Tick => None,
+            DeadlineSource::Maintenance => self.last_maintenance_flush.checked_add(IDLE_TICK),
+            DeadlineSource::WillDiscovery if self.will_read_prompt() => Some(self.last_will_scan),
+            DeadlineSource::WillDiscovery => {
+                self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
+            }
+            DeadlineSource::WillBarrier => self
                 .will_connects
                 .values()
                 .map(|pending| pending.retry_at)
                 .min(),
-            Scalar::DirectSnapshot => self
+            DeadlineSource::DirectSnapshot => self
                 .writer
                 .snapshot_state()
                 .and_then(|(last, interval, _)| last.checked_add(interval)),
-            Scalar::MessageExpiry => self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP),
-            Scalar::ParkedPage => self.parked_page_due.or(Some(self.last_message_clock_sync)),
-            Scalar::PolicyReload => self
+            DeadlineSource::MessageExpiry => {
+                self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP)
+            }
+            DeadlineSource::ParkedPage => self
+                .parked_page_due
+                .get()
+                .or(Some(self.last_message_clock_sync)),
+            DeadlineSource::PolicyReload => self
                 .reload
                 .event
                 .as_deref()
-                .and_then(|event| event.retry_at),
+                .and_then(|event| event.retry_at.get()),
         }
     }
 
@@ -303,7 +242,7 @@ impl Runtime<'_> {
     /// flight or its answer waits as an input, and nothing while the
     /// writer's control lane refused the submission.
     #[cfg(any(test, feature = "test-hooks"))]
-    fn message_expiry_due(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn message_expiry_due(&self, now: Instant) -> Option<Instant> {
         if self.message_expiry_blocked {
             return None;
         }
@@ -328,6 +267,7 @@ impl Runtime<'_> {
     /// the store deferred it ends.
     fn message_expiry_retry_at(&self, now: Instant) -> Instant {
         self.message_expiry_deferred
+            .get()
             .map_or(now, |deferred| deferred.max(now))
     }
 
@@ -414,11 +354,13 @@ impl Runtime<'_> {
             );
         }
         if until.is_some_and(|until| until <= now) {
+            // The scalar obligations as this oracle finds them, the other
+            // sources as the bound's oracle reads them.
             let due = owed.iter().any(|(_, at)| *at <= now)
-                || self.timers.values().any(|at| *at <= now)
-                || self.peer_deadlines.earliest().is_some_and(|at| at <= now)
-                || self.session_wait_until(now).is_some_and(|at| at <= now)
-                || self.counters_due.is_some_and(|at| at <= now);
+                || DeadlineSource::ALL
+                    .into_iter()
+                    .filter(|source| !source.scalar())
+                    .any(|source| self.deadline_of(source, now).is_some_and(|at| at <= now));
             assert!(
                 due,
                 "nothing is due, yet the coordinator would wait zero: {:?}",
@@ -426,13 +368,13 @@ impl Runtime<'_> {
             );
         }
         let _replay = ReplayStoreSkips::of(store_skips);
-        for kind in Scalar::ALL {
+        for kind in DeadlineSource::ALL.into_iter().filter(|kind| kind.scalar()) {
             let found = owed
                 .iter()
                 .filter(|(owed, _)| *owed == kind)
                 .map(|(_, at)| (*at).max(now))
                 .min();
-            let counted = self.scalar_due_of(kind, now).map(|at| at.max(now));
+            let counted = self.deadline_of(kind, now).map(|at| at.max(now));
             assert!(
                 counted == found,
                 "the coordinator owes {kind:?} in {:?} and its wait counts it in {:?}: {}",
@@ -444,7 +386,7 @@ impl Runtime<'_> {
     }
 
     /// Each scalar obligation owed, with its instant.
-    fn owed_scalars(&self, now: Instant, store_skips: bool) -> Vec<(Scalar, Instant)> {
+    fn owed_scalars(&self, now: Instant, store_skips: bool) -> Vec<(DeadlineSource, Instant)> {
         let mut owed = Vec::new();
         // The untried control inputs that take control room: an answer of
         // the store holds the room its permit reserved.
@@ -473,7 +415,7 @@ impl Runtime<'_> {
                 || self.receipt_pressure_blocked
                 || span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS);
             owed.push((
-                Scalar::Maintenance,
+                DeadlineSource::Maintenance,
                 if urgent {
                     now
                 } else {
@@ -492,7 +434,7 @@ impl Runtime<'_> {
             && crate::writer::CONTROL_QUEUE > control_taken
         {
             owed.push((
-                Scalar::WillDiscovery,
+                DeadlineSource::WillDiscovery,
                 if self.will_read_prompt() {
                     self.last_will_scan
                 } else {
@@ -520,12 +462,12 @@ impl Runtime<'_> {
                 }
             };
             if owed_now {
-                owed.push((Scalar::WillBarrier, pending.retry_at));
+                owed.push((DeadlineSource::WillBarrier, pending.retry_at));
             }
         }
         // The direct store's snapshot: `DirectWriter::maybe_periodic_snapshot`.
         if let Some((last, interval, true)) = self.writer.snapshot_state() {
-            owed.push((Scalar::DirectSnapshot, last + interval));
+            owed.push((DeadlineSource::DirectSnapshot, last + interval));
         }
         // The message-expiry sweep: `expire_messages_at`.
         if !self.message_expiry_blocked {
@@ -538,12 +480,13 @@ impl Runtime<'_> {
                     if self.message_expiry_retry {
                         let at = self
                             .message_expiry_deferred
+                            .get()
                             .map_or(now, |deferred| deferred.max(now));
-                        owed.push((Scalar::MessageExpiry, at));
+                        owed.push((DeadlineSource::MessageExpiry, at));
                     }
                 }
                 (None, Some(_), _) => {}
-                (None, None, Some(_)) => owed.push((Scalar::MessageExpiry, now)),
+                (None, None, Some(_)) => owed.push((DeadlineSource::MessageExpiry, now)),
                 (None, None, None) => {
                     let skipped = super::skips_empty_message_expiry_sweeps()
                         && self.message_expiry_observation.map(|o| o.domain)
@@ -552,7 +495,7 @@ impl Runtime<'_> {
                         && store_skips;
                     if !skipped {
                         owed.push((
-                            Scalar::MessageExpiry,
+                            DeadlineSource::MessageExpiry,
                             self.message_expiry_scan + Duration::from_millis(100),
                         ));
                     }
@@ -585,7 +528,10 @@ impl Runtime<'_> {
                     })
             });
         if expiring_row {
-            owed.push((Scalar::ParkedPage, self.parked_page_due.unwrap_or(now)));
+            owed.push((
+                DeadlineSource::ParkedPage,
+                self.parked_page_due.get().unwrap_or(now),
+            ));
         }
         // The page of a policy reload the store deferred: sent again by
         // `reload_progress` at its instant, unless a page is out, the
@@ -593,9 +539,9 @@ impl Runtime<'_> {
         // wakes the coordinator).
         if let Some(event) = self.reload.event.as_deref()
             && !(event.page_out || event.purge_done || event.page_blocked)
-            && let Some(at) = event.retry_at
+            && let Some(at) = event.retry_at.get()
         {
-            owed.push((Scalar::PolicyReload, at));
+            owed.push((DeadlineSource::PolicyReload, at));
         }
         owed
     }

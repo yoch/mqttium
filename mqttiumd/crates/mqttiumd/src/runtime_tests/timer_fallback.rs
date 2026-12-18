@@ -394,7 +394,7 @@ fn a_nearer_instant_shortens_the_re_check() {
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         let _untick = Untick::on(Planted::OpenFails);
         detached(runtime, b"nearer", 600);
-        runtime.counters_due = None;
+        runtime.counters_due.set(None);
         // Passes until what the detach left owed is done: the re-check
         // alone bounds the wait.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -402,7 +402,7 @@ fn a_nearer_instant_shortens_the_re_check() {
             let now = Instant::now();
             assert!(now < deadline, "the re-check never bounds the wait alone");
             runtime.turn_at(now).unwrap();
-            runtime.counters_due = None;
+            runtime.counters_due.set(None);
             if runtime.wait_until(now) == Some(now + TIMER_FALLBACK_RECHECK) {
                 break now;
             }
@@ -412,7 +412,9 @@ fn a_nearer_instant_shortens_the_re_check() {
             runtime.session_deadlines.fallback(&*clock),
             Some(Fallback::Unavailable)
         );
-        runtime.counters_due = Some(now + Duration::from_millis(5));
+        runtime
+            .counters_due
+            .set(Some(now + Duration::from_millis(5)));
         assert_eq!(
             runtime.wait_until(now),
             Some(now + Duration::from_millis(5)),

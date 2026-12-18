@@ -84,8 +84,8 @@ fn bound_holds_the_retry(runtime: &Runtime<'_>) {
     let now = Instant::now();
     let bound = runtime.wait_until(now);
     for deferred in [
-        runtime.message_expiry_deferred,
-        runtime.clock_checkpoint_deferred,
+        runtime.message_expiry_deferred.get(),
+        runtime.clock_checkpoint_deferred.get(),
     ]
     .into_iter()
     .flatten()
@@ -117,9 +117,9 @@ fn until_done(
             "the step completes: sent {sent}, expiry request {:?} retry {} deferred {:?}, clock checkpoint {:?} deferred {:?}",
             runtime.message_expiry_request,
             runtime.message_expiry_retry,
-            runtime.message_expiry_deferred,
+            runtime.message_expiry_deferred.get(),
             runtime.clock_checkpoint,
-            runtime.clock_checkpoint_deferred
+            runtime.clock_checkpoint_deferred.get()
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -239,7 +239,7 @@ fn a_deferred_retry_is_a_source_of_the_wait_bound_and_the_oracle_agrees() {
             runtime.message_expiry_input = None;
             runtime.message_expiry_retry = true;
             let at = now + crate::runtime::MAINTENANCE_DEFERRED;
-            runtime.message_expiry_deferred = Some(at);
+            runtime.message_expiry_deferred.set(Some(at));
             runtime.scalars_moved();
             // `wait_until` runs the oracle at this wait (`check_wait_bound`).
             let bound = runtime.wait_until(now);
@@ -256,10 +256,10 @@ fn a_deferred_retry_is_a_source_of_the_wait_bound_and_the_oracle_agrees() {
 
             runtime.message_expiry_request = None;
             runtime.message_expiry_retry = false;
-            runtime.message_expiry_deferred = None;
+            runtime.message_expiry_deferred.set(None);
             runtime.clock_checkpoint = None;
             let deferred = runtime.clock_now() + Duration::from_secs(3600);
-            runtime.clock_checkpoint_deferred = Some(deferred);
+            runtime.clock_checkpoint_deferred.set(Some(deferred));
             runtime.scalars_moved();
             // The oracle of the session deadlines and of the bound at this wait.
             let _ = runtime.wait_until(runtime.clock_now());

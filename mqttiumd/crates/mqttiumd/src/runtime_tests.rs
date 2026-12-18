@@ -376,7 +376,7 @@ fn with_runtime_at(
         message_expiry_request: None,
         message_expiry_retry: false,
         message_expiry_retry_attempts: 0,
-        message_expiry_deferred: None,
+        message_expiry_deferred: super::wait_bound::OwedInstant::NONE,
         message_expiry_observation: None,
         message_expiry_after: None,
         message_expiry_scan: Instant::now(),
@@ -385,7 +385,7 @@ fn with_runtime_at(
         message_scan_left: false,
         session_scan_left: false,
         pass_now: None,
-        counters_due: None,
+        counters_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),
         message_expiry_refused: false,
         message_expiry_blocked: false,
@@ -399,7 +399,7 @@ fn with_runtime_at(
         system_clock: boot.system_clock,
         clock_anchor: boot.clock_anchor,
         clock_checkpoint: None,
-        clock_checkpoint_deferred: None,
+        clock_checkpoint_deferred: super::wait_bound::OwedInstant::NONE,
         last_clock_checkpoint: Instant::now(),
         checkpoint_degraded: false,
         expiry_timers: BTreeMap::new(),
@@ -459,7 +459,7 @@ fn with_runtime_at(
         deferred_inputs: VecDeque::new(),
         parked_pages: Vec::new(),
         parked_room: (0, 0),
-        parked_page_due: None,
+        parked_page_due: super::wait_bound::OwedInstant::NONE,
         owner_message_time: None,
         deferred_by_conn: FlatMap::new(),
         business_reserve: Limits::BOUNDED.control_reserve(),
@@ -5346,7 +5346,7 @@ fn a_count_taken_by_the_drain_it_raced_owes_one_empty_summary() {
         let start = Instant::now();
         runtime.turn_at(start).unwrap();
         let due = start + COUNTERS_INTERVAL;
-        assert_eq!(runtime.counters_due, Some(due));
+        assert_eq!(runtime.counters_due.get(), Some(due));
         let racing = producer.clone();
         crate::events::BETWEEN_CLEAR_AND_TAKES.with(|seam| {
             *seam.borrow_mut() = Some(Box::new(move || racing.tally("frame_queued")));
@@ -5358,7 +5358,7 @@ fn a_count_taken_by_the_drain_it_raced_owes_one_empty_summary() {
             "the drain takes the count that raced it"
         );
         assert_eq!(
-            runtime.counters_due,
+            runtime.counters_due.get(),
             Some(due + COUNTERS_INTERVAL),
             "the race's announcement owes one more summary"
         );
@@ -5368,7 +5368,11 @@ fn a_count_taken_by_the_drain_it_raced_owes_one_empty_summary() {
             1,
             "an empty summary written"
         );
-        assert_eq!(runtime.counters_due, None, "owed after the empty summary");
+        assert_eq!(
+            runtime.counters_due.get(),
+            None,
+            "owed after the empty summary"
+        );
     });
 }
 
@@ -11441,7 +11445,7 @@ fn direct_runtime<'a>(
         message_expiry_request: None,
         message_expiry_retry: false,
         message_expiry_retry_attempts: 0,
-        message_expiry_deferred: None,
+        message_expiry_deferred: super::wait_bound::OwedInstant::NONE,
         message_expiry_observation: None,
         message_expiry_after: None,
         message_expiry_scan: Instant::now(),
@@ -11450,7 +11454,7 @@ fn direct_runtime<'a>(
         message_scan_left: false,
         session_scan_left: false,
         pass_now: None,
-        counters_due: None,
+        counters_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),
         message_expiry_refused: false,
         message_expiry_blocked: false,
@@ -11464,7 +11468,7 @@ fn direct_runtime<'a>(
         system_clock: boot.system_clock,
         clock_anchor: boot.clock_anchor,
         clock_checkpoint: None,
-        clock_checkpoint_deferred: None,
+        clock_checkpoint_deferred: super::wait_bound::OwedInstant::NONE,
         last_clock_checkpoint: Instant::now(),
         checkpoint_degraded: false,
         expiry_timers: BTreeMap::new(),
@@ -11524,7 +11528,7 @@ fn direct_runtime<'a>(
         deferred_inputs: VecDeque::new(),
         parked_pages: Vec::new(),
         parked_room: (0, 0),
-        parked_page_due: None,
+        parked_page_due: super::wait_bound::OwedInstant::NONE,
         owner_message_time: None,
         deferred_by_conn: FlatMap::new(),
         business_reserve: limits.control_reserve(),

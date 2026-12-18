@@ -14,7 +14,7 @@ use super::scalar_snapshot::{open_persistent, with_snapshotting_runtime};
 use super::scalar_waits::*;
 use super::scalar_will_barrier::pending_barrier;
 use super::*;
-use crate::runtime::wait_bound::{PLANTED, Planted, Source};
+use crate::runtime::wait_bound::{DeadlineSource, PLANTED, Planted};
 
 /// The defect planted, for this thread until dropped.
 struct Plant;
@@ -30,6 +30,12 @@ impl Drop for Plant {
     fn drop(&mut self) {
         PLANTED.with(|planted| planted.set(Planted::None));
     }
+}
+
+thread_local! {
+    /// The witnesses plant the omission of their source
+    /// (`Planted::Missing`) in place of its stale reading.
+    static OMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The message of the panic `act` ends in, if any.
@@ -57,6 +63,11 @@ fn caught(
 ) {
     rest(runtime, clock);
     let now = clock.now();
+    // The omission of the source in place of its stale reading.
+    let defect = match defect {
+        Planted::Stale(source) if OMITTED.with(std::cell::Cell::get) => Planted::Missing(source),
+        defect => defect,
+    };
     let _plant = Plant::on(defect);
     runtime.scalars_moved();
     assert_eq!(runtime.wait_bound(now), None, "not at rest");
@@ -77,12 +88,17 @@ fn a_core_timer_read_stale_is_caught() {
         let _uncapped = Uncapped::on();
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
-        caught(runtime, &clock, Planted::Stale(Source::Timers), |r, now| {
-            r.timers.insert(
-                mqttiumd_contract::ids::DeadlineToken::new(u64::MAX),
-                now + Duration::from_millis(5),
-            );
-        });
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::CoreTimers),
+            |r, now| {
+                r.timers.insert(
+                    mqttiumd_contract::ids::DeadlineToken::new(u64::MAX),
+                    now + Duration::from_millis(5),
+                );
+            },
+        );
     });
 }
 
@@ -93,14 +109,19 @@ fn a_connection_deadline_read_stale_is_caught() {
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
         let mut socket = None;
-        caught(runtime, &clock, Planted::Stale(Source::Peers), |r, _| {
-            let (generation, client) = peer(r);
-            socket = Some(client);
-            let peer = r.peers.get_mut(&generation).unwrap();
-            r.peer_deadlines
-                .arm(generation, peer, r.started, r.credit_progress);
-            assert!(r.peer_deadlines.earliest().is_some(), "no deadline armed");
-        });
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::PeerDeadlines),
+            |r, _| {
+                let (generation, client) = peer(r);
+                socket = Some(client);
+                let peer = r.peers.get_mut(&generation).unwrap();
+                r.peer_deadlines
+                    .arm(generation, peer, r.started, r.credit_progress);
+                assert!(r.peer_deadlines.earliest().is_some(), "no deadline armed");
+            },
+        );
         drop(socket);
     });
 }
@@ -114,9 +135,9 @@ fn a_counters_summary_read_stale_is_caught() {
         caught(
             runtime,
             &clock,
-            Planted::Stale(Source::Counters),
+            Planted::Stale(DeadlineSource::CountersSummary),
             |r, now| {
-                r.counters_due = Some(now + Duration::from_millis(5));
+                r.counters_due.set(Some(now + Duration::from_millis(5)));
             },
         );
     });
@@ -131,9 +152,9 @@ fn a_parked_page_expiry_read_stale_is_caught() {
         caught(
             runtime,
             &clock,
-            Planted::Stale(Source::ParkedPage),
+            Planted::Stale(DeadlineSource::ParkedPage),
             |r, now| {
-                r.parked_page_due = Some(now + Duration::from_millis(5));
+                r.parked_page_due.set(Some(now + Duration::from_millis(5)));
             },
         );
     });
@@ -145,28 +166,33 @@ fn a_session_deadline_read_stale_is_caught() {
         let _uncapped = Uncapped::on();
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
-        caught(runtime, &clock, Planted::Stale(Source::Sessions), |r, _| {
-            // A detached session's timer owes the clock checkpoint.
-            r.expiry_timers.insert(
-                SessionId::new(7),
-                ExpiryTimer {
-                    guard: SessionGuard {
-                        session: SessionId::new(7),
-                        opened_by: None,
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::SessionExpiry),
+            |r, _| {
+                // A detached session's timer owes the clock checkpoint.
+                r.expiry_timers.insert(
+                    SessionId::new(7),
+                    ExpiryTimer {
+                        guard: SessionGuard {
+                            session: SessionId::new(7),
+                            opened_by: None,
+                        },
+                        detached: SessionDetachment {
+                            operation: OperationId::new(
+                                StoreIncarnation::new(1),
+                                RunEpoch::new(1),
+                                LogicalOwnerId::new(0),
+                                OperationSeq::new(7),
+                            ),
+                            deadline: None,
+                        },
+                        queued: false,
                     },
-                    detached: SessionDetachment {
-                        operation: OperationId::new(
-                            StoreIncarnation::new(1),
-                            RunEpoch::new(1),
-                            LogicalOwnerId::new(0),
-                            OperationSeq::new(7),
-                        ),
-                        deadline: None,
-                    },
-                    queued: false,
-                },
-            );
-        });
+                );
+            },
+        );
     });
 }
 
@@ -176,11 +202,16 @@ fn the_tick_read_stale_is_caught() {
         let _uncapped = Uncapped::on();
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
-        caught(runtime, &clock, Planted::Stale(Source::Tick), |_, _| {
-            // The tick bounds every wait again (`_uncapped` restores the
-            // test's setting).
-            UNCAPPED_IDLE.with(|uncapped| uncapped.set(false));
-        });
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::Tick),
+            |_, _| {
+                // The tick bounds every wait again (`_uncapped` restores the
+                // test's setting).
+                UNCAPPED_IDLE.with(|uncapped| uncapped.set(false));
+            },
+        );
     });
 }
 
@@ -207,7 +238,7 @@ fn a_will_discovery_read_stale_is_caught() {
         caught(
             runtime,
             &clock,
-            Planted::Stale(Source::WillDiscovery),
+            Planted::Stale(DeadlineSource::WillDiscovery),
             |r, now| {
                 r.last_will_scan = now - Duration::from_millis(40);
                 r.close(generation, "test_close").unwrap();
@@ -224,9 +255,14 @@ fn a_direct_snapshot_read_stale_is_caught() {
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
         let mut socket = None;
-        caught(runtime, &clock, Planted::Stale(Source::Snapshot), |r, _| {
-            socket = Some(open_persistent(r, b"oracle-snapshot").1);
-        });
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::DirectSnapshot),
+            |r, _| {
+                socket = Some(open_persistent(r, b"oracle-snapshot").1);
+            },
+        );
         drop(socket);
     });
 }
@@ -240,7 +276,7 @@ fn a_skipped_sweep_read_stale_is_caught() {
         caught(
             runtime,
             &clock,
-            Planted::Stale(Source::SkippedSweep),
+            Planted::Stale(DeadlineSource::MessageExpiry),
             |r, _| {
                 // The last observation of the message clock is forgotten:
                 // the next sweep is not skipped.
@@ -292,11 +328,13 @@ fn a_scalar_instant_read_stale_behind_the_tick_is_caught() {
         // The tick bounds every wait again (`_uncapped` restores the
         // test's setting).
         UNCAPPED_IDLE.with(|uncapped| uncapped.set(false));
-        let _plant = Plant::on(Planted::Stale(Source::ParkedPage));
+        let _plant = Plant::on(Planted::Stale(DeadlineSource::ParkedPage));
         runtime.scalars_moved();
         assert_eq!(runtime.wait_bound(now), now.checked_add(IDLE_TICK));
         let message = panic_of(|| {
-            runtime.parked_page_due = Some(now + Duration::from_millis(50));
+            runtime
+                .parked_page_due
+                .set(Some(now + Duration::from_millis(50)));
             assert_eq!(runtime.wait_bound(now), now.checked_add(IDLE_TICK));
         })
         .expect("the stale scalar instant passed the oracle");
@@ -332,4 +370,119 @@ fn a_removed_timer_kept_as_the_earliest_is_caught() {
             "caught for another reason: {message}"
         );
     });
+}
+
+#[test]
+fn a_dropped_copies_record_read_stale_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::QueueDropped),
+            |r, now| {
+                let journal = &mut r.queue_dropped;
+                let held = journal.pending.get_or_insert_default(SessionId::new(7));
+                *held = (
+                    Some(now + Duration::from_millis(5) - QUEUE_DROPPED_INTERVAL),
+                    1,
+                );
+                journal.due.set(journal.due_recomputed());
+            },
+        );
+    });
+}
+
+#[test]
+fn a_maintenance_read_stale_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::Maintenance),
+            |r, _| {
+                r.maintenance_needed = true;
+            },
+        );
+    });
+}
+
+#[test]
+fn a_will_barrier_read_stale_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let mut socket = None;
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::WillBarrier),
+            |r, now| {
+                let (_, client) =
+                    pending_barrier(r, b"stale-barrier", now + Duration::from_millis(5), None);
+                socket = Some(client);
+            },
+        );
+        drop(socket);
+    });
+}
+
+#[test]
+fn a_deferred_reload_page_read_stale_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::PolicyReload),
+            |r, now| {
+                r.reload_begin_rules(super::reconcile_schedules::narrowing_rules());
+                let event = r.reload.event.as_deref_mut().expect("an event");
+                event.retry_at.set(Some(now + Duration::from_millis(5)));
+            },
+        );
+    });
+}
+
+/// The witness, for `source`, that the oracle of the bound catches a
+/// stale reading of it: every source has one (no wildcard).
+pub(super) fn stale_witness(source: DeadlineSource) -> fn() {
+    match source {
+        DeadlineSource::CoreTimers => a_core_timer_read_stale_is_caught,
+        DeadlineSource::PeerDeadlines => a_connection_deadline_read_stale_is_caught,
+        DeadlineSource::CountersSummary => a_counters_summary_read_stale_is_caught,
+        DeadlineSource::QueueDropped => a_dropped_copies_record_read_stale_is_caught,
+        DeadlineSource::SessionExpiry => a_session_deadline_read_stale_is_caught,
+        DeadlineSource::Tick => the_tick_read_stale_is_caught,
+        DeadlineSource::Maintenance => a_maintenance_read_stale_is_caught,
+        DeadlineSource::WillDiscovery => a_will_discovery_read_stale_is_caught,
+        DeadlineSource::WillBarrier => a_will_barrier_read_stale_is_caught,
+        DeadlineSource::DirectSnapshot => a_direct_snapshot_read_stale_is_caught,
+        DeadlineSource::MessageExpiry => a_skipped_sweep_read_stale_is_caught,
+        DeadlineSource::ParkedPage => a_parked_page_expiry_read_stale_is_caught,
+        DeadlineSource::PolicyReload => a_deferred_reload_page_read_stale_is_caught,
+    }
+}
+
+/// The witness, for `source`, that the oracle of the bound catches its
+/// omission from the wait (`Planted::Missing`): the stale witness's act,
+/// with the source never read.
+pub(super) fn omission_witness(source: DeadlineSource) {
+    struct Omitted;
+    impl Drop for Omitted {
+        fn drop(&mut self) {
+            OMITTED.with(|omitted| omitted.set(false));
+        }
+    }
+    OMITTED.with(|omitted| omitted.set(true));
+    let _omitted = Omitted;
+    stale_witness(source)();
 }
