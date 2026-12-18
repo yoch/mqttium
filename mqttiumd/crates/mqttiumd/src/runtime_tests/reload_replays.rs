@@ -610,3 +610,73 @@ fn a_refused_batch_of_purged_deliveries_is_applied_once_after_a_release() {
         );
     });
 }
+
+/// The guard of the model's `NoBusinessDrain` mutant: an admission
+/// drafted under the old policy is still in the box when the event
+/// begins, the writer's lane full. The writer frees its lane after the
+/// pass's dispatch and before the event's step: the step sends no page
+/// while that admission waits, so the admission reaches the writer before
+/// the event's first page (the visibility point), and the purge removes
+/// its copy for the narrowed subscriber.
+#[test]
+fn an_admission_drafted_under_the_old_policy_reaches_the_writer_before_the_page() {
+    with_runtime(128, |runtime, directory| {
+        runtime.owner.set_queue_limit(1000);
+        let (subscriber, mut sub) = connected(runtime, b"narrowed");
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut sub).0, 0x90);
+        runtime.close(subscriber, "test_offline").unwrap();
+        runtime.drain_inputs().unwrap();
+        let (source, mut publisher) = connected(runtime, b"publisher");
+        let mut lane = Lane::on(runtime);
+        lane.fill();
+        runtime.packet(source, 0x32, publish_body(1)).unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        assert_eq!(
+            runtime.owner.outbox().business_persists(),
+            1,
+            "the admission is not drafted in the box"
+        );
+        runtime.reload_begin_rules(narrowing_rules());
+        runtime.dispatch().unwrap();
+        lane.free();
+        runtime.reload_progress(Instant::now()).unwrap();
+        assert_eq!(
+            runtime.reload_pages().map(|pages| pages.0),
+            Some(false),
+            "the event's page was sent before the admission drafted under the old policy"
+        );
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.reload.event.is_some() {
+            assert!(Instant::now() < deadline, "the event did not end");
+            lane.forward();
+            pump(runtime);
+            runtime.reload_progress(Instant::now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let first = |kind| lane.sent.iter().position(|sent| *sent == kind);
+        assert!(
+            first("persist")
+                .is_some_and(|persist| first("page").is_some_and(|page| persist < page)),
+            "the writer's order: {:?}",
+            lane.sent
+        );
+        lane.release(runtime);
+        let (kind, body) = read_frame(&mut publisher);
+        assert_eq!(
+            (kind, body.get(2)),
+            (0x40, None),
+            "the publication's PUBACK"
+        );
+        assert_eq!(obligations(directory), 0, "the narrowed copy was kept");
+        let completed = records(directory, "policy_reload_completed");
+        assert!(
+            completed[0].contains("\"purged_obligations\":1"),
+            "{completed:?}"
+        );
+    });
+}
