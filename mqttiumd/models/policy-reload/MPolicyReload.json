@@ -300,7 +300,11 @@
       "config": "MPolicyReload-reach-sweep-done-after-refusal.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoSweepDoneAfterRefusalWitness"
+      "invariant": "NoSweepDoneAfterRefusalWitness",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "a runtime test in which the core is full, the drain refuses the last page's batch while the message-expiry sweep's answer is outstanding, the answer that frees the core is read on the next pass and the batch is taken, and the sweep's answer comes after; it needs the sweep's control answer held by the test (the writer's control lane replaced as the ordinary lane is in reload_replays.rs) and a sweep request outstanding at the refusal"
+      }
     },
     {
       "config": "MPolicyReload-reach-last-event.cfg",
@@ -370,7 +374,11 @@
       "config": "MPolicyReload-reach-late-room-answer.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoLateRoomAnswerWitness"
+      "invariant": "NoLateRoomAnswerWitness",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "a runtime test in which the answer that frees the lifecycle's room arrives after a pass's writer_results: no revocation queued in that pass, its signal starts another, which queues it; the room is crate::writer::SESSIONS expiries, so it needs a test-only bound on the room consulted by Runtime::revocation_queueable"
+      }
     },
     {
       "config": "MPolicyReload-released-missing-retry-instant.cfg",
@@ -445,12 +453,10 @@
       "expect": "violation",
       "invariant": "NoSweepAnswerDiscarded",
       "fixed_by": "d80757ada",
-      "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_progress.rs",
-          "test": "a_purge_page_read_before_a_sweeps_answer_loses_neither"
-        }
-      ],
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "a runtime test in which the core is full, the drain refuses the last page's batch while the message-expiry sweep's answer is outstanding, the answer that frees the core is read on the next pass and the batch is taken, and the sweep's answer comes after; it needs the sweep's control answer held by the test (the writer's control lane replaced as the ordinary lane is in reload_replays.rs) and a sweep request outstanding at the refusal"
+      },
       "allow_deadlock": "the shipped defect also stalls the event (its batch never reaches the core) before the sweep's answer is discarded on some schedules"
     },
     {
