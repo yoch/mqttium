@@ -392,3 +392,93 @@ fn a_byte_and_silence_is_closed_at_the_keep_alive_deadline() {
         );
     });
 }
+
+/// How long the whole process stops inside a pass in the witnesses below:
+/// longer than the grace.
+const STOP: Duration = net::PARTIAL_PACKET_TIMEOUT.saturating_add(Duration::from_secs(1));
+
+/// The check of `generation` in a pass whose clock was read at `pass`,
+/// the process having stopped since then until the frozen clock: what a
+/// stop between the pass's clock read and the check leaves.
+fn checked_after_a_stop(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    pass: Instant,
+) {
+    runtime.pass_now = Some(pass);
+    let checked = runtime.peer_deadline_check(generation, pass, false, false);
+    runtime.pass_now = None;
+    checked.unwrap();
+}
+
+/// The process stops for longer than the grace after a pass read its
+/// clock, past the Keep Alive of a peer whose PINGREQ, sent in time, its
+/// transport read and has not recorded, and before the pass's check
+/// reaches the peer: the deferral the check records gives the grace from
+/// when the broker runs again, not from the pass's stale clock. The next
+/// pass defers the judgment again, and the PINGREQ is served in the pass
+/// its lane's signal causes.
+#[test]
+fn a_stop_inside_a_pass_does_not_spend_the_read_grace() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = keep_alive_peer(runtime, &pool, b"defer-stopped");
+        let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
+        let pass = keep_alive_due(runtime, generation);
+        let clock = frozen_at(pass + STOP);
+        checked_after_a_stop(runtime, generation, pass);
+        assert!(!ended(runtime, generation), "closed in its deferral");
+        runtime.turn_at(clock.now()).unwrap();
+        let open = !ended(runtime, generation);
+        drop(release);
+        assert!(
+            open,
+            "a stop inside a pass spent the grace of a PINGREQ sent in time"
+        );
+        served_on_signal(runtime, &clock, |r| {
+            readable(&mut client) || ended(r, generation)
+        });
+        assert_eq!(read_frame(&mut client), (0xD0, Vec::new()), "PINGRESP");
+        assert!(!ended(runtime, generation));
+    });
+}
+
+/// After the same stop, a peer whose transport never records what it
+/// read is still closed for Keep Alive once the grace has passed from
+/// when the broker ran again: the stop moves the grace's start, not its
+/// bound.
+#[test]
+fn a_stop_inside_a_pass_leaves_the_read_grace_bounded() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = keep_alive_peer(runtime, &pool, b"defer-stopped-held");
+        let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
+        let pass = keep_alive_due(runtime, generation);
+        let clock = frozen_at(pass + STOP);
+        let resumed = clock.now();
+        checked_after_a_stop(runtime, generation, pass);
+        let mut closed_at = None;
+        served_passes(
+            runtime,
+            &clock,
+            resumed + net::PARTIAL_PACKET_TIMEOUT + Duration::from_secs(1),
+            |r, now| {
+                if closed_at.is_none() && ended(r, generation) {
+                    closed_at = Some(now);
+                }
+            },
+        );
+        drop(release);
+        let closed_at = closed_at.expect("the grace held a peer that recorded nothing");
+        assert!(
+            closed_at > resumed + net::PARTIAL_PACKET_TIMEOUT,
+            "closed {:?} after the broker ran again, within its grace",
+            closed_at - resumed
+        );
+        assert!(
+            closed_at <= resumed + net::PARTIAL_PACKET_TIMEOUT + READ_DEFER_STEP,
+            "closed {:?} after the broker ran again",
+            closed_at - resumed
+        );
+    });
+}
