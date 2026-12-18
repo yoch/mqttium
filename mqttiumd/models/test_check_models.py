@@ -809,5 +809,127 @@ class Acceptance(unittest.TestCase):
         )
 
 
+# --- Action coverage (``run_tlc.py``) -------------------------------------------
+
+# As TLC 2.19 prints it with ``-coverage 1``: the initial predicate first, a
+# sub-expression line under each action, the invariants without counts, and a
+# disjunct TLC cannot name reported under Next with its location.
+COVERAGE = """\
+The coverage statistics at 2026-12-18 16:15:14
+<Init line 9, col 1 to line 9, col 4 of module MAccept>: 1:1
+<Start line 160, col 1 to line 160, col 4 of module MAccept>: 3:3
+<Start line 11, col 1 to line 11, col 5 of module MAccept>: 1:1
+  line 12, col 5 to line 12, col 20 of module MAccept: 1
+<Finish line 16, col 1 to line 16, col 6 of module MAccept (17 5 19 70)>: 1:1
+<Quiescent line 22, col 1 to line 22, col 9 of module MAccept>: 0:0
+<Next line 24, col 1 to line 24, col 4 of module MAccept (25 8 25 40)>: 0:0
+<Next line 24, col 1 to line 24, col 4 of module MAccept (26 8 26 38)>: 2:5
+<TypeOK line 34, col 1 to line 34, col 6 of module MAccept>
+End of statistics.
+"""
+
+
+def covered(**fields: object) -> run_tlc.Check:
+    values: dict = {
+        "model": "MAccept",
+        "module": Path("MAccept.tla"),
+        "config": Path("MAccept-repaired-safety.cfg"),
+        "expect": "pass",
+        "invariant": None,
+        "kind": "repaired",
+        "covered": True,
+    }
+    values.update(fields)
+    return run_tlc.Check(**values)
+
+
+def outcome_of(output: str) -> run_tlc.Outcome:
+    return run_tlc.classify(
+        output + "Model checking completed. No error has been found.\n", "MAccept"
+    )
+
+
+run_tlc = check_models.run_tlc
+
+
+class Coverage(unittest.TestCase):
+    def test_the_last_report_is_read_per_action(self) -> None:
+        earlier = COVERAGE.replace(
+            "Quiescent line 22, col 1 to line 22, col 9 of module MAccept>: 0:0",
+            "Quiescent line 22, col 1 to line 22, col 9 of module MAccept>: 9:9",
+        )
+        counts = run_tlc.parse_coverage(earlier + COVERAGE, "MAccept")
+        self.assertEqual(
+            counts,
+            {
+                "Start": (4, 4),
+                "Finish": (1, 1),
+                "Quiescent": (0, 0),
+                "Next@25": (0, 0),
+                "Next@26": (2, 5),
+            },
+        )
+        self.assertIsNone(run_tlc.parse_coverage("Model checking completed.", "MAccept"))
+
+    def test_an_action_that_never_fires_is_refused(self) -> None:
+        defects = run_tlc.coverage_defects(covered(), outcome_of(COVERAGE))
+        self.assertIn("action Quiescent never fires and is not in disabled_actions", defects)
+        self.assertIn("action Next@25 never fires and is not in disabled_actions", defects)
+
+    def test_disabled_and_mutant_only_actions_are_exempt_and_must_not_fire(self) -> None:
+        check = covered(
+            disabled=frozenset({"Quiescent", "Start"}), mutant_only=frozenset({"Next@25", "Finish"})
+        )
+        self.assertEqual(
+            run_tlc.coverage_defects(check, outcome_of(COVERAGE)),
+            [
+                "action Finish is in mutant_actions and fires",
+                "action Start is in disabled_actions and fires",
+            ],
+        )
+
+    def test_a_named_action_tlc_does_not_report_is_refused(self) -> None:
+        check = covered(
+            disabled=frozenset({"Quiescent", "Gone"}), mutant_only=frozenset({"Next@25"})
+        )
+        self.assertEqual(
+            run_tlc.coverage_defects(check, outcome_of(COVERAGE)),
+            ["action Gone is named by the sidecar and not reported by TLC"],
+        )
+
+    def test_a_run_without_a_report_is_refused(self) -> None:
+        self.assertEqual(
+            run_tlc.coverage_defects(covered(), outcome_of("")),
+            ["TLC printed no coverage report"],
+        )
+
+    def test_across_repaired_configurations_every_action_fires_once(self) -> None:
+        first = (covered(disabled=frozenset({"Quiescent", "Next@25"})), outcome_of(COVERAGE))
+        fired = COVERAGE.replace("MAccept>: 0:0\n<Next", "MAccept>: 0:3\n<Next")
+        second = (covered(disabled=frozenset({"Next@25"})), outcome_of(fired))
+        self.assertEqual(
+            run_tlc.module_coverage_defects([first, second]),
+            ["action Next@25 fires in none of the repaired configurations"],
+        )
+        mutant = frozenset({"Next@25"})
+        first = (covered(mutant_only=mutant, disabled=frozenset({"Quiescent"})), first[1])
+        second = (covered(mutant_only=mutant), second[1])
+        self.assertEqual(run_tlc.module_coverage_defects([first, second]), [])
+
+    def test_only_repaired_configurations_of_an_accepted_sidecar_are_covered(self) -> None:
+        data = accept_sidecar()
+        data["_path"] = HERE / "accept" / "MAccept.json"
+        data["mutant_actions"] = {"Lose": "only a mutation"}
+        config_of(data, "repaired-safety")["disabled_actions"] = {"Quiescent": "why"}
+        checks = {check.config.name: check for check in run_tlc.checks_for(data)}
+        safety = checks["MAccept-repaired-safety.cfg"]
+        self.assertTrue(safety.covered)
+        self.assertEqual(safety.disabled, frozenset({"Quiescent"}))
+        self.assertEqual(safety.mutant_only, frozenset({"Lose"}))
+        self.assertFalse(checks["MAccept-reach-busy.cfg"].covered)
+        data.pop("acceptance")
+        self.assertFalse(any(check.covered for check in run_tlc.checks_for(data)))
+
+
 if __name__ == "__main__":
     unittest.main()

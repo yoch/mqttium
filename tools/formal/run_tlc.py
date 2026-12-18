@@ -11,6 +11,17 @@ outcome TLC must produce:
 * ``liveness`` -- TLC must report that the configuration's one temporal
   ``PROPERTY``, named by the sidecar, is violated.
 
+A sidecar that declares ``"acceptance": 2`` (the ``mqttiumd`` models) is
+also held to action coverage: each of its configurations whose ``kind`` is
+``repaired`` runs with ``-coverage 1``, and the runner reads, from the last
+coverage report TLC prints, how many times each action of the next-state
+relation fired (states generated, distinct states found). It fails when, in
+such a configuration, an action fires never and is not listed under the
+entry's ``disabled_actions`` or the sidecar's ``mutant_actions``, when an
+action so listed fires, and when an action that is not mutant-only fires in
+none of the module's repaired configurations. The counts are printed.
+``--coverage`` runs every configuration with coverage, for a measurement.
+
 A ``violation`` expectation is how a model documents a defect: the
 configuration describing the released behaviour must keep producing its
 counterexample, and the configuration describing the repaired behaviour must
@@ -26,6 +37,7 @@ Usage::
     python tools/formal/run_tlc.py Foo Bar    # check selected models
     python tools/formal/run_tlc.py --list     # print the model index
     python tools/formal/run_tlc.py --models-dir mqttiumd/models/m1
+    python tools/formal/run_tlc.py --coverage ...  # coverage on every configuration
 
 A campaign is refused, before TLC is looked up, when the models directory
 does not exist or holds no sidecar, when a selected model holds no
@@ -36,6 +48,7 @@ no configuration is never a success.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -69,6 +82,19 @@ _DEADLOCK = "Error: Deadlock reached."
 # declares exactly one: the violation is then attributable to it.
 _TEMPORAL = "Error: Temporal properties were violated."
 _STATES = re.compile(r"^(\d+) states generated, (\d+) distinct states found", re.MULTILINE)
+# ``-coverage 1``: TLC reports every minute and at the end; the last report is
+# read. One line per action, ``<Name line L, col C to line L, col C of module
+# M>: distinct:generated``, with `` (L C L C)`` before ``>`` when TLC locates a
+# sub-expression; the predicate of the initial states comes first. An action
+# TLC cannot name after an operator (a disjunct whose quantifier ranges over a
+# variable) is reported under the name of the next-state relation once per
+# disjunct: each is then keyed ``Name@L``, ``L`` the line where it starts.
+_COVERAGE_START = "The coverage statistics"
+_COVERAGE_ACTION = re.compile(
+    r"^<(\w+) line \d+, col \d+ to line \d+, col \d+ of module (\w+)"
+    r"(?: \((\d+) \d+ \d+ \d+\))?>: (\d+):(\d+)\s*$",
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +105,13 @@ class Check:
     expect: str
     invariant: str | None
     property: str | None = None
+    kind: str | None = None
+    # Held to action coverage: a repaired configuration of an acceptance-2 sidecar.
+    covered: bool = False
+    # Run TLC with ``-coverage 1``: a covered configuration, or ``--coverage``.
+    coverage: bool = False
+    disabled: frozenset[str] = frozenset()
+    mutant_only: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +120,8 @@ class Outcome:
     invariant: str | None
     distinct_states: int | None
     output: str
+    # Action name -> (distinct states found, states generated), if reported.
+    coverage: dict[str, tuple[int, int]] | None = None
 
 
 class SidecarError(ValueError):
@@ -113,6 +148,8 @@ def checks_for(sidecar: dict[str, object]) -> list[Check]:
     module = path.parent / str(sidecar["module"])
     configs = sidecar["configs"]
     assert isinstance(configs, list)
+    accepted = sidecar.get("acceptance") == 2
+    mutant_only = sidecar.get("mutant_actions", {})
     return [
         Check(
             model=path.stem,
@@ -121,6 +158,11 @@ def checks_for(sidecar: dict[str, object]) -> list[Check]:
             expect=entry["expect"],
             invariant=entry.get("invariant"),
             property=entry.get("property"),
+            kind=entry.get("kind"),
+            covered=accepted and entry.get("kind") == "repaired",
+            coverage=accepted and entry.get("kind") == "repaired",
+            disabled=frozenset(entry.get("disabled_actions") or {}),
+            mutant_only=frozenset(mutant_only if isinstance(mutant_only, dict) else {}),
         )
         for entry in configs
     ]
@@ -211,19 +253,83 @@ def tla2tools_jar() -> Path:
     return jar
 
 
-def classify(output: str) -> Outcome:
+def parse_coverage(output: str, module: str) -> dict[str, tuple[int, int]] | None:
+    """The last coverage report of ``module``: action -> (distinct, generated).
+
+    ``None`` when TLC printed no report. The predicate of the initial states
+    is left out: it is not an action of the next-state relation.
+    """
+    start = output.rfind(_COVERAGE_START)
+    if start < 0:
+        return None
+    rows = [m for m in _COVERAGE_ACTION.finditer(output, start) if m.group(2) == module][1:]
+    names = [m.group(1) for m in rows]
+    counts: dict[str, tuple[int, int]] = {}
+    for match in rows:
+        name = match.group(1)
+        if names.count(name) > 1 and match.group(3):
+            name = f"{name}@{match.group(3)}"
+        distinct, generated = int(match.group(4)), int(match.group(5))
+        old = counts.get(name, (0, 0))
+        counts[name] = (old[0] + distinct, old[1] + generated)
+    return counts
+
+
+def classify(output: str, module: str | None = None) -> Outcome:
     states = _STATES.search(output)
     distinct = int(states.group(2)) if states else None
+    coverage = parse_coverage(output, module) if module else None
     invariant = _INVARIANT.search(output)
     if invariant:
-        return Outcome("violation", invariant.group(1), distinct, output)
+        return Outcome("violation", invariant.group(1), distinct, output, coverage)
     if _DEADLOCK in output:
-        return Outcome("deadlock", None, distinct, output)
+        return Outcome("deadlock", None, distinct, output, coverage)
     if _TEMPORAL in output:
-        return Outcome("liveness", None, distinct, output)
+        return Outcome("liveness", None, distinct, output, coverage)
     if _PASSED in output:
-        return Outcome("pass", None, distinct, output)
-    return Outcome("error", None, distinct, output)
+        return Outcome("pass", None, distinct, output, coverage)
+    return Outcome("error", None, distinct, output, coverage)
+
+
+def coverage_defects(check: Check, outcome: Outcome) -> list[str]:
+    """What one covered configuration's counts refuse."""
+    if outcome.coverage is None:
+        return ["TLC printed no coverage report"]
+    defects = []
+    for action, (_, generated) in sorted(outcome.coverage.items()):
+        if generated == 0 and action not in check.disabled | check.mutant_only:
+            defects.append(f"action {action} never fires and is not in disabled_actions")
+        elif generated and action in check.disabled:
+            defects.append(f"action {action} is in disabled_actions and fires")
+        elif generated and action in check.mutant_only:
+            defects.append(f"action {action} is in mutant_actions and fires")
+    for action in sorted((check.disabled | check.mutant_only) - set(outcome.coverage)):
+        defects.append(f"action {action} is named by the sidecar and not reported by TLC")
+    return defects
+
+
+def module_coverage_defects(results: list[tuple[Check, Outcome]]) -> list[str]:
+    """Across a module's repaired configurations, every action that is not
+    mutant-only fires at least once."""
+    fired: set[str] = set()
+    known: set[str] = set()
+    mutant_only: frozenset[str] = frozenset()
+    for check, outcome in results:
+        mutant_only = check.mutant_only
+        for action, (_, generated) in (outcome.coverage or {}).items():
+            known.add(action)
+            if generated:
+                fired.add(action)
+    return [
+        f"action {action} fires in none of the repaired configurations"
+        for action in sorted(known - fired - mutant_only)
+    ]
+
+
+def _counts(coverage: dict[str, tuple[int, int]]) -> str:
+    return " ".join(
+        f"{action}={generated}/{distinct}" for action, (distinct, generated) in coverage.items()
+    )
 
 
 def run_check(check: Check, jar: Path, java: str) -> Outcome:
@@ -239,6 +345,7 @@ def run_check(check: Check, jar: Path, java: str) -> Outcome:
             # the declared outcome would depend on thread scheduling.
             "-workers",
             "1",
+            *(["-coverage", "1"] if check.coverage else []),
             "-metadir",
             metadir,
             "-config",
@@ -259,7 +366,7 @@ def run_check(check: Check, jar: Path, java: str) -> Outcome:
             # declared outcome, and the other configurations still run.
             output = expired.output if isinstance(expired.output, str) else ""
             return Outcome("timeout", None, None, output)
-    return classify(completed.stdout + completed.stderr)
+    return classify(completed.stdout + completed.stderr, check.module.stem)
 
 
 def matches(check: Check, outcome: Outcome) -> bool:
@@ -293,10 +400,16 @@ def print_index(sidecars: list[dict[str, object]]) -> None:
             print(f"    {check.config.name}: expect {_expected(check)}")
 
 
-def run_campaign(checks: list[Check], jar: Path, java: str, *, verbose: bool) -> int:
-    """Run the checks; succeed only if every one gave its declared outcome."""
+def run_campaign(
+    checks: list[Check], jar: Path, java: str, *, verbose: bool, coverage: bool = False
+) -> int:
+    """Run the checks; succeed only if every one gave its declared outcome
+    and every covered configuration its action coverage."""
     failures = 0
+    covered: dict[str, list[tuple[Check, Outcome]]] = {}
     for check in checks:
+        if coverage:
+            check = dataclasses.replace(check, coverage=True)
         outcome = run_check(check, jar, java)
         ok = matches(check, outcome)
         failures += not ok
@@ -308,6 +421,17 @@ def run_campaign(checks: list[Check], jar: Path, java: str, *, verbose: bool) ->
         )
         if not ok and (verbose or outcome.kind == "error"):
             print(outcome.output, file=sys.stderr)
+        if outcome.coverage is not None:
+            print(f"     coverage (generated/distinct): {_counts(outcome.coverage)}")
+        if check.covered:
+            covered.setdefault(check.model, []).append((check, outcome))
+            for defect in coverage_defects(check, outcome):
+                failures += 1
+                print(f"FAIL {check.model}/{check.config.name}: coverage: {defect}")
+    for model, results in covered.items():
+        for defect in module_coverage_defects(results):
+            failures += 1
+            print(f"FAIL {model}: coverage: {defect}")
     if not checks:
         print("no configuration was run", file=sys.stderr)
         return 1
@@ -319,6 +443,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("models", nargs="*", help="model names (default: all)")
     parser.add_argument("--list", action="store_true", help="print the model index and exit")
     parser.add_argument("--verbose", action="store_true", help="print TLC output on mismatch")
+    parser.add_argument(
+        "--coverage", action="store_true", help="run every configuration with -coverage 1"
+    )
     parser.add_argument(
         "--models-dir",
         type=Path,
@@ -357,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
     if java is None:
         print("java is required to run TLC", file=sys.stderr)
         return 2
-    return run_campaign(checks, tla2tools_jar(), java, verbose=args.verbose)
+    return run_campaign(checks, tla2tools_jar(), java, verbose=args.verbose, coverage=args.coverage)
 
 
 if __name__ == "__main__":
