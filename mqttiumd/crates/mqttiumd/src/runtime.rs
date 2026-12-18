@@ -14979,7 +14979,7 @@ mod start;
 mod timers;
 mod wait_bound;
 use lane::{Lane, Ordered, Park, Releases};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use peer_deadlines::PeerDeadline;
 use peer_deadlines::PeerDeadlines;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
