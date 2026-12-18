@@ -3,7 +3,7 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The event of a configuration reload (SIGHUP): the request flag and its counters (requests taken, events begun and completed, reads that failed), the coordinator's pass (writer_results, reload_if_asked, dispatch, reload_progress with its early return before the swap, drain_inputs, the productive pass that forgets the refusals, then another pass or a wait bounded by wait_bound), the writer's ordinary lane with the drafted admission and the pages of the purge, the writer's execution of a page and the later delivery of its answer, which the coordinator checks against the event's generation and page out, the store's claim fence, store deferrals and their retry instant, the purged deliveries handed to a core that may have no room and an answer that frees it, the lifecycle's room for a revocation, the removed principal's session (an open in flight, a close, a queued revocation), the touched principal's CONNECT (held where it is read, held again where its open would go on, carried into a pending SIGHUP's event), a Will made due during an event and discovered once the gate opens, an unread frame in the outbox and the message-expiry sweep's answer. The repaired configurations (the code on this head) keep every safety invariant and, in a quiet system, every event completes, every request taken ends in a completed event or a failed read, a SIGHUP pending at an event's end begins a newer one or fails its read, a held CONNECT goes on or is refused, a due Will is published and the sweep's answer is taken by the core. Each released configuration puts back one defect as it was shipped and keeps its counterexample; each guard configuration removes one step of this head.",
+  "summary": "The event of a configuration reload (SIGHUP): the request flag and its counters (requests taken, events begun and completed, reads that failed), the coordinator's pass, which reads one clock at its start (writer_results, reload_if_asked, dispatch, reload_progress with its early return before the swap, drain_inputs, the productive pass that forgets the refusals, then another pass or a wait bounded by wait_bound), the writer's ordinary lane with the drafted admission and the pages of the purge, the writer's execution of a page and the later delivery of its answer, which the coordinator checks against the event's generation and page out (the code takes the answer's cursor unchecked; one page at most is out, and the model never feeds an earlier page's answer), the store's claim fence, store deferrals and their retry instant, the purged deliveries handed to a core that may have no room and an answer that frees it, the lifecycle's room for a revocation, the removed principal's session (offline before SIGHUP, bound, or being opened; a queued revocation; the store's lifecycle answers read by writer_results and applied by the drain), the touched principal's CONNECT (held where it is read, held again where its open would go on, carried into a pending SIGHUP's event), a Will made due during an event and discovered once the gate opens, an unread frame in the outbox and the message-expiry sweep's answer. The repaired configurations (the code on this head) keep every safety invariant and, in a quiet system, every event completes, every request taken ends in a completed event or a failed read, a SIGHUP pending at an event's end begins a newer one or fails its read, a held CONNECT goes on or is refused, a due Will is published and the sweep's answer is taken by the core. Each released configuration puts back one defect as it was shipped and keeps its counterexample; each guard configuration removes one step of this head.",
   "issues": [
     685
   ],
@@ -342,6 +342,24 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoSweepAnsweredWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-initial-offline-revoked.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoInitialOfflineRevokedWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-due-crossed-in-pass.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoDueCrossedInPassWitness"
+    },
+    {
+      "config": "MPolicyReload-reach-late-room-answer.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLateRoomAnswerWitness"
     },
     {
       "config": "MPolicyReload-released-missing-retry-instant.cfg",

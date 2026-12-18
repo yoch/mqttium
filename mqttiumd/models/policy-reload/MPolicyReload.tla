@@ -74,11 +74,13 @@ ASSUME \A c \in {Claims, Sweep, Removed, Touched, Wills, Frames, AllowReadFail} 
 NoDue == MaxDefers + 1
 Time == 0..NoDue
 
-NoAns == [st |-> "none", kind |-> "none", removed |-> FALSE, g |-> 0, next |-> 0]
+NoAns == [st |-> "none", kind |-> "none", removed |-> FALSE, g |-> 0, after |-> 0, next |-> 0]
 Biz == [k |-> "biz", g |-> 0, c |-> 0]
 
 VARIABLES
     clock,
+    passNow,        \* the instant the pass read at its start (`turn_from(now)`)
+    rsStart,        \* the removed principal's session at the start (a ghost)
     phase,          \* the coordinator: "head", "step", "drain", "sleep"
     wake,           \* Wake's pending signal
     armed,          \* the instant the wait ends at (NoDue: a signal only)
@@ -114,20 +116,22 @@ VARIABLES
     bizAfterPurge,  \* it committed after the store took the new policy
     deliv,          \* the copies queued for a narrowed live subscriber
     rs,             \* the removed principal's session
-    lcAnswer,       \* the store answered rs's lifecycle operation
-    lcRoom,         \* the lifecycle's room: "free", "full", "answered" (freed, unread)
+    lcAnswer,       \* the store's answer to rs's lifecycle operation: "none",
+                    \* "sent" (on the writer's channel), "read" (by writer_results)
+    lcRoom,         \* the lifecycle's room: "free", "full", "answered" (its answer
+                    \* sent), "read" (read by writer_results, applied by the drain)
     lcFills,
     tc,             \* a CONNECT of a principal the reload touches
     tcDuring,       \* its open went on while an event was in force or pending
     sweep,          \* the sweep's request: "out", "answered", "taken", "lost", "done"
     slot,           \* the sweep's input slot: "empty", "sweep", "reload"
     slotRefused,    \* message_expiry_refused
-    sawRefusal,     \* the core refused a batch at least once
+    sawRefusal,     \* the core refused a purge batch before the sweep's input was taken
     coreFull,       \* the core has no room for a batch
     coreAns,        \* an answer that frees the core's room waits to be read
     refusals
 
-vars == <<clock, phase, wake, armed, prog, reqFlag, sighups, pending,
+vars == <<clock, passNow, rsStart, phase, wake, armed, prog, reqFlag, sighups, pending,
           acceptedReqs, failedReads, eventActive, eventGen, gen, swapped,
           pageOut, cursor, purgeDone, retryAt, pageBlocked, expiredN,
           expiredRefused, willGated, willPending, willDuring, lane, laneFull,
@@ -173,8 +177,9 @@ TypeOK ==
     /\ oldBiz \in {"none", "drafted", "in_lane", "committed"}
     /\ bizAfterPurge \in BOOLEAN
     /\ deliv \in [1..Pages -> DelivStates]
-    /\ rs \in RsStates /\ lcAnswer \in BOOLEAN
-    /\ lcRoom \in {"free", "full", "answered"} /\ lcFills \in 0..MaxLcFills
+    /\ rs \in RsStates /\ lcAnswer \in {"none", "sent", "read"}
+    /\ lcRoom \in {"free", "full", "answered", "read"} /\ lcFills \in 0..MaxLcFills
+    /\ passNow \in 0..MaxDefers /\ rsStart \in RsStates
     /\ tc \in TcStates /\ tcDuring \in BOOLEAN
     /\ sweep \in {"out", "answered", "taken", "lost", "done"}
     /\ slot \in {"empty", "sweep", "reload"} /\ slotRefused \in BOOLEAN
@@ -260,7 +265,7 @@ ReloadDue ==
 Bound == IF Mutation = "MissingRetryInstant" THEN NoDue ELSE ReloadDue
 
 \* A session of the removed principal is durable in the store.
-RemovedSessionExists == Revoking(rs) \/ (Opening(rs) /\ lcAnswer)
+RemovedSessionExists == Revoking(rs) \/ (Opening(rs) /\ lcAnswer # "none")
 
 ReadOutcomes == IF AllowReadFail THEN BOOLEAN ELSE {TRUE}
 
@@ -286,8 +291,9 @@ Init ==
     /\ storeGen = 0 /\ purging = FALSE
     /\ oldBiz \in {"none", "drafted"} /\ bizAfterPurge = FALSE
     /\ deliv = [p \in 1..Pages |-> "queued"]
-    /\ rs \in (IF Removed THEN {"opening", "bound"} ELSE {"none"})
-    /\ lcAnswer = FALSE /\ lcRoom = "free" /\ lcFills = 0
+    /\ rs \in (IF Removed THEN {"opening", "bound", "held"} ELSE {"none"})
+    /\ rsStart = rs /\ passNow = 0
+    /\ lcAnswer = "none" /\ lcRoom = "free" /\ lcFills = 0
     /\ tc = "absent" /\ tcDuring = FALSE
     /\ sweep = IF Sweep THEN "out" ELSE "done"
     /\ slot = "empty" /\ slotRefused = FALSE /\ sawRefusal = FALSE
@@ -299,7 +305,7 @@ Init ==
 RaiseSighup ==
     /\ sighups < MaxGen /\ ~reqFlag
     /\ reqFlag' = TRUE /\ sighups' = sighups + 1 /\ wake' = TRUE
-    /\ UNCHANGED <<clock, phase, armed, prog, pending, acceptedReqs,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, pending, acceptedReqs,
                    failedReads, eventVars, gen, willVars, lane, laneFull,
                    fills, refusedFrame, ans, storeVars, rsVars, tc, tcDuring,
                    sweepVars, coreVars>>
@@ -311,8 +317,8 @@ RaiseSighup ==
 \* `Wake::wait_until` returns: a signal, or the armed instant.
 CoordWake ==
     /\ phase = "sleep" /\ (wake \/ armed <= clock)
-    /\ phase' = "head" /\ wake' = FALSE /\ armed' = NoDue
-    /\ UNCHANGED <<clock, prog, reqVars, eventVars, gen, willVars, lane,
+    /\ phase' = "head" /\ wake' = FALSE /\ armed' = NoDue /\ passNow' = clock
+    /\ UNCHANGED <<clock, rsStart, prog, reqVars, eventVars, gen, willVars, lane,
                    laneFull, fills, refusedFrame, ans, storeVars, rsVars, tc,
                    tcDuring, sweepVars, coreVars>>
 
@@ -344,7 +350,11 @@ CoordHead ==
            took == reqFlag /\ ~(eventActive /\ pending)
            dispatched == oldBiz = "drafted" /\ ~laneFull
        IN
-       /\ prog' = (prog \/ pageAns \/ sweepAns \/ coreAns \/ dispatched)
+       /\ prog' = (\/ prog \/ pageAns \/ sweepAns \/ coreAns \/ dispatched
+                   \/ lcAnswer = "sent" \/ lcRoom = "answered")
+       \* The store's lifecycle answers are read here, applied by the drain.
+       /\ lcAnswer' = IF lcAnswer = "sent" THEN "read" ELSE lcAnswer
+       /\ lcRoom' = IF lcRoom = "answered" THEN "read" ELSE lcRoom
        \* The sweep's answer goes to its input slot; one that finds the
        \* slot taken is discarded (`message_expiry_result_ignored`).
        /\ IF sweepAns
@@ -381,9 +391,9 @@ CoordHead ==
        /\ IF dispatched
           THEN oldBiz' = "in_lane" /\ lane' = Append(lane, Biz)
           ELSE UNCHANGED <<oldBiz, lane>>
-    /\ UNCHANGED <<clock, wake, armed, sighups, gen, willPending, willDuring,
+    /\ UNCHANGED <<clock, passNow, rsStart, wake, armed, sighups, gen, willPending, willDuring,
                    laneFull, fills, refusedFrame, defers, storeGen, purging,
-                   bizAfterPurge, deliv, lcAnswer, lcRoom, lcFills, tc,
+                   bizAfterPurge, deliv, lcFills, tc,
                    tcDuring, sawRefusal, refusals>>
 
 \* What `connect_admitted` does with a CONNECT: its Will barrier is sent,
@@ -429,7 +439,7 @@ CoordStep ==
                            slotRefused>>
        ELSE
          LET tried == IF ~swapped THEN TRUE
-                      ELSE ~pageOut /\ ~purgeDone /\ (retryAt = NoDue \/ clock >= retryAt)
+                      ELSE ~pageOut /\ ~purgeDone /\ (retryAt = NoDue \/ passNow >= retryAt)
              sent == tried /\ ~laneFull
              po1 == pageOut \/ sent
              \* Before d80757ada the step moved a batch into the sweep's slot.
@@ -453,7 +463,7 @@ CoordStep ==
                                 purgeDone, expiredRefused, willGated, tc>>
             ELSE /\ Complete
                  /\ UNCHANGED <<reqFlag, sighups, acceptedReqs>>
-    /\ UNCHANGED <<clock, wake, armed, willPending, willDuring, laneFull, fills,
+    /\ UNCHANGED <<clock, passNow, rsStart, wake, armed, willPending, willDuring, laneFull, fills,
                    refusedFrame, ans, storeVars, lcAnswer, lcRoom, lcFills,
                    tcDuring, sweep, sawRefusal, coreVars>>
 
@@ -468,13 +478,13 @@ CoordStep ==
 \* signal or a runnable pass makes another pass, otherwise the wait.
 CoordDrain ==
     /\ phase = "drain"
-    /\ LET rs1 == IF ~lcAnswer THEN rs
+    /\ LET rs1 == IF lcAnswer # "read" THEN rs
                   ELSE IF rs = "opening" THEN (IF eventActive THEN "held" ELSE "bound")
                   ELSE IF rs = "closing" THEN "held"
                   ELSE IF rs = "revoking" THEN "revoked"
                   ELSE rs
            rs2 == IF rs1 = "revoke_queued" THEN "revoking" ELSE rs1
-           lcr1 == IF lcRoom = "answered" THEN "free" ELSE lcRoom
+           lcr1 == IF lcRoom = "read" THEN "free" ELSE lcRoom
            opens == tc \in {"ready", "queued"}
            heldAtOpen == eventActive /\ Touches /\ Rehold
            discovers == willPending = "waiting" /\ ~willGated
@@ -485,7 +495,7 @@ CoordDrain ==
            sr1 == slotRefused \/ (takeSlot /\ coreFull)
            en1 == IF takeEv /\ ~coreFull THEN expiredN - 1 ELSE expiredN
            er1 == expiredRefused \/ (takeEv /\ coreFull)
-           progressed == \/ prog \/ lcAnswer \/ lcRoom = "answered"
+           progressed == \/ prog \/ lcAnswer = "read" \/ lcRoom = "read"
                          \/ rs1 = "revoke_queued" \/ opens \/ discovers \/ took
            sr2 == sr1 /\ ~progressed
            er2 == er1 /\ ~progressed
@@ -495,7 +505,8 @@ CoordDrain ==
                   ELSE IF opens
                   THEN (IF heldAtOpen THEN {"held"} ELSE {"admitted"})
                   ELSE {tc} :
-       /\ rs' = rs2 /\ lcAnswer' = FALSE /\ lcRoom' = lcr1
+       /\ rs' = rs2 /\ lcRoom' = lcr1
+       /\ lcAnswer' = IF lcAnswer = "read" THEN "none" ELSE lcAnswer
        /\ tc' = tc1
        /\ tcDuring' = (tcDuring \/ (opens /\ tc1 = "admitted" /\ (eventActive \/ pending)))
        /\ willPending' = IF discovers THEN "published" ELSE willPending
@@ -503,14 +514,14 @@ CoordDrain ==
        /\ slot' = sl1 /\ slotRefused' = sr2
        /\ sweep' = IF takeSlot /\ ~coreFull /\ slot = "sweep" THEN "done" ELSE sweep
        /\ expiredN' = en1 /\ expiredRefused' = er2
-       /\ sawRefusal' = (sawRefusal \/ ((takeSlot \/ takeEv) /\ coreFull))
+       /\ sawRefusal' = (sawRefusal \/ (takeEv /\ coreFull /\ sweep # "done"))
        /\ prog' = FALSE
        /\ IF wake
-          THEN phase' = "head" /\ wake' = FALSE /\ UNCHANGED armed
+          THEN phase' = "head" /\ wake' = FALSE /\ passNow' = clock /\ UNCHANGED armed
           ELSE IF RunnableAt(rs2, en1, er2, lcr1, sl1, sr2, tc1)
-               THEN phase' = "head" /\ UNCHANGED <<wake, armed>>
-               ELSE phase' = "sleep" /\ armed' = Bound /\ UNCHANGED wake
-    /\ UNCHANGED <<clock, reqVars, eventActive, eventGen, gen, swapped, pageOut,
+               THEN phase' = "head" /\ passNow' = clock /\ UNCHANGED <<wake, armed>>
+               ELSE phase' = "sleep" /\ armed' = Bound /\ UNCHANGED <<wake, passNow>>
+    /\ UNCHANGED <<clock, rsStart, reqVars, eventActive, eventGen, gen, swapped, pageOut,
                    cursor, purgeDone, retryAt, pageBlocked, willGated, lane,
                    laneFull, fills, refusedFrame, ans, storeVars, lcFills,
                    coreVars>>
@@ -539,18 +550,19 @@ WriterExec ==
                /\ storeGen' = h.g
                /\ \/ /\ defers < MaxDefers
                      /\ ans' = [st |-> "executed", kind |-> "deferred",
-                                removed |-> FALSE, g |-> h.g, next |-> h.c]
+                                removed |-> FALSE, g |-> h.g, after |-> h.c, next |-> h.c]
                      /\ defers' = defers + 1
                      /\ purging' = fence
                      /\ UNCHANGED deliv
                   \/ /\ ans' = [st |-> "executed",
                                 kind |-> IF p < Pages THEN "more" ELSE "done",
-                                removed |-> deliv[p] = "queued", g |-> h.g, next |-> p]
+                                removed |-> deliv[p] = "queued", g |-> h.g, after |-> h.c,
+                                next |-> p]
                      /\ deliv' = [deliv EXCEPT ![p] = IF @ = "queued" THEN "purged" ELSE @]
                      /\ purging' = IF Mutation = "FenceAbsent" THEN FALSE ELSE p < Pages
                      /\ UNCHANGED defers
                /\ UNCHANGED <<oldBiz, bizAfterPurge, wake>>
-    /\ UNCHANGED <<clock, phase, armed, prog, reqVars, eventVars, gen, willVars,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen, willVars,
                    laneFull, fills, refusedFrame, rsVars, tc, tcDuring,
                    sweepVars, coreVars>>
 
@@ -559,7 +571,7 @@ WriterExec ==
 WriterDeliverResp ==
     /\ ans.st = "executed"
     /\ ans' = [ans EXCEPT !.st = "delivered"] /\ wake' = TRUE
-    /\ UNCHANGED <<clock, phase, armed, prog, reqVars, eventVars, gen, willVars,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen, willVars,
                    lane, laneFull, fills, refusedFrame, defers, storeVars,
                    rsVars, tc, tcDuring, sweepVars, coreVars>>
 
@@ -568,14 +580,14 @@ WriterDeliverResp ==
 LaneFills ==
     /\ ~laneFull /\ fills < MaxFills
     /\ laneFull' = TRUE /\ fills' = fills + 1
-    /\ UNCHANGED <<clock, phase, wake, armed, prog, reqVars, eventVars, gen,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, wake, armed, prog, reqVars, eventVars, gen,
                    willVars, lane, refusedFrame, ans, storeVars, rsVars, tc,
                    tcDuring, sweepVars, coreVars>>
 
 WriterFrees ==
     /\ laneFull
     /\ laneFull' = FALSE /\ wake' = TRUE
-    /\ UNCHANGED <<clock, phase, armed, prog, reqVars, eventVars, gen,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen,
                    willVars, lane, fills, refusedFrame, ans, storeVars, rsVars,
                    tc, tcDuring, sweepVars, coreVars>>
 
@@ -583,16 +595,16 @@ WriterFrees ==
 FrameFlushed ==
     /\ refusedFrame
     /\ refusedFrame' = FALSE
-    /\ UNCHANGED <<clock, phase, wake, armed, prog, reqVars, eventVars, gen,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, wake, armed, prog, reqVars, eventVars, gen,
                    willVars, lane, laneFull, fills, ans, storeVars, rsVars, tc,
                    tcDuring, sweepVars, coreVars>>
 
 \* The store answers the removed principal's open, its connection's close
 \* (detach), or its revocation (`Input::RevokeSession`); the answer wakes.
 StoreAnswers ==
-    /\ rs \in {"opening", "closing", "revoking"} /\ ~lcAnswer
-    /\ lcAnswer' = TRUE /\ wake' = TRUE
-    /\ UNCHANGED <<clock, phase, armed, prog, reqVars, eventVars, gen, willVars,
+    /\ rs \in {"opening", "closing", "revoking"} /\ lcAnswer = "none"
+    /\ lcAnswer' = "sent" /\ wake' = TRUE
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen, willVars,
                    lane, laneFull, fills, refusedFrame, ans, storeVars, rs,
                    lcRoom, lcFills, tc, tcDuring, sweepVars, coreVars>>
 
@@ -601,14 +613,14 @@ StoreAnswers ==
 LcFills ==
     /\ lcRoom = "free" /\ lcFills < MaxLcFills
     /\ lcRoom' = "full" /\ lcFills' = lcFills + 1
-    /\ UNCHANGED <<clock, phase, wake, armed, prog, reqVars, eventVars, gen,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, wake, armed, prog, reqVars, eventVars, gen,
                    willVars, lane, laneFull, fills, refusedFrame, ans, storeVars,
                    rs, lcAnswer, tc, tcDuring, sweepVars, coreVars>>
 
 LcFrees ==
     /\ lcRoom = "full"
     /\ lcRoom' = "answered" /\ wake' = TRUE
-    /\ UNCHANGED <<clock, phase, armed, prog, reqVars, eventVars, gen, willVars,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen, willVars,
                    lane, laneFull, fills, refusedFrame, ans, storeVars, rs,
                    lcAnswer, lcFills, tc, tcDuring, sweepVars, coreVars>>
 
@@ -617,7 +629,7 @@ LcFrees ==
 CoreFills ==
     /\ ~coreFull /\ ~coreAns /\ refusals < MaxRefusals
     /\ coreFull' = TRUE /\ refusals' = refusals + 1
-    /\ UNCHANGED <<clock, phase, wake, armed, prog, reqVars, eventVars, gen,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, wake, armed, prog, reqVars, eventVars, gen,
                    willVars, lane, laneFull, fills, refusedFrame, ans, storeVars,
                    rsVars, tc, tcDuring, sweepVars, coreAns>>
 
@@ -625,7 +637,7 @@ CoreFrees ==
     /\ coreFull /\ ~coreAns
     /\ coreAns' = TRUE
     /\ wake' = IF Mutation = "NoReleaseWake" THEN wake ELSE TRUE
-    /\ UNCHANGED <<clock, phase, armed, prog, reqVars, eventVars, gen, willVars,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen, willVars,
                    lane, laneFull, fills, refusedFrame, ans, storeVars, rsVars,
                    tc, tcDuring, sweepVars, coreFull, refusals>>
 
@@ -637,7 +649,7 @@ Claim(p) ==
     /\ ~(storeGen >= 1 /\ purging)
     /\ deliv' = [deliv EXCEPT ![p] = IF storeGen >= 1 THEN "claimed_bad"
                                      ELSE "claimed_window"]
-    /\ UNCHANGED <<clock, phase, wake, armed, prog, reqVars, eventVars, gen,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, wake, armed, prog, reqVars, eventVars, gen,
                    willVars, lane, laneFull, fills, refusedFrame, ans, defers,
                    storeGen, purging, oldBiz, bizAfterPurge, rsVars, tc,
                    tcDuring, sweepVars, coreVars>>
@@ -647,14 +659,14 @@ Claim(p) ==
 ConnectArrives ==
     /\ Touched /\ tc = "absent"
     /\ tc' = "arrived" /\ wake' = TRUE
-    /\ UNCHANGED <<clock, phase, armed, prog, reqVars, eventVars, gen, willVars,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen, willVars,
                    lane, laneFull, fills, refusedFrame, ans, storeVars, rsVars,
                    tcDuring, sweepVars, coreVars>>
 
 BarrierAnswered ==
     /\ tc = "barrier"
     /\ tc' = "ready" /\ wake' = TRUE
-    /\ UNCHANGED <<clock, phase, armed, prog, reqVars, eventVars, gen, willVars,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen, willVars,
                    lane, laneFull, fills, refusedFrame, ans, storeVars, rsVars,
                    tcDuring, sweepVars, coreVars>>
 
@@ -662,7 +674,7 @@ BarrierAnswered ==
 WillDue ==
     /\ Wills /\ willPending = "none"
     /\ willPending' = "waiting" /\ wake' = TRUE
-    /\ UNCHANGED <<clock, phase, armed, prog, reqVars, eventVars, gen,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen,
                    willGated, willDuring, lane, laneFull, fills, refusedFrame,
                    ans, storeVars, rsVars, tc, tcDuring, sweepVars, coreVars>>
 
@@ -670,7 +682,7 @@ WillDue ==
 SweepAnswers ==
     /\ sweep = "out"
     /\ sweep' = "answered" /\ wake' = TRUE
-    /\ UNCHANGED <<clock, phase, armed, prog, reqVars, eventVars, gen, willVars,
+    /\ UNCHANGED <<clock, passNow, rsStart, phase, armed, prog, reqVars, eventVars, gen, willVars,
                    lane, laneFull, fills, refusedFrame, ans, storeVars, rsVars,
                    tc, tcDuring, slot, slotRefused, sawRefusal, coreVars>>
 
@@ -678,7 +690,7 @@ SweepAnswers ==
 Tick ==
     /\ retryAt # NoDue /\ clock < retryAt
     /\ clock' = clock + 1
-    /\ UNCHANGED <<phase, wake, armed, prog, reqVars, eventVars, gen, willVars,
+    /\ UNCHANGED <<passNow, rsStart, phase, wake, armed, prog, reqVars, eventVars, gen, willVars,
                    lane, laneFull, fills, refusedFrame, ans, storeVars, rsVars,
                    tc, tcDuring, sweepVars, coreVars>>
 
@@ -765,7 +777,7 @@ NoSweepAnswerDiscarded == sweep # "lost"
 \* A page's answer delivered to the coordinator is the one of the event's
 \* page out (`reconcile_page_done` fails the run otherwise).
 RespMatchesActiveEvent ==
-    ans.st = "delivered" => (eventActive /\ pageOut /\ ans.g = eventGen)
+    ans.st = "delivered" => (eventActive /\ pageOut /\ ans.g = eventGen /\ ans.after = cursor)
 
 (***************************************************************************)
 (* Reachability witnesses: each is violated by a state the repaired        *)
@@ -779,6 +791,19 @@ NoRefusedFrameCompleteWitness == ~(refusedFrame /\ CompletedGens >= 1)
 \* The sweep is done after the core refused a batch, an event completed.
 NoSweepDoneAfterRefusalWitness ==
     ~(sweep = "done" /\ sawRefusal /\ CompletedGens >= 1 /\ ~eventActive)
+\* A session of the removed principal offline at the start (no detach nor
+\* open answered during the event) is revoked and the event completes.
+NoInitialOfflineRevokedWitness ==
+    ~(rsStart = "held" /\ rs = "revoked" /\ CompletedGens >= 1 /\ ~eventActive)
+\* A deferred page's instant passes during a pass that began before it: the
+\* step judged it by the pass's instant and did not send.
+NoDueCrossedInPassWitness ==
+    ~(/\ phase = "drain" /\ eventActive /\ swapped /\ ~pageOut /\ ~purgeDone
+      /\ retryAt # NoDue /\ passNow < retryAt /\ retryAt <= clock)
+\* The lifecycle's room is freed by an answer that comes after this pass's
+\* writer_results: the drain cannot use it, the revocation waits a pass.
+NoLateRoomAnswerWitness ==
+    ~(phase = "drain" /\ lcRoom = "answered" /\ rs = "held" /\ eventActive /\ swapped)
 \* The antecedents of QuietProgress.
 NoLastEventWitness == ~(eventActive /\ eventGen = MaxGen)
 NoAllAcceptedWitness == ~(acceptedReqs = MaxGen)
