@@ -27,7 +27,9 @@ the repaired configurations are the code on this head.
   in force, or while a SIGHUP waits for its own event?
   (`NoTouchedConnectAdmittedDuringReload`)
 - Can a session of a removed principal exist once the event that removed
-  it has ended? (`NoRemovedSessionAfterEventEnd`)
+  it has ended? (`NoRemovedSessionAfterEventEnd`) Is its revocation
+  handed to the core once, never again while the first is in flight?
+  (`OneRevocationHandedOver`)
 - Is a Will published while an event is in force, and is there at most
   one event at a time? (`NoWillPublishedDuringEvent`, `OneEventAtATime`)
 - Does the wait end by a deferred page's instant, and does the
@@ -165,6 +167,7 @@ Abstractions, each stated where the code is richer:
 | `released-missing-retry-instant-liveness` | released | `MissingRetryInstant` (d80757ada) | `QuietProgress` violated |
 | `released-second-request-not-runnable` | released | `SecondRequestNotRunnable` (d80757ada) | `QuietProgress` violated |
 | `released-late-commit-not-runnable` | released | `LateCommitNotRunnable` (d80757ada) | `QuietProgress` violated |
+| `released-revoke-in-flight-queueable` | released | `RevokeInFlightQueueable` (079d5d198) | `OneRevocationHandedOver` violated |
 | `released-shared-expiry-slot` | released | `SharedExpirySlot` (d80757ada) | `NoSweepAnswerDiscarded` violated |
 | `released-fence-absent` | released | `FenceAbsent` (log store until 023449919, every store until e9a893b68) | `NoForbiddenClaim` violated |
 | `released-fence-on-page-answer` | released | `FenceOnPageAnswer` (SQLite and volatile stores, e9a893b68 to 023449919) | `NoForbiddenClaim` violated |
@@ -277,6 +280,40 @@ ever.
 Replayed by `a_reload_ends_after_revoking_the_session_of_a_removed_user`.
 The other shape, the removed principal's open applied in the drain after
 the step, is reachable in the same configuration.
+
+
+**`released-revoke-in-flight-queueable`** (`OneRevocationHandedOver`):
+`revocation_queueable` asked only whether the lifecycle queue holds the
+revocation. Once the drain took it to the core, its close not yet
+answered by the store, the queue no longer held it: the pass was
+runnable again (`reload_immediate_work`) and its step queued the same
+revocation, which the next drain handed over a second time (the core
+leaves it waiting behind the first). The session's end was not
+affected; a pass and a lifecycle input were spent for nothing. The same
+held while the session's own close waited for the store (the core
+unbinds the session when the transport's close is applied, before the
+detach is answered), the state the model calls `closing`: the mutation
+puts back the revoking case only, since `rs` cannot be closing and
+queued at once. The revocation is now queueable only while the
+lifecycle queue holds no close of the session
+(`LifecycleQueue::closes_session`) and the core no operation of its
+incarnation (`Owner::session_operation_in_flight`); a refused operation
+leaves the lifecycle and the session may be revoked again.
+
+```
+2 RaiseSighup        reqFlag sighups=1 wake (rs=held: offline at the start)
+3 CoordHead          eventActive eventGen=1
+4 CoordStep          lane=<<page>> pageOut swapped, rs=revoke_queued
+5 CoordDrain         rs=revoking handed=1, the pass runnable
+7 CoordStep          rs=revoke_queued (the same revocation)
+8 CoordDrain         rs=revoking handed=2
+```
+
+Replayed by `a_revocation_in_flight_is_handed_to_the_core_once`
+(`reload_revocation.rs`): with the store's answer withheld, no pass is
+made and nothing is queued while the session's close is owed, nor while
+the revocation is in flight; the revocation is handed over in the pass
+after the close's answer.
 
 **`released-shared-expiry-slot`** (`NoSweepAnswerDiscarded`):
 
