@@ -2,18 +2,20 @@
   "module": "MReadDeferral.tla",
   "status": "refinement",
   "acceptance": 2,
-  "applies_to": "proposed",
-  "summary": "One connection's deadline charged to the peer (Keep Alive, or the CONNECT deadline before the take) judged by the coordinator while its transport, plain TCP or TLS, reads on another thread: the input turn's reading flag around read, parse and record_heard; the TLS handshake turn carrying the flag to the first active turn; the read bound of a TLS turn; Runtime::peer_deadline_check with Connection::may_have_heard_since and Peer::read_grace; Peer::keep_alive_at and Peer::connect_at; Runtime::take_connect; the deadline index's take_due, re-arming and settle gate. The broker may stop at any point, inside a pass included. Safety: no close of a peer whose packet was sent in time before the judgment accounted it; the wait after a pass is armed later than the pass; a deferral with nothing recorded since its mark is decided within the grace; the wait ends at the connection's deadline and never after it. Progress: a packet sent in time is served and a peer that sends none is closed. Each defect as it shipped keeps its counterexample: judged between read and record, the TLS handshake turn clearing the flag, the TLS read bound ending a turn before the parser, the deferral armed in the past, the grace not bounded, the take without a touch, and the grace counted from the pass's clock.",
+  "applies_to": "head",
+  "summary": "One connection's deadline charged to the peer (Keep Alive, or the CONNECT deadline before the take) judged by the coordinator while its transport, plain TCP or TLS, reads on another thread: the input turn's reading flag around read, parse, record_heard, the flag's clear and the publication in the input queue, which may refuse it until the coordinator takes earlier input; the TLS handshake turn carrying the flag to the first active turn; the read bound of a TLS turn; Runtime::peer_deadline_check with the three observations of Connection::may_have_heard_since (the peek, interrupted peeks retried, the flag, the mark) and Peer::read_grace counted from its first recorded deferral; Peer::keep_alive_at and Peer::connect_at, a deferral's basis being the record's identity; Runtime::take_connect; the deadline index's take_due, re-arming, settle gate and its grid. Time passes at any point, inside a pass included. Safety: no close of a peer whose packet was sent in time before the judgment accounted it, unless the grace from the first real deferral ran out; the wait after a pass is armed later than the pass; a deferral with nothing recorded since its mark is decided within the grace; the wait ends at the deadline it was armed for or early within its grid cell, never after the deadline. Progress: a packet sent in time is served, or the peer is closed past the grace with the packet never recorded, or, a CONNECT, recorded and not put in the input queue within the grace (a transport stopped between the two: the CONNECT deadline charges that to the peer); a peer that sends no packet is closed. Not covered here: memory orderings (Loom harnesses of the read record) and several connections. The gap between the record and the publication, the full input queue and the take after a deferral are replayed by runtime tests that force their schedule. Each defect as it shipped keeps its counterexample: judged between read and record, the TLS handshake turn clearing the flag, the TLS read bound ending a turn before the parser, the deferral armed in the past, the grace not bounded, the take without a touch, the grace counted from the pass's clock, and an interrupted peek taken for an empty socket.",
   "issues": [
     648
   ],
   "tests": [
+    "mqttiumd/crates/mqttiumd/src/net/loom_tests.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_read_record.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_tls_handshake.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_read_record.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/read_record_gap.rs",
     "mqttiumd/crates/mqttiumd/tests/stalled_reader_wire.rs"
   ],
   "replays": [
@@ -66,6 +68,10 @@
       "test": "the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again"
     },
     {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
+      "test": "the_take_after_a_deferral_settles_the_connect_deadline_again_in_the_same_cell"
+    },
+    {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
       "test": "a_stop_inside_a_pass_does_not_spend_the_read_grace"
     },
@@ -80,6 +86,34 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
       "test": "a_connect_recorded_within_the_grace_is_answered_after_a_stop"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_read_record.rs",
+      "test": "an_interrupted_peek_is_retried_before_keep_alive_is_judged"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_read_record.rs",
+      "test": "a_peek_interrupted_every_time_defers_keep_alive"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_read_record.rs",
+      "test": "an_interrupted_peek_does_not_close_a_peer_whose_connect_waits_in_its_socket"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_record_gap.rs",
+      "test": "the_connect_deadline_judged_after_the_record_of_the_connect_defers"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_record_gap.rs",
+      "test": "keep_alive_judged_after_the_record_of_a_plain_turn_runs_from_it"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_record_gap.rs",
+      "test": "keep_alive_judged_after_the_last_read_of_a_tls_turn_runs_from_its_record"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_record_gap.rs",
+      "test": "keep_alive_judged_after_the_record_of_a_packet_the_full_lane_refuses_runs_from_it"
     }
   ],
   "witnesses": {
@@ -153,7 +187,7 @@
       ]
     },
     {
-      "config": "MReadDeferral-repaired-connect-held.cfg",
+      "config": "MReadDeferral-repaired-ka-held.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
@@ -165,7 +199,8 @@
       ],
       "disabled_actions": {
         "HsBegin": "the TLS handshake turn: TLS CONNECT configurations only",
-        "HsFinish": "the TLS handshake turn: TLS CONNECT configurations only"
+        "HsFinish": "the TLS handshake turn: TLS CONNECT configurations only",
+        "IntakeQueued": "a CONNECT taken for its password check: CONNECT configurations only"
       }
     },
     {
@@ -213,6 +248,12 @@
       "fixed_by": "4b0cc9fc7",
       "expect": "violation",
       "invariant": "NoCloseOfPacketReadInTime",
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/loom_tests.rs",
+          "test": "loom_missing_reading_flag_closes_between_read_and_record"
+        }
+      ],
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_read_record.rs",
@@ -230,6 +271,12 @@
       "fixed_by": "46b1d5e6c",
       "expect": "violation",
       "invariant": "NoCloseOfPacketReadInTime",
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/loom_tests.rs",
+          "test": "loom_missing_reading_flag_closes_between_read_and_record"
+        }
+      ],
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_read_record.rs",
@@ -247,6 +294,12 @@
       "fixed_by": "4e43dee48",
       "expect": "violation",
       "invariant": "NoCloseOfPacketReadInTime",
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/loom_tests.rs",
+          "test": "loom_tls_handshake_clearing_reading_when_carried_fails"
+        }
+      ],
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_tls_handshake.rs",
@@ -315,6 +368,10 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
           "test": "the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_take_settle.rs",
+          "test": "the_take_after_a_deferral_settles_the_connect_deadline_again_in_the_same_cell"
         }
       ]
     },
@@ -355,26 +412,44 @@
     {
       "config": "MReadDeferral-released-interrupted-peek-as-empty.cfg",
       "kind": "released",
-      "fixed_by": null,
+      "fixed_by": "c935be05a",
       "expect": "violation",
       "invariant": "NoCloseOfPacketReadInTime",
-      "applies_to": "proposed",
-      "pending": {
-        "date": "2026-12-18",
-        "reason": "the bounded retry of an interrupted peek in Connection::may_have_heard_since is not committed yet; fixed_by and the test that injects an interrupted peek follow it"
-      }
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/loom_tests.rs",
+          "test": "loom_interrupted_peek_taken_for_an_empty_socket_fails"
+        }
+      ],
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_read_record.rs",
+          "test": "an_interrupted_peek_is_retried_before_keep_alive_is_judged"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_read_record.rs",
+          "test": "a_peek_interrupted_every_time_defers_keep_alive"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-released-connect-interrupted-peek-as-empty.cfg",
       "kind": "released",
-      "fixed_by": null,
+      "fixed_by": "c935be05a",
       "expect": "violation",
       "invariant": "NoCloseOfPacketReadInTime",
-      "applies_to": "proposed",
-      "pending": {
-        "date": "2026-12-18",
-        "reason": "the bounded retry of an interrupted peek in Connection::may_have_heard_since is not committed yet; fixed_by and the test that injects an interrupted peek follow it"
-      }
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/loom_tests.rs",
+          "test": "loom_interrupted_peek_taken_for_an_empty_socket_fails"
+        }
+      ],
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/connect_read_record.rs",
+          "test": "an_interrupted_peek_does_not_close_a_peer_whose_connect_waits_in_its_socket"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-reach-packet-sent.cfg",
@@ -398,7 +473,29 @@
       "config": "MReadDeferral-reach-gap-after-record.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoGapJudgedWitness"
+      "invariant": "NoGapJudgedWitness",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_record_gap.rs",
+          "test": "the_connect_deadline_judged_after_the_record_of_the_connect_defers"
+        }
+      ]
+    },
+    {
+      "config": "MReadDeferral-reach-ka-gap-after-record.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGapJudgedWitness",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_record_gap.rs",
+          "test": "keep_alive_judged_after_the_record_of_a_plain_turn_runs_from_it"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_record_gap.rs",
+          "test": "keep_alive_judged_after_the_last_read_of_a_tls_turn_runs_from_its_record"
+        }
+      ]
     },
     {
       "config": "MReadDeferral-reach-lasting-noise.cfg",
@@ -419,16 +516,28 @@
       "invariant": "NoServedAfterDeferralWitness"
     },
     {
-      "config": "MReadDeferral-reach-held-then-served.cfg",
+      "config": "MReadDeferral-reach-held-then-taken.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoHeldThenServedWitness"
+      "invariant": "NoHeldThenTakenWitness",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_record_gap.rs",
+          "test": "keep_alive_judged_after_the_record_of_a_packet_the_full_lane_refuses_runs_from_it"
+        }
+      ]
     },
     {
-      "config": "MReadDeferral-reach-grace-close.cfg",
+      "config": "MReadDeferral-reach-unread-close.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoGraceCloseWitness"
+      "invariant": "NoUnreadCloseWitness"
+    },
+    {
+      "config": "MReadDeferral-reach-untaken-close.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoUntakenCloseWitness"
     }
   ]
 }
