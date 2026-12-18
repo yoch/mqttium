@@ -1,7 +1,8 @@
 //! A password check across a reload: the source's slot of a check that
 //! a reload ends without a hash is given back, and a verdict read in the
 //! pass that also reloads serves its CONNECT under the table in force
-//! when the decision is used, before that pass installs another.
+//! when the decision is used, before that pass installs another; a retry
+//! that finds the queue at depth takes the place of a cancelled job.
 use super::reconcile_schedules::{ALICE, BOB, alice, configure, turns_until, write_config_of};
 use super::*;
 
@@ -121,5 +122,101 @@ fn a_verdict_and_a_reload_of_one_pass_decide_under_the_table_in_force_at_use() {
         });
         let mut rest = Vec::new();
         let _ = client.read_to_end(&mut rest);
+    });
+}
+
+/// A check hashed under the first table, then a SIGHUP that keeps the
+/// file: its verdict is retried and its job queued again, behind the
+/// job of another check of the first table. With deadlines counted from
+/// the take and a queue served in order, this is how a cancelled job
+/// comes to sit ahead of a retry: the retried CONNECT closes, its job
+/// stays queued, cancelled; the worker takes the job ahead and returns a
+/// verdict of the first table; a new CONNECT fills the queue to its depth.
+/// The drain that retries that verdict finds the queue at depth, one place
+/// held by the cancelled job: the job gives its place up, the retry is
+/// queued and its CONNECT is admitted, not answered busy. The workers take
+/// jobs only when the test lets them (a test hook), so the order is the
+/// one the model's trace names.
+#[test]
+fn a_retry_takes_the_place_of_a_closed_connects_requeued_job() {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        // A line no check uses whose cost sets the queue's depth at the
+        // workers' floor of two jobs.
+        let per_iteration = runtime.auth.per_iteration().max(Duration::from_nanos(1));
+        let iterations = u32::try_from(
+            (CONNECT_DEADLINE + Duration::from_secs(1)).as_nanos() / per_iteration.as_nanos(),
+        )
+        .unwrap_or(u32::MAX)
+        .min(crate::auth::passwd::MAX_ITERATIONS);
+        let dave = format!(
+            "dave:$7${iterations}$AAAAAAAAAAAAAAAA${}AA==",
+            "A".repeat(84)
+        );
+        let lines = [ALICE, dave.as_str()];
+        let install = |runtime: &mut Runtime<'_>| {
+            let conf = write_config_of(directory, &lines, None);
+            let (report, parsed) = crate::config::check_file(&conf).unwrap();
+            let parsed = parsed.unwrap_or_else(|| panic!("{:?}", report.errors));
+            runtime.auth.install(parsed.auth.clone());
+        };
+        install(runtime);
+        assert_eq!(runtime.auth.depth(), crate::auth::pool::WORKERS);
+        // B's check, hashed under the first table.
+        let (b, b_client) = peer(runtime);
+        runtime
+            .wait_for_credentials(b, alice(b"requeued-b", codec::Version::V5))
+            .unwrap();
+        let patience = Instant::now() + PATIENCE;
+        while runtime.auth.pool_counts().0 == 0 || !runtime.wake.is_pending() {
+            assert!(Instant::now() < patience, "no verdict came back");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(20));
+        // The workers take no job from now on but those the test allows.
+        runtime.auth.allow_checks(Some(0));
+        let (a, mut a_client) = peer(runtime);
+        runtime
+            .wait_for_credentials(a, alice(b"retried-a", codec::Version::V5))
+            .unwrap();
+        // The SIGHUP keeps the file; the drain retries B: queued behind A.
+        install(runtime);
+        runtime.drain_auth_results().unwrap();
+        assert!(runtime.auth.is_waiting(b), "B was not queued again");
+        // B's CONNECT closes: its queued job is cancelled and stays.
+        drop(b_client);
+        runtime.auth.forget(b);
+        // A worker takes A's job (of the first table) and answers it.
+        let hashed = runtime.auth.pool_counts().0;
+        runtime.auth.allow_checks(Some(1));
+        let patience = Instant::now() + PATIENCE;
+        while runtime.auth.pool_counts().0 == hashed || !runtime.wake.is_pending() {
+            assert!(Instant::now() < patience, "A's verdict did not come back");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(20));
+        // C fills the queue: B's cancelled job and C's.
+        let (c, _c_client) = peer(runtime);
+        runtime
+            .wait_for_credentials(c, alice(b"queued-c", codec::Version::V5))
+            .unwrap();
+        assert!(runtime.auth.is_waiting(c), "C was not queued");
+        // The drain retries A's verdict with the queue at depth.
+        runtime.drain_auth_results().unwrap();
+        assert!(
+            runtime.auth.is_waiting(a),
+            "A's retry was refused: the cancelled job kept its place"
+        );
+        runtime.auth.allow_checks(None);
+        turns_until(runtime, Instant::now, |r| {
+            !r.auth.is_waiting(a) && r.session_requests.is_empty()
+        });
+        let frame =
+            try_read_frame(&mut a_client).map(|(first, body)| (first, body.get(1).copied()));
+        assert_eq!(
+            frame.map_err(|e| e.kind()),
+            Ok((0x20, Some(0))),
+            "A was not admitted"
+        );
     });
 }

@@ -18,7 +18,7 @@ const CAPACITY: u64 = (MAX_DEPTH + WORKERS) as u64;
 
 /// A password-file line for `user`, at two PBKDF2 iterations: a check
 /// costs next to nothing, so the workers fill the lane at once.
-fn cheap_line(user: &str, password: &str) -> String {
+pub(super) fn cheap_line(user: &str, password: &str) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     fn base64(bytes: &[u8]) -> String {
         let mut out = String::new();

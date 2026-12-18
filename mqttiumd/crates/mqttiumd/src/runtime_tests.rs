@@ -11957,6 +11957,8 @@ mod boot_timer_stop;
 mod business_room;
 #[path = "runtime_tests/check_deadline_busy.rs"]
 mod check_deadline_busy;
+#[path = "runtime_tests/check_pool_schedules.rs"]
+mod check_pool_schedules;
 #[path = "runtime_tests/check_pool_shutdown.rs"]
 mod check_pool_shutdown;
 #[path = "runtime_tests/check_retry_busy.rs"]

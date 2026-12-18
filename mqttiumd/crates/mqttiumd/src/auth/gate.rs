@@ -185,6 +185,14 @@ pub fn after_check(credentials: &Credentials, verified: bool) -> Decision {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called by `AuthState::settle` after each verdict it pops, with the
+    /// count popped so far.
+    pub static AFTER_VERDICT_POP: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// A CONNECT whose password is being checked.
 pub struct Waiting {
     pub connect: Connect,
@@ -407,6 +415,12 @@ impl AuthState {
         let mut verdicts: Vec<Verdict> = Vec::new();
         while let Some(verdict) = lane.try_next().map_err(|_| WorkersGone)? {
             verdicts.push(verdict);
+            #[cfg(test)]
+            AFTER_VERDICT_POP.with(|seam| {
+                if let Some(seam) = seam.borrow_mut().as_mut() {
+                    seam(verdicts.len());
+                }
+            });
         }
         for verdict in verdicts {
             let Some(waiting) = self.waiting.remove(&verdict.connection) else {
@@ -509,6 +523,38 @@ impl AuthState {
             self.sources.release(source);
         }
         Some(Box::new(waiting.connect))
+    }
+
+    /// Reads the hashes computed so far, from any thread.
+    #[cfg(test)]
+    #[must_use]
+    pub fn hashed_probe(&self) -> Box<dyn Fn() -> u64> {
+        match &self.pool {
+            Some((pool, _)) => Box::new(pool.hashed_probe()),
+            None => Box::new(|| 0),
+        }
+    }
+
+    /// The checks queued and not yet taken by a worker.
+    #[cfg(test)]
+    #[must_use]
+    pub fn queued_checks(&self) -> usize {
+        self.pool.as_ref().map_or(0, |(pool, _)| pool.queued())
+    }
+
+    /// The workers take at most `checks` more jobs (`None`: any).
+    #[cfg(test)]
+    pub fn allow_checks(&self, checks: Option<usize>) {
+        if let Some((pool, _)) = &self.pool {
+            pool.allow_pops(checks);
+        }
+    }
+
+    /// The checks `source` holds now.
+    #[cfg(test)]
+    #[must_use]
+    pub fn source_held(&self, source: IpAddr) -> u8 {
+        self.sources.held(source)
     }
 
     /// Every check queued from now on is refused as by a full queue; the
