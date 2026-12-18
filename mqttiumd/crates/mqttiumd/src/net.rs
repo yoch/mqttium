@@ -7015,6 +7015,19 @@ mod tests {
         (connection, peer)
     }
 
+    /// The mark changes at every record (`Connection::heard_mark`), two
+    /// records read on a frozen clock, at the same instant, among them.
+    #[test]
+    fn two_records_at_one_instant_give_two_marks() {
+        let heard = crate::sync::AtomicU64::new(0);
+        store_heard(&heard, 41);
+        let first = heard.load(Ordering::Relaxed);
+        store_heard(&heard, 41);
+        let second = heard.load(Ordering::Relaxed);
+        assert_ne!(second, first, "two records left the mark unchanged");
+        assert_eq!(first, 42, "the first record stores its instant");
+    }
+
     /// Every connection keeps the place of a shard route, whatever the
     /// number of shards. Without shards it pays a pointer for it, not the
     /// route itself.
