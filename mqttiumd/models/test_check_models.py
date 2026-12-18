@@ -13,12 +13,15 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -28,14 +31,20 @@ import check_models  # noqa: E402
 
 def run_on(change: Callable[[Path], None]) -> tuple[int, str]:
     """Run the script on a changed copy; return its exit code and its defects."""
+    code, defects, _ = run_with_output(change)
+    return code, defects
+
+
+def run_with_output(change: Callable[[Path], None]) -> tuple[int, str, str]:
+    """Run the script on a changed copy; return its exit code, defects and report."""
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch) / "models"
         shutil.copytree(HERE, root, ignore=shutil.ignore_patterns("__pycache__"))
         change(root)
-        defects = io.StringIO()
-        with contextlib.redirect_stderr(defects), contextlib.redirect_stdout(io.StringIO()):
+        defects, report = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(defects), contextlib.redirect_stdout(report):
             code = check_models.main(root)
-        return code, defects.getvalue()
+        return code, defects.getvalue(), report.getvalue()
 
 
 def edit(name: str, old: str, new: str) -> Callable[[Path], None]:
@@ -222,6 +231,490 @@ class CheckModels(unittest.TestCase):
             (root / "m1" / "Stray.json").write_text("[]", encoding="utf-8")
 
         self.refused(change, "Stray.json: a sidecar is an object")
+
+
+# --- Acceptance 2 -------------------------------------------------------------
+
+# A small module that meets every acceptance rule; each test below breaks one.
+OWNER_TESTS = "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs"
+OWNER_TEST = "resolutions_whose_answers_arrive_after_four_newer_ones_still_commit"
+LOOM_TESTS = "mqttiumd/crates/mqttiumd/src/delivery_shard/loom_tests.rs"
+LOOM_TEST = "loom_inline_lease_stale_publish_rejected"
+
+ACCEPT_TLA = """\
+------------------------------ MODULE MAccept ------------------------------
+EXTENDS Naturals
+CONSTANT Mutation
+VARIABLES phase, count
+
+vars == <<phase, count>>
+
+Init == phase = "idle" /\\ count = 0
+
+Start ==
+    /\\ phase = "idle"
+    /\\ phase' = "busy"
+    /\\ UNCHANGED count
+
+Finish ==
+    /\\ phase = "busy"
+    /\\ phase' = "done"
+    /\\ count' = IF Mutation = "SkipCount" THEN count ELSE count + 1
+
+Terminal == phase = "done"
+Quiescent == Terminal /\\ UNCHANGED vars
+
+Next == Start \\/ Finish \\/ Quiescent
+
+Spec == Init /\\ [][Next]_vars
+FairSpec == Spec /\\ WF_vars(Finish)
+
+Rank(p) ==
+    CASE p = "idle" -> 0
+      [] p = "busy" -> 1
+      [] p = "done" -> 2
+
+TypeOK == phase \\in {"idle", "busy", "done"} /\\ count \\in 0..1
+Counted == Terminal => count = 1
+Ordered == Rank(phase) >= count
+NoBusyWitness == phase # "busy"
+Progress == (phase = "busy") ~> (phase = "done")
+=============================================================================
+"""
+
+ACCEPT_CONFIGS = {
+    "MAccept-repaired-safety.cfg": "INVARIANT TypeOK Counted Ordered\n",
+    "MAccept-repaired-progress.cfg": "PROPERTY Progress\n",
+    "MAccept-reach-busy.cfg": "INVARIANT NoBusyWitness\n",
+    "MAccept-released-skip-count.cfg": "INVARIANT Counted\n",
+}
+
+ACCEPT_README = """\
+# MAccept
+
+## Correspondence
+
+| Model action | Code | Replay |
+| --- | --- | --- |
+| `Start` | the start | the owner test |
+| `Finish` | the end | the owner test |
+| `Quiescent` | nothing left | none needed |
+"""
+
+
+def accept_sidecar() -> dict:
+    return {
+        "module": "MAccept.tla",
+        "status": "refinement",
+        "acceptance": 2,
+        "applies_to": "head",
+        "summary": "A phase that starts, finishes and counts once.",
+        "issues": [1],
+        "tests": [OWNER_TESTS],
+        "replays": [{"file": OWNER_TESTS, "test": OWNER_TEST}],
+        "witnesses": {"Progress": ["MAccept-reach-busy.cfg"]},
+        "configs": [
+            {
+                "config": "MAccept-repaired-safety.cfg",
+                "kind": "repaired",
+                "expect": "pass",
+                "invariants": ["TypeOK", "Counted", "Ordered"],
+            },
+            {
+                "config": "MAccept-repaired-progress.cfg",
+                "kind": "repaired",
+                "expect": "pass",
+                "property": "Progress",
+            },
+            {
+                "config": "MAccept-reach-busy.cfg",
+                "kind": "reach",
+                "expect": "violation",
+                "invariant": "NoBusyWitness",
+            },
+            {
+                "config": "MAccept-released-skip-count.cfg",
+                "kind": "released",
+                "expect": "violation",
+                "invariant": "Counted",
+                "fixed_by": check_models.LEGACY_ORIGIN[:12],
+                "replayed_by": [{"file": OWNER_TESTS, "test": OWNER_TEST}],
+            },
+        ],
+    }
+
+
+def write_accept(root: Path, data: dict | None = None, tla: str = ACCEPT_TLA) -> Path:
+    directory = root / "accept"
+    directory.mkdir(exist_ok=True)
+    (directory / "MAccept.tla").write_text(tla, encoding="utf-8")
+    for name, body in ACCEPT_CONFIGS.items():
+        spec = "FairSpec" if "progress" in name else "Spec"
+        mutation = "SkipCount" if "skip-count" in name else "none"
+        (directory / name).write_text(
+            f'SPECIFICATION {spec}\nCONSTANT Mutation = "{mutation}"\n{body}', encoding="utf-8"
+        )
+    (directory / "README.md").write_text(ACCEPT_README, encoding="utf-8")
+    sidecar_data = accept_sidecar() if data is None else data
+    (directory / "MAccept.json").write_text(json.dumps(sidecar_data), encoding="utf-8")
+    return directory
+
+
+def accepted(
+    change_data: Callable[[dict], None] | None = None,
+    tla: Callable[[str], str] | None = None,
+    after: Callable[[Path], None] | None = None,
+) -> Callable[[Path], None]:
+    """The copy with MAccept added, its sidecar or module changed first."""
+
+    def change(root: Path) -> None:
+        data = accept_sidecar()
+        if change_data is not None:
+            change_data(data)
+        directory = write_accept(root, data, tla(ACCEPT_TLA) if tla else ACCEPT_TLA)
+        if after is not None:
+            after(directory)
+
+    return change
+
+
+def config_of(data: dict, config: str) -> dict:
+    return entry(data, f"MAccept-{config}.cfg")
+
+
+@contextlib.contextmanager
+def environment(**values: str) -> Iterator[None]:
+    names = (check_models.GATE, check_models.ALLOW_PENDING)
+    with mock.patch.dict(os.environ, {}, clear=False):
+        for name in names:
+            os.environ.pop(name, None)
+        os.environ.update(values)
+        yield
+
+
+def git(repository: Path, *args: str) -> str:
+    return subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repository),
+            "-c",
+            "user.name=check",
+            "-c",
+            "user.email=check@example.invalid",
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+class Acceptance(unittest.TestCase):
+    def setUp(self) -> None:
+        context = environment()
+        context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        for cache in (check_models._commit_state, check_models._origin_has):
+            cache.cache_clear()
+            self.addCleanup(cache.cache_clear)
+
+    def refused(self, change: Callable[[Path], None], reason: str) -> None:
+        code, defects = run_on(change)
+        self.assertEqual(code, 1, defects)
+        self.assertIn(reason, defects)
+
+    def passes(self, change: Callable[[Path], None]) -> str:
+        code, defects, report = run_with_output(change)
+        self.assertEqual((code, defects), (0, ""))
+        return report
+
+    # The unbroken copy, with a module that declares acceptance 2.
+    def test_a_module_that_meets_every_rule_passes(self) -> None:
+        report = self.passes(accepted())
+        self.assertIn("accept: MAccept consistent", report)
+        self.assertNotIn("SKIPPED", report)
+
+    # 1. Opt-in and the legacy ratchet.
+    def test_the_legacy_modules_are_listed(self) -> None:
+        report = self.passes(accepted())
+        self.assertIn("legacy modules (", report)
+        self.assertIn("ready-deadline/MDeadlineWait", report)
+        self.assertNotIn("accept/MAccept", report.split("\n")[0])
+
+    def test_a_new_module_without_the_declaration_is_refused(self) -> None:
+        self.refused(
+            accepted(lambda data: data.pop("acceptance")),
+            'accept/MAccept: declares no "acceptance": 2 and is not in acceptance-legacy.txt',
+        )
+
+    def test_the_legacy_list_does_not_grow(self) -> None:
+        def listed(directory: Path) -> None:
+            legacy = directory.parent / check_models.LEGACY_LIST
+            legacy.write_text(legacy.read_text(encoding="utf-8") + "accept/MAccept\n")
+
+        self.refused(
+            accepted(lambda data: data.pop("acceptance"), after=listed),
+            "acceptance-legacy.txt: accept/MAccept did not exist at ae54e8a4a",
+        )
+
+    def test_a_listed_module_that_declares_acceptance_is_refused(self) -> None:
+        def declared(root: Path) -> None:
+            sidecar("M1a.json", lambda data: data.update(acceptance=2))(root)
+
+        self.refused(declared, "acceptance-legacy.txt: m1/M1a declares acceptance 2")
+
+    def test_a_stale_legacy_entry_is_refused(self) -> None:
+        def stale(root: Path) -> None:
+            legacy = root / check_models.LEGACY_LIST
+            legacy.write_text(legacy.read_text(encoding="utf-8") + "m1/MGone\n")
+
+        self.refused(stale, "acceptance-legacy.txt: m1/MGone names no module")
+
+    def test_an_unknown_acceptance_level_is_refused(self) -> None:
+        self.refused(
+            accepted(lambda data: data.update(acceptance=3)),
+            "accept/MAccept: 'acceptance' is 2 or absent",
+        )
+
+    # 2. Per-configuration fields.
+    def test_a_configuration_without_its_kind_is_refused(self) -> None:
+        self.refused(
+            accepted(lambda data: config_of(data, "reach-busy").pop("kind")),
+            "MAccept/MAccept-reach-busy.cfg: 'kind' is one of",
+        )
+
+    def test_a_reach_configuration_names_a_witness(self) -> None:
+        def change_data(data: dict) -> None:
+            config_of(data, "released-skip-count").update(kind="reach")
+            config_of(data, "released-skip-count").pop("fixed_by")
+
+        self.refused(
+            accepted(change_data),
+            "MAccept/MAccept-released-skip-count.cfg: a reach configuration expects "
+            "a violation of a No<Event>Witness",
+        )
+
+    def test_a_released_configuration_that_passes_is_refused(self) -> None:
+        self.refused(
+            accepted(lambda data: config_of(data, "repaired-safety").update(kind="released")),
+            "MAccept/MAccept-repaired-safety.cfg: a released configuration keeps a counterexample",
+        )
+
+    def test_applies_to_is_required_and_proposed_fails_the_gate(self) -> None:
+        self.refused(
+            accepted(lambda data: data.pop("applies_to")),
+            "MAccept: 'applies_to' is head or proposed",
+        )
+        self.passes(accepted(lambda data: data.update(applies_to="proposed")))
+        with environment(**{check_models.GATE: "1"}):
+            self.refused(
+                accepted(lambda data: data.update(applies_to="proposed")),
+                "MAccept: applies_to is proposed; the gate accepts head only",
+            )
+
+    def test_fixed_by_is_required_and_null_only_while_proposed(self) -> None:
+        self.refused(
+            accepted(lambda data: config_of(data, "released-skip-count").pop("fixed_by")),
+            "MAccept-released-skip-count.cfg: 'fixed_by' names the commit of the repair",
+        )
+        self.refused(
+            accepted(lambda data: config_of(data, "released-skip-count").update(fixed_by=None)),
+            "'fixed_by' is null only while applies_to is proposed",
+        )
+
+    def test_fixed_by_belongs_to_released_configurations(self) -> None:
+        self.refused(
+            accepted(lambda data: config_of(data, "reach-busy").update(fixed_by="abcdef0")),
+            "MAccept-reach-busy.cfg: 'fixed_by' belongs to a released configuration",
+        )
+
+    def test_fixed_by_is_an_ancestor_of_head(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            repository = Path(scratch)
+            git(repository, "init", "-q", "-b", "main")
+            git(repository, "commit", "-q", "--allow-empty", "-m", "base")
+            base = git(repository, "rev-parse", "HEAD")
+            git(repository, "checkout", "-q", "-b", "side")
+            git(repository, "commit", "-q", "--allow-empty", "-m", "side")
+            side = git(repository, "rev-parse", "HEAD")
+            git(repository, "checkout", "-q", "main")
+            with mock.patch.object(check_models, "GIT_ROOT", repository):
+
+                def fixed_by(sha: str) -> Callable[[Path], None]:
+                    return accepted(
+                        lambda data: config_of(data, "released-skip-count").update(fixed_by=sha)
+                    )
+
+                self.refused(fixed_by(side), f"fixed_by {side} is not an ancestor of HEAD")
+                self.refused(
+                    fixed_by("0123456789abcdef"), "fixed_by 0123456789abcdef is not a commit"
+                )
+                code, defects = run_on(fixed_by(base))
+                self.assertNotIn(f"fixed_by {base}", defects)
+
+    def test_outside_a_git_checkout_the_check_is_skipped_visibly(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            with mock.patch.object(check_models, "GIT_ROOT", Path(scratch)):
+                report = self.passes(accepted())
+                self.assertIn(
+                    "SKIPPED MAccept/MAccept-released-skip-count.cfg: fixed_by "
+                    f"{check_models.LEGACY_ORIGIN[:12]}: not a git checkout",
+                    report,
+                )
+                self.assertIn("SKIPPED acceptance-legacy.txt: m1/M1a: not a git checkout", report)
+                with environment(**{check_models.GATE: "1"}):
+                    self.refused(accepted(), "not a git checkout (a skipped check fails under")
+
+    def test_a_commit_absent_from_a_shallow_clone_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            origin, clone = Path(scratch) / "origin", Path(scratch) / "clone"
+            origin.mkdir()
+            git(origin, "init", "-q", "-b", "main")
+            git(origin, "commit", "-q", "--allow-empty", "-m", "old")
+            old = git(origin, "rev-parse", "HEAD")
+            git(origin, "commit", "-q", "--allow-empty", "-m", "new")
+            git(Path(scratch), "clone", "-q", "--depth", "1", f"file://{origin}", str(clone))
+            with mock.patch.object(check_models, "GIT_ROOT", clone):
+                _, _, report = run_with_output(
+                    accepted(
+                        lambda data: config_of(data, "released-skip-count").update(fixed_by=old)
+                    )
+                )
+                self.assertIn(f"fixed_by {old}: absent from a shallow clone", report)
+
+    def test_released_and_guard_configurations_name_their_evidence(self) -> None:
+        self.refused(
+            accepted(lambda data: config_of(data, "released-skip-count").pop("replayed_by")),
+            "MAccept-released-skip-count.cfg: a released configuration names its evidence: "
+            "replayed_by or verified_by",
+        )
+
+    def test_a_replay_that_is_not_a_test_is_refused(self) -> None:
+        self.refused(
+            accepted(
+                lambda data: config_of(data, "released-skip-count")["replayed_by"][0].update(
+                    test="no_such_test"
+                )
+            ),
+            f"replayed_by no_such_test is not a test of {OWNER_TESTS}",
+        )
+
+    def test_a_loom_test_is_evidence_and_must_exist(self) -> None:
+        def loom(name: str) -> Callable[[dict], None]:
+            def change_data(data: dict) -> None:
+                released = config_of(data, "released-skip-count")
+                released.pop("replayed_by")
+                released["verified_by"] = [{"file": LOOM_TESTS, "test": name}]
+
+            return change_data
+
+        self.passes(accepted(loom(LOOM_TEST)))
+        self.refused(accepted(loom("no_such_loom_test")), "verified_by no_such_loom_test")
+
+    def test_non_product_is_only_for_comparison(self) -> None:
+        def change_data(data: dict) -> None:
+            released = config_of(data, "released-skip-count")
+            released.pop("replayed_by")
+            released.pop("fixed_by")
+            released.update(kind="comparison", non_product="a design that was never shipped")
+
+        self.passes(accepted(change_data))
+        self.refused(
+            accepted(lambda data: config_of(data, "released-skip-count").update(non_product="why")),
+            "'non_product' belongs to a comparison configuration",
+        )
+
+    def test_replay_test_pending_is_refused_under_head(self) -> None:
+        def pending(directory: Path) -> None:
+            readme = directory / "README.md"
+            readme.write_text(readme.read_text(encoding="utf-8") + "\nREPLAY-TEST-PENDING\n")
+
+        self.refused(
+            accepted(after=pending),
+            "MAccept: README.md says REPLAY-TEST-PENDING under applies_to head",
+        )
+
+    def test_a_dated_pending_replay_is_accepted_only_off_the_gate(self) -> None:
+        def change_data(data: dict) -> None:
+            released = config_of(data, "released-skip-count")
+            released.pop("replayed_by")
+            released["pending"] = {"date": "2026-12-18", "reason": "the replay is being written"}
+
+        self.refused(accepted(change_data), "'pending' replay since 2026-12-18 is refused")
+        with environment(**{check_models.ALLOW_PENDING: "1"}):
+            report = self.passes(accepted(change_data))
+            self.assertIn(
+                "PENDING MAccept/MAccept-released-skip-count.cfg: since 2026-12-18", report
+            )
+        with environment(**{check_models.ALLOW_PENDING: "1", check_models.GATE: "1"}):
+            self.refused(accepted(change_data), "'pending' replay since 2026-12-18 is refused")
+
+    # 3. The actions coverage is judged on.
+    def test_disabled_actions_name_actions_of_next_with_a_reason(self) -> None:
+        self.refused(
+            accepted(
+                lambda data: config_of(data, "repaired-safety").update(
+                    disabled_actions={"Restart": "no restart in this run"}
+                )
+            ),
+            "MAccept-repaired-safety.cfg: disabled action Restart is not an action of Next",
+        )
+        self.refused(
+            accepted(
+                lambda data: config_of(data, "repaired-safety").update(
+                    disabled_actions={"Start": ""}
+                )
+            ),
+            "'disabled_actions' maps each action to its reason",
+        )
+        self.refused(
+            accepted(
+                lambda data: config_of(data, "reach-busy").update(disabled_actions={"Start": "why"})
+            ),
+            "'disabled_actions' belongs to a repaired configuration",
+        )
+
+    def test_mutant_actions_name_actions_of_next(self) -> None:
+        self.refused(
+            accepted(lambda data: data.update(mutant_actions={"Lose": "only a mutation loses"})),
+            "MAccept: mutant action Lose is not an action of Next",
+        )
+
+    # Deadlock checking.
+    def test_a_repaired_configuration_keeps_deadlock_checking(self) -> None:
+        def no_deadlock(directory: Path) -> None:
+            config = directory / "MAccept-repaired-safety.cfg"
+            config.write_text(config.read_text(encoding="utf-8") + "CHECK_DEADLOCK FALSE\n")
+
+        self.refused(
+            accepted(after=no_deadlock),
+            "MAccept/MAccept-repaired-safety.cfg: a repaired configuration keeps deadlock checking on",
+        )
+
+    def test_a_configuration_without_deadlock_checking_states_why(self) -> None:
+        def no_deadlock(directory: Path) -> None:
+            config = directory / "MAccept-released-skip-count.cfg"
+            config.write_text(config.read_text(encoding="utf-8") + "CHECK_DEADLOCK FALSE\n")
+
+        self.refused(
+            accepted(after=no_deadlock),
+            "MAccept-released-skip-count.cfg: CHECK_DEADLOCK FALSE needs 'allow_deadlock'",
+        )
+        self.passes(
+            accepted(
+                lambda data: config_of(data, "released-skip-count").update(
+                    allow_deadlock="the run stops at the violation"
+                ),
+                after=no_deadlock,
+            )
+        )
+        self.refused(
+            accepted(
+                lambda data: config_of(data, "released-skip-count").update(allow_deadlock="why")
+            ),
+            "'allow_deadlock' on a configuration that checks deadlock",
+        )
 
 
 if __name__ == "__main__":
