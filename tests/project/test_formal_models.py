@@ -468,7 +468,8 @@ def test_configuration_that_does_not_end_is_a_failed_check_and_the_campaign_goes
     monkeypatch.setattr(run_tlc, "tla2tools_jar", lambda: Path("tla2tools.jar"))
     monkeypatch.setattr(run_tlc.subprocess, "run", run)
     assert run_tlc.main(["--models-dir", str(tmp_path)]) == 1
-    lines = capsys.readouterr().out.splitlines()
+    # Each line ends with the configuration's time, which is not compared.
+    lines = [re.sub(r", \d+\.\d s$", "", line) for line in capsys.readouterr().out.splitlines()]
     assert lines == [
         "FAIL Model/Slow.cfg: expected pass, got timeout",
         "ok   Model/Quick.cfg: expected pass, got pass",
