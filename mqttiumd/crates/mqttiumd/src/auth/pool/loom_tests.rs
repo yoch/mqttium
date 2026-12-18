@@ -406,7 +406,8 @@ fn full_lane_teardown(order: Teardown) {
         let (results, lane) = result_lane(1, Wake::new());
         let pool = Pool::<AtOnce>::start(2, results).unwrap();
         for n in 1..=2 {
-            assert!(pool.submit(job(n, &Arc::new(AtomicBool::new(false)))).is_ok());
+            let cancel = Arc::new(AtomicBool::new(false));
+            assert!(pool.submit(job(n, &cancel)).is_ok());
         }
         match order {
             Teardown::LaneFirst => drop((lane, pool)),
