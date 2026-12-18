@@ -578,8 +578,11 @@ way (bytes in the socket, a transport reading them, or a packet the transport
 framed and the broker has not taken yet defer it, for at most the same
 fixed 5 s from the first deferral, judged again every 20 ms). The broker's: once it has
 taken the CONNECT, the password check, a hold for a policy reload and the
-session open have 3 s from the take; an open still undecided then is closed
-silently. A CONNECT sent during a broker stall of 3 s or more is answered once
+session open have 3 s from the take. A CONNECT whose password check has not
+answered then, or which a policy reload still holds, is answered Server busy
+(MQTT 5 reason 0x89, MQTT 3.1.1 return code 3) and closed; its check is
+cancelled, and a job not started is dropped unhashed. An open still undecided
+then is closed silently. A CONNECT sent during a broker stall of 3 s or more is answered once
 the broker runs again. Cancellation closes both socket halves. A started frame
 completes or its transport closes.
 

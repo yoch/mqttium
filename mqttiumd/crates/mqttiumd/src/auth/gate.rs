@@ -485,6 +485,19 @@ impl AuthState {
         }
     }
 
+    /// The CONNECT deadline of `connection` came while its check was
+    /// pending: the check is cancelled (a job not started is dropped
+    /// unhashed), its source's slot released, and its CONNECT given back
+    /// to be answered busy. None when it does not wait for a verdict.
+    pub fn expire(&mut self, connection: ConnectionGeneration) -> Option<Box<Connect>> {
+        let waiting = self.waiting.remove(&connection)?;
+        waiting.cancel.store(true, Ordering::Release);
+        if let Some(source) = waiting.source {
+            self.sources.release(source);
+        }
+        Some(Box::new(waiting.connect))
+    }
+
     /// Checks computed and jobs dropped unhashed since the start.
     #[must_use]
     pub fn pool_counts(&self) -> (u64, u64) {

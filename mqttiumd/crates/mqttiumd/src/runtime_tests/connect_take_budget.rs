@@ -79,7 +79,8 @@ fn a_slow_open_is_closed_silently_at_its_budget_from_the_take() {
 
 /// A CONNECT taken one second after its acceptance whose password check
 /// has not answered is still open three seconds after its acceptance, and
-/// three seconds after its take; it is closed one nanosecond later.
+/// three seconds after its take; one nanosecond later it is answered busy
+/// and closing (`check_deadline_busy`).
 #[test]
 fn a_password_check_runs_on_the_take_clock() {
     with_runtime(128, |runtime, directory| {
@@ -103,7 +104,8 @@ fn a_password_check_runs_on_the_take_clock() {
             clock.advance(at - clock.now());
             runtime.connections_at(clock.now()).unwrap();
             assert_eq!(
-                ended(runtime, generation),
+                ended(runtime, generation)
+                    || runtime.peers[&generation].closing().is_some(),
                 closed,
                 "{:?} after the acceptance, {:?} after the take",
                 at - accepted,
