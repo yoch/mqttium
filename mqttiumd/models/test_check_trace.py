@@ -1110,6 +1110,7 @@ from test_trace_transport_credit import TransportCredit  # noqa: E402, F401
 from test_trace_inline_lease import InlineLease  # noqa: E402, F401
 from test_trace_shard_detach import ShardDetach  # noqa: E402, F401
 from test_trace_takeover import Takeover  # noqa: E402, F401
+from test_trace_policy_reload import PolicyReload  # noqa: E402, F401
 
 
 class Kept(unittest.TestCase):
