@@ -901,3 +901,77 @@ fn a_will_due_during_an_event_is_published_once_the_event_ends() {
         assert!(runtime.peers[&watch].connected);
     });
 }
+
+/// The model's `CoreFills` and `CoreFrees` (`mut-no-release-wake`): the
+/// core refuses the batch of purged deliveries in a pass that makes no
+/// other progress, and the coordinator waits. A retained publication read
+/// after the event's page went out has its admission held on the writer's
+/// lane, behind the page, while the batch is refused; then the core's room
+/// is freed and the admission goes on to the writer. The writer's answer
+/// to it, and its signal, are all that wakes the coordinator: the pass
+/// that reads it lets the batch be applied, once, and the event ends.
+#[test]
+fn a_refused_batch_of_purged_deliveries_goes_on_at_the_signal_of_a_writer_answer() {
+    with_runtime(128, |runtime, directory| {
+        let (session, (source, mut publisher)) =
+            super::reconcile_schedules::queued_for_offline(runtime, 3);
+        assert_eq!(runtime.owner.queued_count(session), Some(3));
+        let clock = Frozen::at(Instant::now());
+        let lane = Lane::on(runtime);
+        REFUSE_PURGED.with(|refuse| refuse.set(true));
+        runtime.force_result_slots = Some(refuse_purged);
+        runtime.reload_begin_rules(narrowing_rules());
+        // 0: the page waits on the lane; 1: the publication read; 2: the
+        // page went on; 3: the admission went on with the room freed.
+        let mut phase = 0;
+        let served = served_frozen(
+            runtime,
+            &clock,
+            false,
+            |r| r.reload.event.is_none(),
+            |r, until| match phase {
+                0 if r.reload_pages().is_some_and(|pages| pages.0) => {
+                    r.packet(source, 0x33, publish_body(9)).unwrap();
+                    phase = 1;
+                }
+                1 => {
+                    // The admission waits behind the page for the lane.
+                    let page = lane.lane.try_recv().expect("the page on the lane");
+                    assert!(matches!(page, Request::PolicyReconcile(_)), "not the page");
+                    assert!(lane.writer.try_send(page).is_ok(), "the writer's lane");
+                    phase = 2;
+                }
+                2 if until.is_some() && r.reload_expired_held() == Some((1, true)) => {
+                    assert_eq!(
+                        r.owner.queued_count(session),
+                        Some(3),
+                        "the refused batch was applied"
+                    );
+                    REFUSE_PURGED.with(|refuse| refuse.set(false));
+                    let admission = lane.lane.try_recv().expect("the admission on the lane");
+                    assert!(
+                        matches!(&admission, Request::Effect(effect)
+                            if matches!(effect.effect(), Effect::Persist { .. })),
+                        "not the admission"
+                    );
+                    assert!(lane.writer.try_send(admission).is_ok(), "the writer's lane");
+                    phase = 3;
+                }
+                _ => {}
+            },
+        );
+        runtime.force_result_slots = None;
+        REFUSE_PURGED.with(|refuse| refuse.set(false));
+        lane.release(runtime);
+        assert_eq!(phase, 3, "the event never waited on a refused batch");
+        assert!(served.is_ok(), "the event did not end: {served:?}");
+        until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+        assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        assert_eq!(runtime.owner.queued_count(session), Some(0));
+        let completed = records(directory, "policy_reload_completed");
+        assert!(
+            completed[0].contains("\"purged_obligations\":3"),
+            "{completed:?}"
+        );
+    });
+}
