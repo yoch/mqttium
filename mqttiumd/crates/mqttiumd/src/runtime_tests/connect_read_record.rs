@@ -171,3 +171,47 @@ fn a_partial_connect_is_closed_at_the_connect_deadline() {
         );
     });
 }
+
+/// A peek that fails with `Interrupted` says nothing of what the socket
+/// holds. The CONNECT the peer sent in time waits unread in its socket
+/// (the transport's reading held), nothing recorded heard and `reading`
+/// clear; the peek, which alone sees it, fails once, and the CONNECT
+/// deadline is judged past its instant. The peer is not closed, and its
+/// CONNECT, once read, is answered.
+#[test]
+fn an_interrupted_peek_does_not_close_a_peer_whose_connect_waits_in_its_socket() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = accepted_peer(runtime);
+        let accepted = runtime.peers[&generation].created_instant(runtime.started);
+        let io = &runtime.peers[&generation].io;
+        io.hold_input_for_test(true);
+        client
+            .write_all(&connect_v311(b"connect-interrupted-peek", true))
+            .unwrap();
+        // The CONNECT is in the socket, unread: a real peek sees it.
+        let deadline = Instant::now() + PATIENCE;
+        while !io.may_have_heard_since(io.heard_mark()) {
+            assert!(Instant::now() < deadline, "the CONNECT never reached the socket");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(io.last_heard().is_none(), "the transport read the CONNECT");
+        io.script_peeks(&[std::io::ErrorKind::Interrupted]);
+        runtime
+            .peer_deadline_check(
+                generation,
+                accepted + CONNECT_DEADLINE + Duration::from_nanos(1),
+                false,
+                false,
+            )
+            .unwrap();
+        let closed = ended(runtime, generation);
+        assert!(
+            !closed,
+            "the CONNECT deadline closed a peer whose CONNECT waited in its socket \
+             behind an interrupted peek"
+        );
+        runtime.peers[&generation].io.hold_input_for_test(false);
+        let (first, body) = answer(runtime, &mut client, crate::mono::now);
+        assert_eq!((first, body), (0x20, vec![0, 0]), "CONNACK");
+    });
+}
