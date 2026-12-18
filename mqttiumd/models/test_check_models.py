@@ -681,6 +681,27 @@ class Acceptance(unittest.TestCase):
             "MAccept: mutant action Lose is not an action of Next",
         )
 
+    # 4. Reach witnesses of leads-to properties.
+    def test_a_leads_to_property_without_its_witness_is_refused(self) -> None:
+        self.refused(
+            accepted(lambda data: data.pop("witnesses")),
+            "MAccept: property Progress has 1 leads-to clause(s) and 0 reach configuration(s)",
+        )
+
+    def test_a_witness_is_a_reach_configuration(self) -> None:
+        self.refused(
+            accepted(
+                lambda data: data["witnesses"]["Progress"].append("MAccept-released-skip-count.cfg")
+            ),
+            "witness MAccept-released-skip-count.cfg of Progress is not a reach configuration",
+        )
+
+    def test_a_stale_witness_entry_is_refused(self) -> None:
+        self.refused(
+            accepted(lambda data: data["witnesses"].update(Gone=["MAccept-reach-busy.cfg"])),
+            "MAccept: 'witnesses' names Gone, no leads-to property checked to pass",
+        )
+
     # Deadlock checking.
     def test_a_repaired_configuration_keeps_deadlock_checking(self) -> None:
         def no_deadlock(directory: Path) -> None:

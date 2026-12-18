@@ -638,6 +638,46 @@ def check_entry(
     ]
 
 
+def _leads_to(module_text: str, property_name: str) -> int:
+    body = _definition(module_text, property_name) or ""
+    return body.count("~>")
+
+
+def check_witnesses(name: str, sidecar: dict[str, object], module_text: str) -> list[str]:
+    """Every leads-to property that must hold has its reach configurations."""
+    configs = sidecar["configs"]
+    assert isinstance(configs, list)
+    kinds = {str(e["config"]): e.get("kind") for e in configs}
+    witnesses = sidecar.get("witnesses", {})
+    if not isinstance(witnesses, dict) or not all(
+        isinstance(v, list) and all(isinstance(c, str) for c in v) for v in witnesses.values()
+    ):
+        return [f"{name}: 'witnesses' maps a property to a list of reach configurations"]
+    defects = []
+    needed = {
+        str(e["property"])
+        for e in configs
+        if e["expect"] == "pass" and "property" in e and _leads_to(module_text, str(e["property"]))
+    }
+    for prop in sorted(needed):
+        listed = witnesses.get(prop, [])
+        clauses = _leads_to(module_text, prop)
+        if len(set(listed)) < clauses:
+            defects.append(
+                f"{name}: property {prop} has {clauses} leads-to clause(s) and "
+                f"{len(set(listed))} reach configuration(s) under 'witnesses'"
+            )
+    for prop, listed in sorted(witnesses.items()):
+        if prop not in needed:
+            defects.append(
+                f"{name}: 'witnesses' names {prop}, no leads-to property checked to pass"
+            )
+        for config in listed:
+            if kinds.get(config) != "reach":
+                defects.append(f"{name}: witness {config} of {prop} is not a reach configuration")
+    return defects
+
+
 def check_acceptance(
     name: str, sidecar: dict[str, object], directory: Path, module_text: str
 ) -> list[str]:
@@ -684,6 +724,7 @@ def check_acceptance(
                 defects.append(
                     f"{name}: {source.name} says REPLAY-TEST-PENDING under applies_to head"
                 )
+    defects.extend(check_witnesses(name, sidecar, module_text))
     return defects
 
 
