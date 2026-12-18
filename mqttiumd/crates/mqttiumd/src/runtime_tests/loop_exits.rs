@@ -14,6 +14,10 @@
 //!   ends the pass at the step budget with work left and polls the sockets
 //!   without blocking. `Again` has its own test
 //!   (`a_single_owner_step_that_left_an_untried_input_is_followed_by_another`).
+//! - A core deadline due without a wait to end: one armed already due
+//!   after the pass's scan of due deadlines, and one the scan cannot queue
+//!   for want of room (an ordinary place occupied, a control lane without
+//!   room): each is queued once, and no pass sleeps past it.
 //!
 //! Each case clears the wake's pending flag before the decision, as if no
 //! producer had signalled: a signal ends the wait at once on its own
@@ -410,5 +414,223 @@ fn a_single_owner_pass_at_its_step_budget_with_work_left_polls_without_sleeping(
         assert_eq!(end, OwnerStepEnd::Wait);
         assert_eq!(owner_next(runtime, end), Some(Some(at)));
         runtime.timers.clear();
+    });
+}
+
+/// A core deadline armed already due after the pass's scan of due
+/// deadlines (by a step of the input drain that follows the scan, through
+/// the sink's write into `Runtime::timers`): the pass's decision is a wait
+/// bounded at that instant, which has passed, so the wait does not block,
+/// and the next pass queues and steps the token. It does not sleep past it.
+#[test]
+fn a_deadline_armed_due_after_the_scan_ends_the_wait_at_once() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (_uncapped, _skips) = (Uncapped::on(), SkipsEmptySweeps::on());
+        let _ =
+            super::external_release::connected(runtime, b"loop-armed-due", SessionExpiry::Never);
+        quiesce(runtime);
+        rest(runtime);
+        let now = Instant::now();
+        let token = stale_tokens(runtime, 1)[0];
+        arm(runtime, token.get(), now);
+        assert_eq!(runtime.pass_runnable(true, true), None);
+        let end = runtime.end_pass(true, true, now);
+        assert_eq!(
+            end,
+            PassEnd::WaitUntil(Some(now)),
+            "the wait is not bounded by the deadline armed due"
+        );
+        let _ = runtime.wake.take_waits_for_test();
+        let before = Instant::now();
+        assert_eq!(super::start::served_wait(&runtime.wake, end), Some(false));
+        let waits = runtime.wake.take_waits_for_test();
+        assert_eq!(
+            waits.first().and_then(|wait| wait.bound),
+            Some(Duration::ZERO),
+            "the wait with a due deadline blocks: {waits:?}"
+        );
+        assert!(before.elapsed() < Duration::from_millis(50));
+        runtime.selection_trace = Some(Vec::new());
+        let now = Instant::now();
+        let idle = pass(runtime, now);
+        let trace = runtime.selection_trace.take().unwrap_or_default();
+        assert!(!runtime.timers.contains_key(&token), "the token is left");
+        assert_eq!(selected_deadlines(&trace, token), 1, "{trace:?}");
+        // No second zero wait: the next decision owes nothing at once.
+        let end = runtime.end_pass(idle, true, now);
+        assert_ne!(
+            end.timeout(now),
+            Some(Duration::ZERO),
+            "the pass after the token's is followed by a second zero wait"
+        );
+    });
+}
+
+/// The steps of the deadline `token` in a selection trace.
+fn selected_deadlines(trace: &[String], token: DeadlineToken) -> usize {
+    let token = format!("token: {token:?}");
+    trace
+        .iter()
+        .filter(|line| line.contains("Deadline") && line.contains(&token))
+        .count()
+}
+
+/// A due core deadline whose ordinary place is occupied: with the
+/// deadline inputs already queued (`DEADLINE_INPUTS` of them, not tried
+/// yet), the scan of due deadlines leaves it among the timers, at every
+/// scan, and the wait's bound leaves its past instant out; those inputs
+/// are untried, so the decision is another pass, never a sleep. Once one
+/// of them has left the lane, the scan queues the token, exactly once.
+#[test]
+fn a_due_deadline_without_an_ordinary_place_is_queued_once_room_returns() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (_uncapped, _skips) = (Uncapped::on(), SkipsEmptySweeps::on());
+        let _ = super::external_release::connected(runtime, b"loop-ordinary", SessionExpiry::Never);
+        quiesce(runtime);
+        rest(runtime);
+        let [filler, token] = stale_tokens(runtime, 2)[..] else {
+            unreachable!()
+        };
+        for _ in 0..DEADLINE_INPUTS {
+            runtime.queue(deadline_input(filler)).unwrap();
+        }
+        let now = Instant::now();
+        arm(runtime, token.get(), now - Duration::from_millis(1));
+        for scan in 1..=3 {
+            runtime.due_deadlines_at(now).unwrap();
+            assert_eq!(runtime.ordinary_deadline_count(), DEADLINE_INPUTS);
+            assert!(
+                runtime.timers.contains_key(&token),
+                "scan {scan} queued the token with no room"
+            );
+            assert_eq!(
+                runtime.pass_runnable(true, true),
+                Some(Runnable::Untried),
+                "scan {scan}: an occupied place has nothing untried"
+            );
+            assert!(
+                runtime.timers_due(now).is_none_or(|at| at > now),
+                "scan {scan}: the bound is the past instant of a token without room"
+            );
+        }
+        // One deadline input leaves the lane: the next scan queues the
+        // token, once.
+        let _ = runtime.inputs.pop_front();
+        assert_eq!(runtime.ordinary_deadline_count(), DEADLINE_INPUTS - 1);
+        let queued = |runtime: &Runtime<'_>| {
+            runtime
+                .inputs
+                .all()
+                .filter(|input| matches!(input, Input::Deadline { token: t, .. } if *t == token))
+                .count()
+        };
+        for scan in 1..=2 {
+            runtime.due_deadlines_at(now).unwrap();
+            assert_eq!(queued(runtime), 1, "scan {scan} after the room returned");
+            assert!(!runtime.timers.contains_key(&token));
+        }
+        // The passes take the deadline inputs, none of them owed.
+        let _ = pass(runtime, Instant::now());
+        assert_eq!(runtime.ordinary_deadline_count(), 0);
+    });
+}
+
+/// A due maintenance deadline (the store command of a session's end, in
+/// flight: its request held in the writer's lane) while the control lane
+/// has no room: the room counts only the control inputs no attempt
+/// refused, so a lane without room has an input untried and the pass is
+/// followed by another, never by a sleep; the scan leaves the token among
+/// the timers, at every pass, and the wait's bound leaves its past
+/// instant out. Once one input has left the lane, the scan queues the
+/// token, exactly once.
+#[test]
+fn a_due_maintenance_deadline_without_control_room_is_queued_once_room_returns() {
+    with_runtime(128, |runtime, _| {
+        let (_uncapped, _skips) = (Uncapped::on(), SkipsEmptySweeps::on());
+        let (generation, _client) = super::external_release::connected(
+            runtime,
+            b"loop-maintenance",
+            SessionExpiry::After(60),
+        );
+        let requests = crate::wake::Wake::new();
+        let ((held, lane), (held_control, control_lane)) =
+            crate::writer::owner_request_lanes(64, 64, &requests, &runtime.wake);
+        let original = std::mem::replace(&mut runtime.writer.threaded_mut().sender, held);
+        let original_control = std::mem::replace(
+            &mut runtime.writer.threaded_mut().control_sender,
+            held_control,
+        );
+        runtime.close(generation, "test_lost").unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        let token = loop {
+            let _ = pass(runtime, Instant::now());
+            if let Some(token) = runtime
+                .timers
+                .keys()
+                .copied()
+                .find(|token| runtime.owner.lifecycle_deadline_is_live(*token))
+            {
+                break token;
+            }
+            assert!(Instant::now() < deadline, "no session end in flight");
+            thread::sleep(Duration::from_millis(1));
+        };
+        let deadline_input = Input::Deadline {
+            token,
+            now: LogicalTime::new(0),
+        };
+        assert!(runtime.maintenance_input(&deadline_input));
+        let now = Instant::now();
+        arm(runtime, token.get(), now - Duration::from_millis(1));
+        let fillers = crate::writer::CONTROL_QUEUE - runtime.control_inputs.untried();
+        for _ in 0..fillers {
+            runtime.control_inputs.push_back(Input::DiscoverWills);
+        }
+        assert_eq!(runtime.control_room(), 0);
+        let queued = |runtime: &Runtime<'_>| {
+            runtime
+                .control_inputs
+                .iter()
+                .filter(|input| matches!(input, Input::Deadline { token: t, .. } if *t == token))
+                .count()
+        };
+        for scan in 1..=3 {
+            runtime.due_deadlines_at(now).unwrap();
+            assert!(
+                runtime.timers.contains_key(&token) && queued(runtime) == 0,
+                "scan {scan} queued the token with no room"
+            );
+            assert_eq!(
+                runtime.pass_runnable(true, true),
+                Some(Runnable::Untried),
+                "scan {scan}: a lane without room has nothing untried"
+            );
+            assert!(
+                runtime.timers_due(now).is_none_or(|at| at > now),
+                "scan {scan}: the bound is the past instant of a token without room"
+            );
+        }
+        // One input leaves the lane: the next scan queues the token, once.
+        let _ = runtime.control_inputs.pop_front();
+        assert_eq!(runtime.control_room(), 1);
+        for scan in 1..=2 {
+            runtime.due_deadlines_at(now).unwrap();
+            assert_eq!(queued(runtime), 1, "scan {scan} after the room returned");
+            assert!(!runtime.timers.contains_key(&token));
+        }
+        // The fillers and the deadline are taken back; the held requests
+        // go to the writer.
+        runtime
+            .control_inputs
+            .retain(|input| !matches!(input, Input::DiscoverWills | Input::Deadline { .. }));
+        runtime.writer.threaded_mut().sender = original.clone();
+        runtime.writer.threaded_mut().control_sender = original_control.clone();
+        while let Ok(request) = lane.try_recv() {
+            assert!(original.try_send(request).is_ok());
+        }
+        while let Ok(request) = control_lane.try_recv() {
+            assert!(original_control.try_send(request).is_ok());
+        }
+        until(runtime, |r| !r.owner.session_status().lifecycle_pending);
     });
 }
