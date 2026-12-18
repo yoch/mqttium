@@ -48,7 +48,8 @@ enum Hand {
     Code,
     /// The wake raised before the verdict is pushed.
     WakeFirst,
-    /// No fence between the push and the wake.
+    /// The push and the wake alone, as `ResultSender::send` does (run with
+    /// `Wake`'s fences left out, `unfenced`).
     NoFence,
 }
 
@@ -102,7 +103,10 @@ fn loom_auth_verdict_lane_of_two_workers_never_loses_wake() {
 fn loom_auth_verdict_lane_of_two_workers_without_fence_mutant_fails() {
     lost_signal(
         "auth::pool::loom_tests::loom_auth_verdict_lane_of_two_workers_without_fence_mutant_fails",
-        || two_workers(Hand::NoFence),
+        || {
+            unfenced();
+            two_workers(Hand::NoFence)
+        },
     );
 }
 
@@ -159,7 +163,10 @@ fn loom_auth_verdict_lane_never_loses_wake_behind_a_pending_signal() {
 fn loom_auth_verdict_lane_without_fence_mutant_fails() {
     lost_signal(
         "auth::pool::loom_tests::loom_auth_verdict_lane_without_fence_mutant_fails",
-        || verdict_lane(Hand::NoFence, true),
+        || {
+            unfenced();
+            verdict_lane(Hand::NoFence, true)
+        },
     );
 }
 
@@ -170,6 +177,12 @@ fn loom_auth_verdict_lane_wake_before_push_mutant_fails() {
         "auth::pool::loom_tests::loom_auth_verdict_lane_wake_before_push_mutant_fails",
         || verdict_lane(Hand::WakeFirst, false),
     );
+}
+
+/// The mutants of the publication rule: `Wake`'s fences left out
+/// (`wake::PLANTED_UNFENCED`, set in the mutant's own child process).
+pub(crate) fn unfenced() {
+    crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `alice` / `alice-pw`, one PBKDF2 iteration (made up for the tests).
