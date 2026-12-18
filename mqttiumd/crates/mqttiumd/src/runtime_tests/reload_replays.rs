@@ -778,3 +778,126 @@ fn a_reload_revokes_many_sessions_of_a_removed_user_within_the_bound_of_a_pass()
         );
     });
 }
+
+/// A connection whose CONNECT, with credentials, is checked by the pool
+/// and answered; its CONNACK read.
+fn verified(
+    runtime: &mut Runtime<'_>,
+    connect: codec::Connect,
+) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut client) = peer(runtime);
+    runtime.wait_for_credentials(generation, connect).unwrap();
+    turns_until(runtime, Instant::now, |r| {
+        r.session_requests.is_empty() && r.peers.get(&generation).is_some_and(|p| p.connected)
+    });
+    let (first, body) = read_frame(&mut client);
+    assert_eq!((first, body.get(1)), (0x20, Some(&0)), "CONNACK");
+    (generation, client)
+}
+
+/// Whether `client` receives nothing for `wait`, the run served meanwhile.
+fn quiet_for(runtime: &mut Runtime<'_>, client: &mut TcpStream, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    client
+        .set_read_timeout(Some(Duration::from_millis(2)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let quiet = loop {
+        match client.peek(&mut byte) {
+            Ok(_) => break false,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("the connection failed: {error}"),
+        }
+        if Instant::now() >= deadline {
+            break true;
+        }
+        runtime.turn_at(Instant::now()).unwrap();
+    };
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    quiet
+}
+
+/// The Wills the store holds.
+fn stored_wills(directory: &Path) -> usize {
+    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+        .unwrap()
+        .wills
+        .len()
+}
+
+/// The model's `WillDue` (`mut-no-will-gate`, `mut-will-stays-gated`):
+/// a SIGHUP begins an event that the store's deferrals keep going; the
+/// connection of `alice`, whom the new file still lets write the Will's
+/// topic, is lost meanwhile: her Will is due during the event. It is not
+/// published while the event lasts (the Wills are gated from its
+/// beginning) and it is published once the event ends, with no other
+/// request.
+#[test]
+fn a_will_due_during_an_event_is_published_once_the_event_ends() {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        let bob = codec::Connect {
+            credentials: codec::Credentials {
+                user_name: Some("bob".into()),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                flagged: true,
+            },
+            ..connect_packet(b"watcher")
+        };
+        let (watch, mut watcher) = verified(runtime, bob);
+        let mut filter = vec![0, 1, 0, 0, 9];
+        filter.extend_from_slice(b"atelier/#");
+        filter.push(1);
+        runtime.packet(watch, 0x82, filter).unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.inflight.is_empty() && r.inputs.is_empty()
+        });
+        assert_eq!(read_frame(&mut watcher).0, 0x90);
+        let with_will = codec::Connect {
+            will: super::will_connect(b"a", SessionExpiry::Never).will,
+            ..alice(b"a", codec::Version::V5)
+        };
+        let (lost, client) = verified(runtime, with_will);
+        assert_eq!(stored_wills(directory), 1);
+        // SIGHUP: a file that still lets both users read and write the
+        // Will's topic; the store defers the event's page.
+        runtime.reload.test_deferrals = u32::MAX;
+        write_config_of(
+            directory,
+            &[ALICE, BOB],
+            Some("user alice\ntopic readwrite atelier/#\nuser bob\ntopic read atelier/#\n"),
+        );
+        runtime.reload.request.raise();
+        turns_until(runtime, Instant::now, |r| r.reload.event.is_some());
+        // Her connection is lost during the event: the Will is due.
+        drop(client);
+        turns_until(runtime, Instant::now, |r| !r.peers.contains_key(&lost));
+        assert!(
+            quiet_for(runtime, &mut watcher, Duration::from_millis(500)),
+            "the Will was published during the event"
+        );
+        assert!(runtime.reload.event.is_some(), "the event did not stall");
+        assert_eq!(
+            stored_wills(directory),
+            1,
+            "the Will was decided during the event"
+        );
+        // The store answers: the event ends, no other request comes.
+        runtime.reload.test_deferrals = 0;
+        turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
+        assert!(!runtime.reload.pending);
+        assert!(
+            !quiet_for(runtime, &mut watcher, Duration::from_secs(3)),
+            "the Will was not published once the event ended"
+        );
+        let (first, body) = served_frame(runtime, &mut watcher);
+        assert_eq!(first & 0xf0, 0x30, "the Will was not published");
+        assert!(body.ends_with(b"offline-private"));
+        turns_until(runtime, Instant::now, |_| stored_wills(directory) == 0);
+        assert!(runtime.peers[&watch].connected);
+    });
+}
