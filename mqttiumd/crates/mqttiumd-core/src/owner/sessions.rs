@@ -512,8 +512,9 @@ impl Owner {
     /// in flight: a close, detach, expiry or Will end the store has not
     /// answered, or an end kept fenced to be issued again. A policy reload
     /// queues no revocation behind it; a refused operation leaves the
-    /// lifecycle, and the session may be revoked again. Reads the flights,
-    /// not the sessions.
+    /// lifecycle, and the session may be revoked again. Matched by the
+    /// incarnation, fenced ends included: an operation of an earlier one
+    /// holds nothing back. Reads the flights, not the sessions.
     #[must_use]
     pub fn session_operation_in_flight(&self, guard: SessionGuard) -> bool {
         self.lifecycle.iter().any(|f| {
@@ -525,7 +526,10 @@ impl Owner {
                     | SessionAction::EndWill { guard: g, .. }
                     if *g == guard
             )
-        }) || self.end_fenced(guard.session)
+        }) || self
+            .fenced_ends
+            .iter()
+            .any(|end| end.guard() == Some(guard))
     }
     /// An accepted opening request, including a transport already closed.
     /// This is an observation for bounded adapter follow-up, not a session grant.
@@ -3892,6 +3896,15 @@ mod tests {
                 owner.session_operation_in_flight(guard),
                 in_flight,
                 "{label}"
+            );
+            // Another incarnation of the session is not held back.
+            let other = SessionGuard {
+                session: guard.session,
+                opened_by: None,
+            };
+            assert!(
+                !owner.session_operation_in_flight(other),
+                "{label}: another incarnation"
             );
         }
     }
