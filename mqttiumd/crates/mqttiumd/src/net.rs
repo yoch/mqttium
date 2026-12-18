@@ -1104,6 +1104,10 @@ pub(super) struct ConnCore {
     /// socket's, for the tests of the read turn.
     #[cfg(test)]
     scripted_reads: Mutex<VecDeque<ScriptedRead>>,
+    /// Errors the next peeks of the socket (`ConnCore::peek`) give instead
+    /// of the socket's answer, for the tests of the read deferral.
+    #[cfg(test)]
+    scripted_peeks: Mutex<VecDeque<io::ErrorKind>>,
     /// How many of the next socket writes fail with `Interrupted`, writing
     /// nothing, for the tests of the write turn.
     #[cfg(test)]
@@ -1573,6 +1577,8 @@ impl ConnCore {
             #[cfg(test)]
             scripted_reads: Mutex::new(VecDeque::new()),
             #[cfg(test)]
+            scripted_peeks: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
             interrupted_writes: AtomicUsize::new(0),
             #[cfg(test)]
             on_interrupted_write: Mutex::new(None),
@@ -1831,6 +1837,17 @@ impl ConnCore {
     #[inline]
     pub(super) fn has_pending_wire_progress(&self) -> bool {
         self.progress_pending.load(Ordering::Acquire)
+    }
+
+    /// One non-blocking peek of the socket: how many bytes it holds, at
+    /// most one. Tests may script its failures (`scripted_peeks`).
+    #[inline]
+    fn peek(&self) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(kind) = self.scripted_peeks.lock().unwrap().pop_front() {
+            return Err(kind.into());
+        }
+        self.stream.peek(&mut [0u8; 1])
     }
 
     #[inline]
@@ -4169,6 +4186,17 @@ impl Connection {
         *self.core.after_read_turn.lock().unwrap() = Some(Box::new(hook));
     }
 
+    /// Scripts the next peeks of this transport's socket
+    /// (`Connection::may_have_heard_since`): each fails with its kind.
+    #[cfg(test)]
+    pub(crate) fn script_peeks(&self, peeks: &[io::ErrorKind]) {
+        self.core
+            .scripted_peeks
+            .lock()
+            .unwrap()
+            .extend(peeks.iter().copied());
+    }
+
     /// Scripts the next TLS `recv` calls of this transport.
     #[cfg(test)]
     pub(crate) fn script_reads(&self, reads: &[ScriptedRead]) {
@@ -4571,7 +4599,7 @@ impl Connection {
     /// before the peek were taken by a turn that had set `reading`, and
     /// clears it only after its record in `heard`.
     pub fn may_have_heard_since(&self, mark: u64) -> bool {
-        if matches!(self.core.stream.peek(&mut [0u8; 1]), Ok(count) if count > 0) {
+        if matches!(self.core.peek(), Ok(count) if count > 0) {
             self.core.link.notify();
             return true;
         }
