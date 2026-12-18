@@ -119,6 +119,25 @@ same command on every change, because a runtime change can invalidate the
 predicates a model encodes without touching `formal/`.
 `tests/project/test_formal_models.py` checks the sidecars without Java.
 
+## Acceptance rules of the broker's models
+
+A sidecar may declare `"acceptance": 2`; the `mqttiumd` models use it, the
+client's do not. For such a sidecar the runner adds action coverage: each
+configuration whose `kind` is `repaired` runs with `-coverage 1`, the runner
+prints how many times each action of the next-state relation fired, and it
+fails when an action fires never and is listed neither in the entry's
+`disabled_actions` nor in the sidecar's `mutant_actions`, when a listed action
+fires, or when an action that is not mutant-only fires in none of the
+repaired configurations. `--coverage` runs every configuration with coverage.
+
+The other acceptance rules are checked without TLC by
+`mqttiumd/models/check_models.py`: the kind of each configuration, the
+commit that repaired a released behaviour (an ancestor of `HEAD`), the tests
+that replay each counterexample, the reach configurations of each leads-to
+property, deadlock checking, and text heuristics on the module. The sidecar
+reference, the limits of each heuristic and the legacy list are in
+`mqttiumd/models/README.md`, section "Acceptance of a model".
+
 ## Tying models to code
 
 A model invariant is only useful if the code keeps satisfying it. For each

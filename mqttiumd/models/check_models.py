@@ -37,6 +37,47 @@ when:
   removed, and does not show that the member belongs to that type, nor that
   the code does what the row says.
 
+* a sidecar that declares ``"acceptance": 2`` breaks one of the acceptance
+  rules below; a module whose sidecar does not declare it is legacy, and is
+  then listed in ``acceptance-legacy.txt``.
+
+Acceptance 2 (README.md, "Acceptance of a model", holds the reference):
+
+* the ratchet. The legacy modules are printed. A module that is neither
+  declared nor listed, a listed module that declares acceptance 2 or does
+  not exist, and a listed module whose sidecar did not exist at
+  ``LEGACY_ORIGIN`` (the list never grows) are refused;
+* ``applies_to`` (``head`` or ``proposed``) on the sidecar, overridable per
+  configuration; ``kind`` on every configuration: ``repaired`` expects
+  ``pass``, ``released`` and ``guard`` do not, ``reach`` expects the
+  violation of an invariant named ``No<Event>Witness``;
+* ``fixed_by`` on every ``released`` configuration: a commit that ``git
+  merge-base --is-ancestor`` finds in ``HEAD``; ``null`` only while
+  ``proposed``;
+* evidence: ``released`` and ``guard`` name ``replayed_by`` (test
+  functions of files in ``tests``, found as for ``replays``) or
+  ``verified_by`` (Loom test functions, found the same way); a
+  ``comparison`` may instead state ``non_product``; ``REPLAY-TEST-PENDING``
+  in the sidecar or the README is refused under ``head``;
+* deadlock: no ``repaired`` configuration sets ``CHECK_DEADLOCK FALSE``;
+  any other that does states ``allow_deadlock``;
+* ``disabled_actions`` (repaired only) and ``mutant_actions`` name actions
+  of ``Next``, each with its reason; ``run_tlc.py`` judges the coverage;
+* ``witnesses``: each property with ``~>`` that a configuration must
+  satisfy lists at least one ``reach`` configuration per ``~>`` of its
+  definition;
+* the text heuristics of ``tla_lint.py`` (overlapping CASE guards, state
+  written only by a mutation and read by an invariant), less the
+  ``lint_exceptions`` that name a rule, a subject and a reason; an
+  exception that matches no finding is refused.
+
+What cannot be checked is never passed silently. Outside a git checkout, or
+in a shallow clone that lacks a commit, ``fixed_by`` and the legacy origin
+are reported as ``SKIPPED`` on stdout; with ``MQTTIUM_MODELS_GATE=1`` a skip
+is a defect and ``proposed`` is refused. A dated ``pending`` replay stands in
+for evidence only with ``MQTTIUM_MODELS_ALLOW_PENDING=1`` and never under
+the gate; it is printed as ``PENDING``.
+
 ``invariants`` is a member of the sidecar entries of mqttiumd; the runner
 ignores it.
 
