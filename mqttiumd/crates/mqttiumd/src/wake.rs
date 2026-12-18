@@ -17,11 +17,11 @@ use std::time::{Duration, Instant};
 // Loom's primitives under `cfg(all(loom, test))` (ADR 0072): a wait on a
 // `Wake` is a Loom condvar wait, which never times out, so a harness that
 // loses a signal deadlocks.
-use crate::sync::{Arc, AtomicBool, Condvar, Mutex, Ordering};
 use crate::sync::{
     Arc as LaneArc, AtomicBool as LaneAtomicBool, Condvar as LaneCondvar, Mutex as LaneMutex,
     Ordering as LaneOrdering,
 };
+use crate::sync::{Arc, AtomicBool, Condvar, Mutex, Ordering, fence};
 
 #[derive(Clone, Debug, Default)]
 pub struct Wake(Arc<Inner>);
@@ -46,6 +46,24 @@ pub(crate) fn mark_owner() {
 /// Takes the owner's own signal (single-owner mode).
 pub(crate) fn take_owner_signal() -> bool {
     OWNER_SIGNAL.with(|signal| signal.replace(false))
+}
+
+/// Loom: the publication rule's fences are left out (its mutants, run in a
+/// child process of their own).
+#[cfg(all(loom, test))]
+pub(crate) static PLANTED_UNFENCED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The fence of the publication rule (`Wake::wake`): one on the signal's
+/// side before it reads the flag, one on the consumer's side after it
+/// consumed a signal. `net::reactor::run_wanted` follows the same rule.
+#[inline]
+pub(crate) fn publication_fence() {
+    #[cfg(all(loom, test))]
+    if PLANTED_UNFENCED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    fence(Ordering::SeqCst);
 }
 
 #[derive(Debug, Default)]
@@ -284,7 +302,21 @@ impl Wake {
         // pending finds its setter.
         #[cfg(test)]
         self.record_set(!self.0.pending.load(Ordering::SeqCst), answers);
-        if !self.0.pending.load(Ordering::SeqCst) && !self.0.pending.swap(true, Ordering::SeqCst) {
+        // The publication rule, enforced here and by the consumer's fence
+        // after it consumed a signal (`take_signal`): for every publication
+        // P made before this call, whatever its ordering, and every sleep S
+        // of the consumer preceded by a look at its sources after its last
+        // consumption of a signal, either this fence comes first in the
+        // single total order of the two, and the look reads P, or the
+        // consumer's comes first, and the load below reads `pending`
+        // cleared by that consumption or set again after it: this call
+        // raises the signal, or another did, and S does not block for
+        // good. No producer and no lane needs a fence of its own. Without
+        // this fence the load may read a signal pending from another
+        // source, coalesce, and leave P unread by the look that follows
+        // the consumption of that signal.
+        publication_fence();
+        if !self.0.pending.load(Ordering::Relaxed) && !self.0.pending.swap(true, Ordering::SeqCst) {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit_in("wake", || {
                 wake_record("Swap", serde_json::json!({ "pending": false })).send(self.0.swap())
@@ -346,7 +378,19 @@ impl Wake {
 
     /// Consumes a pending signal without waiting.
     pub fn take(&self) -> bool {
-        self.0.pending.swap(false, Ordering::SeqCst)
+        self.take_signal()
+    }
+
+    /// Consumes a pending signal: once it has, the fence of the
+    /// publication rule (`Wake::wake`) orders every look that follows
+    /// after the publications the signal announced.
+    #[inline]
+    fn take_signal(&self) -> bool {
+        let taken = self.0.pending.swap(false, Ordering::SeqCst);
+        if taken {
+            publication_fence();
+        }
+        taken
     }
 
     /// `take`, which reads the flag before it writes it: a waiter that
@@ -383,7 +427,7 @@ impl Wake {
             wake_record("Lock", serde_json::json!({})).sync(held.clone())
         });
         loop {
-            if self.0.pending.swap(false, Ordering::SeqCst) {
+            if self.take_signal() {
                 #[cfg(feature = "model-trace")]
                 crate::model_trace::emit_in("wake", || {
                     wake_record("Check", serde_json::json!({ "pending": true })).sync(held.clone())
@@ -419,7 +463,7 @@ impl Wake {
             });
             if timed_out {
                 // The check after the time-out: `Relock` above is refused.
-                return self.0.pending.swap(false, Ordering::SeqCst);
+                return self.take_signal();
             }
         }
     }
@@ -460,7 +504,7 @@ impl Wake {
             wake_record("Lock", serde_json::json!({})).sync(held.clone())
         });
         loop {
-            if self.0.pending.swap(false, Ordering::SeqCst) {
+            if self.take_signal() {
                 #[cfg(feature = "model-trace")]
                 crate::model_trace::emit_in("wake", || {
                     wake_record("Check", serde_json::json!({ "pending": true })).sync(held.clone())
@@ -2141,5 +2185,58 @@ pub(crate) mod loom_tests {
     #[test]
     fn loom_inline_owner_signalled_lane_two_producers_are_seen() {
         publication_seen(signalled_lane, 2, Sleep::Inline);
+    }
+
+    /// The publication rule's mutants (`PLANTED_UNFENCED`): without its
+    /// fences a producer's signal coalesces into the pending one and the
+    /// consumer sleeps with the publication unread.
+    fn unfenced(kind: Kind, sleep: Sleep) {
+        PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
+        publication_seen(kind, 2, sleep);
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_relaxed_count_unfenced_mutant_fails() {
+        lost_signal(
+            "wake::loom_tests::loom_relaxed_count_unfenced_mutant_fails",
+            || unfenced(relaxed_count, Sleep::Until),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_released_flag_unfenced_mutant_fails() {
+        lost_signal(
+            "wake::loom_tests::loom_released_flag_unfenced_mutant_fails",
+            || unfenced(released_flag, Sleep::For),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_signalled_lane_unfenced_mutant_fails() {
+        lost_signal(
+            "wake::loom_tests::loom_signalled_lane_unfenced_mutant_fails",
+            || unfenced(signalled_lane, Sleep::For),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_counted_queue_unfenced_mutant_fails() {
+        lost_signal(
+            "wake::loom_tests::loom_counted_queue_unfenced_mutant_fails",
+            || unfenced(counted_queue, Sleep::Until),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_inline_owner_unfenced_mutant_fails() {
+        lost_signal(
+            "wake::loom_tests::loom_inline_owner_unfenced_mutant_fails",
+            || unfenced(signalled_lane, Sleep::Inline),
+        );
     }
 }
