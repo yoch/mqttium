@@ -341,3 +341,152 @@ fn a_held_connect_stays_held_into_a_second_event_whose_file_narrows_it() {
 fn a_held_connect_is_refused_by_a_second_event_whose_file_removes_it() {
     a_held_connect_is_carried_into_the_next_event(SecondFile::Removes);
 }
+
+/// The writer's ordinary lane, replaced by one of one place that the test
+/// serves as the writer's thread reads it: what the coordinator sends goes
+/// on to the writer in order, except while other traffic (a request the
+/// test puts there) fills it. Taking that request out signals the
+/// coordinator, as the writer's answer to other traffic does.
+struct Lane {
+    writer: crate::wake::Signalled<Request>,
+    lane: crate::wake::LaneReceiver<Request>,
+    other: crate::wake::Signalled<Request>,
+    full: bool,
+    /// What went on to the writer, in order.
+    sent: Vec<&'static str>,
+}
+
+impl Lane {
+    fn on(runtime: &mut Runtime<'_>) -> Self {
+        let (sender, lane) =
+            crate::wake::signalled_with_space(1, &crate::wake::Wake::new(), &runtime.wake);
+        let other = sender.clone();
+        let writer = std::mem::replace(&mut runtime.writer.threaded_mut().sender, sender);
+        Self {
+            writer,
+            lane,
+            other,
+            full: false,
+            sent: Vec::new(),
+        }
+    }
+
+    /// Other traffic takes the lane's one place.
+    fn fill(&mut self) {
+        assert!(!self.full);
+        assert!(
+            self.other.try_send(Request::QueuedCounts).is_ok(),
+            "the lane is not empty"
+        );
+        self.full = true;
+    }
+
+    /// The writer takes the other traffic: the lane has room again.
+    fn free(&mut self) {
+        assert!(matches!(self.lane.try_recv(), Ok(Request::QueuedCounts)));
+        self.full = false;
+    }
+
+    /// The writer reads its lane, unless other traffic holds it.
+    fn forward(&mut self) {
+        if self.full {
+            return;
+        }
+        while let Ok(request) = self.lane.try_recv() {
+            self.sent.push(match &request {
+                Request::PolicyReconcile(_) => "page",
+                Request::Effect(effect) if matches!(effect.effect(), Effect::Persist { .. }) => {
+                    "persist"
+                }
+                _ => "other",
+            });
+            assert!(self.writer.try_send(request).is_ok(), "the writer's lane");
+        }
+    }
+
+    /// The pages sent so far.
+    fn pages(&self) -> usize {
+        self.sent.iter().filter(|kind| **kind == "page").count()
+    }
+
+    /// The writer's own lane back in place.
+    fn release(mut self, runtime: &mut Runtime<'_>) {
+        if self.full {
+            self.free();
+        }
+        self.forward();
+        runtime.writer.threaded_mut().sender = self.writer;
+    }
+}
+
+/// The model's `LaneFills` and `WriterFrees`: a narrowed subscriber holds
+/// four copies, purged two a page. The store defers the first page; at
+/// its retry instant the writer's ordinary lane is full of other traffic
+/// and refuses the page. While it is refused no deadline of the reload is
+/// armed (its retry instant has passed) and the coordinator waits rather
+/// than spins; once the writer takes the other traffic, its signal sends
+/// the page, and the event ends with every copy purged once.
+#[test]
+fn a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room() {
+    with_runtime(128, |runtime, directory| {
+        let (session, _publisher) = super::reconcile_schedules::queued_for_offline(runtime, 4);
+        assert_eq!(runtime.owner.queued_count(session), Some(4));
+        let clock = Frozen::at(Instant::now());
+        let mut lane = Lane::on(runtime);
+        runtime.reload.test_page_rows = Some(2);
+        runtime.reload.test_deferrals = 1;
+        runtime.reload_begin_rules(narrowing_rules());
+        let mut blocked_passes = 0;
+        let mut freed = false;
+        let served = served_frozen(
+            runtime,
+            &clock,
+            true,
+            |r| r.reload.event.is_none(),
+            |r, until| {
+                let blocked = r
+                    .reload
+                    .event
+                    .as_deref()
+                    .is_some_and(|event| event.page_blocked);
+                if blocked {
+                    blocked_passes += 1;
+                }
+                if lane.full && blocked && until.is_some() {
+                    let now = clock.now();
+                    assert_eq!(r.reload_due(), None, "a page instant is armed");
+                    assert_eq!(
+                        r.scalar_due_of(super::super::scalar_deadlines::Scalar::PolicyReload, now),
+                        None,
+                        "the reload's deadline is armed while its page is refused"
+                    );
+                    assert!(
+                        until.flatten().is_none_or(|until| until > now),
+                        "the wait ends at once while the page is refused"
+                    );
+                    lane.free();
+                    freed = true;
+                }
+                lane.forward();
+                // The first page went to the writer: other traffic fills
+                // the lane before its retry.
+                if lane.pages() == 1 && !freed && !lane.full {
+                    lane.fill();
+                }
+            },
+        );
+        assert!(served.is_ok(), "the event did not end: {served:?}");
+        assert!(freed, "the page never met the full lane");
+        assert_eq!(
+            blocked_passes, 1,
+            "passes made while the page was refused: the run spins"
+        );
+        lane.release(runtime);
+        let completed = records(directory, "policy_reload_completed");
+        assert!(
+            completed[0].contains("\"purged_obligations\":4"),
+            "{completed:?}"
+        );
+        assert_eq!(obligations(directory), 0);
+    });
+}
