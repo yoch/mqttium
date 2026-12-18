@@ -12060,6 +12060,9 @@ mod reload_progress;
 #[cfg(not(loom))]
 #[path = "runtime_tests/reload_revocation.rs"]
 mod reload_revocation;
+#[cfg(all(feature = "model-trace", feature = "test-hooks", not(loom)))]
+#[path = "runtime_tests/reload_trace.rs"]
+mod reload_trace;
 #[path = "runtime_tests/reply_permits.rs"]
 mod reply_permits;
 #[path = "runtime_tests/requested_release_wake.rs"]

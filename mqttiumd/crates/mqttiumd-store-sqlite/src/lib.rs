@@ -4355,6 +4355,16 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
 }
 
 impl SqliteStore {
+    /// Whether the claim fence of a policy purge is up
+    /// (`begin_policy_purge`, until a page answers that none follow): a
+    /// claim of a copy its target may no longer read is refused as fenced.
+    /// Read from memory, for a trace of the purge.
+    #[inline]
+    #[must_use]
+    pub fn policy_purging(&self) -> bool {
+        self.caches.borrow().purging
+    }
+
     /// Whether a message-expiry sweep can find anything: a stored
     /// publication with a Message Expiry Interval, or a data set not yet
     /// checked by one complete pass. Read from memory, without a query.

@@ -2109,7 +2109,7 @@ impl WriterLoop {
                     Some(moved) => {
                         #[cfg(feature = "model-trace")]
                         for traced in traced.into_iter().take(moved) {
-                            crate::model_trace::emit(|| Some(traced));
+                            crate::model_trace::emit(|| traced);
                         }
                         #[cfg(test)]
                         answers.extend(answering.into_iter().take(moved).flatten());
@@ -3302,11 +3302,22 @@ fn business_response(
             );
             // The fence goes up before the page runs: a page deferred or
             // failed leaves it up until the last page is answered.
-            if purges {
+            #[cfg(test)]
+            let purges_fenced = purges
+                && !(reconcile.defer
+                    && WRITER_MUTANT.with(std::cell::Cell::get)
+                        == Some(WriterMutant::NoFenceOnDeferral));
+            #[cfg(not(test))]
+            let purges_fenced = purges;
+            if purges_fenced {
                 store.begin_policy_purge();
             }
             #[cfg(test)]
             if reconcile.defer {
+                #[cfg(feature = "model-trace")]
+                crate::model_trace::emit(|| {
+                    trace_page_run(store, &reconcile, Err(ReadError::Unavailable).as_ref())
+                });
                 return Response::PolicyReconcileDone {
                     generation: reconcile.generation,
                     closed_sessions: 0,
@@ -3327,6 +3338,8 @@ fn business_response(
             } else {
                 Ok(PolicyPurgePage::default())
             };
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| trace_page_run(store, &reconcile, result.as_ref()));
             Response::PolicyReconcileDone {
                 generation: reconcile.generation,
                 closed_sessions: 0,
@@ -3559,7 +3572,7 @@ thread_local! {
     pub(crate) static BEFORE_GROUP_COMMIT: std::cell::RefCell<Option<GroupCommitSeam>> =
         const { std::cell::RefCell::new(None) };
     /// A defect a test plants in the writer of its thread.
-    static WRITER_MUTANT: std::cell::Cell<Option<WriterMutant>> =
+    pub(crate) static WRITER_MUTANT: std::cell::Cell<Option<WriterMutant>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -3570,9 +3583,12 @@ pub(crate) type GroupCommitSeam = Box<dyn FnMut(&[Member])>;
 /// Defects a test plants in its thread's writer (`WRITER_MUTANT`).
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum WriterMutant {
+pub(crate) enum WriterMutant {
     /// Publishes an answer for the group's first member before the commit.
     AnswerBeforeCommit,
+    /// Runs a page of a policy reconcile the store defers without raising
+    /// the claim fence first.
+    NoFenceOnDeferral,
 }
 
 /// Runs the planted defect, then the seam of `BEFORE_GROUP_COMMIT`, if a
@@ -4638,16 +4654,53 @@ fn trace_release(lane: usize, response: &Response) -> Option<crate::model_trace:
 }
 
 /// The records of the replies waiting for owner lane `lane`, in order:
-/// those the lane takes are emitted once it took them.
+/// those the lane takes are emitted once it took them. In a recording of
+/// a policy reload, the answers to its pages (`Deliver`).
 #[cfg(feature = "model-trace")]
-fn trace_releases(lane: usize, pending: &VecDeque<Response>) -> Vec<crate::model_trace::Record> {
-    if !crate::model_trace::recording(GROUP_COMMIT) {
+fn trace_releases(
+    lane: usize,
+    pending: &VecDeque<Response>,
+) -> Vec<Option<crate::model_trace::Record>> {
+    if crate::model_trace::recording(GROUP_COMMIT) {
+        return pending
+            .iter()
+            .map(|response| trace_release(lane, response))
+            .collect();
+    }
+    if !crate::model_trace::recording(crate::runtime::reload::trace::FAMILY) {
         return Vec::new();
     }
     pending
         .iter()
-        .filter_map(|response| trace_release(lane, response))
+        .map(|response| match response {
+            Response::PolicyReconcileDone { generation, .. } => {
+                crate::runtime::reload::trace::deliver(*generation)
+            }
+            _ => None,
+        })
         .collect()
+}
+
+/// The writer's run of a page of a policy reconcile, with the store's
+/// claim fence after it (`Exec`).
+#[cfg(feature = "model-trace")]
+fn trace_page_run(
+    store: &StoreBackend,
+    reconcile: &PolicyReconcile,
+    result: Result<&PolicyPurgePage, &ReadError>,
+) -> Option<crate::model_trace::Record> {
+    let purging = match store {
+        StoreBackend::Durable(sqlite) => Some(sqlite.policy_purging()),
+        _ => None,
+    };
+    crate::runtime::reload::trace::exec(
+        reconcile.generation,
+        reconcile.after.is_some(),
+        result
+            .map(|page| (page.more, page.removed.len()))
+            .map_err(drop),
+        purging,
+    )
 }
 
 /// The record of a lifecycle request the writer served alone: a commit of
