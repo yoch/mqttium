@@ -10935,7 +10935,9 @@ impl Runtime<'_> {
                     match self.auth.retry(generation, &self.wake) {
                         crate::auth::gate::Retried::Queued => {}
                         crate::auth::gate::Retried::Busy(connect) => {
-                            self.end_authenticating(generation);
+                            if !self.end_authenticating(generation) {
+                                continue;
+                            }
                             self.connect_busy(generation, &connect)?;
                         }
                         // The reload removed the listener's file: decided
