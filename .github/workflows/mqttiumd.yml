@@ -188,8 +188,13 @@ jobs:
       # directory under models/ would be taken for a model directory.
       - name: The checker of the model files refuses what it claims to check
         run: python -B models/test_check_models.py
-      - name: Model files are consistent
-        run: python models/check_models.py
+      # The gate: a check that could not run (no history for a fixed_by
+      # commit) fails, a sidecar that applies_to proposed fails, and a
+      # pending replay is refused.
+      - name: Model files are consistent and meet their acceptance rules
+        env:
+          MQTTIUM_MODELS_GATE: "1"
+        run: python -B models/check_models.py
       - name: The trace checker refuses what it claims to check
         run: python -B models/test_check_trace.py
       - name: The kept traces are judged as recorded
@@ -223,7 +228,9 @@ jobs:
           python -B models/check_trace.py models/takeover/trace/takeover-write-in-progress.ndjson
           python -B models/check_trace.py --expect model-refused \
             models/takeover/trace/takeover-record-before-shutdown.ndjson
-      - name: Model-check every directory of models
+      # The repaired configurations of a sidecar declaring "acceptance": 2
+      # run with -coverage 1 and fail on an action that never fires.
+      - name: Model-check every directory of models, with action coverage
         run: |
           set -euo pipefail
           for directory in models/*/; do

@@ -38,3 +38,82 @@ and each point has a selftest that a trace breaking it is refused:
 8. Before kept evidence is updated, the selftests try correlated edits of
    several records, reordered records and one fixture substituted for
    another, and each is refused.
+
+## Acceptance of a model
+
+A model directory is accepted when its sidecar declares `"acceptance": 2`
+and `check_models.py` and `run_tlc.py` both pass. A module whose sidecar does
+not declare it is legacy: it is listed in `acceptance-legacy.txt`, which only
+shrinks. A new module declares it; a listed module that declares it, or a
+line naming a module whose sidecar did not exist when the list was
+introduced, is refused. Both tools apply the rules below mechanically; they
+do not judge whether a mutant removes one real guard, whether constants stay
+at production's floors, or whether a replay forces the counterexample's
+interleaving: those remain for the reader.
+
+### Sidecar reference
+
+| Field | Where | Rule |
+| --- | --- | --- |
+| `acceptance` | sidecar | `2` |
+| `applies_to` | sidecar, optional per configuration | `head` or `proposed`; the gate refuses `proposed` |
+| `kind` | configuration | `repaired` (expects `pass`), `released`, `guard` (both keep a counterexample), `comparison`, `reach` (expects the violation of `No<Event>Witness`) |
+| `fixed_by` | `released` | the commit of the repair, an ancestor of `HEAD`; `null` only while `proposed` |
+| `replayed_by` | `released`, `guard`, `comparison` | `[{file, test}]`: a test function of a file listed in `tests` |
+| `verified_by` | same | `[{file, test}]`: a Loom test function |
+| `non_product` | `comparison` only | the reason it is not evidence about the product |
+| `pending` | instead of evidence | `{date, reason}`; accepted only with `MQTTIUM_MODELS_ALLOW_PENDING=1`, never by the gate |
+| `allow_deadlock` | any but `repaired` | the reason, required exactly when the `.cfg` sets `CHECK_DEADLOCK FALSE` |
+| `disabled_actions` | `repaired` | `{action: reason}`: actions that never fire in this configuration |
+| `mutant_actions` | sidecar | `{action: reason}`: actions only a mutation enables |
+| `witnesses` | sidecar | `{property: [reach configurations]}` for every property with `~>` that a configuration must satisfy |
+| `lint_exceptions` | sidecar | `[{rule, subject, reason}]`: suppresses exactly one static finding |
+
+`released` and `guard` name `replayed_by` or `verified_by`; a `comparison`
+names one of them or `non_product`. `REPLAY-TEST-PENDING` in the sidecar or
+the README is refused under `head`. An action that TLC cannot name after an
+operator (a disjunct of `Next` quantified over a variable) is written
+`Next@L`, `L` the line where the disjunct starts.
+
+### What the tools check
+
+1. **Revision binding.** `fixed_by` is found with `git merge-base
+   --is-ancestor <sha> HEAD`. Outside a git checkout, or in a shallow clone
+   that lacks the commit, the check is printed as `SKIPPED`; with
+   `MQTTIUM_MODELS_GATE=1`, set by CI, a skip is a defect.
+2. **Evidence.** Each test named exists as a function of the file named,
+   found by name as for `replays`; that it replays the counterexample is
+   not checked.
+3. **Action coverage** (`run_tlc.py`). Each `repaired` configuration runs
+   with `-coverage 1`; the runner reads the last coverage report and prints
+   the counts of each action (states generated / distinct states). An action
+   that fires in no state of the configuration must be in its
+   `disabled_actions` or in `mutant_actions`; an action so listed must not
+   fire; across the `repaired` configurations every action not in
+   `mutant_actions` fires. Coverage counts executions, not the reasons an
+   action fired.
+4. **Reach.** Each passing property with `~>` lists in `witnesses` at least
+   as many `reach` configurations as its definition has `~>`. The pairing
+   of a witness with a clause's antecedent is declared, not derived.
+5. **Static checks** (`tla_lint.py`, text heuristics on the module with
+   comments blanked):
+   - `case-guards`: a CASE of two arms or more must have guards `d =
+     literal` on one discriminant with distinct literals (`OTHER` allowed);
+     otherwise use nested IF. It cannot see that guards of another shape are
+     exclusive, read past a nested CASE, or follow a CASE laid out with its
+     `[]` arms no deeper than its own line.
+   - `mutant-only-state`: a mutant region is the branch of an IF, or the arm
+     of a CASE, whose condition only tests `Mutation`, and the conjunction
+     list holding `/\ Mutation = ...`. A variable whose every primed write,
+     or a string value whose every occurrence in the operators reachable
+     from `Init` and `Next`, lies in a mutant region is refused when an
+     invariant reads it; so is an invariant that reads `Mutation`. Type
+     membership (`v \in ...`, literals listed in a set after `\in`) is not a
+     read. It cannot follow a value built by an operator called from a
+     mutant region, nor a region whose condition mixes `Mutation` with other
+     tests.
+   A false positive is suppressed only by a `lint_exceptions` entry naming
+   the rule, the subject the finding names (the operator, the variable, the
+   quoted value or `Mutation`) and the reason; an entry that matches no
+   finding is refused.
+6. **Deadlock.** No `repaired` configuration sets `CHECK_DEADLOCK FALSE`.
