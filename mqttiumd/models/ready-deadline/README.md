@@ -263,13 +263,12 @@ has none:
   withheld until the second is submitted, both acknowledgements required:
   one release facing two refused inputs. The release's signal itself is
   verified by `loom_request_space_wakes_the_refused_owner` (`wake.rs`).
-- `mut-omit-reload-retry` and `mut-omit-dropped-summary`: no test at this
-  head plants either omission. The registry of the wait's deadline sources,
-  not yet integrated, replays them with
+- `mut-omit-reload-retry` and `mut-omit-dropped-summary`: the registry of
+  the wait's deadline sources plants each omission
+  (`runtime_tests/wait_bound_registry.rs`):
   `a_deferred_reload_page_left_out_of_the_wait_is_caught`,
-  `a_dropped_copies_record_left_out_of_the_wait_is_caught` and
-  `every_deadline_source_left_out_of_the_wait_is_caught`
-  (`runtime_tests/wait_bound_registry.rs`); the sidecar marks both pending.
+  `a_dropped_copies_record_left_out_of_the_wait_is_caught`, and for every
+  source `every_deadline_source_left_out_of_the_wait_is_caught`.
 - The comparisons have no replay: the product has neither the remote
   obligation protocol nor the decision before `Runtime::after_pass`.
 
@@ -330,7 +329,7 @@ python ../tools/formal/run_tlc.py --models-dir models/ready-deadline
 | `PeerArm` (MDeadlineWait) | a connection deadline armed when its check first holds (`PeerDeadlines::arm`, `PeerDeadlines::push`) | none: owed |
 | `PeerSlideLater` (MDeadlineWait) | a packet heard or a credit returned moves the deadline later; the heap entry stays | `a_deferred_keep_alive_is_judged_again_at_a_bounded_rate` (a deferral read later) |
 | `PeerCancel` (MDeadlineWait) | the connection no longer owes the kind; the entry is dropped when popped (`PeerDeadlines::take_due`) | none: owed |
-| `ScalarArm` (MDeadlineWait) | `Runtime::reconcile_page_done` sets the reload's `retry_at` (`Runtime::reload_due`); `Runtime::write_queue_dropped` sets `QueueDroppedJournal::due` | none: owed (pending on the registry's tests) |
+| `ScalarArm` (MDeadlineWait) | `Runtime::reconcile_page_done` sets the reload's `retry_at` (`Runtime::reload_due`); `Runtime::write_queue_dropped` sets `QueueDroppedJournal::due` | `a_deferred_reload_page_left_out_of_the_wait_is_caught`, `a_dropped_copies_record_left_out_of_the_wait_is_caught` (an omission) |
 | `RemoteArm` (MDeadlineWait) | not in the product: another thread publishes an obligation (or an earlier one), then `Wake::wake` | none: no implementation |
 | `RemoteCancel` (MDeadlineWait) | not in the product | none: no implementation |
 | `ArriveWork` (MDeadlineWait) | a producer publishes an input, then signals | none: owed |

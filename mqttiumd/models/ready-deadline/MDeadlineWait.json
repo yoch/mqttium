@@ -10,6 +10,7 @@
   "tests": [
     "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/external_release.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/wait_bound_registry.rs",
     "mqttiumd/crates/mqttiumd/src/wake.rs"
   ],
   "replays": [
@@ -198,20 +199,32 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "DeadlineBound",
-      "pending": {
-        "date": "2026-12-18",
-        "reason": "replayed on the registry branch of the wait's deadline sources (not yet integrated) by runtime_tests/wait_bound_registry.rs: a_deferred_reload_page_left_out_of_the_wait_is_caught and every_deadline_source_left_out_of_the_wait_is_caught; no test at this head plants the omission"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wait_bound_registry.rs",
+          "test": "every_deadline_source_left_out_of_the_wait_is_caught"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wait_bound_registry.rs",
+          "test": "a_deferred_reload_page_left_out_of_the_wait_is_caught"
+        }
+      ]
     },
     {
       "config": "MDeadlineWait-mut-omit-dropped-summary.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "DeadlineBound",
-      "pending": {
-        "date": "2026-12-18",
-        "reason": "replayed on the registry branch of the wait's deadline sources (not yet integrated) by runtime_tests/wait_bound_registry.rs: a_dropped_copies_record_left_out_of_the_wait_is_caught and every_deadline_source_left_out_of_the_wait_is_caught; no test at this head plants the omission"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wait_bound_registry.rs",
+          "test": "every_deadline_source_left_out_of_the_wait_is_caught"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wait_bound_registry.rs",
+          "test": "a_dropped_copies_record_left_out_of_the_wait_is_caught"
+        }
+      ]
     },
     {
       "config": "MDeadlineWait-mut-no-release-signal.cfg",
