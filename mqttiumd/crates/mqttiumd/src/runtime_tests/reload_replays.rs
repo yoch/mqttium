@@ -1026,3 +1026,88 @@ fn a_second_sighup_pending_at_the_first_events_end_completes_as_generation_two()
         assert!(runtime.reload.event.is_none());
     });
 }
+
+/// The model's `LcFills` and `LcFrees`: `alice`, removed by a reload,
+/// holds an offline session while the lifecycle queue holds as many
+/// session expiries as it has room for. The event's step does not queue
+/// her revocation while the room is taken; once one expiry leaves, the
+/// step queues it, and only once however many steps follow; once the
+/// queue is free the event ends with her session revoked.
+#[test]
+fn a_revocation_waits_for_room_in_the_lifecycle_and_is_queued_once() {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        let (generation, _client) = verified(runtime, alice(b"alice-c", codec::Version::V5));
+        runtime.close(generation, "test_offline").unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            sessions_of_alice(r) == 1 && r.owner.session_owners().all(|(_, _, bound)| !bound)
+        });
+        let guard = runtime
+            .owner
+            .session_owners()
+            .next()
+            .map(|(guard, _, _)| guard)
+            .unwrap();
+        // Other expiries take every place of the lifecycle's room.
+        let fillers: Vec<mqttiumd_contract::ids::SessionId> = (0..crate::writer::SESSIONS as u64)
+            .map(|n| mqttiumd_contract::ids::SessionId::new(2_000_000 + n))
+            .collect();
+        for session in &fillers {
+            runtime
+                .lifecycle
+                .push_expiry(super::super::lifecycle_queue::waiting::Waiting {
+                    input: Input::RevokeSession {
+                        guard: SessionGuard {
+                            session: *session,
+                            opened_by: None,
+                        },
+                    },
+                    client: None,
+                    session: Some(*session),
+                    connection: None,
+                });
+        }
+        assert_eq!(
+            runtime.lifecycle.expiries_waiting(),
+            crate::writer::SESSIONS
+        );
+        // SIGHUP removes alice; the event's steps, by hand, no drain.
+        runtime.reload.test_deferrals = u32::MAX;
+        write_config_of(directory, &[BOB], None);
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "the event did not begin");
+        let revoke = Input::RevokeSession { guard };
+        let queued = |r: &Runtime<'_>| r.lifecycle.all().filter(|w| w.input == revoke).count();
+        for _ in 0..3 {
+            runtime.dispatch().unwrap();
+            runtime.reload_progress(Instant::now()).unwrap();
+            assert!(
+                runtime.reload_pages().is_some_and(|pages| pages.0),
+                "the event's request is not out"
+            );
+            assert_eq!(queued(runtime), 0, "a revocation was queued with no room");
+        }
+        // One expiry leaves: the room returns.
+        runtime.lifecycle.cancel_expiries(fillers[0]);
+        for _ in 0..3 {
+            runtime.reload_progress(Instant::now()).unwrap();
+            assert_eq!(queued(runtime), 1, "the revocation is not queued once");
+        }
+        for session in &fillers[1..] {
+            runtime.lifecycle.cancel_expiries(*session);
+        }
+        runtime.reload.test_deferrals = 0;
+        turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
+        assert_eq!(
+            sessions_of_alice(runtime),
+            0,
+            "the removed user's session remains"
+        );
+        let completed = records(directory, "policy_reload_completed");
+        assert!(
+            completed[0].contains("\"closed_sessions\":1"),
+            "{completed:?}"
+        );
+    });
+}
