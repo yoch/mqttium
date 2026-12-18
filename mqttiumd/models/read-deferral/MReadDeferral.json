@@ -89,13 +89,6 @@
     ]
   },
   "mutant_actions": {},
-  "lint_exceptions": [
-    {
-      "rule": "mutant-only-state",
-      "subject": "Mutation",
-      "reason": "DueWith is peer_deadlines::deadline_of; DeferInPast is the deadline function as shipped, which ignored the deferral's recheck, and every invariant that reads the deadline reads it through DueWith"
-    }
-  ],
   "configs": [
     {
       "config": "MReadDeferral-repaired-ka-plain.cfg",
