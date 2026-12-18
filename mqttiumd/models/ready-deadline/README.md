@@ -92,11 +92,20 @@ sources, each with its own facts:
 - Core timers (`Runtime::timers`). The owner arms a deadline or moves it
   earlier, and the token is in the map at once (`runtime/sink.rs`); a
   cancelled deadline leaves its token, which fires and is ignored.
-  `Runtime::due_deadlines_at` scans every due token and queues each while
-  the lane has room for a deadline input (`Budget`, for
-  `DEADLINE_INPUTS`), in any order: the model fires any subset of the right
-  size (every subset, every tie order), and a token left for want of room
-  stays at its past instant.
+  The owner may also arm one in a step of `drain_inputs`, after the pass's
+  due scan, possibly already due (`lateArmed`).
+  `Runtime::due_deadlines_at` scans every due token and queues it as an
+  input while its lane has room: the control lane (`control_room`,
+  `CtrlCap`) for a lifecycle, Will or collection deadline (`CtrlTimers`),
+  the ordinary lane (fewer than `DEADLINE_INPUTS` deadline inputs,
+  `OrdCap`) for another, in any order (any subset of the right size per
+  lane). The room is what the lanes hold, zero included (`CtrlBusy`,
+  `OrdBusy` occupy them at the start): no pass brings fresh room, only the
+  consumption of a queued input frees it. A token left for want of room
+  stays in the timers, and the wait leaves it out of D while its lane is
+  full (`Runtime::timers_due_from`): it waits for the room, not for its
+  past instant. A queued token completes its obligation only when a pass
+  consumes it (enqueue and consumption are separate).
 - Connection deadlines (`PeerDeadlines`). The obligation (`due`) and the
   heap entry (`timers`) are separate facts: activity slides the deadline
   later and leaves the entry earlier (`PeerSlideLater`). A pass pops every
@@ -115,16 +124,23 @@ sources, each with its own facts:
 
 Work is inputs published by another thread then signalled; a pass takes
 them and serves them while the lane has a slot. The lane has `LaneCap`
-counted slots: other senders take them (`Fill`), the pass's own sends and
-the reload's page take them, and its reader frees one at a time
-(`Release`), which signals the coordinator (`signalled_with_space`, the
-coordinator registered as a space waiter). One freed slot facing two
-refused inputs serves one; the other is refused again and needs a second
-release and a second wake (`reach-second-refusal`).
+counted slots: other senders take them (`Fill`), the pass's own sends,
+the reload's page and each consumed deadline input take them, and its
+reader frees one at a time (`Release`), which signals the coordinator
+(`signalled_with_space`, the coordinator registered as a space waiter when
+refused). A release after the refusal and before the wait (`decide`,
+`prepare`) leaves its signal pending, which `served_end` and
+`Wake::wait_until` take (`reach-window-release`). One freed slot facing
+two refused inputs serves one; the other is refused again and needs a
+second release and a second wake (`reach-second-refusal`).
 
-The decision (`repaired`, the code's): run again while something is
-runnable (an input not taken, or a refused input or page with a slot
-free); otherwise wait with D the earliest of every source, with no cap.
+The decision (`repaired`, the code's) reads the coordinator's evidence,
+never the lane's slots (`Runtime::served_end`, `Runtime::pass_runnable`):
+a pending signal runs again at once; so does a pass that acted (`!idle`)
+and left the control lane unsettled; a refused ordinary input is parked
+and settles (`Runtime::settled_core`), and the drain tried every input, so
+none is untried. Otherwise it waits with D the earliest of every source
+whose lane has room, with no cap. Only the invariants read the slots.
 The decision before `Runtime::after_pass` (`current`: wait after a pass
 without progress or settled, D capped by the tick when `Ticked`) and a
 remote obligation protocol (another thread publishes an obligation, then
@@ -133,22 +149,30 @@ neither, and every product configuration sets `Remotes = {}`.
 
 Invariants: `DeadlineBound`: asleep, D is at most every owed instant
 (obligations and scalars), computed from the obligations, never from the
-timers. `NoSleepOverRunnable`: asleep with work it could do now, D is
-already reached. `NoSpinAfterPass`, the dual: asleep, D is later than the
-pass, unless D is the token of a core deadline that very pass left for
-want of room (named per token, never an exemption of the whole pass).
+timers; a queued token, or a due one whose lane is full, is owed through
+its lane (its consumption needs a pass, which `Progress` checks).
+`NoSleepOverRunnable`: asleep with an input it could take now (by the
+physical slots), D is already reached. `NoSpinAfterPass`, the dual:
+asleep, D is later than the pass, unless D is the token of a core deadline
+that very pass left for want of room and whose lane its drain then freed,
+or a token armed already due after the scan (named per token, never an
+exemption of the whole pass): one more pass, which queues it.
 `EveryDeferredStrictlyLater`, per obligation and unconditional: a deferred
 obligation still owed is judged again strictly later than the pass that
 deferred it. `Progress`: every owed obligation fires or is cancelled (the
 owner's cancellation, which no fairness forces), every owed scalar is
 acted on, and every input is served, under weak fairness of the thread,
 of time, of the timer of the wait and of the lane's release; nothing is
-assumed of new obligations, new inputs or other senders.
+assumed of new obligations, new inputs or other senders. The room of a
+full deadline lane comes only from consuming its inputs, which needs
+slots: progress is scoped to eventual room, through the lane's release.
 
 The repaired state is split by axis, so that each configuration stays
-small: the lane with both scalars; the deadline sources (a core timer, a
-connection deadline with a deferral, the dropped-copies scalar, no
-input); two core timers due at one pass with room for one; two connection
+small: the lane with both scalars; the deadline sources (a control-lane
+timer whose lane is full at the start, a connection deadline with a
+deferral, the dropped-copies scalar, no published input, no other
+sender); two ordinary timers for one ordinary place with a deferred
+connection deadline and the strict recheck, together; two connection
 deadlines deferred by one pass. Each action of `Next` is quantified over its own set
 (`CoreTimers`, `Peers`, `Scalars`, `Remotes`), so an action over a set a
 configuration leaves empty is absent from it; the actions a configuration
@@ -158,11 +182,12 @@ switches off otherwise are named, with where they are checked, in its
 | Configuration | Kind | Constants | Expected |
 | - | - | - | - |
 | `repaired-safety-lane` | repaired | both scalars, the reload's through the lane; LaneCap 1, 2 inputs, 1 fill | `TypeOK`, `DeadlineBound`, `NoSleepOverRunnable`, `NoSpinAfterPass`, `EveryDeferredStrictlyLater` hold |
-| `repaired-safety-deadlines` | repaired | core timer {1}, connection deadline {2}, one deferral, `QueueDropped`, no input | the same hold |
-| `repaired-safety-two-timers` | repaired | core timers {1, 3}, room for one deadline input | the same hold |
+| `repaired-safety-deadlines` | repaired | control timer {1}, control lane of 1 place full at the start, connection deadline {2}, one deferral, `QueueDropped`, no published input, no other sender | the same hold |
+| `repaired-safety-two-timers` | repaired | ordinary timers {1, 3}, 1 ordinary place, connection deadline {2} with one deferral, 1 fill, MaxTime 2 | the same hold |
 | `repaired-safety-two-peers` | repaired | connection deadlines {2, 4}, two deferrals | the same hold |
 | `repaired-liveness-lane` | repaired | as `repaired-safety-lane`, `FairSpec` | `Progress` holds |
 | `repaired-liveness-deadlines` | repaired | as `repaired-safety-deadlines`, `FairSpec` | `Progress` holds |
+| `repaired-liveness-two-timers` | repaired | as `repaired-safety-two-timers` without the connection deadline, `FairSpec` | `Progress` holds |
 | `reach-indefinite-idle` | reach | lane | asleep with no deadline: reached |
 | `reach-blocked-sleep` | reach | lane | asleep with inputs refused, no slot: reached |
 | `reach-second-refusal` | reach | lane | two inputs refused; one release serves one, the other refused again, asleep: reached |
@@ -170,20 +195,26 @@ switches off otherwise are named, with where they are checked, in its
 | `reach-work-owed`, `reach-reload-owed`, `reach-dropped-owed` | reach | lane | the antecedents of `Progress`: reached |
 | `reach-live-core`, `reach-live-peer` | reach | deadlines | the antecedents of `Progress`: reached |
 | `reach-revalidated` | reach | deadlines | a slid connection deadline popped and pushed back, asleep until it: reached |
-| `reach-room-leftover` | reach | two timers | asleep with D the past token left for want of room: reached |
+| `reach-room-leftover` | reach | two timers | asleep with D the past token left at the scan, its lane freed by the drain: reached |
+| `reach-roomless-retry` | reach | two timers | two passes in a row leave a due token for want of room, nothing consumed in between: reached |
+| `reach-left-then-queued` | reach | two timers | a token left for want of room is queued by a later pass, after a consumption: reached |
+| `reach-control-full` | reach | deadlines | the due scan finds the control lane full with its token due: reached |
+| `reach-late-armed` | reach | deadlines | asleep with D the past instant of a token armed after the scan: reached |
+| `reach-window-release` | reach | lane | a release between the refusing pass and its wait, its signal pending: reached |
 | `reach-two-deferred` | reach | two peers | two connection deadlines deferred by one pass: reached |
 | `mut-omit-reload-retry` | guard | lane; D leaves `PolicyReload` out | `DeadlineBound` violated |
 | `mut-omit-dropped-summary` | guard | lane; D leaves `QueueDropped` out | `DeadlineBound` violated |
 | `mut-no-release-signal` | guard | lane; the release does not signal | `NoSleepOverRunnable` violated |
 | `mut-no-release-signal-liveness` | guard | the same, `FairSpec` | `Progress` violated |
+| `mut-window-no-signal` | guard | lane; a release between the refusal and the wait does not signal | `NoSleepOverRunnable` violated |
 | `mut-defer-in-past` | released | deadlines; a deferred deadline keeps its past instant (before `126c45b12`) | `NoSpinAfterPass` violated |
 | `mut-defer-in-past-recheck` | released | the same | `EveryDeferredStrictlyLater` violated |
 | `mut-earlier-no-wake` (+ `-liveness`) | comparison | remote {2}: published without a signal | `DeadlineBound` violated; `Progress` violated |
 | `mut-flag-no-notify` (+ `-liveness`) | comparison | remote {2}: the flag set, no notify | `DeadlineBound` violated; `Progress` violated |
 | `reach-earlier-while-asleep` | comparison | remote {2} | a remote obligation earlier than D woke the sleeper: reached |
 | `current-infinite-cap` (+ `-liveness`, MaxTime 2) | comparison | `current`, no tick | `NoSleepOverRunnable` violated; `Progress` violated |
-| `current-ticked-liveness` | comparison | `current`, tick of 1 | `Progress` holds: the tick hides the missing wake |
-| `current-deadlines` | comparison | `current`, no tick, no input | `TypeOK`, `DeadlineBound`, `NoSleepOverRunnable` hold |
+| `current-ticked-liveness` | comparison | `current`, tick of 1, MaxTime 2, no core timer | `Progress` holds: the tick hides the missing wake |
+| `current-deadlines` | comparison | `current`, no tick, no input, a slot for each deadline input | `TypeOK`, `DeadlineBound`, `NoSleepOverRunnable` hold |
 
 The counterexamples, as TLC reports them (breadth first, one worker):
 
@@ -194,13 +225,21 @@ The counterexamples, as TLC reports them (breadth first, one worker):
   `QueueDropped`.
 - `mut-no-release-signal` (8 states): `ScalarArm(PolicyReload, 1)`;
   `Tick`; `Fill` takes the lane's slot; `Pass`: the page is due and
-  refused (blocked, no instant); `Decide`: nothing runnable, D none;
-  `Release` frees the slot and signals nobody; `Block`: asleep with the
-  page sendable.
+  refused (blocked, no instant); `Release` frees the slot and signals
+  nobody; `Decide`: the pass acted and the control lane is settled, D
+  none; `Block`: asleep with the page sendable. `mut-window-no-signal` is
+  the same trace: its release falls between the refusal and the wait.
 - `mut-defer-in-past` (5 states): `PeerArm(2, 0)`; `Pass`: the deadline
   fires and the visit defers it, its entry left at 0; `Decide`: D = 0;
   `Block`: asleep until the pass's own instant: the thread spins.
   `mut-defer-in-past-recheck` is violated at the `Pass` itself (3 states).
+- `reach-roomless-retry`: two ordinary tokens armed at 0, a connection
+  deadline at 1, `Fill`; `Pass`: one token queued and refused, the other
+  left (one place); `Decide`: D the connection deadline, the left token
+  out of D; `Fire`; `Pass`: the token left again, nothing consumed.
+  `reach-left-then-queued`: `Pass` queues and consumes one token, the
+  other left; `Release`; `Decide`; `Block` takes the signal; `Pass`
+  queues the left token.
 - `reach-second-refusal` (11 states): two inputs; `Fill` takes the slot;
   `Pass`: both inputs refused; `Decide`; `Release` signals; `Block`
   consumes the signal; `Pass`: one input served, the other refused again;
@@ -213,10 +252,12 @@ stopped at `MaxTime`, a reload page re-armed without end takes every
 freed slot before the input: a cycle the code cannot make, which
 `repaired-liveness-lane` reported until the arm was made strict.
 
-Constants against production: `Budget = 1` is the room for deadline
-inputs a pass can meet (`DEADLINE_INPUTS` is 4, less the deadline inputs
-already queued); `LaneCap = 1` is a lane with one free slot, the boundary
-where one release faces two refused inputs; `MaxTime = 3` and
+Constants against production: `CtrlCap = 1` and `OrdCap = 1` stand for
+`CONTROL_QUEUE` and `DEADLINE_INPUTS` (4): one place is the boundary where
+a single occupant leaves a due token without room; `LaneCap = 1` is a lane
+with one free slot, the boundary where one release faces two refused
+inputs; `MaxTime` (3 for the lane, 2 for the deadline sources, where three
+instants already hold an arm, a deferral and its recheck) and
 `DeferStep = 1` are logical instants, not milliseconds (the grid tolerance
 of connection deadlines is `../read-deferral`'s). With `Ticked` the cap is
 clamped at `MaxTime`, where time stops: a model artefact, so that a tick
@@ -261,8 +302,15 @@ has none:
   (`runtime_tests/external_release.rs`): without the 20 ms tick, a request
   lane of one place, two publications, the first request taken and
   withheld until the second is submitted, both acknowledgements required:
-  one release facing two refused inputs. The release's signal itself is
-  verified by `loom_request_space_wakes_the_refused_owner` (`wake.rs`).
+  one accepted input and one refused, a single waiter. The release's
+  signal itself is verified by `loom_request_space_wakes_the_refused_owner`
+  (`wake.rs`).
+- `mut-window-no-signal`: `loom_request_space_wakes_the_refused_owner`
+  explores every interleaving of the writer's release with the owner's
+  refused `try_send` and its `wait_for`, the release between the two
+  included; `loom_request_space_late_registration_mutant_fails` loses
+  exactly that window. No runtime test forces the release between the
+  pass and `served_end`.
 - `mut-omit-reload-retry` and `mut-omit-dropped-summary`: the registry of
   the wait's deadline sources plants each omission
   (`runtime_tests/wait_bound_registry.rs`):
@@ -272,15 +320,36 @@ has none:
 - The comparisons have no replay: the product has neither the remote
   obligation protocol nor the decision before `Runtime::after_pass`.
 
-What the model does not prove, and which test must carry it: the branches
-of `Runtime::pass_runnable` (`ScanLeft`, `Progress`, `Untried`, none) are
-folded into one predicate, `Runnable` (an input not taken, or a refused
-input or page with a slot free): the scan left over, the expiry scans and
-the refusal bookkeeping of the lanes (`Runtime::untried_inputs`) are not
-modelled. The single-owner loop's step end (`owner_step_end` in
-`runtime/start.rs`: `Again`, `Wait`, `Deferred`, `Leftover`, the
-`OWNER_STEPS` budget) is not modelled at all. Both are single-threaded
-branch logic for deterministic runtime tests, owed.
+What the model does not prove, and which test must carry it:
+
+- The branches of `Runtime::pass_runnable`: only `Progress` (an acting
+  pass with the control lane unsettled) is modelled, and `Untried` is
+  always empty after the drain; `ScanLeft` (the scan left over, the expiry
+  scans, `reload_immediate_work`) and the refusal bookkeeping of the lanes
+  (`Lane::untried`) are not. The single-owner loop's step end
+  (`owner_step_end` in `runtime/start.rs`: `Again`, `Wait`, `Deferred`,
+  `Leftover`, the `OWNER_STEPS` budget) is not modelled at all. Branch
+  tests of both are pending (2026-12-18) in `runtime_tests/loop_exits.rs`,
+  not yet integrated; until then, `simultaneous_expiries_beyond_a_pass_take_two_passes_without_a_wait`
+  (`ScanLeft`) and `a_single_owner_step_that_left_an_untried_input_is_followed_by_another`
+  (`Again`) cover one branch each.
+- The control lane's room: the code counts only its untried inputs
+  (`Runtime::control_room`), so a refusal also returns room; the model
+  frees it on consumption only. A token whose room returns that way is
+  queued by the next pass, after the zero wait `timers_due_from` then
+  gives (the same path as `reach-room-leftover`).
+- A token armed already due after the due scan (`reach-late-armed`): owed
+  runtime test, a pass whose `drain_inputs` arms a deadline at or before
+  the pass's clock; observe the served wait end at once (a zero wait, not
+  a sleep) and the token queued by the next pass, never two zero waits in
+  a row; removing the token from `timers_due_from` (or the zero wait) must
+  make it fail.
+- One release facing two refused waiters (`reach-second-refusal`): owed
+  runtime test, a request lane of one place, three publications, the first
+  request held: observe two refused inputs, free one place, require the
+  remaining input refused again and a second release and a second wake
+  before any acknowledgement of it; without the release's signal the test
+  must hang past its bound.
 
 ## Left out
 
@@ -294,9 +363,10 @@ token beside the stale one), a connection deadline armed again after its
 visit, the scalars other than the two above (each is a separate source of
 the same shape), and an instant that only postpones another (the deferred
 clock checkpoint: left out of the bound, it would end a wait early, not
-late). The spin a core token without room can cause is modelled: the token
-stays at its past instant, so D is already reached (`reach-room-leftover`),
-and `NoSpinAfterPass` accepts exactly that token.
+late). A core token without room is out of D while its lane is full, so it
+causes no spin; once its lane is freed in the same pass it gives exactly
+one zero wait (`reach-room-leftover`), which `NoSpinAfterPass` accepts for
+that token only.
 
 ## Running
 
@@ -324,7 +394,7 @@ python ../tools/formal/run_tlc.py --models-dir models/ready-deadline
 | `Quiescent` (both) | quiescent state: nothing owed | none |
 | `Tick` (MDeadlineWait) | time | none |
 | `Fire` (MDeadlineWait) | `Wake::wait_until` at D, the time left read when it blocks | none: owed |
-| `TimerArm` (MDeadlineWait) | an accepted `Effect::ArmDeadline` into `Runtime::timers` (`runtime/sink.rs`), or one that moves it earlier | none: owed |
+| `TimerArm` (MDeadlineWait) | an accepted `Effect::ArmDeadline` into `Runtime::timers` (`runtime/sink.rs`), or one that moves it earlier; before a pass, or by a step of `drain_inputs` after its due scan | none: owed |
 | `TimerCancel` (MDeadlineWait) | the owner no longer owes the deadline; its token stays and is ignored when it fires | none: owed |
 | `PeerArm` (MDeadlineWait) | a connection deadline armed when its check first holds (`PeerDeadlines::arm`, `PeerDeadlines::push`) | none: owed |
 | `PeerSlideLater` (MDeadlineWait) | a packet heard or a credit returned moves the deadline later; the heap entry stays | `a_deferred_keep_alive_is_judged_again_at_a_bounded_rate` (a deferral read later) |
@@ -334,6 +404,6 @@ python ../tools/formal/run_tlc.py --models-dir models/ready-deadline
 | `RemoteCancel` (MDeadlineWait) | not in the product | none: no implementation |
 | `ArriveWork` (MDeadlineWait) | a producer publishes an input, then signals | none: owed |
 | `Fill` (MDeadlineWait) | another sender takes a slot of a lane the coordinator `try_send`s to (the writer's request lane) | `the_writer_reading_its_channel_releases_a_full_channel` |
-| `Release` (MDeadlineWait) | the writer frees one slot (`LaneReceiver::try_recv`) and signals the coordinator registered for space | `the_writer_reading_its_channel_releases_a_full_channel`; `loom_request_space_wakes_the_refused_owner` |
-| `Pass` (MDeadlineWait) | `Runtime::turn_at`: `Runtime::reload_progress` sends a due page while the lane has room (`Runtime::reload_send_page`); `PeerDeadlines::take_due` pops and revalidates every due entry, the visit judges or defers it (`Peer::read_grace`); `Runtime::due_deadlines_at` queues due tokens while there is room; `Runtime::journal_queue_dropped`; inputs served | `a_deferred_keep_alive_is_judged_again_at_a_bounded_rate`, `a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate` (the deferral) |
-| `Decide` (MDeadlineWait) | `Runtime::pass_runnable` folded into `Runnable`, then `Runtime::end_pass` with D from `Runtime::wait_bound` (repaired); the decision before `Runtime::after_pass` (current, comparison) | `the_writer_reading_its_channel_releases_a_full_channel` (a wait with a refused input) |
+| `Release` (MDeadlineWait) | the writer frees one slot (`LaneReceiver::try_recv`) and signals the coordinator registered for space, also between its refusal and its wait (the signal pending) | `the_writer_reading_its_channel_releases_a_full_channel`; `loom_request_space_wakes_the_refused_owner` |
+| `Pass` (MDeadlineWait) | `Runtime::turn_at`: `Runtime::reload_progress` sends a due page while the lane has room (`Runtime::reload_send_page`); `PeerDeadlines::take_due` pops and revalidates every due entry, the visit judges or defers it (`Peer::read_grace`); `Runtime::due_deadlines_at` queues each due token while its lane has room (`control_room`, `ordinary_deadline_count`); `Runtime::journal_queue_dropped`; `drain_inputs` consumes deadline inputs and inputs while a slot is free | `a_deferred_keep_alive_is_judged_again_at_a_bounded_rate`, `a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate` (the deferral) |
+| `Decide` (MDeadlineWait) | `Runtime::pass_runnable` (`Progress` on the evidence: an acting pass, the control lane unsettled), then `Runtime::end_pass` with D from `Runtime::wait_bound`, a due token counted only while its lane has room (`Runtime::timers_due_from`) (repaired); the decision before `Runtime::after_pass` (current, comparison) | `the_writer_reading_its_channel_releases_a_full_channel` (a wait with a refused input) |

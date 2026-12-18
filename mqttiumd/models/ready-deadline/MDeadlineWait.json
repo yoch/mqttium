@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The coordinator's wait (turn_at, pass_runnable, end_pass, Wake::wait_until): what D must cover, by the code's sources. Core timers (Runtime::timers): armed, moved earlier or cancelled by the owner, the token of a cancelled one left to fire and be ignored; due_deadlines_at fires every due token while there is room for a deadline input, in any order, and leaves the others at their past instant. Connection deadlines (PeerDeadlines): the entry a lower bound that activity slides past; a pass pops every due entry, revalidates it (dropped, pushed back later, or fired) and the visit completes it or defers it (Peer::read_grace). Two scalar instants owed independently: PolicyReload (reload_due, a deferred page sent again through the writer's lane, page_blocked when the lane is full) and QueueDropped (QueueDroppedJournal::due). Inputs served while the lane, of counted slots, has one; its release signals the coordinator. Safety: DeadlineBound (asleep, D at most every owed instant), NoSleepOverRunnable, NoSpinAfterPass (asleep, D later than the pass unless D is the token of a core deadline that pass left for want of room) and, per obligation, EveryDeferredStrictlyLater; Progress under weak fairness of the thread, time, the wait's timer and the lane's release. Guards: each scalar left out of D (OmitReloadRetry, OmitDroppedSummary) violates DeadlineBound; a release without its signal violates NoSleepOverRunnable and Progress. Released: a deferral kept at its past instant (before 126c45b12) violates NoSpinAfterPass and EveryDeferredStrictlyLater. Comparisons, not the product: a remote obligation protocol (published without a signal, flag without notify) and the decision before after_pass (an infinite cap strands an input; a tick hides it).",
+  "summary": "The coordinator's wait (turn_at, served_end, pass_runnable, end_pass, Wake::wait_until): what D must cover, by the code's sources. Core timers (Runtime::timers): armed, moved earlier or cancelled by the owner, before a pass or by a drain step after its due scan (possibly already due); the token of a cancelled one fires and is ignored. due_deadlines_at queues every due token while its lane has room (control_room for a lifecycle, Will or collection deadline, fewer than DEADLINE_INPUTS deadline inputs for another), any order; room is the lanes' occupancy, zero included, freed only when a pass consumes a queued input (one slot each); a token without room stays in the timers and out of D (timers_due_from) while its lane is full. Connection deadlines (PeerDeadlines): the entry a lower bound that activity slides past; a pass pops every due entry, revalidates it and the visit completes it or defers it (Peer::read_grace). Two scalar instants: PolicyReload (reload_due, page_blocked when the lane is full) and QueueDropped. The decision reads the coordinator's evidence only (a pending signal; progress with the control lane unsettled), never the lane's slots; a release after a refusal and before the wait leaves its signal pending. Safety: DeadlineBound, NoSleepOverRunnable (on the physical slots), NoSpinAfterPass (D later than the pass unless it is the token the pass left and then freed room for, or one armed after the scan) and EveryDeferredStrictlyLater, with two ordinary tokens for one place, a deferred connection deadline and the strict recheck in one configuration; reach: a full control lane at the scan, two roomless passes in a row, a left token queued after a consumption, a late-armed due token, a release in the window. Progress under weak fairness of the thread, time, the wait's timer and the lane's release (eventual room). Guards: each scalar left out of D violates DeadlineBound; a release without its signal, everywhere or only between the refusal and the wait, violates NoSleepOverRunnable. Released: a deferral at its past instant (before 126c45b12). Comparisons, not the product: a remote obligation protocol and the decision before after_pass. Not covered: the control lane's room returning on a refusal (the model frees it on consumption only); the runtime branch tests of pass_runnable and owner_step_end, the late-armed token and the two-waiter release schedule are owed (see the README).",
   "issues": [
     648
   ],
@@ -66,9 +66,8 @@
         "EveryDeferredStrictlyLater"
       ],
       "disabled_actions": {
-        "ArriveWork": "no input: the lane, its inputs and its release are checked in repaired-safety-lane and repaired-liveness-lane",
-        "Fill": "as ArriveWork",
-        "Release": "as ArriveWork: no slot is ever taken"
+        "ArriveWork": "no published input: the deadline inputs alone take the slots here; published inputs are checked in repaired-safety-lane and repaired-liveness-lane",
+        "Fill": "no other sender: a refusal kept across passes is checked in repaired-safety-two-timers and the lane configurations"
       }
     },
     {
@@ -83,9 +82,7 @@
         "EveryDeferredStrictlyLater"
       ],
       "disabled_actions": {
-        "ArriveWork": "no input: the lane is checked in repaired-safety-lane and repaired-liveness-lane",
-        "Fill": "no other sender: the lane is checked in repaired-safety-lane and repaired-liveness-lane",
-        "Release": "no slot is ever taken without inputs or other senders"
+        "ArriveWork": "no published input: the deadline inputs alone take the slots here; published inputs are checked in repaired-safety-lane and repaired-liveness-lane"
       }
     },
     {
@@ -102,7 +99,7 @@
       "disabled_actions": {
         "ArriveWork": "no input: the lane is checked in repaired-safety-lane and repaired-liveness-lane",
         "Fill": "no other sender: the lane is checked in repaired-safety-lane and repaired-liveness-lane",
-        "Release": "no slot is ever taken without inputs or other senders"
+        "Release": "no slot is ever taken without inputs, deadline inputs or other senders"
       }
     },
     {
@@ -117,9 +114,17 @@
       "expect": "pass",
       "property": "Progress",
       "disabled_actions": {
-        "ArriveWork": "no input: the lane, its inputs and its release are checked in repaired-safety-lane and repaired-liveness-lane",
-        "Fill": "as ArriveWork",
-        "Release": "as ArriveWork: no slot is ever taken"
+        "ArriveWork": "no published input: the deadline inputs alone take the slots here; published inputs are checked in repaired-safety-lane and repaired-liveness-lane",
+        "Fill": "no other sender: a refusal kept across passes is checked in repaired-safety-two-timers and the lane configurations"
+      }
+    },
+    {
+      "config": "MDeadlineWait-repaired-liveness-two-timers.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "Progress",
+      "disabled_actions": {
+        "ArriveWork": "no published input: the deadline inputs alone take the slots here; published inputs are checked in repaired-safety-lane and repaired-liveness-lane"
       }
     },
     {
@@ -151,6 +156,36 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoRoomLeftoverSleepWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-roomless-retry.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRoomlessRetryWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-left-then-queued.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLeftThenQueuedWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-control-full.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoControlFullWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-late-armed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLateArmedSleepWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-window-release.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWindowReleaseWitness"
     },
     {
       "config": "MDeadlineWait-reach-two-deferred.cfg",
@@ -237,6 +272,18 @@
           "test": "the_writer_reading_its_channel_releases_a_full_channel"
         }
       ],
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/wake.rs",
+          "test": "loom_request_space_wakes_the_refused_owner"
+        }
+      ]
+    },
+    {
+      "config": "MDeadlineWait-mut-window-no-signal.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoSleepOverRunnable",
       "verified_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/wake.rs",
