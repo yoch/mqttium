@@ -2598,9 +2598,13 @@ impl Runtime<'_> {
         if !self.owner.outbox_is_empty() {
             self.dispatch()?;
         }
+        #[cfg(feature = "model-trace")]
+        self.trace_head();
         if self.reload.event.is_some() {
             self.reload_progress(now)?;
         }
+        #[cfg(feature = "model-trace")]
+        self.trace_step();
         self.connections_at(now)?;
         self.discover_work_at(now);
         self.drain_pending_work();
@@ -2909,9 +2913,14 @@ impl Runtime<'_> {
         now: Instant,
     ) -> Option<PassEnd> {
         if self.wake.take_pending() {
+            #[cfg(feature = "model-trace")]
+            self.trace_drain(now, None);
             return None;
         }
-        Some(self.end_pass(idle, accepts_drained, now))
+        let end = self.end_pass(idle, accepts_drained, now);
+        #[cfg(feature = "model-trace")]
+        self.trace_drain(now, Some(&end));
+        Some(end)
     }
 
     /// The bound of the wait after a pass at `now` that leaves nothing

@@ -48,6 +48,9 @@ use crate::auth::gate::{ListenerAuth, ScopedPolicy};
 use crate::config::{ListenerTransport, ParsedConfig};
 use crate::signals::ReloadRequest;
 
+#[cfg(feature = "model-trace")]
+pub(crate) mod trace;
+
 /// The coordinator's side of reloads: where a SIGHUP is read, the file it
 /// reads again, the generation of the configuration in force, and the
 /// event under way, if one is.
@@ -667,6 +670,8 @@ impl Runtime<'_> {
         }));
         match self.writer.try_send(request) {
             Ok(()) => {
+                #[cfg(feature = "model-trace")]
+                trace::page_sent();
                 #[cfg(test)]
                 {
                     self.reload.test_deferrals = self.reload.test_deferrals.saturating_sub(1);
@@ -708,6 +713,8 @@ impl Runtime<'_> {
         else {
             return Err(Failure::plain("unexpected_policy_reconcile_result"));
         };
+        #[cfg(feature = "model-trace")]
+        trace::page_answered();
         event.page_out = false;
         match result {
             Ok(page) => {

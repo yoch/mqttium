@@ -58,6 +58,10 @@ pub(crate) enum Actor {
     /// The client end of a connection's socket.
     #[cfg_attr(not(all(test, feature = "test-hooks")), allow(dead_code))]
     Client,
+    /// What a replay does outside the broker: a signal raised, the clock
+    /// moved, the run at rest.
+    #[cfg_attr(not(all(test, feature = "test-hooks")), allow(dead_code))]
+    Env,
 }
 
 /// A cross-actor cause: what the record sends or receives.
@@ -68,6 +72,10 @@ pub(crate) enum Cause {
     Lane(u64),
     /// A one-off cause, named the same on both sides.
     Named(String),
+    /// The next message of this kind, `<kind>:<n>`, counted on each side:
+    /// the `n`-th the sender sent, the `n`-th the receiver took (a FIFO
+    /// lane).
+    Counted(&'static str),
 }
 
 /// One record: the actor's step, its labels and what the actor observed
@@ -85,6 +93,9 @@ pub(crate) struct Record {
     /// `<lock>:<n>`, the `n`-th holding of that lock counted by its
     /// holders; section `n` ended before section `n + 1` began.
     pub(crate) sync: Vec<String>,
+    /// The family whose recording alone keeps this record
+    /// (`begin_exclusive`); `None`: any recording that is not exclusive.
+    pub(crate) family: Option<&'static str>,
 }
 
 #[cfg_attr(not(feature = "model-trace"), allow(dead_code))]
@@ -99,7 +110,15 @@ impl Record {
             send: None,
             recv: None,
             sync: Vec::new(),
+            family: None,
         }
+    }
+
+    /// The record is kept by the recording of `family` alone when that
+    /// recording is exclusive (`begin_exclusive`).
+    pub(crate) fn family(mut self, family: &'static str) -> Self {
+        self.family = Some(family);
+        self
     }
 
     pub(crate) fn sync(mut self, section: String) -> Self {
@@ -136,7 +155,7 @@ pub(crate) fn emit(_record: impl FnOnce() -> Option<Record>) {}
 #[cfg(all(test, feature = "model-trace"))]
 pub(crate) use recording::SCHEMA;
 #[cfg(all(test, feature = "test-hooks", feature = "model-trace"))]
-pub(crate) use recording::{begin, begin_family, finish, incarnation};
+pub(crate) use recording::{begin, begin_exclusive, begin_family, finish, incarnation};
 #[cfg(all(test, feature = "model-trace"))]
 pub(crate) use recording::{begin_thread, finish_thread, handed, holding};
 #[cfg(feature = "model-trace")]
@@ -166,6 +185,9 @@ mod recording {
         /// Messages sent and received on each shard owner's lane.
         lane_sent: BTreeMap<u64, u64>,
         lane_received: BTreeMap<u64, u64>,
+        /// Messages of each counted kind sent and received.
+        counted_sent: BTreeMap<&'static str, u64>,
+        counted_received: BTreeMap<&'static str, u64>,
         /// A run on real threads: this thread's name, which its records
         /// carry, and the components it records ([`begin_thread`]).
         thread: Option<String>,
@@ -189,14 +211,22 @@ mod recording {
             *seq += 1;
             self.emitted += 1;
             line["ord"] = self.emitted.into();
-            let name = |cause: Cause, counts: &mut BTreeMap<u64, u64>| match cause {
-                Cause::Lane(owner) => {
-                    let count = counts.entry(owner).or_insert(0);
-                    *count += 1;
-                    format!("lane{owner}:{count}")
-                }
-                Cause::Named(name) => name,
-            };
+            let name =
+                |cause: Cause,
+                 counts: &mut BTreeMap<u64, u64>,
+                 counted: &mut BTreeMap<&'static str, u64>| match cause {
+                    Cause::Lane(owner) => {
+                        let count = counts.entry(owner).or_insert(0);
+                        *count += 1;
+                        format!("lane{owner}:{count}")
+                    }
+                    Cause::Named(name) => name,
+                    Cause::Counted(kind) => {
+                        let count = counted.entry(kind).or_insert(0);
+                        *count += 1;
+                        format!("{kind}:{count}")
+                    }
+                };
             if let Some(owner) = record.shard {
                 line["shard"] = owner.into();
             }
@@ -204,10 +234,11 @@ mod recording {
                 line["kind"] = kind.into();
             }
             if let Some(cause) = record.send {
-                line["send"] = name(cause, &mut self.lane_sent).into();
+                line["send"] = name(cause, &mut self.lane_sent, &mut self.counted_sent).into();
             }
             if let Some(cause) = record.recv {
-                line["recv"] = name(cause, &mut self.lane_received).into();
+                line["recv"] =
+                    name(cause, &mut self.lane_received, &mut self.counted_received).into();
             }
             if let Some(thread) = &self.thread {
                 let mut sync = record.sync;
@@ -352,6 +383,9 @@ mod recording {
         /// The family a recording names with [`begin_family`]: the sites of
         /// that family record only then. Apart from the recorder, as above.
         static FAMILY: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+        /// The recording of [`FAMILY`] keeps only the records of that
+        /// family ([`begin_exclusive`]).
+        static EXCLUSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Installs a recorder on this thread: from here on its sites record.
@@ -361,6 +395,7 @@ mod recording {
         RECORDER.with(|recorder| *recorder.borrow_mut() = Some(Recorder::default()));
         INCARNATIONS.with(|seen| seen.borrow_mut().clear());
         FAMILY.with(|family| family.set(None));
+        EXCLUSIVE.with(|exclusive| exclusive.set(false));
     }
 
     /// [`begin`], for a family whose sites record only in its own
@@ -370,6 +405,15 @@ mod recording {
     pub(crate) fn begin_family(name: &'static str) {
         begin();
         FAMILY.with(|family| family.set(Some(name)));
+    }
+
+    /// [`begin_family`], keeping only the records of the family `name`
+    /// (`Record::family`): its replay runs paths whose sites belong to
+    /// other families and record whenever any recording is installed.
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn begin_exclusive(name: &'static str) {
+        begin_family(name);
+        EXCLUSIVE.with(|exclusive| exclusive.set(true));
     }
 
     /// Whether this thread records the family `name` ([`begin_family`]).
@@ -437,6 +481,7 @@ mod recording {
     #[cfg(all(test, feature = "test-hooks"))]
     pub(crate) fn finish() -> Vec<String> {
         FAMILY.with(|family| family.set(None));
+        EXCLUSIVE.with(|exclusive| exclusive.set(false));
         RECORDER
             .with(|recorder| recorder.borrow_mut().take())
             .map(|mut recorder| std::mem::take(&mut recorder.lines))
@@ -517,6 +562,7 @@ mod recording {
             Actor::Store => "store".into(),
             Actor::Task => "task".into(),
             Actor::Client => "client".into(),
+            Actor::Env => "env".into(),
         }
     }
 
@@ -544,6 +590,11 @@ mod recording {
             let Some(record) = record() else {
                 return;
             };
+            if EXCLUSIVE.with(std::cell::Cell::get)
+                && record.family != FAMILY.with(std::cell::Cell::get)
+            {
+                return;
+            }
             recorder.push(record);
         });
     }
