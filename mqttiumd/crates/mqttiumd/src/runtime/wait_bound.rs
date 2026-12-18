@@ -812,8 +812,9 @@ impl Runtime<'_> {
         }
     }
 
-    /// The scalar obligations' part of the bound (`HotBound::earliest`).
-    #[inline]
+    /// The scalar obligations' part of the bound, as the wait folds it
+    /// (`HotScalars::earliest`), for the tests that read it alone.
+    #[cfg(test)]
     pub(super) fn scalar_bound(&self, now: Instant) -> Option<Instant> {
         self.scalar_reads(now).earliest()
     }
