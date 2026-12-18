@@ -8,6 +8,12 @@
 //!   another pass with no wait; the last waits, until the earliest owed
 //!   instant or, with none, until a signal. The scan left over has its own
 //!   test (`simultaneous_expiries_beyond_a_pass_take_two_passes_without_a_wait`).
+//! - The single-owner loop's decision after a coordinator step
+//!   (`start::owner_step_end`): `Wait` sleeps until the wait's bound,
+//!   `Deferred` sleeps at most `DEFERRED_WAIT` and never zero, `Leftover`
+//!   ends the pass at the step budget with work left and polls the sockets
+//!   without blocking. `Again` has its own test
+//!   (`a_single_owner_step_that_left_an_untried_input_is_followed_by_another`).
 //!
 //! Each case clears the wake's pending flag before the decision, as if no
 //! producer had signalled: a signal ends the wait at once on its own
@@ -15,6 +21,10 @@
 use super::peer_deadlines::Uncapped;
 use super::scalar_waits::SkipsEmptySweeps;
 use super::settled_wait::{quiesce, unmatched_publication, with_settling_runtime};
+use super::start::{
+    DEFERRED_WAIT_FOR_TEST, OWNER_STEPS_FOR_TEST, OwnerStep, OwnerStepEnd, owner_step_end,
+    owner_wait,
+};
 use super::*;
 use mqttiumd_contract::ids::DeadlineToken;
 
@@ -67,6 +77,19 @@ fn at_rest_or_progress(runtime: &mut Runtime<'_>) {
         runtime.counters_at(due).unwrap();
     }
     let _ = pass(runtime, Instant::now());
+}
+
+/// What the single-owner loop does after a step that ended in `end`, as
+/// `serve_single_owner` maps it: `None` for another step of the pass,
+/// otherwise the instant its next poll ends at (`owner_wait` with the
+/// flags the loop sets), `Some(None)` for a poll only an event ends.
+fn owner_next(runtime: &mut Runtime<'_>, end: OwnerStepEnd) -> Option<Option<Instant>> {
+    match end {
+        OwnerStepEnd::Again => None,
+        OwnerStepEnd::Wait => Some(owner_wait(runtime, false, false)),
+        OwnerStepEnd::Deferred => Some(owner_wait(runtime, false, true)),
+        OwnerStepEnd::Leftover => Some(owner_wait(runtime, true, false)),
+    }
 }
 
 /// `n` deadline tokens the owner issued and no longer owes: a deadline
@@ -245,6 +268,147 @@ fn a_pass_that_leaves_nothing_runnable_waits_until_the_earliest_owed_instant() {
                 .is_some_and(|bound| bound > Duration::ZERO && bound <= Duration::from_millis(200)),
             "{waits:?}"
         );
+        runtime.timers.clear();
+    });
+}
+
+/// `owner_step_end`, `Wait`: a step that applied nothing, ran no transport
+/// turn and was not signalled, with nothing runnable, ends the pass; the
+/// next poll sleeps until the wait's bound: none at rest, the earliest
+/// core deadline once one is armed.
+#[test]
+fn a_single_owner_step_with_nothing_left_sleeps_until_the_bound() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (_uncapped, _skips) = (Uncapped::on(), SkipsEmptySweeps::on());
+        quiesce(runtime);
+        rest(runtime);
+        let step = OwnerStep {
+            turned: false,
+            drove: false,
+            wrote_only: false,
+            signalled: false,
+            steps: 1,
+        };
+        let end = owner_step_end(runtime, step, Instant::now());
+        assert_eq!(end, OwnerStepEnd::Wait);
+        assert_eq!(
+            owner_next(runtime, end),
+            Some(None),
+            "at rest, the poll has a bound"
+        );
+        let at = Instant::now() + Duration::from_secs(60);
+        arm(runtime, u64::MAX, at);
+        let end = owner_step_end(runtime, step, Instant::now());
+        assert_eq!(end, OwnerStepEnd::Wait);
+        assert_eq!(
+            owner_next(runtime, end),
+            Some(Some(at)),
+            "the poll does not end at the deadline"
+        );
+        runtime.timers.clear();
+    });
+}
+
+/// `owner_step_end`, `Deferred`: a step whose transport turn only wrote
+/// (it published write completions, no input), with nothing runnable,
+/// ends the pass; the next poll ends `DEFERRED_WAIT` after it is
+/// computed, never at once (no spin) and never later, even with a later
+/// deadline armed.
+#[test]
+fn a_single_owner_step_that_deferred_its_completions_sleeps_a_bounded_positive_while() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (_uncapped, _skips) = (Uncapped::on(), SkipsEmptySweeps::on());
+        quiesce(runtime);
+        rest(runtime);
+        let step = OwnerStep {
+            turned: false,
+            drove: true,
+            wrote_only: true,
+            signalled: false,
+            steps: 1,
+        };
+        for armed in [None, Some(Duration::from_secs(60))] {
+            if let Some(after) = armed {
+                arm(runtime, u64::MAX, Instant::now() + after);
+            }
+            let end = owner_step_end(runtime, step, Instant::now());
+            assert_eq!(end, OwnerStepEnd::Deferred, "deadline {armed:?}");
+            let before = Instant::now();
+            let next = owner_next(runtime, end);
+            let after = Instant::now();
+            let until = next.flatten().unwrap_or_else(|| {
+                panic!("deadline {armed:?}: the deferred completions wait for {next:?}")
+            });
+            assert!(
+                until > after,
+                "deadline {armed:?}: the poll does not block, the loop spins"
+            );
+            assert!(
+                until >= before + DEFERRED_WAIT_FOR_TEST && until <= after + DEFERRED_WAIT_FOR_TEST,
+                "deadline {armed:?}: the poll ends {:?} after it was computed",
+                until.saturating_duration_since(before)
+            );
+        }
+        runtime.timers.clear();
+    });
+}
+
+/// `owner_step_end`, `Leftover`: steps that leave an input untried are
+/// followed by another until the pass has taken `OWNER_STEPS`; the step
+/// that reaches the budget ends the pass, so that the sockets are polled
+/// again, and that poll does not block, as work is left. The next pass
+/// takes the input. At the budget with nothing left, the pass sleeps as
+/// any other.
+#[test]
+fn a_single_owner_pass_at_its_step_budget_with_work_left_polls_without_sleeping() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (_uncapped, _skips) = (Uncapped::on(), SkipsEmptySweeps::on());
+        let _ = super::external_release::connected(runtime, b"loop-budget", SessionExpiry::Never);
+        quiesce(runtime);
+        rest(runtime);
+        let at = Instant::now() + Duration::from_secs(60);
+        arm(runtime, u64::MAX, at);
+        let stale = stale_tokens(runtime, 1)[0];
+        runtime.queue(deadline_input(stale)).unwrap();
+        let _ = runtime.wake.take();
+        assert_eq!(runtime.pass_runnable(true, true), Some(Runnable::Untried));
+        let step = |steps| OwnerStep {
+            turned: false,
+            drove: false,
+            wrote_only: false,
+            signalled: false,
+            steps,
+        };
+        for steps in 1..OWNER_STEPS_FOR_TEST {
+            assert_eq!(
+                owner_step_end(runtime, step(steps), Instant::now()),
+                OwnerStepEnd::Again,
+                "step {steps} of {OWNER_STEPS_FOR_TEST}"
+            );
+        }
+        let end = owner_step_end(runtime, step(OWNER_STEPS_FOR_TEST), Instant::now());
+        assert_eq!(
+            end,
+            OwnerStepEnd::Leftover,
+            "the pass goes on past its budget: the sockets wait"
+        );
+        let next = owner_next(runtime, end);
+        let after = Instant::now();
+        assert!(
+            next.flatten().is_some_and(|until| until <= after),
+            "the poll after a pass that left work blocks until {:?}",
+            next.flatten()
+                .map(|until| until.saturating_duration_since(after))
+        );
+        let _ = pass(runtime, Instant::now());
+        assert_eq!(runtime.untried_inputs(), 0, "the next pass left the input");
+        // At the budget with nothing left: a sleep until the bound.
+        runtime.timers.clear();
+        rest(runtime);
+        arm(runtime, u64::MAX, at);
+        let end = owner_step_end(runtime, step(OWNER_STEPS_FOR_TEST), Instant::now());
+        assert_eq!(end, OwnerStepEnd::Wait);
+        assert_eq!(owner_next(runtime, end), Some(Some(at)));
         runtime.timers.clear();
     });
 }
