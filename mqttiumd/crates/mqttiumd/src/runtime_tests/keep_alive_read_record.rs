@@ -128,7 +128,10 @@ fn an_interrupted_peek_defers(interruptions: usize) {
         // The PINGREQ is in the socket, unread: a real peek sees it.
         let deadline = Instant::now() + PATIENCE;
         while !io.may_have_heard_since(io.heard_mark()) {
-            assert!(Instant::now() < deadline, "the PINGREQ never reached the socket");
+            assert!(
+                Instant::now() < deadline,
+                "the PINGREQ never reached the socket"
+            );
             thread::sleep(Duration::from_millis(1));
         }
         assert!(io.last_heard().is_none(), "the transport read the PINGREQ");
