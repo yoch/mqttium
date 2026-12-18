@@ -18,6 +18,9 @@
 //!   after the pass's scan of due deadlines, and one the scan cannot queue
 //!   for want of room (an ordinary place occupied, a control lane without
 //!   room): each is queued once, and no pass sleeps past it.
+//! - A writer lane's release: one freed place facing two refused requests
+//!   serves one and leaves the other refused for a second release, and a
+//!   release between a refusal and the end of its pass is not slept over.
 //!
 //! Each case clears the wake's pending flag before the decision, as if no
 //! producer had signalled: a signal ends the wait at once on its own
@@ -632,5 +635,187 @@ fn a_due_maintenance_deadline_without_control_room_is_queued_once_room_returns()
             assert!(original_control.try_send(request).is_ok());
         }
         until(runtime, |r| !r.owner.session_status().lifecycle_pending);
+    });
+}
+
+/// QoS 1 publications toward a writer lane of one place (the business lane,
+/// built as the writer builds it, signalling the coordinator for space):
+/// the first `Persist` fills it, the next two are refused and wait at the
+/// head of the box. The pass ends in a wait (nothing runnable: the release
+/// signals). One place freed signals the coordinator: one refused request
+/// is served, the other refused again, and no signal is left pending, so
+/// that the coordinator waits again; a second release signals again and
+/// the third is served. No reply of the writer came meanwhile: each wake
+/// was the release's own. Every acknowledgement then arrives.
+#[test]
+fn one_release_facing_two_refused_requests_serves_one_and_a_second_release_the_other() {
+    with_runtime(128, |runtime, _| {
+        let _untick = super::external_release::Untick::on();
+        let (publisher, mut client) =
+            super::external_release::connected(runtime, b"loop-two-refused", SessionExpiry::Never);
+        let (lane, original) = hold_business_lane(runtime);
+        for id in 1..=3u8 {
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b'l', 0, id, 0, b'v'])
+                .unwrap();
+        }
+        let refused = |runtime: &Runtime<'_>| {
+            runtime
+                .owner
+                .outbox()
+                .pending()
+                .filter(|effect| matches!(effect.effect(), Effect::Persist { .. }))
+                .count()
+        };
+        let mut taken = Vec::new();
+        for (release, left) in [(0, 2), (1, 1), (2, 0)] {
+            if release > 0 {
+                taken.push(lane.try_recv().expect("the lane holds a request"));
+                assert!(
+                    runtime.wake.is_pending(),
+                    "release {release}: the freed place did not signal"
+                );
+            }
+            let end = served_to_a_wait(runtime);
+            assert!(
+                lane.has_items(),
+                "release {release}: the lane is not full again"
+            );
+            assert_eq!(refused(runtime), left, "release {release}: {end:?}");
+            assert!(
+                !runtime.wake.is_pending(),
+                "release {release}: a signal is left that no release raised"
+            );
+        }
+        assert!(
+            !super::page_admission::received(&mut client)
+                .iter()
+                .any(|(kind, _)| *kind == 0x40),
+            "a reply of the writer came before the releases"
+        );
+        taken.push(lane.try_recv().unwrap());
+        runtime.writer.threaded_mut().sender = original.clone();
+        for request in taken {
+            assert!(original.try_send(request).is_ok());
+        }
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + PATIENCE;
+        while !super::external_release::arrived(&mut client, &mut frames, 0x40, 3) {
+            assert!(Instant::now() < deadline, "acknowledgements {frames:?}");
+            let _ = pass(runtime, Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+}
+
+/// The writer's business lane replaced by one of one place that the test
+/// reads, signalling the coordinator for space, as the writer builds it
+/// (`writer::owner_request_lanes`); what the set-up still sends is passed
+/// on to the writer until the lane stays empty, so that the case's first
+/// request is the first the lane holds. The writer's own sender is
+/// returned.
+fn hold_business_lane(
+    runtime: &mut Runtime<'_>,
+) -> (
+    crate::wake::LaneReceiver<crate::writer::Request>,
+    crate::wake::Signalled<crate::writer::Request>,
+) {
+    let requests = crate::wake::Wake::new();
+    let ((held, lane), _control) =
+        crate::writer::owner_request_lanes(1, 1, &requests, &runtime.wake);
+    let original = std::mem::replace(&mut runtime.writer.threaded_mut().sender, held);
+    let deadline = Instant::now() + PATIENCE;
+    let mut quiet = 0;
+    while quiet < 5 {
+        assert!(Instant::now() < deadline, "the set-up does not settle");
+        let _ = pass(runtime, Instant::now());
+        quiet += 1;
+        while let Ok(request) = lane.try_recv() {
+            quiet = 0;
+            assert!(original.try_send(request).is_ok());
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let _ = runtime.wake.take();
+    (lane, original)
+}
+
+/// The served loop's passes until one ends in a wait (`Runtime::served_end`:
+/// a signal raised during the pass is another pass); that wait's decision.
+#[track_caller]
+fn served_to_a_wait(runtime: &mut Runtime<'_>) -> PassEnd {
+    for _ in 0..64 {
+        let before = runtime.progress;
+        let now = Instant::now();
+        runtime.turn_at(now).unwrap();
+        let idle = runtime.progress == before;
+        if let Some(end) = runtime.served_end(idle, true, now)
+            && end.wait_until().is_some()
+        {
+            return end;
+        }
+    }
+    panic!("64 passes without a wait");
+}
+
+/// A release after the pass's refusal and before its end (the place freed
+/// between the pass and its decision): its signal is pending, so the pass
+/// is followed by another, not by a sleep, and that pass serves the
+/// refused request.
+#[test]
+fn a_release_between_the_refusal_and_the_end_of_the_pass_is_not_slept_over() {
+    with_runtime(128, |runtime, _| {
+        let _untick = super::external_release::Untick::on();
+        let (publisher, mut client) = super::external_release::connected(
+            runtime,
+            b"loop-release-in-pass",
+            SessionExpiry::Never,
+        );
+        let (lane, original) = hold_business_lane(runtime);
+        let refused = |runtime: &Runtime<'_>| {
+            runtime
+                .owner
+                .outbox()
+                .pending()
+                .filter(|effect| matches!(effect.effect(), Effect::Persist { .. }))
+                .count()
+        };
+        for id in 1..=2u8 {
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b'l', 0, id, 0, b'v'])
+                .unwrap();
+        }
+        let _ = served_to_a_wait(runtime);
+        assert_eq!(refused(runtime), 1, "the second request was not refused");
+        // The pass that refuses again: the lane is full, and its place is
+        // freed after the refusal, before the pass's decision.
+        let now = Instant::now();
+        let before = runtime.progress;
+        runtime.turn_at(now).unwrap();
+        assert_eq!(refused(runtime), 1);
+        let first = lane.try_recv().expect("the lane holds the first request");
+        let end = runtime.served_end(runtime.progress == before, true, now);
+        assert_eq!(
+            end, None,
+            "the pass sleeps with the release's signal pending"
+        );
+        let _ = runtime.turn_at(Instant::now());
+        assert_eq!(
+            refused(runtime),
+            0,
+            "the next pass left the request refused"
+        );
+        let second = lane.try_recv().expect("the next pass submitted it");
+        runtime.writer.threaded_mut().sender = original.clone();
+        for request in [first, second] {
+            assert!(original.try_send(request).is_ok());
+        }
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + PATIENCE;
+        while !super::external_release::arrived(&mut client, &mut frames, 0x40, 2) {
+            assert!(Instant::now() < deadline, "acknowledgements {frames:?}");
+            let _ = pass(runtime, Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
     });
 }
