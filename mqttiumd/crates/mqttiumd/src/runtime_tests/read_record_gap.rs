@@ -15,7 +15,11 @@ use crate::net::reactor::Reactors;
 
 /// Replaces the transport of `generation` by one on `pool` over a new
 /// connection the test made: the client's end.
-fn on_pool(runtime: &mut Runtime<'_>, generation: ConnectionGeneration, pool: &Reactors) -> TcpStream {
+fn on_pool(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    pool: &Reactors,
+) -> TcpStream {
     let (client, socket) = test_connection();
     let io = net::spawn_with_ready_on(
         pool,
@@ -34,7 +38,11 @@ fn on_pool(runtime: &mut Runtime<'_>, generation: ConnectionGeneration, pool: &R
 
 /// A connected peer with Keep Alive 1 whose transport runs on `pool`,
 /// its CONNACK read and nothing heard on the wire.
-fn quiet_peer(runtime: &mut Runtime<'_>, pool: &Reactors, id: &[u8]) -> (ConnectionGeneration, TcpStream) {
+fn quiet_peer(
+    runtime: &mut Runtime<'_>,
+    pool: &Reactors,
+    id: &[u8],
+) -> (ConnectionGeneration, TcpStream) {
     let (generation, previous_client) = peer(runtime);
     drop(previous_client);
     let mut client = on_pool(runtime, generation, pool);
@@ -59,7 +67,10 @@ fn quiet_peer(runtime: &mut Runtime<'_>, pool: &Reactors, id: &[u8]) -> (Connect
 /// that reads and frames a packet, after the record and the clear of
 /// `reading`, before the batch is offered to the lane: the receiver says
 /// it got there; dropping the guard lets it go on.
-fn stop_in_gap(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> (std::sync::mpsc::Receiver<()>, Release) {
+fn stop_in_gap(
+    runtime: &Runtime<'_>,
+    generation: ConnectionGeneration,
+) -> (std::sync::mpsc::Receiver<()>, Release) {
     let (reached, in_gap) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     runtime.peers[&generation].io.after_read_turn(move || {
@@ -95,7 +106,11 @@ fn keep_alive_past(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> I
 
 /// What the coordinator decides in the gap, judged at `now`: whether it
 /// closed the peer, and the instant Keep Alive then runs from.
-fn judge_keep_alive(runtime: &mut Runtime<'_>, generation: ConnectionGeneration, now: Instant) -> (bool, Instant) {
+fn judge_keep_alive(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    now: Instant,
+) -> (bool, Instant) {
     runtime
         .peer_deadline_check(generation, now, false, false)
         .unwrap();
@@ -129,14 +144,19 @@ fn keep_alive_judged_after_the_record_of_a_plain_turn_runs_from_it() {
         let past = keep_alive_past(runtime, generation);
         let (in_gap, release) = stop_in_gap(runtime, generation);
         client.write_all(&[0xC0, 0]).unwrap();
-        in_gap.recv_timeout(PATIENCE).expect("the transport framed the PINGREQ");
+        in_gap
+            .recv_timeout(PATIENCE)
+            .expect("the transport framed the PINGREQ");
         let io = &runtime.peers[&generation].io;
         let heard = io.last_heard().expect("the PINGREQ is recorded heard");
         assert_eq!(io.queued_incoming(), 0, "the lane was offered the PINGREQ");
         let clock = Frozen::at(past.max(Instant::now()));
         let (closed, basis) = judge_keep_alive(runtime, generation, clock.now());
         drop(release);
-        assert!(!closed, "Keep Alive closed a peer whose PINGREQ was recorded heard");
+        assert!(
+            !closed,
+            "Keep Alive closed a peer whose PINGREQ was recorded heard"
+        );
         assert_eq!(basis, heard, "Keep Alive runs from the record");
         pingresps(runtime, &mut client, 1);
     });
@@ -152,7 +172,9 @@ fn keep_alive_judged_after_the_record_of_a_packet_the_full_lane_refuses_runs_fro
     with_runtime(128, |runtime, _| {
         let (generation, mut client) = quiet_peer(runtime, &pool, b"gap-full-lane");
         let past = keep_alive_past(runtime, generation);
-        client.write_all(&[0xC0, 0].repeat(net::INPUT_SLOTS)).unwrap();
+        client
+            .write_all(&[0xC0, 0].repeat(net::INPUT_SLOTS))
+            .unwrap();
         let deadline = Instant::now() + PATIENCE;
         while runtime.peers[&generation].io.queued_incoming() < net::INPUT_SLOTS {
             assert!(Instant::now() < deadline, "the lane did not fill");
@@ -161,7 +183,9 @@ fn keep_alive_judged_after_the_record_of_a_packet_the_full_lane_refuses_runs_fro
         let first = runtime.peers[&generation].io.heard_mark();
         let (in_gap, release) = stop_in_gap(runtime, generation);
         client.write_all(&[0xC0, 0]).unwrap();
-        in_gap.recv_timeout(PATIENCE).expect("the transport framed the PINGREQ");
+        in_gap
+            .recv_timeout(PATIENCE)
+            .expect("the transport framed the PINGREQ");
         let io = &runtime.peers[&generation].io;
         assert_ne!(io.heard_mark(), first, "the record moved the mark");
         let heard = io.last_heard().expect("recorded heard");
@@ -169,7 +193,10 @@ fn keep_alive_judged_after_the_record_of_a_packet_the_full_lane_refuses_runs_fro
         let clock = Frozen::at(past.max(Instant::now()));
         let (closed, basis) = judge_keep_alive(runtime, generation, clock.now());
         drop(release);
-        assert!(!closed, "Keep Alive closed a peer whose PINGREQ was recorded heard");
+        assert!(
+            !closed,
+            "Keep Alive closed a peer whose PINGREQ was recorded heard"
+        );
         assert_eq!(basis, heard, "Keep Alive runs from the record");
         pingresps(runtime, &mut client, net::INPUT_SLOTS + 1);
     });
@@ -219,7 +246,9 @@ fn keep_alive_judged_after_the_last_read_of_a_tls_turn_runs_from_its_record() {
         let (in_gap, release) = stop_in_gap(runtime, generation);
         let before = runtime.peers[&generation].io.socket_reads();
         client.sock.write_all(&wire).unwrap();
-        in_gap.recv_timeout(PATIENCE).expect("the transport ended a turn that read");
+        in_gap
+            .recv_timeout(PATIENCE)
+            .expect("the transport ended a turn that read");
         let io = &runtime.peers[&generation].io;
         let read = io.socket_reads() - before;
         let heard = io.last_heard().expect("the PINGREQ is recorded heard");
@@ -228,7 +257,10 @@ fn keep_alive_judged_after_the_last_read_of_a_tls_turn_runs_from_its_record() {
         let (closed, basis) = judge_keep_alive(runtime, generation, clock.now());
         drop(release);
         assert!(read >= 2, "{read} reads: the records took one each");
-        assert!(!closed, "Keep Alive closed a peer whose PINGREQ was recorded heard");
+        assert!(
+            !closed,
+            "Keep Alive closed a peer whose PINGREQ was recorded heard"
+        );
         assert_eq!(basis, heard, "Keep Alive runs from the record");
         let deadline = Instant::now() + PATIENCE;
         client.sock.set_nonblocking(true).unwrap();
@@ -258,7 +290,9 @@ fn the_connect_deadline_judged_after_the_record_of_the_connect_defers() {
         client
             .write_all(&connect_v311(b"gap-connect", true))
             .unwrap();
-        in_gap.recv_timeout(PATIENCE).expect("the transport framed the CONNECT");
+        in_gap
+            .recv_timeout(PATIENCE)
+            .expect("the transport framed the CONNECT");
         let io = &runtime.peers[&generation].io;
         assert!(io.last_heard().is_some(), "the CONNECT is recorded heard");
         assert_eq!(io.queued_incoming(), 0, "the lane was offered the CONNECT");
@@ -272,7 +306,10 @@ fn the_connect_deadline_judged_after_the_record_of_the_connect_defers() {
             .unwrap();
         let closed = closed(runtime, generation);
         drop(release);
-        assert!(!closed, "the CONNECT deadline closed a peer whose CONNECT was recorded heard");
+        assert!(
+            !closed,
+            "the CONNECT deadline closed a peer whose CONNECT was recorded heard"
+        );
         let deadline = Instant::now() + PATIENCE;
         client.set_nonblocking(true).unwrap();
         while client.peek(&mut [0u8; 1]).is_err() && Instant::now() < deadline {

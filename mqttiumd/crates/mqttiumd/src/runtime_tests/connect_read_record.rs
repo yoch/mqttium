@@ -191,7 +191,10 @@ fn an_interrupted_peek_does_not_close_a_peer_whose_connect_waits_in_its_socket()
         // The CONNECT is in the socket, unread: a real peek sees it.
         let deadline = Instant::now() + PATIENCE;
         while !io.may_have_heard_since(io.heard_mark()) {
-            assert!(Instant::now() < deadline, "the CONNECT never reached the socket");
+            assert!(
+                Instant::now() < deadline,
+                "the CONNECT never reached the socket"
+            );
             thread::sleep(Duration::from_millis(1));
         }
         assert!(io.last_heard().is_none(), "the transport read the CONNECT");
