@@ -178,7 +178,7 @@ const UNTICKED_WAIT: &str = " wait 98ms";
 
 /// The deadlines that bound the coordinator's start-up waits without the
 /// tick, tied at start-up + 100 ms: the initial Will discovery and the
-/// message-expiry sweep (`Runtime::scalar_sources`).
+/// message-expiry sweep (`Runtime::wait_sources`).
 pub(super) const START_UP_SOURCES: [&str; 2] = ["will-discovery", "message-expiry"];
 
 /// A transcript kept with the 20 ms tick, as this run must execute it.

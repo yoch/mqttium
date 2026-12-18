@@ -4,6 +4,7 @@
 //! by a quiet enqueue, and a blocked receiver when its lane loses its
 //! sender.
 use super::*;
+use crate::runtime::wait_bound::DeadlineSource;
 
 /// The writer opens the store, the coordinator recovers from it and
 /// registers its own receipts: its first registration pass asks, the
@@ -72,17 +73,15 @@ fn start_up_is_scheduled_one_step_at_a_time() {
     let runtime = world.runtime.as_ref().unwrap();
     let now = crate::mono::now();
     let until = now + Duration::from_millis(98);
-    assert_eq!(runtime.scalar_sources(now, until), START_UP_SOURCES);
+    assert_eq!(runtime.wait_sources(now, until), START_UP_SOURCES);
     assert_eq!(runtime.scalar_due(now), Some(until));
-    for (source, due) in [
-        ("timer", runtime.timers_due(now)),
-        ("connection", runtime.peer_deadlines.earliest()),
-        ("session", runtime.session_wait_until(now)),
-        ("counters", runtime.counters_due),
-    ] {
+    for source in DeadlineSource::ALL {
+        let due = runtime.deadline_of(source, now);
         assert!(
-            due.is_none_or(|due| due > until),
-            "{source} due in {:?}, not after the start-up waits' bound",
+            source == DeadlineSource::Tick
+                || START_UP_SOURCES.contains(&source.name())
+                || due.is_none_or(|due| due > until),
+            "{source:?} due in {:?}, not after the start-up waits' bound",
             due.map(|due| due.saturating_duration_since(now))
         );
     }

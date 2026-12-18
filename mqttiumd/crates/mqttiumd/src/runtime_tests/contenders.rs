@@ -159,7 +159,7 @@ fn a_successor_behind_an_open_that_commits_opens_from_the_wait() {
                     .is_some_and(|pending| !pending.awaiting);
             if behind_a {
                 let due =
-                    runtime.scalar_due_of(super::super::scalar_deadlines::Scalar::WillBarrier, now);
+                    runtime.deadline_of(super::super::wait_bound::DeadlineSource::WillBarrier, now);
                 assert!(
                     due.is_some_and(|due| due <= now),
                     "behind A, the live incumbent it takes over, B's pump is not due: \
@@ -245,7 +245,7 @@ fn the_will_barriers_cost_one_lookup_per_pending_connect() {
         let before = runtime.session_requests.visits.get();
         assert!(
             runtime
-                .scalar_due_of(super::super::scalar_deadlines::Scalar::WillBarrier, now)
+                .deadline_of(super::super::wait_bound::DeadlineSource::WillBarrier, now)
                 .is_some()
         );
         let due = runtime.session_requests.visits.get() - before;

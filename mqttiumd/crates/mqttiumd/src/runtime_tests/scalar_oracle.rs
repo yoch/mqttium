@@ -4,7 +4,8 @@
 //! owed, which makes an idle broker wait zero.
 use super::scalar_waits::*;
 use super::*;
-use crate::runtime::scalar_deadlines::{PLANTED, Planted, Scalar};
+use crate::runtime::scalar_deadlines::{PLANTED, Planted};
+use crate::runtime::wait_bound::DeadlineSource;
 
 /// The message `after_pass` at `now` panics with while `planted` is
 /// planted; the same pass passes the oracle once it is removed.
@@ -27,7 +28,7 @@ fn caught(runtime: &Runtime<'_>, now: Instant, planted: Planted) -> String {
 }
 
 #[track_caller]
-fn missing(runtime: &Runtime<'_>, now: Instant, kind: Scalar) {
+fn missing(runtime: &Runtime<'_>, now: Instant, kind: DeadlineSource) {
     let message = caught(runtime, now, Planted::Missing(kind));
     assert!(
         message.contains(&format!("owes {kind:?}")),
@@ -36,7 +37,7 @@ fn missing(runtime: &Runtime<'_>, now: Instant, kind: Scalar) {
 }
 
 #[track_caller]
-fn unguarded(runtime: &Runtime<'_>, now: Instant, kind: Scalar) {
+fn unguarded(runtime: &Runtime<'_>, now: Instant, kind: DeadlineSource) {
     let message = caught(runtime, now, Planted::Unguarded(kind));
     assert!(
         message.contains("would wait zero"),
@@ -54,11 +55,11 @@ fn the_oracle_catches_each_defect_of_receipt_maintenance() {
         let clock = crate::mono::Frozen::at(Instant::now());
         rest(runtime, &clock);
         let now = clock.now();
-        unguarded(runtime, now, Scalar::Maintenance);
+        unguarded(runtime, now, DeadlineSource::Maintenance);
         THROTTLES_MAINTENANCE_IN_TESTS.with(|t| t.set(true));
         runtime.maintenance_needed = true;
         runtime.last_maintenance_flush = now - Duration::from_millis(5);
-        missing(runtime, now, Scalar::Maintenance);
+        missing(runtime, now, DeadlineSource::Maintenance);
         let until = wait_after(runtime, now);
         assert_eq!(
             until,
@@ -100,11 +101,11 @@ fn the_oracle_catches_each_defect_of_the_will_discovery() {
         assert_eq!(read_frame(&mut client).0, 0x20);
         rest(runtime, &clock);
         let now = clock.now();
-        unguarded(runtime, now, Scalar::WillDiscovery);
+        unguarded(runtime, now, DeadlineSource::WillDiscovery);
         runtime.last_will_scan = now - Duration::from_millis(40);
         runtime.close(generation, "test_close").unwrap();
         owe_will_discovery(runtime, &clock);
-        missing(runtime, now, Scalar::WillDiscovery);
+        missing(runtime, now, DeadlineSource::WillDiscovery);
         rest(runtime, &clock);
     });
 }
@@ -129,11 +130,11 @@ fn the_oracle_catches_each_defect_of_the_will_barriers() {
         runtime
             .will_connects
             .insert(generation, pending(false, now + Duration::from_millis(100)));
-        missing(runtime, now, Scalar::WillBarrier);
+        missing(runtime, now, DeadlineSource::WillBarrier);
         runtime
             .will_connects
             .insert(generation, pending(true, now - Duration::from_secs(1)));
-        unguarded(runtime, now, Scalar::WillBarrier);
+        unguarded(runtime, now, DeadlineSource::WillBarrier);
         runtime.will_connects.clear();
     });
 }
@@ -148,10 +149,10 @@ fn the_oracle_catches_each_defect_of_the_direct_snapshot() {
         let clock = crate::mono::Frozen::at(Instant::now());
         rest(runtime, &clock);
         clock.advance(Duration::from_secs(2));
-        unguarded(runtime, clock.now(), Scalar::DirectSnapshot);
+        unguarded(runtime, clock.now(), DeadlineSource::DirectSnapshot);
         runtime.turn_at(clock.now()).unwrap();
         let _client = super::scalar_snapshot::open_persistent(runtime, b"oracle-snapshot");
-        missing(runtime, clock.now(), Scalar::DirectSnapshot);
+        missing(runtime, clock.now(), DeadlineSource::DirectSnapshot);
     });
 }
 
@@ -165,9 +166,9 @@ fn the_oracle_catches_each_defect_of_the_message_expiry_sweep() {
         let clock = crate::mono::Frozen::at(Instant::now());
         rest(runtime, &clock);
         clock.advance(Duration::from_millis(200));
-        unguarded(runtime, clock.now(), Scalar::MessageExpiry);
+        unguarded(runtime, clock.now(), DeadlineSource::MessageExpiry);
         drop(skips);
-        missing(runtime, clock.now(), Scalar::MessageExpiry);
+        missing(runtime, clock.now(), DeadlineSource::MessageExpiry);
     });
 }
 
@@ -201,7 +202,7 @@ fn the_oracle_catches_an_omission_hidden_behind_an_earlier_obligation() {
             Some(Some(now + IDLE_TICK)),
             "the wait does not end at the maintenance"
         );
-        missing(runtime, now, Scalar::WillBarrier);
+        missing(runtime, now, DeadlineSource::WillBarrier);
         runtime.will_connects.clear();
         runtime.maintenance_needed = false;
         THROTTLES_MAINTENANCE_IN_TESTS.with(|t| t.set(false));

@@ -59,7 +59,7 @@ fn successor_held(
         let now = Instant::now();
         barrier_due += usize::from(
             runtime
-                .scalar_due_of(super::super::scalar_deadlines::Scalar::WillBarrier, now)
+                .deadline_of(super::super::wait_bound::DeadlineSource::WillBarrier, now)
                 .is_some_and(|at| at <= now),
         );
         frames.extend(super::page_admission::received(client));

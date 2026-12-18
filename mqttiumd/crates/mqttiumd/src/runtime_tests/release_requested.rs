@@ -423,7 +423,7 @@ fn a_takeover_waiting_for_a_release_sleeps_until_its_answer() {
             samples += 1;
             due += usize::from(
                 runtime
-                    .scalar_due_of(super::super::scalar_deadlines::Scalar::WillBarrier, now)
+                    .deadline_of(super::super::wait_bound::DeadlineSource::WillBarrier, now)
                     .is_some_and(|at| at <= now),
             );
             thread::sleep(Duration::from_millis(2));

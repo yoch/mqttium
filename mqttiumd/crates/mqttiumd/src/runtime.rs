@@ -646,7 +646,7 @@ pub(crate) struct QueueDroppedJournal {
     pending: FlatMap<SessionId, (Option<Instant>, u64)>,
     /// When the earliest pending count is due (`Self::due_recomputed`),
     /// written with `pending`: a bound of the coordinator's wait.
-    due: Option<Instant>,
+    due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::QueueDropped as u8 }>,
 }
 
 impl QueueDroppedJournal {
@@ -1768,7 +1768,8 @@ struct Runtime<'a> {
     message_expiry_retry_attempts: u8,
     /// The page the store deferred (`ControlResponse::MessageExpiryDeferred`)
     /// is sent again from this instant, not counted as an attempt.
-    message_expiry_deferred: Option<Instant>,
+    message_expiry_deferred:
+        wait_bound::OwedInstant<{ wait_bound::DeadlineSource::MessageExpiry as u8 }>,
     message_expiry_observation: Option<MessageTime>,
     message_expiry_after: Option<PublicationId>,
     message_expiry_scan: Instant,
@@ -1789,7 +1790,7 @@ struct Runtime<'a> {
     /// When the counters summary is owed: `COUNTERS_INTERVAL` after the
     /// first pass that found a count unwritten (`counters_at`); none while
     /// every count is written.
-    counters_due: Option<Instant>,
+    counters_due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::CountersSummary as u8 }>,
     /// The fast counts this coordinator makes on its own thread, added into
     /// the journal's shared counters when the summary takes them.
     local_tallies: crate::events::LocalTallies,
@@ -1823,7 +1824,8 @@ struct Runtime<'a> {
     /// The clock checkpoint the store deferred
     /// (`ControlResponse::ClockCheckpointDeferred`) is submitted again from
     /// this instant.
-    clock_checkpoint_deferred: Option<Instant>,
+    clock_checkpoint_deferred:
+        wait_bound::OwedInstant<{ wait_bound::DeadlineSource::SessionExpiry as u8 }>,
     checkpoint_degraded: bool,
     expiry_timers: BTreeMap<SessionId, ExpiryTimer>,
     /// The deadlines of `expiry_timers`, earliest first, and the
@@ -1937,7 +1939,7 @@ struct Runtime<'a> {
     /// When the session clock reaches the earliest expiry of an unclaimed
     /// row of a parked page (`parked_page_deadline`), at which the page
     /// may fit with no release.
-    parked_page_due: Option<Instant>,
+    parked_page_due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::ParkedPage as u8 }>,
     /// The message clock the owner last applied: the instant at which it
     /// judges whether an unclaimed row has expired.
     owner_message_time: Option<MessageTime>,
@@ -2219,7 +2221,7 @@ impl Runtime<'_> {
         }
         if let Some((now, after)) = self.message_expiry_request {
             if self.message_expiry_retry {
-                let deferred = self.message_expiry_deferred;
+                let deferred = self.message_expiry_deferred.get();
                 if deferred.is_some_and(|at| now_instant < at) {
                     return Ok(());
                 }
@@ -2248,7 +2250,7 @@ impl Runtime<'_> {
                         self.scalars_moved();
                         if deferred.is_some() {
                             // A deferral is no failed attempt.
-                            self.message_expiry_deferred = None;
+                            self.message_expiry_deferred.set(None);
                             return Ok(());
                         }
                         self.message_expiry_retry_attempts = self
@@ -2462,6 +2464,7 @@ impl Runtime<'_> {
             if self.clock_checkpoint.is_none()
                 && self
                     .clock_checkpoint_deferred
+                    .get()
                     .is_none_or(|at| self.clock_now() >= at)
             {
                 let reading = self.clock.read().map_err(|e| Failure::plain(e.code()))?;
@@ -2537,10 +2540,10 @@ impl Runtime<'_> {
     /// announcement signalled this coordinator, `events::Tallies`); written
     /// when due; owed again only if a count was made since its drain.
     fn counters_at(&mut self, now: Instant) -> Result<(), Failure> {
-        if self.counters_due.is_none() && self.events.tallies_dirty() {
-            self.counters_due = Some(now + COUNTERS_INTERVAL);
+        if self.counters_due.get().is_none() && self.events.tallies_dirty() {
+            self.counters_due.defer(now, now + COUNTERS_INTERVAL);
         }
-        if self.counters_due.is_some_and(|due| now >= due) {
+        if self.counters_due.get().is_some_and(|due| now >= due) {
             self.local_tallies.add_into_shared();
             self.events.flush_tallies().map_err(event_failure)?;
             // A count made between the drain's clear and its take of that
@@ -2548,10 +2551,11 @@ impl Runtime<'_> {
             // `dirty`: one more summary is owed, finds nothing and writes no
             // record; nothing is owed after it. Accepted: one redundant
             // deadline per such race, never a count left unwritten.
-            self.counters_due = self
-                .events
-                .tallies_dirty()
-                .then_some(now + COUNTERS_INTERVAL);
+            if self.events.tallies_dirty() {
+                self.counters_due.defer(now, now + COUNTERS_INTERVAL);
+            } else {
+                self.counters_due.set(None);
+            }
         }
         Ok(())
     }
@@ -3756,7 +3760,7 @@ impl Runtime<'_> {
         journal.pending.retain(|_, (last, count)| {
             *count > 0 || last.is_some_and(|at| now.duration_since(at) < QUEUE_DROPPED_INTERVAL)
         });
-        journal.due = journal.due_recomputed();
+        journal.due.set(journal.due_recomputed());
         for (session, count) in due {
             let client = self.client_of_session(session);
             self.events
@@ -4342,25 +4346,6 @@ impl Runtime<'_> {
         None
     }
 
-    /// Which source of `wait_bound` sets `until` (tests: the wake census).
-    #[cfg(test)]
-    pub(super) fn wait_source(&self, now: Instant, until: Instant) -> &'static str {
-        [
-            ("timer", self.timers_due(now)),
-            ("session", self.session_wait_until(now)),
-            ("counters", self.counters_due),
-            ("queue-dropped", self.queue_dropped.due),
-            ("scalar", self.scalar_due_recomputed(now)),
-            ("tick", self.tick_bound(now)),
-        ]
-        .into_iter()
-        .find(|(_, at)| *at == Some(until))
-        .map_or("other", |(name, _)| match name {
-            "scalar" => self.scalar_source(now, until),
-            name => name,
-        })
-    }
-
     /// The earliest instant of a core deadline a pass can queue: a token
     /// already due at `now` whose lane has no room for it stays among the
     /// timers and waits for that room, not for its past instant. The room
@@ -4450,6 +4435,7 @@ impl Runtime<'_> {
             .flatten()
             .map(|at| {
                 self.clock_checkpoint_deferred
+                    .get()
                     .map_or(at, |deferred| at.max(deferred))
             });
         let degrade = (!self.checkpoint_degraded)
@@ -4587,6 +4573,7 @@ impl Runtime<'_> {
                 let at = self.last_clock_checkpoint + Duration::from_secs(30);
                 let at = self
                     .clock_checkpoint_deferred
+                    .get()
                     .map_or(at, |deferred| at.max(deferred));
                 if age >= Duration::from_secs(30) && now >= at {
                     due = true;
@@ -9403,7 +9390,7 @@ impl Runtime<'_> {
     /// Every parked page back to the ordinary lane.
     fn unpark_pages(&mut self) {
         self.inputs.extend(self.parked_pages.drain(..));
-        self.parked_page_due = None;
+        self.parked_page_due.set(None);
         self.session_deadlines.set_page_expiry(None);
     }
 
@@ -9444,7 +9431,7 @@ impl Runtime<'_> {
                     tick,
                 }
             }));
-        self.parked_page_due = deadline.map(|deadline| {
+        self.parked_page_due.set(deadline.map(|deadline| {
             let at = self.clock_now();
             let projected = match self.clock.read() {
                 Ok(reading)
@@ -9458,7 +9445,7 @@ impl Runtime<'_> {
                 _ => at,
             };
             floor.map_or(projected, |floor| projected.max(floor))
-        });
+        }));
     }
 
     /// At each drain while pages are parked, on one reading of the session
@@ -9485,7 +9472,7 @@ impl Runtime<'_> {
         if reached {
             self.message_clock_needed = true;
             self.unpark_pages();
-        } else if self.parked_page_due.is_some_and(|due| due <= now) {
+        } else if self.parked_page_due.get().is_some_and(|due| due <= now) {
             self.arm_parked_page_expiry(now.checked_add(IDLE_TICK));
         }
     }
@@ -10162,7 +10149,9 @@ impl Runtime<'_> {
                 // Nothing was written: the same page is sent again after a
                 // pause, as often as the store defers it.
                 self.message_expiry_retry = true;
-                self.message_expiry_deferred = Some(self.clock_now() + MAINTENANCE_DEFERRED);
+                let judged = self.clock_now();
+                self.message_expiry_deferred
+                    .defer(judged, judged + MAINTENANCE_DEFERRED);
                 self.scalars_moved();
             }
             ControlResponse::ClockCheckpointDeferred { expected, reading } => {
@@ -10173,7 +10162,9 @@ impl Runtime<'_> {
                 }
                 // Nothing was written: submitted again after a pause.
                 self.clock_checkpoint = None;
-                self.clock_checkpoint_deferred = Some(self.clock_now() + MAINTENANCE_DEFERRED);
+                let judged = self.clock_now();
+                self.clock_checkpoint_deferred
+                    .defer(judged, judged + MAINTENANCE_DEFERRED);
                 self.scalars_moved();
             }
             ControlResponse::MessageExpiry { now, after, result } => {
@@ -10227,7 +10218,7 @@ impl Runtime<'_> {
                 }
                 self.clock_anchor = result?;
                 self.clock_checkpoint = None;
-                self.clock_checkpoint_deferred = None;
+                self.clock_checkpoint_deferred.set(None);
                 if self.clock_anchor.reading.domain == reading.domain
                     && self.clock_anchor.reading.tick >= reading.tick
                 {
@@ -13667,6 +13658,8 @@ impl Runtime<'_> {
         // in the input lane or about to be. Once taken, the deadline is
         // the broker's budget from the take, deferred by nothing.
         let started = self.started;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let judged = expired;
         let expired = expired.filter(|&code| match code {
             "keep_alive" => !self.peers.get_mut(&generation).is_some_and(|p| {
                 p.io.may_have_heard_since(heard_mark)
@@ -13681,6 +13674,19 @@ impl Runtime<'_> {
             }),
             _ => true,
         });
+        // A deadline deferred for the transport to read is armed past
+        // `now` (tests: `Runtime::check_deferrals`).
+        #[cfg(any(test, feature = "test-hooks"))]
+        if expired.is_none()
+            && let Some(code) = judged
+        {
+            let kind = if code == "keep_alive" {
+                PeerDeadline::KeepAlive
+            } else {
+                PeerDeadline::Connect
+            };
+            wait_bound::deferred(wait_bound::Deferral::Peer(generation, kind, now));
+        }
         // A CONNECT held for a policy reload is answered busy at its
         // deadline, not closed silently.
         if expired == Some("connect_deadline") && self.reload_holds(generation) {

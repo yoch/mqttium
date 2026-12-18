@@ -420,11 +420,12 @@ fn a_page_refused_for_the_payload_cache_is_taken_up_at_its_rows_expiry() {
 /// the instant left out of the wait.
 #[test]
 fn the_oracle_catches_a_parked_pages_expiry_missing_from_the_wait() {
-    use crate::runtime::scalar_deadlines::{PLANTED, Planted, Scalar};
+    use crate::runtime::scalar_deadlines::{PLANTED, Planted};
+    use crate::runtime::wait_bound::DeadlineSource;
     with_a_page_parked_with_an_expiring_row(|runtime, _, _, _| {
         let now = Instant::now();
-        let due = runtime.parked_page_due;
-        PLANTED.with(|p| p.set(Planted::Missing(Scalar::ParkedPage)));
+        let due = runtime.parked_page_due.get();
+        PLANTED.with(|p| p.set(Planted::Missing(DeadlineSource::ParkedPage)));
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.after_pass(true, true, now);
         }))
@@ -712,7 +713,7 @@ fn a_session_clock_stopped_before_a_parked_rows_expiry_makes_no_short_waits() {
                 "at {:?}: idle {idle}, wait until {:?}, projection {:?}, parked {}, obligations {:?}",
                 since(now),
                 end.map(|until| until.map(since)),
-                runtime.parked_page_due.map(since),
+                runtime.parked_page_due.get().map(since),
                 runtime.parked_pages.len(),
                 runtime
                     .tick_obligations(now)
@@ -720,7 +721,7 @@ fn a_session_clock_stopped_before_a_parked_rows_expiry_makes_no_short_waits() {
                     .map(|(name, at)| (name, since(at)))
                     .collect::<Vec<_>>()
             ));
-            if let Some(due) = runtime.parked_page_due
+            if let Some(due) = runtime.parked_page_due.get()
                 && projected.last() != Some(&due)
             {
                 projected.push(due);
