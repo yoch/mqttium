@@ -47,6 +47,13 @@ the models were not extended to them:
   (`ConnCore::plan_read`, report 0046). That register, re-check and
   notify protocol is not modelled.
 
+Every model takes a producer's publication and the flag it then reads or
+sets (a `Wake`'s `pending`, a link's `dirty`) as sequentially consistent,
+which no TLA+ step can question: the Loom suites of `src/wake.rs` and of
+the reactor's link (`src/net/reactor.rs`) carry that assumption, with a
+signal or a run already pending and two producers, for every kind of
+publication the broker makes before it signals.
+
 ## Running
 
 From `mqttiumd/`:
