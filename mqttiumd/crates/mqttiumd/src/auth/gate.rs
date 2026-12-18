@@ -182,11 +182,15 @@ pub fn after_check(credentials: &Credentials, verified: bool) -> Decision {
     }
 }
 
+/// A test's step run after each verdict `AuthState::settle` pops, with
+/// the count popped so far.
+#[cfg(test)]
+pub type VerdictPopSeam = Box<dyn FnMut(usize)>;
+
 #[cfg(test)]
 thread_local! {
-    /// Called by `AuthState::settle` after each verdict it pops, with the
-    /// count popped so far.
-    pub static AFTER_VERDICT_POP: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> =
+    /// The step `AuthState::settle` runs after each verdict it pops.
+    pub static AFTER_VERDICT_POP: std::cell::RefCell<Option<VerdictPopSeam>> =
         const { std::cell::RefCell::new(None) };
 }
 
