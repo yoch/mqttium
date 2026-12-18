@@ -378,8 +378,8 @@ impl Tallies {
         if self.dirty.swap(true, crate::sync::Ordering::AcqRel) {
             return;
         }
-        // Between the raise and the signal's own read of its flag.
-        crate::sync::fence(crate::sync::Ordering::SeqCst);
+        // The signal's own fence (`Wake::wake`) orders the raise before its
+        // read of its flag.
         #[cfg(all(loom, test))]
         if self.planted() == PLANTED_NO_SIGNAL {
             return;
