@@ -180,6 +180,13 @@ impl<V: Verifier> Pool<V> {
         Ok(())
     }
 
+    /// The queue holds nothing from now on: every job submitted is refused
+    /// as `Full`.
+    #[cfg(test)]
+    pub fn refuse_jobs(&self) {
+        self.shared.lock().depth = 0;
+    }
+
     /// Sets the queue depth (a reload recomputes it). Jobs already queued
     /// stay.
     pub fn set_depth(&self, depth: usize) {

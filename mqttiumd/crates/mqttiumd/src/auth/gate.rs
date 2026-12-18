@@ -498,6 +498,15 @@ impl AuthState {
         Some(Box::new(waiting.connect))
     }
 
+    /// Every check queued from now on is refused as by a full queue; the
+    /// workers and the verdicts already on the lane stay.
+    #[cfg(test)]
+    pub fn refuse_checks(&self) {
+        if let Some((pool, _)) = &self.pool {
+            pool.refuse_jobs();
+        }
+    }
+
     /// Checks computed and jobs dropped unhashed since the start.
     #[must_use]
     pub fn pool_counts(&self) -> (u64, u64) {
