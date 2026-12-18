@@ -12073,3 +12073,6 @@ mod keep_alive_tls_turn;
 
 #[path = "runtime_tests/read_deferral_wait.rs"]
 mod read_deferral_wait;
+
+#[path = "runtime_tests/read_record_gap.rs"]
+mod read_record_gap;
