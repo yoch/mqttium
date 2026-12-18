@@ -3114,7 +3114,7 @@ mod collision_tests {
 #[cfg(all(loom, test))]
 mod loom_tests {
     use super::{LaneCount, LaneEnd, lane_is_quiet, publish_counted, send_counted, uncount};
-    use crate::auth::pool::loom_tests::model_preempting;
+    use crate::auth::pool::loom_tests::{model_preempting, unfenced};
     use crate::sync::{AtomicUsize, Ordering};
     use crate::wake::loom_tests::lost_signal;
     use crate::wake::{LaneReceiver, LaneSender, Wake, bounded};
@@ -3128,9 +3128,11 @@ mod loom_tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Variant {
         Code,
-        /// Relaxed on the count, no fence.
+        /// Relaxed on the count and a plain wake (run with `Wake`'s fences
+        /// left out, `unfenced`).
         RelaxedNoFence,
-        /// Release on the count, Acquire on its reading, no fence.
+        /// Release on the count, Acquire on its reading, and a plain wake
+        /// (run with `Wake`'s fences left out, `unfenced`).
         ReleaseAcquireNoFence,
         /// The item counted after it is sent.
         CountedAfterSend,
@@ -3345,7 +3347,10 @@ mod loom_tests {
     fn loom_acceptor_lanes_of_two_acceptors_relaxed_without_fence_lose_an_item() {
         lost_signal(
             "runtime::start::loom_tests::loom_acceptor_lanes_of_two_acceptors_relaxed_without_fence_lose_an_item",
-            || two_acceptors(Variant::RelaxedNoFence),
+            || {
+                unfenced();
+                two_acceptors(Variant::RelaxedNoFence)
+            },
         );
     }
 
@@ -3369,7 +3374,10 @@ mod loom_tests {
     fn loom_acceptor_lane_relaxed_without_fence_loses_an_item() {
         lost_signal(
             "runtime::start::loom_tests::loom_acceptor_lane_relaxed_without_fence_loses_an_item",
-            || items(Variant::RelaxedNoFence, 1, true),
+            || {
+                unfenced();
+                items(Variant::RelaxedNoFence, 1, true)
+            },
         );
     }
 
@@ -3378,7 +3386,10 @@ mod loom_tests {
     fn loom_acceptor_lane_release_acquire_without_fence_loses_an_item() {
         lost_signal(
             "runtime::start::loom_tests::loom_acceptor_lane_release_acquire_without_fence_loses_an_item",
-            || items(Variant::ReleaseAcquireNoFence, 1, true),
+            || {
+                unfenced();
+                items(Variant::ReleaseAcquireNoFence, 1, true)
+            },
         );
     }
 
@@ -3387,7 +3398,10 @@ mod loom_tests {
     fn loom_acceptor_lane_relaxed_without_fence_misses_the_end() {
         lost_signal(
             "runtime::start::loom_tests::loom_acceptor_lane_relaxed_without_fence_misses_the_end",
-            || end(Variant::RelaxedNoFence, 0, true),
+            || {
+                unfenced();
+                end(Variant::RelaxedNoFence, 0, true)
+            },
         );
     }
 
