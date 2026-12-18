@@ -1,114 +1,16 @@
 {
   "module": "MDeadlineWait.tla",
   "status": "specification",
-  "summary": "A thread that sleeps until an event or until D (the coordinator's served loop: turn_at, after_pass, Wake::wait_until): obligations with due times on a logical clock are armed, moved earlier and cancelled by the thread's own steps (Runtime::timers, a cancelled token left to fire and be ignored) or published by another thread, which then signals; a pass fires at most Budget due tokens; inputs wait for a resource another thread releases. Safety: asleep, D is at most the earliest live due time computed from the obligations (DeadlineBound), and work that could run now is never slept over past the current time (NoSleepOverRunnable). The current decision (wait after a pass without progress, or settled; D = min(timers, tick)) with an infinite cap keeps its counterexample, a no-progress pass leaving inputs behind a full resource whose release signals nobody, for safety and progress; with the tick it satisfies progress (the tick hides it); with no such resource it satisfies both safety invariants. The repaired decision (run again while work is runnable, else D = min(timers) with no cap, the resource's release signalling the Wake) passes safety and progress; two mutants (a remote obligation published without a signal, a signal flag set without notifying the sleeper) violate DeadlineBound and progress. A pass may also defer a due local obligation, judged again DeferStep later (Peer::read_grace): the dual of DeadlineBound, NoSpinAfterPass (after a pass that fired every due token, the thread sleeps until a time later than the pass), holds in the repaired configurations with a deferral, and a deferral that keeps its past instant (as shipped before the recheck step) violates it; an owed source left out of D violates DeadlineBound.",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The coordinator's wait (turn_at, pass_runnable, end_pass, Wake::wait_until): what D must cover, by the code's sources. Core timers (Runtime::timers): armed, moved earlier or cancelled by the owner, the token of a cancelled one left to fire and be ignored; due_deadlines_at fires every due token while there is room for a deadline input, in any order, and leaves the others at their past instant. Connection deadlines (PeerDeadlines): the entry a lower bound that activity slides past; a pass pops every due entry, revalidates it (dropped, pushed back later, or fired) and the visit completes it or defers it (Peer::read_grace). Two scalar instants owed independently: PolicyReload (reload_due, a deferred page sent again through the writer's lane, page_blocked when the lane is full) and QueueDropped (QueueDroppedJournal::due). Inputs served while the lane, of counted slots, has one; its release signals the coordinator. Safety: DeadlineBound (asleep, D at most every owed instant), NoSleepOverRunnable, NoSpinAfterPass (asleep, D later than the pass unless D is the token of a core deadline that pass left for want of room) and, per obligation, EveryDeferredStrictlyLater; Progress under weak fairness of the thread, time, the wait's timer and the lane's release. Guards: each scalar left out of D (OmitReloadRetry, OmitDroppedSummary) violates DeadlineBound; a release without its signal violates NoSleepOverRunnable and Progress. Released: a deferral kept at its past instant (before 126c45b12) violates NoSpinAfterPass and EveryDeferredStrictlyLater. Comparisons, not the product: a remote obligation protocol (published without a signal, flag without notify) and the decision before after_pass (an infinite cap strands an input; a tick hides it).",
   "issues": [
     648
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/scalar_oracle.rs"
-  ],
-  "configs": [
-    {
-      "config": "MDeadlineWait-repaired-safety.cfg",
-      "expect": "pass",
-      "invariants": [
-        "TypeOK",
-        "DeadlineBound",
-        "NoSleepOverRunnable",
-        "NoSpinAfterPass"
-      ]
-    },
-    {
-      "config": "MDeadlineWait-repaired-safety-two-locals.cfg",
-      "expect": "pass",
-      "invariants": [
-        "TypeOK",
-        "DeadlineBound",
-        "NoSleepOverRunnable",
-        "NoSpinAfterPass"
-      ]
-    },
-    {
-      "config": "MDeadlineWait-repaired-liveness.cfg",
-      "expect": "pass",
-      "property": "Progress"
-    },
-    {
-      "config": "MDeadlineWait-repaired-liveness-deferral.cfg",
-      "expect": "pass",
-      "property": "Progress"
-    },
-    {
-      "config": "MDeadlineWait-current-infinite-cap.cfg",
-      "expect": "violation",
-      "invariant": "NoSleepOverRunnable"
-    },
-    {
-      "config": "MDeadlineWait-current-infinite-cap-liveness.cfg",
-      "expect": "liveness",
-      "property": "Progress"
-    },
-    {
-      "config": "MDeadlineWait-current-ticked-liveness.cfg",
-      "expect": "pass",
-      "property": "Progress"
-    },
-    {
-      "config": "MDeadlineWait-current-deadlines.cfg",
-      "expect": "pass",
-      "invariants": [
-        "TypeOK",
-        "DeadlineBound",
-        "NoSleepOverRunnable"
-      ]
-    },
-    {
-      "config": "MDeadlineWait-reach-earlier-while-asleep.cfg",
-      "expect": "violation",
-      "invariant": "NoEarlierWhileAsleepWitness"
-    },
-    {
-      "config": "MDeadlineWait-reach-indefinite-idle.cfg",
-      "expect": "violation",
-      "invariant": "NoIndefiniteIdleWitness"
-    },
-    {
-      "config": "MDeadlineWait-reach-blocked-sleep.cfg",
-      "expect": "violation",
-      "invariant": "NoBlockedSleepWitness"
-    },
-    {
-      "config": "MDeadlineWait-mut-earlier-no-wake.cfg",
-      "expect": "violation",
-      "invariant": "DeadlineBound"
-    },
-    {
-      "config": "MDeadlineWait-mut-earlier-no-wake-liveness.cfg",
-      "expect": "liveness",
-      "property": "Progress"
-    },
-    {
-      "config": "MDeadlineWait-mut-flag-no-notify.cfg",
-      "expect": "violation",
-      "invariant": "DeadlineBound"
-    },
-    {
-      "config": "MDeadlineWait-mut-flag-no-notify-liveness.cfg",
-      "expect": "liveness",
-      "property": "Progress"
-    },
-    {
-      "config": "MDeadlineWait-mut-defer-in-past.cfg",
-      "expect": "violation",
-      "invariant": "NoSpinAfterPass"
-    },
-    {
-      "config": "MDeadlineWait-mut-source-missing.cfg",
-      "expect": "violation",
-      "invariant": "DeadlineBound"
-    }
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/external_release.rs",
+    "mqttiumd/crates/mqttiumd/src/wake.rs"
   ],
   "replays": [
     {
@@ -120,8 +22,361 @@
       "test": "a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate"
     },
     {
-      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/scalar_oracle.rs",
-      "test": "the_oracle_catches_each_defect_of_receipt_maintenance"
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/external_release.rs",
+      "test": "the_writer_reading_its_channel_releases_a_full_channel"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/wake.rs",
+      "test": "loom_request_space_wakes_the_refused_owner"
+    }
+  ],
+  "witnesses": {
+    "Progress": [
+      "MDeadlineWait-reach-live-core.cfg",
+      "MDeadlineWait-reach-live-peer.cfg",
+      "MDeadlineWait-reach-reload-owed.cfg",
+      "MDeadlineWait-reach-dropped-owed.cfg",
+      "MDeadlineWait-reach-work-owed.cfg"
+    ]
+  },
+  "mutant_actions": {
+    "RemoteArm": "enabled only by Remotes # {}, the comparison configurations of a remote obligation protocol the product does not have; no repaired configuration can fire it",
+    "RemoteCancel": "enabled only by Remotes # {}, as RemoteArm"
+  },
+  "configs": [
+    {
+      "config": "MDeadlineWait-repaired-safety-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DeadlineBound",
+        "NoSleepOverRunnable",
+        "NoSpinAfterPass",
+        "EveryDeferredStrictlyLater"
+      ],
+      "disabled_actions": {
+        "TimerArm": "no core timer in this configuration: the lane and the scalars are checked here, the deadlines in repaired-safety-deadlines",
+        "TimerCancel": "as TimerArm",
+        "PeerArm": "no connection deadline in this configuration: checked in repaired-safety-deadlines",
+        "PeerSlideLater": "as PeerArm",
+        "PeerCancel": "as PeerArm"
+      }
+    },
+    {
+      "config": "MDeadlineWait-repaired-safety-deadlines.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DeadlineBound",
+        "NoSleepOverRunnable",
+        "NoSpinAfterPass",
+        "EveryDeferredStrictlyLater"
+      ],
+      "disabled_actions": {
+        "ArriveWork": "no input: the lane, its inputs and its release are checked in repaired-safety-lane and repaired-liveness-lane",
+        "Fill": "as ArriveWork",
+        "Release": "as ArriveWork: no slot is ever taken"
+      }
+    },
+    {
+      "config": "MDeadlineWait-repaired-safety-two-timers.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DeadlineBound",
+        "NoSleepOverRunnable",
+        "NoSpinAfterPass",
+        "EveryDeferredStrictlyLater"
+      ],
+      "disabled_actions": {
+        "PeerArm": "no connection deadline: this configuration checks two core timers against the room of one deadline input",
+        "PeerSlideLater": "as PeerArm",
+        "PeerCancel": "as PeerArm",
+        "ScalarArm": "no scalar: checked in repaired-safety-lane and repaired-safety-deadlines",
+        "ArriveWork": "no input: the lane is checked in repaired-safety-lane",
+        "Fill": "no other sender: the lane is checked in repaired-safety-lane",
+        "Release": "no slot is ever taken without inputs or other senders"
+      }
+    },
+    {
+      "config": "MDeadlineWait-repaired-safety-two-peers.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DeadlineBound",
+        "NoSleepOverRunnable",
+        "NoSpinAfterPass",
+        "EveryDeferredStrictlyLater"
+      ],
+      "disabled_actions": {
+        "ScalarArm": "no scalar: checked in repaired-safety-lane and repaired-safety-deadlines",
+        "ArriveWork": "no input: the lane is checked in repaired-safety-lane",
+        "Fill": "no other sender: the lane is checked in repaired-safety-lane",
+        "Release": "no slot is ever taken without inputs or other senders",
+        "TimerArm": "no core timer: this configuration checks two connection deadlines due at one pass, both deferred",
+        "TimerCancel": "as TimerArm"
+      }
+    },
+    {
+      "config": "MDeadlineWait-repaired-liveness-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "Progress",
+      "disabled_actions": {
+        "TimerArm": "no core timer in this configuration: the lane and the scalars are checked here, the deadlines in repaired-safety-deadlines",
+        "TimerCancel": "as TimerArm",
+        "PeerArm": "no connection deadline in this configuration: checked in repaired-safety-deadlines",
+        "PeerSlideLater": "as PeerArm",
+        "PeerCancel": "as PeerArm"
+      }
+    },
+    {
+      "config": "MDeadlineWait-repaired-liveness-deadlines.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "Progress",
+      "disabled_actions": {
+        "ArriveWork": "no input: the lane, its inputs and its release are checked in repaired-safety-lane and repaired-liveness-lane",
+        "Fill": "as ArriveWork",
+        "Release": "as ArriveWork: no slot is ever taken"
+      }
+    },
+    {
+      "config": "MDeadlineWait-reach-indefinite-idle.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoIndefiniteIdleWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-blocked-sleep.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoBlockedSleepWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-second-refusal.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSecondRefusalAfterOneReleaseWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-scalar-blocked.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoScalarBlockedSleepWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-room-leftover.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRoomLeftoverSleepWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-two-deferred.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTwoDeferredWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-revalidated.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRevalidatedSleepWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-live-core.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLiveCoreWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-live-peer.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLivePeerWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-work-owed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWorkOwedWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-reload-owed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReloadOwedWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-dropped-owed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoDroppedOwedWitness"
+    },
+    {
+      "config": "MDeadlineWait-mut-omit-reload-retry.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "DeadlineBound",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "replayed on the registry branch of the wait's deadline sources (not yet integrated) by runtime_tests/wait_bound_registry.rs: a_deferred_reload_page_left_out_of_the_wait_is_caught and every_deadline_source_left_out_of_the_wait_is_caught; no test at this head plants the omission"
+      }
+    },
+    {
+      "config": "MDeadlineWait-mut-omit-dropped-summary.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "DeadlineBound",
+      "pending": {
+        "date": "2026-12-18",
+        "reason": "replayed on the registry branch of the wait's deadline sources (not yet integrated) by runtime_tests/wait_bound_registry.rs: a_dropped_copies_record_left_out_of_the_wait_is_caught and every_deadline_source_left_out_of_the_wait_is_caught; no test at this head plants the omission"
+      }
+    },
+    {
+      "config": "MDeadlineWait-mut-no-release-signal.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoSleepOverRunnable",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/external_release.rs",
+          "test": "the_writer_reading_its_channel_releases_a_full_channel"
+        }
+      ],
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/wake.rs",
+          "test": "loom_request_space_wakes_the_refused_owner"
+        }
+      ]
+    },
+    {
+      "config": "MDeadlineWait-mut-no-release-signal-liveness.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "Progress",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/external_release.rs",
+          "test": "the_writer_reading_its_channel_releases_a_full_channel"
+        }
+      ],
+      "verified_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/wake.rs",
+          "test": "loom_request_space_wakes_the_refused_owner"
+        }
+      ],
+      "allow_deadlock": "the unsignalled thread sleeps past the end of the clock with an input owed; the temporal violation is the verdict"
+    },
+    {
+      "config": "MDeadlineWait-mut-defer-in-past.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoSpinAfterPass",
+      "fixed_by": "126c45b12",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "a_deferred_keep_alive_is_judged_again_at_a_bounded_rate"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate"
+        }
+      ]
+    },
+    {
+      "config": "MDeadlineWait-mut-defer-in-past-recheck.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "EveryDeferredStrictlyLater",
+      "fixed_by": "126c45b12",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "a_deferred_keep_alive_is_judged_again_at_a_bounded_rate"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate"
+        }
+      ]
+    },
+    {
+      "config": "MDeadlineWait-mut-earlier-no-wake.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "DeadlineBound",
+      "non_product": "remote obligation protocol not implemented (an obligation another thread publishes then signals); design comparison only"
+    },
+    {
+      "config": "MDeadlineWait-mut-earlier-no-wake-liveness.cfg",
+      "kind": "comparison",
+      "expect": "liveness",
+      "property": "Progress",
+      "non_product": "remote obligation protocol not implemented (an obligation another thread publishes then signals); design comparison only",
+      "allow_deadlock": "the sleeper never woken stays asleep past the end of the clock"
+    },
+    {
+      "config": "MDeadlineWait-mut-flag-no-notify.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "DeadlineBound",
+      "non_product": "remote obligation protocol not implemented (an obligation another thread publishes then signals); design comparison only"
+    },
+    {
+      "config": "MDeadlineWait-mut-flag-no-notify-liveness.cfg",
+      "kind": "comparison",
+      "expect": "liveness",
+      "property": "Progress",
+      "non_product": "remote obligation protocol not implemented (an obligation another thread publishes then signals); design comparison only",
+      "allow_deadlock": "the sleeper never notified stays asleep past the end of the clock"
+    },
+    {
+      "config": "MDeadlineWait-reach-earlier-while-asleep.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "NoEarlierWhileAsleepWitness",
+      "non_product": "remote obligation protocol not implemented (an obligation another thread publishes then signals); design comparison only"
+    },
+    {
+      "config": "MDeadlineWait-current-infinite-cap.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "NoSleepOverRunnable",
+      "non_product": "the decision before Runtime::after_pass (wait after a pass without progress, D capped by the idle tick); the served loop no longer makes it: design comparison only"
+    },
+    {
+      "config": "MDeadlineWait-current-infinite-cap-liveness.cfg",
+      "kind": "comparison",
+      "expect": "liveness",
+      "property": "Progress",
+      "non_product": "the decision before Runtime::after_pass (wait after a pass without progress, D capped by the idle tick); the served loop no longer makes it: design comparison only",
+      "allow_deadlock": "the unsignalled release leaves the input behind past the end of the clock"
+    },
+    {
+      "config": "MDeadlineWait-current-ticked-liveness.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "property": "Progress",
+      "non_product": "the decision before Runtime::after_pass (wait after a pass without progress, D capped by the idle tick); the served loop no longer makes it: design comparison only"
+    },
+    {
+      "config": "MDeadlineWait-current-deadlines.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DeadlineBound",
+        "NoSleepOverRunnable"
+      ],
+      "non_product": "the decision before Runtime::after_pass (wait after a pass without progress, D capped by the idle tick); the served loop no longer makes it: design comparison only"
     }
   ]
 }
