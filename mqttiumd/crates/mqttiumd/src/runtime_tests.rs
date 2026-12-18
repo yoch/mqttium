@@ -12057,6 +12057,9 @@ mod release_path;
 mod release_requested;
 #[path = "runtime_tests/reload_progress.rs"]
 mod reload_progress;
+#[cfg(not(loom))]
+#[path = "runtime_tests/reload_revocation.rs"]
+mod reload_revocation;
 #[path = "runtime_tests/reply_permits.rs"]
 mod reply_permits;
 #[path = "runtime_tests/requested_release_wake.rs"]
