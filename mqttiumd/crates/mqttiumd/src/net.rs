@@ -12130,12 +12130,25 @@ mod tests {
 /// raises the flag, and then queues the connection for the coordinator.
 #[inline]
 fn raise_activity(activity: &crate::sync::AtomicBool) -> bool {
-    !activity.load(Ordering::SeqCst) && !activity.swap(true, Ordering::SeqCst)
+    // The publication rule of `Wake::wake`, enforced here and by the
+    // coordinator's fence after it took the flag (`take_activity_flag`):
+    // for every publication P of the transport made before this call and
+    // every visit of the coordinator that follows its take of the flag,
+    // either this fence comes first and the visit reads P, or the
+    // coordinator's comes first and the load below reads the flag cleared
+    // or raised again after it: the connection is queued for another
+    // visit.
+    crate::wake::publication_fence();
+    !activity.load(Ordering::Relaxed) && !activity.swap(true, Ordering::SeqCst)
 }
 
 /// `Connection::take_activity`'s side of `activity`: whether a publication
 /// raised it since the last take.
 #[inline]
 fn take_activity_flag(activity: &crate::sync::AtomicBool) -> bool {
-    activity.load(Ordering::SeqCst) && activity.swap(false, Ordering::SeqCst)
+    let taken = activity.load(Ordering::SeqCst) && activity.swap(false, Ordering::SeqCst);
+    if taken {
+        crate::wake::publication_fence();
+    }
+    taken
 }
