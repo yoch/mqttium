@@ -975,3 +975,54 @@ fn a_refused_batch_of_purged_deliveries_goes_on_at_the_signal_of_a_writer_answer
         );
     });
 }
+
+/// The model's `mut-drop-pending`: a second SIGHUP taken while the first
+/// event's page is out. At the first event's end the second is read: it
+/// begins with generation 2 and completes in the quiet run that follows,
+/// no read fails, nothing stays pending, and its rules are in force.
+#[test]
+fn a_second_sighup_pending_at_the_first_events_end_completes_as_generation_two() {
+    let mode = crate::writer::StorageMode::Volatile {
+        snapshot_interval: None,
+    };
+    with_settling_store_in(Limits::BOUNDED, mode, 128, |runtime, _, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        quiesce(runtime);
+        let clock = Frozen::at(Instant::now());
+        write_config_of(directory, &[ALICE], Some("topic read a\n"));
+        runtime.reload.request.raise();
+        runtime.turn_at(clock.now()).unwrap();
+        assert_eq!(
+            runtime.reload_pages().map(|p| p.0),
+            Some(true),
+            "the first event's page is not out"
+        );
+        write_config_of(directory, &[ALICE], Some("topic read b\n"));
+        runtime.reload.request.raise();
+        let served = served_frozen(
+            runtime,
+            &clock,
+            false,
+            |_| records(directory, "policy_reload_completed").len() == 2,
+            |_, _| {},
+        );
+        assert!(
+            served.is_ok(),
+            "the second event did not end: {served:?}, completed {:?}",
+            records(directory, "policy_reload_completed")
+        );
+        let generations: Vec<u64> =
+            super::reconcile_schedules::journal_of(directory, "policy_reload_completed")
+                .iter()
+                .map(|record| record["details"]["generation"].as_u64().unwrap())
+                .collect();
+        assert_eq!(generations, [1, 2], "the generations completed");
+        assert!(
+            records(directory, "policy_reload_failed").is_empty(),
+            "a read failed"
+        );
+        assert_eq!(runtime.reload.generation, 2);
+        assert!(!runtime.reload.pending, "a request is still pending");
+        assert!(runtime.reload.event.is_none());
+    });
+}
