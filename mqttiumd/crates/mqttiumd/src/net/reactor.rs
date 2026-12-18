@@ -689,7 +689,8 @@ fn run_wanted(dirty: &SyncAtomicU64, mark: u64) -> bool {
 /// `Link::notify` asks another.
 #[inline]
 fn run_taken(dirty: &SyncAtomicU64) {
-    dirty.store(0, Ordering::SeqCst);
+    // Relaxed: the fence that follows orders it (`run_wanted`).
+    dirty.store(0, Ordering::Relaxed);
     publication_fence();
 }
 
