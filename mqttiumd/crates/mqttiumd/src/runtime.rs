@@ -13712,6 +13712,24 @@ impl Runtime<'_> {
         if expired == Some("connect_deadline") && self.reload_holds(generation) {
             return self.reload_busy(generation);
         }
+        // So is a CONNECT whose password check did not answer within the
+        // budget: the check is cancelled and its source's slot released.
+        if expired == Some("connect_deadline")
+            && let Some(connect) = self.auth.expire(generation)
+        {
+            if !self.end_authenticating(generation) {
+                return Ok(());
+            }
+            if let Some(peer) = self.peers.get_mut(&generation) {
+                peer.version = Some(connect.version);
+            }
+            return self.connect_refusal(
+                generation,
+                "check_deadline",
+                crate::auth::gate::BUSY,
+                connect.max_packet_size as usize,
+            );
+        }
         if let Some(code) = expired {
             self.close_decided(generation, code)?;
         }
