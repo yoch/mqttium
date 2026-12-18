@@ -3032,6 +3032,15 @@ pub(super) fn run_outcome(
 /// The failure of a run that left a shard thread running.
 const SHARD_DEADLINE: &str = "shard_shutdown_deadline";
 
+/// Tests: the coordinator steps a single-owner pass may take
+/// (`OWNER_STEPS`).
+#[cfg(test)]
+pub(super) const OWNER_STEPS_FOR_TEST: usize = OWNER_STEPS;
+/// Tests: the longest wait of deferred write completions
+/// (`DEFERRED_WAIT`).
+#[cfg(test)]
+pub(super) const DEFERRED_WAIT_FOR_TEST: Duration = DEFERRED_WAIT;
+
 #[cfg(test)]
 mod collision_tests {
     use super::paths_collide_with_db;
@@ -3101,15 +3110,6 @@ mod collision_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
-/// Tests: the coordinator steps a single-owner pass may take
-/// (`OWNER_STEPS`).
-#[cfg(test)]
-pub(super) const OWNER_STEPS_FOR_TEST: usize = OWNER_STEPS;
-/// Tests: the longest wait of deferred write completions
-/// (`DEFERRED_WAIT`).
-#[cfg(test)]
-pub(super) const DEFERRED_WAIT_FOR_TEST: Duration = DEFERRED_WAIT;
 
 /// Loom harnesses of the counted acceptor lanes (ADR 0072): the count
 /// (`Acceptor::queued`), the lane's end (`LaneEnd`) and the wake, against a

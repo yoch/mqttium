@@ -346,14 +346,16 @@ fn a_single_owner_step_that_deferred_its_completions_sleeps_a_bounded_positive_w
             let until = next.flatten().unwrap_or_else(|| {
                 panic!("deadline {armed:?}: the deferred completions wait for {next:?}")
             });
+            // Read against the clock the wait read: `DEFERRED_WAIT` after
+            // it, never at it (no spin) and never later.
             assert!(
-                until > after,
-                "deadline {armed:?}: the poll does not block, the loop spins"
+                until >= before + DEFERRED_WAIT_FOR_TEST,
+                "deadline {armed:?}: the poll ends {:?} after it was computed, the loop spins",
+                until.saturating_duration_since(before)
             );
             assert!(
-                until >= before + DEFERRED_WAIT_FOR_TEST && until <= after + DEFERRED_WAIT_FOR_TEST,
-                "deadline {armed:?}: the poll ends {:?} after it was computed",
-                until.saturating_duration_since(before)
+                until <= after + DEFERRED_WAIT_FOR_TEST,
+                "deadline {armed:?}: the poll ends later than DEFERRED_WAIT"
             );
         }
         runtime.timers.clear();
