@@ -4722,13 +4722,16 @@ impl Connection {
     ///
     /// The order makes the answer exact: bytes taken from the socket
     /// before the peek were taken by a turn that had set `reading`, and
-    /// clears it only after its record in `heard`.
+    /// clears it only after its record in `heard`. A peek proves the
+    /// socket empty only when it finds no byte (`peeked_or_heard_since`).
     pub fn may_have_heard_since(&self, mark: u64) -> bool {
-        if matches!(self.core.peek(), Ok(count) if count > 0) {
-            self.core.link.notify();
-            return true;
-        }
-        reading_or_heard_since(&self.core.reading, &self.core.heard, mark)
+        peeked_or_heard_since(
+            || self.core.peek(),
+            || self.core.link.notify(),
+            &self.core.reading,
+            &self.core.heard,
+            mark,
+        )
     }
 
     /// Ends the connection. A plain task is stopped here: its socket is
@@ -4916,6 +4919,48 @@ fn reading_or_heard_since(
     mark: u64,
 ) -> bool {
     reading.load(Ordering::SeqCst) || heard.load(Ordering::Acquire) != mark
+}
+
+/// The peeks of a socket `peeked_or_heard_since` makes while each is
+/// interrupted, before it answers that the peer may have been heard.
+const PEEK_ATTEMPTS: u32 = 4;
+
+/// What `Connection::may_have_heard_since` answers after its `peek` of the
+/// socket. A byte found, the peer may have been heard, and `notify` asks
+/// the transport to run. A peek interrupted by a signal (`Interrupted`)
+/// says nothing of the socket: it is peeked again, and after
+/// `PEEK_ATTEMPTS` interrupted peeks the answer is that the peer may have
+/// been heard, the transport asked to run, as for a byte found (the
+/// deferral's grace bounds the wait). Any other answer of the peek is the
+/// socket found empty: "would block", the end of the peer's input (no
+/// byte), or the socket's error (reset, not connected), which the kernel
+/// reports only when the receive queue holds no byte, and which the
+/// transport reports itself. The answer is then `reading_or_heard_since`.
+#[inline]
+fn peeked_or_heard_since(
+    mut peek: impl FnMut() -> io::Result<usize>,
+    notify: impl FnOnce(),
+    reading: &crate::sync::AtomicBool,
+    heard: &crate::sync::AtomicU64,
+    mark: u64,
+) -> bool {
+    let mut attempts = 1;
+    let held = loop {
+        match peek() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if attempts == PEEK_ATTEMPTS {
+                    break true;
+                }
+                attempts += 1;
+            }
+            peeked => break matches!(peeked, Ok(count) if count > 0),
+        }
+    };
+    if held {
+        notify();
+        return true;
+    }
+    reading_or_heard_since(reading, heard, mark)
 }
 
 /// Whether a retryable read error proves the socket drained (EAGAIN).
