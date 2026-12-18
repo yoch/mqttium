@@ -223,6 +223,11 @@ jobs:
           python -B models/check_trace.py models/takeover/trace/takeover-write-in-progress.ndjson
           python -B models/check_trace.py --expect model-refused \
             models/takeover/trace/takeover-record-before-shutdown.ndjson
+          python -B models/check_trace.py models/policy-reload/trace/reload.ndjson
+          python -B models/check_trace.py --expect model-refused \
+            models/policy-reload/trace/reload-no-fence-on-deferral.ndjson
+          python -B models/check_trace.py --expect coverage-refused \
+            models/policy-reload/trace/reload-one-page.ndjson
       - name: Model-check every directory of models
         run: |
           set -euo pipefail

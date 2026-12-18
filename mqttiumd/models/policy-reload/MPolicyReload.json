@@ -628,5 +628,33 @@
       },
       "allow_deadlock": "a liveness mutant: the stalled behaviour ends in a state where only the environment could act"
     }
-  ]
+  ],
+  "trace": {
+    "wrapper": "trace/MPolicyReloadTrace.tla",
+    "family": "policy-reload",
+    "checker": "mqttiumd/models/trace_policy_reload.py",
+    "selftests": "mqttiumd/models/test_trace_policy_reload.py",
+    "recorded_by": {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_trace.rs",
+      "tests": [
+        "reload_records_a_trace_of_the_policy_reload_family",
+        "reload_records_the_trace_of_a_deferred_page_run_without_its_fence",
+        "reload_records_the_trace_of_a_one_page_reload"
+      ]
+    },
+    "fixtures": [
+      {
+        "file": "trace/reload.ndjson",
+        "verdict": "accepted"
+      },
+      {
+        "file": "trace/reload-no-fence-on-deferral.ndjson",
+        "verdict": "model-refused"
+      },
+      {
+        "file": "trace/reload-one-page.ndjson",
+        "verdict": "coverage-refused"
+      }
+    ]
+  }
 }

@@ -409,6 +409,96 @@ python models/check_models.py
 python ../tools/formal/run_tlc.py --models-dir models/policy-reload
 ```
 
+## Trace check
+
+A family of `models/check_trace.py` kept in its own module
+(`models/trace_policy_reload.py`, selftests
+`models/test_trace_policy_reload.py`, also run by `test_check_trace.py`),
+with the mechanism of the other families: records emitted under the
+test-only feature `model-trace`, one thread, the recorded order followed,
+two TLC runs (legality without coverage, then coverage) on
+`trace/MPolicyReloadTrace.tla`, whose comment states each record's step.
+
+**What it establishes, and only that.** The recorded run `full`
+(`reload_records_a_trace_of_the_policy_reload_family`,
+`crates/mqttiumd/src/runtime_tests/reload_trace.rs`: the coordinator and
+the threaded writer stepped on SQLite under the replay's frozen clock,
+`runtime_tests/replay`) is, in its recorded order, an execution of
+MPolicyReload (two SIGHUPs, two pages per event, one deferral, a removed
+principal with a bound session, a touched CONNECT; no claim, sweep, Will,
+unread frame, failed read or full room; no mutation) that consumes every
+record and keeps the model's safety invariants. The run: `alice`, removed
+by the first file, holds a session with a connection; an offline
+anonymous subscriber holds four copies, two of which the first file's
+rules no longer let it read. The first event pages its purge two copies at
+a time; the store defers its first page, sent again at its instant; an
+anonymous CONNECT arrives and is held, and a second SIGHUP waits for the
+end of the event; `alice`'s session is revoked; the second event begins as
+the first ends, holds the CONNECT, pages its purge (which finds nothing to
+remove) one copy at a time, and releases the CONNECT at its end. The same
+run under the writer mutant `NoFenceOnDeferral` (the deferred page run
+without `begin_policy_purge`) is refused by the model without coverage,
+at that page's record. A clean reload whose purge is one page
+(`one-page`) is legal and refused for coverage only. Nothing is
+established about another schedule, a claim, a refusal of the core or the
+lifecycle, a failed read, the log or volatile store, delivery shards or
+real threads.
+
+`--record` runs the tests `reload_records*` and requires `reload.ndjson`
+(`accepted`), `reload-no-fence-on-deferral.ndjson` (`model-refused`) and
+`reload-one-page.ndjson` (`coverage-refused`), each pinned by its file
+name to its run and planted defect, and the traces identical to the kept
+`trace/*.ndjson`.
+
+**Scope.** K = 0, SQLite, from the run at rest after its set-up (not
+recorded: the password check of `alice`'s CONNECT runs on the
+verification pool's threads), the coordinator about to make a pass, to the
+run at rest with no event under way. The recording keeps the records of
+this family only (`model_trace::begin_exclusive`). The constants are read
+from the trace: `MaxGen` (the SIGHUPs), `Pages` (the pages each event's
+purge answered, the same count for every event), `MaxDefers` (the deferred
+pages), `Removed` (a session or an open of a removed principal observed),
+`Touched` (a CONNECT recorded); the configuration's generation when the
+record begins is the model's 0 (`GenBase`).
+
+| Record | Actor | Emitted at | Model step | Observed |
+| - | - | - | - | - |
+| `Head` | coord | `Runtime::turn_from`, after `dispatch` | `CoordHead`; receives the answer to a page exactly when the model's answer was delivered (`reconcile_page_done` took it) | the state below |
+| `Step` | coord | `Runtime::turn_from`, after `reload_progress` | `CoordStep`; sends a page exactly when the model's lane grew (`reload_send_page` accepted) | the state below |
+| `Drain` | coord | `Runtime::served_end`, the pass's end decided | `CoordDrain`: a wait is the model's (`phase` "sleep"), armed at the deferred page's instant, which the code's wait does not pass; another pass is accepted whether the model goes on or waits there | the state below; how the pass ends (`signal`, `scan`, `progress`, `untried`, `wait`), `reload_immediate_work` (equal to `ImmediateWorkCode` after the step), `reload_due` in milliseconds from the pass, whether the wait ends no later |
+| `Exec` | writer | the writer's `Request::PolicyReconcile` arm, its page run or deferred | `WriterExec` of the page at the head of the lane | the request's generation, whether it resumes after a cursor, the store's answer (`deferred`, `more`, `done`), a copy removed, `SqliteStore::policy_purging` after it |
+| `Deliver` | writer | `WriterLoop::turn`, the answer moved to the coordinator's lane | `WriterDeliverResp` | the generation |
+| `Sighup` | env | the replay, before `ReloadRequest::raise` | `RaiseSighup` | nothing |
+| `Connect` | client | the replay, the CONNECT queued for the coordinator and signalled | `ConnectArrives` | nothing |
+| `Tick` | env | the replay, before the clock moves 50 ms (`PAGE_RETRY`) | `Tick` | nothing |
+| `Quiet` | env | the replay, the run at rest | `Quiescent` | nothing |
+| (hidden) | | | `StoreAnswers`, `BarrierAnswered`, and `Respin`: the coordinator, waiting, makes a pass, its clock read at the start (`passNow`) (a wait the code ends for a signal outside the model, or a pass after a productive one) | |
+
+The coordinator's records observe the configuration's generation, the
+pending SIGHUP and the event: its generation, `swapped`, `page_out`, the
+pages answered (the model's `cursor`), `purge_done`, a retry instant,
+`page_blocked`, the purged batches held and `expired_refused`; the removed
+principal's sessions (how many, unbound, with a revocation the lifecycle
+holds) and an open of one in flight, related to `rs` by `RsObserved`; and
+the CONNECTs it holds (`tc` is "held" exactly when there is one).
+
+Mandatory: an event begun, a SIGHUP kept pending, a page's answer read, a
+page deferred, a wait until its instant, the tick, the page sent again,
+pages answering `more` and `done`, a copy purged, a CONNECT held, a
+revocation queued and its session revoked, an event completed, the next
+event begun by it, the held CONNECT released, the run at rest.
+
+`models/test_trace_policy_reload.py` (class `PolicyReload`) shows the
+four verdicts on the kept traces and their edits: the planted refusal is
+the deferred page's record (the planted run with the fence observed up is
+accepted); the fence down after a page with more, a page's removal
+flipped, an answer delivered before its page ran, an event completed with
+its removed session still held, a wait without the deferred page's instant
+or past it, a wait over immediate work, the CONNECT released during the
+second event, and records dropped are refused; a cut trace, scope values
+changed, an unknown label, a third SIGHUP and an answer received twice are
+malformed.
+
 ## Correspondence
 
 | Model action | Code | Replay |
