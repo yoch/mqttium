@@ -67,13 +67,17 @@ fn the_take_after_a_deferral_settles_the_connect_deadline_again_in_the_same_cell
         let clock = crate::mono::Frozen::at(due.max(Instant::now()));
         let now = clock.now();
         // The transport recorded the CONNECT heard; the lane holds nothing.
-        runtime.peers[&generation].io.heard_at(now - Duration::from_millis(1));
+        runtime.peers[&generation]
+            .io
+            .heard_at(now - Duration::from_millis(1));
         // The pass at the deadline defers it one step, and the wait after
         // it settles the head at that step.
         runtime.turn_at(now).unwrap();
         assert!(
-            runtime.peers.get(&generation).is_some_and(|p| p.retire_code().is_none()
-                && p.closing().is_none()),
+            runtime
+                .peers
+                .get(&generation)
+                .is_some_and(|p| p.retire_code().is_none() && p.closing().is_none()),
             "the CONNECT deadline closed a peer whose CONNECT was recorded heard"
         );
         runtime.settle_wait(now);
