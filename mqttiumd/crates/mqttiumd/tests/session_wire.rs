@@ -365,13 +365,21 @@ fn a_session_taken_over_while_messages_flow_loses_none() {
     take(&mut second, 6, 15, 12, 10);
 
     // The second connection is abandoned without a word. The third takes
-    // over at once: the broker does not wait for the old connection.
+    // over at once: the broker does not wait for the old connection, which
+    // it closes as taken over, long before the old one's Keep Alive (60 s)
+    // could end it. 30 s is a watchdog only.
     let taking = std::time::Instant::now();
     let mut third = Client::connect(broker.address, "takeover-session", true, None);
     assert!(third.session_present);
+    assert_eq!(
+        read_packet(&mut second.stream).unwrap(),
+        (0xe0, vec![0x8e, 0]),
+        "the abandoned connection was not taken over\n{}",
+        broker.closes()
+    );
     assert!(
-        taking.elapsed() < Duration::from_secs(2),
-        "{:?}",
+        taking.elapsed() < Duration::from_secs(30),
+        "the takeover waited for the old connection: {:?}",
         taking.elapsed()
     );
     publish(16..=20);
