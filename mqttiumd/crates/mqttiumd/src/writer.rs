@@ -7962,8 +7962,18 @@ mod tests {
                 .send(Request::Effect(make_load(&mut b1, seq)))
                 .unwrap();
         }
-        // Give the writer time to fill `s1.receiver` and park overflow in `lanes[1].pending`.
-        thread::sleep(Duration::from_millis(40));
+        // The writer has taken more requests of shard 1 than its reply lane
+        // holds: at least one reply is parked in `lanes[1].pending` (or the
+        // writer is blocked on it), `s1.receiver` full.
+        let watchdog = Instant::now() + Duration::from_secs(30);
+        while s1.sender.queued() >= flood - QUEUE * 2 {
+            assert!(
+                Instant::now() < watchdog,
+                "the writer took {} of shard 1's requests",
+                flood - s1.sender.queued()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
 
         // While shard 1 stays stalled, coordinator (owner 0) and shard 2 (owner 2)
         // must still make immediate progress.
@@ -7975,11 +7985,13 @@ mod tests {
             .send(Request::Effect(make_load(&mut b2, 1)))
             .unwrap();
 
+        // Shard 1 is drained only after both answers: a writer that waited
+        // for its lane would answer neither. The bound is a watchdog.
         let coord_ok = writer
             .receiver
-            .recv_timeout(Duration::from_millis(500))
+            .recv_timeout(Duration::from_secs(30))
             .is_ok();
-        let shard2_ok = s2.receiver.recv_timeout(Duration::from_millis(500)).is_ok();
+        let shard2_ok = s2.receiver.recv_timeout(Duration::from_secs(30)).is_ok();
 
         // Drain shard 1 before asserting so the writer always stops cleanly even on failure.
         let mut s1_received = 0usize;
