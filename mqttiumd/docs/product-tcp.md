@@ -514,9 +514,12 @@ connection are lowered to the answers it is still owed, never raised: a
 close, a protocol error, the end or takeover of its session, a PUBREC that
 refuses its delivery or a repeated PUBREL that is absorbed gives its
 places back, and a producer waiting for them is woken. A client that reads
-is never slowed: without a delivery shard, a visit to a connection whose
-output is empty reserves without a lock, and otherwise each batch of at
-most 32 packets a visit takes reserves under one lock of its output. The
+is never slowed: a visit reserves once, for as many answers as it may
+still take (the packets of its lane, within the visit's bound). Without a
+delivery shard on the connection, that is done without a lock when its
+output is empty and under one lock of its output otherwise; the places not
+used are given back without a lock unless a producer waits for them. With
+a delivery shard, reserving and giving back take one lock each. The
 known limit: the frames of one connection leave the effect box in their
 order, so an answer drafted behind an earlier delivery to the same
 connection that its output refused for want of room waits for that

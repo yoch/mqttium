@@ -866,6 +866,9 @@ struct Peer {
 struct AnswerGrant {
     left: usize,
     used: usize,
+    /// The output locks this visit took for its places.
+    #[cfg(test)]
+    locks: usize,
 }
 /// A deadline charged to the peer deferred to read what it sent
 /// (`Peer::read_grace`), in nanoseconds since `Runtime::started`.
@@ -1999,6 +2002,10 @@ struct Runtime<'a> {
     /// withheld does.
     #[cfg(test)]
     force_packet_capacity: Option<(ConnectionGeneration, Resource)>,
+    /// The most output locks one visit took to reserve and give back the
+    /// places of its answers (`AnswerGrant::locks`).
+    #[cfg(test)]
+    answer_visit_locks: usize,
     /// The connection whose every observed acknowledgement a test makes
     /// the core refuse for want of a receipt slot, as a full receipt window
     /// does while its oldest operation's result is outstanding.
@@ -5293,9 +5300,8 @@ impl Runtime<'_> {
     }
 
     /// Reserves up to `want` places for the answers of this visit; false
-    /// when none could be and the connection's input goes on.
-    #[cold]
-    #[inline(never)]
+    /// when none could be and the connection's input goes on. A visit
+    /// sizes `want` on what it may still take, so that it reserves once.
     fn grant_answers(
         &self,
         generation: ConnectionGeneration,
@@ -5305,7 +5311,13 @@ impl Runtime<'_> {
         let Some(peer) = self.peers.get(&generation) else {
             return true;
         };
-        let granted = peer.io.reserve_answers(want, self.shards.is_some());
+        #[cfg(test)]
+        let before = peer.io.answer_locks();
+        let granted = peer.io.reserve_answers(want, peer.io.has_shard_route());
+        #[cfg(test)]
+        {
+            grant.locks += peer.io.answer_locks() - before;
+        }
         if granted != 0 {
             grant.left = granted;
             return true;
@@ -5319,20 +5331,37 @@ impl Runtime<'_> {
     /// dispatch (`reconcile_answers`).
     #[inline]
     fn end_answer_visit(&mut self, generation: ConnectionGeneration, grant: AnswerGrant) {
+        #[cfg(test)]
+        let mut grant = grant;
         if grant.used == 0 && grant.left == 0 {
+            #[cfg(test)]
+            {
+                self.answer_visit_locks = self.answer_visit_locks.max(grant.locks);
+            }
             return;
         }
-        let shared = self.shards.is_some();
         if let Some(peer) = self.peers.get_mut(&generation) {
             if grant.left != 0 {
+                #[cfg(test)]
+                let before = peer.io.answer_locks();
                 let reserved = peer.io.reserved_answers();
-                peer.io
-                    .lower_reserved_answers(reserved.saturating_sub(grant.left), shared);
+                peer.io.lower_reserved_answers(
+                    reserved.saturating_sub(grant.left),
+                    peer.io.has_shard_route(),
+                );
+                #[cfg(test)]
+                {
+                    grant.locks += peer.io.answer_locks() - before;
+                }
             }
             if !peer.in_reserved_conns && peer.io.reserved_answers() != 0 {
                 peer.in_reserved_conns = true;
                 self.reserved_conns.push(generation);
             }
+        }
+        #[cfg(test)]
+        {
+            self.answer_visit_locks = self.answer_visit_locks.max(grant.locks);
         }
     }
 
@@ -5345,7 +5374,6 @@ impl Runtime<'_> {
         if self.reserved_conns.is_empty() {
             return;
         }
-        let shared = self.shards.is_some();
         let mut index = 0;
         let mut scan = false;
         while index < self.reserved_conns.len() {
@@ -5393,7 +5421,8 @@ impl Runtime<'_> {
             } else {
                 owed.get(&generation).copied().unwrap_or(0)
             };
-            peer.io.lower_reserved_answers(to, shared);
+            peer.io
+                .lower_reserved_answers(to, peer.io.has_shard_route());
             if peer.io.reserved_answers() == 0 {
                 peer.in_reserved_conns = false;
                 self.reserved_conns.swap_remove(index);
@@ -13143,8 +13172,17 @@ impl Runtime<'_> {
                                             stopped_early = true;
                                             break;
                                         }
+                                        // Sized on what the visit may still
+                                        // take, this packet included: its
+                                        // batch's answered packets and the
+                                        // lane, within the visit's bound.
                                         if self.answer_held(generation, first, &mut grant, || {
-                                            1 + batch
+                                            let cap = if matches!(first >> 4, 5 | 6) {
+                                                MAX_TOTAL_FAST.saturating_sub(total_drained)
+                                            } else {
+                                                max_non_ack.saturating_sub(non_ack_drained)
+                                            } + 1;
+                                            let answered = batch
                                                 .iter()
                                                 .filter(|incoming| {
                                                     matches!(
@@ -13153,7 +13191,8 @@ impl Runtime<'_> {
                                                             if Self::answered_with_frame(*first)
                                                     )
                                                 })
-                                                .count()
+                                                .count();
+                                            (1 + answered + ingress.remaining_len()).min(cap)
                                         }) && let Some(peer) = self.peers.get_mut(&generation)
                                         {
                                             let cold = peer.cold_mut();
@@ -13454,8 +13493,22 @@ impl Runtime<'_> {
                                         }
                                         break;
                                     }
+                                    // Sized on what the visit may still take:
+                                    // this packet, the answered packets kept
+                                    // behind and the lane.
                                     if self.answer_held(generation, first, &mut grant, || {
-                                        max_non_ack_per_peer
+                                        self.peers.get(&generation).map_or(1, |peer| {
+                                            let behind = peer.cold.as_deref().map_or(0, |cold| {
+                                                cold.behind
+                                                    .iter()
+                                                    .filter(|(first, ..)| {
+                                                        Self::answered_with_frame(*first)
+                                                    })
+                                                    .count()
+                                            });
+                                            (1 + behind + peer.io.incoming_len())
+                                                .min(max_non_ack_per_peer)
+                                        })
                                     }) && let Some(peer) = self.peers.get_mut(&generation)
                                     {
                                         // A packet held again moved nothing.

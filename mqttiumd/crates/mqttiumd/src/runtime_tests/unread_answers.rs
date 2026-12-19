@@ -461,7 +461,9 @@ fn persisted_qos1_publish_keeps_reservation_across_dispatches() {
 /// A QoS 2 subscriber that reads its output, with a Receive Maximum of
 /// 256 and no Keep Alive (it reads 256 deliveries before it answers any),
 /// answers 256 deliveries with their PUBRECs at once: every PUBREL is
-/// served, none of its packets waits, and no place stays reserved.
+/// served, none of its packets waits, and no place stays reserved. Each
+/// visit reserves the places of its answers once: at most one output
+/// lock, whatever the size of the burst.
 #[test]
 fn healthy_qos2_256_pubrecs_unthrottled() {
     with_runtime(4096, |runtime, _| {
@@ -502,6 +504,8 @@ fn healthy_qos2_256_pubrecs_unthrottled() {
             ids.push([body[3], body[4]]);
         }
         let pubrecs: Vec<u8> = ids.iter().flat_map(|id| [0x50, 2, id[0], id[1]]).collect();
+        runtime.answer_visit_locks = 0;
+        let locks = runtime.peers[&subscriber].io.answer_locks();
         receiver.write_all(&pubrecs).unwrap();
         for id in &ids {
             let (first, body) = served_frame(runtime, &mut receiver);
@@ -510,6 +514,12 @@ fn healthy_qos2_256_pubrecs_unthrottled() {
         settle(runtime);
         let peer = &runtime.peers[&subscriber];
         assert_eq!(peer.io.reserved_answers(), 0);
+        assert!(
+            runtime.answer_visit_locks <= 1,
+            "a visit took {} output locks for its places ({} in all)",
+            runtime.answer_visit_locks,
+            peer.io.answer_locks() - locks,
+        );
         assert!(
             peer.cold
                 .as_deref()

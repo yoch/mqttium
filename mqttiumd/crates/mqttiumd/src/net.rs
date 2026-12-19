@@ -1127,6 +1127,9 @@ pub(super) struct ConnCore {
     /// nothing, for the tests of the write turn.
     #[cfg(test)]
     interrupted_writes: AtomicUsize,
+    /// Output locks taken to reserve or lower answer places.
+    #[cfg(test)]
+    answer_locks: AtomicUsize,
     /// Socket writes attempted, counted for the tests of the write turn.
     #[cfg(test)]
     socket_writes: AtomicUsize,
@@ -1467,14 +1470,22 @@ pub(crate) enum ScriptedWrite {
 pub(super) struct IncomingBatch {
     core: Arc<ConnCore>,
     taken: usize,
+    /// Packets left in the lane by the last `take`, read under its lock.
+    left: usize,
 }
 
 impl IncomingBatch {
     pub(super) fn take(&mut self, out: &mut VecDeque<Incoming>, limit: usize) -> DrainStatus {
         debug_assert!(out.is_empty() && self.taken == 0);
-        let status = self.core.drain_incoming(out, limit, true);
+        let status = self.core.drain_incoming(out, limit, true, &mut self.left);
         self.taken = out.len();
         status
+    }
+
+    /// The packets the last `take` left in the lane.
+    #[inline]
+    pub(super) fn remaining_len(&self) -> usize {
+        self.left
     }
 
     pub(super) fn finish(&mut self, remaining: &mut VecDeque<Incoming>) {
@@ -1656,6 +1667,8 @@ impl ConnCore {
             scripted_peeks: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             interrupted_writes: AtomicUsize::new(0),
+            #[cfg(test)]
+            answer_locks: AtomicUsize::new(0),
             #[cfg(test)]
             socket_writes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1976,6 +1989,8 @@ impl ConnCore {
                 return granted;
             }
         }
+        #[cfg(test)]
+        self.answer_locks.fetch_add(1, Ordering::Relaxed);
         let Ok(state) = self.outgoing.lock() else {
             // A poisoned queue refuses every frame: nothing waits for room.
             return want;
@@ -2004,6 +2019,8 @@ impl ConnCore {
             self.reserved_answers.store(to, Ordering::Relaxed);
             return;
         }
+        #[cfg(test)]
+        self.answer_locks.fetch_add(1, Ordering::Relaxed);
         let Ok(state) = self.outgoing.lock() else {
             self.reserved_answers.store(to, Ordering::Relaxed);
             return;
@@ -2895,7 +2912,9 @@ impl ConnCore {
         out: &mut VecDeque<Incoming>,
         limit: usize,
         borrow: bool,
+        left: &mut usize,
     ) -> DrainStatus {
+        *left = 0;
         if !self.in_pending.load(Ordering::Acquire) {
             return DrainStatus::Empty;
         }
@@ -2939,6 +2958,7 @@ impl ConnCore {
             );
         }
         let more = !state.incoming.is_empty();
+        *left = state.incoming.len();
         self.in_pending.store(more || !tx_alive, Ordering::Release);
         drop(state);
         if taken > 0 {
@@ -4621,7 +4641,7 @@ impl Connection {
         #[cfg(test)]
         {
             match &self.incoming.receiver {
-                InboundRx::Shared(core, _) => core.drain_incoming(out, limit, false),
+                InboundRx::Shared(core, _) => core.drain_incoming(out, limit, false, &mut 0),
                 InboundRx::Std(rx) => {
                     // For test-injected std channels, drain one item at a time so
                     // backpressure/pending tests never over-read past a barrier.
@@ -4642,7 +4662,7 @@ impl Connection {
         }
         #[cfg(not(test))]
         {
-            self.core.drain_incoming(out, limit, false)
+            self.core.drain_incoming(out, limit, false, &mut 0)
         }
     }
 
@@ -4655,6 +4675,7 @@ impl Connection {
         Some(IncomingBatch {
             core: Arc::clone(&self.core),
             taken: 0,
+            left: 0,
         })
     }
 
@@ -4941,6 +4962,32 @@ impl Connection {
     /// Lowers the reservations to `to` (`ConnCore::lower_reserved_answers`).
     pub fn lower_reserved_answers(&self, to: usize, shared: bool) {
         self.core.lower_reserved_answers(to, shared);
+    }
+
+    /// Whether a delivery shard may write to this output: its route is
+    /// installed before the shard receives the output's handle, and never
+    /// removed.
+    #[inline]
+    pub fn has_shard_route(&self) -> bool {
+        self.core.shard_route.get().is_some()
+    }
+
+    /// The packets that wait in the lane for the coordinator.
+    #[inline]
+    pub fn incoming_len(&self) -> usize {
+        if !self.core.in_pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.core
+            .to_core
+            .lock()
+            .map_or(0, |state| state.incoming.len())
+    }
+
+    /// The output locks taken so far to reserve or lower answer places.
+    #[cfg(test)]
+    pub(crate) fn answer_locks(&self) -> usize {
+        self.core.answer_locks.load(Ordering::Relaxed)
     }
 
     pub fn terminal_reason(&self) -> Option<&'static str> {
