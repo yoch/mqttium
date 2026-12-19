@@ -435,7 +435,7 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "OneRevocationHandedOver",
-      "fixed_by": "079d5d198",
+      "fixed_by": "662a7b017",
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/reload_revocation.rs",

@@ -64,7 +64,7 @@ Mutations == {
     "WillStaysGated",            \* guard removed: reload_complete leaves the Wills gated
     "NoReleaseWake",             \* guard removed: the answer that frees the core's room does not wake
     "RevokeInFlightQueueable"    \* a revocation the core holds in flight is queueable again
-                                 \* (before 079d5d198)
+                                 \* (before 662a7b017)
 }
 ASSUME Mutation \in Mutations
 ASSUME MaxGen \in 1..2 /\ Pages \in 1..2 /\ MaxDefers \in 0..2
@@ -224,7 +224,7 @@ Opening(r) == r = "opening"
 \* no close of it waiting in the lifecycle queue (`closes_session`) and no
 \* operation of its incarnation in flight in the core
 \* (`session_operation_in_flight`), with room among the lifecycle's
-\* expiries. Before 079d5d198 the code asked the lifecycle queue for the
+\* expiries. Before 662a7b017 the code asked the lifecycle queue for the
 \* revocation only: one the drain took to the core, its close not
 \* answered ("revoking"), was queued again (the core leaves it waiting
 \* behind the first) and made the pass runnable; so was one while the

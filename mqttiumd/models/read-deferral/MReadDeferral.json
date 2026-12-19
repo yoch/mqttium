@@ -378,7 +378,7 @@
     {
       "config": "MReadDeferral-released-grace-from-the-pass-clock.cfg",
       "kind": "released",
-      "fixed_by": "1ae650249",
+      "fixed_by": "3065f3fc0",
       "expect": "violation",
       "invariant": "NoCloseOfPacketReadInTime",
       "replayed_by": [
@@ -395,7 +395,7 @@
     {
       "config": "MReadDeferral-released-connect-grace-from-the-pass-clock.cfg",
       "kind": "released",
-      "fixed_by": "1ae650249",
+      "fixed_by": "3065f3fc0",
       "expect": "violation",
       "invariant": "NoCloseOfPacketReadInTime",
       "replayed_by": [
@@ -412,7 +412,7 @@
     {
       "config": "MReadDeferral-released-interrupted-peek-as-empty.cfg",
       "kind": "released",
-      "fixed_by": "c935be05a",
+      "fixed_by": "d82d82f5d",
       "expect": "violation",
       "invariant": "NoCloseOfPacketReadInTime",
       "verified_by": [
@@ -435,7 +435,7 @@
     {
       "config": "MReadDeferral-released-connect-interrupted-peek-as-empty.cfg",
       "kind": "released",
-      "fixed_by": "c935be05a",
+      "fixed_by": "d82d82f5d",
       "expect": "violation",
       "invariant": "NoCloseOfPacketReadInTime",
       "verified_by": [

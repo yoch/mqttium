@@ -12,9 +12,9 @@ its tests.
 | `MReadDeferral` | refinement | Can the coordinator close a peer whose packet arrived in time, spin at zero time on a deferred deadline, defer for longer than its grace, or wait past the deadline? |
 
 The repaired configurations are the code with the read grace counted from
-when its first deferral is recorded (`1ae650249`), an interrupted peek
-retried (`c935be05a`) and a heard mark that changes at every record
-(`c8f2495c7`).
+when its first deferral is recorded (`3065f3fc0`), an interrupted peek
+retried (`d82d82f5d`) and a heard mark that changes at every record
+(`6fc8edb0f`).
 
 ## What is modelled
 
@@ -66,14 +66,14 @@ then the mark again (`Decide`). The peek (`peeked_or_heard_since`) finds
 bytes exactly when the socket holds some unless it is interrupted; an
 interrupted peek is retried, and four in a row answer "may have been
 heard" whatever the socket holds; the model chooses that run freely at
-every check. `Peer::read_grace` as fixed by `1ae650249`:
+every check. `Peer::read_grace` as fixed by `3065f3fc0`:
 a first call for a basis reads the clock (`from = max(now, mono::now())`)
 and opens the deferral with `first = recheck = from`; the check is within
 the grace while the pass's `now < first + GRACE + 1`; the recheck moves to
 `min(from + STEP, first + GRACE + 1)` (past the grace: `from + STEP`), never
 earlier than before; a later call for the same basis takes `from = now`.
 A Keep Alive deferral's basis is the record it was opened for: the code
-compares `last_heard`, which since `c8f2495c7` differs at every record,
+compares `last_heard`, which since `6fc8edb0f` differs at every record,
 even two in the same clock tick; the model compares the record's identity
 (`marks`), not its instant. The model has the same short-circuits.
 
@@ -108,7 +108,7 @@ Assumptions:
 
 - A packet is in time when sent before its deadline: one sent at the very
   instant of the deadline races the judgment, which closes at `now >= at`.
-- Two records give two marks (`c8f2495c7`; see Equal marks).
+- Two records give two marks (`6fc8edb0f`; see Equal marks).
 - The three observations of `may_have_heard_since` are sequentially
   consistent steps; their memory orderings are for the Loom harnesses of
   the read record.
@@ -174,9 +174,9 @@ deadlocks.
 | `released-armed-in-the-past` | released | Keep Alive, plain | `NoSpinAfterPass` violated | a deferral leaves the deadline at its past instant (`126c45b12`) |
 | `released-grace-not-bounded` | released | Keep Alive, TLS | `DeferralWithinGrace` violated | bytes that frame no packet defer without end (`ddf270ae4`) |
 | `released-take-without-touch` | released | CONNECT, plain, `BrokerSpan = 3` | `ArmedWithinGrid` violated | the take moves the deadline a cell later and the settle gate keeps the old head (`e6f80e8c4`) |
-| `released-grace-from-the-pass-clock` | released | Keep Alive, plain | `NoCloseOfPacketReadInTime` violated | the first deferral counts its grace from the pass's clock, read before a stop (`1ae650249`) |
-| `released-connect-grace-from-the-pass-clock` | released | CONNECT, plain | the same | the same for the CONNECT (`1ae650249`) |
-| `released-interrupted-peek-as-empty` | released | Keep Alive, plain | `NoCloseOfPacketReadInTime` violated | four interrupted peeks answer an empty socket (`c935be05a`) |
+| `released-grace-from-the-pass-clock` | released | Keep Alive, plain | `NoCloseOfPacketReadInTime` violated | the first deferral counts its grace from the pass's clock, read before a stop (`3065f3fc0`) |
+| `released-connect-grace-from-the-pass-clock` | released | CONNECT, plain | the same | the same for the CONNECT (`3065f3fc0`) |
+| `released-interrupted-peek-as-empty` | released | Keep Alive, plain | `NoCloseOfPacketReadInTime` violated | four interrupted peeks answer an empty socket (`d82d82f5d`) |
 | `released-connect-interrupted-peek-as-empty` | released | CONNECT, plain | the same | the same for the CONNECT |
 | `reach-packet-sent` | reach | Keep Alive, plain | `NoPacketWitness` violated | the antecedent of `Progress`'s first clause |
 | `reach-silent-peer` | reach | Keep Alive, plain | `NoSilentPeerWitness` violated (initial state) | the antecedent of its second clause |
@@ -312,9 +312,9 @@ Decide          mark unchanged: closed, the PINGREQ in the socket
 ## Equal marks
 
 `record_heard` stored the record's clock in nanoseconds plus one, so two
-records in the same nanosecond stored the same mark; since `c8f2495c7`
+records in the same nanosecond stored the same mark; since `6fc8edb0f`
 every record changes it (`two records of a packet heard at one instant give
-two marks`, `ca5acb3d2`). The mark and `Connection::last_heard` are the
+two marks`, `4e4ce6025`). The mark and `Connection::last_heard` are the
 same value, so an equal mark was an equal basis and no judgment changed:
 no configuration showed a defect from it, and none is kept as released.
 The model counts records (`marks`) and takes a Keep Alive deferral's basis

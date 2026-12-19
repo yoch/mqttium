@@ -167,7 +167,7 @@ Abstractions, each stated where the code is richer:
 | `released-missing-retry-instant-liveness` | released | `MissingRetryInstant` (d80757ada) | `QuietProgress` violated |
 | `released-second-request-not-runnable` | released | `SecondRequestNotRunnable` (d80757ada) | `QuietProgress` violated |
 | `released-late-commit-not-runnable` | released | `LateCommitNotRunnable` (d80757ada) | `QuietProgress` violated |
-| `released-revoke-in-flight-queueable` | released | `RevokeInFlightQueueable` (079d5d198) | `OneRevocationHandedOver` violated |
+| `released-revoke-in-flight-queueable` | released | `RevokeInFlightQueueable` (662a7b017) | `OneRevocationHandedOver` violated |
 | `released-shared-expiry-slot` | released | `SharedExpirySlot` (d80757ada) | `NoSweepAnswerDiscarded` violated |
 | `released-fence-absent` | released | `FenceAbsent` (log store until 023449919, every store until e9a893b68) | `NoForbiddenClaim` violated |
 | `released-fence-on-page-answer` | released | `FenceOnPageAnswer` (SQLite and volatile stores, e9a893b68 to 023449919) | `NoForbiddenClaim` violated |
