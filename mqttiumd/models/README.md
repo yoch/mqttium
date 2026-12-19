@@ -137,11 +137,10 @@ limit is twice the wall time measured on a shared 4-core ARM board,
 rounded up; the workflow states the measurements.
 
 - A configuration stays within 900 s on one TLC worker (the slowest
-  measured, `MDeadlineWait-repaired-liveness-lane`, took 279 s):
-  `run_tlc.py` stops it at `--timeout` (900 s by default) and reports
-  `timeout`, a failure.
-- A directory stays within 40 minutes, its job's limit (the slowest
-  measured, `ready-deadline`, took 1,106 s).
+  measured, in `gc`, took 545 s): `run_tlc.py` stops it at `--timeout`
+  (900 s by default) and reports `timeout`, a failure.
+- A directory stays within 45 minutes, its job's limit (the slowest
+  measured, `reactor-wake`, took 1,297 s).
 - A Loom harness stays within 5,000 s (`run_loom.py --bound`; the slowest
   measured took 2,462 s), and all of them, with the build, within the
   `loom` job's 210 minutes.

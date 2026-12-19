@@ -232,12 +232,14 @@ jobs:
     name: models (${{ matrix.directory }})
     needs: model-directories
     runs-on: ubuntu-24.04
-    # Measured, the slowest directories: ready-deadline 1,106 s (its
-    # slowest configuration 279 s), read-deferral 722 s, auth-pool 691 s,
-    # policy-reload 290 s; the other directories ran together, with the
-    # checkers' self-tests, within the 30 minutes of the single job this
-    # matrix replaced.
-    timeout-minutes: 40
+    # Measured, each directory alone, the slowest (in brackets, its slowest
+    # configuration): reactor-wake 1,297 s (328 s), m1 768 s (410 s),
+    # transport-credit 762 s (181 s), gc 653 s (545 s), ready-deadline
+    # 604 s (96 s), auth-pool 583 s, inline-lease 448 s (147 s), will
+    # 257 s (241 s), read-deferral 218 s (65 s), policy-reload 193 s,
+    # takeover 175 s, lifecycle-batch 111 s; every other directory under
+    # 80 s. The limit is twice the slowest directory, rounded up.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

@@ -158,7 +158,8 @@ pub(super) fn line(world: &Shared, actions: &Actions, text: &str) {
 /// the writer whenever it is enabled, otherwise the coordinator; `after`
 /// runs after each coordinator step. With `patience`, waits in real time
 /// for what other threads (the password checks) owe while `until` does
-/// not hold.
+/// not hold, up to the deadline only: the waits are not counted among the
+/// 2,000 steps a run that does not come to rest is allowed.
 pub(super) fn steps(
     world: &Shared,
     actions: &Actions,
@@ -167,7 +168,8 @@ pub(super) fn steps(
     patience: Option<Duration>,
 ) {
     let deadline = Instant::now() + PATIENCE;
-    for _ in 0..2000 {
+    let mut stepped = 0;
+    while stepped < 2000 {
         line(world, actions, "settle");
         if until(&world.borrow()) {
             return;
@@ -181,9 +183,11 @@ pub(super) fn steps(
         };
         if writer {
             line(world, actions, "writer");
+            stepped += 1;
         } else if coord {
             line(world, actions, "coord");
             after(&mut world.borrow_mut());
+            stepped += 1;
         } else if patience.is_some() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         } else {
