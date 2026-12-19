@@ -573,6 +573,10 @@ enum Clock {
     /// Tests: an instant the test sets, in microseconds since the epoch.
     #[cfg(test)]
     Set(Arc<AtomicU64>),
+    /// Tests: a clock that advances by a microsecond at each read, after
+    /// letting the other threads run, as a preemption at the read would.
+    #[cfg(test)]
+    Ticking(Arc<AtomicU64>),
 }
 
 impl Clock {
@@ -585,6 +589,11 @@ impl Clock {
             Self::System => Some(wall_time::now_micros()),
             #[cfg(test)]
             Self::Set(micros) => Some(micros.load(Ordering::Relaxed)),
+            #[cfg(test)]
+            Self::Ticking(micros) => {
+                std::thread::yield_now();
+                Some(micros.fetch_add(1, Ordering::Relaxed))
+            }
         }
     }
 }
@@ -1806,14 +1815,14 @@ mod tests {
 
     /// A journal without a file takes the sequence and the time together:
     /// records emitted from several threads, ordered by `seq`, never go
-    /// back in time while the clock advances.
+    /// back in time while the clock advances, though each thread lets the
+    /// others run just before it reads the clock.
     #[test]
     fn without_a_file_the_sequence_and_the_time_are_taken_together() {
         let (mut reader, writer) = io::pipe().unwrap();
         let sink = Sink::to_writer("stderr", Box::new(writer)).unwrap();
         let clock = Arc::new(AtomicU64::new(KNOWN));
-        let events =
-            Events::from_outputs(None, vec![sink], Level::Audit, Clock::Set(clock.clone()));
+        let events = Events::from_outputs(None, vec![sink], Level::Audit, Clock::Ticking(clock));
         let reading = std::thread::spawn(move || {
             let mut text = String::new();
             reader.read_to_string(&mut text).unwrap();
@@ -1822,10 +1831,8 @@ mod tests {
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 let events = events.clone();
-                let clock = clock.clone();
                 std::thread::spawn(move || {
                     for _ in 0..200 {
-                        clock.fetch_add(1, Ordering::Relaxed);
                         events.emit("frame_queued", json!({})).unwrap();
                     }
                 })
@@ -1840,7 +1847,8 @@ mod tests {
         rows.sort_by_key(sequence);
         let times: Vec<&str> = rows.iter().map(time).collect();
         assert!(times.iter().all(|text| well_formed(text)));
-        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
+        let inverted = times.windows(2).filter(|pair| pair[0] > pair[1]).count();
+        assert_eq!(inverted, 0, "a later sequence has an earlier time");
     }
 
     /// Every destination receives the same record, its time included.
