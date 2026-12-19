@@ -877,7 +877,15 @@ remain outside this live-origin protocol. No incompatible database is reset.
 The optional product event log retains at most a 16 MiB active segment and one
 16 MiB `.previous` segment (`mqttiumd_events_max_bytes` sets the size of
 each), with continuous sequence numbers and explicit
-rotation. A receiver requiring a complete long-run history must drain it during
+rotation. The sequence number `seq` is the order of the records. Unless
+`log_timestamp false`, each record also carries `time`, the wall clock read
+once, when the record took its sequence number: RFC 3339, UTC, microseconds,
+at a fixed width (`2026-12-19T21:57:45.161840Z`). Ordered by `seq` and by
+`time`, the records agree as long as the wall clock does not step back;
+`time` is what the clock read, and it can step, so order and gaps are read
+from `seq`. A clock set before 1970 is written as the epoch. A rotation
+marker carries the time of the record that caused it, and every destination
+of the journal receives the same line. A receiver requiring a complete long-run history must drain it during
 the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in
 the receipt reception use the normal build and its normal autocheckpoint.
