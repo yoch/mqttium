@@ -696,6 +696,159 @@ type Guard<T> = Result<T, Abort<RejectReason>>;
 
 /// Builds one recovered fact from a row; an inner error is a fact that
 /// cannot be built within its budget, in its place.
+/// The sections of a recovery inventory after its three headers, in order.
+const SECTIONS: usize = 7;
+
+/// One section of the inventory: what it selects, from where, and the key
+/// that orders it, unique in its rows. `?1` is the code of an active
+/// session and `?2` the open epoch, in every query, used or not.
+struct Section {
+    columns: &'static str,
+    /// The tables and the condition, which ends the query: a page after a
+    /// key adds a condition to it.
+    from: &'static str,
+    keys: &'static str,
+    key_count: usize,
+}
+
+impl Section {
+    fn ordered(&self, page: &str) -> String {
+        format!(
+            "SELECT {}, {} FROM {}{page} ORDER BY {}",
+            self.columns, self.keys, self.from, self.keys
+        )
+    }
+
+    /// Its rows, counted up to the ceiling.
+    fn count_sql(&self) -> String {
+        format!(
+            "SELECT count(*) FROM (SELECT {} FROM {} ORDER BY {} LIMIT {})",
+            self.columns,
+            self.from,
+            self.keys,
+            MAX_RECOVERY_INVENTORY_ROWS + 1
+        )
+    }
+
+    /// Its first rows, at most `?3`.
+    fn first_sql(&self) -> String {
+        format!("{} LIMIT ?3", self.ordered(""))
+    }
+
+    /// Its rows after the key `?4…`, at most `?3`.
+    fn after_sql(&self) -> String {
+        let bound = (0..self.key_count)
+            .map(|index| format!("?{}", index + 4))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{} LIMIT ?3",
+            self.ordered(&format!(" AND ({}) > ({bound})", self.keys))
+        )
+    }
+
+    /// Its rows from the position `?4`, at most `?3`.
+    fn offset_sql(&self) -> String {
+        format!("{} LIMIT ?3 OFFSET ?4", self.ordered(""))
+    }
+}
+
+const INVENTORY: [Section; SECTIONS] = [
+    Section {
+        columns: "r.topic, r.session, r.qos, s.revision, s.state, r.options",
+        from: "routes r LEFT JOIN sessions s ON s.id = r.session WHERE ?1 = ?1 AND ?2 = ?2",
+        keys: "r.topic, r.position",
+        key_count: 2,
+    },
+    Section {
+        columns: "id, client_id, revision, state, expiry, opened_by, detached_by, deadline, owner",
+        from: "sessions WHERE (state = ?1 OR state NOT IN (1, 2)) AND ?2 = ?2",
+        keys: "id",
+        key_count: 1,
+    },
+    Section {
+        columns: "packet_id, exchange, publication, phase",
+        from: "inbound WHERE ?1 = ?1 AND ?2 = ?2",
+        keys: "session, packet_id",
+        key_count: 2,
+    },
+    Section {
+        columns: "o.publication,o.idx,o.target,o.target_revision,c.packet_id,c.claim,c.target,\
+                  c.target_revision,o.qos,s.revision,s.state,p.expiry_domain,p.expiry_tick,\
+                  p.expiry_interval,c.started,o.phase",
+        from: "obligations o LEFT JOIN publications p ON p.id=o.publication \
+               LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
+               LEFT JOIN sessions s ON s.id=o.target \
+               WHERE ?1=?1 AND ?2=?2",
+        keys: "o.publication,o.idx",
+        key_count: 2,
+    },
+    Section {
+        columns: "epoch,owner,consumed_through,publication_through,payload_through",
+        from: "receipt_origins WHERE ?1=?1 AND ?2=?2",
+        keys: "epoch,owner",
+        key_count: 2,
+    },
+    // What is established about the operations of older epochs: the epoch
+    // is bytes 9 to 16 of the identity, compared as bytes.
+    Section {
+        columns: "o.id,o.decision,o.publication,o.exchange,o.reason,o.resource,o.facts",
+        from: "operations o WHERE ?1=?1 AND substr(o.id,9,8)!=?2 \
+               AND (substr(o.id,9,8)=zeroblob(8) OR substr(o.id,9,8)>(SELECT collected_through FROM meta WHERE one=1)) \
+               AND NOT EXISTS(SELECT 1 FROM receipt_origins r WHERE r.epoch=substr(o.id,9,8) AND r.owner=substr(o.id,17,8) AND substr(o.id,25,8)<=r.consumed_through)",
+        keys: "o.id",
+        key_count: 1,
+    },
+    Section {
+        columns: "o.id",
+        from: "fences o WHERE ?1=?1 AND substr(o.id,9,8)!=?2 \
+               AND (substr(o.id,9,8)=zeroblob(8) OR substr(o.id,9,8)>(SELECT collected_through FROM meta WHERE one=1)) \
+               AND NOT EXISTS(SELECT 1 FROM receipt_origins r WHERE r.epoch=substr(o.id,9,8) AND r.owner=substr(o.id,17,8) AND substr(o.id,25,8)<=r.consumed_through)",
+        keys: "o.id",
+        key_count: 1,
+    },
+];
+
+/// What tells that a state read again is the one read before: the revision
+/// of the store, SQLite's count of the commits of other connections, the
+/// version of the schema and the count of the rows this connection changed.
+/// Any commit by any connection moves one of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ScanToken {
+    revision: u64,
+    data_version: i64,
+    schema_version: i64,
+    changes: u64,
+}
+
+impl ScanToken {
+    /// Read before the read transaction of a page begins: a commit of
+    /// another connection that its snapshot sees then moves the token read
+    /// by the next page. `revision` is that of the snapshot.
+    fn read(conn: &Connection) -> Result<Self, Fault> {
+        Ok(Self {
+            revision: 0,
+            data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
+            schema_version: conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?,
+            changes: conn.total_changes(),
+        })
+    }
+}
+
+/// What the pages of one recovery establish once of the state they read,
+/// while that state is the one read (`ScanToken`): that it is within the
+/// bounds of an inventory and its claims and expiries are sound, the rows of
+/// each section, and where the last page stopped in a section, by the rows
+/// of the section read and the key of the last one. The next page goes on
+/// from that key; a page from any other place counts its rows from the
+/// start of the section.
+#[derive(Debug, Default)]
+struct RecoveryScan {
+    validated: Option<ScanToken>,
+    totals: [Option<usize>; SECTIONS],
+    resume: [Option<(usize, Vec<rusqlite::types::Value>)>; SECTIONS],
+}
+
 type BuildFact<'a> =
     dyn FnMut(&rusqlite::Row<'_>) -> Result<Result<RecoveredFact, RecoveryRefused>, Fault> + 'a;
 
@@ -2830,6 +2983,9 @@ pub struct StmtProfileStat {
 pub struct SqliteStore {
     conn: Connection,
     caches: RefCell<StoreCaches>,
+    /// What the last page of a recovery established of the state it read
+    /// (`RecoveryScan`).
+    recovery_scan: RefCell<Option<RecoveryScan>>,
     settings: Settings,
     durability: Durability,
     /// Whether a message-expiry sweep can find anything, known without a
@@ -3246,6 +3402,7 @@ impl SqliteStore {
         Ok(Self {
             conn,
             caches: RefCell::new(StoreCaches::default()),
+            recovery_scan: RefCell::new(None),
             settings,
             durability: Durability::Available,
             expiry,
@@ -3628,13 +3785,335 @@ impl SqliteStore {
 
     /// The recovery inventory from `start`, at most `count` facts, in the
     /// order of record 0014, each section read with its own bounded query.
+    ///
+    /// What `scan` holds of the state `token` names is not read again: the
+    /// bounds and soundness checks, the rows of each section, and the key a
+    /// section stopped at, from which a page goes on.
     fn inventory(
         conn: &Connection,
         meta: &Meta,
         start: usize,
         count: usize,
         budget: ReadBudget,
+        token: ScanToken,
+        scan: &mut RecoveryScan,
     ) -> Result<(Vec<Result<RecoveredFact, RecoveryRefused>>, bool), Fault> {
+        if scan.validated != Some(token) {
+            *scan = RecoveryScan::default();
+            Self::check_inventory_bounds(conn)?;
+            scan.validated = Some(token);
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(count)
+            .map_err(|_| ReadError::AllocationFailed)?;
+        let mut meter = reader::Meter::new(budget);
+        let mut position = 0usize;
+        let wanted = |out: &mut Vec<_>, position: &mut usize| {
+            let take = *position >= start && out.len() < count;
+            *position = position.checked_add(1).ok_or(ReadError::LimitExceeded)?;
+            Ok::<bool, ReadError>(take)
+        };
+        let refused = |_| RecoveryRefused::Read(ReadError::LimitExceeded);
+        let incarnation = meta.ledger.incarnation();
+        let open = meta.ledger.open_epoch();
+        if let Some(epoch) = open
+            && wanted(&mut out, &mut position)?
+        {
+            meter.charge(128)?;
+            out.push(Ok(RecoveredFact::Epoch { incarnation, epoch }));
+        }
+        if wanted(&mut out, &mut position)? {
+            meter.charge(128)?;
+            let bound = |value: usize| u32::try_from(value).map_err(refused);
+            out.push((|| {
+                Ok(RecoveredFact::Limits {
+                    max_targets_per_admission: bound(meta.limits.max_targets_per_admission)?,
+                    max_topic_bytes: bound(meta.limits.max_topic_bytes)?,
+                    max_payload_bytes: PayloadBytes::new(
+                        u64::try_from(meta.limits.max_payload_bytes).map_err(refused)?,
+                    ),
+                })
+            })());
+        }
+        if wanted(&mut out, &mut position)? {
+            meter.charge(128)?;
+            out.push(Ok(RecoveredFact::RouteTable {
+                revision: meta.route_revision,
+            }));
+        }
+        let max_topic_bytes = meta.limits.max_topic_bytes;
+        let active = session_state_code(SessionState::Active);
+        let epoch_bytes = open
+            .map(|epoch| epoch.to_be_bytes().to_vec())
+            .unwrap_or_default();
+        // Each section: its rows from `skip`, at most what is still wanted.
+        // A page that starts where the last one stopped in the section goes
+        // on from its key; one from another place counts the rows before it.
+        let section = |index: usize,
+                       scan: &mut RecoveryScan,
+                       out: &mut Vec<_>,
+                       position: &mut usize,
+                       build: &mut BuildFact<'_>|
+         -> Result<(), Fault> {
+            use rusqlite::types::Value;
+            let query = &INVENTORY[index];
+            let skip = start.saturating_sub(*position);
+            let room = count.saturating_sub(out.len());
+            let total = match scan.totals[index] {
+                Some(total) => total,
+                None => {
+                    let total: i64 = conn
+                        .prepare_cached(&query.count_sql())?
+                        .query_row(params![active, epoch_bytes.as_slice()], |row| row.get(0))?;
+                    let total = usize::try_from(total).map_err(|_| Fault::Corrupt)?;
+                    if total > MAX_RECOVERY_INVENTORY_ROWS {
+                        return Err(Fault::Read(ReadError::LimitExceeded));
+                    }
+                    scan.totals[index] = Some(total);
+                    total
+                }
+            };
+            if room > 0 && skip < total {
+                let limit = i64::try_from(room).map_err(|_| Fault::Corrupt)?;
+                let mut values = vec![
+                    Value::Integer(active),
+                    Value::Blob(epoch_bytes.clone()),
+                    Value::Integer(limit),
+                ];
+                let resumed = match &scan.resume[index] {
+                    Some((read, key)) if *read == skip && skip > 0 => Some(key),
+                    _ => None,
+                };
+                let sql = if skip == 0 {
+                    query.first_sql()
+                } else if let Some(key) = resumed {
+                    values.extend(key.iter().cloned());
+                    query.after_sql()
+                } else {
+                    values.push(Value::Integer(
+                        i64::try_from(skip).map_err(|_| Fault::Corrupt)?,
+                    ));
+                    query.offset_sql()
+                };
+                let mut statement = conn.prepare_cached(&sql)?;
+                let columns = statement.column_count();
+                let mut rows = statement.query(rusqlite::params_from_iter(values))?;
+                // The page ends at its last row: the key of that row is kept.
+                let end = skip + room.min(total - skip);
+                let mut read = skip;
+                while let Some(row) = rows.next()? {
+                    out.push(build(row)?);
+                    read += 1;
+                    if read == end {
+                        let key = (columns - query.key_count..columns)
+                            .map(|column| row.get::<_, Value>(column))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        scan.resume[index] = Some((read, key));
+                    }
+                }
+            }
+            *position = position
+                .checked_add(total)
+                .ok_or(ReadError::LimitExceeded)?;
+            if *position > MAX_RECOVERY_INVENTORY_ROWS {
+                return Err(Fault::Read(ReadError::LimitExceeded));
+            }
+            Ok(())
+        };
+        section(0, scan, &mut out, &mut position, &mut |row| {
+            let topic = reader::borrow_blob(row, 0, max_topic_bytes.min(budget.max_field_bytes))?;
+            budget.check_field(topic.len())?;
+            meter.charge(
+                128usize
+                    .checked_add(topic.len())
+                    .ok_or(ReadError::LimitExceeded)?,
+            )?;
+            let target = SessionId::from_be_slice(reader::borrow_blob(row, 1, 8)?)
+                .map_err(|_| Fault::Corrupt)?;
+            pubsub::route_filter(topic)?;
+            let options = pubsub::route_options(row.get(5)?)?;
+            let max_qos = code_qos(row.get(2)?)?;
+            let revision = reader::optional_blob(row, 3, 8)?;
+            let state: Option<i64> = row.get(4)?;
+            let Some(revision) = revision.filter(|_| state == Some(active)) else {
+                return Ok(Err(RecoveryRefused::Read(ReadError::InvalidData)));
+            };
+            let Ok(topic) = SharedBytes::copy_from(topic, max_topic_bytes) else {
+                return Ok(Err(RecoveryRefused::Read(ReadError::LimitExceeded)));
+            };
+            Ok(Ok(RecoveredFact::Route {
+                topic,
+                target,
+                target_revision: Revision::new(blob_u64(&revision)?),
+                max_qos,
+                options,
+            }))
+        })?;
+        section(1, scan, &mut out, &mut position, &mut |row| {
+            if code_session_state(row.get(3)?)? != SessionState::Active {
+                return Err(Fault::Corrupt);
+            }
+            let session = SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?)
+                .map_err(|_| Fault::Corrupt)?;
+            let bytes =
+                reader::borrow_blob(row, 1, MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes))?;
+            budget.check_field(bytes.len())?;
+            meter.charge(
+                128usize
+                    .checked_add(bytes.len())
+                    .ok_or(ReadError::LimitExceeded)?,
+            )?;
+            let Ok(client_id) = SharedBytes::copy_from(bytes, MAX_CLIENT_ID_BYTES) else {
+                return Ok(Err(RecoveryRefused::Read(ReadError::LimitExceeded)));
+            };
+            let owner = match sessions::owner(row, 8)? {
+                Some(name) => {
+                    meter.charge(name.len())?;
+                    let Ok(name) = SharedBytes::copy_from(
+                        &name,
+                        mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES,
+                    ) else {
+                        return Ok(Err(RecoveryRefused::Read(ReadError::AllocationFailed)));
+                    };
+                    Some(name)
+                }
+                None => None,
+            };
+            Ok(Ok(RecoveredFact::Session {
+                owner,
+                session,
+                client_id,
+                revision: Revision::new(blob_u64(reader::borrow_blob(row, 2, 8)?)?),
+                expiry: sessions::decode_expiry(row.get(4)?)?,
+                opened_by: sessions::attachment(
+                    reader::optional_blob(row, 5, 32)?.as_deref(),
+                    meta,
+                )?,
+                detached: sessions::detachment(
+                    row,
+                    6,
+                    7,
+                    sessions::decode_expiry(row.get(4)?)?,
+                    sessions::attachment(reader::optional_blob(row, 5, 32)?.as_deref(), meta)?,
+                    meta,
+                )?,
+            }))
+        })?;
+        section(2, scan, &mut out, &mut position, &mut |row| {
+            budget.check_field(32)?;
+            meter.charge(128)?;
+            let packet: i64 = row.get(0)?;
+            let packet_id = u16::try_from(packet)
+                .ok()
+                .and_then(InboundPacketId::new)
+                .ok_or(Fault::Corrupt)?;
+            Ok(Ok(RecoveredFact::InboundExchange {
+                exchange: blob_exchange(reader::borrow_blob(row, 1, 16)?)?,
+                packet_id,
+                publication: PublicationId::from_be_slice(reader::borrow_blob(row, 2, 32)?)
+                    .map_err(|_| Fault::Corrupt)?,
+                phase: code_inbound_phase(row.get(3)?)?,
+            }))
+        })?;
+        section(3, scan, &mut out, &mut position, &mut |row| {
+            budget.check_field(32)?;
+            meter.charge(160)?;
+            let delivery = DeliveryId {
+                publication: PublicationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
+                    .map_err(|_| Fault::Corrupt)?,
+                index: u32::try_from(row.get::<_, i64>(1)?).map_err(|_| Fault::Corrupt)?,
+            };
+            let target = SessionId::from_be_slice(reader::borrow_blob(row, 2, 8)?)
+                .map_err(|_| Fault::Corrupt)?;
+            let target_revision = Revision::new(blob_u64(reader::borrow_blob(row, 3, 8)?)?);
+            if code_session_state(row.get(10)?)? != SessionState::Active
+                || target_revision.get() != blob_u64(reader::borrow_blob(row, 9, 8)?)?
+            {
+                return Err(Fault::Corrupt);
+            }
+            let qos = code_qos(row.get(8)?)?;
+            let expiry = message_expiry::decode(row, 11)?;
+            let await_pubcomp =
+                code_obligation_phase(row.get(15)?)? == ObligationPhase::AwaitPubcomp;
+            let claim = match row.get_ref(4)? {
+                rusqlite::types::ValueRef::Null if await_pubcomp => return Err(Fault::Corrupt),
+                rusqlite::types::ValueRef::Null => None,
+                _ => {
+                    let operation = OperationId::from_be_slice(reader::borrow_blob(row, 5, 32)?)
+                        .map_err(|_| Fault::Corrupt)?;
+                    if operation.incarnation() != incarnation
+                        || reader::borrow_blob(row, 6, 8)? != target.to_be_bytes()
+                        || blob_u64(reader::borrow_blob(row, 7, 8)?)? != target_revision.get()
+                    {
+                        return Err(Fault::Corrupt);
+                    }
+                    Some(mqttiumd_contract::pubsub::DeliveryClaim {
+                        operation,
+                        started: message_expiry::started(row, 14)?,
+                        await_pubcomp,
+                        packet_id: u16::try_from(row.get::<_, i64>(4)?)
+                            .ok()
+                            .and_then(OutboundPacketId::new)
+                            .ok_or(Fault::Corrupt)?,
+                    })
+                }
+            };
+            if claim.is_some_and(|claim| !claim.valid_for(qos, expiry.is_some())) {
+                return Err(Fault::Corrupt);
+            }
+            Ok(Ok(RecoveredFact::OutboundDelivery {
+                delivery,
+                target,
+                target_revision,
+                qos,
+                expiry,
+                started: claim.is_some_and(|c| c.started),
+                claim,
+            }))
+        })?;
+        section(4, scan, &mut out, &mut position, &mut |row| {
+            budget.check_field(8)?;
+            meter.charge(128)?;
+            Ok(Ok(RecoveredFact::ReceiptFrontier(
+                receipts::decode_frontier(row, meta)?,
+            )))
+        })?;
+        section(5, scan, &mut out, &mut position, &mut |row| {
+            budget.check_field(32)?;
+            meter.charge(128)?;
+            let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
+                .map_err(|_| Fault::Corrupt)?;
+            let knowledge = match decision_of(row, 1)?.decode()? {
+                Decision::Committed(facts) => Knowledge::Committed(facts),
+                Decision::Rejected(reason) => Knowledge::RejectedCertain(reason),
+            };
+            Ok(Ok(RecoveredFact::Operation {
+                operation,
+                knowledge,
+            }))
+        })?;
+        section(6, scan, &mut out, &mut position, &mut |row| {
+            budget.check_field(32)?;
+            meter.charge(128)?;
+            let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
+                .map_err(|_| Fault::Corrupt)?;
+            Ok(Ok(RecoveredFact::Operation {
+                operation,
+                knowledge: Knowledge::RejectedCertain(RejectReason::Fenced),
+            }))
+        })?;
+        if start > position {
+            return Err(Fault::Corrupt);
+        }
+        let consumed = start
+            .checked_add(out.len())
+            .ok_or(ReadError::LimitExceeded)?;
+        Ok((out, position > consumed))
+    }
+
+    /// The bounds of an inventory, and the soundness of the claims and of
+    /// the expiries of the stored state: checked before any of its pages.
+    fn check_inventory_bounds(conn: &Connection) -> Result<(), Fault> {
         let mut total_rows = 3usize;
         for table in [
             "routes",
@@ -3679,342 +4158,63 @@ impl SqliteStore {
             return Err(Fault::Corrupt);
         }
         message_expiry::validate(conn, None)?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(count)
-            .map_err(|_| ReadError::AllocationFailed)?;
-        let mut meter = reader::Meter::new(budget);
-        let mut position = 0usize;
-        let wanted = |out: &mut Vec<_>, position: &mut usize| {
-            let take = *position >= start && out.len() < count;
-            *position = position.checked_add(1).ok_or(ReadError::LimitExceeded)?;
-            Ok::<bool, ReadError>(take)
+        Ok(())
+    }
+
+    /// A page of the recovery inventory, read with what `scan` holds of
+    /// the state, which it updates. The revision of the cursor is compared
+    /// first: a moved frontier is refused before anything else is read.
+    fn recover_with_scan(
+        &self,
+        cursor: Option<RecoveryCursor>,
+        limit: usize,
+        budget: ReadBudget,
+        scan: &mut RecoveryScan,
+    ) -> Result<RecoveryPage, RecoveryRefused> {
+        let refused = RecoveryRefused::Read;
+        if limit == 0 {
+            return Err(RecoveryRefused::EmptyPage);
+        }
+        budget.check_field(8).map_err(refused)?;
+        let minimum = limit
+            .checked_mul(128)
+            .ok_or_else(|| refused(ReadError::LimitExceeded))?;
+        budget.check_totals(limit, minimum).map_err(refused)?;
+        let token = ScanToken::read(&self.conn).map_err(|fault| refused(fault.read_error()));
+        let read = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|error| refused(reader::sql_error(&error)))?;
+        let meta = read_meta(&read).map_err(|fault| refused(fault.read_error()))?;
+        let revision = meta.revision;
+        let start = match cursor {
+            Some(cursor) if cursor.revision() != revision => {
+                return Err(RecoveryRefused::FrontierMoved);
+            }
+            Some(cursor) => cursor.position(),
+            None => 0,
         };
-        let refused = |_| RecoveryRefused::Read(ReadError::LimitExceeded);
-        let incarnation = meta.ledger.incarnation();
-        let open = meta.ledger.open_epoch();
-        if let Some(epoch) = open
-            && wanted(&mut out, &mut position)?
-        {
-            meter.charge(128)?;
-            out.push(Ok(RecoveredFact::Epoch { incarnation, epoch }));
+        if start > MAX_RECOVERY_INVENTORY_ROWS {
+            return Err(refused(ReadError::LimitExceeded));
         }
-        if wanted(&mut out, &mut position)? {
-            meter.charge(128)?;
-            let bound = |value: usize| u32::try_from(value).map_err(refused);
-            out.push((|| {
-                Ok(RecoveredFact::Limits {
-                    max_targets_per_admission: bound(meta.limits.max_targets_per_admission)?,
-                    max_topic_bytes: bound(meta.limits.max_topic_bytes)?,
-                    max_payload_bytes: PayloadBytes::new(
-                        u64::try_from(meta.limits.max_payload_bytes).map_err(refused)?,
-                    ),
-                })
-            })());
+        let mut facts =
+            BoundedVec::with_capacity(limit).map_err(|_| refused(ReadError::AllocationFailed))?;
+        let token = ScanToken { revision, ..token? };
+        let (inventory, more) = Self::inventory(&read, &meta, start, limit, budget, token, scan)
+            .map_err(|fault| refused(fault.read_error()))?;
+        let count = inventory.len();
+        for fact in inventory {
+            facts
+                .try_push(fact?)
+                .map_err(|_| refused(ReadError::LimitExceeded))?;
         }
-        if wanted(&mut out, &mut position)? {
-            meter.charge(128)?;
-            out.push(Ok(RecoveredFact::RouteTable {
-                revision: meta.route_revision,
-            }));
-        }
-        let max_topic_bytes = meta.limits.max_topic_bytes;
-        let active = session_state_code(SessionState::Active);
-        // Each section: its rows from `skip`, at most what is still wanted.
-        let section = |sql: &str,
-                       out: &mut Vec<_>,
-                       position: &mut usize,
-                       build: &mut BuildFact<'_>|
-         -> Result<(), Fault> {
-            let skip = start.saturating_sub(*position);
-            let room = count.saturating_sub(out.len());
-            let total: i64 = conn
-                .prepare_cached(&format!(
-                    "SELECT count(*) FROM ({sql} LIMIT {})",
-                    MAX_RECOVERY_INVENTORY_ROWS + 1
-                ))?
-                .query_row(
-                    params![
-                        active,
-                        open.map(|epoch| epoch.to_be_bytes().to_vec())
-                            .unwrap_or_default()
-                    ],
-                    |row| row.get(0),
-                )?;
-            let total = usize::try_from(total).map_err(|_| Fault::Corrupt)?;
-            if total > MAX_RECOVERY_INVENTORY_ROWS {
-                return Err(Fault::Read(ReadError::LimitExceeded));
-            }
-            if room > 0 && skip < total {
-                let mut statement = conn.prepare_cached(&format!("{sql} LIMIT ?3 OFFSET ?4"))?;
-                let limit = i64::try_from(room).map_err(|_| Fault::Corrupt)?;
-                let offset = i64::try_from(skip).map_err(|_| Fault::Corrupt)?;
-                let mut rows = statement.query(params![
-                    active,
-                    open.map(|epoch| epoch.to_be_bytes().to_vec())
-                        .unwrap_or_default(),
-                    limit,
-                    offset
-                ])?;
-                while let Some(row) = rows.next()? {
-                    out.push(build(row)?);
-                }
-            }
-            *position = position
-                .checked_add(total)
-                .ok_or(ReadError::LimitExceeded)?;
-            if *position > MAX_RECOVERY_INVENTORY_ROWS {
-                return Err(Fault::Read(ReadError::LimitExceeded));
-            }
-            Ok(())
-        };
-        // ?1 is the code of an active session and ?2 the open epoch, in
-        // every query, used or not.
-        section(
-            "SELECT r.topic, r.session, r.qos, s.revision, s.state, r.options FROM routes r
-               LEFT JOIN sessions s ON s.id = r.session
-              WHERE ?1 = ?1 AND ?2 = ?2 ORDER BY r.topic, r.position",
-            &mut out,
-            &mut position,
-            &mut |row| {
-                let topic =
-                    reader::borrow_blob(row, 0, max_topic_bytes.min(budget.max_field_bytes))?;
-                budget.check_field(topic.len())?;
-                meter.charge(
-                    128usize
-                        .checked_add(topic.len())
-                        .ok_or(ReadError::LimitExceeded)?,
-                )?;
-                let target = SessionId::from_be_slice(reader::borrow_blob(row, 1, 8)?)
-                    .map_err(|_| Fault::Corrupt)?;
-                pubsub::route_filter(topic)?;
-                let options = pubsub::route_options(row.get(5)?)?;
-                let max_qos = code_qos(row.get(2)?)?;
-                let revision = reader::optional_blob(row, 3, 8)?;
-                let state: Option<i64> = row.get(4)?;
-                let Some(revision) = revision.filter(|_| state == Some(active)) else {
-                    return Ok(Err(RecoveryRefused::Read(ReadError::InvalidData)));
-                };
-                let Ok(topic) = SharedBytes::copy_from(topic, max_topic_bytes) else {
-                    return Ok(Err(RecoveryRefused::Read(ReadError::LimitExceeded)));
-                };
-                Ok(Ok(RecoveredFact::Route {
-                    topic,
-                    target,
-                    target_revision: Revision::new(blob_u64(&revision)?),
-                    max_qos,
-                    options,
-                }))
-            },
-        )?;
-        section(
-            "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline, owner
-              FROM sessions WHERE (state = ?1 OR state NOT IN (1, 2)) AND ?2 = ?2 ORDER BY id",
-            &mut out,
-            &mut position,
-            &mut |row| {
-                if code_session_state(row.get(3)?)? != SessionState::Active {
-                    return Err(Fault::Corrupt);
-                }
-                let session = SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?)
-                    .map_err(|_| Fault::Corrupt)?;
-                let bytes =
-                    reader::borrow_blob(row, 1, MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes))?;
-                budget.check_field(bytes.len())?;
-                meter.charge(
-                    128usize
-                        .checked_add(bytes.len())
-                        .ok_or(ReadError::LimitExceeded)?,
-                )?;
-                let Ok(client_id) = SharedBytes::copy_from(bytes, MAX_CLIENT_ID_BYTES) else {
-                    return Ok(Err(RecoveryRefused::Read(ReadError::LimitExceeded)));
-                };
-                let owner = match sessions::owner(row, 8)? {
-                    Some(name) => {
-                        meter.charge(name.len())?;
-                        let Ok(name) = SharedBytes::copy_from(
-                            &name,
-                            mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES,
-                        ) else {
-                            return Ok(Err(RecoveryRefused::Read(ReadError::AllocationFailed)));
-                        };
-                        Some(name)
-                    }
-                    None => None,
-                };
-                Ok(Ok(RecoveredFact::Session {
-                    owner,
-                    session,
-                    client_id,
-                    revision: Revision::new(blob_u64(reader::borrow_blob(row, 2, 8)?)?),
-                    expiry: sessions::decode_expiry(row.get(4)?)?,
-                    opened_by: sessions::attachment(
-                        reader::optional_blob(row, 5, 32)?.as_deref(),
-                        meta,
-                    )?,
-                    detached: sessions::detachment(
-                        row,
-                        6,
-                        7,
-                        sessions::decode_expiry(row.get(4)?)?,
-                        sessions::attachment(reader::optional_blob(row, 5, 32)?.as_deref(), meta)?,
-                        meta,
-                    )?,
-                }))
-            },
-        )?;
-        section(
-            "SELECT packet_id, exchange, publication, phase FROM inbound
-              WHERE ?1 = ?1 AND ?2 = ?2 ORDER BY session, packet_id",
-            &mut out,
-            &mut position,
-            &mut |row| {
-                budget.check_field(32)?;
-                meter.charge(128)?;
-                let packet: i64 = row.get(0)?;
-                let packet_id = u16::try_from(packet)
-                    .ok()
-                    .and_then(InboundPacketId::new)
-                    .ok_or(Fault::Corrupt)?;
-                Ok(Ok(RecoveredFact::InboundExchange {
-                    exchange: blob_exchange(reader::borrow_blob(row, 1, 16)?)?,
-                    packet_id,
-                    publication: PublicationId::from_be_slice(reader::borrow_blob(row, 2, 32)?)
-                        .map_err(|_| Fault::Corrupt)?,
-                    phase: code_inbound_phase(row.get(3)?)?,
-                }))
-            },
-        )?;
-        section(
-            "SELECT \
-             o.publication,o.idx,o.target,o.target_revision,c.packet_id,c.claim,c.target,c.target_revision,o.qos,s.revision,s.state,p.expiry_domain,p.expiry_tick,p.expiry_interval,c.started,o.phase \
-             FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
-             LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
-             LEFT JOIN sessions s ON s.id=o.target \
-             WHERE ?1=?1 AND ?2=?2 ORDER BY o.publication,o.idx",
-            &mut out,
-            &mut position,
-            &mut |row| {
-                budget.check_field(32)?;
-                meter.charge(160)?;
-                let delivery = DeliveryId {
-                    publication: PublicationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                        .map_err(|_| Fault::Corrupt)?,
-                    index: u32::try_from(row.get::<_, i64>(1)?).map_err(|_| Fault::Corrupt)?,
-                };
-                let target = SessionId::from_be_slice(reader::borrow_blob(row, 2, 8)?)
-                    .map_err(|_| Fault::Corrupt)?;
-                let target_revision = Revision::new(blob_u64(reader::borrow_blob(row, 3, 8)?)?);
-                if code_session_state(row.get(10)?)? != SessionState::Active
-                    || target_revision.get() != blob_u64(reader::borrow_blob(row, 9, 8)?)?
-                {
-                    return Err(Fault::Corrupt);
-                }
-                let qos = code_qos(row.get(8)?)?;
-                let expiry = message_expiry::decode(row, 11)?;
-                let await_pubcomp =
-                    code_obligation_phase(row.get(15)?)? == ObligationPhase::AwaitPubcomp;
-                let claim = match row.get_ref(4)? {
-                    rusqlite::types::ValueRef::Null if await_pubcomp => return Err(Fault::Corrupt),
-                    rusqlite::types::ValueRef::Null => None,
-                    _ => {
-                        let operation =
-                            OperationId::from_be_slice(reader::borrow_blob(row, 5, 32)?)
-                                .map_err(|_| Fault::Corrupt)?;
-                        if operation.incarnation() != incarnation
-                            || reader::borrow_blob(row, 6, 8)? != target.to_be_bytes()
-                            || blob_u64(reader::borrow_blob(row, 7, 8)?)? != target_revision.get()
-                        {
-                            return Err(Fault::Corrupt);
-                        }
-                        Some(mqttiumd_contract::pubsub::DeliveryClaim {
-                            operation,
-                            started: message_expiry::started(row, 14)?,
-                            await_pubcomp,
-                            packet_id: u16::try_from(row.get::<_, i64>(4)?)
-                                .ok()
-                                .and_then(OutboundPacketId::new)
-                                .ok_or(Fault::Corrupt)?,
-                        })
-                    }
-                };
-                if claim.is_some_and(|claim| !claim.valid_for(qos, expiry.is_some())) {
-                    return Err(Fault::Corrupt);
-                }
-                Ok(Ok(RecoveredFact::OutboundDelivery {
-                    delivery,
-                    target,
-                    target_revision,
-                    qos,
-                    expiry,
-                    started: claim.is_some_and(|c| c.started),
-                    claim,
-                }))
-            },
-        )?;
-        section(
-            "SELECT epoch,owner,consumed_through,publication_through,payload_through \
-             FROM receipt_origins WHERE ?1=?1 AND ?2=?2 \
-             ORDER BY epoch,owner",
-            &mut out,
-            &mut position,
-            &mut |row| {
-                budget.check_field(8)?;
-                meter.charge(128)?;
-                Ok(Ok(RecoveredFact::ReceiptFrontier(
-                    receipts::decode_frontier(row, meta)?,
-                )))
-            },
-        )?;
-        // What is established about the operations of older epochs: the
-        // epoch is bytes 9 to 16 of the identity, compared as bytes.
-        section(
-            "SELECT o.id,o.decision,o.publication,o.exchange,o.reason,o.resource,o.facts FROM operations o
-              WHERE ?1=?1 AND substr(o.id,9,8)!=?2
-                AND (substr(o.id,9,8)=zeroblob(8) OR substr(o.id,9,8)>(SELECT collected_through FROM meta WHERE one=1))
-                AND NOT EXISTS(SELECT 1 FROM receipt_origins r WHERE r.epoch=substr(o.id,9,8) AND r.owner=substr(o.id,17,8) AND substr(o.id,25,8)<=r.consumed_through)
-              ORDER BY o.id",
-            &mut out,
-            &mut position,
-            &mut |row| {
-                budget.check_field(32)?;
-                meter.charge(128)?;
-                let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                    .map_err(|_| Fault::Corrupt)?;
-                let knowledge = match decision_of(row, 1)?.decode()? {
-                    Decision::Committed(facts) => Knowledge::Committed(facts),
-                    Decision::Rejected(reason) => Knowledge::RejectedCertain(reason),
-                };
-                Ok(Ok(RecoveredFact::Operation {
-                    operation,
-                    knowledge,
-                }))
-            },
-        )?;
-        section(
-            "SELECT o.id FROM fences o WHERE ?1=?1 AND substr(o.id,9,8)!=?2
-                AND (substr(o.id,9,8)=zeroblob(8) OR substr(o.id,9,8)>(SELECT collected_through FROM meta WHERE one=1))
-                AND NOT EXISTS(SELECT 1 FROM receipt_origins r WHERE r.epoch=substr(o.id,9,8) AND r.owner=substr(o.id,17,8) AND substr(o.id,25,8)<=r.consumed_through)
-              ORDER BY o.id",
-            &mut out,
-            &mut position,
-            &mut |row| {
-                budget.check_field(32)?;
-                meter.charge(128)?;
-                let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                    .map_err(|_| Fault::Corrupt)?;
-                Ok(Ok(RecoveredFact::Operation {
-                    operation,
-                    knowledge: Knowledge::RejectedCertain(RejectReason::Fenced),
-                }))
-            },
-        )?;
-        if start > position {
-            return Err(Fault::Corrupt);
-        }
-        let consumed = start
-            .checked_add(out.len())
-            .ok_or(ReadError::LimitExceeded)?;
-        Ok((out, position > consumed))
+        let position = start
+            .checked_add(count)
+            .ok_or_else(|| refused(ReadError::LimitExceeded))?;
+        let next = more.then(|| RecoveryCursor::new(revision, position));
+        read.commit()
+            .map_err(|error| refused(reader::sql_error(&error)))?;
+        Ok(RecoveryPage { facts, next })
     }
 
     fn read_snapshot(&self, budget: ReadBudget) -> Result<DurableState, Fault> {
@@ -4722,48 +4922,11 @@ impl DurableStore for SqliteStore {
         limit: usize,
         budget: ReadBudget,
     ) -> Result<RecoveryPage, RecoveryRefused> {
-        let refused = RecoveryRefused::Read;
-        if limit == 0 {
-            return Err(RecoveryRefused::EmptyPage);
-        }
-        budget.check_field(8).map_err(refused)?;
-        let minimum = limit
-            .checked_mul(128)
-            .ok_or_else(|| refused(ReadError::LimitExceeded))?;
-        budget.check_totals(limit, minimum).map_err(refused)?;
-        let read = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|error| refused(reader::sql_error(&error)))?;
-        let meta = read_meta(&read).map_err(|fault| refused(fault.read_error()))?;
-        let revision = meta.revision;
-        let start = match cursor {
-            Some(cursor) if cursor.revision() != revision => {
-                return Err(RecoveryRefused::FrontierMoved);
-            }
-            Some(cursor) => cursor.position(),
-            None => 0,
-        };
-        if start > MAX_RECOVERY_INVENTORY_ROWS {
-            return Err(refused(ReadError::LimitExceeded));
-        }
-        let mut facts =
-            BoundedVec::with_capacity(limit).map_err(|_| refused(ReadError::AllocationFailed))?;
-        let (inventory, more) = Self::inventory(&read, &meta, start, limit, budget)
-            .map_err(|fault| refused(fault.read_error()))?;
-        let count = inventory.len();
-        for fact in inventory {
-            facts
-                .try_push(fact?)
-                .map_err(|_| refused(ReadError::LimitExceeded))?;
-        }
-        let position = start
-            .checked_add(count)
-            .ok_or_else(|| refused(ReadError::LimitExceeded))?;
-        let next = more.then(|| RecoveryCursor::new(revision, position));
-        read.commit()
-            .map_err(|error| refused(reader::sql_error(&error)))?;
-        Ok(RecoveryPage { facts, next })
+        let mut scan = self.recovery_scan.borrow_mut().take().unwrap_or_default();
+        let page = self.recover_with_scan(cursor, limit, budget, &mut scan)?;
+        // Kept only once the page was read and its read committed.
+        *self.recovery_scan.borrow_mut() = Some(scan);
+        Ok(page)
     }
 
     fn read_work_with_budget(
@@ -5859,5 +6022,233 @@ mod review_tests {
 
         drop(world);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod recovery_scan_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// A store of the conformance fixture, its file kept.
+    fn fixture(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "mqttiumd-recovery-scan-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&directory).expect("isolated directory");
+        let path = directory.join("store.sqlite");
+        let world = mqttiumd_lab::store::conformance::World::new(&|incarnation, limits| {
+            SqliteStore::create(&path, incarnation, limits).expect("store created")
+        });
+        drop(world);
+        path
+    }
+
+    fn change(path: &Path, sql: &str) {
+        let raw = Connection::open(path).expect("raw writer");
+        raw.execute_batch(sql).expect("controlled change");
+    }
+
+    /// Thousands of rows in four sections: 3,000 sessions, a route each
+    /// on 50 topics (so that topics tie), 3,000 obligations of 1,500
+    /// publications, 500 inbound exchanges.
+    const BULK: &str = "
+        CREATE TEMP TABLE n(i INTEGER PRIMARY KEY);
+        WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000)
+        INSERT INTO n SELECT i FROM c;
+        INSERT INTO sessions(id,revision,state,expiry,opened_by,detached_by,deadline,owner,client_id)
+          SELECT unhex(printf('%016x', 1000 + i)), t.revision, t.state, t.expiry, t.opened_by,
+                 t.detached_by, t.deadline, t.owner, CAST('bulk-' || i AS BLOB)
+            FROM n, (SELECT * FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)) t;
+        INSERT INTO routes(topic,position,session,qos,options)
+          SELECT CAST('bulk/' || (i % 50) AS BLOB), unhex(printf('%016x', 100000 + i)),
+                 unhex(printf('%016x', 1000 + i)), 1, 0 FROM n;
+        INSERT INTO publications(id,operation,source,qos,retain,payload,topic)
+          SELECT CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
+                 || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),
+                 CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
+                 || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),
+                 zeroblob(8), 1, 0, zeroblob(32), x'61' FROM n WHERE i <= 1500;
+        INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase)
+          SELECT p.id, k.i - 1, unhex(printf('%016x', 1000 + ((2 * n.i + k.i) % 3000) + 1)),
+                 (SELECT revision FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)), 1, 1, 1
+            FROM n JOIN publications p
+              ON p.id = CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
+                 || unhex('0000000000000004') || unhex(printf('%016x', n.i)) AS BLOB),
+                 (SELECT 1 AS i UNION ALL SELECT 2) k;
+        INSERT INTO inbound(session,packet_id,exchange,publication,phase)
+          SELECT unhex(printf('%016x', 1000 + i)), 1,
+                 CAST(unhex(printf('%016x', 1000 + i)) || unhex(printf('%016x', i)) AS BLOB),
+                 (SELECT id FROM publications LIMIT 1), 1 FROM n WHERE i <= 500;
+    ";
+
+    type Paged = (Vec<RecoveredFact>, Vec<Option<RecoveryCursor>>);
+
+    /// The whole inventory in pages of `limit`; with `fresh`, each page is
+    /// read as before the scan was kept: checked again, its sections
+    /// counted again, its rows found by their offset.
+    fn paged(store: &SqliteStore, limit: usize, fresh: bool) -> Paged {
+        let mut facts = Vec::new();
+        let mut cursors = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = if fresh {
+                store
+                    .recover_with_scan(
+                        cursor,
+                        limit,
+                        ReadBudget::PAGE,
+                        &mut RecoveryScan::default(),
+                    )
+                    .expect("a page")
+            } else {
+                store.recover(cursor, limit).expect("a page")
+            };
+            facts.extend_from_slice(page.facts.as_slice());
+            cursors.push(page.next);
+            cursor = page.next;
+            if cursor.is_none() {
+                return (facts, cursors);
+            }
+        }
+    }
+
+    #[test]
+    fn pages_by_key_return_the_rows_pages_by_offset_returned() {
+        let path = fixture("bulk");
+        change(&path, BULK);
+        let store = SqliteStore::open(&path).expect("store");
+        let (reference, cursors) = paged(&store, 64, true);
+        assert!(reference.len() > 9_000, "{}", reference.len());
+        assert_eq!(paged(&store, 64, false), (reference.clone(), cursors));
+        {
+            // The pages went on by key: each section of rows was read to its
+            // end, and the next page never counted the rows before it.
+            let scan = store.recovery_scan.borrow();
+            let scan = scan.as_ref().expect("kept");
+            for section in [0, 1, 2, 3] {
+                let total = scan.totals[section].expect("counted");
+                assert!(total >= 500);
+                assert_eq!(scan.resume[section].as_ref().map(|r| r.0), Some(total));
+            }
+        }
+        for limit in [7, 997] {
+            assert_eq!(paged(&store, limit, false).0, reference, "pages of {limit}");
+        }
+        assert_eq!(paged(&store, 997, true).0, reference);
+        // Cursors read again, out of turn and at arbitrary positions: each
+        // page is the one an offset gives.
+        let revision = read_meta(&store.conn).expect("meta").revision;
+        for position in [
+            64,
+            3,
+            128,
+            64,
+            64,
+            5000,
+            4999,
+            4999,
+            reference.len() - 1,
+            0,
+            3003,
+        ] {
+            let cursor = (position > 0).then(|| RecoveryCursor::new(revision, position));
+            let page = store.recover(cursor, 64).expect("a page");
+            let fresh = store
+                .recover_with_scan(cursor, 64, ReadBudget::PAGE, &mut RecoveryScan::default())
+                .expect("a page");
+            assert_eq!(page, fresh, "at {position}");
+            let end = (position + 64).min(reference.len());
+            assert_eq!(page.facts.as_slice(), &reference[position..end]);
+        }
+        // Past the end, as before.
+        let past = Some(RecoveryCursor::new(revision, reference.len() + 1));
+        assert_eq!(
+            store.recover(past, 64),
+            store.recover_with_scan(past, 64, ReadBudget::PAGE, &mut RecoveryScan::default())
+        );
+    }
+
+    /// A page after a key seeks the key in the ordering index of its
+    /// section: it reads no row before it.
+    #[test]
+    fn a_page_after_a_key_seeks_it() {
+        let path = fixture("plans");
+        let conn = Connection::open(&path).expect("raw reader");
+        for section in &INVENTORY {
+            let mut statement = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", section.after_sql()))
+                .expect("plan");
+            let unbound = vec![rusqlite::types::Value::Null; statement.parameter_count()];
+            let details: Vec<String> = statement
+                .query_map(rusqlite::params_from_iter(unbound), |row| {
+                    row.get::<_, String>(3)
+                })
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("details");
+            assert!(
+                details
+                    .first()
+                    .is_some_and(|first| first.starts_with("SEARCH")
+                        && !details.iter().any(|d| d.contains("TEMP B-TREE"))),
+                "{}: {details:?}",
+                section.keys
+            );
+        }
+    }
+
+    /// A write of another connection between two pages, with the revision
+    /// moved, still moves the frontier.
+    #[test]
+    fn an_external_revision_change_between_pages_moves_the_frontier() {
+        let path = fixture("external-revision");
+        let store = SqliteStore::open(&path).expect("store");
+        let first = store.recover(None, 2).expect("a page");
+        let revision = read_meta(&store.conn).expect("meta").revision;
+        change(
+            &path,
+            &format!(
+                "UPDATE meta SET revision = x'{:016x}'",
+                revision.checked_add(1).expect("small")
+            ),
+        );
+        assert_eq!(
+            store.recover(first.next, 2),
+            Err(RecoveryRefused::FrontierMoved)
+        );
+    }
+
+    /// Writes of another connection between two pages that leave the
+    /// revision as it was: an orphan claim, a corrupt expiry, each found by
+    /// a check of the whole store. The next page is refused, as a page that
+    /// checks again refuses it.
+    #[test]
+    fn an_external_corruption_between_pages_is_refused_by_the_next_page() {
+        for corruption in [
+            "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
+             VALUES (zeroblob(32), 0, zeroblob(8), zeroblob(8), 1, zeroblob(32))",
+            "UPDATE publications SET expiry_domain = zeroblob(32), expiry_tick = zeroblob(8), \
+             expiry_interval = 1",
+        ] {
+            let path = fixture("external-corruption");
+            change(&path, BULK);
+            let store = SqliteStore::open(&path).expect("store");
+            let first = store.recover(None, 64).expect("a page");
+            let second = store.recover(first.next, 64).expect("a page");
+            change(&path, corruption);
+            let expected = store.recover_with_scan(
+                second.next,
+                64,
+                ReadBudget::PAGE,
+                &mut RecoveryScan::default(),
+            );
+            assert!(expected.is_err(), "{corruption}");
+            assert_eq!(store.recover(second.next, 64), expected, "{corruption}");
+        }
     }
 }
