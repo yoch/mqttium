@@ -26,6 +26,12 @@ struct Broker {
 
 impl Broker {
     fn start() -> Self {
+        Self::start_with("")
+    }
+
+    /// `start`, with `conf` (lines of a configuration file, if any)
+    /// given with `-c`.
+    fn start_with(conf: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-tls-close-wire-{}-{}",
             std::process::id(),
@@ -42,6 +48,11 @@ impl Broker {
             .expect("python3 runs the demonstration PKI");
         assert!(made.success(), "credentials made");
         let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+        if !conf.is_empty() {
+            let file = dir.join("bounds.conf");
+            std::fs::write(&file, conf).expect("configuration file");
+            command.arg("-c").arg(file);
+        }
         command.args([
             "--db",
             dir.join("store.sqlite").to_str().unwrap(),
@@ -201,6 +212,31 @@ impl Broker {
             .status()
             .expect("kill");
         assert!(status.success(), "kill {name}");
+    }
+
+    /// Waits until every thread of the broker is stopped (state `T` in
+    /// `/proc/<pid>/task/<tid>/stat`): `kill` returns once the stop is
+    /// sent, and the threads stop only once one of them runs to take it.
+    fn wait_stopped(&self) {
+        let tasks = format!("/proc/{}/task", self.child.id());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let all = std::fs::read_dir(&tasks).expect("task list").all(|task| {
+                let stat = std::fs::read_to_string(task.expect("task").path().join("stat"))
+                    .unwrap_or_default();
+                // `tid (name) state …`; the name may hold spaces and parentheses.
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| rest.starts_with('T'))
+            });
+            if all {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the broker did not stop"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -564,13 +600,21 @@ fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command 
 /// The client's last handshake flight, sent in time while the broker is
 /// stopped past the handshake bound (2 s), is read when the broker
 /// continues and completes the handshake: the bound is judged after what
-/// the peer sent has been read, not before.
+/// the peer sent has been read, not before. The flight is written only
+/// once every thread of the broker is stopped, so it cannot be read
+/// before the stall; the stall lasts past the bound from that instant.
+/// The CONNECT deadline is set to 30 s, so that a late continue does not
+/// reach it: only the handshake bound is passed.
 #[test]
 fn a_handshake_flight_sent_during_a_broker_stall_completes_the_handshake() {
-    let broker = Broker::start();
+    const HANDSHAKE_BOUND: Duration = Duration::from_secs(2);
+    let broker = Broker::start_with(&format!(
+        "allow_anonymous false\nmqttiumd_tls_handshake_timeout {}\nmqttiumd_connect_timeout 30\n",
+        HANDSHAKE_BOUND.as_secs()
+    ));
     let mut socket = TcpStream::connect(broker.addr).unwrap();
     socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let mut connection = broker.connection("dashboard");
     // ClientHello out, the server's flight in, until the client owes its
@@ -592,11 +636,14 @@ fn a_handshake_flight_sent_during_a_broker_stall_completes_the_handshake() {
     }
     assert!(connection.wants_write(), "the client owes no flight");
     broker.signal("-STOP");
+    broker.wait_stopped();
+    let stopped = std::time::Instant::now();
     while connection.wants_write() {
         connection.write_tls(&mut socket).unwrap();
     }
-    // Past the handshake bound (2 s), within the CONNECT deadline (3 s).
-    std::thread::sleep(Duration::from_millis(2400));
+    // Past the handshake bound, counted from the stop.
+    std::thread::sleep(HANDSHAKE_BOUND + Duration::from_millis(400));
+    assert!(stopped.elapsed() > HANDSHAKE_BOUND);
     broker.signal("-CONT");
     let mut client = rustls::StreamOwned::new(connection, socket);
     send(&mut client, &connect(b"dashboard"));
