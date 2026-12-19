@@ -3,7 +3,7 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The password check of a CONNECT made off the coordinator (auth/pool.rs, auth/gate.rs, runtime.rs): submission (one slot of the source, one job in the bounded queue, then the entry of AuthState::waiting, or busy), two workers that dequeue a job and then read its cancel flag and their clock, drop a job whose connection has gone or whose deadline has passed without sending anything, and otherwise push the verdict on a bounded lane, waiting while it is full, then wake the coordinator; the pass, on one clock reading (the drain of the lane only when a CONNECT waits, read one verdict at a time until empty so that a worker waiting on a full lane joins the batch, settle and its retry under a reloaded table, the reload's install, the takes on a fresh clock and the CONNECT deadlines on the pass's), its sleep in both serving modes, and the broker's stop that drops the lane and the pool. The implementation's order passes, in both modes, at depth at least the workers and a lane of depth plus workers: at most PerSource checks per source and the source counts equal to what waits; no CONNECT decided under a table no longer in force; every check has never two outcomes and never none; a CONNECT answered busy for a full queue, at its submission or at a retry, only when no queued job is of a gone connection; a verdict of a waiting CONNECT never lies on the lane while the coordinator blocks without a signal on its way; every check ends in a quiet system; every verdict of a waiting CONNECT on the lane is received by the drain with time stopped before its deadline; and, with the lane's receiver dropped before the pool, the stop ends while a worker waits on a full lane. Witnessed branches: per-source refusal, a retry admitted by removing the job of a CONNECT closed at its budget (staggered deadlines, a delayed take and a reload in one run), a full queue at submission and at a retry, a retry queued again, a retry decided without a hash, a job dropped as late, a verdict left by the gate, a source reused after an expiry, an arrival during a delayed take, a CONNECT closed at its budget while its verdict is on the lane, a late decision and one in a pass the bound began, a full lane, a stop while a worker waits on it. Defective variants keep their counterexample: the wake before the push and no wake (a lost wake-up, which the budget still bounds, and whose effect is a late decision, not a close), the waiting entry inserted after the gate (and before that pass ends), the wait not bounded by the CONNECT deadline, a stale verdict discarded or accepted, a decision used after a reload of the same pass, a retry that keeps its source's slot when decided without a hash or answered busy under load, a retry refused at depth beside the job of a gone connection. The order as shipped, the pool joined before the lane's receiver drops, deadlocks the stop. Not covered by the model: a client's own close (the same release as the budget's, without time), several listeners, the queue depth changed by a reload.",
+  "summary": "The password check of a CONNECT made off the coordinator (auth/pool.rs, auth/gate.rs, runtime.rs): submission (one slot of the source, one job in the bounded queue, then the entry of AuthState::waiting, or busy), two workers that dequeue a job and then read its cancel flag and their clock, drop a job whose connection has gone or whose deadline has passed without sending anything, and otherwise push the verdict on a bounded lane, waiting while it is full, then wake the coordinator; the pass, on one clock reading (the drain of the lane only when a CONNECT waits, read one verdict at a time until empty so that a worker waiting on a full lane joins the batch, settle and its retry under a reloaded table, the reload's install, the takes on a fresh clock and the CONNECT deadlines on the pass's), its sleep in both serving modes, and the broker's stop that drops the lane and the pool. The implementation's order passes, in both modes, at depth at least the workers and a lane of depth plus workers: at most PerSource checks per source and the source counts equal to what waits; no CONNECT decided under a table no longer in force; every check has never two outcomes and never none; a CONNECT answered busy for a full queue, at its submission or at a retry, only when no queued job is of a gone connection; a verdict of a waiting CONNECT never lies on the lane while the coordinator blocks without a signal on its way; every check ends in a quiet system; every verdict of a waiting CONNECT on the lane is received by the drain with time stopped before its deadline; and, with the lane's receiver dropped before the pool, the stop ends while a worker waits on a full lane. Witnessed branches: per-source refusal, a retry admitted by removing the job of a CONNECT closed at its budget (staggered deadlines, a delayed take and a reload in one run), a full queue at submission and at a retry, a retry queued again, a retry decided without a hash, a job dropped as late, a verdict left by the gate, a source reused after an expiry, an arrival during a delayed take, a CONNECT closed at its budget while its verdict is on the lane, a late decision and one in a pass the bound began, a full lane, a stop while a worker waits on it. Defective variants keep their counterexample: the wake before the push and no wake (a lost wake-up, which the budget still bounds, and whose effect is a late decision, not a close), the waiting entry inserted after the gate (and before that pass ends), the wait not bounded by the CONNECT deadline, a stale verdict discarded or accepted, a decision used after a reload of the same pass, a retry that keeps its source's slot when decided without a hash or answered busy under load, a retry refused at depth beside the job of a gone connection. The order as shipped, the pool joined before the lane's receiver drops, deadlocks the stop. Eviction on retry is model-checked at depth 1 with one worker; the preservation of a live sibling job at the production depth is carried by the runtime replay runtime_tests/check_retry_order.rs::a_retry_takes_the_place_of_a_closed_connects_requeued_job (being integrated). Not covered by the model: a client's own close (the same release as the budget's, without time), several listeners, the queue depth changed by a reload.",
   "issues": [
     648
   ],
@@ -73,7 +73,7 @@
       "test": "a_signal_raised_before_the_wait_is_consumed_without_waiting"
     }
   ],
-  "not_replayed": "No deterministic test replays mut-insert-late, mut-leak-source-on-retry-full, or the retry half of mut-keep-cancelled-on-retry (its submission half is pinned by a_flood_of_costly_connects_does_not_starve_a_good_one). mut-late-drop-no-budget has no served-loop test: the cited runtime tests drive connections_at by turns and never sleep. The lost wake-ups are covered by Loom harnesses, not by a replay of the served loop, and the single-owner sleep has no replay of its own.",
+  "not_replayed": "No deterministic test replays mut-insert-late, mut-leak-source-on-retry-full, or the retry half of mut-keep-cancelled-on-retry (its submission half is pinned by a_flood_of_costly_connects_does_not_starve_a_good_one). mut-late-drop-no-budget has no served-loop test: the cited runtime tests drive connections_at by turns and never sleep. The lost wake-ups are covered by Loom harnesses, not by a replay of the served loop, and the single-owner sleep has no replay of its own. The preservation of a live queued job beside an evicted one at production depth rests on runtime_tests/check_retry_order.rs::a_retry_takes_the_place_of_a_closed_connects_requeued_job, which is being integrated.",
   "mutant_actions": {
     "InsertWaiting": "InsertLate only: the entry of waiting inserted a pass after its job",
     "UseDecision": "UseAfterReload only: a decision kept past the reload of its pass"
@@ -99,7 +99,8 @@
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
-        "NoBusyBesideCancelled"
+        "NoBusyBesideCancelled",
+        "NoLiveEviction"
       ],
       "disabled_actions": {
         "OwnerSleep": "threaded mode: the single owner's sleep",
@@ -129,7 +130,8 @@
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
-        "NoBusyBesideCancelled"
+        "NoBusyBesideCancelled",
+        "NoLiveEviction"
       ],
       "disabled_actions": {
         "Wait": "single-owner mode: the threaded wait",
@@ -157,7 +159,8 @@
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
-        "NoBusyBesideCancelled"
+        "NoBusyBesideCancelled",
+        "NoLiveEviction"
       ],
       "disabled_actions": {
         "OwnerSleep": "threaded mode: the single owner's sleep",
@@ -187,7 +190,8 @@
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
-        "NoBusyBesideCancelled"
+        "NoBusyBesideCancelled",
+        "NoLiveEviction"
       ],
       "disabled_actions": {
         "OwnerSleep": "threaded mode: the single owner's sleep",
@@ -214,7 +218,8 @@
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
-        "NoBusyBesideCancelled"
+        "NoBusyBesideCancelled",
+        "NoLiveEviction"
       ],
       "disabled_actions": {
         "Wait": "single-owner mode: the threaded wait",
@@ -239,7 +244,8 @@
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
-        "NoBusyBesideCancelled"
+        "NoBusyBesideCancelled",
+        "NoLiveEviction"
       ],
       "disabled_actions": {
         "OwnerSleep": "threaded mode: the single owner's sleep",
@@ -411,7 +417,8 @@
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
-        "NoBusyBesideCancelled"
+        "NoBusyBesideCancelled",
+        "NoLiveEviction"
       ],
       "disabled_actions": {
         "OwnerSleep": "threaded mode: the single owner's sleep",
@@ -433,7 +440,8 @@
         "NeverTwoOutcomes",
         "NeverNoOutcome",
         "NoLostWakeup",
-        "NoBusyBesideCancelled"
+        "NoBusyBesideCancelled",
+        "NoLiveEviction"
       ],
       "disabled_actions": {
         "OwnerSleep": "threaded mode: the single owner's sleep",
@@ -447,6 +455,88 @@
         "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
         "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
       }
+    },
+    {
+      "config": "MAuthPool-repaired-contend-progress.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "QuietAuthProgress",
+      "disabled_actions": {
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-contend-prompt.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "VerdictReceived",
+      "disabled_actions": {
+        "OwnerSleep": "threaded mode: the single owner's sleep",
+        "OwnerCheck": "threaded mode: the single owner's sleep",
+        "OwnerWoken": "threaded mode: the single owner's sleep",
+        "OwnerPolled": "threaded mode: the single owner's sleep",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-contend-progress-single.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "QuietAuthProgress",
+      "disabled_actions": {
+        "Wait": "single-owner mode: the threaded wait",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)"
+      }
+    },
+    {
+      "config": "MAuthPool-repaired-contend-prompt-single.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "VerdictReceived",
+      "disabled_actions": {
+        "Wait": "single-owner mode: the threaded wait",
+        "Shutdown": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "DropLane": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "PoolStop": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Join": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerPushFail": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "WorkerExit": "StopPool = FALSE: the stop has its own configuration (repaired-bounded-lane)",
+        "Expire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline",
+        "TimerFire": "FreezeBeforeExpiry: time never reaches a waiting CONNECT's deadline"
+      }
+    },
+    {
+      "config": "MAuthPool-reach-contended-retry.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoContendedRetryWitness"
+    },
+    {
+      "config": "MAuthPool-reach-contended-retry-prompt.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoContendedRetryWitness"
     },
     {
       "config": "MAuthPool-reach-waiting.cfg",
@@ -763,7 +853,7 @@
       "invariant": "NoBusyBesideCancelled",
       "pending": {
         "date": "2026-12-18",
-        "reason": "a_flood_of_costly_connects_does_not_starve_a_good_one (tests/credentials_wire.rs) pins the submission; the test owed forces the retry: a CONNECT hashed under table 1, a SIGHUP that keeps the file, the queue at depth held by the job of a CONNECT closed since, then the drain that retries the first: it must be queued again and decided, and is answered busy when AuthState::retry's submission keeps the cancelled job"
+        "reason": "a_flood_of_costly_connects_does_not_starve_a_good_one (tests/credentials_wire.rs) pins the submission; the retry is runtime_tests/check_retry_order.rs::a_retry_takes_the_place_of_a_closed_connects_requeued_job, being integrated; it forces: a CONNECT hashed under table 1, a SIGHUP that keeps the file, the queue at depth held by the job of a CONNECT closed since, then the drain that retries the first: it must be queued again and decided, and is answered busy when AuthState::retry's submission keeps the cancelled job"
       }
     },
     {
