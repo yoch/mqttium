@@ -72,6 +72,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -2894,6 +2895,17 @@ fn settle(conn: &Connection) -> Result<Settings, OpenError> {
         return Err(OpenError::Setting {
             name: "synchronous",
             read_back: synchronous.to_string(),
+        });
+    }
+    // Without it SQLite plans a statement with the value bound to its LIMIT
+    // and compiles it again each time another value is bound: the statement
+    // cache would keep nothing. Plans no longer read bound values; results
+    // never depended on them.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
+    if !conn.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)? {
+        return Err(OpenError::Setting {
+            name: "enable_qpsg",
+            read_back: "0".to_owned(),
         });
     }
     let sqlite_version: String = conn.query_row("SELECT sqlite_version()", [], |row| row.get(0))?;
@@ -6200,6 +6212,86 @@ mod recovery_scan_tests {
                 section.keys
             );
         }
+    }
+
+    /// The statements of the inventory and of the expiry sweep, each run with
+    /// several limits on the store's connection and on one opened as the
+    /// store opened its own before: the same rows and the same plans; the
+    /// store's are compiled once, the other's again at each new limit.
+    #[test]
+    fn a_statement_bound_to_another_limit_is_not_compiled_again() {
+        use rusqlite::StatementStatus;
+        use rusqlite::types::Value;
+        let path = fixture("bound-limits");
+        change(&path, BULK);
+        let store = SqliteStore::open(&path).expect("store");
+        let reference = Connection::open(&path).expect("as before");
+        reference.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+        assert!(
+            !reference
+                .db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)
+                .expect("read")
+        );
+        let active = Value::Integer(session_state_code(SessionState::Active));
+        let mut statements: Vec<(String, Vec<Value>)> = Vec::new();
+        for section in &INVENTORY {
+            let base = vec![active.clone(), Value::Blob(Vec::new())];
+            statements.push((section.first_sql(), base.clone()));
+            let mut skipped = base;
+            skipped.push(Value::Null);
+            statements.push((section.offset_sql(), skipped));
+        }
+        statements.push((
+            "SELECT id FROM publications WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT ?2".to_owned(),
+            vec![Value::Null],
+        ));
+        let limits = [64, 3, 0, 1, 997, 64];
+        let mut recompiled = 0;
+        for (sql, fixed) in &statements {
+            let run = |conn: &Connection, limit: i64| {
+                let mut values = fixed.clone();
+                let at = if sql.contains("OFFSET") {
+                    values.len() - 1
+                } else {
+                    values.len()
+                };
+                values.insert(at, Value::Integer(limit));
+                if sql.contains("OFFSET") {
+                    *values.last_mut().expect("offset") = Value::Integer(limit / 2);
+                }
+                let mut statement = conn.prepare_cached(sql).expect("statement");
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                        (0..row.as_ref().column_count())
+                            .map(|column| row.get::<_, Value>(column))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .expect("rows")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("values");
+                let plan = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .expect("plan")
+                    .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                        row.get::<_, String>(3)
+                    })
+                    .expect("plan rows")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("details");
+                (rows, plan)
+            };
+            for limit in limits {
+                assert_eq!(run(&store.conn, limit), run(&reference, limit), "{sql}");
+            }
+            let compiled = |conn: &Connection| {
+                conn.prepare_cached(sql)
+                    .expect("cached")
+                    .get_status(StatementStatus::RePrepare)
+            };
+            assert_eq!(compiled(&store.conn), 0, "{sql}");
+            recompiled += compiled(&reference);
+        }
+        assert!(recompiled >= statements.len() as i32, "{recompiled}");
     }
 
     /// A write of another connection between two pages, with the revision

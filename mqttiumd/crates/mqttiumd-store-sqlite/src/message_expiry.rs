@@ -253,14 +253,14 @@ fn candidate(
             return Err(Fault::Corrupt);
         }
     }
-    let orphan: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM outbound c \
-         LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
-         WHERE c.publication=?1 AND o.publication IS NULL \
-         LIMIT 1)",
-        [id.to_be_bytes().as_slice()],
-        |row| row.get(0),
-    )?;
+    let orphan: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM outbound c \
+             LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
+             WHERE c.publication=?1 AND o.publication IS NULL \
+             LIMIT 1)",
+        )?
+        .query_row([id.to_be_bytes().as_slice()], |row| row.get(0))?;
     if orphan {
         return Err(Fault::Corrupt);
     }
@@ -380,11 +380,8 @@ pub(super) fn sweep(
     }
     let last = candidates.as_slice().last().map(|(id, _, _)| *id);
     let more = if let Some(last) = last {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM publications WHERE id>?1 LIMIT 1)",
-            [last.to_be_bytes().as_slice()],
-            |row| row.get(0),
-        )?
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM publications WHERE id>?1 LIMIT 1)")?
+            .query_row([last.to_be_bytes().as_slice()], |row| row.get(0))?
     } else {
         false
     };
@@ -410,16 +407,19 @@ pub(super) fn sweep(
                 result.quarantined += 1;
             }
             ExpiryState::Expired => {
-                let uncertain: i64 = conn.query_row(
-                    "SELECT count(*) FROM (SELECT 1 \
-                     FROM outbound WHERE publication=?1 AND started=0 \
-                     LIMIT ?2)",
-                    params![
-                        id.to_be_bytes().as_slice(),
-                        MESSAGE_EXPIRY_SWEEP_DELIVERIES as i64 + 1
-                    ],
-                    |row| row.get(0),
-                )?;
+                let uncertain: i64 = conn
+                    .prepare_cached(
+                        "SELECT count(*) FROM (SELECT 1 \
+                         FROM outbound WHERE publication=?1 AND started=0 \
+                         LIMIT ?2)",
+                    )?
+                    .query_row(
+                        params![
+                            id.to_be_bytes().as_slice(),
+                            MESSAGE_EXPIRY_SWEEP_DELIVERIES as i64 + 1
+                        ],
+                        |row| row.get(0),
+                    )?;
                 let uncertain = u32::try_from(uncertain).map_err(|_| Fault::Corrupt)?;
                 if uncertain as usize > MESSAGE_EXPIRY_SWEEP_DELIVERIES {
                     return Err(ReadError::LimitExceeded.into());
