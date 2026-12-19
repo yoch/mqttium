@@ -345,3 +345,215 @@ fn a_decision_walks_a_bounded_number_of_waiting_operations() {
         assert!(most <= 33 + 12, "a decision inspected {most} entries");
     });
 }
+
+/// Nothing of the lifecycle in flight or waiting, every answer applied.
+fn lifecycle_settled(r: &Runtime<'_>) -> bool {
+    r.session_requests.is_empty()
+        && r.will_connects.is_empty()
+        && r.lifecycle_inflight.is_empty()
+        && !r.owner.session_status().lifecycle_pending
+        && r.lifecycle.is_empty()
+        && r.closing_facts() == 0
+        && r.owner.outbox_is_empty()
+}
+
+/// Every Will check of a waiting CONNECT answered.
+fn will_checks_read(runtime: &mut Runtime<'_>) {
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.will_connects.values().any(|w| w.awaiting) {
+        runtime.writer_results().unwrap();
+        assert!(Instant::now() < deadline, "a Will check did not come");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The store full: `crate::writer::SESSIONS` sessions named `full-n`, of
+/// no expiry, each detached by a DISCONNECT (nothing is ever due), opened
+/// sixteen at a time.
+fn full_of_detached(runtime: &mut Runtime<'_>) {
+    let capacity = crate::writer::SESSIONS;
+    let mut filled = 0usize;
+    while filled < capacity {
+        let wave = (capacity - filled).min(16);
+        let mut clients = Vec::with_capacity(wave);
+        for _ in 0..wave {
+            let (generation, socket) = peer(runtime);
+            runtime
+                .connect(
+                    generation,
+                    quiet_connect(format!("full-{filled}").as_bytes()),
+                )
+                .unwrap();
+            clients.push((generation, socket));
+            filled += 1;
+        }
+        until_within(runtime, PATIENCE, lifecycle_settled);
+        for (generation, socket) in &mut clients {
+            let (first, body) = served_frame(runtime, socket);
+            assert_eq!((first, &body[..2]), (0x20, &[0, 0][..]));
+            runtime.packet(*generation, 0xe0, vec![]).unwrap();
+        }
+        until_within(runtime, PATIENCE, |r| {
+            lifecycle_settled(r) && clients.iter().all(|(g, _)| !r.peers.contains_key(g))
+        });
+    }
+    assert_eq!(runtime.sessions.len(), capacity, "the store is not full");
+    assert_eq!(runtime.lifecycle.expiries_waiting(), 0, "something is due");
+}
+
+/// Property (ADR 0030, the fresh CONNECT on a full store, on an idle
+/// lifecycle): with every session place held, nothing due and nothing
+/// live or waiting in the lifecycle, a fresh CONNECT is admitted by the
+/// first decision, alone, and refused at once by the store with CONNACK
+/// 0x97 (Quota exceeded); no session is created.
+#[test]
+fn a_fresh_connect_on_a_full_store_with_an_idle_lifecycle_is_refused_at_once_with_quota_exceeded() {
+    let capacity = crate::writer::SESSIONS;
+    with_runtime_sessions(
+        128,
+        u32::try_from(capacity).unwrap(),
+        TestWriter::Log,
+        Hooks::default(),
+        |runtime, _| {
+            full_of_detached(runtime);
+            assert_eq!(
+                runtime.owner.lifecycle_count(),
+                0,
+                "the lifecycle is not idle"
+            );
+            assert!(runtime.lifecycle.is_empty(), "the lifecycle is not idle");
+            runtime.lifecycle_plans.clear();
+            let (fresh, mut socket) = peer(runtime);
+            runtime.connect(fresh, quiet_connect(b"fresh")).unwrap();
+            will_checks_read(runtime);
+            runtime.drain_inputs().unwrap();
+            let decisions = runtime.lifecycle_plans.clone();
+            assert!(
+                matches!(
+                    decisions.first(),
+                    Some(lifecycle_queue::waiting::Decision::Admit(members))
+                        if matches!(members[..], [lifecycle_queue::waiting::Place::Open(_)])
+                ),
+                "the first decision does not admit the fresh open alone: {decisions:?}"
+            );
+            until(runtime, lifecycle_settled);
+            let (first, body) = served_frame(runtime, &mut socket);
+            assert_eq!(
+                (first, &body[..2]),
+                (0x20, &[0, 0x97][..]),
+                "the fresh open on a full store is not refused for quota"
+            );
+            assert!(
+                runtime
+                    .lifecycle_plans
+                    .iter()
+                    .all(|d| *d != lifecycle_queue::waiting::Decision::Hold),
+                "the fresh open was held: {:?}",
+                runtime.lifecycle_plans
+            );
+            assert_eq!(runtime.sessions.len(), capacity);
+        },
+    );
+}
+
+/// Property (ADR 0030 with ADR 0069 §3, the fresh CONNECT on a full store
+/// beside live operations of other clients): two resumes of detached
+/// sessions are live (their effects held); a fresh CONNECT arrives, the
+/// oldest eligible operation of the interactive class, which leads: it
+/// needs an empty lifecycle, so the choice holds and admits nothing beside
+/// the live two, not even the resume of a third detached session arriving
+/// behind it, which could join them. Once the two commit and the
+/// lifecycle drains, the fresh open is the first member of the next set,
+/// admitted onto the empty lifecycle; the resume behind it, which needs
+/// no empty lifecycle, joins that set (as beside any fresh open at
+/// capacity). The store refuses the fresh open with 0x97 and commits the
+/// three resumes with Session Present; the store stays full.
+#[test]
+fn a_fresh_connect_on_a_full_store_holds_the_choice_until_the_live_operations_drain() {
+    use lifecycle_queue::waiting::{Decision, Place};
+    let capacity = crate::writer::SESSIONS;
+    with_runtime_sessions(
+        128,
+        u32::try_from(capacity).unwrap(),
+        TestWriter::Log,
+        Hooks::default(),
+        |runtime, _| {
+            full_of_detached(runtime);
+            runtime.hold_effects = true;
+            let mut resumed = Vec::new();
+            for client in ["full-0", "full-1"] {
+                let (generation, socket) = peer(runtime);
+                runtime
+                    .connect(generation, quiet_connect(client.as_bytes()))
+                    .unwrap();
+                resumed.push(socket);
+            }
+            will_checks_read(runtime);
+            runtime.drain_inputs().unwrap();
+            assert_eq!(
+                runtime.owner.lifecycle_count(),
+                2,
+                "the two resumes are not live"
+            );
+
+            runtime.lifecycle_plans.clear();
+            let (fresh, mut fresh_socket) = peer(runtime);
+            runtime.connect(fresh, quiet_connect(b"fresh")).unwrap();
+            will_checks_read(runtime);
+            runtime.drain_inputs().unwrap();
+            assert_eq!(
+                runtime.lifecycle_plans.last(),
+                Some(&Decision::Hold),
+                "the fresh open beside live flights does not hold the choice"
+            );
+            assert_eq!(runtime.owner.lifecycle_count(), 2);
+
+            // A later arrival that could join the live two.
+            let (behind, mut behind_socket) = peer(runtime);
+            runtime.connect(behind, quiet_connect(b"full-2")).unwrap();
+            will_checks_read(runtime);
+            runtime.drain_inputs().unwrap();
+            assert_eq!(
+                runtime.owner.lifecycle_count(),
+                2,
+                "an operation behind the fresh open was started beside the live ones: {:?}",
+                runtime.lifecycle_plans
+            );
+            assert!(
+                runtime
+                    .lifecycle_plans
+                    .iter()
+                    .all(|d| !matches!(d, Decision::Admit(_))),
+                "something was admitted beside the live ones: {:?}",
+                runtime.lifecycle_plans
+            );
+
+            // The live two commit; the lifecycle drains and the next set
+            // starts with the fresh open.
+            runtime.hold_effects = false;
+            group(runtime);
+            let members = last_admitted(runtime);
+            match members[..] {
+                [Place::Open(first), Place::Open(second)] => assert!(
+                    first < second,
+                    "the fresh open is not the first of its set: {members:?}"
+                ),
+                _ => panic!("the set after the drain: {members:?}"),
+            }
+            until(runtime, lifecycle_settled);
+            for socket in &mut resumed {
+                let (first, body) = served_frame(runtime, socket);
+                assert_eq!((first, &body[..2]), (0x20, &[1, 0][..]));
+            }
+            let (first, body) = served_frame(runtime, &mut fresh_socket);
+            assert_eq!(
+                (first, &body[..2]),
+                (0x20, &[0, 0x97][..]),
+                "the fresh open on a full store is not refused for quota"
+            );
+            let (first, body) = served_frame(runtime, &mut behind_socket);
+            assert_eq!((first, &body[..2]), (0x20, &[1, 0][..]));
+            assert_eq!(runtime.sessions.len(), capacity);
+        },
+    );
+}
