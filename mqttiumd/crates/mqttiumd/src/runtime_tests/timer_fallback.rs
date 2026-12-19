@@ -276,34 +276,41 @@ fn a_suspend_in_the_fallback_is_served_in(state: State, expected: Fallback, owne
             vec![("entered".to_owned(), expected.code().to_owned())],
             "{state:?}: the journal does not say the broker is in the fallback"
         );
-        let suspender = {
-            let clock = clock.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                // Read before the jump is published: a service seen after
-                // this instant cannot precede the suspend.
-                let resumed = Instant::now();
-                clock.suspend(601 * SECOND);
-                resumed
-            })
-        };
-        let (served, waits) = serve(runtime, &mode, Duration::from_secs(5), |runtime| {
-            queued(runtime, session)
-        });
-        let resumed = suspender.join().unwrap();
-        let served = served.unwrap_or_else(|| panic!("{state:?}: not expired; waits {waits:?}"));
+        // The coordinator serves until one of its re-checks has run out
+        // with no signal, then the host is suspended: a re-check that ran
+        // out precedes the suspend, however slow the machine.
+        let mut before = Vec::new();
+        let watchdog = Instant::now() + PATIENCE;
+        while !before
+            .iter()
+            .any(|wait: &Wait| wait.rechecked && wait.timed_out)
+        {
+            assert!(
+                Instant::now() < watchdog,
+                "{state:?}, owner {owner}: no re-check ran out: {before:?}"
+            );
+            let (expired, waits) = serve(runtime, &mode, TIMER_FALLBACK_RECHECK * 2, |runtime| {
+                queued(runtime, session)
+            });
+            assert!(expired.is_none(), "{state:?}: expired before the suspend");
+            before.extend(waits);
+        }
+        // Read before the jump is published: a service seen after this
+        // instant cannot precede the suspend.
+        let resumed = Instant::now();
+        clock.suspend(601 * SECOND);
+        let (served, after) = serve(runtime, &mode, PATIENCE, |runtime| queued(runtime, session));
+        let served = served.unwrap_or_else(|| panic!("{state:?}: not expired; waits {after:?}"));
         assert!(served >= resumed, "{state:?}: expired before the suspend");
-        let late = served.saturating_duration_since(resumed);
+        // Soon after the resume: at the first re-check that runs out after
+        // it, not at a later one (each wait is bounded by the re-check, as
+        // asserted below).
+        let timed_out_after = after.iter().filter(|wait| wait.timed_out).count();
         assert!(
-            late < Duration::from_millis(500),
-            "{state:?}, owner {owner}: expired {late:?} after the resume"
+            timed_out_after <= 1,
+            "{state:?}, owner {owner}: expired after {timed_out_after} re-checks ran out since the resume: {after:?}"
         );
-        assert!(
-            waits
-                .iter()
-                .any(|wait| wait.rechecked && wait.timed_out && wait.ended < resumed),
-            "{state:?}, owner {owner}: no re-check ran out before the suspend: {waits:?}"
-        );
+        let waits: Vec<Wait> = before.into_iter().chain(after).collect();
         assert!(
             waits.iter().all(|wait| wait.rechecked
                 && wait
