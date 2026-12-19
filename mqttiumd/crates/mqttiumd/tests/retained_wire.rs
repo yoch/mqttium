@@ -720,6 +720,26 @@ fn stream_during_replacement(level: u8) -> (Vec<u16>, bool) {
     replacement_with_publications_held(level)
 }
 
+/// The records of `kind` in the broker's journal.
+fn journal_count(broker: &Broker, kind: &str) -> usize {
+    let wanted = format!("\"kind\":\"{kind}\"");
+    std::fs::read_to_string(broker.dir.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(&wanted))
+        .count()
+}
+
+/// Waits until the journal holds `at_least` records of `kind`: 30 s is a
+/// watchdog only, and `what` names the guard that fails.
+fn await_journal(broker: &Broker, kind: &str, at_least: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while journal_count(broker, kind) < at_least {
+        assert!(Instant::now() < deadline, "conformance-guard: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// How many store commands of `point` have reached their test barrier.
 #[cfg(feature = "test-hooks")]
 fn barrier_hits(broker: &Broker, point: &str) -> usize {
@@ -750,7 +770,15 @@ fn replacement_with_publications_held(level: u8) -> (Vec<u16>, bool) {
     ));
     std::fs::create_dir_all(&dir).expect("control dir");
     let control = dir.to_str().unwrap().to_owned();
-    let broker = Broker::start_with(&["--test-control", &control, "--test-pause", POINT]);
+    // The audit journal records each publication the broker received.
+    let broker = Broker::start_with(&[
+        "--test-control",
+        &control,
+        "--test-pause",
+        POINT,
+        "--event-level",
+        "audit",
+    ]);
     let release = || std::fs::write(dir.join(format!("release-{POINT}")), b"go").expect("release");
     let mut subscriber = connected(&broker, level, b"stream-subscriber");
     // The first two SUBSCRIBEs pass their barrier at once.
@@ -761,7 +789,7 @@ fn replacement_with_publications_held(level: u8) -> (Vec<u16>, bool) {
     let mut publisher = connected(&broker, level, b"stream-publisher");
     let hits = barrier_hits(&broker, POINT);
     subscriber.send(&subscribe_request(level, 3, b"r/n", 1));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while barrier_hits(&broker, POINT) == hits {
         assert!(
             std::time::Instant::now() < deadline,
@@ -769,7 +797,9 @@ fn replacement_with_publications_held(level: u8) -> (Vec<u16>, bool) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Written while the replacement is held: they enter during it.
+    // Written while the replacement is held, and received by the broker
+    // before it is released: they enter during it.
+    let validated = journal_count(&broker, "publish_validated");
     for number in 1..=HELD {
         let mut body = Vec::new();
         bytes_field(b"r/n", &mut body);
@@ -780,7 +810,12 @@ fn replacement_with_publications_held(level: u8) -> (Vec<u16>, bool) {
         body.extend_from_slice(&number.to_be_bytes());
         publisher.send(&packet(0x32, &body));
     }
-    std::thread::sleep(Duration::from_millis(100));
+    await_journal(
+        &broker,
+        "publish_validated",
+        validated + usize::from(HELD),
+        "held-publications-received",
+    );
     release();
     for number in 1..=HELD {
         let read = publisher.read();
@@ -1371,9 +1406,11 @@ fn forwarded_after_incoming_dup(level: u8, incoming_dup: bool) -> [Forwarded; 2]
     );
     let first = unacknowledged(&mut subscriber, level);
     assert_eq!(first.payload, b"again", "conformance-guard: delivered");
-    // The connection is lost before the PUBACK.
+    // The connection is lost before the PUBACK, and has ended before the
+    // session is resumed: the resume is no takeover.
+    let closed = journal_count(&broker, "connection_closed");
     drop(subscriber);
-    std::thread::sleep(Duration::from_millis(300));
+    await_journal(&broker, "connection_closed", closed + 1, "connection-lost");
     let (mut resumed, present) = persistent(&broker, level, b"dup-subscriber");
     assert!(present, "conformance-guard: resumed");
     [first, unacknowledged(&mut resumed, level)]
