@@ -355,7 +355,8 @@ fn an_accepted_checkpoint_left_unanswered_degrades_at_its_instant() {
 /// `Wake`, which nothing else signals, with no earlier bound, is signalled
 /// when a detached session's expiry comes, and not much later; with the
 /// signal omitted after the timer's task read the expiration, it waits to
-/// its bound. Either way the next pass expires the session.
+/// its bound, two seconds after the test sees that read. Either way the
+/// next pass expires the session.
 #[test]
 fn a_parked_coordinator_is_signalled_at_a_session_expiry() {
     for silent in [false, true] {
@@ -372,7 +373,22 @@ fn a_parked_coordinator_is_signalled_at_a_session_expiry() {
             let due = deadline_of(runtime, session);
             let logical = runtime.session_now().unwrap();
             let due_at = Instant::now() + Duration::from_nanos(due.saturating_sub(logical));
-            let bound = due_at + Duration::from_secs(2);
+            let bound = if silent {
+                // The timer's task reads the expiration on its own time; a
+                // signal it sends then is kept for the waiter, which then
+                // waits two seconds more for one.
+                let patience = Instant::now() + PATIENCE;
+                while runtime.session_deadlines.boot_timer_fired() == 0 {
+                    assert!(
+                        Instant::now() < patience,
+                        "the timer's task did not read the expiration"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                due_at.max(Instant::now()) + Duration::from_secs(2)
+            } else {
+                due_at + PATIENCE
+            };
             let woken = loop {
                 if isolated.wait_until(Some(bound)) {
                     break Some(Instant::now());
