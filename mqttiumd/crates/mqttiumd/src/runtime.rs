@@ -2006,6 +2006,9 @@ struct Runtime<'a> {
     /// places of its answers (`AnswerGrant::locks`).
     #[cfg(test)]
     answer_visit_locks: usize,
+    /// The places each reservation for answers was granted, in order.
+    #[cfg(test)]
+    answer_grants: std::sync::Mutex<Vec<usize>>,
     /// The connection whose every observed acknowledgement a test makes
     /// the core refuse for want of a receipt slot, as a full receipt window
     /// does while its oldest operation's result is outstanding.
@@ -5317,6 +5320,7 @@ impl Runtime<'_> {
         #[cfg(test)]
         {
             grant.locks += peer.io.answer_locks() - before;
+            self.answer_grants.lock().unwrap().push(granted);
         }
         if granted != 0 {
             grant.left = granted;
@@ -13178,7 +13182,9 @@ impl Runtime<'_> {
                                         // Sized on what the visit may still
                                         // take, this packet included: its
                                         // batch's answered packets and the
-                                        // lane, within the visit's bound.
+                                        // lane, within the visit's bound and
+                                        // the room of the ordinary lane (the
+                                        // visit stops before its last place).
                                         if self.answer_held(generation, first, &mut grant, || {
                                             let cap = if matches!(first >> 4, 5 | 6) {
                                                 MAX_TOTAL_FAST.saturating_sub(total_drained)
@@ -13195,7 +13201,9 @@ impl Runtime<'_> {
                                                     )
                                                 })
                                                 .count();
-                                            (1 + answered + ingress.remaining_len()).min(cap)
+                                            (1 + answered + ingress.remaining_len())
+                                                .min(cap)
+                                                .min(self.ordinary_room().saturating_sub(1).max(1))
                                         }) && let Some(peer) = self.peers.get_mut(&generation)
                                         {
                                             let cold = peer.cold_mut();
@@ -13498,7 +13506,8 @@ impl Runtime<'_> {
                                     }
                                     // Sized on what the visit may still take:
                                     // this packet, the answered packets kept
-                                    // behind and the lane.
+                                    // behind and the lane, within the room
+                                    // of the ordinary lane.
                                     if self.answer_held(generation, first, &mut grant, || {
                                         self.peers.get(&generation).map_or(1, |peer| {
                                             let behind = peer.cold.as_deref().map_or(0, |cold| {
@@ -13511,6 +13520,7 @@ impl Runtime<'_> {
                                             });
                                             (1 + behind + peer.io.incoming_len())
                                                 .min(max_non_ack_per_peer)
+                                                .min(self.ordinary_room().saturating_sub(1).max(1))
                                         })
                                     }) && let Some(peer) = self.peers.get_mut(&generation)
                                     {

@@ -2861,6 +2861,8 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(test)]
         answer_visit_locks: 0,
         #[cfg(test)]
+        answer_grants: Default::default(),
+        #[cfg(test)]
         force_ack_capacity: None,
         #[cfg(test)]
         forced_release_owed: false,

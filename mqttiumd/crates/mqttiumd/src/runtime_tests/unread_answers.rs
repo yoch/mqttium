@@ -309,6 +309,107 @@ fn answers_taken_with_room_another_frame_then_takes_pin_the_box() {
     });
 }
 
+/// A connection with a shard route, so that each reservation for its
+/// answers and each give-back takes its output's lock, holding `packets`
+/// in its full input lane.
+fn routed_lane(
+    runtime: &mut Runtime<'_>,
+    client_id: &[u8],
+    packets: &[u8],
+) -> (ConnectionGeneration, TcpStream) {
+    let (connection, mut client) = connected(runtime, client_id);
+    let inbox = net::ShardInbox::new(crate::wake::Wake::new(), 1, 1);
+    let key = ConnectionKey {
+        session: SessionId::new(1),
+        generation: connection,
+    };
+    assert!(
+        runtime.peers[&connection]
+            .io
+            .install_shard_route(net::ShardIoRoute::new(LogicalOwnerId::new(1), key, inbox,))
+    );
+    runtime.peers[&connection].io.hold_output(true);
+    client.write_all(packets).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.peers[&connection].io.incoming_len() < net::INPUT_SLOTS {
+        assert!(Instant::now() < deadline, "the lane did not fill");
+        thread::sleep(Duration::from_millis(1));
+    }
+    (connection, client)
+}
+
+/// One visit to `connection`: the places each of its reservations was
+/// granted, and the output locks it took for them.
+fn visit_grants(runtime: &mut Runtime<'_>) -> (Vec<usize>, usize) {
+    runtime.answer_visit_locks = 0;
+    runtime.answer_grants.lock().unwrap().clear();
+    runtime.connections().unwrap();
+    let grants = runtime.answer_grants.lock().unwrap().clone();
+    (grants, runtime.answer_visit_locks)
+}
+
+/// A visit that the room of the ordinary lane cuts short reserves once,
+/// the places of what it may still take: its takes stop before the last
+/// place, and the PINGREQs beyond it wait in the lane, unreserved.
+#[test]
+fn a_visit_cut_short_by_room_reserves_once_for_what_it_may_take() {
+    with_runtime(4096, |runtime, _| {
+        let (connection, mut client) =
+            routed_lane(runtime, b"cut-short", &[0xc0, 0].repeat(net::INPUT_SLOTS));
+        // The visit finds room for 8 packets.
+        let lane = runtime.limits.ordinary_inputs;
+        runtime.limits.ordinary_inputs = lane - runtime.ordinary_room() + 9;
+        let (grants, locks) = visit_grants(runtime);
+        runtime.limits.ordinary_inputs = lane;
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        let io = &runtime.peers[&connection].io;
+        assert_eq!(io.incoming_len(), net::INPUT_SLOTS - 8, "8 PINGREQs taken");
+        assert_eq!(grants, [8], "one reservation, for what the visit took");
+        assert_eq!(locks, 1, "one lock: nothing is given back");
+        assert_eq!(io.reserved_answers(), 0, "every place was used");
+        runtime.peers[&connection].io.hold_output(false);
+        for _ in 0..net::INPUT_SLOTS {
+            assert_eq!(served_frame(runtime, &mut client).0, 0xd0);
+        }
+    });
+}
+
+/// A visit whose first take the budget of its connection cuts short
+/// takes the rest of the lane in its next take: its one reservation
+/// counts the packets the lane still holds.
+#[test]
+fn a_visit_past_its_first_take_reserves_once_for_its_lane() {
+    with_runtime(4096, |runtime, _| {
+        // Beside 16 other connections, a visit takes 30 packets but
+        // acknowledgements at a take (`max_non_ack_per_peer`).
+        for index in 0..16u8 {
+            let (other, _) = connected(runtime, &[b'o', b'0' + index / 10, b'0' + index % 10]);
+            runtime.pending_peers.insert(other);
+        }
+        let pubrels: Vec<u8> = (1..=net::INPUT_SLOTS as u16)
+            .flat_map(|id| {
+                let [high, low] = id.to_be_bytes();
+                [0x62, 2, high, low]
+            })
+            .collect();
+        let (connection, mut client) = routed_lane(runtime, b"two-takes", &pubrels);
+        runtime.pending_peers.insert(connection);
+        let (grants, locks) = visit_grants(runtime);
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        let io = &runtime.peers[&connection].io;
+        assert_eq!(io.incoming_len(), 0, "the visit took every PUBREL");
+        assert_eq!(grants, [net::INPUT_SLOTS], "one reservation, for the lane");
+        assert_eq!(locks, 1, "one lock: nothing is given back");
+        assert_eq!(io.reserved_answers(), 0, "every place was used");
+        runtime.peers[&connection].io.hold_output(false);
+        for _ in 0..net::INPUT_SLOTS {
+            assert_eq!(served_frame(runtime, &mut client).0, 0x70);
+        }
+    });
+}
+
 /// Frames that answer no packet, queued to `connection` until its output
 /// refuses one: how many it took.
 fn fill_output(runtime: &Runtime<'_>, connection: ConnectionGeneration) -> usize {
