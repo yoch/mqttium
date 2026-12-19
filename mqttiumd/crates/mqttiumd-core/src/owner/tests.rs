@@ -1428,6 +1428,7 @@ fn a_resumed_session_is_answered_with_session_present() {
             },
             publish_order: None,
             pubrel: None,
+            answer: false,
         }
     );
     assert_eq!(effects.len(), 1);
@@ -1630,6 +1631,7 @@ fn product_confirmed_creation_binds_and_answers_without_session_present() {
             },
             publish_order: None,
             pubrel: None,
+            answer: false,
         }
     );
     assert_eq!(world.owner.sessions.len(), 1);
@@ -1980,6 +1982,7 @@ fn qos1_commit(world: &mut World, flight: &Flight, order: u64) -> (EffectId, Eff
             },
             publish_order: Some(order),
             pubrel: None,
+            answer: true,
         }
     );
     effects.remove(0)
@@ -2092,6 +2095,7 @@ fn qos1_refusal_uses_a_puback_reason_and_retains_its_credit_until_terminal() {
                 },
                 publish_order: Some(1),
                 pubrel: None,
+                answer: true,
             }
         );
         assert_eq!(used(&world), (4, 1));
@@ -2212,6 +2216,7 @@ fn qos1_pending_admission_follows_a_replayed_publish_on_the_new_generation() {
             },
             publish_order: Some(0),
             pubrel: None,
+            answer: true,
         }
     );
     world.applied(written(&ack));
@@ -2391,6 +2396,7 @@ fn frame_to(connection: u64, frame: OutboundFrame) -> Effect {
         frame,
         publish_order,
         pubrel: None,
+        answer: !matches!(frame, OutboundFrame::Connack { .. }),
     }
 }
 

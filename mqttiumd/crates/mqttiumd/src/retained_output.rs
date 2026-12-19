@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::{
     Effect, EffectOffer, EffectSink, OwnedEffect, SubmitBlock, SubmitDecision, SubmitResult,
+    WireClass,
 };
 use mqttiumd_contract::ids::ConnectionGeneration;
 use mqttiumd_contract::pubsub::WORK_PAGE_LIMIT;
@@ -88,7 +89,12 @@ impl<S: EffectSink> ReplaySink<'_, S> {
                 lane.push_back(effect);
                 return SubmitResult::Accepted;
             }
-            // The outbox keeps the later wire effect in order on this generation.
+            // An answer passes the deliveries waiting here, as it passes
+            // those waiting in the outbox (`Effect::blocks_wire_of`).
+            if effect.effect().wire_class() == Some(WireClass::Answer) {
+                return self.inner.try_submit(effect);
+            }
+            // The outbox keeps the later delivery in order on this generation.
             return SubmitResult::NotSubmitted {
                 effect,
                 reason: SubmitBlock::TransportBackpressure,

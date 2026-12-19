@@ -1133,7 +1133,9 @@ fn answer_drafted_after_a_released_refused_delivery_keeps_its_place() {
 /// client's retained QoS 1 PUBLISH is taken: the read's answer can then
 /// draft the delivery ahead of the PUBACK the commit of the PUBLISH
 /// answers (`claim_pending`: the read answered, the delivery's claim
-/// waits at the store). The PUBACK still takes its reserved place.
+/// waits at the store). The PUBACK still takes its reserved place; drafted
+/// behind the refused delivery, it passes it, and the client reads it
+/// first.
 fn answer_after_a_delivery(claim_pending: bool) {
     let gate = Arc::new(TurnGate::default());
     with_runtime_layout(
@@ -1241,6 +1243,14 @@ fn answer_after_a_delivery(claim_pending: bool) {
                 "the PUBACK waits in the box behind the refused delivery: {:?}",
                 kinds(runtime)
             );
+            if claim_pending {
+                for _ in 0..net::OUTPUT_SLOTS - 1 {
+                    assert_eq!(read_frame(&mut client).0, 0x30);
+                }
+                assert_eq!(read_frame(&mut client), (0x40, vec![0, 1, 0x10]));
+                let (first, _) = served_frame(runtime, &mut client);
+                assert_eq!(first & 0xf6, 0x32, "the delivery follows its answer");
+            }
         },
     );
 }
@@ -1251,7 +1261,151 @@ fn answer_after_a_delivery_read_keeps_its_place() {
 }
 
 #[test]
-#[ignore = "known failure: an answer drafted behind an earlier refused delivery of its connection waits behind it in the effect box"]
 fn answer_after_a_delivery_claim_keeps_its_place() {
     answer_after_a_delivery(true);
+}
+
+/// A QoS 2 subscriber and its source, the subscriber's QoS 2 delivery
+/// served: its client, its generation and the delivery's packet
+/// identifier.
+fn qos2_delivered(
+    runtime: &mut Runtime<'_>,
+    client_id: &[u8],
+) -> (ConnectionGeneration, TcpStream, [u8; 2]) {
+    let (subscriber, mut receiver) = connected(runtime, client_id);
+    runtime
+        .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b'w', 2])
+        .unwrap();
+    assert_eq!(served_frame(runtime, &mut receiver).0, 0x90);
+    let (source, mut publisher) = connected(runtime, b"qos2-origin");
+    runtime
+        .packet(source, 0x34, vec![0, 1, b'w', 0, 1, 0, b'v'])
+        .unwrap();
+    assert_eq!(served_frame(runtime, &mut publisher).0, 0x50);
+    runtime.packet(source, 0x62, vec![0, 1]).unwrap();
+    assert_eq!(served_frame(runtime, &mut publisher).0, 0x70);
+    let (first, body) = served_frame(runtime, &mut receiver);
+    assert_eq!(first & 0xf6, 0x34, "a QoS 2 delivery");
+    (subscriber, receiver, [body[3], body[4]])
+}
+
+/// A PUBREL the broker resends with its session after a reconnection
+/// answers no packet of the new connection: no place was reserved for it,
+/// and it takes a place beside the reservations without using one. The
+/// PUBREL that answers the client's PUBREC on its first connection used
+/// the place that PUBREC reserved.
+#[test]
+fn a_pubrel_resent_after_a_reconnection_uses_no_reserved_place() {
+    with_runtime(4096, |runtime, _| {
+        let (first, mut receiver, id) = qos2_delivered(runtime, b"resumed");
+        receiver.write_all(&[0x50, 2, id[0], id[1]]).unwrap();
+        let (pubrel, body) = served_frame(runtime, &mut receiver);
+        assert_eq!(
+            (pubrel, &body[..2]),
+            (0x62, &id[..]),
+            "the PUBREL answers the PUBREC"
+        );
+        settle(runtime);
+        assert_eq!(runtime.peers[&first].io.reserved_answers(), 0);
+        drop(receiver);
+        until(runtime, |r| !r.peers.contains_key(&first));
+        let (second, mut receiver) = peer(runtime);
+        runtime.connect(second, connect_packet(b"resumed")).unwrap();
+        // A place reserved for an answer of the new connection, as a
+        // packet taken would hold it: the resent PUBREL leaves it.
+        assert_eq!(runtime.peers[&second].io.reserve_answers(1, false), 1);
+        let (connack, body) = served_frame(runtime, &mut receiver);
+        assert_eq!((connack, body[0]), (0x20, 1), "the session is present");
+        let (pubrel, body) = served_frame(runtime, &mut receiver);
+        assert_eq!(
+            (pubrel, &body[..2]),
+            (0x62, &id[..]),
+            "the release is resent"
+        );
+        settle(runtime);
+        assert_eq!(
+            runtime.peers[&second].io.reserved_answers(),
+            1,
+            "the resent PUBREL used a place reserved for an answer"
+        );
+    });
+}
+
+/// A client acknowledges with PUBREC a QoS 2 delivery its full output
+/// refused, before it was sent. The refusal unbound the packet
+/// identifier, so that PUBREC releases nothing: no PUBREL of that
+/// identifier can pass its PUBLISH, which the client reads first once it
+/// reads, and the PUBREC it then sends is answered.
+#[test]
+fn a_pubrec_for_a_refused_delivery_releases_nothing_ahead_of_it() {
+    with_runtime(4096, |runtime, _| {
+        let (subscriber, mut receiver, first_id) = qos2_delivered(runtime, b"early-pubrec");
+        receiver
+            .write_all(&[0x50, 2, first_id[0], first_id[1]])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut receiver).0, 0x62);
+        receiver
+            .write_all(&[0x70, 2, first_id[0], first_id[1]])
+            .unwrap();
+        settle(runtime);
+        runtime.peers[&subscriber].io.hold_output(true);
+        assert_eq!(fill_output(runtime, subscriber), net::OUTPUT_SLOTS);
+        let (source, mut publisher) = connected(runtime, b"qos2-second");
+        runtime
+            .packet(source, 0x34, vec![0, 1, b'w', 0, 2, 0, b'v'])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publisher).0, 0x50);
+        runtime.packet(source, 0x62, vec![0, 2]).unwrap();
+        assert_eq!(served_frame(runtime, &mut publisher).0, 0x70);
+        let refused = |runtime: &Runtime<'_>| {
+            runtime.owner.outbox().pending().find_map(|pending| {
+                if let Effect::EmitPublish {
+                    connection,
+                    packet_id,
+                    ..
+                } = pending.effect()
+                    && connection.generation == subscriber
+                {
+                    Some(packet_id.get().to_be_bytes())
+                } else {
+                    None
+                }
+            })
+        };
+        until(runtime, |r| refused(r).is_some());
+        let id = refused(runtime).unwrap();
+        runtime
+            .packet(subscriber, 0x50, vec![id[0], id[1]])
+            .unwrap();
+        for _ in 0..5 {
+            pump(runtime);
+        }
+        let released = runtime.owner.outbox().pending().any(|pending| {
+            matches!(
+                pending.effect(),
+                Effect::EmitFrame {
+                    frame: OutboundFrame::Pubrel { .. },
+                    ..
+                }
+            )
+        });
+        assert!(!released, "a PUBREL waits for a PUBLISH not sent");
+        runtime.peers[&subscriber].io.hold_output(false);
+        for _ in 0..net::OUTPUT_SLOTS {
+            assert_eq!(read_frame(&mut receiver).0, 0x30);
+        }
+        let (first, body) = served_frame(runtime, &mut receiver);
+        assert_eq!(
+            (first & 0xf6, [body[3], body[4]]),
+            (0x34, id),
+            "its PUBLISH"
+        );
+        assert!(
+            served_within(runtime, &mut receiver, Duration::from_millis(200)).is_none(),
+            "a PUBREL followed it unasked"
+        );
+        receiver.write_all(&[0x50, 2, id[0], id[1]]).unwrap();
+        let (pubrel, body) = served_frame(runtime, &mut receiver);
+        assert_eq!((pubrel, &body[..2]), (0x62, &id[..]));
+    });
 }

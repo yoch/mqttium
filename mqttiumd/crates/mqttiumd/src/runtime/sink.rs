@@ -682,8 +682,9 @@ impl EffectSink for Sink<'_, '_> {
                 frame,
                 publish_order,
                 pubrel,
+                answer,
             } => {
-                let (connection, frame) = (*connection, *frame);
+                let (connection, frame, answer) = (*connection, *frame, *answer);
                 let receive_serial = *publish_order;
                 let terminal = match frame {
                     OutboundFrame::Puback { .. } => Some(Terminal::Puback),
@@ -883,11 +884,12 @@ impl EffectSink for Sink<'_, '_> {
                     payload: None,
                     report,
                 };
-                // Every frame but a CONNACK answers a packet of its client:
-                // it takes the place reserved when that packet was taken.
+                // An answer takes the place reserved when the packet it
+                // answers was taken. A CONNACK, and a PUBREL resent after a
+                // reconnection, take a place beside the reservations.
                 let sent = if self.shards_active && kind == FrameKind::Suback {
                     peer.io.try_send_suback(write)
-                } else if kind == FrameKind::Connack {
+                } else if kind == FrameKind::Connack || !answer {
                     peer.io.try_send_outgoing(write)
                 } else {
                     peer.io.try_send_answer(write)

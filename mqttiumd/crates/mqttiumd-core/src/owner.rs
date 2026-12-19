@@ -1269,12 +1269,14 @@ impl Draft {
         self.effects.pubrel = None;
     }
 
+    /// A frame that answers a packet of `connection`, or its CONNACK.
     fn frame(&mut self, connection: ConnectionKey, frame: OutboundFrame) -> Result<(), Stop> {
         self.emit(|| Effect::EmitFrame {
             connection,
             frame,
             publish_order: None,
             pubrel: None,
+            answer: !matches!(frame, OutboundFrame::Connack { .. }),
         })
         .map(|_| ())
     }
@@ -1292,6 +1294,7 @@ impl Draft {
             frame,
             publish_order,
             pubrel: None,
+            answer: true,
         })
     }
 

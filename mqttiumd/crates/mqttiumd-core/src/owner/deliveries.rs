@@ -69,6 +69,11 @@ pub(super) struct Delivery {
     /// delivery, even while `StartPending` / `StartRetry` is still running
     /// (MQTT-4.6.0-4 / MQTT-4.6.0-6).
     pub(super) pubrec_rank: Option<u64>,
+    /// The connection generation on which the positive PUBREC that asks
+    /// for this delivery's PUBREL was observed. Its PUBREL answers that
+    /// PUBREC only on that generation (`EmitFrame`'s `answer`); on another,
+    /// after a reconnection, it is a release resent with the session.
+    pub(super) pubrec_on: Option<ConnectionGeneration>,
     pub(super) retired: bool,
 }
 
@@ -214,6 +219,7 @@ impl Delivery {
             early_puback: false,
             early_pubrec: None,
             pubrec_rank: None,
+            pubrec_on: None,
             retired: false,
         }
     }
@@ -1925,6 +1931,7 @@ mod tests {
             early_puback: false,
             early_pubrec: None,
             pubrec_rank: None,
+            pubrec_on: None,
             retired: false,
         }
     }

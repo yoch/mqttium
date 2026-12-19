@@ -543,6 +543,8 @@ pub(super) enum Change {
         slot: usize,
         in_flight: InFlight,
         rank: u64,
+        /// The generation of the PUBREC observed now, if this one.
+        on: Option<ConnectionGeneration>,
     },
     PubrelReady {
         slot: usize,
@@ -576,6 +578,7 @@ pub(super) enum Change {
         slot: usize,
         reason: u8,
         rank: Option<u64>,
+        on: ConnectionGeneration,
     },
     Start {
         slot: usize,
@@ -2179,12 +2182,23 @@ impl Owner {
                     } else {
                         None
                     };
-                    Ok(changed(Change::PubrecObserved { slot, reason, rank }))
+                    Ok(changed(Change::PubrecObserved {
+                        slot,
+                        reason,
+                        rank,
+                        on: connection.generation,
+                    }))
                 } else {
                     Ok(super::Change::Nothing)
                 };
             }
-            return Ok(changed(self.after_pubrec(slot, delivery, reason, draft)?));
+            return Ok(changed(self.after_pubrec(
+                slot,
+                delivery,
+                reason,
+                Some(connection.generation),
+                draft,
+            )?));
         }
         let operation = self.operation(draft)?;
         let recipe = Recipe::FinishDelivery(self.finish_recipe(delivery, operation)?);
@@ -2197,6 +2211,7 @@ impl Owner {
         slot: usize,
         delivery: &Delivery,
         reason: u8,
+        on: Option<ConnectionGeneration>,
         draft: &mut Draft,
     ) -> Result<Change, Stop> {
         let operation = self.operation(draft)?;
@@ -2214,6 +2229,7 @@ impl Owner {
             slot,
             in_flight,
             rank,
+            on,
         })
     }
 
@@ -2589,7 +2605,7 @@ impl Owner {
                 in_flight: self.submit_start(d, draft)?,
             }
         } else if let Some(reason) = d.early_pubrec {
-            self.after_pubrec(slot, d, reason, draft)?
+            self.after_pubrec(slot, d, reason, None, draft)?
         } else if d.early_puback && d.claim.is_some_and(|claim| claim.started) {
             let operation = self.operation(draft)?;
             let in_flight = self.plan_submission(
@@ -3146,6 +3162,9 @@ impl Owner {
             generation,
         };
         if claim.await_pubcomp {
+            // It answers the PUBREC observed on this generation; on any
+            // other it resends a release with the session, a delivery.
+            let answer = delivery.pubrec_on == Some(generation);
             let effect = draft.emit(|| Effect::EmitFrame {
                 connection,
                 frame: OutboundFrame::Pubrel {
@@ -3153,6 +3172,7 @@ impl Owner {
                 },
                 publish_order: None,
                 pubrel: Some((delivery.id, claim.operation)),
+                answer,
             })?;
             return Ok(Emission::Frame(effect, connection));
         }
@@ -4805,12 +4825,16 @@ impl Owner {
                 slot,
                 in_flight,
                 rank,
+                on,
             } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
                 let mut advance_rank = false;
                 self.pubsub.deliveries.mutate(slot, |d| {
+                    if on.is_some() {
+                        d.pubrec_on = on;
+                    }
                     d.early_pubrec = None;
                     if d.pubrec_rank.is_none() {
                         d.pubrec_rank = Some(rank);
@@ -4962,13 +4986,19 @@ impl Owner {
                     d.early_puback = true;
                 });
             }
-            Change::PubrecObserved { slot, reason, rank } => {
+            Change::PubrecObserved {
+                slot,
+                reason,
+                rank,
+                on,
+            } => {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
                 let mut advance_rank = false;
                 self.pubsub.deliveries.mutate(slot, |d| {
                     d.early_pubrec = Some(reason);
+                    d.pubrec_on = Some(on);
                     if let Some(rank) = rank
                         && d.pubrec_rank.is_none()
                     {

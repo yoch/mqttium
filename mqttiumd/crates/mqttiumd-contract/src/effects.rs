@@ -493,6 +493,14 @@ pub enum Effect {
         publish_order: Option<u64>,
         /// Identity to bind when the first PUBREL of a generation is queued.
         pubrel: Option<(DeliveryId, OperationId)>,
+        /// The frame answers a packet this connection generation sent: it
+        /// is of the answer class of wire order ([`Effect::wire_class`]).
+        /// The coordinator reserved a place of the connection's output for
+        /// it when it took that packet, and the frame takes that place.
+        /// False for a CONNACK, and for a PUBREL that resends a release
+        /// after a reconnection, which no packet of this generation asked
+        /// for: that PUBREL is of the delivery class and reserves nothing.
+        answer: bool,
     },
     /// Close the designated connection.
     CloseConnection {
@@ -518,6 +526,16 @@ pub enum Effect {
     },
 }
 
+/// The two classes of wire order on one connection generation
+/// ([`Effect::blocks_wire_of`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WireClass {
+    /// A frame that answers a packet of the connection, and its CONNACK.
+    Answer,
+    /// A PUBLISH, and a PUBLISH's release resent after a reconnection.
+    Delivery,
+}
+
 impl Effect {
     /// The network generation on which this effect must keep wire order.
     #[must_use]
@@ -527,6 +545,42 @@ impl Effect {
             | Self::EmitPublish { connection, .. }
             | Self::EmitFrame { connection, .. } => Some(connection.generation),
             _ => None,
+        }
+    }
+
+    /// The class of wire order of a frame to a connection: an answer is a
+    /// frame that answers a packet of the connection ([`Effect::EmitFrame`]'s
+    /// `answer`) or a CONNACK; every other frame is a delivery.
+    #[must_use]
+    pub fn wire_class(&self) -> Option<WireClass> {
+        match self {
+            Self::EmitQos0 { .. } | Self::EmitPublish { .. } => Some(WireClass::Delivery),
+            Self::EmitFrame { frame, answer, .. } => Some(
+                if *answer || matches!(frame, OutboundFrame::Connack { .. }) {
+                    WireClass::Answer
+                } else {
+                    WireClass::Delivery
+                },
+            ),
+            _ => None,
+        }
+    }
+
+    /// Whether this frame, waiting, keeps the later frame `newer` behind
+    /// it on the wire: both go to one connection generation, and this is
+    /// an answer or `newer` a delivery. Deliveries keep their order among
+    /// themselves, answers among themselves, and an answer keeps every
+    /// later frame behind it; an answer may pass a waiting delivery, so
+    /// that a delivery refused for want of room never holds an answer that
+    /// has its place.
+    #[must_use]
+    pub fn blocks_wire_of(&self, newer: &Self) -> bool {
+        match (self.wire_generation(), newer.wire_generation()) {
+            (Some(older), Some(later)) if older == later => {
+                self.wire_class() == Some(WireClass::Answer)
+                    || newer.wire_class() == Some(WireClass::Delivery)
+            }
+            _ => false,
         }
     }
 }
@@ -1605,8 +1659,10 @@ impl Outbox {
         DispatchReport { accepted, blocked }
     }
 
-    /// A full wire queue holds later writes on that generation. Other effects
-    /// can pass it in one bounded scan. Global refusals still stop the scan.
+    /// A full wire queue holds later writes on that generation, in the
+    /// order of their classes ([`Effect::blocks_wire_of`]): an answer
+    /// passes a waiting delivery. Other effects can pass it in one bounded
+    /// scan. Global refusals still stop the scan.
     pub fn dispatch(&mut self, sink: &mut dyn EffectSink) -> DispatchReport {
         let mut accepted = 0;
         let mut held = 0;
@@ -1614,13 +1670,13 @@ impl Outbox {
         for remaining in (0..self.queue.len()).rev() {
             let effect = self.pop_front_tracked().expect("unvisited effect");
             let wire = effect.effect().wire_generation();
-            if let Some(key) = wire
+            if wire.is_some()
                 && held != 0
                 && self
                     .queue
                     .iter()
                     .skip(remaining)
-                    .any(|older| older.effect().wire_generation() == Some(key))
+                    .any(|older| older.effect().blocks_wire_of(effect.effect()))
             {
                 let restored = self.push_back_tracked(effect);
                 debug_assert!(restored.is_ok(), "the popped slot was taken");
@@ -2164,6 +2220,150 @@ mod tests {
         assert!(outbox.is_empty());
         let order: Vec<u64> = sink.taken.iter().map(|e| e.id().sequence.get()).collect();
         assert_eq!(order, vec![0, 1, 2]);
+    }
+
+    /// A frame of sequence `sequence` to connection generation `generation`:
+    /// an answer (a PINGRESP), a CONNACK, or a delivery (a PUBREL resent
+    /// after a reconnection, which answers nothing).
+    fn wire(sequence: u64, generation: u64, kind: &str) -> OwnedEffect {
+        let frame = match kind {
+            "connack" => OutboundFrame::Connack {
+                session_present: false,
+            },
+            "answer" => OutboundFrame::Pingresp,
+            _ => OutboundFrame::Pubrel {
+                packet_id: OutboundPacketId::new(1).expect("non-zero"),
+            },
+        };
+        OwnedEffect::new(
+            EffectId {
+                epoch: RunEpoch::new(1),
+                owner: LogicalOwnerId::new(0),
+                sequence: EffectSeq::new(sequence),
+            },
+            Effect::EmitFrame {
+                connection: ConnectionKey {
+                    session: SessionId::new(generation),
+                    generation: ConnectionGeneration::new(generation),
+                },
+                frame,
+                publish_order: None,
+                pubrel: None,
+                answer: kind == "answer",
+            },
+        )
+    }
+
+    /// Refuses the effects of the listed sequences for want of transport
+    /// room, takes every other one, in the order offered.
+    struct WireSink {
+        refused: Vec<u64>,
+        taken: Vec<u64>,
+    }
+
+    impl EffectSink for WireSink {
+        fn offer<'o>(&mut self, offer: EffectOffer<'o>) -> SubmitDecision<'o> {
+            let sequence = offer.effect().id().sequence.get();
+            if self.refused.contains(&sequence) {
+                return offer.refuse(SubmitBlock::TransportBackpressure);
+            }
+            self.taken.push(sequence);
+            offer.accept_mut(|_| {})
+        }
+    }
+
+    fn dispatched(effects: Vec<OwnedEffect>, refused: &[u64]) -> (Vec<u64>, Vec<u64>, Outbox) {
+        let mut outbox = outbox_of(0, effects.len() as u64);
+        let key = outbox.reserve(slots(effects.len())).expect("room");
+        for effect in effects {
+            outbox.publish(key, effect).expect("reserved");
+        }
+        let mut sink = WireSink {
+            refused: refused.to_vec(),
+            taken: Vec::new(),
+        };
+        outbox.dispatch(&mut sink);
+        let held = sequences(&outbox);
+        (sink.taken, held, outbox)
+    }
+
+    #[test]
+    fn the_wire_classes_of_frames() {
+        assert_eq!(
+            wire(0, 1, "answer").effect().wire_class(),
+            Some(WireClass::Answer)
+        );
+        assert_eq!(
+            wire(0, 1, "connack").effect().wire_class(),
+            Some(WireClass::Answer)
+        );
+        assert_eq!(
+            wire(0, 1, "delivery").effect().wire_class(),
+            Some(WireClass::Delivery)
+        );
+        assert_eq!(effect(0).effect().wire_class(), None);
+        let (answer, delivery) = (wire(0, 1, "answer"), wire(1, 1, "delivery"));
+        assert!(answer.effect().blocks_wire_of(delivery.effect()));
+        assert!(answer.effect().blocks_wire_of(answer.effect()));
+        assert!(delivery.effect().blocks_wire_of(delivery.effect()));
+        assert!(!delivery.effect().blocks_wire_of(answer.effect()));
+        let elsewhere = wire(2, 2, "delivery");
+        assert!(!answer.effect().blocks_wire_of(elsewhere.effect()));
+        assert!(!delivery.effect().blocks_wire_of(elsewhere.effect()));
+    }
+
+    /// A delivery refused for want of room holds the later deliveries of
+    /// its connection, in their order, and no answer: the answers pass it
+    /// in their own order, and another connection is not held at all.
+    #[test]
+    fn an_answer_passes_a_waiting_delivery_of_its_connection() {
+        let effects = vec![
+            wire(0, 1, "delivery"),
+            wire(1, 1, "answer"),
+            wire(2, 1, "delivery"),
+            wire(3, 1, "answer"),
+            wire(4, 2, "delivery"),
+        ];
+        let (taken, held, mut outbox) = dispatched(effects, &[0]);
+        assert_eq!(taken, vec![1, 3, 4]);
+        assert_eq!(held, vec![0, 2], "the deliveries keep their order");
+        let mut sink = WireSink {
+            refused: Vec::new(),
+            taken: Vec::new(),
+        };
+        outbox.dispatch(&mut sink);
+        assert_eq!(sink.taken, vec![0, 2]);
+        assert!(outbox.is_empty());
+    }
+
+    /// An answer refused for want of room holds every later frame of its
+    /// connection: deliveries and answers.
+    #[test]
+    fn a_waiting_answer_holds_every_later_frame_of_its_connection() {
+        let effects = vec![
+            wire(0, 1, "delivery"),
+            wire(1, 1, "answer"),
+            wire(2, 1, "delivery"),
+            wire(3, 1, "answer"),
+            wire(4, 2, "answer"),
+        ];
+        let (taken, held, _) = dispatched(effects, &[1]);
+        assert_eq!(taken, vec![0, 4]);
+        assert_eq!(held, vec![1, 2, 3]);
+    }
+
+    /// A CONNACK waiting for room holds every frame drafted behind it,
+    /// answers included.
+    #[test]
+    fn a_waiting_connack_holds_every_later_frame() {
+        let effects = vec![
+            wire(0, 1, "connack"),
+            wire(1, 1, "answer"),
+            wire(2, 1, "delivery"),
+        ];
+        let (taken, held, _) = dispatched(effects, &[0]);
+        assert!(taken.is_empty());
+        assert_eq!(held, vec![0, 1, 2]);
     }
 
     #[test]

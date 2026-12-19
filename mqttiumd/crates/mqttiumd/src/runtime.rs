@@ -5504,10 +5504,13 @@ impl Runtime<'_> {
         self.ack_inputs.iter().for_each(&mut input);
         self.deferred_inputs.iter().for_each(&mut input);
         for pending in self.owner.outbox().pending() {
+            // A resent PUBREL, like a CONNACK, holds no reservation.
             if let Effect::EmitFrame {
-                connection, frame, ..
+                connection,
+                frame,
+                answer: true,
+                ..
             } = pending.effect()
-                && !matches!(frame, OutboundFrame::Connack { .. })
                 && !(matches!(
                     frame,
                     OutboundFrame::Suback { .. } | OutboundFrame::Unsuback { .. }

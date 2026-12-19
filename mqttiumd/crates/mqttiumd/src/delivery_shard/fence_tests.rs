@@ -907,6 +907,7 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
                 frame: OutboundFrame::Pubrel { packet_id },
                 publish_order: None,
                 pubrel: Some((delivery, claim)),
+                answer: true,
             },
         )
     };
@@ -1035,6 +1036,7 @@ fn a_stale_pubrel_fails_before_the_shards_full_binding_table() {
             },
             publish_order: None,
             pubrel: Some((delivery, claim)),
+            answer: true,
         },
     );
     let mut close_notices = Vec::new();
