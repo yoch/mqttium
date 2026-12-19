@@ -30,6 +30,23 @@ fn reported_failure(runtime: &mut Runtime<'_>, within: Duration) -> Option<Failu
     None
 }
 
+/// Waits until shard 0 has run every message sent to it before this call:
+/// it reaches a `Hold` behind them, which is released at once.
+fn reached_after_park(runtime: &mut Runtime<'_>) {
+    let (reached, at) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::channel();
+    runtime.shards.as_mut().unwrap().send_for_test(
+        0,
+        ShardTest::Hold {
+            reached,
+            release: released,
+        },
+    );
+    at.recv_timeout(PATIENCE)
+        .expect("the shard reached the message after the park");
+    release.send(()).unwrap();
+}
+
 /// A shard that panics stops serving its sessions. The coordinator learns
 /// it at once, as it learns any fault of a shard, and the broker stops,
 /// rather than leaving the sessions of that shard without deliveries until
@@ -67,9 +84,21 @@ fn a_shard_whose_lane_is_full_still_stops() {
             queued += 1;
         }
         assert!(queued > 0, "the lane took nothing");
+        #[cfg(feature = "test-hooks")]
+        let stop_flag = shards.stop_flag_for_test(0);
         let shards = runtime.take_shards().unwrap();
-        // The shard reads its lane again once the stop was asked for.
+        // The shard reads its lane again once the stop was asked for: with
+        // the test hooks, it is released only once the stop's flag is set,
+        // the lane still full; without them, after a delay.
         let releaser = thread::spawn(move || {
+            #[cfg(feature = "test-hooks")]
+            {
+                let deadline = Instant::now() + PATIENCE;
+                while !stop_flag.load(crate::sync::Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            #[cfg(not(feature = "test-hooks"))]
             thread::sleep(Duration::from_millis(100));
             let _ = release.send(());
         });
@@ -238,11 +267,14 @@ fn a_shard_sheds_pending_qos0_behind_need_capacity_on_shutdown() {
             .as_mut()
             .unwrap()
             .send_for_test(0, ShardTest::ParkQos0BehindNeedCapacity { origin, target });
-        // Give the shard one turn to park the item behind NeedCapacity before stop.
-        thread::sleep(Duration::from_millis(30));
+        // The shard has parked the item behind NeedCapacity once it reaches
+        // the next message of its lane.
+        reached_after_park(runtime);
 
+        // A shard that waited for the parked item would reach the budget,
+        // however long: it is a watchdog.
         let shards = runtime.take_shards().unwrap();
-        let stopped = shards.shutdown(Duration::from_millis(400));
+        let stopped = shards.shutdown(PATIENCE);
         assert!(
             stopped.is_ok(),
             "shutdown with pending_qos0 behind NeedCapacity must exit cleanly, got {:?}",
@@ -345,11 +377,23 @@ fn a_shard_stops_cleanly_with_a_committed_inline_claim_behind_need_capacity() {
             .as_mut()
             .unwrap()
             .send_for_test(0, ShardTest::ParkInlineBehindNeedCapacity { claim });
-        // Give the shard one turn to park the claim behind NeedCapacity.
-        thread::sleep(Duration::from_millis(30));
+        // The claim is parked behind NeedCapacity before the stop.
+        let (reply, parked) = mpsc::sync_channel(1);
+        runtime
+            .shards
+            .as_mut()
+            .unwrap()
+            .send_for_test(0, ShardTest::PendingInline(reply));
+        assert_eq!(
+            parked.recv_timeout(PATIENCE).expect("the shard answered"),
+            vec![1],
+            "the claim is not parked"
+        );
 
+        // A shard that waited for the parked claim would reach the budget,
+        // however long: it is a watchdog.
         let shards = runtime.take_shards().unwrap();
-        let stopped = shards.shutdown(Duration::from_millis(400));
+        let stopped = shards.shutdown(PATIENCE);
         assert!(
             stopped.is_ok(),
             "shutdown with a committed inline claim behind NeedCapacity must exit cleanly, got {:?}",
