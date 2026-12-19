@@ -519,10 +519,11 @@ fn healthy_qos2_256_pubrecs_unthrottled() {
     });
 }
 
-/// A client that does not read subscribes to three filters at once: the
-/// one SUBACK of its unit requests holds exactly one place while they are
-/// applied, other frames fill the rest, and the SUBACK then takes its
-/// place and waits in no effect box.
+/// A client that does not read subscribes to nine filters at once, more
+/// than one request of the core holds (`MAX_FILTERS`): the SUBSCRIBE is
+/// served as unit requests, and their one SUBACK holds exactly one place
+/// while they are applied. Other frames fill the rest, and the SUBACK
+/// then takes its place and waits in no effect box.
 #[test]
 fn multi_unit_subscribe_reserves_one_slot_until_suback() {
     let gate = Arc::new(TurnGate::default());
@@ -531,15 +532,23 @@ fn multi_unit_subscribe_reserves_one_slot_until_suback() {
         TestWriter::LogGated(Arc::clone(&gate)),
         Hooks::default(),
         |runtime, _| {
-            let (connection, mut client) = connected(runtime, b"three-filters");
+            let (connection, mut client) = connected(runtime, b"nine-filters");
             runtime.peers[&connection].io.hold_output(true);
             gate.close();
-            client
-                .write_all(&[
-                    0x82, 15, 0, 1, 0, 0, 1, b'a', 1, 0, 1, b'b', 1, 0, 1, b'c', 1,
-                ])
-                .unwrap();
-            until(runtime, |r| r.inflight.len() == 1);
+            let filters = b"abcdefghi";
+            assert!(filters.len() > mqttiumd_contract::pubsub::MAX_FILTERS);
+            let mut subscribe = vec![0x82, 3 + 4 * 9, 0, 1, 0];
+            for &filter in filters {
+                subscribe.extend_from_slice(&[0, 1, filter, 1]);
+            }
+            client.write_all(&subscribe).unwrap();
+            until(runtime, |r| {
+                r.inflight.len() == 1
+                    && r.peers[&connection]
+                        .cold
+                        .as_deref()
+                        .is_some_and(|cold| cold.requests.is_some())
+            });
             for _ in 0..3 {
                 pump(runtime);
             }
@@ -562,7 +571,10 @@ fn multi_unit_subscribe_reserves_one_slot_until_suback() {
             for _ in 0..net::OUTPUT_SLOTS - 1 {
                 assert_eq!(read_frame(&mut client).0, 0x30);
             }
-            assert_eq!(read_frame(&mut client), (0x90, vec![0, 1, 0, 1, 1, 1]));
+            assert_eq!(
+                read_frame(&mut client),
+                (0x90, vec![0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+            );
         },
     );
 }
