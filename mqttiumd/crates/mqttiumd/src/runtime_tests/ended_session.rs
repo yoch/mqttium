@@ -605,8 +605,9 @@ fn a_definitive_refusal_of_an_end_stops_before_a_nested_drain_submits_the_succes
             runtime.rest_report()
         );
         // The events of the opens of D, A and C (twice: its stored session,
-        // then its exclusive open), and none of B's.
-        thread::sleep(Duration::from_millis(300));
+        // then its exclusive open), and none of B's. The coordinator writes
+        // each submission's record to the journal file before it goes on,
+        // and it has stopped: the file holds every open it ever submitted.
         assert_eq!(
             opens_submitted(directory),
             4,
