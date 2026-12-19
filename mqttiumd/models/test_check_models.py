@@ -443,7 +443,7 @@ class Acceptance(unittest.TestCase):
     def test_the_legacy_modules_are_listed(self) -> None:
         report = self.passes(accepted())
         self.assertIn("legacy modules (", report)
-        self.assertIn("ready-deadline/MDeadlineWait", report)
+        self.assertIn("ready-deadline/MReadyWork", report)
         self.assertNotIn("accept/MAccept", report.split("\n")[0])
 
     def test_a_new_module_without_the_declaration_is_refused(self) -> None:
