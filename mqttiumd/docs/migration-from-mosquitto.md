@@ -208,12 +208,11 @@ BIND is `every interface (IPv4 and IPv6)`, `address IP`, ``every address of
 
 ## Known limits
 
-- **Clients that do not read.** Such a client is owed at most one frame of
-  the shared effect box, with one residual: the packets of one visit (at
-  most 32, or 256 PUBRELs and PUBRECs) whose answers lose their room to
-  other frames in the same turn wait in the box, once per connection, until
-  the client reads or leaves. The exact statement is in the
-  [product guide](product-tcp.md#bounds-and-transport).
+- **Clients that do not read.** Such a client is owed no frame of the
+  shared effect box beyond the places of its own output queue: each packet
+  the broker answers with a frame is read only with a place of that queue
+  reserved for its answer, and no other frame takes it. The exact statement
+  is in the [product guide](product-tcp.md#bounds-and-transport).
 - **The privilege drop.** The order (groups, group, user, the check that
   root cannot be regained), the refusals of a missing account and of a
   partial drop, the no-op when not root and the `pid_file` written after the

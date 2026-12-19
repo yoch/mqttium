@@ -1677,8 +1677,9 @@ fn logged_in(
 /// PINGREQs than the owner's effect box has slots, on its socket, while
 /// the event must revoke a removed user's detached session and a Will
 /// waits on the event's gate: the event completes, the session is ended,
-/// the Will is published after it, and the client is owed at most one
-/// PINGRESP and is not closed.
+/// the Will is published after it, and the client is owed no PINGRESP in
+/// the box (each PINGREQ is read only with a place of its output reserved
+/// for its answer) and is not closed.
 #[test]
 fn reconcile_completes_under_pingreq_flood_beyond_effect_box() {
     with_runtime(4096, |runtime, directory| {
@@ -1717,7 +1718,7 @@ fn reconcile_completes_under_pingreq_flood_beyond_effect_box() {
             pump(runtime);
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(owed_pingresps(runtime, slow), 1, "PINGRESPs owed to carol");
+        assert_eq!(owed_pingresps(runtime, slow), 0, "PINGRESPs owed to carol");
         // SIGHUP: alice is removed; then dave's transport fails.
         let kept: Vec<&str> = all[1..].to_vec();
         write_config_of(directory, &kept, None);
@@ -1742,7 +1743,7 @@ fn reconcile_completes_under_pingreq_flood_beyond_effect_box() {
         let (first, body) = served_frame(runtime, &mut bob);
         assert_eq!(first & 0xf0, 0x30, "the Will was not published");
         assert!(body.ends_with(b"gone"), "{body:?}");
-        assert!(owed_pingresps(runtime, slow) <= 1);
+        assert_eq!(owed_pingresps(runtime, slow), 0);
         assert!(
             runtime
                 .peers
@@ -1778,8 +1779,27 @@ fn reconcile_flushes_drafted_persist_behind_refused_frame() {
         runtime.connect(slow, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut reader).0, 0x20);
-        stop_reading(runtime, slow);
+        // Its PINGREQ is taken with a place reserved for the PINGRESP;
+        // other answers then fill the output, that place included.
+        runtime.peers[&slow].io.hold_output(true);
         reader.write_all(&[0xc0, 0]).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.peers[&slow].io.reserved_answers() == 0 {
+            assert!(Instant::now() < deadline, "the PINGREQ was taken");
+            runtime.connections().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let io = &runtime.peers[&slow].io;
+        while io
+            .try_send_answer(net::Write {
+                expiry: None,
+                correlation: None,
+                bytes: net::FrameBytes::from(vec![0xd0, 0]),
+                payload: None,
+                report: net::WriteReport::None,
+            })
+            .is_ok()
+        {}
         until(runtime, |r| owed_pingresps(r, slow) == 1);
         // Behind it, a publication drafted under the old policy.
         let (source, mut publisher) = connected(runtime, b"publisher");

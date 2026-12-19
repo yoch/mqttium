@@ -2729,9 +2729,6 @@ impl Owner {
             == self.release_requested_slots.len()
     }
 
-    /// Whether any inbound exchange currently has an answer held behind an
-    /// earlier unanswered PUBLISH on the same connection.
-    #[must_use]
     /// The frames the core owes the client of `connection` in answer to
     /// packets it read and has not emitted yet: its session's exchanges
     /// awaiting their PUBACK, PUBREC or PUBCOMP, its deliveries awaiting
@@ -2780,6 +2777,9 @@ impl Owner {
         self.pubsub.deliveries.check_owed_pubrels();
     }
 
+    /// Whether any inbound exchange currently has an answer held behind an
+    /// earlier unanswered PUBLISH on the same connection.
+    #[must_use]
     pub fn has_held_answers(&self) -> bool {
         self.held_answers != 0
     }

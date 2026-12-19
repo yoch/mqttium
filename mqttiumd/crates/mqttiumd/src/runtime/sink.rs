@@ -883,10 +883,14 @@ impl EffectSink for Sink<'_, '_> {
                     payload: None,
                     report,
                 };
+                // Every frame but a CONNACK answers a packet of its client:
+                // it takes the place reserved when that packet was taken.
                 let sent = if self.shards_active && kind == FrameKind::Suback {
                     peer.io.try_send_suback(write)
-                } else {
+                } else if kind == FrameKind::Connack {
                     peer.io.try_send_outgoing(write)
+                } else {
+                    peer.io.try_send_answer(write)
                 };
                 match sent {
                     Ok(()) => {

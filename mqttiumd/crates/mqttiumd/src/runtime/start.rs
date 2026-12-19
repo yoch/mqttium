@@ -2823,6 +2823,8 @@ pub(super) fn runtime_on_boot<'a>(
         peer_cursor: 0,
         peer_keys: Vec::new(),
         scratch_incoming: VecDeque::new(),
+        reserved_conns: Vec::new(),
+        scratch_owed: FlatMap::new(),
         scratch_written: Vec::new(),
         scratch_progress: Vec::new(),
         scratch_responses: Vec::new(),

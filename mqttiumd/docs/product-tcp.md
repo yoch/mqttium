@@ -494,22 +494,28 @@ its own, its end, Will end or detach in the lifecycle queue, both under
 that one bound. Known terminal operation
 timers are removed only after their corresponding owner transition applies.
 
-A client that does not read its output is owed at most one frame of the
-shared effect box. The packets the broker answers with a frame to their
-sender (PINGREQ, PUBREL, QoS 1 and 2 PUBLISH, PUBREC, SUBSCRIBE,
-UNSUBSCRIBE) are read from a connection, in one visit, only while its
-output queue has room for their answers (read once a visit); once its
-output refuses a frame, nothing more of it is read until it reads. A
-client that reads is never slowed. Known limit: the room is read when the
-packets are taken, not reserved. A connection whose output has room may
-send up to the packets of one visit (32, or 256 PUBRELs and PUBRECs)
-while, in the same turn and before their answers are dispatched, other
-frames to that same connection (QoS 0 deliveries, or a delivery shard's
-writes) take that room: those answers then wait in the effect box, at most
-the packets of that one visit, once per connection, until that client
-reads or leaves. Reserving each answer's place in the connection's own
-output when its packet is taken, deliveries seeing the room less those
-reservations, would close it without slowing anyone.
+A client that does not read its output is owed no frame of the shared
+effect box beyond the places of its own output queue. The packets the
+broker answers with a frame to their sender (PINGREQ, PUBREL, QoS 1 and 2
+PUBLISH, PUBREC, SUBSCRIBE, UNSUBSCRIBE) are read from a connection only
+with a place of its output queue reserved for each answer; when none is
+free beside the queued frames and the places already reserved, the packet
+stays with its transport until the client reads. Every other frame to that
+connection (deliveries, a delivery shard's writes) takes a place only
+beside the reservations, so it cannot take an answer's place, and an
+answer takes its reserved place, or any free one. A reservation lasts
+while its answer is owed: in a lane of the core, in the owner (an
+admission or a termination waiting for the store, an answer waiting its
+turn behind an earlier publication, a PUBREL owed for a PUBREC), or in the
+effect box. A SUBSCRIBE or UNSUBSCRIBE of several filters holds one place
+for its one acknowledgement. After each dispatch the reservations of a
+connection are lowered to the answers it is still owed, never raised: a
+close, a protocol error, the end or takeover of its session, a PUBREC that
+refuses its delivery or a repeated PUBREL that is absorbed gives its
+places back, and a producer waiting for them is woken. A client that reads
+is never slowed: without a delivery shard, a visit to a connection whose
+output is empty reserves without a lock, and otherwise one lock of its
+output reserves for the whole visit.
 
 There are 32,768 incoming exchange entries, eight for each session the
 broker can hold whatever `--max-connections`

@@ -258,16 +258,13 @@ fn clients_that_do_not_read_are_owed_at_most_one_frame_for_their_pingreqs() {
     );
 }
 
-/// The known limit (product guide, "Bounds and transport"): the room of an
-/// output is read when the packets are taken, not reserved. A client whose
-/// output is empty sends 32 PINGREQs, all taken in one visit; before their
-/// answers are dispatched, other frames to that same connection (QoS 0
-/// deliveries, a delivery shard's writes; here written directly) take the
-/// whole room. The answers then wait in the effect box: the packets of
-/// that one visit, until the client reads. Reserving each answer's place
-/// in the connection's own output when its packet is taken would close it.
+/// A client whose output is empty sends 32 PINGREQs, all taken in one
+/// visit; before their answers are dispatched, other frames to that same
+/// connection (QoS 0 deliveries, a delivery shard's writes; here written
+/// directly) try to take the whole room. Each answer's place was reserved
+/// when its packet was taken: the other frames stop beside them, and no
+/// answer waits in the effect box.
 #[test]
-#[ignore = "known limit: an answer's place in its own output is not reserved when its packet is taken"]
 fn answers_taken_with_room_another_frame_then_takes_pin_the_box() {
     with_runtime(4096, |runtime, _| {
         let (connection, mut client) = connected(runtime, b"racer");
@@ -284,6 +281,7 @@ fn answers_taken_with_room_another_frame_then_takes_pin_the_box() {
         runtime.connections().unwrap();
         // Other frames to the same connection take that room.
         let io = &runtime.peers[&connection].io;
+        let mut others = 0;
         while io
             .try_send_outgoing(net::Write {
                 expiry: None,
@@ -293,11 +291,278 @@ fn answers_taken_with_room_another_frame_then_takes_pin_the_box() {
                 report: net::WriteReport::None,
             })
             .is_ok()
-        {}
+        {
+            others += 1;
+        }
         runtime.drain_inputs().unwrap();
         runtime.dispatch().unwrap();
         let owed = owed_frames(runtime, connection);
+        let reserved = runtime.peers[&connection].io.reserved_answers();
         runtime.peers[&connection].io.hold_output(false);
-        assert!(owed <= 1, "{owed} answers wait in the effect box");
+        assert_eq!(owed, 0, "{owed} answers wait in the effect box");
+        assert_eq!(
+            others,
+            net::OUTPUT_SLOTS - 32,
+            "the other frames stop beside the answers"
+        );
+        assert_eq!(reserved, 0, "every reservation was used");
     });
+}
+
+/// Frames that answer no packet, queued to `connection` until its output
+/// refuses one: how many it took.
+fn fill_output(runtime: &Runtime<'_>, connection: ConnectionGeneration) -> usize {
+    let io = &runtime.peers[&connection].io;
+    let mut taken = 0;
+    while io
+        .try_send_outgoing(net::Write {
+            expiry: None,
+            correlation: None,
+            bytes: net::FrameBytes::from(vec![0x30, 3, 0, 1, b't']),
+            payload: None,
+            report: net::WriteReport::None,
+        })
+        .is_ok()
+    {
+        taken += 1;
+    }
+    taken
+}
+
+/// Pumps the runtime for a while: what can progress does.
+fn settle(runtime: &mut Runtime<'_>) {
+    for _ in 0..100 {
+        pump(runtime);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A client that does not read takes places for answers it is then owed
+/// no longer: its connection closes, its session is taken over, or its
+/// PUBREC refuses the delivery (no PUBREL answers it). Each time the
+/// places come back after the next dispatch, and the output takes as
+/// many other frames as it has slots.
+#[test]
+fn reserved_answers_never_leak_on_error_or_close() {
+    with_runtime(4096, |runtime, _| {
+        // A close.
+        let (closed, mut client) = connected(runtime, b"closed");
+        runtime.peers[&closed].io.hold_output(true);
+        runtime.hold_effects = true;
+        client.write_all(&[0xc0, 0].repeat(8)).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.peers[&closed].io.reserved_answers() < 8 {
+            assert!(Instant::now() < deadline, "the PINGREQs were taken");
+            runtime.connections().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.hold_effects = false;
+        runtime.close(closed, "protocol_error").unwrap();
+        runtime.dispatch().unwrap();
+        if let Some(peer) = runtime.peers.get(&closed) {
+            assert_eq!(
+                peer.io.reserved_answers(),
+                0,
+                "a close gives its places back"
+            );
+            peer.io.hold_output(false);
+        }
+        // A takeover.
+        let (taken, mut client) = connected(runtime, b"taken");
+        runtime.peers[&taken].io.hold_output(true);
+        runtime.hold_effects = true;
+        client.write_all(&[0xc0, 0].repeat(8)).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.peers[&taken].io.reserved_answers() < 8 {
+            assert!(Instant::now() < deadline, "the PINGREQs were taken");
+            runtime.connections().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.hold_effects = false;
+        let (_successor, _successor_client) = connected(runtime, b"taken");
+        settle(runtime);
+        if let Some(peer) = runtime.peers.get(&taken) {
+            assert_eq!(
+                peer.io.reserved_answers(),
+                0,
+                "a takeover gives its places back"
+            );
+            peer.io.hold_output(false);
+        }
+        // A PUBREC that refuses its delivery: no PUBREL answers it.
+        let (subscriber, mut receiver) = connected(runtime, b"refuser");
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b'q', 2])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut receiver).0, 0x90);
+        let (source, mut publisher) = connected(runtime, b"source");
+        runtime
+            .packet(source, 0x34, vec![0, 1, b'q', 0, 7, 0, b'v'])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publisher).0, 0x50);
+        let (first, body) = served_frame(runtime, &mut receiver);
+        assert_eq!(first & 0xf6, 0x34, "a QoS 2 delivery");
+        let id = [body[3], body[4]];
+        runtime.peers[&subscriber].io.hold_output(true);
+        receiver.write_all(&[0x50, 3, id[0], id[1], 0x80]).unwrap();
+        settle(runtime);
+        assert_eq!(
+            runtime.peers[&subscriber].io.reserved_answers(),
+            0,
+            "a refusing PUBREC gives its place back"
+        );
+        assert_eq!(fill_output(runtime, subscriber), net::OUTPUT_SLOTS);
+        runtime.peers[&subscriber].io.hold_output(false);
+    });
+}
+
+/// A client that does not read sends a QoS 1 PUBLISH whose admission is
+/// written to the store: its PUBACK waits for the store's answer across
+/// several dispatches, and keeps its place meanwhile. Other frames fill
+/// the rest of the output; the PUBACK then takes its place and waits in
+/// no effect box.
+#[test]
+fn persisted_qos1_publish_keeps_reservation_across_dispatches() {
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::LogGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let (connection, mut client) = connected(runtime, b"keeper");
+            runtime.peers[&connection].io.hold_output(true);
+            gate.close();
+            // A retained QoS 1 PUBLISH: its admission is written.
+            client
+                .write_all(&[0x33, 7, 0, 1, b't', 0, 1, 0, b'v'])
+                .unwrap();
+            until(runtime, |r| r.inflight.len() == 1);
+            for _ in 0..3 {
+                pump(runtime);
+            }
+            assert_eq!(runtime.peers[&connection].io.reserved_answers(), 1);
+            assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS - 1);
+            gate.free();
+            until(runtime, |r| r.inflight.is_empty());
+            settle(runtime);
+            let owed = owed_frames(runtime, connection);
+            let reserved = runtime.peers[&connection].io.reserved_answers();
+            runtime.peers[&connection].io.hold_output(false);
+            assert_eq!(owed, 0, "the PUBACK waits in the effect box");
+            assert_eq!(reserved, 0);
+            for _ in 0..net::OUTPUT_SLOTS - 1 {
+                assert_eq!(read_frame(&mut client).0, 0x30);
+            }
+            assert_eq!(read_frame(&mut client), (0x40, vec![0, 1, 0x10]));
+        },
+    );
+}
+
+/// A QoS 2 subscriber that reads its output, with a Receive Maximum of
+/// 256 and no Keep Alive (it reads 256 deliveries before it answers any),
+/// answers 256 deliveries with their PUBRECs at once: every PUBREL is
+/// served, none of its packets waits, and no place stays reserved.
+#[test]
+fn healthy_qos2_256_pubrecs_unthrottled() {
+    with_runtime(4096, |runtime, _| {
+        let (subscriber, mut receiver) = peer(runtime);
+        runtime
+            .connect(
+                subscriber,
+                codec::Connect {
+                    receive_maximum: 256,
+                    keep_alive: 0,
+                    ..connect_packet(b"healthy-qos2")
+                },
+            )
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut receiver).0, 0x20);
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b'w', 2])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut receiver).0, 0x90);
+        let (source, mut publisher) = peer(runtime);
+        let mut connect = connect_packet(b"qos2-source");
+        connect.keep_alive = 0;
+        runtime.connect(source, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut publisher).0, 0x20);
+        let mut ids = Vec::new();
+        for index in 1..=256u16 {
+            let [high, low] = index.to_be_bytes();
+            runtime
+                .packet(source, 0x34, vec![0, 1, b'w', high, low, 0, b'v'])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut publisher).0, 0x50);
+            runtime.packet(source, 0x62, vec![high, low]).unwrap();
+            assert_eq!(served_frame(runtime, &mut publisher).0, 0x70);
+            let (first, body) = served_frame(runtime, &mut receiver);
+            assert_eq!(first & 0xf6, 0x34, "a QoS 2 delivery");
+            ids.push([body[3], body[4]]);
+        }
+        let pubrecs: Vec<u8> = ids.iter().flat_map(|id| [0x50, 2, id[0], id[1]]).collect();
+        receiver.write_all(&pubrecs).unwrap();
+        for id in &ids {
+            let (first, body) = served_frame(runtime, &mut receiver);
+            assert_eq!((first, &body[..2]), (0x62, &id[..]), "its PUBREL");
+        }
+        settle(runtime);
+        let peer = &runtime.peers[&subscriber];
+        assert_eq!(peer.io.reserved_answers(), 0);
+        assert!(
+            peer.cold
+                .as_deref()
+                .is_none_or(|cold| cold.held_packet.is_none()),
+            "a PUBREC waits"
+        );
+    });
+}
+
+/// A client that does not read subscribes to three filters at once: the
+/// one SUBACK of its unit requests holds exactly one place while they are
+/// applied, other frames fill the rest, and the SUBACK then takes its
+/// place and waits in no effect box.
+#[test]
+fn multi_unit_subscribe_reserves_one_slot_until_suback() {
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::LogGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let (connection, mut client) = connected(runtime, b"three-filters");
+            runtime.peers[&connection].io.hold_output(true);
+            gate.close();
+            client
+                .write_all(&[
+                    0x82, 15, 0, 1, 0, 0, 1, b'a', 1, 0, 1, b'b', 1, 0, 1, b'c', 1,
+                ])
+                .unwrap();
+            until(runtime, |r| r.inflight.len() == 1);
+            for _ in 0..3 {
+                pump(runtime);
+            }
+            assert_eq!(runtime.peers[&connection].io.reserved_answers(), 1);
+            assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS - 1);
+            gate.free();
+            until(runtime, |r| {
+                r.inflight.is_empty()
+                    && r.peers[&connection]
+                        .cold
+                        .as_deref()
+                        .is_none_or(|cold| cold.requests.is_none())
+            });
+            settle(runtime);
+            let owed = owed_frames(runtime, connection);
+            let reserved = runtime.peers[&connection].io.reserved_answers();
+            runtime.peers[&connection].io.hold_output(false);
+            assert_eq!(owed, 0, "the SUBACK waits in the effect box");
+            assert_eq!(reserved, 0);
+            for _ in 0..net::OUTPUT_SLOTS - 1 {
+                assert_eq!(read_frame(&mut client).0, 0x30);
+            }
+            assert_eq!(read_frame(&mut client), (0x90, vec![0, 1, 0, 1, 1, 1]));
+        },
+    );
 }

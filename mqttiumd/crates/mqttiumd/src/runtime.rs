@@ -848,6 +848,17 @@ struct Peer {
     source: Option<std::net::IpAddr>,
     /// The principal its CONNECT established (`connect_authorize`).
     auth: security::PeerAuth,
+    /// Listed in `Runtime::reserved_conns`.
+    in_reserved_conns: bool,
+}
+
+/// The places of a connection's output reserved during one visit for the
+/// answers of the packets it takes (`Runtime::answer_held`): those not
+/// used yet, and those used.
+#[derive(Default, Clone, Copy)]
+struct AnswerGrant {
+    left: usize,
+    used: usize,
 }
 /// A deadline charged to the peer deferred to read what it sent
 /// (`Peer::read_grace`), in nanoseconds since `Runtime::started`.
@@ -1891,6 +1902,11 @@ struct Runtime<'a> {
     peer_cursor: usize,
     peer_keys: Vec<ConnectionGeneration>,
     scratch_incoming: VecDeque<net::Incoming>,
+    /// The connections that may hold places reserved for answers
+    /// (`Runtime::reconcile_answers`), each once.
+    reserved_conns: Vec<ConnectionGeneration>,
+    /// The answers owed to each of them, counted by a reconciliation.
+    scratch_owed: FlatMap<ConnectionGeneration, usize>,
     scratch_written: Vec<net::Written>,
     scratch_progress: Vec<net::WireProgress>,
     scratch_responses: Vec<Response>,
@@ -5056,6 +5072,7 @@ impl Runtime<'_> {
                 connect_expiry: SessionExpiry::OnDisconnect,
                 max_packet: 268_435_455,
                 receive_maximum: crate::receiving::MAXIMUM as u16,
+                in_reserved_conns: false,
                 keep_alive: 0,
                 version: None,
                 connected: false,
@@ -5225,51 +5242,8 @@ impl Runtime<'_> {
                 >= crate::receiving::MAXIMUM
     }
 
-    /// Whether a packet of this connection that its broker answers with a
-    /// frame to it (`answered_with_frame`) waits with its transport, as
-    /// the `answers`-th such packet of this visit: a client that does not
-    /// read is owed at most one frame beyond what its output can take, so
-    /// a few of them cannot fill the shared effect box (whose slots every
-    /// open, admission, revocation and Will needs). Asked only once the
-    /// output refused a frame or a frame of this visit is owed: the first
-    /// such packet of a visit waits only when the output refused and a
-    /// frame of the connection is still owed (in the effect box, or a
-    /// packet of it in a lane of the core); each further one once the
-    /// visit owes as many frames as the output can take (`room`, read
-    /// once a visit). A client that reads keeps its room and never waits.
-    /// A connection whose input ended is read to its end.
-    #[cold]
-    #[inline(never)]
-    fn answer_waits(
-        &self,
-        generation: ConnectionGeneration,
-        answers: usize,
-        room: &mut Option<usize>,
-    ) -> bool {
-        let Some(peer) = self
-            .peers
-            .get(&generation)
-            .filter(|peer| peer.io.terminal_reason().is_none() && !peer.io.input_ended())
-        else {
-            return false;
-        };
-        if answers == 0 {
-            let of = |input: &Input| input_connection(input) == Some(generation);
-            return self.inputs.all().any(of)
-                || self.ack_inputs.iter().any(of)
-                || self.deferred_inputs.iter().any(of)
-                || self.owner.outbox().pending().any(|pending| {
-                    matches!(
-                        pending.effect(),
-                        Effect::EmitFrame { connection, .. } if connection.generation == generation
-                    )
-                });
-        }
-        answers >= *room.get_or_insert_with(|| peer.io.output_room().unwrap_or(usize::MAX))
-    }
-
     /// Whether the broker answers the packet of first byte `first` with a
-    /// frame to its sender (`answer_waits`): a PINGREQ, a PUBREL (known or
+    /// frame to its sender (`answer_held`): a PINGREQ, a PUBREL (known or
     /// not), a QoS 1 or 2 PUBLISH (admitted, refused or repeated), a PUBREC
     /// (a PUBREL, again for each copy), a SUBSCRIBE or an UNSUBSCRIBE. A
     /// PUBACK, a PUBCOMP, a QoS 0 PUBLISH and a DISCONNECT are not: what
@@ -5283,34 +5257,230 @@ impl Runtime<'_> {
         }
     }
 
-    /// Whether the `answers`-th packet of this visit answered with a frame
-    /// waits (`answer_waits`); the first of a visit costs one atomic load
-    /// unless the output already refused. A packet answered by no frame
-    /// is told apart at the call site, by its first byte.
+    /// Whether a packet of first byte `first` waits with its transport:
+    /// it is answered with a frame to its sender and no place of the
+    /// sender's output can be reserved for that answer. A client that does
+    /// not read is then owed no frame its output cannot take, so it cannot
+    /// fill the shared effect box (whose slots every open, admission,
+    /// revocation and Will needs); a client that reads keeps its room and
+    /// never waits. The places are reserved once a visit, as many as the
+    /// visit may take (`want`), and each packet taken uses one; a
+    /// connection whose input ended is read to its end.
     #[inline(always)]
     fn answer_held(
         &self,
         generation: ConnectionGeneration,
         first: u8,
-        answers: usize,
-        room: &mut Option<usize>,
+        grant: &mut AnswerGrant,
+        want: impl FnOnce() -> usize,
     ) -> bool {
-        Self::answered_with_frame(first) && self.framed_answer_held(generation, answers, room)
+        if !Self::answered_with_frame(first) {
+            return false;
+        }
+        if grant.left == 0 && !self.grant_answers(generation, grant, want()) {
+            return true;
+        }
+        grant.left = grant.left.saturating_sub(1);
+        grant.used += 1;
+        false
     }
 
-    /// `answer_held` for a packet answered with a frame.
-    fn framed_answer_held(
+    /// Reserves up to `want` places for the answers of this visit; false
+    /// when none could be and the connection's input goes on.
+    #[cold]
+    #[inline(never)]
+    fn grant_answers(
         &self,
         generation: ConnectionGeneration,
-        answers: usize,
-        room: &mut Option<usize>,
+        grant: &mut AnswerGrant,
+        want: usize,
     ) -> bool {
-        (answers != 0
-            || self
-                .peers
+        let Some(peer) = self.peers.get(&generation) else {
+            return true;
+        };
+        let granted = peer.io.reserve_answers(want, self.shards.is_some());
+        if granted != 0 {
+            grant.left = granted;
+            return true;
+        }
+        // Read to its end: its answers take what room they find.
+        peer.io.terminal_reason().is_some() || peer.io.input_ended()
+    }
+
+    /// The end of a visit: the places reserved and not used are given
+    /// back, and a connection that holds some is reconciled after each
+    /// dispatch (`reconcile_answers`).
+    #[inline]
+    fn end_answer_visit(&mut self, generation: ConnectionGeneration, grant: AnswerGrant) {
+        if grant.used == 0 && grant.left == 0 {
+            return;
+        }
+        let shared = self.shards.is_some();
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            if grant.left != 0 {
+                let reserved = peer.io.reserved_answers();
+                peer.io
+                    .lower_reserved_answers(reserved.saturating_sub(grant.left), shared);
+            }
+            if !peer.in_reserved_conns && peer.io.reserved_answers() != 0 {
+                peer.in_reserved_conns = true;
+                self.reserved_conns.push(generation);
+            }
+        }
+    }
+
+    /// After a dispatch: the places reserved for each connection that
+    /// holds some are lowered to the answers it is still owed, wherever
+    /// they wait (`owed_answers`). Only lowered, never raised: a close, a
+    /// protocol error, the end of a session, a refused or dropped packet,
+    /// whatever the path, gives its places back here.
+    fn reconcile_answers(&mut self) {
+        if self.reserved_conns.is_empty() {
+            return;
+        }
+        let shared = self.shards.is_some();
+        let mut index = 0;
+        let mut scan = false;
+        while index < self.reserved_conns.len() {
+            let generation = self.reserved_conns[index];
+            let Some(peer) = self.peers.get_mut(&generation) else {
+                self.reserved_conns.swap_remove(index);
+                continue;
+            };
+            let reserved = peer.io.reserved_answers();
+            if reserved == 0 {
+                peer.in_reserved_conns = false;
+                self.reserved_conns.swap_remove(index);
+                continue;
+            }
+            // Owed where no lane is read: enough when it covers them.
+            let held = self.held_answers(generation);
+            if held < reserved {
+                scan = true;
+            }
+            index += 1;
+        }
+        if !scan {
+            return;
+        }
+        let mut owed = std::mem::take(&mut self.scratch_owed);
+        owed.clear();
+        for &generation in &self.reserved_conns {
+            owed.insert(generation, self.held_answers(generation));
+        }
+        self.count_queued_answers(&mut owed);
+        let mut index = 0;
+        while index < self.reserved_conns.len() {
+            let generation = self.reserved_conns[index];
+            let Some(peer) = self.peers.get_mut(&generation) else {
+                self.reserved_conns.swap_remove(index);
+                continue;
+            };
+            // A closing connection is owed nothing more.
+            let to = if peer
+                .cold
+                .as_deref()
+                .is_some_and(|cold| cold.closing.is_some())
+            {
+                0
+            } else {
+                owed.get(&generation).copied().unwrap_or(0)
+            };
+            peer.io.lower_reserved_answers(to, shared);
+            if peer.io.reserved_answers() == 0 {
+                peer.in_reserved_conns = false;
+                self.reserved_conns.swap_remove(index);
+                continue;
+            }
+            index += 1;
+        }
+        self.scratch_owed = owed;
+    }
+
+    /// The answers owed to the client of `generation` that wait in no lane
+    /// of the core: in its owner (exchanges awaiting the store or their
+    /// turn, deliveries awaiting their PUBREL, a subscription being
+    /// applied), a publication waiting for its window, a SUBSCRIBE or an
+    /// UNSUBSCRIBE of several filters (one frame, whatever its unit
+    /// requests). Zero once it closes. O(1).
+    fn held_answers(&self, generation: ConnectionGeneration) -> usize {
+        let Some(peer) = self.peers.get(&generation) else {
+            return 0;
+        };
+        let cold = peer.cold.as_deref();
+        if cold.is_some_and(|cold| cold.closing.is_some()) {
+            return 0;
+        }
+        let requests = cold.is_some_and(|cold| cold.requests.is_some());
+        self.owner.owed_answers(generation, !requests)
+            + usize::from(cold.is_some_and(|cold| cold.deferred_publish.is_some()))
+            + usize::from(requests)
+    }
+
+    /// Adds to each connection of `owed` the answers owed to it that wait
+    /// in a lane of the core or in the effect box: one pass over each.
+    /// The unit requests of a SUBSCRIBE or UNSUBSCRIBE of several filters,
+    /// and their answers, are its one frame (`held_answers`).
+    #[cold]
+    #[inline(never)]
+    fn count_queued_answers(&self, owed: &mut FlatMap<ConnectionGeneration, usize>) {
+        let requests = |generation: ConnectionGeneration| {
+            self.peers
                 .get(&generation)
-                .is_some_and(|peer| peer.io.output_refused()))
-            && self.answer_waits(generation, answers, room)
+                .and_then(|peer| peer.cold.as_deref())
+                .is_some_and(|cold| cold.requests.is_some())
+        };
+        let mut input = |input: &Input| {
+            let generation = match input {
+                Input::Packet {
+                    connection, packet, ..
+                } => {
+                    let answered = match packet {
+                        InboundPacket::Publish { qos, .. } => *qos != Qos::AtMostOnce,
+                        InboundPacket::Pubrel { .. } | InboundPacket::Pingreq => true,
+                        InboundPacket::Subscribe { .. } | InboundPacket::Unsubscribe { .. } => {
+                            !requests(*connection)
+                        }
+                        InboundPacket::Qos2Ack {
+                            kind: mqttiumd_contract::packet::Qos2Ack::Pubrec,
+                            reason,
+                            ..
+                        } => *reason < 0x80,
+                        _ => false,
+                    };
+                    answered.then_some(*connection)
+                }
+                Input::ObservedQos2Ack {
+                    connection,
+                    kind: mqttiumd_contract::packet::Qos2Ack::Pubrec,
+                    reason,
+                    ..
+                } => (*reason < 0x80).then_some(connection.generation),
+                _ => None,
+            };
+            if let Some(generation) = generation
+                && let Some(count) = owed.get_mut(&generation)
+            {
+                *count += 1;
+            }
+        };
+        self.inputs.all().for_each(&mut input);
+        self.ack_inputs.iter().for_each(&mut input);
+        self.deferred_inputs.iter().for_each(&mut input);
+        for pending in self.owner.outbox().pending() {
+            if let Effect::EmitFrame {
+                connection, frame, ..
+            } = pending.effect()
+                && !matches!(frame, OutboundFrame::Connack { .. })
+                && !(matches!(
+                    frame,
+                    OutboundFrame::Suback { .. } | OutboundFrame::Unsuback { .. }
+                ) && requests(connection.generation))
+                && let Some(count) = owed.get_mut(&connection.generation)
+            {
+                *count += 1;
+            }
+        }
     }
 
     fn note_deferred_push(&mut self, input: &Input) {
@@ -5580,7 +5750,7 @@ impl Runtime<'_> {
         let sent = if shards_active && !requests.unsubscribe {
             p.io.try_send_suback(write)
         } else {
-            p.io.try_send_outgoing(write)
+            p.io.try_send_answer(write)
         };
         if sent.is_ok() {
             let notify_session = (!requests.unsubscribe).then_some(p.session).flatten();
@@ -9812,6 +9982,12 @@ impl Runtime<'_> {
     }
 
     fn dispatch_returning_accepted(&mut self) -> Result<usize, Failure> {
+        let accepted = self.dispatch_effects();
+        self.reconcile_answers();
+        accepted
+    }
+
+    fn dispatch_effects(&mut self) -> Result<usize, Failure> {
         #[cfg(test)]
         self.check_reservations("dispatch");
         #[cfg(test)]
@@ -12826,10 +13002,8 @@ impl Runtime<'_> {
                         let mut total_drained = 0usize;
                         let mut non_ack_drained = 0usize;
                         let mut saw_ack = false;
-                        // The packets of this visit answered with a frame,
-                        // and the room of the output once asked.
-                        let mut answers = 0usize;
-                        let mut output_room = None;
+                        // The places reserved for the answers of this visit.
+                        let mut grant = AnswerGrant::default();
                         let max_non_ack = max_non_ack_per_peer;
                         const MAX_TOTAL_FAST: usize = 256;
                         loop {
@@ -12962,19 +13136,24 @@ impl Runtime<'_> {
                                             stopped_early = true;
                                             break;
                                         }
-                                        if self.answer_held(
-                                            generation,
-                                            first,
-                                            answers,
-                                            &mut output_room,
-                                        ) && let Some(peer) = self.peers.get_mut(&generation)
+                                        if self.answer_held(generation, first, &mut grant, || {
+                                            1 + batch
+                                                .iter()
+                                                .filter(|incoming| {
+                                                    matches!(
+                                                        incoming,
+                                                        net::Incoming::Packet { first, .. }
+                                                            if Self::answered_with_frame(*first)
+                                                    )
+                                                })
+                                                .count()
+                                        }) && let Some(peer) = self.peers.get_mut(&generation)
                                         {
                                             peer.cold_mut().held_packet =
                                                 Some((first, body, observed));
                                             stopped_early = true;
                                             break;
                                         }
-                                        answers += usize::from(Self::answered_with_frame(first));
                                         self.packet_at(generation, first, body, observed)?;
                                     }
                                     net::Incoming::Refused { code } => {
@@ -13010,6 +13189,7 @@ impl Runtime<'_> {
                                 break;
                             }
                         }
+                        self.end_answer_visit(generation, grant);
                         if !restored && !hit_terminal {
                             match status {
                                 net::DrainStatus::Empty => {
@@ -13037,8 +13217,7 @@ impl Runtime<'_> {
                     } else {
                         let mut one = std::mem::take(&mut self.scratch_incoming);
                         one.clear();
-                        let mut answers = 0usize;
-                        let mut output_room = None;
+                        let mut grant = AnswerGrant::default();
                         for _ in 0..max_non_ack_per_peer {
                             // A CONNECT can use one slot now and reserve one for Open.
                             // Leave the bytes with their socket reader until both fit.
@@ -13258,12 +13437,9 @@ impl Runtime<'_> {
                                         }
                                         break;
                                     }
-                                    if self.answer_held(
-                                        generation,
-                                        first,
-                                        answers,
-                                        &mut output_room,
-                                    ) && let Some(peer) = self.peers.get_mut(&generation)
+                                    if self.answer_held(generation, first, &mut grant, || {
+                                        max_non_ack_per_peer
+                                    }) && let Some(peer) = self.peers.get_mut(&generation)
                                     {
                                         let cold = peer.cold_mut();
                                         if from_behind {
@@ -13274,7 +13450,6 @@ impl Runtime<'_> {
                                         }
                                         break;
                                     }
-                                    answers += usize::from(Self::answered_with_frame(first));
                                     self.packet_at(generation, first, body, observed)?
                                 }
                                 Ok(net::Incoming::Refused { code }) => {
@@ -13317,6 +13492,7 @@ impl Runtime<'_> {
                                 }
                             }
                         }
+                        self.end_answer_visit(generation, grant);
                         self.scratch_incoming = one;
                     }
                     if self
@@ -13515,8 +13691,7 @@ impl Runtime<'_> {
 
     /// The cold state of an active connection before its input is read:
     /// a blocked output still waiting, deferred publications, requests, a
-    /// held prefix and a held packet answered with a frame while its output
-    /// refused one and a frame of it is still owed (`answer_waits`).
+    /// held prefix.
     /// `Some(backpressured)`, or `None` when it closed (cold: a plain
     /// connection has no cold state).
     #[cold]
@@ -13567,13 +13742,9 @@ impl Runtime<'_> {
             self.close_decided(generation, "receive_lookahead_capacity")?;
             return Ok(None);
         }
-        let answer_held = self
-            .peers
-            .get(&generation)
-            .and_then(|peer| peer.cold.as_deref())
-            .and_then(|cold| cold.held_packet.as_ref())
-            .is_some_and(|&(first, ..)| self.answer_held(generation, first, 0, &mut None));
-        Ok(Some(backpressured || blocked_prefix || answer_held))
+        // A held packet answered with a frame is offered to its visit,
+        // which holds it again while no place is free for its answer.
+        Ok(Some(backpressured || blocked_prefix))
     }
 
     /// Closes `generation` when its waiting publication is past its wire

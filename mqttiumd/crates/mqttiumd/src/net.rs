@@ -580,8 +580,13 @@ impl OutgoingState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Producer {
     Coordinator,
-    /// The coordinator's SUBACK: queuing it pays one SUBACK owed.
+    /// The coordinator's SUBACK: queuing it pays one SUBACK owed, and it
+    /// answers a packet (`CoordinatorAnswer`).
     CoordinatorSuback,
+    /// The coordinator's answer to a packet its client sent (PUBACK,
+    /// PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK, PINGRESP): it takes a
+    /// place reserved for it, or a free one.
+    CoordinatorAnswer,
     /// A delivery shard, which waits for every SUBACK owed.
     Shard,
 }
@@ -1067,6 +1072,14 @@ pub(super) struct ConnCore {
     /// take that leaves a place signals it (`mark_active`), whether or not
     /// the frames taken report their write.
     coordinator_waiter: AtomicBool,
+    /// The places of the output queue held for the answers of packets the
+    /// coordinator took (`Connection::reserve_answers`) and has not queued
+    /// yet: a frame that answers none takes a place only beside them. The
+    /// coordinator is its only writer. While the connection may have a
+    /// delivery shard, every read and write of another thread, and every
+    /// write of the coordinator, is under the `outgoing` lock; otherwise no
+    /// other thread reads it.
+    reserved_answers: AtomicUsize,
     activity: crate::sync::AtomicBool,
     /// A queue's backing array is above `IDLE_QUEUE_CAPACITY`: set by
     /// the producer that grew it, cleared by the shrink that releases it.
@@ -1588,6 +1601,7 @@ impl ConnCore {
             closing: AtomicBool::new(false),
             outgoing_waiter: AtomicBool::new(false),
             coordinator_waiter: AtomicBool::new(false),
+            reserved_answers: AtomicUsize::new(0),
             activity: crate::sync::AtomicBool::new(initial_activity),
             grown: AtomicBool::new(false),
             in_pending: AtomicBool::new(false),
@@ -1941,6 +1955,77 @@ impl ConnCore {
         self.try_send(frame, Producer::Coordinator)
     }
 
+    /// Reserves up to `want` places of the output queue for the answers of
+    /// packets the coordinator is about to take: as many as are free beside
+    /// the queued frames and the places already reserved. None granted, the
+    /// next take that leaves a place, or a lower reservation, signals the
+    /// coordinator (`coordinator_waiter`). `shared`: the connection may
+    /// have a delivery shard, which reads the count under the lock. When it
+    /// may not, an empty output nobody refused is reserved without the lock:
+    /// the coordinator is then its only producer.
+    pub(super) fn reserve_answers(&self, want: usize, shared: bool) -> usize {
+        if !shared
+            && !self.outgoing_pending.load(Ordering::Acquire)
+            && !self.coordinator_waiter.load(Ordering::Acquire)
+        {
+            let reserved = self.reserved_answers.load(Ordering::Relaxed);
+            let granted = want.min(OUTPUT_SLOTS.saturating_sub(reserved));
+            if granted != 0 {
+                self.reserved_answers
+                    .store(reserved + granted, Ordering::Relaxed);
+                return granted;
+            }
+        }
+        let Ok(state) = self.outgoing.lock() else {
+            // A poisoned queue refuses every frame: nothing waits for room.
+            return want;
+        };
+        let reserved = self.reserved_answers.load(Ordering::Relaxed);
+        let granted = want.min(OUTPUT_SLOTS.saturating_sub(state.queue.len() + reserved));
+        if granted == 0 {
+            self.coordinator_waiter.store(true, Ordering::Release);
+        } else {
+            self.reserved_answers
+                .store(reserved + granted, Ordering::Relaxed);
+        }
+        granted
+    }
+
+    /// Lowers the reservations to `to`, if they are above it, and signals
+    /// a producer that waits for the places it frees: under the lock when
+    /// the connection may have a delivery shard (`shared`) or a refused
+    /// coordinator waits.
+    pub(super) fn lower_reserved_answers(&self, to: usize, shared: bool) {
+        let reserved = self.reserved_answers.load(Ordering::Relaxed);
+        if to >= reserved {
+            return;
+        }
+        if !shared && !self.coordinator_waiter.load(Ordering::Acquire) {
+            self.reserved_answers.store(to, Ordering::Relaxed);
+            return;
+        }
+        let Ok(state) = self.outgoing.lock() else {
+            self.reserved_answers.store(to, Ordering::Relaxed);
+            return;
+        };
+        self.reserved_answers.store(to, Ordering::Relaxed);
+        let room = state.queue.len() + to < OUTPUT_SLOTS;
+        let wake_shard = room
+            && state.subacks_owed == 0
+            && self.outgoing_waiter.load(Ordering::Acquire)
+            && self.outgoing_waiter.swap(false, Ordering::AcqRel);
+        let wake_coordinator = room
+            && self.coordinator_waiter.load(Ordering::Acquire)
+            && self.coordinator_waiter.swap(false, Ordering::AcqRel);
+        drop(state);
+        if wake_shard && let Some(route) = self.shard_route.get() {
+            route.inbox.wake();
+        }
+        if wake_coordinator {
+            self.mark_active();
+        }
+    }
+
     /// Records a SUBSCRIBE read by the coordinator, whose SUBACK frames of
     /// a delivery shard will wait for.
     pub(super) fn owe_suback(&self) {
@@ -1976,7 +2061,18 @@ impl ConnCore {
             });
             return Err(TrySendError::Disconnected(frame));
         }
-        if state.queue.len() >= OUTPUT_SLOTS
+        let answer = matches!(
+            producer,
+            Producer::CoordinatorAnswer | Producer::CoordinatorSuback
+        );
+        // An answer, and a DISCONNECT, take any free place; any other frame
+        // leaves the reserved ones to their answers.
+        let reserved = if answer || frame.bytes.first() == Some(&0xe0) {
+            0
+        } else {
+            self.reserved_answers.load(Ordering::Relaxed)
+        };
+        if state.queue.len() + reserved >= OUTPUT_SLOTS
             || (producer == Producer::Shard && state.subacks_owed != 0)
         {
             #[cfg(feature = "model-trace")]
@@ -2070,6 +2166,14 @@ impl ConnCore {
             .sync(state.section())
         });
         self.outgoing_pending.store(true, Ordering::Release);
+        if answer {
+            // The place it took was reserved, if one was: the queue and the
+            // reservations together hold as many places as before.
+            let reserved = self.reserved_answers.load(Ordering::Relaxed);
+            if reserved != 0 {
+                self.reserved_answers.store(reserved - 1, Ordering::Relaxed);
+            }
+        }
         let mut wake_shard = false;
         if producer == Producer::CoordinatorSuback {
             // Queued under the lock a shard takes before it reads the
@@ -2078,6 +2182,7 @@ impl ConnCore {
             if state.subacks_owed == 0
                 && state.queue.len() < OUTPUT_SLOTS
                 && self.outgoing_waiter.load(Ordering::Acquire)
+                && state.queue.len() + self.reserved_answers.load(Ordering::Relaxed) < OUTPUT_SLOTS
                 && self.outgoing_waiter.swap(false, Ordering::AcqRel)
             {
                 wake_shard = true;
@@ -2217,9 +2322,12 @@ impl ConnCore {
             !state.queue.is_empty() || !state.tx_alive,
             Ordering::Release,
         );
+        // The reservations are read only once a shard waits: only then may
+        // the connection have one.
         let wake_shard = state.subacks_owed == 0
             && state.queue.len() < OUTPUT_SLOTS
             && self.outgoing_waiter.load(Ordering::Acquire)
+            && state.queue.len() + self.reserved_answers.load(Ordering::Relaxed) < OUTPUT_SLOTS
             && self.outgoing_waiter.swap(false, Ordering::AcqRel);
         let wake_coordinator = state.queue.len() < OUTPUT_SLOTS
             && self.coordinator_waiter.load(Ordering::Acquire)
@@ -4481,6 +4589,20 @@ impl Connection {
         self.core.owe_suback();
     }
 
+    /// Queues the coordinator's answer to a packet of this connection: it
+    /// takes a place reserved for it (`reserve_answers`), or a free one.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refused frame is handed back by value"
+    )]
+    pub fn try_send_answer(&self, frame: Write) -> Result<(), TrySendError<Write>> {
+        #[cfg(test)]
+        if let OutboundTx::Std(_) = &self.outgoing.sender {
+            return self.outgoing.try_send(frame);
+        }
+        self.core.try_send(frame, Producer::CoordinatorAnswer)
+    }
+
     /// Queues the SUBACK of a SUBSCRIBE recorded by `owe_suback`.
     #[expect(
         clippy::result_large_err,
@@ -4796,6 +4918,29 @@ impl Connection {
             .lock()
             .ok()
             .map(|state| OUTPUT_SLOTS.saturating_sub(state.queue.len()))
+    }
+
+    /// Reserves up to `want` places of the output queue for the answers of
+    /// the packets about to be taken (`ConnCore::reserve_answers`); all of
+    /// them for a test's own channel, whose room is not known.
+    pub fn reserve_answers(&self, want: usize, shared: bool) -> usize {
+        #[cfg(test)]
+        if let OutboundTx::Std(_) = &self.outgoing.sender {
+            return want;
+        }
+        self.core.reserve_answers(want, shared)
+    }
+
+    /// The places reserved for answers not queued yet. The coordinator's
+    /// own count: read on its thread.
+    #[inline]
+    pub fn reserved_answers(&self) -> usize {
+        self.core.reserved_answers.load(Ordering::Relaxed)
+    }
+
+    /// Lowers the reservations to `to` (`ConnCore::lower_reserved_answers`).
+    pub fn lower_reserved_answers(&self, to: usize, shared: bool) {
+        self.core.lower_reserved_answers(to, shared);
     }
 
     pub fn terminal_reason(&self) -> Option<&'static str> {
@@ -7283,6 +7428,44 @@ mod tests {
             connection.drain_incoming(&mut items, 1),
             DrainStatus::Disconnected
         ));
+    }
+
+    /// A delivery shard refused for the places reserved for answers waits;
+    /// when the coordinator lowers the reservations it is woken, its frame
+    /// takes a freed place, and the places still reserved stay refused.
+    #[test]
+    fn a_lowered_reservation_wakes_the_shard_it_refused() {
+        let (connection, _peer) = manual_pair();
+        let (effect, key) = correlation(9).unwrap();
+        let wake = Wake::new();
+        let inbox = ShardInbox::new(wake.clone(), 1, 1);
+        assert!(connection.install_shard_route(ShardIoRoute::new(
+            effect.owner,
+            key,
+            Arc::clone(&inbox)
+        )));
+        let shard = connection.outgoing_handle();
+        let frame = || Write {
+            expiry: None,
+            correlation: None,
+            bytes: FrameBytes::from(vec![0x30, 3, 0, 1, b't']),
+            payload: None,
+            report: WriteReport::None,
+        };
+        assert_eq!(connection.reserve_answers(OUTPUT_SLOTS, true), OUTPUT_SLOTS);
+        assert!(matches!(
+            shard.try_send_outgoing(frame()),
+            Err(TrySendError::Full(_))
+        ));
+        let _ = wake.take();
+        connection.lower_reserved_answers(OUTPUT_SLOTS - 1, true);
+        assert!(wake.take(), "the shard is woken");
+        shard.try_send_outgoing(frame()).unwrap();
+        assert!(
+            matches!(shard.try_send_outgoing(frame()), Err(TrySendError::Full(_))),
+            "the places still reserved stay refused"
+        );
+        assert_eq!(connection.reserved_answers(), OUTPUT_SLOTS - 1);
     }
 
     #[test]
