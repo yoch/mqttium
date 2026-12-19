@@ -80,7 +80,7 @@ clock once (`passNow`) and runs in the code's order:
   and a CONNECT whose check is pending past its deadline, judged on the
   pass's clock, is ended (`Runtime::peer_deadline_check`: cancel flag set,
   slot given back), answered busy and closed. Before the repair
-  `e04b42dc7` it was closed silently (`Runtime::close_decided`). The
+  `fbedc9a67` it was closed silently (`Runtime::close_decided`). The
   model does not tell the two apart: either is the outcome `budget`.
 
 The pass then ends and the coordinator sleeps, in one of two modes:
@@ -110,7 +110,7 @@ repaired order the lane's receiver goes first (`DropLane`): a worker
 waiting on a full lane gets an error and returns (`WorkerPushFail`); then
 `Pool::stop` sets `stopped` and clears the queue (`PoolStop`), every worker
 returns at its loop's head (`WorkerExit`) and is joined (`Join`). The order
-as shipped before the repair `863b07020` (`released-pool-dropped-first`)
+as shipped before the repair `485d4dfe0` (`released-pool-dropped-first`)
 was the field `pool: Option<(Pool<PasswordFile>, ResultLane)>` of
 `AuthState` alone: the tuple drops the pool first, and `Pool::stop` joins
 the workers while the receiver still lives. The repair drops the receiver,
@@ -123,7 +123,7 @@ that floor the lane can fill: in one pass the coordinator can take more
 CONNECTs than the queue holds while the workers empty it and push, and the
 drain of that pass has already run (`reach-full-lane`). The comment of
 `result_lane` that said a worker never waits at that capacity did not
-hold; the repair `863b07020` corrects it.
+hold; the repair `485d4dfe0` corrects it.
 
 Time is a logical clock. A job is late when `clock >= take + Span`. The
 coordinator closes the CONNECT when the pass's clock `>= take + Span + 1`:
@@ -224,8 +224,8 @@ model-checked at: depth one, one worker. A live job queued beside it at
 the production depth is not model-checked here (a run at two workers and
 depth two did not finish within twenty minutes). That case is the runtime
 replay
-`runtime_tests/check_retry_order.rs::a_retry_takes_the_place_of_a_closed_connects_requeued_job`
-(being integrated): a closed CONNECT's requeued job and a live one fill
+`runtime_tests/check_retry_order.rs::a_retry_takes_the_place_of_a_closed_connects_requeued_job`:
+a closed CONNECT's requeued job and a live one fill
 the queue, and the retry takes the closed one's place. `NoLiveEviction` checks, in every repaired
 configuration, that an eviction removes only jobs of gone connections.
 For `contend`
