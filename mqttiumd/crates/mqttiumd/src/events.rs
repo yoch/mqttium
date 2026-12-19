@@ -9,13 +9,16 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod lifecycle;
 mod line;
 pub mod sink;
+mod wall_time;
 pub(crate) use line::Line;
 use sink::{Sink, Target};
 
@@ -33,6 +36,9 @@ pub struct Journal {
     pub max_bytes: usize,
     /// `log_dest none`: no standard error when nothing is named.
     pub none: bool,
+    /// `log_timestamp`: every record carries `time`, the wall clock when
+    /// it took its sequence number (on by default, as in Mosquitto).
+    pub timestamps: bool,
 }
 
 impl Default for Journal {
@@ -42,6 +48,7 @@ impl Default for Journal {
             sinks: Vec::new(),
             max_bytes: MAX_LOG,
             none: false,
+            timestamps: true,
         }
     }
 }
@@ -557,15 +564,44 @@ pub struct Events {
 /// The records `connection_messages false` counts instead of writing.
 const CONNECTION_KINDS: [&str; 2] = ["connection_closed", "connection_opened"];
 
+/// Where a record's `time` is read (`log_timestamp`).
+enum Clock {
+    /// `log_timestamp false`: records carry no `time`.
+    Off,
+    /// The system's wall clock.
+    System,
+    /// Tests: an instant the test sets, in microseconds since the epoch.
+    #[cfg(test)]
+    Set(Arc<AtomicU64>),
+}
+
+impl Clock {
+    /// The time of a record taking its sequence number now, if records
+    /// carry one.
+    #[inline]
+    fn read(&self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::System => Some(wall_time::now_micros()),
+            #[cfg(test)]
+            Self::Set(micros) => Some(micros.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 /// The outputs of a journal. With a file, a record takes its sequence and
-/// is written under the file's lock, then handed to each sink in that
-/// order. Without one, it takes its sequence from `seq` and goes to the
-/// sinks with no lock at all.
+/// its time under the file's lock, is written, then handed to each sink in
+/// that order. Without one, it takes its sequence and its time under
+/// `seq`'s lock, held for that alone, and goes to the sinks.
 struct Outputs {
     file: Option<Mutex<Log>>,
     sinks: Vec<Sink>,
-    /// The last sequence of a journal without a file.
-    seq: AtomicU64,
+    /// The last sequence of a journal without a file. A lock rather than an
+    /// atomic: the sequence and the clock are read in one section, so that
+    /// a later sequence never has an earlier time from the same clock.
+    seq: Mutex<u64>,
+    /// Where each record's `time` is read: one clock for every output.
+    clock: Clock,
     /// The process identity every record carries.
     pid: u32,
     /// Keyed by cause and command kind, both finite types: the map holds at
@@ -757,11 +793,30 @@ impl Events {
         self.tallies.dirty()
     }
 
+    /// A journal on the file at `path` alone, its records carrying the
+    /// wall clock (the default of [`Journal`]).
     pub fn open_at(path: &Path, level: Level) -> io::Result<Self> {
         Ok(Self::from_outputs(
             Some(Self::open_file(path, MAX_LOG)?),
             Vec::new(),
             level,
+            Clock::System,
+        ))
+    }
+
+    /// Tests: a journal on the file at `path` whose records carry the time
+    /// `micros` holds when each takes its sequence number.
+    #[cfg(test)]
+    pub(crate) fn open_with_clock_for_test(
+        path: &Path,
+        level: Level,
+        micros: &Arc<AtomicU64>,
+    ) -> io::Result<Self> {
+        Ok(Self::from_outputs(
+            Some(Self::open_file(path, MAX_LOG)?),
+            Vec::new(),
+            level,
+            Clock::Set(micros.clone()),
         ))
     }
 
@@ -778,15 +833,21 @@ impl Events {
             .into_iter()
             .map(Sink::spawn)
             .collect::<io::Result<Vec<_>>>()?;
-        Ok(Self::from_outputs(file, sinks, level))
+        let clock = if journal.timestamps {
+            Clock::System
+        } else {
+            Clock::Off
+        };
+        Ok(Self::from_outputs(file, sinks, level, clock))
     }
 
-    fn from_outputs(file: Option<Log>, sinks: Vec<Sink>, level: Level) -> Self {
+    fn from_outputs(file: Option<Log>, sinks: Vec<Sink>, level: Level, clock: Clock) -> Self {
         Self {
             out: Arc::new(Outputs {
                 file: file.map(Mutex::new),
                 sinks,
-                seq: AtomicU64::new(0),
+                seq: Mutex::new(0),
+                clock,
                 pid: std::process::id(),
                 undecided: Mutex::new(BTreeMap::new()),
             }),
@@ -1004,7 +1065,9 @@ impl Events {
         }
         let log = &mut *log;
         let mut line = std::mem::take(&mut log.line);
-        let written = Self::write_locked(log, &mut line, kind, fields);
+        // Read under the lock that orders the sequence.
+        let time = self.out.clock.read();
+        let written = Self::write_locked(log, &mut line, time, kind, fields);
         if written.is_ok() {
             // Under the lock: the sinks receive the records in sequence.
             self.offer(kind, &line);
@@ -1016,23 +1079,28 @@ impl Events {
         written
     }
 
-    /// A journal without a file: the record takes the next sequence and is
-    /// formatted into a line of its own, which the sinks take, without a
-    /// lock. A record refused for its size keeps its sequence: the gap
+    /// A journal without a file: the record takes the next sequence and its
+    /// time, under a lock held for these two reads alone, and is formatted
+    /// into a line of its own, which the sinks take. A record refused for its size keeps its sequence: the gap
     /// shows it. A journal with no output at all (`log_dest none`) writes
     /// nothing.
     fn write_to_sinks(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
         if self.out.sinks.is_empty() {
             return Ok(());
         }
-        let seq = self
-            .out
-            .seq
-            .fetch_add(1, Ordering::Relaxed)
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("event counter"))?;
+        let (seq, time) = {
+            let mut last = self
+                .out
+                .seq
+                .lock()
+                .map_err(|_| io::Error::other("event lock"))?;
+            *last = last
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("event counter"))?;
+            (*last, self.out.clock.read())
+        };
         let mut line = Vec::new();
-        event_bytes(&mut line, seq, kind, self.out.pid, fields)?;
+        event_bytes(&mut line, seq, time, kind, self.out.pid, fields)?;
         let severity = sink::severity(kind);
         let (last, others) = self
             .out
@@ -1057,9 +1125,13 @@ impl Events {
         }
     }
 
+    /// Writes the record at the next sequence and at `time`, under the
+    /// file's lock. A rotation's marker takes the same time as the record
+    /// that caused it.
     fn write_locked(
         log: &mut Log,
         bytes: &mut Vec<u8>,
+        time: Option<u64>,
         kind: &str,
         fields: &dyn Fn(&mut Line<'_>),
     ) -> io::Result<()> {
@@ -1067,7 +1139,7 @@ impl Events {
             .seq
             .checked_add(1)
             .ok_or_else(|| io::Error::other("event counter"))?;
-        event_bytes(bytes, seq, kind, log.pid, fields)?;
+        event_bytes(bytes, seq, time, kind, log.pid, fields)?;
         if log
             .bytes
             .checked_add(bytes.len())
@@ -1081,9 +1153,9 @@ impl Events {
             // The record must fit the budget at the sequence it takes after
             // the marker (a digit longer, perhaps): a refusal leaves both
             // files as they are.
-            event_bytes(bytes, next, kind, log.pid, fields)?;
+            event_bytes(bytes, next, time, kind, log.pid, fields)?;
             let (first_seq, last_seq) = (log.first_seq, log.seq);
-            event_bytes(bytes, seq, "log_rotated", log.pid, &|line| {
+            event_bytes(bytes, seq, time, "log_rotated", log.pid, &|line| {
                 line.object("details", |details| {
                     details.u64_text("discarded_through", first_seq - 1);
                     details.u64_text("previous_last_seq", last_seq);
@@ -1109,7 +1181,7 @@ impl Events {
             log.first_seq = seq;
             log.bytes = bytes.len();
             seq = next;
-            event_bytes(bytes, seq, kind, log.pid, fields)?;
+            event_bytes(bytes, seq, time, kind, log.pid, fields)?;
         }
         log.file.write_all(bytes)?;
         // A barrier is acknowledged only after its observation is outside the broker.
@@ -1140,11 +1212,12 @@ fn count(tallies: &mut BTreeMap<String, u64>, kind: &str) {
 fn event_bytes(
     bytes: &mut Vec<u8>,
     seq: u64,
+    time: Option<u64>,
     kind: &str,
     pid: u32,
     fields: &dyn Fn(&mut Line<'_>),
 ) -> io::Result<()> {
-    let mut line = Line::start(bytes, seq, kind, pid);
+    let mut line = Line::start(bytes, seq, time, kind, pid);
     fields(&mut line);
     line.finish();
     if bytes.len() > MAX_RECORD {
@@ -1305,7 +1378,8 @@ mod tests {
             .find(|&length| {
                 let fields = padded(length);
                 let map = fields.as_object().unwrap();
-                event_bytes(&mut buffer, 9_999, "starting", pid, &|line| {
+                // Any time: it is written at a fixed width.
+                event_bytes(&mut buffer, 9_999, Some(0), "starting", pid, &|line| {
                     line.members(map).unwrap();
                 })
                 .is_ok_and(|()| buffer.len() == MAX_RECORD)
@@ -1556,7 +1630,7 @@ mod tests {
         let (reader, writer) = io::pipe().unwrap();
         let sink = Sink::to_writer("stderr", Box::new(writer)).unwrap();
         let file = file.map(|path| Events::open_file(path, MAX_LOG).unwrap());
-        let events = Events::from_outputs(file, vec![sink], Level::Audit);
+        let events = Events::from_outputs(file, vec![sink], Level::Audit, Clock::System);
         (reader, events)
     }
 
@@ -1583,8 +1657,7 @@ mod tests {
         assert_eq!(rows(&text), read(&path));
     }
 
-    /// Without a file the records go to the sink in sequence, without a
-    /// lock. A reader that never reads holds nothing up; once it reads,
+    /// Without a file the records go to the sink in sequence. A reader that never reads holds nothing up; once it reads,
     /// the next record is followed by one `events_dropped` record that
     /// counts what was dropped, and the sequence shows where.
     #[test]
@@ -1638,6 +1711,208 @@ mod tests {
         let total = *seqs.last().unwrap();
         assert_eq!(total, rows.len() as u64 + dropped);
     }
+
+    /// 2026-12-19T21:57:45.161840Z.
+    const KNOWN: u64 = 1_797_717_465_161_840;
+
+    fn time(row: &Value) -> &str {
+        row["time"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no time: {row}"))
+    }
+
+    /// The members of a record but `time`, in their order.
+    fn without_time(row: &Value) -> Vec<(String, Value)> {
+        row.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| *key != "time")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
+    /// `2026-12-19T21:57:45.161840Z`: four-digit year, every field at its
+    /// width, microseconds, UTC.
+    fn well_formed(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        bytes.len() == 27
+            && bytes.iter().enumerate().all(|(index, byte)| match index {
+                4 | 7 => *byte == b'-',
+                10 => *byte == b'T',
+                13 | 16 => *byte == b':',
+                19 => *byte == b'.',
+                26 => *byte == b'Z',
+                _ => byte.is_ascii_digit(),
+            })
+    }
+
+    /// By default every record carries `time`, read where it takes its
+    /// sequence: the free-form records, those written into the buffer, the
+    /// counters, the announcement of a rotation and the record after it.
+    /// Ordered by `seq`, the times never decrease while the clock advances,
+    /// and a set instant is written exactly.
+    #[test]
+    fn every_record_carries_the_wall_clock_in_sequence_order() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let previous = directory.0.join("events.jsonl.previous");
+        let clock = Arc::new(AtomicU64::new(KNOWN));
+        let events = Events::open_with_clock_for_test(&path, Level::Ops, &clock).unwrap();
+        events.emit("starting", json!({})).unwrap();
+        clock.fetch_add(1, Ordering::Relaxed);
+        events
+            .emit_fields("ready", |line| {
+                line.object("details", |details| details.bool("single_owner", true));
+            })
+            .unwrap();
+        // Counted at this level, then written as one `counters` record.
+        events.tally("frame_queued");
+        clock.fetch_add(999_999, Ordering::Relaxed);
+        events.flush_tallies().unwrap();
+        {
+            let mut log = events.log_for_test().lock().unwrap();
+            // The next record does not fit: the file rotates first.
+            log.bytes = MAX_LOG - 1;
+        }
+        clock.store(KNOWN + 86_400_000_000, Ordering::Relaxed);
+        events.emit("stopped", json!({})).unwrap();
+        let mut rows = read(&previous);
+        rows.extend(read(&path));
+        let kinds: Vec<&str> = rows
+            .iter()
+            .map(|row| row["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["starting", "ready", "counters", "log_rotated", "stopped"]
+        );
+        let times: Vec<&str> = rows.iter().map(time).collect();
+        assert_eq!(
+            times,
+            [
+                "2026-12-19T21:57:45.161840Z",
+                "2026-12-19T21:57:45.161841Z",
+                "2026-12-19T21:57:46.161840Z",
+                "2026-12-20T21:57:45.161840Z",
+                "2026-12-20T21:57:45.161840Z",
+            ]
+        );
+        assert!(times.iter().all(|text| well_formed(text)));
+        let seqs: Vec<u64> = rows.iter().map(sequence).collect();
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+        // Fixed width: RFC 3339 strings of one width order as instants.
+        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
+    }
+
+    /// A journal without a file takes the sequence and the time together:
+    /// records emitted from several threads, ordered by `seq`, never go
+    /// back in time while the clock advances.
+    #[test]
+    fn without_a_file_the_sequence_and_the_time_are_taken_together() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let sink = Sink::to_writer("stderr", Box::new(writer)).unwrap();
+        let clock = Arc::new(AtomicU64::new(KNOWN));
+        let events =
+            Events::from_outputs(None, vec![sink], Level::Audit, Clock::Set(clock.clone()));
+        let reading = std::thread::spawn(move || {
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            text
+        });
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let events = events.clone();
+                let clock = clock.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        clock.fetch_add(1, Ordering::Relaxed);
+                        events.emit("frame_queued", json!({})).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        drop(events);
+        let mut rows = rows(&reading.join().unwrap());
+        assert_eq!(rows.len(), 800);
+        rows.sort_by_key(sequence);
+        let times: Vec<&str> = rows.iter().map(time).collect();
+        assert!(times.iter().all(|text| well_formed(text)));
+        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
+    }
+
+    /// Every destination receives the same record, its time included.
+    #[test]
+    fn a_sink_receives_the_time_the_file_receives() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let (reader, writer) = io::pipe().unwrap();
+        let sink = Sink::to_writer("stderr", Box::new(writer)).unwrap();
+        let clock = Arc::new(AtomicU64::new(KNOWN));
+        let file = Events::open_file(&path, MAX_LOG).unwrap();
+        let events = Events::from_outputs(
+            Some(file),
+            vec![sink],
+            Level::Audit,
+            Clock::Set(clock.clone()),
+        );
+        events.emit("starting", json!({})).unwrap();
+        clock.fetch_add(5, Ordering::Relaxed);
+        events.emit("stopped", json!({})).unwrap();
+        drop(events);
+        let mut text = String::new();
+        let mut reader = reader;
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text.into_bytes(), std::fs::read(&path).unwrap());
+        let times: Vec<String> = read(&path).iter().map(|row| time(row).to_owned()).collect();
+        assert_eq!(
+            times,
+            ["2026-12-19T21:57:45.161840Z", "2026-12-19T21:57:45.161845Z"]
+        );
+    }
+
+    /// `log_timestamp false`: no record carries `time`, and each line is
+    /// the line this version wrote before records carried it.
+    #[test]
+    fn without_timestamps_a_line_is_the_line_without_time() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let journal = Journal {
+            file: Some(path.clone()),
+            timestamps: false,
+            ..Journal::default()
+        };
+        let events = Events::start(&journal, Level::Audit).unwrap();
+        events.emit("starting", json!({})).unwrap();
+        events
+            .emit("ready", json!({"details":{"single_owner":true},"tls":"x"}))
+            .unwrap();
+        drop(events);
+        let pid = std::process::id();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!(
+                "{{\"format\":\"mqttiumd.product-event\",\"kind\":\"starting\",\"pid\":{pid},\"schema_version\":1,\"seq\":\"1\"}}\n\
+                 {{\"details\":{{\"single_owner\":true}},\"format\":\"mqttiumd.product-event\",\"kind\":\"ready\",\"pid\":{pid},\"schema_version\":1,\"seq\":\"2\",\"tls\":\"x\"}}\n"
+            )
+        );
+        // The same records with the clock: the same members, and `time`.
+        let timed = directory.0.join("timed.jsonl");
+        let clock = Arc::new(AtomicU64::new(KNOWN));
+        let events = Events::open_with_clock_for_test(&timed, Level::Audit, &clock).unwrap();
+        events.emit("starting", json!({})).unwrap();
+        events
+            .emit("ready", json!({"details":{"single_owner":true},"tls":"x"}))
+            .unwrap();
+        let (bare, timed) = (read(&path), read(&timed));
+        for (bare, timed) in bare.iter().zip(&timed) {
+            assert_eq!(bare.get("time"), None);
+            assert_eq!(without_time(timed), without_time(bare));
+            assert_eq!(time(timed), "2026-12-19T21:57:45.161840Z");
+        }
+    }
 }
 
 /// Loom harnesses of the counters summary (ADR 0072). The coordinator
@@ -1677,7 +1952,7 @@ mod loom_tests {
             line: Vec::new(),
             fail_next: None,
         };
-        let events = Events::from_outputs(Some(log), Vec::new(), Level::Ops);
+        let events = Events::from_outputs(Some(log), Vec::new(), Level::Ops, Clock::Off);
         events.tallies.planted.store(planted, Ordering::Relaxed);
         events.notify(wake);
         events

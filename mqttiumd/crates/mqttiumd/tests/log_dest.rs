@@ -101,3 +101,84 @@ fn log_dest_none_removes_the_destinations_before_it() {
     assert_eq!(records(&stderr), 0, "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Microseconds since the epoch of `2026-12-19T21:57:45.161840Z`, read by
+/// counting days from the civil date (H. Hinnant's `days_from_civil`).
+fn parse_time(text: &str) -> u64 {
+    assert_eq!(text.len(), 27, "{text}");
+    assert!(text.ends_with('Z'), "{text}");
+    let field = |range: std::ops::Range<usize>| -> i64 { text[range].parse().unwrap() };
+    let (year, month, day) = (field(0..4), field(5..7), field(8..10));
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = days * 86_400 + field(11..13) * 3_600 + field(14..16) * 60 + field(17..19);
+    u64::try_from(seconds * 1_000_000 + field(20..26)).unwrap()
+}
+
+fn now_micros() -> u64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    u64::try_from(since.as_micros()).unwrap()
+}
+
+/// The journal records among `text`'s lines, parsed.
+fn parsed(text: &str) -> Vec<serde_json::Value> {
+    text.lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// By default (`log_timestamp` on, as in Mosquitto) every record the
+/// executable writes carries `time`, in UTC, between the instants taken
+/// before its start and after its stop, the same on standard output and in
+/// the file; `log_timestamp false` removes the member.
+#[test]
+fn the_records_carry_the_wall_clock_unless_log_timestamp_is_false() {
+    assert_eq!(parse_time("1970-01-01T00:00:00.000001Z"), 1);
+    assert_eq!(
+        parse_time("2026-12-19T21:57:45.161840Z"),
+        1_797_717_465_161_840
+    );
+    let head = "listener 0 127.0.0.1\nallow_anonymous true\nlog_dest stdout\nlog_dest file journal.jsonl\n";
+    let dir = temp_dir("timestamps");
+    let before = now_micros();
+    let (stdout, _) = run(
+        &dir,
+        &format!("{head}log_timestamp_format %Y-%m-%dT%H:%M:%S\n"),
+    );
+    let after = now_micros();
+    let file = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
+    let (out, kept) = (parsed(&stdout), parsed(&file));
+    assert!(kept.len() >= 2, "{file}");
+    assert_eq!(out, kept, "standard output and the file differ");
+    let mut previous = 0;
+    for record in &kept {
+        let time = parse_time(
+            record["time"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{record}")),
+        );
+        assert!(
+            before <= time && time <= after,
+            "{before} {time} {after}: {record}"
+        );
+        assert!(previous <= time, "time went back: {record}");
+        previous = time;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = temp_dir("no-timestamps");
+    let (stdout, _) = run(&dir, &format!("{head}log_timestamp false\n"));
+    let file = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
+    for record in parsed(&stdout).iter().chain(&parsed(&file)) {
+        assert_eq!(record.get("time"), None, "{record}");
+    }
+    assert!(!parsed(&file).is_empty(), "{file}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

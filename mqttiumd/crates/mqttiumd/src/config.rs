@@ -1592,13 +1592,21 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             ),
         },
         "log_timestamp" => match parse_bool(rest) {
-            Some(_) => acc.record(
-                path,
-                line_no,
-                directive,
-                DirectiveStatus::Translated,
-                "journal records are ordered by their sequence number and carry no wall-clock time",
-            ),
+            Some(value) => {
+                acc.settings.log_timestamp = value;
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Translated,
+                    if value {
+                        "journal records carry `time`, the wall clock in RFC 3339 UTC with microseconds, \
+                         a JSON member rather than a text prefix; `seq` is their order"
+                    } else {
+                        "journal records carry no `time` member; `seq` is their order"
+                    },
+                );
+            }
             None => acc.record(
                 path,
                 line_no,
@@ -1612,7 +1620,7 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             line_no,
             directive,
             DirectiveStatus::Translated,
-            "journal records carry no wall-clock time to format",
+            "accepted, not applied: the journal's `time` is always RFC 3339 UTC with microseconds",
         ),
         "connection_messages" => match parse_bool(rest) {
             Some(value) => {
@@ -3015,6 +3023,45 @@ log_dest file ./events.jsonl
         let conf = dir.join(name);
         fs::write(&conf, body).unwrap();
         check_file(&conf).unwrap()
+    }
+
+    /// `log_timestamp` decides whether journal records carry `time` (on
+    /// without it, as in Mosquitto); `log_timestamp_format` is accepted and
+    /// not applied, and its report says the time stays RFC 3339 UTC.
+    #[test]
+    fn log_timestamp_is_applied_and_its_format_is_not() {
+        let dir = temp_dir("log-timestamp");
+        for (directive, carried) in [
+            ("", true),
+            ("log_timestamp true\n", true),
+            ("log_timestamp false\n", false),
+        ] {
+            let (report, parsed) = check(
+                &dir,
+                "m.conf",
+                &format!(
+                    "listener 1883 127.0.0.1\nallow_anonymous true\n{directive}log_timestamp_format %Y-%m-%dT%H:%M:%S\n"
+                ),
+            );
+            assert!(report.ok, "{:?}", report.errors);
+            assert_eq!(
+                parsed.unwrap().settings.log_timestamp,
+                carried,
+                "{directive:?}"
+            );
+            let format = report
+                .reports
+                .iter()
+                .find(|r| r.directive == "log_timestamp_format")
+                .unwrap();
+            assert_eq!(format.status, DirectiveStatus::Translated);
+            assert!(
+                format.reason.contains("not applied") && format.reason.contains("RFC 3339 UTC"),
+                "{}",
+                format.reason
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Every directive of the common files has a status; none blocks.
