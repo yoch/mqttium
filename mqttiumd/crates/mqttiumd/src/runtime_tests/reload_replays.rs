@@ -1111,3 +1111,111 @@ fn a_revocation_waits_for_room_in_the_lifecycle_and_is_queued_once() {
         );
     });
 }
+
+/// The model's `released-shared-expiry-slot` and
+/// `reach-sweep-done-after-refusal`: an offline subscriber holds five
+/// copies, two of which expire; a message-expiry sweep is sent and its
+/// answer, which removes the expired ones, is held. The reload's purge
+/// removes the others; the core is full and the drain refuses their batch
+/// while the sweep's answer is outstanding. The writer's answer to a held
+/// admission frees the core and wakes the coordinator: the next pass takes
+/// the batch and the event ends. Then the sweep's answer is read: it is
+/// not discarded, its input is taken, and the queue count ends at zero.
+#[test]
+fn a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it() {
+    use crate::session_time::testing::FakeClock;
+    let reading = |tick| SessionClockReading {
+        domain: [0x5f; 32],
+        tick,
+    };
+    const START: u64 = 1_000_000_000_000;
+    let expiring = |packet_id: u16| {
+        let [high, low] = packet_id.to_be_bytes();
+        vec![0, 1, b't', high, low, 5, 0x02, 0, 0, 0, 1, b'x']
+    };
+    let fake = Arc::new(FakeClock::new(reading(START)));
+    with_runtime_clock(128, fake.clone(), |runtime, directory| {
+        let (session, (source, mut publisher)) =
+            super::reconcile_schedules::queued_for_offline(runtime, 3);
+        for id in 4..=5 {
+            runtime.packet(source, 0x32, expiring(id)).unwrap();
+            until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+            assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        }
+        assert_eq!(runtime.owner.queued_count(session), Some(5));
+        // The sweep is sent; its answer is held by the test.
+        fake.set(reading(START + 2_000_000_000));
+        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        runtime.expire_messages().unwrap();
+        assert!(runtime.message_expiry_request.is_some(), "no sweep");
+        let sweep = next_control_reply(runtime);
+        assert!(
+            matches!(&sweep, ControlResponse::MessageExpiry { result: Ok(s), .. }
+                if !s.removed.is_empty()),
+            "the sweep removed no expired copy"
+        );
+        let clock = Frozen::at(Instant::now());
+        let lane = Lane::on(runtime);
+        REFUSE_PURGED.with(|refuse| refuse.set(true));
+        runtime.force_result_slots = Some(refuse_purged);
+        runtime.reload_begin_rules(narrowing_rules());
+        // 0: the page waits on the lane; 1: an admission read behind it;
+        // 2: the page went on; 3: the core's room freed by the writer's
+        // answer to the admission.
+        let mut phase = 0;
+        let served = served_frozen(
+            runtime,
+            &clock,
+            false,
+            |r| r.reload.event.is_none(),
+            |r, until| match phase {
+                0 if r.reload_pages().is_some_and(|pages| pages.0) => {
+                    r.packet(source, 0x33, publish_body(9)).unwrap();
+                    phase = 1;
+                }
+                1 => {
+                    let page = lane.lane.try_recv().expect("the page on the lane");
+                    assert!(matches!(page, Request::PolicyReconcile(_)), "not the page");
+                    assert!(lane.writer.try_send(page).is_ok(), "the writer's lane");
+                    phase = 2;
+                }
+                2 if until.is_some() && r.reload_expired_held() == Some((1, true)) => {
+                    assert!(
+                        r.message_expiry_request.is_some(),
+                        "the sweep's answer is not outstanding at the refusal"
+                    );
+                    REFUSE_PURGED.with(|refuse| refuse.set(false));
+                    let admission = lane.lane.try_recv().expect("the admission on the lane");
+                    assert!(lane.writer.try_send(admission).is_ok(), "the writer's lane");
+                    phase = 3;
+                }
+                _ => {}
+            },
+        );
+        runtime.force_result_slots = None;
+        REFUSE_PURGED.with(|refuse| refuse.set(false));
+        lane.release(runtime);
+        // The sweep's answer comes now, after the event.
+        runtime.apply_control_response(sweep).unwrap();
+        assert_eq!(
+            records(directory, "message_expiry_result_ignored"),
+            Vec::<String>::new(),
+            "the sweep's answer was discarded"
+        );
+        assert_eq!(phase, 3, "the event never waited on a refused batch");
+        assert!(served.is_ok(), "the event did not end: {served:?}");
+        turns_until(runtime, Instant::now, |r| {
+            r.message_expiry_request.is_none()
+                && r.message_expiry_input.is_none()
+                && r.inputs.is_empty()
+                && r.inflight.is_empty()
+        });
+        assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        assert_eq!(
+            runtime.owner.queued_count(session),
+            Some(0),
+            "a batch of removals was not applied"
+        );
+        assert_eq!(obligations(directory), 0);
+    });
+}
