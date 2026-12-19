@@ -328,11 +328,18 @@ What the model does not prove, and which test must carry it:
   scans, `reload_immediate_work`) and the refusal bookkeeping of the lanes
   (`Lane::untried`) are not. The single-owner loop's step end
   (`owner_step_end` in `runtime/start.rs`: `Again`, `Wait`, `Deferred`,
-  `Leftover`, the `OWNER_STEPS` budget) is not modelled at all. Branch
-  tests of both are pending (2026-12-18) in `runtime_tests/loop_exits.rs`,
-  not yet integrated; until then, `simultaneous_expiries_beyond_a_pass_take_two_passes_without_a_wait`
+  `Leftover`, the `OWNER_STEPS` budget) is not modelled at all. The
+  branch tests of both are in `runtime_tests/loop_exits.rs`:
+  `a_productive_pass_that_left_work_is_followed_by_another_without_a_wait`
+  (`Progress`), `an_input_the_pass_did_not_reach_is_taken_by_another_without_a_wait`
+  (`Untried`), `a_pass_that_leaves_nothing_runnable_waits_until_the_earliest_owed_instant`
+  (nothing runnable), `a_single_owner_step_with_nothing_left_sleeps_until_the_bound`
+  (`Wait`), `a_single_owner_step_that_deferred_its_completions_sleeps_a_bounded_positive_while`
+  (`Deferred`) and `a_single_owner_pass_at_its_step_budget_with_work_left_polls_without_sleeping`
+  (`Leftover`, the `OWNER_STEPS` budget);
+  `simultaneous_expiries_beyond_a_pass_take_two_passes_without_a_wait`
   (`ScanLeft`) and `a_single_owner_step_that_left_an_untried_input_is_followed_by_another`
-  (`Again`) cover one branch each.
+  (`Again`) cover the other two.
 - The control lane's room returning on a refusal. The code counts only
   the control inputs no attempt refused (`Runtime::control_room`,
   `runtime.rs:3004-3012`); the model frees that room on consumption only.
@@ -355,18 +362,17 @@ What the model does not prove, and which test must carry it:
   pins this scan-level behaviour, and
   `runtime_tests/loop_exits.rs::a_due_deadline_without_an_ordinary_place_is_queued_once_room_returns`
   the same for an ordinary deadline.
-- A token armed already due after the due scan (`reach-late-armed`): owed
-  runtime test, a pass whose `drain_inputs` arms a deadline at or before
-  the pass's clock; observe the served wait end at once (a zero wait, not
-  a sleep) and the token queued by the next pass, never two zero waits in
-  a row; removing the token from `timers_due_from` (or the zero wait) must
-  make it fail.
-- One release facing two refused waiters (`reach-second-refusal`): owed
-  runtime test, a request lane of one place, three publications, the first
-  request held: observe two refused inputs, free one place, require the
-  remaining input refused again and a second release and a second wake
-  before any acknowledgement of it; without the release's signal the test
-  must hang past its bound.
+- A token armed already due after the due scan (`reach-late-armed`):
+  `runtime_tests/loop_exits.rs::a_deadline_armed_due_after_the_scan_ends_the_wait_at_once`
+  arms the deadline from a step of the input drain, after the scan, and
+  observes the pass's wait bounded at that past instant, so not blocking,
+  and the token queued and stepped by the next pass.
+- One release facing two refused waiters (`reach-second-refusal`):
+  `runtime_tests/loop_exits.rs::one_release_facing_two_refused_requests_serves_one_and_a_second_release_the_other`
+  fills a request lane of one place, has the next two requests refused,
+  frees one place and observes one served and the other refused again with
+  no signal left pending, then a second release serving it, each wake the
+  release's own, before every acknowledgement arrives.
 
 ## Left out
 
