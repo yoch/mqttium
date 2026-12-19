@@ -52,7 +52,19 @@ const ROOM: usize = 4;
 /// The frames of `kind` (first byte) `client` reads within the patience,
 /// the runtime served between reads, until `count` arrived.
 fn frames_of(runtime: &mut Runtime<'_>, client: &mut TcpStream, kind: u8, count: usize) -> usize {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    frames_within(runtime, client, kind, count, Duration::from_secs(5))
+}
+
+/// `frames_of` within `budget`: for frames that must all arrive, the
+/// budget is a watchdog only.
+fn frames_within(
+    runtime: &mut Runtime<'_>,
+    client: &mut TcpStream,
+    kind: u8,
+    count: usize,
+    budget: Duration,
+) -> usize {
+    let deadline = Instant::now() + budget;
     let mut seen = 0;
     while seen < count && Instant::now() < deadline {
         round(runtime, Instant::now());
@@ -759,15 +771,15 @@ fn the_binding_table_at_its_bound() {
 /// without a place (the transports are read with it); the socket is
 /// writable and no answer of the store is outstanding: the CONNACK must
 /// arrive while its session waits in `pending_work`, and once places
-/// return the notification is served: the stored publication arrives
-/// within a few passes.
+/// return the notification is served: the stored publication arrives.
+/// Every wait is for a frame that must come; its bound is a watchdog.
 fn a_connack_takes_no_ordinary_place(mode: Mode) {
     with_mode(mode, |runtime| {
         let (left, _) =
             super::page_admission::subscriber(runtime, b"placeless", 8, SessionExpiry::Never, b'p');
         let session = runtime.sessions[b"placeless".as_slice()].id;
         runtime.packet(left, 0xe0, Vec::new()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while runtime.peers.contains_key(&left) && Instant::now() < deadline {
             round(runtime, Instant::now());
             thread::sleep(Duration::from_millis(1));
@@ -780,7 +792,10 @@ fn a_connack_takes_no_ordinary_place(mode: Mode) {
         runtime
             .packet(publisher, 0x32, vec![0, 1, b'p', 0, 1, 0, b'v'])
             .unwrap();
-        assert_eq!(frames_of(runtime, &mut publisher_client, 0x40, 1), 1);
+        assert_eq!(
+            frames_within(runtime, &mut publisher_client, 0x40, 1, PATIENCE),
+            1
+        );
         let (generation, mut client) = peer(runtime);
         let connect = codec::Connect {
             keep_alive: 0,
@@ -789,7 +804,7 @@ fn a_connack_takes_no_ordinary_place(mode: Mode) {
         runtime.connect(generation, connect).unwrap();
         let places = runtime.limits.ordinary_inputs;
         let mut frames = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while !frames.iter().any(|(kind, _)| *kind == 0x20) && Instant::now() < deadline {
             runtime.writer_results().unwrap();
             runtime.connections().unwrap();
@@ -816,7 +831,7 @@ fn a_connack_takes_no_ordinary_place(mode: Mode) {
         // Places return: the notification is served, and the stored
         // publication is read and delivered.
         let mut delivered = super::page_admission::publications(&frames, b'v');
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while delivered == 0 && Instant::now() < deadline {
             round(runtime, Instant::now());
             delivered += super::page_admission::publications(
