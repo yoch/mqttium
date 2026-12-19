@@ -279,32 +279,68 @@ fn an_idle_broker_rests() {
 }
 
 /// Per-message observations are counted and summarised about once a
-/// second, not after every exchange that leaves the broker idle.
+/// second, not after every exchange that leaves the broker idle. The
+/// summaries are read once their cumulative counts hold every frame the
+/// broker wrote (`frame_written`), the last delivery's included: no
+/// summary still owed is missed, and the rate is judged over the whole
+/// time they took.
 #[test]
 fn suppressed_observations_are_summarised_on_an_interval() {
+    const PUBLICATIONS: u32 = 300;
+    // Every frame the broker wrote is counted: the two CONNACKs, the
+    // SUBACK and the 300 deliveries.
+    const COUNTED: &str = "frame_written";
+    const WRITTEN: u64 = 3 + PUBLICATIONS as u64;
     // The instrumented build records everything unless told otherwise.
     let broker = Broker::start_with("counters", &["--event-level", "ops"]);
     let mut subscriber = connect(broker.address, "counters-subscriber");
     subscribe(&mut subscriber, "wake/counters");
     let mut publisher = connect(broker.address, "counters-publisher");
     let started = Instant::now();
-    for sequence in 0u32..300 {
+    for sequence in 0..PUBLICATIONS {
         publish_qos0(&mut publisher, "wake/counters", &sequence.to_be_bytes());
         assert_eq!(read_packet(&mut subscriber).0 >> 4, 3);
         // The broker goes idle between two exchanges.
         std::thread::sleep(Duration::from_millis(2));
     }
-    std::thread::sleep(Duration::from_millis(1200));
+    // The number of summaries, and their cumulative counts by kind.
+    let summaries = || -> (u64, std::collections::BTreeMap<String, u64>) {
+        let log = std::fs::read_to_string(broker.directory.join("events.jsonl")).unwrap();
+        let mut count = 0;
+        let mut counts = std::collections::BTreeMap::new();
+        for line in log
+            .lines()
+            .filter(|line| line.contains("\"kind\":\"counters\""))
+        {
+            count += 1;
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            for (kind, value) in event["details"]["counts"].as_object().unwrap() {
+                *counts.entry(kind.clone()).or_default() +=
+                    value.as_str().unwrap().parse::<u64>().unwrap();
+            }
+        }
+        (count, counts)
+    };
+    // A watchdog only: the last summary is owed about a second after the
+    // last publication.
+    let watchdog = Instant::now() + Duration::from_secs(30);
+    let (count, validated) = loop {
+        let (count, counts) = summaries();
+        let validated = counts.get(COUNTED).copied().unwrap_or(0);
+        if validated >= WRITTEN {
+            break (count, validated);
+        }
+        assert!(
+            Instant::now() < watchdog,
+            "{count} summaries count {validated} of the {WRITTEN} frames written: {counts:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let seconds = started.elapsed().as_secs();
-    let log = std::fs::read_to_string(broker.directory.join("events.jsonl")).unwrap();
-    let summaries = log
-        .lines()
-        .filter(|line| line.contains("\"kind\":\"counters\""))
-        .count() as u64;
-    assert!(summaries >= 1, "no summary of the suppressed observations");
+    assert!(count >= 1, "no summary of the suppressed observations");
     assert!(
-        summaries <= seconds + 2,
-        "{summaries} summaries in {seconds} s"
+        count <= seconds + 2,
+        "{count} summaries in {seconds} s ({validated} frames written counted)"
     );
 }
 
