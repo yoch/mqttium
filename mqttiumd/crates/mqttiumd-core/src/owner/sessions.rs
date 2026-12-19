@@ -2303,7 +2303,10 @@ impl Owner {
         slot_indices.sort_unstable();
         for index in slot_indices {
             if self.slots[index].in_flight().is_some() {
+                // Through the state index: a retired exchange owes nothing.
+                self.unindex_slot_state(index);
                 self.slots[index].retired = true;
+                self.index_slot_state(index);
                 continue;
             }
             let lease = self.slots[index].lease;

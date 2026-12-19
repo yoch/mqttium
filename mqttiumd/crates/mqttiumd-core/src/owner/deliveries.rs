@@ -233,6 +233,10 @@ pub(super) struct SessionDeliveries {
     pub(super) unsent: UnorderedIndexSet,
     pub(super) busy: u16,
     pub(super) queued: u16,
+    /// Deliveries whose PUBREL is owed to the client and not yet emitted
+    /// (`Deliveries::owes_pubrel`). Changed only where a row is indexed,
+    /// unindexed or mutated.
+    pub(super) owed_pubrels: u32,
     sent_gen: Option<ConnectionGeneration>,
     sent_count: u16,
     sent_mixed: u16,
@@ -494,6 +498,39 @@ impl Deliveries {
                     && (d.early_pubrec.is_some()
                         || d.early_puback
                         || (d.certain_never_started && d.frame.is_none() && d.expiry.is_some()))))
+    }
+
+    /// Whether the client's PUBREC owes it a PUBREL the owner has not
+    /// emitted: from a positive PUBREC until the PUBREL frame is planned.
+    pub(super) fn owes_pubrel(d: &Delivery) -> bool {
+        !d.retired && (Self::is_pubrec_pending(d) || (d.awaits_pubcomp() && d.frame.is_none()))
+    }
+
+    /// Test oracle: every session's `owed_pubrels` equals a count over the
+    /// rows.
+    #[cfg(test)]
+    pub(super) fn check_owed_pubrels(&self) {
+        let mut counted: FlatMap<SessionId, u32> = FlatMap::new();
+        for (_, d) in self.rows.iter() {
+            if Self::owes_pubrel(d) {
+                *counted.get_or_insert_default(d.target) += 1;
+            }
+        }
+        for (session, sd) in self.by_session.iter() {
+            assert_eq!(
+                sd.owed_pubrels,
+                counted.get(session).copied().unwrap_or(0),
+                "owed PUBRELs of {session:?}"
+            );
+        }
+        for (session, owed) in counted.iter() {
+            assert!(
+                self.by_session
+                    .get(session)
+                    .is_some_and(|sd| sd.owed_pubrels == *owed),
+                "owed PUBRELs of {session:?} not indexed"
+            );
+        }
     }
 
     pub(super) fn is_pubrec_pending(d: &Delivery) -> bool {
@@ -764,6 +801,9 @@ impl Deliveries {
             if Self::is_queued_delivery(d) {
                 sd.queued = sd.queued.saturating_add(1);
             }
+            if Self::owes_pubrel(d) {
+                sd.owed_pubrels += 1;
+            }
         }
         if let Some(payload) = &d.payload {
             self.loaded_payload_bytes = self
@@ -824,6 +864,7 @@ impl Deliveries {
         let was_inline = Self::is_inline_pending(d);
         let was_unsent = Self::is_unsent_delivery(d);
         let was_queued = Self::is_queued_delivery(d);
+        let was_owed = Self::owes_pubrel(d);
         let payload_len = d.payload.as_ref().map_or(0, |p| p.len() as u64);
         let was_ctrl = Self::is_control_candidate(d);
         let had_expiry = d.expiry.is_some();
@@ -848,6 +889,9 @@ impl Deliveries {
             }
             if was_queued {
                 sd.queued = sd.queued.saturating_sub(1);
+            }
+            if was_owed {
+                sd.owed_pubrels -= 1;
             }
         }
         if payload_len != 0 {
@@ -907,6 +951,7 @@ impl Deliveries {
         let old_inline = Self::is_inline_pending(d);
         let old_unsent = Self::is_unsent_delivery(d);
         let old_queued = Self::is_queued_delivery(d);
+        let old_owed = Self::owes_pubrel(d);
         let old_ctrl = Self::is_control_candidate(d);
         let old_pubrec = Self::is_pubrec_pending(d);
         let old_qos0_ready = Self::qos0_ready_key(d);
@@ -929,6 +974,7 @@ impl Deliveries {
         let new_inline = Self::is_inline_pending(d);
         let new_unsent = Self::is_unsent_delivery(d);
         let new_queued = Self::is_queued_delivery(d);
+        let new_owed = Self::owes_pubrel(d);
         let new_ctrl = Self::is_control_candidate(d);
         let new_pubrec = Self::is_pubrec_pending(d);
         let new_qos0_ready = Self::qos0_ready_key(d);
@@ -1005,9 +1051,17 @@ impl Deliveries {
             || old_busy != new_busy
             || old_inline != new_inline
             || old_unsent != new_unsent
-            || old_queued != new_queued)
+            || old_queued != new_queued
+            || old_owed != new_owed)
             && let Some(sd) = self.by_session.get_mut(&target)
         {
+            if old_owed != new_owed {
+                if old_owed {
+                    sd.owed_pubrels -= 1;
+                } else {
+                    sd.owed_pubrels += 1;
+                }
+            }
             if old_pi != new_pi {
                 // A rebuild already reads the row with its new identifier.
                 let rebuilt = old_pi.is_some_and(|pi| sd.sub_pi(pi, &self.rows));
@@ -1146,6 +1200,7 @@ impl Deliveries {
         let d = &self.rows[index];
         if !d.retired
             && matches!(d.phase, Phase::InlineClaimPending(_))
+            && !d.awaits_pubcomp()
             && d.frame.is_none()
             && d.window.is_none()
             && d.expiry.is_none()

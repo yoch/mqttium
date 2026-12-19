@@ -110,6 +110,7 @@ impl Owner {
             false,
             &mut no_oracle,
         )?;
+        self.check_owed_answers();
         if let Some(key) = reservation {
             for slot in &mut draft.effects.items[..draft.effects.count] {
                 if let Some(effect) = slot.take() {

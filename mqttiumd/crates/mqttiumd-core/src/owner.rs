@@ -880,6 +880,20 @@ struct Slot {
 }
 
 impl Slot {
+    /// Whether the exchange owes its client a frame it has not emitted: a
+    /// PUBACK or PUBREC after its admission, or a PUBCOMP after its PUBREL.
+    fn owes_answer(&self) -> bool {
+        !self.retired
+            && matches!(
+                self.state,
+                SlotState::AdmissionPending(_)
+                    | SlotState::AnswerHeld { .. }
+                    | SlotState::ReleaseRequested
+                    | SlotState::ReleasePending(_)
+                    | SlotState::ReleaseRetry(_)
+            )
+    }
+
     /// The reason of the PUBACK that accepts this exchange.
     const fn puback_reason(&self) -> PubackReason {
         if self.unmatched {
@@ -1419,6 +1433,10 @@ pub struct Owner {
     /// Told the work of some transitions; nothing reads it back.
     work: alloc::boxed::Box<dyn crate::work::WorkObserver>,
     held_answers: usize,
+    /// The exchanges of each session that owe their client a frame not yet
+    /// emitted (`Slot::owes_answer`), not retired; a session without one is
+    /// absent. Changed only where a slot's state is indexed and unindexed.
+    owed_slot_answers: FlatMap<SessionId, u32>,
     /// Total slots currently in `AdmissionPending` or `AnswerHeld`.
     unanswered_slots: usize,
     /// Total slots currently in `AdmissionPending` (depend on `route_revision`).
@@ -1717,6 +1735,7 @@ impl Owner {
             slots_by_closing: FlatMap::new(),
             work: alloc::boxed::Box::new(crate::work::Unobserved),
             held_answers: 0,
+            owed_slot_answers: FlatMap::new(),
             unanswered_slots: 0,
             pending_admissions: 0,
             last_observed_puback_ignored: false,
@@ -2417,6 +2436,9 @@ impl Owner {
         let slot = &self.slots[index];
         let session = slot.session;
         let packet_id = slot.packet_id;
+        if slot.owes_answer() {
+            *self.owed_slot_answers.get_or_insert_default(session) += 1;
+        }
         match &slot.state {
             SlotState::AckPending { effect, .. } => {
                 self.slot_by_effect.insert(*effect, index);
@@ -2465,6 +2487,14 @@ impl Owner {
         let slot = &self.slots[index];
         let session = slot.session;
         let packet_id = slot.packet_id;
+        if slot.owes_answer()
+            && let Some(owed) = self.owed_slot_answers.get_mut(&session)
+        {
+            *owed -= 1;
+            if *owed == 0 {
+                self.owed_slot_answers.remove(&session);
+            }
+        }
         match &slot.state {
             SlotState::AckPending { effect, .. } => {
                 let effect = *effect;
@@ -2702,6 +2732,54 @@ impl Owner {
     /// Whether any inbound exchange currently has an answer held behind an
     /// earlier unanswered PUBLISH on the same connection.
     #[must_use]
+    /// The frames the core owes the client of `connection` in answer to
+    /// packets it read and has not emitted yet: its session's exchanges
+    /// awaiting their PUBACK, PUBREC or PUBCOMP, its deliveries awaiting
+    /// their PUBREL, and, when `with_control`, its SUBSCRIBE or UNSUBSCRIBE
+    /// being applied. Zero for a connection bound to no session. O(1).
+    #[must_use]
+    pub fn owed_answers(&self, connection: ConnectionGeneration, with_control: bool) -> usize {
+        let Some(index) = self.session_of(connection) else {
+            return 0;
+        };
+        let session = self.sessions.as_slice()[index].id;
+        let slots = self.owed_slot_answers.get(&session).copied().unwrap_or(0);
+        let pubrels = self
+            .pubsub
+            .deliveries
+            .session(session)
+            .map_or(0, |sd| sd.owed_pubrels);
+        let control = with_control
+            && self
+                .pubsub
+                .control
+                .as_ref()
+                .is_some_and(|control| control.connection.generation == connection);
+        slots as usize + pubrels as usize + usize::from(control)
+    }
+
+    /// Test oracle: the counters of `owed_answers` equal a count over the
+    /// whole tables.
+    #[cfg(test)]
+    pub(crate) fn check_owed_answers(&self) {
+        let mut slots: FlatMap<SessionId, u32> = FlatMap::new();
+        for (_, slot) in self.slots.iter() {
+            if slot.owes_answer() {
+                *slots.get_or_insert_default(slot.session) += 1;
+            }
+        }
+        let mut sessions: alloc::vec::Vec<_> = slots.iter().map(|(k, v)| (*k, *v)).collect();
+        let mut counted: alloc::vec::Vec<_> = self
+            .owed_slot_answers
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        sessions.sort_unstable();
+        counted.sort_unstable();
+        assert_eq!(counted, sessions, "owed slot answers");
+        self.pubsub.deliveries.check_owed_pubrels();
+    }
+
     pub fn has_held_answers(&self) -> bool {
         self.held_answers != 0
     }
@@ -3167,6 +3245,8 @@ impl Owner {
             Ok(progress) => progress,
             Err(fault) => return (StepResult::Fatal(fault), 0),
         };
+        #[cfg(test)]
+        self.check_owed_answers();
         *input_slot = None;
         let mut accepted = 0;
         let effect_count = draft.effects.count;
