@@ -100,15 +100,25 @@ pub(super) fn validate_metadata(
     meta: &Meta,
     only: Option<SessionId>,
 ) -> Result<(), Fault> {
-    let mut statement = conn.prepare_cached(
-        "SELECT state,expiry,opened_by,detached_by,deadline \
-         FROM sessions WHERE (?1 IS NULL OR id=?1) \
-         LIMIT ?2",
-    )?;
-    let mut rows = statement.query(params![
-        only.map(|id| id.to_be_bytes().to_vec()),
-        i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Corrupt)?
-    ])?;
+    // One session is read through its key, every session by a scan.
+    let ceiling = i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Corrupt)?;
+    let mut statement;
+    let mut rows = match only {
+        Some(id) => {
+            statement = conn.prepare_cached(
+                "SELECT state,expiry,opened_by,detached_by,deadline \
+                 FROM sessions WHERE id=?1 LIMIT ?2",
+            )?;
+            statement.query(params![id.to_be_bytes().as_slice(), ceiling])?
+        }
+        None => {
+            statement = conn.prepare_cached(
+                "SELECT state,expiry,opened_by,detached_by,deadline \
+                 FROM sessions LIMIT ?1",
+            )?;
+            statement.query(params![ceiling])?
+        }
+    };
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         count = count.checked_add(1).ok_or(ReadError::LimitExceeded)?;

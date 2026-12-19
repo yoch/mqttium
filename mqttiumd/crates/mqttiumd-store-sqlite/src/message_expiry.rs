@@ -85,7 +85,74 @@ pub(super) fn guard_observation(conn: &Connection, now: MessageTime) -> Guard<()
 
 /// Preflight metadata before a cursor or QoS filter can hide corruption. No
 /// payload BLOB is selected, and the inspection has a finite row ceiling.
+///
+/// For one target, the publications are those its obligations reach, each
+/// once and in the order of their identities, and the claims are its own:
+/// both are found through the indexes by target, so the check reads the
+/// rows of that target only. Without a target, every publication and
+/// every claim.
 pub(super) fn validate(conn: &Connection, target: Option<SessionId>) -> Result<(), Fault> {
+    let target = target.map(|s| s.to_be_bytes());
+    let ceiling = i64::try_from(MAX_RECOVERY_INVENTORY_ROWS + 1).map_err(|_| Fault::Corrupt)?;
+    let mut statement;
+    let mut rows = match &target {
+        None => {
+            statement = conn.prepare_cached(
+                "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
+                 FROM publications p LIMIT ?1",
+            )?;
+            statement.query(params![ceiling])?
+        }
+        Some(target) => {
+            statement = conn.prepare_cached(
+                "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
+                 FROM publications p WHERE p.id IN (SELECT o.publication \
+                 FROM obligations o WHERE o.target=?1) ORDER BY p.id LIMIT ?2",
+            )?;
+            statement.query(params![target.as_slice(), ceiling])?
+        }
+    };
+    let mut count = 0usize;
+    while let Some(row) = rows.next()? {
+        count = count.checked_add(1).ok_or(ReadError::LimitExceeded)?;
+        if count > MAX_RECOVERY_INVENTORY_ROWS {
+            return Err(ReadError::LimitExceeded.into());
+        }
+        decode(row, 0)?;
+    }
+    let invalid: bool = match &target {
+        None => conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbound c \
+             LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
+             WHERE (typeof(c.started)!='integer' OR c.started NOT IN \
+             (0,1) OR o.publication IS NULL OR o.target!=c.target OR \
+             o.target_revision!=c.target_revision OR o.qos NOT IN (1,2) OR (o.phase=2 AND o.qos!=2) \
+             OR o.cause NOT IN (1,2)) LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )?,
+        Some(target) => conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM outbound c \
+                 LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
+                 WHERE c.target=?1 AND (typeof(c.started)!='integer' OR c.started NOT IN \
+                 (0,1) OR o.publication IS NULL OR o.target!=c.target OR \
+                 o.target_revision!=c.target_revision OR o.qos NOT IN (1,2) OR (o.phase=2 AND o.qos!=2) \
+                 OR o.cause NOT IN (1,2)) LIMIT 1)",
+            )?
+            .query_row([target.as_slice()], |row| row.get(0))?,
+    };
+    if invalid {
+        return Err(Fault::Corrupt);
+    }
+    Ok(())
+}
+
+/// The check `validate` made before it read a target's rows through the
+/// indexes by target: one statement for both forms, every publication
+/// and every claim visited. The reference of the tests.
+#[cfg(test)]
+pub(super) fn validate_by_scan(conn: &Connection, target: Option<SessionId>) -> Result<(), Fault> {
     let target = target.map(|s| s.to_be_bytes());
     let mut statement = conn.prepare_cached(
         "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
@@ -423,4 +490,184 @@ pub(super) fn sweep(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod target_validation_tests {
+    use super::*;
+
+    const A: u64 = 1;
+    const B: u64 = 2;
+    const C: u64 = 3;
+
+    fn store() -> Connection {
+        let conn = Connection::open_in_memory().expect("memory");
+        conn.execute_batch(schema::CREATE).expect("schema");
+        conn
+    }
+
+    fn id(seq: u64) -> Vec<u8> {
+        let mut bytes = vec![0u8; 24];
+        bytes.extend_from_slice(&seq.to_be_bytes());
+        bytes
+    }
+
+    fn publication(conn: &Connection, seq: u64, expiry: Option<([u8; 32], u64, i64)>) {
+        let (domain, tick, interval) = match expiry {
+            Some((domain, tick, interval)) => (
+                Some(domain.to_vec()),
+                Some(tick.to_be_bytes().to_vec()),
+                Some(interval),
+            ),
+            None => (None, None, None),
+        };
+        conn.prepare_cached(
+            "INSERT INTO publications(id,operation,source,qos,retain,payload,expiry_domain,\
+             expiry_tick,expiry_interval,topic) VALUES (?1,?1,zeroblob(8),1,0,?1,?2,?3,?4,x'61')",
+        )
+        .expect("statement")
+        .execute(params![id(seq), domain, tick, interval])
+        .expect("publication");
+    }
+
+    fn obligation(conn: &Connection, seq: u64, idx: i64, target: u64) {
+        conn.prepare_cached(
+            "INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase) \
+             VALUES (?1,?2,?3,?4,1,1,1)",
+        )
+        .expect("statement")
+        .execute(params![
+            id(seq),
+            idx,
+            target.to_be_bytes().as_slice(),
+            target.to_be_bytes().as_slice()
+        ])
+        .expect("obligation");
+    }
+
+    fn outbound(conn: &Connection, seq: u64, idx: i64, target: u64, revision: u64) {
+        conn.execute(
+            "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
+             VALUES (?1,?2,?3,?4,?5,?1)",
+            params![
+                id(seq),
+                idx,
+                target.to_be_bytes().as_slice(),
+                revision.to_be_bytes().as_slice(),
+                i64::try_from(seq).expect("small")
+            ],
+        )
+        .expect("outbound");
+    }
+
+    /// The verdicts of both forms, for every target and for none.
+    fn verdicts(conn: &Connection) -> Vec<(Option<u64>, String, String)> {
+        [None, Some(A), Some(B), Some(C)]
+            .into_iter()
+            .map(|target| {
+                let session = target.map(SessionId::new);
+                (
+                    target,
+                    format!("{:?}", validate(conn, session)),
+                    format!("{:?}", validate_by_scan(conn, session)),
+                )
+            })
+            .collect()
+    }
+
+    fn agree(conn: &Connection) -> Vec<(Option<u64>, String)> {
+        verdicts(conn)
+            .into_iter()
+            .map(|(target, indexed, scanned)| {
+                assert_eq!(indexed, scanned, "target {target:?}");
+                (target, indexed)
+            })
+            .collect()
+    }
+
+    const OK: &str = "Ok(())";
+
+    /// A shares publication 1 with B, twice (two obligations of one
+    /// target); publication 2 is B's alone; C has none.
+    fn shared() -> Connection {
+        let conn = store();
+        let fine = Some(([7; 32], 10, 60));
+        publication(&conn, 1, fine);
+        publication(&conn, 2, None);
+        obligation(&conn, 1, 0, A);
+        obligation(&conn, 1, 1, A);
+        obligation(&conn, 1, 2, B);
+        obligation(&conn, 2, 0, B);
+        outbound(&conn, 1, 0, A, A);
+        conn
+    }
+
+    #[test]
+    fn the_indexed_check_of_a_target_decides_as_the_scan() {
+        let conn = shared();
+        assert!(agree(&conn).iter().all(|(_, verdict)| verdict == OK));
+
+        // A corrupt expiry of B's own publication: B and the whole store.
+        let conn = shared();
+        publication(&conn, 3, Some(([0; 32], 10, 60)));
+        obligation(&conn, 3, 0, B);
+        let found = agree(&conn);
+        assert_eq!(found[1].1, OK, "A");
+        assert_ne!(found[2].1, OK, "B");
+        assert_ne!(found[0].1, OK, "every target");
+        assert_eq!(found[3].1, OK, "C");
+
+        // A deadline that cannot be represented, on the shared publication.
+        let conn = store();
+        publication(&conn, 1, Some(([7; 32], u64::MAX, 4_294_967_295)));
+        obligation(&conn, 1, 0, A);
+        obligation(&conn, 1, 1, B);
+        let found = agree(&conn);
+        assert!(found[..3].iter().all(|(_, verdict)| verdict != OK));
+        assert_eq!(found[3].1, OK, "C");
+
+        // A corrupt expiry no obligation reaches: only the whole store.
+        let conn = shared();
+        publication(&conn, 9, Some(([0; 32], 1, 1)));
+        let found = agree(&conn);
+        assert_ne!(found[0].1, OK);
+        assert!(found[1..].iter().all(|(_, verdict)| verdict == OK));
+
+        // A claim whose revision is not its obligation's: A only.
+        let conn = store();
+        publication(&conn, 1, None);
+        obligation(&conn, 1, 0, A);
+        obligation(&conn, 1, 1, B);
+        outbound(&conn, 1, 0, A, 99);
+        let found = agree(&conn);
+        assert!(found[0].1 != OK && found[1].1 != OK);
+        assert!(found[2].1 == OK && found[3].1 == OK);
+    }
+
+    #[test]
+    fn the_ceiling_of_the_check_of_a_target_counts_publications() {
+        let conn = store();
+        let rows = u64::try_from(MAX_RECOVERY_INVENTORY_ROWS).expect("fits");
+        conn.execute_batch("BEGIN").expect("begin");
+        // A reaches exactly the ceiling, one publication twice; B one more
+        // publication, so the whole store is over.
+        for seq in 1..=rows {
+            publication(&conn, seq, None);
+            obligation(&conn, seq, 0, A);
+        }
+        obligation(&conn, 1, 1, A);
+        publication(&conn, rows + 1, None);
+        obligation(&conn, rows + 1, 0, B);
+        conn.execute_batch("COMMIT").expect("commit");
+        let found = agree(&conn);
+        assert_eq!(found[1].1, OK, "A at the ceiling");
+        assert_eq!(found[2].1, OK, "B");
+        assert_ne!(found[0].1, OK, "the whole store over it");
+        // One more publication of A: A over the ceiling.
+        publication(&conn, rows + 2, None);
+        obligation(&conn, rows + 2, 0, A);
+        let found = agree(&conn);
+        assert_ne!(found[1].1, OK, "A over the ceiling");
+        assert_eq!(found[2].1, OK, "B");
+    }
 }
