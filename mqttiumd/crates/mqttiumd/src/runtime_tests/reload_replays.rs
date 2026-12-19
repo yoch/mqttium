@@ -1245,9 +1245,11 @@ fn advance_mid_pass(runtime: &Runtime<'_>) {
 /// from a fresh reading of the clock; the clock then passes that instant
 /// inside the pass, before the step, which judges it by the pass's
 /// earlier instant: no page is sent in that pass and the event does not
-/// make it runnable. The wait's bound is the retry instant, already past,
-/// and the next pass sends the page with no move of the clock; the event
-/// ends.
+/// make it runnable. The reload's source owes exactly the retry instant,
+/// already past, and the wait's bound is the earliest of the sources (the
+/// message-expiry sweep's periodic scan, owed in this run, may come
+/// first). The next pass sends the page with no move of the clock; the
+/// event ends.
 #[test]
 fn a_retry_instant_passed_within_a_pass_is_acted_on_by_the_next_pass() {
     with_runtime(128, |runtime, directory| {
@@ -1287,10 +1289,28 @@ fn a_retry_instant_passed_within_a_pass_is_acted_on_by_the_next_pass() {
                             !r.reload_immediate_work(),
                             "the deferred page made the pass runnable"
                         );
+                        use super::super::wait_bound::DeadlineSource;
+                        let sources: Vec<_> = DeadlineSource::ALL
+                            .iter()
+                            .filter_map(|source| {
+                                r.deadline_of(*source, pass_now).map(|at| {
+                                    (source.name(), at.saturating_duration_since(pass_now))
+                                })
+                            })
+                            .collect();
+                        assert_eq!(
+                            r.deadline_of(DeadlineSource::PolicyReload, pass_now),
+                            Some(retry),
+                            "the reload's source is not the retry instant ({sources:?})"
+                        );
+                        let earliest = DeadlineSource::ALL
+                            .iter()
+                            .filter_map(|source| r.deadline_of(*source, pass_now))
+                            .min();
                         assert_eq!(
                             r.wait_bound(pass_now),
-                            Some(retry),
-                            "the wait's bound is not the retry instant ({until:?})"
+                            earliest,
+                            "the wait's bound is not the earliest source ({sources:?}, {until:?})"
                         );
                         crossed_at = Some(now);
                         phase = 2;
