@@ -1219,3 +1219,102 @@ fn a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it
         assert_eq!(obligations(directory), 0);
     });
 }
+
+thread_local! {
+    /// How far the next pass's hook moves the frozen clock.
+    static MID_PASS: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// The hook `test_mid_pass` runs: the frozen clock moves once, inside
+/// the pass that read a deferral, between the reading of the writer's
+/// results and the step.
+fn advance_mid_pass(runtime: &Runtime<'_>) {
+    if runtime
+        .reload
+        .event
+        .as_deref()
+        .is_some_and(|event| event.retry_at.is_some())
+        && let Some(by) = MID_PASS.with(std::cell::Cell::take)
+    {
+        std::mem::forget(Frozen::at(crate::mono::now() + by));
+    }
+}
+
+/// The model's `reach-due-crossed-in-pass`: the store defers the event's
+/// first page. The pass that reads the deferral takes the retry instant
+/// from a fresh reading of the clock; the clock then passes that instant
+/// inside the pass, before the step, which judges it by the pass's
+/// earlier instant: no page is sent in that pass and the event does not
+/// make it runnable. The wait's bound is the retry instant, already past,
+/// and the next pass sends the page with no move of the clock; the event
+/// ends.
+#[test]
+fn a_retry_instant_passed_within_a_pass_is_acted_on_by_the_next_pass() {
+    with_runtime(128, |runtime, directory| {
+        let _ = super::reconcile_schedules::queued_for_offline(runtime, 2);
+        let clock = Frozen::at(Instant::now());
+        runtime.reload.test_deferrals = 1;
+        runtime.reload.test_mid_pass = Some(advance_mid_pass);
+        runtime.reload_begin_rules(narrowing_rules());
+        // 0: the first page out; 1: the deferral read, the clock moved in
+        // that pass; 2: the page sent again by the next pass.
+        let mut phase = 0;
+        let mut crossed_at = None;
+        let served = served_frozen(
+            runtime,
+            &clock,
+            true,
+            |r| r.reload.event.is_none(),
+            |r, until| {
+                let event = r.reload.event.as_deref();
+                match phase {
+                    0 if event.is_some_and(|e| e.page_out && e.retry_at.is_none()) => {
+                        // Twice the store's retry pause.
+                        MID_PASS.with(|by| by.set(Some(Duration::from_millis(100))));
+                        phase = 1;
+                    }
+                    1 if event.is_some_and(|e| e.retry_at.is_some()) => {
+                        let retry = event.and_then(|e| e.retry_at).unwrap();
+                        let now = clock.now();
+                        assert!(retry <= now, "the clock did not pass the retry instant");
+                        assert!(
+                            !event.is_some_and(|e| e.page_out),
+                            "the page was sent in the pass that read its deferral"
+                        );
+                        // The pass ran at the instant its hook left behind.
+                        let pass_now = now - Duration::from_millis(100);
+                        assert!(
+                            !r.reload_immediate_work(),
+                            "the deferred page made the pass runnable"
+                        );
+                        assert_eq!(
+                            r.wait_bound(pass_now),
+                            Some(retry),
+                            "the wait's bound is not the retry instant ({until:?})"
+                        );
+                        crossed_at = Some(now);
+                        phase = 2;
+                    }
+                    2 => {
+                        assert_eq!(
+                            Some(clock.now()),
+                            crossed_at,
+                            "the clock moved before the page"
+                        );
+                        assert!(
+                            event.is_none_or(|e| e.page_out || e.purge_done),
+                            "the next pass did not send the page"
+                        );
+                        phase = 3;
+                    }
+                    _ => {}
+                }
+            },
+        );
+        runtime.reload.test_mid_pass = None;
+        MID_PASS.with(|by| by.set(None));
+        assert!(served.is_ok(), "the event did not end: {served:?}");
+        assert_eq!(phase, 3, "the deferral was not read in a pass of its own");
+        assert_eq!(records(directory, "policy_reload_completed").len(), 1);
+    });
+}
