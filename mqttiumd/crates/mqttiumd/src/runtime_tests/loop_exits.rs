@@ -48,7 +48,7 @@ fn pass(runtime: &mut Runtime<'_>, now: Instant) -> bool {
 /// instant: nothing is owed after it.
 #[track_caller]
 fn at_rest(runtime: &mut Runtime<'_>) {
-    if let Some(due) = runtime.counters_due {
+    if let Some(due) = runtime.counters_due.get() {
         runtime.counters_at(due).unwrap();
     }
     let now = Instant::now();
@@ -80,7 +80,7 @@ fn rest(runtime: &mut Runtime<'_>) {
 
 /// A pass, after the counters summary owed is written.
 fn at_rest_or_progress(runtime: &mut Runtime<'_>) {
-    if let Some(due) = runtime.counters_due {
+    if let Some(due) = runtime.counters_due.get() {
         runtime.counters_at(due).unwrap();
     }
     let _ = pass(runtime, Instant::now());
