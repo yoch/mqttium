@@ -167,7 +167,10 @@ VARIABLES
                 \* CONNECT deadline; admitted: a retry queued by removing
                 \* jobs of gone connections from a queue at depth;
                 \* busyCancelled: a CONNECT answered busy for a full queue
-                \* that held a job of a gone connection]
+                \* that held a job of a gone connection; liveEvicted: a
+                \* submission at depth removed a job of a live connection;
+                \* contended: a retry met another
+                \* CONNECT's job in the queue]
 
 vars == <<clock, passNow, conn, taken, waitedTick, waiting, cancel, held,
           queue, wk, lane, batch, pending, sleeping, eventfd, cpc, tableGen,
@@ -195,7 +198,8 @@ Init ==
     /\ takenVerdict = [c \in Conns |-> 0]
     /\ late = "none" /\ timerPass = FALSE
     /\ hist = [onLane |-> {}, onTime |-> {}, admitted |-> FALSE,
-               busyCancelled |-> FALSE]
+               busyCancelled |-> FALSE, liveEvicted |-> FALSE,
+               contended |-> FALSE]
 
 Deadline(c) == taken[c] + Span          \* Job::deadline
 Late(c) == clock >= Deadline(c)          \* the worker's own reading
@@ -217,6 +221,11 @@ Retained == IF Len(queue) >= Depth
             ELSE queue
 \* The queue holds a job of a gone connection.
 HoldsCancelled == \E i \in 1..Len(queue) : queue[i].c \in cancel
+\* A live queued job missing from what a submission keeps.
+EvictsLive(kept) ==
+    \E i \in 1..Len(queue) :
+        /\ queue[i].c \notin cancel
+        /\ \A j \in 1..Len(kept) : kept[j] # queue[i]
 HasRoom == Len(Retained) < Depth
 \* The same at a retry; KeepCancelledOnRetry refuses there without removing
 \* the jobs of gone connections.
@@ -455,7 +464,9 @@ Settle ==
                           /\ Mutation # "DiscardStaleVerdict"
           IN hist' = [hist EXCEPT
                  !.admitted = @ \/ (retrying /\ HasRoomAtRetry /\ Len(queue) >= Depth),
-                 !.busyCancelled = @ \/ (retrying /\ ~HasRoomAtRetry /\ HoldsCancelled)]
+                 !.busyCancelled = @ \/ (retrying /\ ~HasRoomAtRetry /\ HoldsCancelled),
+                 !.liveEvicted = @ \/ (retrying /\ EvictsLive(RetainedAtRetry)),
+                 !.contended = @ \/ (retrying /\ \E i \in 1..Len(queue) : queue[i].c # c)]
        /\ IF c \notin waiting
           THEN \* The connection has gone since: discarded.
                UNCHANGED <<conn, waiting, held, queue, outcomes, staleUse,
@@ -540,9 +551,11 @@ Take(c) ==
     /\ cpc = "conns" /\ conn[c] = "sent"
     /\ taken' = [taken EXCEPT ![c] = clock]
     /\ waitedTick' = waitedTick \ {c}
-    /\ hist' = [hist EXCEPT !.busyCancelled =
-                   @ \/ (filePresent /\ held[Src(c)] < PerSource /\ ~HasRoom
-                          /\ HoldsCancelled)]
+    /\ hist' = [hist EXCEPT
+                   !.busyCancelled = @ \/ (filePresent /\ held[Src(c)] < PerSource
+                                           /\ ~HasRoom /\ HoldsCancelled),
+                   !.liveEvicted = @ \/ (filePresent /\ held[Src(c)] < PerSource
+                                         /\ EvictsLive(Retained))]
     /\ IF ~filePresent
        THEN /\ conn' = [conn EXCEPT ![c] = "nocheck"]
             /\ UNCHANGED <<waiting, held, queue, outcomes, insertOwed>>
@@ -870,7 +883,8 @@ TypeOK ==
     /\ late \in {"none", "late", "timer"} /\ timerPass \in BOOLEAN
     /\ insertOwed \subseteq [c : Conns, aged : BOOLEAN]
     /\ hist \in [onLane : SUBSET Conns, onTime : SUBSET Conns,
-                 admitted : BOOLEAN, busyCancelled : BOOLEAN]
+                 admitted : BOOLEAN, busyCancelled : BOOLEAN,
+                 liveEvicted : BOOLEAN, contended : BOOLEAN]
 
 \* At most PerSource checks pending per source.
 PerSourceBound == \A s \in Sources : held[s] <= PerSource
@@ -911,6 +925,10 @@ LoadPath ==
 \* is of a live connection: `Pool::submit` removes the jobs of gone
 \* connections before it refuses, at the submission and at a retry.
 NoBusyBesideCancelled == ~hist.busyCancelled
+
+\* The removal at depth takes only jobs of gone connections: no live
+\* queued job is removed by a submission's or a retry's eviction.
+NoLiveEviction == ~hist.liveEvicted
 
 \* No CONNECT is decided on a verdict computed under a table that is no
 \* longer in force when the decision is used.
@@ -1022,6 +1040,10 @@ NoCancelAfterPushWitness == hist.onLane = {}
 \* A retry under the current table is queued by removing the job of a gone
 \* connection from a queue at depth.
 NoRetainedRetryWitness == ~hist.admitted
+
+\* A retry under the current table meets another CONNECT's job in the
+\* queue: answered busy for a full queue, or queued behind it.
+NoContendedRetryWitness == ~hist.contended
 
 \* A check decided in a pass whose clock is past its CONNECT deadline: the
 \* drain runs before the deadline check.

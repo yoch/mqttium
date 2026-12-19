@@ -142,6 +142,7 @@ Connection `c` comes from source `((c - 1) % NumSources) + 1`.
 | `PerSourceBound` | invariant | At most `PerSource` checks pending per source. |
 | `SourceCountMatchesWaiting` | invariant | `SourceCounts` holds exactly the checks waiting from each source, across submit, settle, retry and expiry. |
 | `SourceCountsUnderLoad`, `SourceCountsUnderFullLoad` | invariant | The same, judged while every worker holds a job of another source and the queue holds at least `Depth - 1` of them, or is full (the two leak configurations). |
+| `NoLiveEviction` | invariant | The removal at depth, at a submission or a retry, takes only jobs of gone connections: no live queued job is removed. |
 | `NoBusyBesideCancelled` | invariant | A CONNECT is answered busy for a full queue, at its submission or at a retry, only when every queued job is of a live connection. |
 | `NoStaleTableDecision` | invariant | No CONNECT is decided on a verdict computed under a table that is no longer in force when the decision is used. |
 | `NeverTwoOutcomes` | invariant | A check gets at most one outcome: decided, decided without a hash, busy (source, full queue, full queue at a retry), or ended by its budget. |
@@ -211,11 +212,26 @@ in the pass kept) the check never ends.
 
 ## Configurations
 
-All configurations keep two workers and a depth of two, except the three
-lane configurations (one worker, depth one, a lane of two: the floor
-relations with the fewest CONNECTs that fill the lane; two workers pushing
-on one lane are the Loom harness
-`loom_auth_verdict_lane_of_two_workers_never_loses_wake`). `PerSource` is
+All configurations keep two workers and a depth of two, except those of
+the profiles `lane`, `retain`, `contend` and `contendP`: one worker, depth
+one, a lane of two. They keep the floor relations (depth at least the
+workers, a lane of depth plus workers) but sit below production's depth
+and worker count. For `lane` these are the fewest CONNECTs that fill the
+lane; two workers pushing on one lane are the Loom harness
+`loom_auth_verdict_lane_of_two_workers_never_loses_wake`. For `retain`
+they are the shape the eviction of a closed CONNECT's job on retry is
+model-checked at: depth one, one worker. A live job queued beside it at
+the production depth is not model-checked here (a run at two workers and
+depth two did not finish within twenty minutes). That case is the runtime
+replay
+`runtime_tests/check_retry_order.rs::a_retry_takes_the_place_of_a_closed_connects_requeued_job`
+(being integrated): a closed CONNECT's requeued job and a live one fill
+the queue, and the retry takes the closed one's place. `NoLiveEviction` checks, in every repaired
+configuration, that an eviction removes only jobs of gone connections.
+For `contend`
+they are the fewest with which a retry after a reload meets another
+CONNECT holding the worker, the queue place or the lane under a temporal
+check. `PerSource` is
 one or two, below production's four: the bound is the same branch at any
 value. Profiles:
 
@@ -234,6 +250,8 @@ value. Profiles:
 | progressR | 1 | 1 | 1 | 1 | 2 | 1 | one CONNECT across a reload: its retry must end, both modes |
 | promptR | 1 | 1 | 1 | 2 | 3 | 1 | the same, time frozen: the verdict of the new table received |
 | lane | 3 | 3 | 1 | 1 | 2 | 0 | a full lane, the stop (one worker, depth one, lane two) |
+| contend | 2 | 2 | 1 | 1 | 2 | 1 | one worker, depth one: `QuietAuthProgress` with the retry contending with the other CONNECT's job |
+| contendP | 2 | 2 | 1 | 2 | 3 | 1 | the same for `VerdictReceived`, time frozen |
 | retain | 2 | 2 | 1 | 1 | 3 | 1 | one worker, depth one: staggered deadlines, a delayed take and a reload; a retry under a queue at depth held by a closed CONNECT's job |
 | mut0 / mut1 | 1 | 1 | 1 | 1 | 2 | 0 / 1 | the shortest defective runs |
 | mutprompt | 1 | 1 | 1 | 2 | 3 | 0 | the same, time frozen |
@@ -248,10 +266,12 @@ the pool, the lane, the drain and the reload at a fixed time. The reach
 configurations, which stop at their first witness, keep time with three
 CONNECTs.
 
-The temporal properties are checked with two CONNECTs without a reload
-and with one CONNECT across a reload: with the read loop, two CONNECTs
-and a reload under the temporal check take more than a quarter of an
-hour. The safety invariants hold the two together (`time`, `retain`).
+The temporal properties are checked with two CONNECTs without a reload,
+with one CONNECT across a reload, and with two CONNECTs across a reload
+on one worker and one queue place (`contend`, `contendP`; their reach
+witness `reach-contended-retry` shows a retry meeting the other CONNECT's
+job). With the read loop, two workers, two CONNECTs and a reload under
+the temporal check take more than a quarter of an hour. The safety invariants hold the two together (`time`, `retain`).
 
 The two leak configurations search under the constraint `LoadPath`: only
 the runs where connections 2 to 5 stay pending and only connection 1's
@@ -272,58 +292,64 @@ configurations.
 
 | Configuration | Kind | Profile, mode | Checks | Expected and reported | States | Time |
 | - | - | - | - | - | - | - |
-| `repaired-safety-sources` | repaired | 3 CONNECTs, MaxClock 0, threaded | safety invariants | pass | 158138 | 1m34s |
-| `repaired-safety-sources-single` | repaired | 3 CONNECTs, MaxClock 0, single | safety invariants | pass | 17345 | 13s |
-| `repaired-safety-full-retry` | repaired | 3 CONNECTs, MaxClock 0, threaded | safety invariants | pass | 427204 | 1m25s |
-| `repaired-safety-time` | repaired | 2 CONNECTs, MaxClock 2, threaded | safety invariants | pass | 399052 | 2m49s |
-| `repaired-safety-time-single` | repaired | 2 CONNECTs, MaxClock 2, single | safety invariants | pass | 46493 | 28s |
-| `repaired-safety-reuse` | repaired | 2 CONNECTs, MaxClock 4, threaded | safety invariants | pass | 180554 | 1m07s |
-| `repaired-progress` | repaired | 2 CONNECTs, MaxClock 2, threaded | `QuietAuthProgress` | pass | 33575 | 1m04s |
-| `repaired-progress-single` | repaired | 2 CONNECTs, MaxClock 2, single | `QuietAuthProgress` | pass | 46493 | 1m18s |
-| `repaired-progress-reload` | repaired | 1 CONNECT, MaxClock 2, threaded | `QuietAuthProgress` | pass | 15763 | 35s |
-| `repaired-progress-reload-single` | repaired | 1 CONNECT, MaxClock 2, single | `QuietAuthProgress` | pass | 22315 | 51s |
-| `repaired-prompt` | repaired | 2 CONNECTs, MaxClock 3, threaded | `VerdictReceived` | pass | 8032 | 41s |
-| `repaired-prompt-single` | repaired | 2 CONNECTs, MaxClock 3, single | `VerdictReceived` | pass | 10651 | 20s |
-| `repaired-prompt-reload` | repaired | 1 CONNECT, MaxClock 3, threaded | `VerdictReceived` | pass | 7485 | 18s |
-| `repaired-prompt-reload-single` | repaired | 1 CONNECT, MaxClock 3, single | `VerdictReceived` | pass | 10626 | 24s |
-| `repaired-bounded-lane` | repaired | 3 CONNECTs, MaxClock 2, threaded | safety invariants | pass | 71076 | 1m12s |
-| `repaired-retain` | repaired | 2 CONNECTs, MaxClock 3, threaded | safety invariants | pass | 443861 | 1m31s |
-| `reach-waiting` | reach | 2 CONNECTs, MaxClock 2, threaded | `NoWaitingWitness` | violation | 16 | 12s |
-| `reach-verdict-ready` | reach | 2 CONNECTs, MaxClock 3, threaded | `NoVerdictReadyWitness` | violation | 119 | 4s |
-| `reach-source-refusal` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoSourceRefusalWitness` | violation | 198 | 3s |
-| `reach-submit-full` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoSubmitFullWitness` | violation | 388 | 4s |
-| `reach-retry` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoRetryWitness` | violation | 246362 | 22s |
-| `reach-retry-full` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoRetryFullWitness` | violation | 562592 | 58s |
-| `reach-hashless` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoHashlessWitness` | violation | 118792 | 22s |
-| `reach-late-drop` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoLateDropWitness` | violation | 275 | 2s |
-| `reach-lingering` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoLingeringWitness` | violation | 92664 | 13s |
-| `reach-reuse` | reach | 2 CONNECTs, MaxClock 4, threaded | `NoPostExpiryReuseWitness` | violation | 9345 | 7s |
-| `reach-delayed-take` | reach | 2 CONNECTs, MaxClock 4, threaded | `NoDelayedTakeWitness` | violation | 14 | 3s |
-| `reach-cancel-after-push` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoCancelAfterPushWitness` | violation | 38244 | 13s |
-| `reach-late-decision` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoLateDecisionWitness` | violation | 27085 | 10s |
-| `reach-timer-late-decision` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoTimerLateDecisionWitness` | violation | 121978 | 22s |
-| `reach-retained-retry` | reach | 2 CONNECTs, MaxClock 3, threaded | `NoRetainedRetryWitness` | violation | 377680 | 31s |
-| `reach-full-lane` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoFullLaneWitness` | violation | 14472 | 9s |
-| `reach-stop-on-full-lane` | reach | 3 CONNECTs, MaxClock 2, threaded | `NoStopOnFullLaneWitness` | violation | 20151 | 10s |
-| `released-pool-dropped-first` | released | 3 CONNECTs, MaxClock 2, threaded | safety invariants | deadlock | 32074 | 33s |
-| `mut-wake-before-push` | guard | 1 CONNECT, MaxClock 2, threaded | `NoLostWakeup` | violation | 928 | 4s |
-| `mut-wake-before-push-single` | guard | 1 CONNECT, MaxClock 2, single | `NoLostWakeup` | violation | 1144 | 4s |
-| `mut-wake-before-push-prompt` | guard | 1 CONNECT, MaxClock 3, threaded | `VerdictReceived` | liveness | 566 | 6s |
-| `mut-no-wake` | guard | 1 CONNECT, MaxClock 2, threaded | `NoLostWakeup` | violation | 493 | 4s |
-| `mut-no-wake-single` | guard | 1 CONNECT, MaxClock 2, single | `NoLostWakeup` | violation | 647 | 4s |
-| `mut-no-wake-prompt` | guard | 1 CONNECT, MaxClock 3, threaded | `VerdictReceived` | liveness | 304 | 6s |
-| `mut-insert-late` | guard | 1 CONNECT, MaxClock 2, threaded | `NoLostWakeup` | violation | 902 | 5s |
-| `mut-insert-late-prompt` | guard | 1 CONNECT, MaxClock 3, threaded | `VerdictReceived` | liveness | 594 | 7s |
-| `mut-late-drop-no-budget` | guard | 1 CONNECT, MaxClock 2, threaded | `QuietAuthProgress` | liveness | 1472 | 8s |
-| `mut-discard-stale-verdict` | guard | 1 CONNECT, MaxClock 2, threaded | `NeverNoOutcome` | violation | 8036 | 8s |
-| `mut-accept-stale-generation` | guard | 1 CONNECT, MaxClock 2, threaded | `NoStaleTableDecision` | violation | 8036 | 8s |
-| `mut-use-after-reload` | guard | 1 CONNECT, MaxClock 2, threaded | `NoStaleTableDecision` | violation | 5133 | 5s |
-| `mut-leak-source-on-retry-hashless` | guard | 5 CONNECTs, MaxClock 2, threaded | `SourceCountsUnderLoad` (LoadPath) | violation | 260578 | 40s |
-| `mut-leak-source-on-retry-full` | guard | 5 CONNECTs, MaxClock 2, threaded | `SourceCountsUnderFullLoad` (LoadPath) | violation | 288936 | 54s |
-| `mut-keep-cancelled-on-retry` | guard | 2 CONNECTs, MaxClock 3, threaded | `NoBusyBesideCancelled` | violation | 377680 | 47s |
-| `mut-wake-before-push-progress` | comparison | 1 CONNECT, MaxClock 2, threaded | `QuietAuthProgress` | pass | 1311 | 8s |
-| `mut-no-wake-progress` | comparison | 1 CONNECT, MaxClock 2, threaded | `QuietAuthProgress` | pass | 710 | 6s |
-| `mut-no-wake-late-decision` | comparison | 1 CONNECT, MaxClock 2, threaded | `NoOnTimeTimerLateDecisionWitness` | violation | 676 | 4s |
+| `repaired-safety-sources` | repaired | 3 CONNECTs, 2W/D2, MaxClock 0, threaded | safety invariants | pass | 205523 | 1m10s |
+| `repaired-safety-sources-single` | repaired | 3 CONNECTs, 2W/D2, MaxClock 0, single | safety invariants | pass | 17345 | 13s |
+| `repaired-safety-full-retry` | repaired | 3 CONNECTs, 2W/D2, MaxClock 0, threaded | safety invariants | pass | 576705 | 3m12s |
+| `repaired-safety-time` | repaired | 2 CONNECTs, 2W/D2, MaxClock 2, threaded | safety invariants | pass | 505415 | 11m26s |
+| `repaired-safety-time-single` | repaired | 2 CONNECTs, 2W/D2, MaxClock 2, single | safety invariants | pass | 46493 | 15s |
+| `repaired-safety-reuse` | repaired | 2 CONNECTs, 2W/D2, MaxClock 4, threaded | safety invariants | pass | 180554 | 50s |
+| `repaired-progress` | repaired | 2 CONNECTs, 2W/D2, MaxClock 2, threaded | `QuietAuthProgress` | pass | 33575 | 48s |
+| `repaired-progress-single` | repaired | 2 CONNECTs, 2W/D2, MaxClock 2, single | `QuietAuthProgress` | pass | 46493 | 1m08s |
+| `repaired-progress-reload` | repaired | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `QuietAuthProgress` | pass | 15763 | 12s |
+| `repaired-progress-reload-single` | repaired | 1 CONNECT, 2W/D2, MaxClock 2, single | `QuietAuthProgress` | pass | 22315 | 14s |
+| `repaired-prompt` | repaired | 2 CONNECTs, 2W/D2, MaxClock 3, threaded | `VerdictReceived` | pass | 8032 | 13s |
+| `repaired-prompt-single` | repaired | 2 CONNECTs, 2W/D2, MaxClock 3, single | `VerdictReceived` | pass | 10651 | 18s |
+| `repaired-prompt-reload` | repaired | 1 CONNECT, 2W/D2, MaxClock 3, threaded | `VerdictReceived` | pass | 7485 | 15s |
+| `repaired-prompt-reload-single` | repaired | 1 CONNECT, 2W/D2, MaxClock 3, single | `VerdictReceived` | pass | 10626 | 19s |
+| `repaired-bounded-lane` | repaired | 3 CONNECTs, 1W/D1, MaxClock 2, threaded | safety invariants | pass | 71076 | 37s |
+| `repaired-retain` | repaired | 2 CONNECTs, 1W/D1, MaxClock 3, threaded | safety invariants | pass | 443861 | 2m06s |
+| `repaired-contend-progress` | repaired | 2 CONNECTs, 1W/D1, MaxClock 2, threaded | `QuietAuthProgress` | pass | 95854 | 1m42s |
+| `repaired-contend-prompt` | repaired | 2 CONNECTs, 1W/D1, MaxClock 3, threaded | `VerdictReceived` | pass | 36986 | 54s |
+| `repaired-contend-progress-single` | repaired | 2 CONNECTs, 1W/D1, MaxClock 2, single | `QuietAuthProgress` | pass | 140775 | 2m38s |
+| `repaired-contend-prompt-single` | repaired | 2 CONNECTs, 1W/D1, MaxClock 3, single | `VerdictReceived` | pass | 52486 | 1m28s |
+| `reach-contended-retry` | reach | 2 CONNECTs, 1W/D1, MaxClock 2, threaded | `NoContendedRetryWitness` | violation | 31349 | 11s |
+| `reach-contended-retry-prompt` | reach | 2 CONNECTs, 1W/D1, MaxClock 3, threaded | `NoContendedRetryWitness` | violation | 13688 | 8s |
+| `reach-waiting` | reach | 2 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoWaitingWitness` | violation | 16 | 1s |
+| `reach-verdict-ready` | reach | 2 CONNECTs, 2W/D2, MaxClock 3, threaded | `NoVerdictReadyWitness` | violation | 119 | 1s |
+| `reach-source-refusal` | reach | 3 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoSourceRefusalWitness` | violation | 198 | 2s |
+| `reach-submit-full` | reach | 3 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoSubmitFullWitness` | violation | 388 | 3s |
+| `reach-retry` | reach | 3 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoRetryWitness` | violation | 246362 | 33s |
+| `reach-retry-full` | reach | 3 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoRetryFullWitness` | violation | 562598 | 1m38s |
+| `reach-hashless` | reach | 3 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoHashlessWitness` | violation | 118792 | 22s |
+| `reach-late-drop` | reach | 3 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoLateDropWitness` | violation | 275 | 3s |
+| `reach-lingering` | reach | 3 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoLingeringWitness` | violation | 92664 | 18s |
+| `reach-reuse` | reach | 2 CONNECTs, 2W/D2, MaxClock 4, threaded | `NoPostExpiryReuseWitness` | violation | 9345 | 7s |
+| `reach-delayed-take` | reach | 2 CONNECTs, 2W/D2, MaxClock 4, threaded | `NoDelayedTakeWitness` | violation | 14 | 7s |
+| `reach-cancel-after-push` | reach | 3 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoCancelAfterPushWitness` | violation | 38244 | 12s |
+| `reach-late-decision` | reach | 3 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoLateDecisionWitness` | violation | 27085 | 11s |
+| `reach-timer-late-decision` | reach | 3 CONNECTs, 2W/D2, MaxClock 2, threaded | `NoTimerLateDecisionWitness` | violation | 121978 | 21s |
+| `reach-retained-retry` | reach | 2 CONNECTs, 1W/D1, MaxClock 3, threaded | `NoRetainedRetryWitness` | violation | 377680 | 38s |
+| `reach-full-lane` | reach | 3 CONNECTs, 1W/D1, MaxClock 2, threaded | `NoFullLaneWitness` | violation | 14472 | 4s |
+| `reach-stop-on-full-lane` | reach | 3 CONNECTs, 1W/D1, MaxClock 2, threaded | `NoStopOnFullLaneWitness` | violation | 20151 | 7s |
+| `released-pool-dropped-first` | released | 3 CONNECTs, 1W/D1, MaxClock 2, threaded | safety invariants | deadlock | 32074 | 3s |
+| `mut-wake-before-push` | guard | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `NoLostWakeup` | violation | 928 | 4s |
+| `mut-wake-before-push-single` | guard | 1 CONNECT, 2W/D2, MaxClock 2, single | `NoLostWakeup` | violation | 1144 | 5s |
+| `mut-wake-before-push-prompt` | guard | 1 CONNECT, 2W/D2, MaxClock 3, threaded | `VerdictReceived` | liveness | 566 | 11s |
+| `mut-no-wake` | guard | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `NoLostWakeup` | violation | 493 | 3s |
+| `mut-no-wake-single` | guard | 1 CONNECT, 2W/D2, MaxClock 2, single | `NoLostWakeup` | violation | 647 | 3s |
+| `mut-no-wake-prompt` | guard | 1 CONNECT, 2W/D2, MaxClock 3, threaded | `VerdictReceived` | liveness | 304 | 4s |
+| `mut-insert-late` | guard | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `NoLostWakeup` | violation | 902 | 3s |
+| `mut-insert-late-prompt` | guard | 1 CONNECT, 2W/D2, MaxClock 3, threaded | `VerdictReceived` | liveness | 636 | 5s |
+| `mut-late-drop-no-budget` | guard | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `QuietAuthProgress` | liveness | 1392 | 6s |
+| `mut-discard-stale-verdict` | guard | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `NeverNoOutcome` | violation | 8036 | 5s |
+| `mut-accept-stale-generation` | guard | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `NoStaleTableDecision` | violation | 8036 | 6s |
+| `mut-use-after-reload` | guard | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `NoStaleTableDecision` | violation | 5133 | 5s |
+| `mut-leak-source-on-retry-hashless` | guard | 5 CONNECTs, 2W/D2, MaxClock 2, threaded | `SourceCountsUnderLoad` (LoadPath) | violation | 261640 | 42s |
+| `mut-leak-source-on-retry-full` | guard | 5 CONNECTs, 2W/D2, MaxClock 2, threaded | `SourceCountsUnderFullLoad` (LoadPath) | violation | 291740 | 48s |
+| `mut-keep-cancelled-on-retry` | guard | 2 CONNECTs, 1W/D1, MaxClock 3, threaded | `NoBusyBesideCancelled` | violation | 377680 | 41s |
+| `mut-wake-before-push-progress` | comparison | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `QuietAuthProgress` | pass | 1311 | 8s |
+| `mut-no-wake-progress` | comparison | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `QuietAuthProgress` | pass | 710 | 5s |
+| `mut-no-wake-late-decision` | comparison | 1 CONNECT, 2W/D2, MaxClock 2, threaded | `NoOnTimeTimerLateDecisionWitness` | violation | 676 | 2s |
 
 ## Counterexamples
 
@@ -524,7 +550,9 @@ one in which an action fires no step without being listed in its
 `disabled_actions`; `InsertWaiting` and `UseDecision` exist only in a
 defective variant and must not fire in a repaired one. With coverage the
 whole set takes about half an hour of one TLC worker on a loaded
-four-core machine; no configuration takes more than three minutes.
+four-core machine; every configuration takes less than four minutes of
+TLC time (`repaired-safety-time`'s 11 minutes include a suspension by
+another job).
 
 ## Correspondence
 
