@@ -644,6 +644,43 @@ mod target_validation_tests {
         assert!(found[2].1 == OK && found[3].1 == OK);
     }
 
+    /// The check of a target reads its rows through the indexes by target:
+    /// it scans no table.
+    #[test]
+    fn the_check_of_a_target_scans_no_table() {
+        let conn = store();
+        let plan = |sql: &str| -> Vec<String> {
+            let mut statement = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("plan");
+            let unbound = vec![rusqlite::types::Value::Null; statement.parameter_count()];
+            statement
+                .query_map(rusqlite::params_from_iter(unbound), |row| {
+                    row.get::<_, String>(3)
+                })
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("details")
+        };
+        for sql in [
+            "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
+             FROM publications p WHERE p.id IN (SELECT o.publication \
+             FROM obligations o WHERE o.target=?1) ORDER BY p.id LIMIT ?2",
+            "SELECT EXISTS(SELECT 1 FROM outbound c \
+             LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
+             WHERE c.target=?1 AND (o.publication IS NULL) LIMIT 1)",
+        ] {
+            let details = plan(sql);
+            assert!(
+                details
+                    .iter()
+                    .all(|d| (d == "SCAN CONSTANT ROW" || !d.starts_with("SCAN"))
+                        && !d.contains("TEMP B-TREE")),
+                "{details:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_ceiling_of_the_check_of_a_target_counts_publications() {
         let conn = store();
