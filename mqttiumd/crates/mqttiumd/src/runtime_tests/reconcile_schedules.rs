@@ -1073,15 +1073,26 @@ fn reconcile_open_waiting_in_the_lifecycle_queue_of_a_removed_user() {
             runtime.will_connects.is_empty(),
             "an open waits on a Will read"
         );
-        client
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-        if let Ok((first, body)) = try_read_frame(&mut client) {
-            assert!(
-                first != 0x20 || body.get(1) != Some(&0),
-                "the removed user's Open was accepted"
-            );
-        }
+        // The connection is closed: every frame it was sent, up to its
+        // end, is read, and none accepts the Open. The timeout is a
+        // watchdog only.
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        let end = loop {
+            match try_read_frame(&mut client) {
+                Ok((first, body)) => assert!(
+                    first != 0x20 || body.get(1) != Some(&0),
+                    "the removed user's Open was accepted"
+                ),
+                Err(error) => break error.kind(),
+            }
+        };
+        assert!(
+            matches!(
+                end,
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            "the removed user's connection was not closed: {end:?}"
+        );
         assert!(
             runtime
                 .owner
@@ -1320,13 +1331,18 @@ fn reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_
 /// changing the user's password: each verdict computed against a replaced
 /// table is checked again, as many times as reloads require, and the
 /// CONNECT is decided under the table in force when its last verdict
-/// returns: the old password no longer admits the user.
+/// returns: the old password no longer admits the user. The four checks
+/// run one after the other inside the CONNECT's budget, given an hour: the
+/// case pins which table decides, not how fast a loaded machine hashes
+/// (a budget run out answers busy).
 #[test]
 fn reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table() {
     with_runtime(128, |runtime, directory| {
         let old = passwd_line("alice", "old-pw", 200_000);
         configure(runtime, &write_config_of(directory, &[&old], None));
-        let (connection, mut client) = peer(runtime);
+        let (client, socket) = test_connection();
+        let (connection, mut client) =
+            peer_with_budget(runtime, client, socket, Duration::from_secs(3600));
         let connect = codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("alice".into()),
