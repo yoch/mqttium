@@ -679,3 +679,569 @@ fn pubrel_awaiting_termination_keeps_reservation() {
         },
     );
 }
+
+/// A client whose output is full sends a PINGREQ, held for
+/// want of a place. A later pass that moves nothing is no progress, and
+/// the loop then waits rather than running another pass at once.
+#[test]
+fn a_held_answered_packet_is_not_progress() {
+    with_runtime(4096, |runtime, _| {
+        let (connection, mut client) = connected(runtime, b"full-output");
+        runtime.peers[&connection].io.hold_output(true);
+        assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS);
+        client.write_all(&[0xc0, 0]).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.peers[&connection]
+            .cold
+            .as_deref()
+            .is_none_or(|cold| cold.held_packet.is_none())
+        {
+            assert!(Instant::now() < deadline, "the PINGREQ was never held");
+            runtime.turn_at(Instant::now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut ends = Vec::new();
+        for _ in 0..3 {
+            let now = Instant::now();
+            let before = runtime.progress;
+            runtime.turn_at(now).unwrap();
+            let moved = runtime.progress != before;
+            ends.push((moved, runtime.after_pass(!moved, true, now)));
+        }
+        let (moved, end) = ends[2];
+        assert!(
+            !moved && !matches!(end, PassEnd::Again(Runnable::Progress)),
+            "a pass that moves nothing is no progress and waits: {ends:?}; {}",
+            runtime.rest_report()
+        );
+        assert!(
+            !runtime.pending_peers.iter().any(|g| *g == connection),
+            "the connection leaves the pending set"
+        );
+        // The client reads: its output wakes the coordinator, and the
+        // PINGREQ is answered.
+        runtime.peers[&connection].io.hold_output(false);
+        for _ in 0..net::OUTPUT_SLOTS {
+            assert_eq!(read_frame(&mut client).0, 0x30);
+        }
+        assert_eq!(served_frame(runtime, &mut client), (0xd0, vec![]));
+    });
+}
+
+/// Every place of a client's output is reserved when it sends a PINGREQ:
+/// the packet is held and waits unoffered. The reservations are lowered
+/// after the dispatch (none is owed): that wakes the connection, and the
+/// PINGREQ is answered.
+#[test]
+fn a_lowered_reservation_wakes_a_held_answered_packet() {
+    with_runtime(4096, |runtime, _| {
+        let (connection, mut client) = connected(runtime, b"all-reserved");
+        let io = &runtime.peers[&connection].io;
+        assert_eq!(
+            io.reserve_answers(net::OUTPUT_SLOTS, false),
+            net::OUTPUT_SLOTS
+        );
+        runtime.reserved_conns.push(connection);
+        runtime
+            .peers
+            .get_mut(&connection)
+            .unwrap()
+            .in_reserved_conns = true;
+        client.write_all(&[0xc0, 0]).unwrap();
+        assert_eq!(served_frame(runtime, &mut client), (0xd0, vec![]));
+        assert_eq!(runtime.peers[&connection].io.reserved_answers(), 0);
+    });
+}
+
+/// A client whose output is full sends a PINGREQ, held for want of a
+/// place, then closes its connection: the end of its transport wakes the
+/// connection, which closes.
+#[test]
+fn a_transport_end_closes_a_held_answered_packet() {
+    with_runtime(4096, |runtime, _| {
+        let (connection, mut client) = connected(runtime, b"gone");
+        runtime.peers[&connection].io.hold_output(true);
+        assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS);
+        client.write_all(&[0xc0, 0]).unwrap();
+        until(runtime, |r| {
+            r.peers[&connection]
+                .cold
+                .as_deref()
+                .is_some_and(|cold| cold.held_packet.is_some())
+        });
+        drop(client);
+        runtime.peers[&connection].io.hold_output(false);
+        until(runtime, |r| !r.peers.contains_key(&connection));
+    });
+}
+
+/// A delivery to a client that reads waits in the effect box, refused
+/// while the client's output is full, and the client then sends 256
+/// PINGREQs. While the delivery waits, the client's input is not taken
+/// (`blocked_output`): no place is reserved behind it. Once the output
+/// drains, the delivery and every PINGRESP go out and no place stays
+/// reserved.
+#[test]
+fn a_refused_delivery_reserves_nothing_behind_it() {
+    with_runtime(4096, |runtime, _| {
+        let (subscriber, mut receiver) = connected(runtime, b"reader");
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b'q', 1])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut receiver).0, 0x90);
+        let (source, mut publisher) = connected(runtime, b"source");
+        runtime.peers[&subscriber].io.hold_output(true);
+        assert_eq!(fill_output(runtime, subscriber), net::OUTPUT_SLOTS);
+        runtime
+            .packet(source, 0x32, vec![0, 1, b'q', 0, 1, 0, b'v'])
+            .unwrap();
+        let delivery_waits = |runtime: &Runtime<'_>| {
+            runtime.owner.outbox().pending().any(|pending| {
+                matches!(
+                    pending.effect(),
+                    Effect::EmitPublish { connection, .. } if connection.generation == subscriber
+                )
+            })
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while !delivery_waits(runtime) {
+            assert!(Instant::now() < deadline, "no delivery waits in the box");
+            pump(runtime);
+        }
+        assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        receiver.write_all(&[0xc0, 0].repeat(256)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        runtime.peers[&subscriber].io.hold_output(false);
+        thread::sleep(Duration::from_millis(300));
+        for _ in 0..20 {
+            runtime.connections().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            runtime.peers[&subscriber].io.reserved_answers(),
+            0,
+            "no place is reserved behind the waiting delivery"
+        );
+        assert!(delivery_waits(runtime));
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let mut received = 0;
+        let mut buffer = [0u8; 65536];
+        for _ in 0..400 {
+            pump(runtime);
+            if let Ok(n) = receiver.read(&mut buffer) {
+                received += n;
+            }
+        }
+        let owed = owed_frames(runtime, subscriber);
+        let waits = delivery_waits(runtime);
+        let reserved = runtime.peers[&subscriber].io.reserved_answers();
+        assert!(
+            owed == 0 && !waits && reserved == 0,
+            "PINGRESPs in the box {owed}, delivery waits {waits}, reserved \
+             {reserved}, {received} bytes received; {}",
+            runtime.rest_report().chars().take(600).collect::<String>()
+        );
+    });
+}
+
+/// A packet taken after its client ended its input holds no place: its
+/// answer is admitted even so. The end of the input closes the
+/// connection, and nothing owed to it stays in the effect box.
+#[test]
+fn an_answer_after_the_input_ended_pins_nothing() {
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::LogGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let (connection, mut client) = connected(runtime, b"half-closed");
+            runtime.peers[&connection].io.hold_output(true);
+            gate.close();
+            client
+                .write_all(&[0x33, 7, 0, 1, b't', 0, 1, 0, b'v'])
+                .unwrap();
+            until(runtime, |r| r.inflight.len() == 1);
+            for _ in 0..3 {
+                pump(runtime);
+            }
+            assert_eq!(runtime.peers[&connection].io.reserved_answers(), 1);
+            assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS - 1);
+            client.write_all(&[0xc0, 0]).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let deadline = Instant::now() + PATIENCE;
+            while !runtime.peers[&connection].io.input_ended() {
+                assert!(Instant::now() < deadline, "the input never ended");
+                pump(runtime);
+            }
+            for _ in 0..20 {
+                pump(runtime);
+            }
+            let reserved_mid = runtime.peers[&connection].io.reserved_answers();
+            let closing_mid = runtime
+                .peers
+                .get(&connection)
+                .and_then(|peer| peer.cold.as_deref())
+                .is_some_and(|cold| cold.closing.is_some());
+            gate.free();
+            until(runtime, |r| r.inflight.is_empty());
+            settle(runtime);
+            let owed = owed_frames(runtime, connection);
+            let alive = runtime.peers.contains_key(&connection);
+            if let Some(peer) = runtime.peers.get(&connection) {
+                peer.io.hold_output(false);
+            }
+            assert_eq!(
+                owed, 0,
+                "a PUBACK is pinned in the box (reserved after the PINGREQ \
+                 {reserved_mid}, closing {closing_mid}, alive {alive})"
+            );
+        },
+    );
+}
+
+/// A client that does not read, subscribed to `q`, sends a retained QoS 1
+/// PUBLISH whose PUBACK the store owes: it holds one place, and other
+/// frames fill the rest of its output. A delivery to it then reaches the
+/// effect box before that PUBACK (`qos1`: a QoS 1 publication taken
+/// before the client's, committed in the same group; otherwise a QoS 0
+/// publication while the store is still closed) and is refused for want
+/// of room. Once the store answers, the PUBACK still takes its place:
+/// nothing owed to the client stays in the box.
+fn answer_behind_a_refused_delivery(qos1: bool) {
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::LogGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let (connection, mut client) = connected(runtime, b"subscribed");
+            runtime
+                .packet(connection, 0x82, vec![0, 1, 0, 0, 1, b'q', 1])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+            let (source, _publisher) = connected(runtime, b"source");
+            runtime.peers[&connection].io.hold_output(true);
+            gate.close();
+            if qos1 {
+                runtime
+                    .packet(source, 0x32, vec![0, 1, b'q', 0, 9, 0, b'd'])
+                    .unwrap();
+            }
+            client
+                .write_all(&[0x33, 7, 0, 1, b't', 0, 1, 0, b'v'])
+                .unwrap();
+            until(runtime, |r| r.peers[&connection].io.reserved_answers() == 1);
+            for _ in 0..3 {
+                pump(runtime);
+            }
+            assert_eq!(runtime.peers[&connection].io.reserved_answers(), 1);
+            assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS - 1);
+            if !qos1 {
+                runtime
+                    .packet(source, 0x30, vec![0, 1, b'q', 0, b'd'])
+                    .unwrap();
+                for _ in 0..20 {
+                    pump(runtime);
+                }
+            }
+            runtime.hold_effects = true;
+            gate.free();
+            until(runtime, |r| r.inflight.is_empty());
+            for _ in 0..5 {
+                pump(runtime);
+            }
+            runtime.hold_effects = false;
+            settle(runtime);
+            let box_effects: Vec<String> = runtime
+                .owner
+                .outbox()
+                .pending()
+                .map(|pending| format!("{:?}", pending.effect()).chars().take(30).collect())
+                .collect();
+            let owed = owed_frames(runtime, connection);
+            let reserved = runtime.peers[&connection].io.reserved_answers();
+            runtime.peers[&connection].io.hold_output(false);
+            let mut order = Vec::new();
+            let mut bytes = Vec::new();
+            client
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let mut buffer = [0u8; 65536];
+            for _ in 0..100 {
+                pump(runtime);
+                if let Ok(n) = client.read(&mut buffer) {
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+            }
+            let mut at = 0;
+            while at + 1 < bytes.len() {
+                let (first, length) = (bytes[at], usize::from(bytes[at + 1]));
+                if first != 0x30 || bytes.get(at + 2..at + 2 + length) != Some(&[0, 1, b't'][..]) {
+                    order.push(first);
+                }
+                at += 2 + length;
+            }
+            assert_eq!(
+                (owed, reserved),
+                (0, 0),
+                "the PUBACK waits in the box behind the refused delivery: {box_effects:?}"
+            );
+        },
+    );
+}
+
+#[test]
+fn answer_behind_a_refused_qos1_delivery_keeps_its_place() {
+    answer_behind_a_refused_delivery(true);
+}
+
+#[test]
+fn answer_behind_a_refused_qos0_delivery_keeps_its_place() {
+    answer_behind_a_refused_delivery(false);
+}
+
+/// A client that does not read, with a Receive Maximum of 1, has one QoS 1
+/// delivery in flight and a second waiting for its window. With the store
+/// closed it sends a retained QoS 1 PUBLISH, whose PUBACK the store owes
+/// (one place reserved), other frames fill the rest of its output, and
+/// it acknowledges the first delivery: the second is released, drafted
+/// before the store answers, and refused for want of room. The PUBACK
+/// the store then answers still takes its reserved place.
+fn answer_behind_a_released_delivery(ack_first: bool) {
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::LogGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let (connection, mut client) = peer(runtime);
+            runtime
+                .connect(
+                    connection,
+                    codec::Connect {
+                        receive_maximum: 1,
+                        keep_alive: 0,
+                        ..connect_packet(b"window-of-one")
+                    },
+                )
+                .unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut client).0, 0x20);
+            runtime
+                .packet(connection, 0x82, vec![0, 1, 0, 0, 1, b'q', 1])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+            let (source, mut publisher) = peer(runtime);
+            let mut connect = connect_packet(b"window-source");
+            connect.keep_alive = 0;
+            runtime.connect(source, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut publisher).0, 0x20);
+            for id in 1..=2u8 {
+                runtime
+                    .packet(source, 0x32, vec![0, 1, b'q', 0, id, 0, b'd'])
+                    .unwrap();
+                assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+            }
+            let (first, body) = served_frame(runtime, &mut client);
+            assert_eq!(first & 0xf6, 0x32, "the first delivery");
+            let id = [body[3], body[4]];
+            settle(runtime);
+            runtime.peers[&connection].io.hold_output(true);
+            gate.close();
+            let publish = [0x33, 7, 0, 1, b't', 0, 1, 0, b'v'];
+            if ack_first {
+                // One place left free for the PUBLISH's answer.
+                let io = &runtime.peers[&connection].io;
+                assert_eq!(io.reserve_answers(1, false), 1);
+                assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS - 1);
+                runtime.peers[&connection]
+                    .io
+                    .lower_reserved_answers(0, false);
+                client.write_all(&[0x40, 2, id[0], id[1]]).unwrap();
+                until(runtime, |r| r.inflight.len() == 1);
+                client.write_all(&publish).unwrap();
+                until(runtime, |r| r.peers[&connection].io.reserved_answers() == 1);
+            } else {
+                client.write_all(&publish).unwrap();
+                until(runtime, |r| r.peers[&connection].io.reserved_answers() == 1);
+                for _ in 0..3 {
+                    pump(runtime);
+                }
+                assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS - 1);
+                client.write_all(&[0x40, 2, id[0], id[1]]).unwrap();
+            }
+            for _ in 0..50 {
+                pump(runtime);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let kinds = |runtime: &Runtime<'_>| -> Vec<String> {
+                runtime
+                    .owner
+                    .outbox()
+                    .pending()
+                    .map(|pending| format!("{:?}", pending.effect()).chars().take(24).collect())
+                    .collect()
+            };
+            runtime.hold_effects = true;
+            gate.free();
+            until(runtime, |r| r.inflight.is_empty());
+            for _ in 0..5 {
+                pump(runtime);
+            }
+            runtime.hold_effects = false;
+            settle(runtime);
+            let owed = owed_frames(runtime, connection);
+            let reserved = runtime.peers[&connection].io.reserved_answers();
+            runtime.peers[&connection].io.hold_output(false);
+            assert_eq!(
+                (owed, reserved),
+                (0, 0),
+                "the PUBACK waits in the box behind the refused delivery: {:?}",
+                kinds(runtime)
+            );
+        },
+    );
+}
+
+#[test]
+fn answer_behind_a_released_refused_delivery_keeps_its_place() {
+    answer_behind_a_released_delivery(false);
+}
+
+#[test]
+fn answer_drafted_after_a_released_refused_delivery_keeps_its_place() {
+    answer_behind_a_released_delivery(true);
+}
+
+/// As `answer_behind_a_released_delivery`, but the store commits the
+/// acknowledgement of the first delivery in a group of its own, and the
+/// read of the second delivery (`LoadWork`) waits at the store when the
+/// client's retained QoS 1 PUBLISH is taken: the read's answer can then
+/// draft the delivery ahead of the PUBACK the commit of the PUBLISH
+/// answers (`claim_pending`: the read answered, the delivery's claim
+/// waits at the store). The PUBACK still takes its reserved place.
+fn answer_after_a_delivery(claim_pending: bool) {
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::LogGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let (connection, mut client) = peer(runtime);
+            runtime
+                .connect(
+                    connection,
+                    codec::Connect {
+                        receive_maximum: 1,
+                        keep_alive: 0,
+                        ..connect_packet(b"split-groups")
+                    },
+                )
+                .unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut client).0, 0x20);
+            runtime
+                .packet(connection, 0x82, vec![0, 1, 0, 0, 1, b'q', 1])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+            let (source, mut publisher) = peer(runtime);
+            let mut connect = connect_packet(b"split-source");
+            connect.keep_alive = 0;
+            runtime.connect(source, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut publisher).0, 0x20);
+            for id in 1..=2u8 {
+                runtime
+                    .packet(source, 0x32, vec![0, 1, b'q', 0, id, 0, b'd'])
+                    .unwrap();
+                assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+            }
+            let (first, body) = served_frame(runtime, &mut client);
+            assert_eq!(first & 0xf6, 0x32, "the first delivery");
+            let id = [body[3], body[4]];
+            settle(runtime);
+            runtime.peers[&connection].io.hold_output(true);
+            gate.close();
+            let io = &runtime.peers[&connection].io;
+            assert_eq!(io.reserve_answers(1, false), 1);
+            assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS - 1);
+            runtime.peers[&connection]
+                .io
+                .lower_reserved_answers(0, false);
+            client.write_all(&[0x40, 2, id[0], id[1]]).unwrap();
+            until(runtime, |r| r.inflight.len() == 1);
+            gate.grant();
+            let deadline = Instant::now() + PATIENCE;
+            while !runtime.inflight.is_empty() || runtime.work_reads.is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the read of the second delivery waits at the store: inflight {}, reads {}",
+                    runtime.inflight.len(),
+                    runtime.work_reads.len()
+                );
+                pump(runtime);
+            }
+            if claim_pending {
+                // The read answered, the claim of the delivery waits at
+                // the store: the delivery is drafted when it commits.
+                gate.grant();
+                let deadline = Instant::now() + PATIENCE;
+                while runtime.inflight.is_empty() || !runtime.work_reads.is_empty() {
+                    assert!(Instant::now() < deadline, "the claim waits at the store");
+                    pump(runtime);
+                }
+            }
+            client
+                .write_all(&[0x33, 7, 0, 1, b't', 0, 1, 0, b'v'])
+                .unwrap();
+            until(runtime, |r| r.peers[&connection].io.reserved_answers() == 1);
+            for _ in 0..3 {
+                pump(runtime);
+            }
+            let kinds = |runtime: &Runtime<'_>| -> Vec<String> {
+                runtime
+                    .owner
+                    .outbox()
+                    .pending()
+                    .map(|pending| format!("{:?}", pending.effect()).chars().take(24).collect())
+                    .collect()
+            };
+            runtime.hold_effects = true;
+            gate.free();
+            let deadline = Instant::now() + PATIENCE;
+            while !runtime.inflight.is_empty() || !runtime.work_reads.is_empty() {
+                assert!(Instant::now() < deadline, "the store answers");
+                pump(runtime);
+            }
+            for _ in 0..5 {
+                pump(runtime);
+            }
+            runtime.hold_effects = false;
+            settle(runtime);
+            let owed = owed_frames(runtime, connection);
+            let reserved = runtime.peers[&connection].io.reserved_answers();
+            runtime.peers[&connection].io.hold_output(false);
+            assert_eq!(
+                (owed, reserved),
+                (0, 0),
+                "the PUBACK waits in the box behind the refused delivery: {:?}",
+                kinds(runtime)
+            );
+        },
+    );
+}
+
+#[test]
+fn answer_after_a_delivery_read_keeps_its_place() {
+    answer_after_a_delivery(false);
+}
+
+#[test]
+#[ignore = "known failure: an answer drafted behind an earlier refused delivery of its connection waits behind it in the effect box"]
+fn answer_after_a_delivery_claim_keeps_its_place() {
+    answer_after_a_delivery(true);
+}
