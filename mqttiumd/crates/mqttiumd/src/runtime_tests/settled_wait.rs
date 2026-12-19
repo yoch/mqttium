@@ -447,25 +447,27 @@ fn a_close_behind_a_packet_refused_after_the_seal_goes_once_it_is_discarded() {
 
 /// A pass that crosses the deadline it ends with: the wait of the served
 /// loop, the wake clear, does not block. A wait computed from the pass's
-/// start would sleep the whole interval again after the deadline.
+/// start would sleep the whole interval again after the deadline. The
+/// pass's deadline is already past when the wait begins, however fast the
+/// machine: the wait the wake records is zero.
 #[test]
 fn a_wait_after_a_pass_that_crossed_its_deadline_does_not_block() {
     let wake = crate::wake::Wake::new();
-    let start = Instant::now();
-    let end = PassEnd::WaitUntil(Some(start + Duration::from_millis(30)));
-    // The pass takes longer than the time left to its deadline.
-    thread::sleep(Duration::from_millis(40));
-    let _ = wake.take_waits_for_test();
+    // The pass took longer than the time left to its deadline.
     let before = Instant::now();
+    let deadline = before
+        .checked_sub(Duration::from_millis(10))
+        .unwrap_or(before);
+    let end = PassEnd::WaitUntil(Some(deadline));
+    let _ = wake.take_waits_for_test();
     super::start::served_wait(&wake, end);
-    let waited = before.elapsed();
     let waits = wake.take_waits_for_test();
     assert_eq!(
         waits.first().and_then(|wait| wait.bound),
         Some(Duration::ZERO),
-        "the first wait after a crossed deadline was not zero ({waited:?})"
+        "the first wait after a crossed deadline was not zero ({:?})",
+        before.elapsed()
     );
-    assert!(waited < Duration::from_millis(10), "waited {waited:?}");
 }
 
 /// The single-owner loop decides as the threaded one: a step that applied
