@@ -25,12 +25,17 @@
 (* marks an answer dropped since the last one.                             *)
 (*                                                                         *)
 (* With `Deliveries`, the coordinator also queues deliveries through the  *)
-(* effect box (`CoordDelivery`): the frames of one connection leave the     *)
-(* box in their order (`Outbox::dispatch`), so a delivery refused for want  *)
-(* of room holds every answer drafted behind it, and while it waits the     *)
-(* connection's input is not read (`cold_peer_prelude`, `blocked_output`).  *)
-(* A delivery drafted while answers are owed in the store and before they   *)
-(* are planned is ahead of them (`DeliveryAhead`).                          *)
+(* effect box (`CoordDelivery`). The frames of one connection leave the     *)
+(* box in the order of their two classes (`Effect::blocks_wire_of`): a      *)
+(* waiting answer holds every later frame, a waiting delivery holds the    *)
+(* later deliveries only, so an answer passes a delivery refused for want  *)
+(* of room (`Blocks`). While a refused delivery waits the connection's      *)
+(* input is not read (`cold_peer_prelude`, `blocked_output`). A delivery    *)
+(* drafted while answers are owed in the store and before they are planned *)
+(* is ahead of them. A frame that answers no packet of this connection (a  *)
+(* PUBREL resent after a reconnection, `MaxUnres`) is of the delivery      *)
+(* class: it takes a place beside the reservations and pays none           *)
+(* (`UnreservedEnters`, `SendUnreserved`).                                  *)
 (*                                                                         *)
 (* All of it runs under the `outgoing` lock, or on the coordinator's       *)
 (* thread when the connection has no delivery shard: each action is one   *)
@@ -38,22 +43,35 @@
 (***************************************************************************)
 EXTENDS Naturals
 
-CONSTANTS Slots, MaxPkts, Backlog, Reads, Mutation, Deliveries
+CONSTANTS Slots, MaxPkts, Backlog, Reads, Mutation, Deliveries, MaxUnres
 
 ASSUME Slots \in Nat \ {0} /\ MaxPkts \in Nat /\ Backlog \in Nat
-ASSUME Reads \in BOOLEAN /\ Deliveries \in BOOLEAN
+ASSUME Reads \in BOOLEAN /\ Deliveries \in BOOLEAN /\ MaxUnres \in Nat
 ASSUME Mutation \in {"none", "no_reconcile", "shard_ignores_reservation",
-                     "drop_store_pending_owed", "lost_wake_on_lower"}
+                     "drop_store_pending_owed", "lost_wake_on_lower",
+                     "delivery_blocks_answer", "unreserved_answer_pays"}
 
 VARIABLES out, reserved, inInput, inStore, inOutbox, taken, backlog,
-          waiting, dirty, delivered, delivBlocked
+          waiting, dirty, delivered, delivBlocked, unresOutbox, unresSent
 
 vars == <<out, reserved, inInput, inStore, inOutbox, taken, backlog,
-          waiting, dirty, delivered, delivBlocked>>
+          waiting, dirty, delivered, delivBlocked, unresOutbox, unresSent>>
 
 Min(a, b) == IF a < b THEN a ELSE b
 
-deliv == <<delivered, delivBlocked>>
+deliv == <<delivered, delivBlocked, unresOutbox, unresSent>>
+
+\* `Effect::blocks_wire_of`: a waiting frame of class `older` holds a
+\* later frame of class `newer` of its connection. The released rule held
+\* every later frame (`delivery_blocks_answer`).
+Blocks(older, newer) ==
+    \/ Mutation = "delivery_blocks_answer"
+    \/ older = "answer"
+    \/ newer = "delivery"
+
+\* An answer in the effect box can be queued: a place is free and no
+\* waiting frame of its connection holds it.
+CanSendAnswer == out < Slots /\ ~(delivBlocked /\ Blocks("delivery", "answer"))
 
 Owed == inInput + inStore + inOutbox
 
@@ -69,6 +87,8 @@ TypeOK ==
     /\ dirty \in BOOLEAN
     /\ delivered \in BOOLEAN
     /\ delivBlocked \in BOOLEAN
+    /\ unresOutbox \in 0..MaxUnres
+    /\ unresSent \in 0..MaxUnres
 
 Init ==
     /\ out = 0
@@ -82,6 +102,8 @@ Init ==
     /\ dirty = FALSE
     /\ delivered = FALSE
     /\ delivBlocked = FALSE
+    /\ unresOutbox = 0
+    /\ unresSent = 0
 
 \* A place opened: the producer that waits for one is woken (the take of
 \* `pop_outgoing_batch_locked`, or `lower_reserved_answers`).
@@ -146,8 +168,7 @@ StoreDrops ==
 \* reserved, if one was.
 SendAnswer ==
     /\ inOutbox > 0
-    /\ ~delivBlocked
-    /\ out < Slots
+    /\ CanSendAnswer
     /\ out' = out + 1
     /\ inOutbox' = inOutbox - 1
     /\ reserved' = IF reserved > 0 THEN reserved - 1 ELSE 0
@@ -217,7 +238,7 @@ CoordDelivery ==
        ELSE /\ delivBlocked' = TRUE
             /\ UNCHANGED out
     /\ UNCHANGED <<reserved, inInput, inStore, inOutbox, taken, backlog,
-                   waiting, dirty>>
+                   waiting, dirty, unresOutbox, unresSent>>
 
 \* The refused delivery is tried again once a place is free beside the
 \* reservations.
@@ -227,7 +248,33 @@ RetryDelivery ==
     /\ out' = out + 1
     /\ delivBlocked' = FALSE
     /\ UNCHANGED <<reserved, inInput, inStore, inOutbox, taken, backlog,
-                   waiting, dirty, delivered>>
+                   waiting, dirty, delivered, unresOutbox, unresSent>>
+
+\* A PUBREL resent after a reconnection (`EmitFrame` with `answer` false)
+\* enters the effect box: no packet of this connection asked for it, and
+\* no place was reserved for it.
+UnreservedEnters ==
+    /\ unresOutbox + unresSent < MaxUnres
+    /\ unresOutbox' = unresOutbox + 1
+    /\ UNCHANGED <<out, reserved, inInput, inStore, inOutbox, taken, backlog,
+                   waiting, dirty, delivered, delivBlocked, unresSent>>
+
+\* It is queued as a delivery: behind a waiting delivery, in a place
+\* beside the reservations, and it pays none (`try_send_outgoing`). The
+\* mutation queues it as an answer, in any free place, paying one.
+SendUnreserved ==
+    /\ unresOutbox > 0
+    /\ ~(delivBlocked /\ Blocks("delivery", "delivery"))
+    /\ IF Mutation = "unreserved_answer_pays"
+       THEN /\ out < Slots
+            /\ reserved' = IF reserved > 0 THEN reserved - 1 ELSE 0
+       ELSE /\ out + reserved < Slots
+            /\ UNCHANGED reserved
+    /\ out' = out + 1
+    /\ unresOutbox' = unresOutbox - 1
+    /\ unresSent' = unresSent + 1
+    /\ UNCHANGED <<inInput, inStore, inOutbox, taken, backlog, waiting, dirty,
+                   delivered, delivBlocked>>
 
 Next ==
     \/ TakeAnswer
@@ -242,6 +289,8 @@ Next ==
     \/ Reconcile
     \/ CoordDelivery
     \/ RetryDelivery
+    \/ UnreservedEnters
+    \/ SendUnreserved
 
 Spec == Init /\ [][Next]_vars
 
@@ -261,8 +310,13 @@ AnswersHavePlaces == ~dirty => Owed <= Slots - out
 NoStrandedWaiter == waiting => out + reserved >= Slots
 
 \* An answer owed in the effect box does not wait behind a refused
-\* delivery of its connection (the known limit: violated at head).
-AnswerNotBehindRefusedDelivery == ~(delivBlocked /\ inOutbox > 0)
+\* delivery of its connection (violated by the released rule).
+AnswerNotBehindRefusedDelivery ==
+    ~(inOutbox > 0 /\ delivBlocked /\ Blocks("delivery", "answer"))
+
+\* After a reconciliation an answer in the effect box can be queued at
+\* once, whatever its client reads.
+ReservedAnswerCanSend == (inOutbox > 0 /\ ~dirty) => CanSendAnswer
 
 \* Reach: an answer is planned while the queue holds another frame and
 \* the other producer waits.
