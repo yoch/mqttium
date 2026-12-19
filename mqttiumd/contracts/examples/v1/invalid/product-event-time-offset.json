@@ -1,0 +1,13 @@
+{
+  "format": "mqttiumd.product-event",
+  "schema_version": 1,
+  "seq": "1",
+  "kind": "startup_refused",
+  "pid": 1,
+  "cause": "InvalidData",
+  "phase": "Snapshot",
+  "details": {
+    "code": "durable_read"
+  },
+  "time": "2026-12-19T22:57:45.161840+01:00"
+}

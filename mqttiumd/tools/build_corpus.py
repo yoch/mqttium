@@ -3520,6 +3520,15 @@ ok("product-delivery-discarded-event.json",
 bad("product-event-leading-digit.json", "schema-violation", "/kind",
     "An event name starts with a letter; QoS digits are allowed only after it.",
     {**qos0_drop_event, "kind": "0qos_dropped"})
+# The wall clock of a record (log_timestamp, on by default): RFC 3339 UTC
+# with microseconds, at a fixed width.
+ok("product-event-time.json", {**product_event, "time": "2026-12-19T21:57:45.161840Z"})
+bad("product-event-time-offset.json", "schema-violation", "/time",
+    "The time of a record is written in UTC, never with a local offset.",
+    {**product_event, "time": "2026-12-19T22:57:45.161840+01:00"})
+bad("product-event-time-seconds.json", "schema-violation", "/time",
+    "The time of a record has six digits of fraction: one width for every record.",
+    {**product_event, "time": "2026-12-19T21:57:45Z"})
 puback_target = {
     "delivery_id": {"publication_id": PUBLICATION, "index": 0},
     "claim_operation_id": {"incarnation": "1", "epoch": "2", "owner": "0", "sequence": "3"},

@@ -113,6 +113,7 @@
     "contracts/examples/v1/valid/product-event.json",
     "contracts/examples/v1/valid/product-qos0-drop-event.json",
     "contracts/examples/v1/valid/product-delivery-discarded-event.json",
+    "contracts/examples/v1/valid/product-event-time.json",
     "contracts/examples/v1/valid/product-puback-observed.json",
     "contracts/examples/v1/valid/product-puback-no-target.json",
     "contracts/examples/v1/valid/product-puback-ignored-historical-target.json",
@@ -2105,6 +2106,18 @@
       "code": "schema-violation",
       "pointer": "/kind",
       "why": "An event name starts with a letter; QoS digits are allowed only after it."
+    },
+    {
+      "file": "contracts/examples/v1/invalid/product-event-time-offset.json",
+      "code": "schema-violation",
+      "pointer": "/time",
+      "why": "The time of a record is written in UTC, never with a local offset."
+    },
+    {
+      "file": "contracts/examples/v1/invalid/product-event-time-seconds.json",
+      "code": "schema-violation",
+      "pointer": "/time",
+      "why": "The time of a record has six digits of fraction: one width for every record."
     },
     {
       "file": "contracts/examples/v1/invalid/product-puback-missing-observation.json",

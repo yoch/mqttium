@@ -29,6 +29,13 @@
       "minimum": 1,
       "maximum": 4294967295
     },
+    "time": {
+      "description": "The wall clock when the record took its sequence number (log_timestamp, on by default): RFC 3339, UTC, microseconds, at a fixed width. seq is the order of the records; time is what the wall clock read and can step.",
+      "type": "string",
+      "minLength": 27,
+      "maxLength": 27,
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{6}Z$"
+    },
     "connection": {
       "type": "string",
       "pattern": "^(0|[1-9][0-9]{0,19})$"
