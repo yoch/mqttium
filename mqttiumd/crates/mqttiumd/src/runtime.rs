@@ -2594,6 +2594,10 @@ impl Runtime<'_> {
         if !self.owner.outbox_is_empty() {
             self.dispatch()?;
         }
+        #[cfg(test)]
+        if let Some(hook) = self.reload.test_mid_pass {
+            hook(self);
+        }
         if self.reload.event.is_some() {
             self.reload_progress(now)?;
         }
