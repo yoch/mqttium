@@ -129,7 +129,12 @@ Abstractions, each stated where the code is richer:
   revocation, and to other expiries, is read by `writer_results`
   (`CoordHead`) and applied by the drain; one that comes after the
   pass's `writer_results` waits for the next pass, which its signal
-  starts (`reach-late-room-answer`);
+  starts (`reach-late-room-answer`). The code frees the lifecycle's room
+  earlier than `LcFrees`: an expiry leaves it when the core accepts it,
+  before the store's answer, and since 662a7b017 a revocation is queued
+  only once nothing of its session's lifecycle is owed, so the room is
+  never held by the removed principal's own revocation either; the
+  configuration is not replayed;
 - an open of the removed principal answered during the event gives an
   unbound session (its connection was closed by `reload_begin`); answered
   before it, a bound one. A refused open (no session) is the easier case;
@@ -547,18 +552,18 @@ malformed.
 | `CoordDrain` | `Runtime::drain_inputs` (`Runtime::reload_expired_take`, `Runtime::reload_expired_refused`), `Runtime::reload_hold`, `Runtime::reload_rehold`; `Runtime::served_end`, `Runtime::end_pass`, `Runtime::pass_runnable` with `Runtime::reload_immediate_work`, `Runtime::wait_bound` with `Runtime::reload_due` | `a_reload_ends_after_revoking_the_session_of_a_removed_user`, `reconcile_a_user_connecting_between_swap_and_purge_is_held`, `reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge`, `reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge` |
 | `WriterExec` | the writer's `Request::PolicyReconcile` arm (`writer.rs`: the policy installed, `SqliteStore::begin_policy_purge`, `VolatileStore::begin_policy_purge`, `LogStore::begin_policy_purge`, then `SqliteStore::purge_unreadable`, `VolatileStore::purge_unreadable` or the log store's `LogStore::fenced_until_last`, or the test seam's deferral); a business `Persist` committed and answered | `purge_claims_nothing_new_while_its_first_page_is_deferred`, `reconcile_selection_before_swap_commits_before_purge`, `ownership_conformance_on_sqlite` |
 | `WriterDeliverResp` | the writer sending `Response::PolicyReconcileDone` on its response channel and signalling the coordinator | `purge_claims_nothing_new_while_its_first_page_is_deferred`, `reconcile_selection_before_swap_commits_before_purge`, `ownership_conformance_on_sqlite` |
-| `LaneFills` | the writer's ordinary lane refusing `try_send` as full (`page_blocked`) | none deterministic for a page refused by a full lane |
-| `WriterFrees` | the writer's answer to other traffic, which signals the coordinator | none deterministic for a page refused by a full lane |
+| `LaneFills` | the writer's ordinary lane refusing `try_send` as full (`page_blocked`) | `a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room` |
+| `WriterFrees` | the writer's answer to other traffic, which signals the coordinator | `a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room` |
 | `FrameFlushed` | a client that did not read its frame reads it at last (it may never) | `reconcile_completes_while_a_client_does_not_read` |
 | `StoreAnswers` | the store's answer to the removed principal's open, to its connection's detach, or to `Input::RevokeSession` | `reconcile_waits_for_an_open_in_flight_of_a_removed_user`, `a_reload_ends_after_revoking_the_session_of_a_removed_user` |
-| `LcFills` | other session expiries taking the lifecycle's room (`LifecycleQueue::expiries_waiting` at `SESSIONS`) | none deterministic for a revocation waiting for room |
-| `LcFrees` | the store's answer to those expiries, which signals the coordinator | none deterministic for a revocation waiting for room |
+| `LcFills` | other session expiries taking the lifecycle's room (`LifecycleQueue::expiries_waiting` at `SESSIONS`) | `a_revocation_waits_for_room_in_the_lifecycle_and_is_queued_once` |
+| `LcFrees` | the store's answer to those expiries, which signals the coordinator | not replayed: an expiry leaves the room when the core accepts it, before the store's answer (`reach-late-room-answer`) |
 | `Claim` | a delivery shard's claim, refused as fenced (`RejectReason::Fenced`) by the SQLite store (`pubsub.rs`) and the volatile store while `purging` and the copy is unreadable | `reconcile_claims_nothing_new_for_a_narrowed_subscriber_during_the_purge`, `purge_claims_nothing_new_between_pages_in_log_storage` |
 | `ConnectArrives` | a CONNECT of a touched principal read by the coordinator (`Event::touches`) | `reconcile_a_user_connecting_between_swap_and_purge_is_held` |
 | `BarrierAnswered` | an admitted open's Will barrier answered (the open taken from the lifecycle queue is the drain's) | `reconcile_open_awaiting_its_will_barrier_at_sighup_waits_for_the_purge`, `reconcile_open_in_the_lifecycle_queue_at_sighup_waits_for_the_purge` |
-| `WillDue` | a Will becoming due (its delay elapsed, or its client lost), planned by the owner only while not gated (`Owner::set_will_gated`, `Runtime::continue_will_discovery`) | none deterministic for a Will due during an event |
+| `WillDue` | a Will becoming due (its delay elapsed, or its client lost), planned by the owner only while not gated (`Owner::set_will_gated`, `Runtime::continue_will_discovery`) | `a_will_due_during_an_event_is_published_once_the_event_ends` |
 | `SweepAnswers` | the store's answer to the message-expiry sweep (`ControlResponse::MessageExpiry`) | `a_purge_page_read_before_a_sweeps_answer_loses_neither` |
-| `CoreFills` | other work taking the core's room: the core hands a batch of purged deliveries back for want of capacity (`Runtime::requeue_needing_capacity`) | none deterministic for a refused batch of purged deliveries |
-| `CoreFrees` | the answer that frees the core's room coming back to the coordinator with its signal; read by `Runtime::writer_results`, a pass that made progress, whose end calls `Runtime::forget_refusals` (`Runtime::reload_forget_refusal`) | none deterministic for a refused batch of purged deliveries |
+| `CoreFills` | other work taking the core's room: the core hands a batch of purged deliveries back for want of capacity (`Runtime::requeue_needing_capacity`) | `a_refused_batch_of_purged_deliveries_is_applied_once_after_a_release`, `a_refused_batch_of_purged_deliveries_goes_on_at_the_signal_of_a_writer_answer`, `a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it` |
+| `CoreFrees` | the answer that frees the core's room coming back to the coordinator with its signal; read by `Runtime::writer_results`, a pass that made progress, whose end calls `Runtime::forget_refusals` (`Runtime::reload_forget_refusal`) | `a_refused_batch_of_purged_deliveries_goes_on_at_the_signal_of_a_writer_answer`, `a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it` |
 | `Tick` | the monotonic clock reaching a deferred page's instant | `a_deferred_page_is_sent_again_in_a_quiet_run` |
 | `Quiescent` | an idle broker (a stutter that keeps deadlock checking meaningful) | `a_deferred_page_is_sent_again_in_a_quiet_run` |
