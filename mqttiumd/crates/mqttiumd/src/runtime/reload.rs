@@ -80,6 +80,10 @@ pub(super) struct Reload {
     /// Tests: the size of a page of the purge.
     #[cfg(test)]
     pub(super) test_page_rows: Option<usize>,
+    /// Tests: the lifecycle's room for revocations, in place of
+    /// `crate::writer::SESSIONS` (`Runtime::revocation_queueable`).
+    #[cfg(test)]
+    pub(super) test_lifecycle_room: Option<usize>,
 }
 
 /// A reload under way, from its parse to the end of its work; or the
@@ -540,7 +544,7 @@ impl Runtime<'_> {
     /// Whether the revocation of the session `guard` may be queued now.
     fn revocation_queueable(&self, guard: SessionGuard) -> bool {
         !self.lifecycle.holds(&Input::RevokeSession { guard })
-            && self.lifecycle.expiries_waiting() < crate::writer::SESSIONS
+            && self.lifecycle.expiries_waiting() < self.reload_lifecycle_room()
     }
 
     /// Whether `event` is done: its request answered to its last page,
@@ -1197,6 +1201,25 @@ impl Runtime<'_> {
             .event
             .as_deref()
             .map(|event| (event.expired.len(), event.expired_refused))
+    }
+}
+
+/// The lifecycle's room for revocations.
+#[cfg(not(test))]
+impl Runtime<'_> {
+    #[inline(always)]
+    const fn reload_lifecycle_room(&self) -> usize {
+        crate::writer::SESSIONS
+    }
+}
+
+/// Tests: the lifecycle's room for revocations, which a test may narrow.
+#[cfg(test)]
+impl Runtime<'_> {
+    fn reload_lifecycle_room(&self) -> usize {
+        self.reload
+            .test_lifecycle_room
+            .unwrap_or(crate::writer::SESSIONS)
     }
 }
 

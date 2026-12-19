@@ -1219,3 +1219,170 @@ fn a_purge_batch_refused_while_a_sweeps_answer_is_outstanding_is_taken_before_it
         assert_eq!(obligations(directory), 0);
     });
 }
+
+/// The model's `reach-late-room-answer`: `alice`, removed by a reload,
+/// holds three offline sessions and the lifecycle's room for revocations
+/// is one. The writer's control lane is served by the test, which lets
+/// its requests on only once a pass has read the writer's results and
+/// ended in a wait with the room taken: the answer that frees the room
+/// comes after that reading. The answer's signal ends the wait; the pass
+/// it starts reads the answer, which the drain applies after the event's
+/// step, so that pass queues no revocation; a later pass, the room free,
+/// queues the next one. The event ends with her sessions revoked, each
+/// queued once.
+#[test]
+fn a_revocation_waiting_for_room_freed_by_a_late_lifecycle_answer_is_queued_by_the_next_pass() {
+    with_runtime(128, |runtime, directory| {
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        for index in 0..3 {
+            let client = format!("alice-{index}");
+            let (generation, _client) =
+                verified(runtime, alice(client.as_bytes(), codec::Version::V5));
+            runtime.close(generation, "test_offline").unwrap();
+            turns_until(runtime, Instant::now, |r| {
+                r.owner.session_owners().all(|(_, _, bound)| !bound)
+                    && r.lifecycle.is_empty()
+                    && r.session_requests.is_empty()
+            });
+        }
+        assert_eq!(sessions_of_alice(runtime), 3);
+        let clock = Frozen::at(Instant::now());
+        let (sender, control) = crate::wake::signalled_with_space(
+            64,
+            &crate::wake::Wake::new(),
+            // The test's reading of the lane does not wake the coordinator.
+            &crate::wake::Wake::new(),
+        );
+        let writer = std::mem::replace(&mut runtime.writer.threaded_mut().control_sender, sender);
+        runtime.reload.test_lifecycle_room = Some(1);
+        write_config_of(directory, &[BOB], None);
+        runtime.reload.request.raise();
+        let revocations = |r: &Runtime<'_>| -> Vec<u64> {
+            r.lifecycle
+                .all()
+                .filter_map(|waiting| match &waiting.input {
+                    Input::RevokeSession { guard } => Some(guard.session.get()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Each session's revocation as queued: the number of passes after
+        // which it appeared in the lifecycle having been absent before.
+        let mut appearances = std::collections::BTreeMap::<u64, u32>::new();
+        let mut present = Vec::new();
+        // The pass after which the held answers were let on, the revocations
+        // then queued, and the passes since.
+        let mut late: Option<(usize, usize)> = None;
+        let mut queued_after_late = Vec::new();
+        let mut trace = Vec::new();
+        let mut held = std::collections::VecDeque::new();
+        let mut pass = 0;
+        let served = served_frozen(
+            runtime,
+            &clock,
+            false,
+            |r| {
+                r.reload.event.is_none()
+                    && !records(directory, "policy_reload_completed").is_empty()
+            },
+            |r, until| {
+                pass += 1;
+                let mut sent = Vec::new();
+                while let Ok(request) = control.try_recv() {
+                    sent.push(match &request {
+                        crate::writer::ControlRequest::Lifecycle(effect, _) => {
+                            let effect = format!("{:?}", effect.effect());
+                            effect[..effect.find([' ', '{', '(']).unwrap_or(effect.len())]
+                                .to_owned()
+                        }
+                        _ => "other".to_owned(),
+                    });
+                    held.push_back(request);
+                }
+                let now = revocations(r);
+                for session in &now {
+                    if !present.contains(session) {
+                        *appearances.entry(*session).or_default() += 1;
+                    }
+                }
+                let queued: usize = appearances.values().map(|n| *n as usize).sum();
+                trace.push((
+                    pass,
+                    now.len(),
+                    r.lifecycle.expiries_waiting(),
+                    queued,
+                    until.is_some(),
+                    held.len(),
+                    sent,
+                ));
+                // After a late answer: the pass that reads it queues
+                // nothing (the drain applies it after the step); a later
+                // pass queues the next revocation.
+                if let Some((at, before)) = late
+                    && queued > before
+                {
+                    queued_after_late.push((pass - at, queued - before));
+                    late = None;
+                }
+                present = now;
+                // The pass waits with the room taken and a revoking
+                // session not yet queued: the held answers go on now.
+                if until.is_some()
+                    && r.lifecycle.expiries_waiting() == 1
+                    && sessions_of_alice(r) > present.len()
+                    && !held.is_empty()
+                {
+                    for request in held.drain(..) {
+                        assert!(
+                            writer.try_send(request).is_ok(),
+                            "the writer's control lane"
+                        );
+                    }
+                    late = Some((pass, queued));
+                } else if until.is_some() {
+                    for request in held.drain(..) {
+                        assert!(
+                            writer.try_send(request).is_ok(),
+                            "the writer's control lane"
+                        );
+                    }
+                }
+            },
+        );
+        while let Ok(request) = control.try_recv() {
+            held.push_back(request);
+        }
+        for request in held.drain(..) {
+            assert!(writer.try_send(request).is_ok());
+        }
+        runtime.writer.threaded_mut().control_sender = writer;
+        runtime.reload.test_lifecycle_room = None;
+        assert!(
+            served.is_ok(),
+            "the event did not end: {served:?}; {trace:?}"
+        );
+        assert!(
+            queued_after_late.len() >= 2
+                && queued_after_late
+                    .iter()
+                    .all(|(passes, queued)| *passes >= 2 && *queued == 1),
+            "the pass after a late answer did not queue one revocation: {queued_after_late:?}; \
+             (pass, revoking, expiries, queued, waits, held, sent) {trace:?}"
+        );
+        assert_eq!(appearances.len(), 3, "{appearances:?}");
+        assert!(
+            appearances.values().all(|n| *n == 1),
+            "queued twice: {appearances:?}"
+        );
+        assert_eq!(
+            sessions_of_alice(runtime),
+            0,
+            "a session of the removed user remains"
+        );
+        let completed = records(directory, "policy_reload_completed");
+        assert!(
+            completed[0].contains("\"closed_sessions\":3"),
+            "{completed:?}"
+        );
+    });
+}
