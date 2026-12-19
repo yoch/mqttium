@@ -5030,9 +5030,6 @@ impl Connection {
         self.core.mark_closing();
     }
 
-    /// Installs the direct I/O route for this connection once `CONNACK` has
-    /// been queued so subscriber ACKs and shard-owned `Written` receipts bypass
-    /// the Coordinator thread.
     /// Installs the route of this connection to its shard. A connection
     /// has one route: false when one was installed already, which is kept.
     #[must_use]
