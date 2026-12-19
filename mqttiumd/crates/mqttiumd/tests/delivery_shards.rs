@@ -92,6 +92,55 @@ impl Broker {
         }
     }
 
+    /// `start` with `extra_args` on the command line.
+    fn start_with_args(name: &str, mode: &str, shards: usize, extra_args: &[&str]) -> Self {
+        static SERIAL: AtomicU32 = AtomicU32::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "mqttiumd-shards-{name}-{}-a{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        Self::spawn_with_args(directory, mode, shards, false, false, 0, extra_args)
+    }
+
+    /// The committed store results of `command_kind` the journal of
+    /// `generation` holds (an audit journal).
+    fn committed(&self, generation: usize, command_kind: &str) -> usize {
+        let path = self.directory.join(format!("events-{generation}.jsonl"));
+        std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| {
+                event["kind"] == "store_result"
+                    && event["command_kind"] == command_kind
+                    && event["details"]["outcome"] == "Committed"
+            })
+            .count()
+    }
+
+    /// Waits until the journal of `generation` holds `count` committed
+    /// store results of `command_kind`: the commits a following step must
+    /// not precede. 30 s is a watchdog only.
+    fn await_committed(&self, generation: usize, command_kind: &str, count: usize) {
+        let path = self.directory.join(format!("events-{generation}.jsonl"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let committed = self.committed(generation, command_kind);
+            if committed >= count {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{committed} of {count} {command_kind} commits in {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn kill_hard(mut self) -> PathBuf {
         self.keep_dir = true;
         let _ = self.child.kill();
@@ -1059,15 +1108,23 @@ fn sharded_malformed_puback_closes_only_offending_connection() {
     send_ack(&mut good, 0x40, pid.unwrap());
 }
 
+/// The journal level whose store results name each commit.
+const AUDIT: &[&str] = &["--event-level", "audit"];
+
+/// The finishes of the deliveries acknowledged before each kill, and the
+/// subscriber's detach before the publications it receives offline, are
+/// awaited in the journal: the kill follows them, and the publications
+/// meet a detached session.
 fn run_sigkill_crash_recovery(mode: &str) {
     let dir = {
-        let broker = Broker::start(&format!("kill-{mode}"), mode, 2);
+        let broker = Broker::start_with_args(&format!("kill-{mode}"), mode, 2, AUDIT);
         let addr = broker.address;
 
         let (mut sub, _) = connect_v5_opts(addr, "crash-sub", true, 300, None, None);
         subscribe_v5(&mut sub, 1, "crash/topic", 1);
 
         let mut pub_stream = connect_v5(addr, "crash-pub");
+        let finished = broker.committed(0, "Finish");
         // Phase 1: Deliver and ACK 0..10 (finished by shard owner 1..=2)
         for seq in 0..10usize {
             pub_stream
@@ -1086,11 +1143,13 @@ fn run_sigkill_crash_recovery(mode: &str) {
             assert_eq!(usize::from_be_bytes(payload[..8].try_into().unwrap()), seq);
             send_ack(&mut sub, 0x40, pid.unwrap());
         }
-        // Let shard finish-delivery commits settle on disk before disconnecting sub.
-        thread::sleep(Duration::from_millis(80));
+        // The ten finishes are committed before the subscriber leaves, and
+        // its detach before the publications it must receive offline.
+        broker.await_committed(0, "Finish", finished + 10);
+        let detached = broker.committed(0, "SessionDetach");
         sub.write_all(&[0xe0, 0x00]).unwrap();
         drop(sub);
-        thread::sleep(Duration::from_millis(50));
+        broker.await_committed(0, "SessionDetach", detached + 1);
 
         // Phase 2: Publish 10..25 while subscriber is detached (committed by Coordinator owner 0)
         for seq in 10..25usize {
@@ -1113,10 +1172,11 @@ fn run_sigkill_crash_recovery(mode: &str) {
 
     // Restart #1: --delivery-shards 2 -> verify 10..25 delivered, none of 0..10 redelivered!
     let dir2 = {
-        let broker = Broker::spawn_in(dir.clone(), mode, 2, true, true, 1);
+        let broker = Broker::spawn_with_args(dir.clone(), mode, 2, true, true, 1, AUDIT);
         let addr = broker.address;
         let (mut sub, present) = connect_v5_opts(addr, "crash-sub", false, 300, None, None);
         assert!(present, "session lost across SIGKILL in {mode}");
+        let finished = broker.committed(1, "Finish");
 
         for expected in 10..25usize {
             let (hdr, body) = read_packet(&mut sub).unwrap();
@@ -1126,10 +1186,11 @@ fn run_sigkill_crash_recovery(mode: &str) {
             assert_eq!(got, expected, "post-SIGKILL replay mismatch in {mode}");
             send_ack(&mut sub, 0x40, pid.unwrap());
         }
-        thread::sleep(Duration::from_millis(80));
+        broker.await_committed(1, "Finish", finished + 15);
+        let detached = broker.committed(1, "SessionDetach");
         sub.write_all(&[0xe0, 0x00]).unwrap();
         drop(sub);
-        thread::sleep(Duration::from_millis(50));
+        broker.await_committed(1, "SessionDetach", detached + 1);
 
         // Publish 25..35, then SIGKILL again to test cross-mode recovery (--delivery-shards 0)!
         let mut pub_stream = connect_v5(addr, "crash-pub-2");
