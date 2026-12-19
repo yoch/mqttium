@@ -268,6 +268,28 @@ fn dropped_records(dir: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The connections the journal records closed.
+fn closed_count(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("\"kind\":\"connection_closed\""))
+        .count()
+}
+
+/// Ends `client` with DISCONNECT and waits until the journal records its
+/// connection closed: what follows meets its session offline. 30 s is a
+/// watchdog only.
+fn disconnect_and_await(client: Client, dir: &Path) {
+    let before = closed_count(dir);
+    client.disconnect();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while closed_count(dir) <= before {
+        assert!(Instant::now() < deadline, "the connection was never closed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// An offline session keeps the three oldest of five QoS 1 messages with
 /// `max_queued_messages 3`, though the client will come back with Receive
 /// Maximum 20; every publisher is answered Success; one journal record.
@@ -278,8 +300,7 @@ fn an_offline_session_keeps_the_three_oldest_of_five() {
     let (sub, _) = Client::connect(broker.addr, b"slow", true, 20);
     let mut sub = sub;
     sub.subscribe(b"q/#");
-    sub.disconnect();
-    std::thread::sleep(Duration::from_millis(200));
+    disconnect_and_await(sub, &dir);
     let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
     for (n, payload) in payloads(1..=5).iter().enumerate() {
         assert_eq!(
@@ -290,16 +311,11 @@ fn an_offline_session_keeps_the_three_oldest_of_five() {
     }
     let (mut sub, present) = Client::connect(broker.addr, b"slow", false, 20);
     assert!(present);
-    assert_eq!(
-        sub.receive(Duration::from_millis(800), true),
-        payloads(1..=3)
-    );
+    let (bound, quiet) = (Duration::from_secs(20), Duration::from_millis(800));
+    assert_eq!(sub.receive_at_least(3, bound, quiet, true), payloads(1..=3));
     // With room again, the next one arrives: what was read was the queue.
     assert_eq!(publisher.publish(6, b"q/x", b"m6"), 0);
-    assert_eq!(
-        sub.receive(Duration::from_millis(800), true),
-        payloads(6..=6)
-    );
+    assert_eq!(sub.receive_at_least(1, bound, quiet, true), payloads(6..=6));
     broker.stop();
     // The first skip is written at once; the second, inside its interval,
     // at the stop.
@@ -363,8 +379,7 @@ fn a_restart_rebuilds_the_counts() {
     let broker = Broker::start(&dir, 3);
     let (mut sub, _) = Client::connect(broker.addr, b"slow", true, 20);
     sub.subscribe(b"q/#");
-    sub.disconnect();
-    std::thread::sleep(Duration::from_millis(200));
+    disconnect_and_await(sub, &dir);
     let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
     for (n, payload) in payloads(1..=3).iter().enumerate() {
         assert_eq!(publisher.publish(n as u16 + 1, b"q/x", payload), 0);
@@ -376,10 +391,8 @@ fn a_restart_rebuilds_the_counts() {
     assert_eq!(publisher.publish(4, b"q/x", b"m4"), 0, "Success");
     let (mut sub, present) = Client::connect(broker.addr, b"slow", false, 20);
     assert!(present);
-    assert_eq!(
-        sub.receive(Duration::from_millis(800), true),
-        payloads(1..=3)
-    );
+    let (bound, quiet) = (Duration::from_secs(20), Duration::from_millis(800));
+    assert_eq!(sub.receive_at_least(3, bound, quiet, true), payloads(1..=3));
     broker.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -462,8 +475,7 @@ fn two_drops_within_the_interval(name: &str) -> (Broker, PathBuf, Client) {
     let broker = Broker::start(&dir, 1);
     let (mut sub, _) = Client::connect(broker.addr, b"full", true, 20);
     sub.subscribe(b"q/#");
-    sub.disconnect();
-    std::thread::sleep(Duration::from_millis(200));
+    disconnect_and_await(sub, &dir);
     let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
     assert_eq!(publisher.publish(1, b"q/x", b"m1"), 0);
     assert_eq!(publisher.publish(2, b"q/x", b"m2"), 0);
