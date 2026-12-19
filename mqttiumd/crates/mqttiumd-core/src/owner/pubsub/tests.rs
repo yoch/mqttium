@@ -3278,7 +3278,14 @@ fn message_expiry_queued_and_unknown_domain_work_never_claims_consumes_or_emits(
                 usize::from(unknown),
                 "uncertain_cache_was_freed_or_expired_cache_pinned"
             );
-            assert!(owner.pubsub.deliveries.values().all(|d| d.claim.is_none()));
+            assert!(
+                owner
+                    .pubsub
+                    .deliveries
+                    .iter()
+                    .map(|(_, d)| d)
+                    .all(|d| d.claim.is_none())
+            );
         }
     }
 }
@@ -5095,7 +5102,8 @@ fn discard_next(
     let held = owner
         .pubsub
         .deliveries
-        .values()
+        .iter()
+        .map(|(_, d)| d)
         .find(|d| d.id == claimed.delivery)
         .expect("the delivery is kept until its finish is known");
     assert!(

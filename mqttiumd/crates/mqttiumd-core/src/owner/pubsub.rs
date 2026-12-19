@@ -3851,14 +3851,16 @@ impl Owner {
         Ok(changed(Change::MessagesExpired))
     }
 
+    /// Checks a recovered delivery against the deliveries held and the
+    /// earlier ones of its page (`page`), and its target against the
+    /// sessions held and read: each is a lookup in an index.
     pub(super) fn valid_outbound_fact(
         &self,
         delivery: DeliveryId,
         target: SessionId,
         revision: Revision,
         kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
-        same: &[RecoveredFact],
-        sessions: &[RecoveredFact],
+        page: &super::recovery_index::PageIndex<'_>,
     ) -> bool {
         let (qos, claim, expiry, started) = kind;
         if self.check_message_expiry(expiry).is_err()
@@ -3867,22 +3869,37 @@ impl Owner {
         {
             return false;
         }
-        let session_ok=self.sessions.as_slice().iter().any(|s|s.id==target&&s.revision==revision)||sessions.iter().any(|f|matches!(f,RecoveredFact::Session{session,revision:rev,..}if *session==target&&*rev==revision));
-        let conflict = |id: DeliveryId, to: SessionId, other: Option<DeliveryClaim>| {
-            id == delivery
-                || (to == target
-                    && claim.is_some()
-                    && other.is_some_and(|c| Some(c.packet_id) == claim.map(|c| c.packet_id)))
-                || (claim.is_some()
-                    && other.is_some_and(|c| {
-                        Some(c.operation) == claim.map(|c| c.operation)
-                            && (to == target || id.publication != delivery.publication)
-                    }))
-        };
-        claim.is_none_or(|claim| claim.valid_for(qos, expiry.is_some()))&&session_ok&&self.pubsub.deliveries.len()+same.len()<self.pubsub.deliveries.capacity()
-            &&claim.is_none_or(|c|c.operation.incarnation()==self.incarnation&&c.operation.epoch()<self.epoch)
-            &&!self.pubsub.deliveries.values().any(|d|conflict(d.id,d.target,d.claim))
-            &&!same.iter().any(|f|matches!(f,RecoveredFact::OutboundDelivery{delivery:id,target:to,claim:other,..}if conflict(*id,*to,*other)))
+        let session_ok = self
+            .session_by_id
+            .get(&target)
+            .is_some_and(|&index| self.sessions.as_slice()[index].revision == revision)
+            || page.session_revisions.contains(&(target, revision));
+        let deliveries = &self.pubsub.deliveries;
+        // The same delivery; a claim of the target under the same Packet
+        // Identifier; or a claim of the same operation for the same target
+        // or for another publication.
+        let conflict = deliveries.slot_of(delivery).is_some()
+            || page.delivery_ids.contains(&delivery)
+            || claim.is_some_and(|claim| {
+                deliveries
+                    .slot_by_target_pi(target, claim.packet_id)
+                    .is_some()
+                    || page.claimed_packets.contains(&(target, claim.packet_id))
+                    || self
+                        .recovered
+                        .claims
+                        .meets(claim.operation, delivery.publication, target)
+                    || page
+                        .claims
+                        .meets(claim.operation, delivery.publication, target)
+            });
+        claim.is_none_or(|claim| claim.valid_for(qos, expiry.is_some()))
+            && session_ok
+            && deliveries.len() + page.deliveries < deliveries.capacity()
+            && claim.is_none_or(|c| {
+                c.operation.incarnation() == self.incarnation && c.operation.epoch() < self.epoch
+            })
+            && !conflict
     }
 
     pub(super) fn add_outbound_fact(

@@ -66,6 +66,7 @@ mod deliveries;
 mod pubsub;
 mod queue_bound;
 mod receipts;
+mod recovery_index;
 mod routing;
 mod sessions;
 mod shard;
@@ -1390,6 +1391,9 @@ pub struct Owner {
     counters: Counters,
     /// The order of the inventory read so far, while the owner recovers.
     recovery: Option<RecoveryOrder>,
+    /// What the recovery applied that no other table indexes; empty once
+    /// the inventory is closed.
+    recovered: recovery_index::RecoveryIndex,
     epoch_recovered: bool,
     limits: Option<ShardLimits>,
     route_revision: Option<Revision>,
@@ -1550,28 +1554,6 @@ fn capacity_of(bound: usize) -> u64 {
     u64::try_from(bound).unwrap_or(u64::MAX)
 }
 
-/// The facts of one kind read so far on a page, before `upto`. The order
-/// of an inventory puts the facts of one kind together: they start where
-/// the first of them was seen and end where a later kind starts.
-fn run<'a>(
-    facts: &'a [RecoveredFact],
-    starts: &[Option<usize>; 9],
-    rank: FactRank,
-    upto: usize,
-) -> &'a [RecoveredFact] {
-    let index = rank as usize;
-    let Some(start) = starts.get(index).copied().flatten() else {
-        return &[];
-    };
-    let end = starts
-        .iter()
-        .skip(index + 1)
-        .find_map(|later| *later)
-        .unwrap_or(upto)
-        .min(upto);
-    facts.get(start..end).unwrap_or(&[])
-}
-
 /// Compact, `Copy` step result returned by the in-place step entry points
 /// (`Owner::step_in_place`, `Owner::step_and_dispatch_in_place`).
 ///
@@ -1697,6 +1679,7 @@ impl Owner {
             revision: Revision::new(0),
             counters: Counters::new(id.epoch()),
             recovery: Some(RecoveryOrder::new()),
+            recovered: recovery_index::RecoveryIndex::default(),
             epoch_recovered: false,
             limits: None,
             route_revision: None,
@@ -5352,9 +5335,12 @@ impl Owner {
     /// Checks a recovery page against the state and against itself. The
     /// application then cannot be refused.
     ///
-    /// Each check compares a fact with the table it joins, held and read
-    /// so far, and the size of that table is checked first: the work of a
-    /// page is bounded by `Owner::cost`.
+    /// Each check looks a fact up in the table it joins, held and read so
+    /// far: the indexes of the owner and of the recovery for what is held
+    /// (`recovery_index`), and a `PageIndex` of the earlier facts of the
+    /// page, built here and dropped with the check. The size of the table
+    /// is checked first. `Owner::cost` still counts a comparison of each
+    /// fact with every row of its table, a bound of this work.
     fn plan_recovery(&self, facts: &[RecoveredFact], last: bool) -> Result<Change, Stop> {
         let Some(mut order) = self.recovery.clone() else {
             return Err(IMPOSSIBLE);
@@ -5362,23 +5348,10 @@ impl Owner {
         let mut epoch_recovered = self.epoch_recovered;
         let mut limits = self.limits.is_some();
         let mut route_table = self.route_revision.is_some();
-        let mut starts = [None; 9];
-        let session_named = |sessions: &[RecoveredFact], id: SessionId| {
-            self.sessions.as_slice().iter().any(|held| held.id == id)
-                || sessions.iter().any(
-                    |fact| matches!(fact, RecoveredFact::Session { session, .. } if *session == id),
-                )
-        };
-        for (position, fact) in facts.iter().enumerate() {
+        let mut page = recovery_index::PageIndex::default();
+        let held = &self.recovered;
+        for fact in facts {
             order.admit(fact).map_err(|_| IMPOSSIBLE)?;
-            let rank = fact.rank();
-            if let Some(start) = starts.get_mut(rank as usize)
-                && start.is_none()
-            {
-                *start = Some(position);
-            }
-            // The earlier facts of this kind on this page.
-            let same = run(facts, &starts, rank, position);
             let valid = match fact {
                 RecoveredFact::ReceiptFrontier(closure) => {
                     closure.origin.incarnation == self.incarnation
@@ -5397,8 +5370,7 @@ impl Owner {
                     *target,
                     *target_revision,
                     (*qos, *claim, *expiry, *started),
-                    same,
-                    run(facts, &starts, FactRank::Session, position),
+                    &page,
                 ),
                 RecoveredFact::Epoch { incarnation, epoch } => {
                     epoch_recovered = true;
@@ -5417,16 +5389,9 @@ impl Owner {
                     // target twice: one delivery would be owed twice.
                     route_table
                         && crate::contract::topic::valid_filter(topic.as_slice())
-                        && self.routes.len() + same.len() < self.routes.capacity()
-                        && !self
-                            .routes
-                            .as_slice()
-                            .iter()
-                            .any(|held| held.topic == *topic && held.target == *target)
-                        && !same.iter().any(|other| {
-                            matches!(other, RecoveredFact::Route { topic: name, target: to, .. }
-                                if name == topic && to == target)
-                        })
+                        && self.routes.len() + page.routes < self.routes.capacity()
+                        && !self.route_by_key.contains_key(&(*target, topic.clone()))
+                        && !page.route_keys.contains(&(*target, topic.as_slice()))
                 }
                 RecoveredFact::Session {
                     session,
@@ -5434,37 +5399,31 @@ impl Owner {
                     expiry,
                     detached,
                     ..
-                } => self.session_metadata_valid(*expiry, *detached)
-                    && self.sessions.len() + same.len() < self.sessions.capacity()
-                    && !self
-                        .sessions
-                        .as_slice()
-                        .iter()
-                        .any(|held| held.id == *session || held.client_id == *client_id)
-                    && !same.iter().any(|other| {
-                        matches!(other, RecoveredFact::Session { session: id, client_id: name, .. }
-                                if id == session || name == client_id)
-                    }),
+                } => {
+                    self.session_metadata_valid(*expiry, *detached)
+                        && self.sessions.len() + page.sessions < self.sessions.capacity()
+                        && !self.session_by_id.contains_key(session)
+                        && !self.session_by_client.contains_key(client_id)
+                        && !page.session_ids.contains(session)
+                        && !page.client_ids.contains(client_id.as_slice())
+                }
                 RecoveredFact::InboundExchange {
                     exchange,
                     packet_id,
                     ..
                 } => {
-                    let sessions = run(facts, &starts, FactRank::Session, position);
                     // A generation of this epoch would meet one the owner
                     // is about to issue.
                     let older = generation_epoch(exchange.generation) < self.epoch.get();
-                    self.slots.len() + same.len() < self.slots.capacity()
-                        && session_named(sessions, exchange.session)
-                        && !self.slots.values().any(|held| {
-                            held.exchange == *exchange
-                                || (held.session == exchange.session && held.packet_id == *packet_id)
-                        })
-                        && !same.iter().any(|other| {
-                            matches!(other, RecoveredFact::InboundExchange { exchange: id, packet_id: packet, .. }
-                                if id == exchange
-                                    || (id.session == exchange.session && packet == packet_id))
-                        })
+                    self.slots.len() + page.exchanges < self.slots.capacity()
+                        && (self.session_by_id.contains_key(&exchange.session)
+                            || page.session_ids.contains(&exchange.session))
+                        && !held.exchanges.contains(exchange)
+                        && !self
+                            .slot_by_key
+                            .contains_key(&(exchange.session, *packet_id))
+                        && !page.exchange_ids.contains(exchange)
+                        && !page.exchange_keys.contains(&(exchange.session, *packet_id))
                         && older
                 }
                 RecoveredFact::Operation { operation, .. } => {
@@ -5474,6 +5433,7 @@ impl Owner {
             if !valid {
                 return Err(IMPOSSIBLE);
             }
+            page.note(fact);
         }
         if last {
             // An inventory is closed only when it named the run epoch, the
@@ -5482,21 +5442,16 @@ impl Owner {
                 return Err(IMPOSSIBLE);
             }
             // Every route leads to a session of the inventory.
-            let routes = run(facts, &starts, FactRank::Route, facts.len());
-            let sessions = run(facts, &starts, FactRank::Session, facts.len());
-            let targets = self
-                .routes
-                .as_slice()
-                .iter()
-                .map(|route| route.target)
-                .chain(routes.iter().filter_map(|fact| match fact {
-                    RecoveredFact::Route { target, .. } => Some(*target),
-                    _ => None,
-                }));
-            for target in targets {
-                if !session_named(sessions, target) {
-                    return Err(IMPOSSIBLE);
-                }
+            let named = |target: SessionId| {
+                self.session_by_id.contains_key(&target) || page.session_ids.contains(&target)
+            };
+            let held_routes = self.routes.as_slice().iter().map(|route| route.target);
+            let read_routes = facts.iter().filter_map(|fact| match fact {
+                RecoveredFact::Route { target, .. } => Some(*target),
+                _ => None,
+            });
+            if !held_routes.chain(read_routes).all(named) {
+                return Err(IMPOSSIBLE);
             }
         }
         Ok(Change::Recover)
@@ -5746,9 +5701,11 @@ impl Owner {
                 };
                 for fact in facts.as_slice() {
                     self.recover(fact)?;
+                    self.recovered.note(fact);
                 }
                 if *last {
                     self.recovery = None;
+                    self.recovered = recovery_index::RecoveryIndex::default();
                     self.recompute_coverage();
                 }
             }
@@ -6385,6 +6342,8 @@ mod grant_pins;
 mod held_repeat;
 #[cfg(test)]
 mod ready_work;
+#[cfg(test)]
+mod recovery_reference;
 #[cfg(test)]
 mod registry_fidelity;
 #[cfg(test)]

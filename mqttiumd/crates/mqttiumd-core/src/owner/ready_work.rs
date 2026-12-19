@@ -396,7 +396,8 @@ fn the_held_qos0_deliveries_found_are_those_of_a_whole_scan() {
                         session: Option<SessionId>,
                         generation: Option<ConnectionGeneration>| {
             let mut found: Vec<(DeliveryId, SessionId)> = deliveries
-                .values()
+                .iter()
+                .map(|(_, d)| d)
                 .filter_map(|d| match &d.phase {
                     Phase::Qos0Ready(_, key)
                         if session == Some(d.target) || generation == Some(key.generation) =>

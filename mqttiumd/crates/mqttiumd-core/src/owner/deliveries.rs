@@ -597,10 +597,6 @@ impl Deliveries {
         self.rows.iter()
     }
 
-    pub(super) fn values(&self) -> impl Iterator<Item = &Delivery> {
-        self.rows.values()
-    }
-
     pub(super) fn slot_of(&self, id: DeliveryId) -> Option<usize> {
         self.by_id.get(&id).copied()
     }
