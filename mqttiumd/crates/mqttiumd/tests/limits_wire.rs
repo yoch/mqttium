@@ -895,6 +895,7 @@ fn references_at_their_limit() {
     );
 
     // Release: session 0 drains its 128 deliveries.
+    let finished = broker.count(|e| kind(e) == "core_finish_observed");
     let (mut drain, present) = Client::session(addr, "held-0000", false, KEEP);
     assert!(present);
     let mut seen = 0;
@@ -909,7 +910,7 @@ fn references_at_their_limit() {
     }
     drain.silent_for(Duration::from_millis(200));
     drain.disconnect();
-    wait_for_release(&mut source, &broker);
+    wait_for_release(&broker, finished + 128);
     // Exactly the 128 released references are usable again.
     let refill = source.publish1_many("held/one", false, None, &payloads("refill", 128));
     assert!(refill.iter().all(|&r| r == 0), "refill: {refill:02x?}");
@@ -919,13 +920,14 @@ fn references_at_their_limit() {
         "the 129th reference after a release of 128"
     );
     // Release again, then the mixed publication is admitted and served.
+    let finished = broker.count(|e| kind(e) == "core_finish_observed");
     let (mut drain, _) = Client::session(addr, "held-0000", false, KEEP);
     for _ in 0..128 {
         assert_eq!(drain.next_message().topic, "held/one");
     }
     drain.silent_for(Duration::from_millis(200));
     drain.disconnect();
-    wait_for_release(&mut source, &broker);
+    wait_for_release(&broker, finished + 128);
     assert_eq!(
         source.publish1("mixed", false, 1, None, b"capacity-restored"),
         0
@@ -945,18 +947,20 @@ fn references_at_their_limit() {
 }
 
 /// Waits until the durable Finish of every delivery acknowledged so far
-/// is applied: no `core_finish_observed` record arrives for 300 ms after a
-/// PINGREQ round trip.
-fn wait_for_release(control: &mut Client, broker: &Broker) {
-    control.ping();
-    let mut last = broker.count(|e| kind(e) == "core_finish_observed");
+/// is applied: the journal holds `finished` `core_finish_observed`
+/// records, one per delivery. 60 s is a watchdog only.
+fn wait_for_release(broker: &Broker, finished: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        std::thread::sleep(Duration::from_millis(300));
         let now = broker.count(|e| kind(e) == "core_finish_observed");
-        if now == last {
+        if now >= finished {
             return;
         }
-        last = now;
+        assert!(
+            Instant::now() < deadline,
+            "{now} Finish records applied, {finished} expected"
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
