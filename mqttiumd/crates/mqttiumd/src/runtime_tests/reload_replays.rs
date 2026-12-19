@@ -456,7 +456,7 @@ fn a_page_a_full_writer_lane_refuses_goes_once_the_lane_has_room() {
                     let now = clock.now();
                     assert_eq!(r.reload_due(), None, "a page instant is armed");
                     assert_eq!(
-                        r.scalar_due_of(super::super::scalar_deadlines::Scalar::PolicyReload, now),
+                        r.deadline_of(super::super::wait_bound::DeadlineSource::PolicyReload, now),
                         None,
                         "the reload's deadline is armed while its page is refused"
                     );
@@ -1233,7 +1233,7 @@ fn advance_mid_pass(runtime: &Runtime<'_>) {
         .reload
         .event
         .as_deref()
-        .is_some_and(|event| event.retry_at.is_some())
+        .is_some_and(|event| event.retry_at.get().is_some())
         && let Some(by) = MID_PASS.with(std::cell::Cell::take)
     {
         std::mem::forget(Frozen::at(crate::mono::now() + by));
@@ -1268,13 +1268,13 @@ fn a_retry_instant_passed_within_a_pass_is_acted_on_by_the_next_pass() {
             |r, until| {
                 let event = r.reload.event.as_deref();
                 match phase {
-                    0 if event.is_some_and(|e| e.page_out && e.retry_at.is_none()) => {
+                    0 if event.is_some_and(|e| e.page_out && e.retry_at.get().is_none()) => {
                         // Twice the store's retry pause.
                         MID_PASS.with(|by| by.set(Some(Duration::from_millis(100))));
                         phase = 1;
                     }
-                    1 if event.is_some_and(|e| e.retry_at.is_some()) => {
-                        let retry = event.and_then(|e| e.retry_at).unwrap();
+                    1 if event.is_some_and(|e| e.retry_at.get().is_some()) => {
+                        let retry = event.and_then(|e| e.retry_at.get()).unwrap();
                         let now = clock.now();
                         assert!(retry <= now, "the clock did not pass the retry instant");
                         assert!(
