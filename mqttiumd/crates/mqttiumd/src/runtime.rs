@@ -707,6 +707,12 @@ struct PeerCold {
     /// other work holds.
     capacity_wait: Option<Instant>,
     requests: Option<Requests>,
+    /// The held packet (or the first kept behind it) is answered with a
+    /// frame and no place was free for it: it is not offered again until
+    /// the output takes the coordinator's frames again (`output_refused`
+    /// cleared, which wakes the coordinator) or the transport ends. The
+    /// connection meanwhile leaves the pending set.
+    answer_parked: bool,
     /// The target of the closing flush (`Connection::arm_flush`): the
     /// retirement begins once the transport's watermark reaches it.
     flush_target: Option<u64>,
@@ -778,14 +784,15 @@ impl PeerCold {
             && self.shard_detached.is_none()
             && self.assigned_client_id.is_none()
             && self.connack_values.is_none()
+            && !self.answer_parked
     }
 
     #[inline]
     fn state_active(&self) -> bool {
         self.retire_code.is_some()
-            || self.held_packet.is_some()
+            || (self.held_packet.is_some() && !self.answer_parked)
             || self.deferred_publish.is_some()
-            || !self.behind.is_empty()
+            || (!self.behind.is_empty() && !self.answer_parked)
             || self.write_failure.is_some()
             || self.requests.is_some()
             || self.blocked_output.is_some()
@@ -13149,8 +13156,9 @@ impl Runtime<'_> {
                                                 .count()
                                         }) && let Some(peer) = self.peers.get_mut(&generation)
                                         {
-                                            peer.cold_mut().held_packet =
-                                                Some((first, body, observed));
+                                            let cold = peer.cold_mut();
+                                            cold.held_packet = Some((first, body, observed));
+                                            cold.answer_parked = true;
                                             stopped_early = true;
                                             break;
                                         }
@@ -13232,6 +13240,7 @@ impl Runtime<'_> {
                             // A packet that was kept behind a publication is
                             // older than the held packet and than the lane.
                             let mut from_behind = false;
+                            let mut from_held = false;
                             let incoming = match self.peers.get_mut(&generation) {
                                 Some(p)
                                     if p.cold.as_deref().is_some_and(|c| {
@@ -13272,6 +13281,7 @@ impl Runtime<'_> {
                                     let (first, body, observed) =
                                         cold.behind.pop_front().expect("checked packet behind");
                                     cold.behind_bytes -= body.len();
+                                    cold.answer_parked = false;
                                     p.gc_cold();
                                     from_behind = true;
                                     Ok(net::Incoming::Packet {
@@ -13292,8 +13302,15 @@ impl Runtime<'_> {
                                     break;
                                 }
                                 Some(p) => {
-                                    let held = p.cold.as_mut().and_then(|c| c.held_packet.take());
+                                    let held = p.cold.as_mut().and_then(|c| {
+                                        let held = c.held_packet.take();
+                                        if held.is_some() {
+                                            c.answer_parked = false;
+                                        }
+                                        held
+                                    });
                                     if held.is_some() {
+                                        from_held = true;
                                         p.gc_cold();
                                     }
                                     match held {
@@ -13441,7 +13458,12 @@ impl Runtime<'_> {
                                         max_non_ack_per_peer
                                     }) && let Some(peer) = self.peers.get_mut(&generation)
                                     {
+                                        // A packet held again moved nothing.
+                                        if from_behind || from_held {
+                                            self.progress = self.progress.wrapping_sub(1);
+                                        }
                                         let cold = peer.cold_mut();
+                                        cold.answer_parked = true;
                                         if from_behind {
                                             cold.behind_bytes += body.len();
                                             cold.behind.push_front((first, body, observed));
@@ -13606,7 +13628,16 @@ impl Runtime<'_> {
                             self.started,
                             self.credit_progress,
                         );
-                        if peer.needs_poll() || !drained_incoming || peer.io.has_pending() {
+                        // A parked answer leaves the pending set: its wake
+                        // comes from its output or its transport.
+                        let parked = peer.cold.as_deref().is_some_and(|cold| cold.answer_parked);
+                        if peer.needs_poll()
+                            || if parked {
+                                peer.io.has_pending_written() || peer.io.has_pending_wire_progress()
+                            } else {
+                                !drained_incoming || peer.io.has_pending()
+                            }
+                        {
                             self.pending_peers.insert(generation);
                         } else if !self.pending_peers.is_empty() {
                             self.pending_peers.remove(&generation);
@@ -13742,9 +13773,25 @@ impl Runtime<'_> {
             self.close_decided(generation, "receive_lookahead_capacity")?;
             return Ok(None);
         }
-        // A held packet answered with a frame is offered to its visit,
-        // which holds it again while no place is free for its answer.
-        Ok(Some(backpressured || blocked_prefix))
+        // A held packet answered with a frame waits, unoffered, until the
+        // output takes the coordinator's frames again (the I/O thread or a
+        // lowered reservation clears `output_refused` and wakes the
+        // coordinator) or its transport or input ends. The flag is read after the
+        // waiter was set under the output's lock: a wake that cleared it
+        // first leaves the packet offered at once.
+        let parked = self.peers.get_mut(&generation).is_some_and(|peer| {
+            let refused = peer.io.output_refused()
+                && peer.io.terminal_reason().is_none()
+                && !peer.io.input_ended();
+            match peer.cold.as_mut() {
+                Some(cold) if cold.answer_parked => {
+                    cold.answer_parked = refused;
+                    refused
+                }
+                _ => false,
+            }
+        });
+        Ok(Some(backpressured || blocked_prefix || parked))
     }
 
     /// Closes `generation` when its waiting publication is past its wire
