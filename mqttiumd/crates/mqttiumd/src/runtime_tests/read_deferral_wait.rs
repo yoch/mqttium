@@ -19,10 +19,13 @@ use super::*;
 use crate::mono::Frozen;
 use crate::net::reactor::Reactors;
 
-/// The passes a served run may make over a simulated second while one
-/// deadline is deferred: one per 20 ms of the deferral, and a few for the
-/// run's other deadlines.
-const PASSES_PER_SECOND: usize = 1000 / 20 + 20;
+/// The instants a deferred deadline may be judged at over a simulated
+/// second: one per 20 ms step of the deferral, one at the end of its
+/// grace, and one where a packet moved its basis. The run's other work
+/// (a message-expiry sweep, whose answer comes from the writer's thread in
+/// real time) adds passes between them, at instants the deadline is not
+/// due, and is not counted.
+const JUDGMENTS_PER_SECOND: usize = 1000 / 20 + 2;
 /// The passes after which a served run stops at the same instant: the
 /// wait it computes would end at once for ever.
 const CAP: usize = 2_000;
@@ -51,23 +54,53 @@ fn armed(
         .min()
 }
 
+/// What a served run did: its passes, and the distinct instants at which
+/// the watched deadline was due when the pass began (the index's entry at
+/// or before the pass's instant): the instants it was judged at.
+struct Served {
+    passes: usize,
+    judged: Vec<Instant>,
+}
+
+impl Served {
+    /// The largest number of judgments in one second of the run, counted
+    /// from `first`.
+    fn most_judged_per_second(&self, first: Instant) -> usize {
+        let mut seconds: BTreeMap<u64, usize> = BTreeMap::new();
+        for &at in &self.judged {
+            *seconds.entry((at - first).as_secs()).or_default() += 1;
+        }
+        seconds.into_values().max().unwrap_or(0)
+    }
+}
+
 /// Serves the run on `clock` until it reaches `until`, or for `CAP`
 /// passes at most: each pass ends in another pass, or in the wait it
 /// computes, to whose instant the clock moves. `each` runs after every
-/// pass with its instant. The instants of the passes.
+/// pass with its instant. The deadline of `kind` of `generation` is
+/// watched: the instants it was due at a pass are recorded.
 fn served_passes(
     runtime: &mut Runtime<'_>,
     clock: &Frozen,
     until: Instant,
+    (generation, kind): (ConnectionGeneration, PeerDeadline),
     mut each: impl FnMut(&Runtime<'_>, Instant),
-) -> Vec<Instant> {
+) -> Served {
     let _uncapped = Uncapped::on();
-    let mut passes = Vec::new();
-    while clock.now() < until && passes.len() < CAP {
+    let mut served = Served {
+        passes: 0,
+        judged: Vec::new(),
+    };
+    while clock.now() < until && served.passes < CAP {
         let now = clock.now();
+        if armed(runtime, generation, kind).is_some_and(|at| at <= now)
+            && served.judged.last() != Some(&now)
+        {
+            served.judged.push(now);
+        }
         let before = runtime.progress;
         runtime.turn_at(now).unwrap();
-        passes.push(now);
+        served.passes += 1;
         let end = runtime.end_pass(runtime.progress == before, true, now);
         each(runtime, now);
         if let Some(wait) = end.wait_until() {
@@ -77,20 +110,7 @@ fn served_passes(
             }
         }
     }
-    passes
-}
-
-/// The largest number of passes in one second of the run, counted from
-/// its first pass.
-fn most_per_second(passes: &[Instant]) -> usize {
-    let Some(&first) = passes.first() else {
-        return 0;
-    };
-    let mut seconds: BTreeMap<u64, usize> = BTreeMap::new();
-    for &at in passes {
-        *seconds.entry((at - first).as_secs()).or_default() += 1;
-    }
-    seconds.into_values().max().unwrap_or(0)
+    served
 }
 
 /// After every pass that left the connection open, its deadline of `kind`
@@ -273,8 +293,10 @@ fn readable(client: &mut TcpStream) -> bool {
 
 /// Keep Alive past its deadline, deferred while the transport holds a
 /// PINGREQ it read and has not recorded: over a simulated second the
-/// coordinator makes about one pass per step of the deferral, not one
-/// after another at the same instant.
+/// coordinator judges it again at about one instant per step of the
+/// deferral, not one pass after another at the same instant: the run
+/// reaches the end of the second, and the instants at which the deadline
+/// was due are counted, not the passes the run's other work adds.
 #[test]
 fn a_deferred_keep_alive_is_judged_again_at_a_bounded_rate() {
     let pool = Reactors::new(1).unwrap();
@@ -283,15 +305,27 @@ fn a_deferred_keep_alive_is_judged_again_at_a_bounded_rate() {
         let release = held_after_read(runtime, generation, &mut client, &[0xC0, 0]);
         let clock = frozen_at(keep_alive_due(runtime, generation));
         let end = clock.now() + Duration::from_secs(1);
+        let first = clock.now();
+        let watched = (generation, PeerDeadline::KeepAlive);
         let mut armed_later = ArmedLater::new(generation, PeerDeadline::KeepAlive);
-        let passes = served_passes(runtime, &clock, end, |r, now| armed_later.check(r, now));
+        let served = served_passes(runtime, &clock, end, watched, |r, now| {
+            armed_later.check(r, now);
+        });
         let open = !ended(runtime, generation);
         drop(release);
+        assert_eq!(
+            clock.now(),
+            end,
+            "{} passes stopped {:?} into a deferred Keep Alive",
+            served.passes,
+            clock.now() - first
+        );
         assert!(
-            passes.len() <= PASSES_PER_SECOND,
-            "{} passes over {:?} of a deferred Keep Alive",
-            passes.len(),
-            clock.now() - passes[0]
+            (1..=JUDGMENTS_PER_SECOND).contains(&served.judged.len()),
+            "a deferred Keep Alive judged at {} instants over {:?} ({} passes)",
+            served.judged.len(),
+            clock.now() - first,
+            served.passes
         );
         assert!(open, "the peer was closed within its grace");
         armed_later.holds();
@@ -314,15 +348,27 @@ fn a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate() {
         );
         let clock = frozen_at(accepted + CONNECT_DEADLINE + Duration::from_nanos(1));
         let end = clock.now() + Duration::from_secs(1);
+        let first = clock.now();
+        let watched = (generation, PeerDeadline::Connect);
         let mut armed_later = ArmedLater::new(generation, PeerDeadline::Connect);
-        let passes = served_passes(runtime, &clock, end, |r, now| armed_later.check(r, now));
+        let served = served_passes(runtime, &clock, end, watched, |r, now| {
+            armed_later.check(r, now);
+        });
         let open = !ended(runtime, generation);
         drop(release);
+        assert_eq!(
+            clock.now(),
+            end,
+            "{} passes stopped {:?} into a deferred CONNECT deadline",
+            served.passes,
+            clock.now() - first
+        );
         assert!(
-            passes.len() <= PASSES_PER_SECOND,
-            "{} passes over {:?} of a deferred CONNECT deadline",
-            passes.len(),
-            clock.now() - passes[0]
+            (1..=JUDGMENTS_PER_SECOND).contains(&served.judged.len()),
+            "a deferred CONNECT deadline judged at {} instants over {:?} ({} passes)",
+            served.judged.len(),
+            clock.now() - first,
+            served.passes
         );
         assert!(open, "the peer was closed within its grace");
         armed_later.holds();
@@ -344,8 +390,9 @@ fn a_packet_recorded_before_the_grace_ends_keeps_the_rate_bounded() {
         let heard = first + net::PARTIAL_PACKET_TIMEOUT - Duration::from_millis(10);
         let end = first + Duration::from_secs(8);
         let mut renewed = false;
+        let watched = (generation, PeerDeadline::KeepAlive);
         let mut armed_later = ArmedLater::new(generation, PeerDeadline::KeepAlive);
-        let passes = served_passes(runtime, &clock, end, |runtime, now| {
+        let served = served_passes(runtime, &clock, end, watched, |runtime, now| {
             if !renewed && now >= heard {
                 runtime.peers[&generation].io.heard_at(now);
                 renewed = true;
@@ -358,14 +405,22 @@ fn a_packet_recorded_before_the_grace_ends_keeps_the_rate_bounded() {
         assert!(
             renewed,
             "the run stopped before the packet: {} passes",
-            passes.len()
+            served.passes
+        );
+        assert_eq!(
+            clock.now(),
+            end,
+            "{} passes stopped {:?} into a deferred Keep Alive",
+            served.passes,
+            clock.now() - first
         );
         assert!(
-            most_per_second(&passes) <= PASSES_PER_SECOND,
-            "{} passes in one second of a deferred Keep Alive ({} over {:?})",
-            most_per_second(&passes),
-            passes.len(),
-            clock.now() - first
+            served.most_judged_per_second(first) <= JUDGMENTS_PER_SECOND,
+            "a deferred Keep Alive judged at {} instants in one second ({} over {:?}, {} passes)",
+            served.most_judged_per_second(first),
+            served.judged.len(),
+            clock.now() - first,
+            served.passes
         );
         assert!(
             open,
@@ -588,6 +643,7 @@ fn a_stop_inside_a_pass_leaves_the_read_grace_bounded() {
             runtime,
             &clock,
             resumed + READ_DEFER_GRACE + Duration::from_secs(1),
+            (generation, PeerDeadline::KeepAlive),
             |r, now| {
                 if closed_at.is_none() && ended(r, generation) {
                     closed_at = Some(now);
