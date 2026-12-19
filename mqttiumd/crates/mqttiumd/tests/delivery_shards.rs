@@ -446,14 +446,12 @@ fn sharded_slow_subscriber_isolation_and_fifo_drain() {
     let broker = Broker::start("slow-iso", "log", 2);
     let addr = broker.address;
     let total = 80usize;
-    // The slow subscriber drains in at least 80 * 40 ms = 3.2 s, and a
-    // publisher it paced would take at least 78 * 40 ms = 3.1 s. The fast
-    // subscribers must be done within 2 s, room for a loaded runner: 1.41 s
-    // at worst on CI before the slow subscriber went from 8 to 40 ms (report
-    // 0048). A per-subscriber buffer of fewer than 28 publications that
-    // paced the publisher would still exceed it.
-    let slow_ack_delay = Duration::from_millis(40);
-    let fast_bound = Duration::from_secs(2);
+    // The slow subscriber acknowledges nothing until the fast ones have
+    // read and acknowledged every publication: with its window of two
+    // full, 78 publications wait for it. A publisher it paced, or fast
+    // subscribers served behind it, would never finish (watchdogs of 30 s,
+    // and the publisher's read timeout). It then drains in order.
+    let watchdog = Duration::from_secs(30);
 
     let ready = Arc::new(AtomicUsize::new(0));
     let fast_done = Arc::new(AtomicUsize::new(0));
@@ -464,6 +462,7 @@ fn sharded_slow_subscriber_isolation_and_fifo_drain() {
     {
         let ready = Arc::clone(&ready);
         let slow_done = Arc::clone(&slow_done);
+        let fast_done = Arc::clone(&fast_done);
         handles.push(thread::spawn(move || {
             let (mut sub, _) = connect_v5_opts(addr, "slow-sub", true, 0, Some(2), None);
             subscribe_v5(&mut sub, 1, "iso/topic", 1);
@@ -475,7 +474,16 @@ fn sharded_slow_subscriber_isolation_and_fifo_drain() {
                 let (_qos, _, _, pid, payload) = decode_v5_publish(hdr, &body);
                 let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
                 assert_eq!(got, expected, "slow-sub FIFO violation");
-                thread::sleep(slow_ack_delay);
+                if expected == 0 {
+                    let held = Instant::now();
+                    while fast_done.load(Ordering::Acquire) < 3 {
+                        assert!(
+                            held.elapsed() < watchdog,
+                            "fast subscribers appeared blocked by slow subscriber"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
                 send_ack(&mut sub, 0x40, pid.unwrap());
                 expected += 1;
             }
@@ -509,7 +517,6 @@ fn sharded_slow_subscriber_isolation_and_fifo_drain() {
         thread::sleep(Duration::from_millis(2));
     }
 
-    let start = Instant::now();
     let mut pub_stream = connect_v5(addr, "iso-pub");
     for seq in 0..total {
         let pid = (seq + 1) as u16;
@@ -525,14 +532,13 @@ fn sharded_slow_subscriber_isolation_and_fifo_drain() {
     }
 
     let wait = Instant::now();
-    while fast_done.load(Ordering::Acquire) < 3 && wait.elapsed() < Duration::from_secs(5) {
+    while fast_done.load(Ordering::Acquire) < 3 && wait.elapsed() < watchdog {
         thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(fast_done.load(Ordering::Acquire), 3);
-    assert!(
-        start.elapsed() < fast_bound,
-        "fast subscribers appeared blocked by slow subscriber: {:?}",
-        start.elapsed()
+    assert_eq!(
+        fast_done.load(Ordering::Acquire),
+        3,
+        "fast subscribers appeared blocked by slow subscriber"
     );
 
     for h in handles {
