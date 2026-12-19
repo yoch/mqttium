@@ -358,54 +358,87 @@ fn from(source: Ipv4Addr, addr: SocketAddr) -> TcpStream {
     socket.into()
 }
 
+/// Whether `stream` has nothing to read and has not ended: the broker has
+/// not answered it.
+fn unanswered(stream: &TcpStream) -> bool {
+    stream.set_nonblocking(true).unwrap();
+    let open = matches!(
+        stream.peek(&mut [0u8; 1]),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    );
+    stream.set_nonblocking(false).unwrap();
+    open
+}
+
+/// Four CONNECTs of the costly user from `source`, whose checks take the
+/// address's four places once the broker has read them.
+fn four_pending(source: Ipv4Addr, addr: SocketAddr) -> Vec<TcpStream> {
+    (0..4)
+        .map(|n| {
+            let mut stream = from(source, addr);
+            stream
+                .write_all(&connect(
+                    V5,
+                    &format!("slow-{n}"),
+                    Some("slow"),
+                    Some(b"bad"),
+                ))
+                .unwrap();
+            stream
+        })
+        .collect()
+}
+
 /// The fifth CONNECT from one address while four of its checks are pending
-/// is answered "busy" at once (0x89 / 3); another address is not affected.
+/// is answered "busy" (0x89 / 3), without waiting for a check to end;
+/// another address is not affected. The four checks are held: the costly
+/// user's check is the costliest a password file may hold, and the CONNECT
+/// deadline is thirty seconds. A fifth CONNECT sent before the broker has
+/// read the four is admitted and checked: the probe is sent again, with
+/// four new pending CONNECTs if one of them was answered meanwhile. A
+/// broker that never answers busy fails at the watchdog.
 #[test]
 fn per_source_bound_answers_busy() {
-    // A costly user keeps four checks pending.
     let broker = start(
-        "password_file @PASSWD@\nallow_anonymous false\n",
-        &[("slow", "slow-pw", 200_000), ("alice", "alice-pw", 1_000)],
+        "mqttiumd_connect_timeout 30\npassword_file @PASSWD@\nallow_anonymous false\n",
+        &[("slow", "slow-pw", 300_000), ("alice", "alice-pw", 1_000)],
     );
     let source = Ipv4Addr::new(127, 0, 0, 7);
-    let mut pending = Vec::new();
-    for n in 0..4 {
-        let mut stream = from(source, broker.addr);
-        stream
-            .write_all(&connect(
-                V5,
-                &format!("slow-{n}"),
-                Some("slow"),
-                Some(b"bad"),
-            ))
-            .unwrap();
-        pending.push(stream);
-    }
-    std::thread::sleep(Duration::from_millis(50));
+    let watchdog = Instant::now() + Duration::from_secs(60);
+    let mut pending = four_pending(source, broker.addr);
     for (version, busy) in [(V5, vec![0, 0x89, 0]), (V311, vec![0, 3])] {
-        let mut fifth = from(source, broker.addr);
-        fifth
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let started = Instant::now();
-        fifth
-            .write_all(&connect(version, "fifth", Some("alice"), Some(b"alice-pw")))
-            .unwrap();
-        let (first, body) = read_packet(&mut fifth).expect("an answer");
-        assert_eq!((first, body), (0x20, busy), "v{version}");
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "busy is answered at once"
-        );
+        loop {
+            assert!(Instant::now() < watchdog, "v{version}: never answered busy");
+            if !pending.iter().all(unanswered) {
+                pending = four_pending(source, broker.addr);
+            }
+            let mut fifth = from(source, broker.addr);
+            fifth
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            fifth
+                .write_all(&connect(version, "fifth", Some("alice"), Some(b"alice-pw")))
+                .unwrap();
+            let (first, body) = read_packet(&mut fifth).expect("an answer");
+            assert_eq!(first, 0x20, "v{version}: {body:02x?}");
+            if body == busy {
+                break;
+            }
+            // Admitted: the four were not all pending yet.
+            assert_eq!(
+                body.get(1),
+                Some(&0),
+                "v{version}: neither busy nor admitted"
+            );
+        }
     }
     // Once its connections have gone, their checks stop and the address
     // connects again (as soon as the broker has read their ends).
     drop(pending);
-    let until = Instant::now() + Duration::from_secs(3);
     loop {
         let mut again = from(source, broker.addr);
         again
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         again
             .write_all(&connect(V5, "again", Some("alice"), Some(b"alice-pw")))
@@ -420,7 +453,7 @@ fn per_source_bound_answers_busy() {
             "only busy until the slots are released"
         );
         assert!(
-            Instant::now() < until,
+            Instant::now() < watchdog,
             "the address's slots were never released"
         );
         std::thread::sleep(Duration::from_millis(50));
