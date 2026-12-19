@@ -495,7 +495,8 @@ that one bound. Known terminal operation
 timers are removed only after their corresponding owner transition applies.
 
 A client that does not read its output is owed no frame of the shared
-effect box beyond the places of its own output queue. The packets the
+effect box beyond the places of its own output queue, with one known
+limit, stated at the end of this paragraph. The packets the
 broker answers with a frame to their sender (PINGREQ, PUBREL, QoS 1 and 2
 PUBLISH, PUBREC, SUBSCRIBE, UNSUBSCRIBE) are read from a connection only
 with a place of its output queue reserved for each answer; when none is
@@ -514,8 +515,17 @@ close, a protocol error, the end or takeover of its session, a PUBREC that
 refuses its delivery or a repeated PUBREL that is absorbed gives its
 places back, and a producer waiting for them is woken. A client that reads
 is never slowed: without a delivery shard, a visit to a connection whose
-output is empty reserves without a lock, and otherwise one lock of its
-output reserves for the whole visit.
+output is empty reserves without a lock, and otherwise each batch of at
+most 32 packets a visit takes reserves under one lock of its output. The
+known limit: the frames of one connection leave the effect box in their
+order, so an answer drafted behind an earlier delivery to the same
+connection that its output refused for want of room waits for that
+delivery, in its reserved place. This happens when a delivery is drafted
+after an answered packet was taken and before its answer, for example a
+QoS 1 delivery whose claim the store commits in the same group as the
+publication the client is answered for; if the client does not read, that
+answer stays in the effect box. While a refused delivery waits, the
+connection's input is not read, so no further answer queues behind it.
 
 There are 32,768 incoming exchange entries, eight for each session the
 broker can hold whatever `--max-connections`

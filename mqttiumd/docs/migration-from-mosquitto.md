@@ -208,6 +208,12 @@ BIND is `every interface (IPv4 and IPv6)`, `address IP`, ``every address of
 
 ## Known limits
 
+- **Clients that do not read.** Each packet the broker answers with a
+  frame is read only with a place of the client's output queue reserved
+  for its answer, except that an answer drafted behind an earlier refused
+  delivery to the same connection waits for that delivery: for a client
+  that does not read, it then stays in the shared effect box. The exact
+  statement is in the [product guide](product-tcp.md#bounds-and-transport).
 - **The privilege drop.** The order (groups, group, user, the check that
   root cannot be regained), the refusals of a missing account and of a
   partial drop, the no-op when not root and the `pid_file` written after the
