@@ -495,8 +495,7 @@ that one bound. Known terminal operation
 timers are removed only after their corresponding owner transition applies.
 
 A client that does not read its output is owed no frame of the shared
-effect box beyond the places of its own output queue, with one known
-limit, stated at the end of this paragraph. The packets the
+effect box beyond the places of its own output queue. The packets the
 broker answers with a frame to their sender (PINGREQ, PUBREL, QoS 1 and 2
 PUBLISH, PUBREC, SUBSCRIBE, UNSUBSCRIBE) are read from a connection only
 with a place of its output queue reserved for each answer; when none is
@@ -519,16 +518,30 @@ still take (the packets of its lane, within the visit's bound). Without a
 delivery shard on the connection, that is done without a lock when its
 output is empty and under one lock of its output otherwise; the places not
 used are given back without a lock unless a producer waits for them. With
-a delivery shard, reserving and giving back take one lock each. The
-known limit: the frames of one connection leave the effect box in their
-order, so an answer drafted behind an earlier delivery to the same
-connection that its output refused for want of room waits for that
-delivery, in its reserved place. This happens when a delivery is drafted
-after an answered packet was taken and before its answer, for example a
-QoS 1 delivery whose claim the store commits in the same group as the
-publication the client is answered for; if the client does not read, that
-answer stays in the effect box. While a refused delivery waits, the
-connection's input is not read, so no further answer queues behind it.
+a delivery shard, reserving and giving back take one lock each. An answer
+never waits behind a delivery its output refused, by the order of frames
+below; while a refused delivery waits, the connection's input is not read.
+
+The frames of one connection are written in two ordered classes.
+Deliveries (a PUBLISH, and a PUBREL resent with a resumed session, which
+answers no packet of that connection) keep the order in which they are
+drafted. Answers (CONNACK, SUBACK, UNSUBACK, PUBACK, PUBREC, PUBCOMP,
+PINGRESP, and the PUBREL that answers a PUBREC of that connection) keep
+theirs. No frame passes an answer drafted before it: the CONNACK precedes
+every other frame, a SUBACK precedes every message its subscription sends,
+its retained messages included, and a PUBREL precedes the deliveries
+drafted after it. The one departure from the order of drafting is that an
+answer may be written before a delivery drafted earlier that the
+connection's output refused for want of room. MQTT orders the PUBLISH
+packets of a topic among themselves and the acknowledgements among
+themselves (MQTT 5 section 4.6); it orders no acknowledgement of a client's
+packet after a message sent to that client. An UNSUBACK may so precede a
+message of the removed subscription drafted before the UNSUBSCRIBE was
+applied, which MQTT 5 section 3.10.4 allows. A PUBREL never precedes the
+PUBLISH of its packet identifier: a PUBREC for a PUBLISH not yet written
+releases nothing. With delivery shards, the order of a shard's frames against
+the coordinator's is that of
+[record 0066](decisions/0066-lot10-delivery-owners-sharding.md).
 
 There are 32,768 incoming exchange entries, eight for each session the
 broker can hold whatever `--max-connections`

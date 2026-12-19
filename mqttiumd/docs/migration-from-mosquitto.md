@@ -42,6 +42,18 @@ or [gaps](#gaps) is named.
 | Persistence | `persistence`, `persistence_location`, `persistence_file`, `autosave_interval` | No `persistence` line (or `persistence false`): the store is in memory and no file is written. `persistence true`: a durable store that commits each change before it is acknowledged (`autosave_interval` is accepted and has no effect). Its file is `mqttiumd.sqlite`, or `<persistence_file>.mqttiumd.sqlite` with `persistence_file`, in `persistence_location` or, without one, in the working directory. The journal goes beside it (the store's name with `.events.jsonl` in place of `.sqlite`) unless `log_dest file` names one or `log_dest none` is written. `--db` and `--existing-db` on the command line name a durable store and take precedence, whatever `persistence` says; an existing store (`--existing-db`) with the volatile store without snapshots is refused, as it would be read and never saved. The journal, either of its segments, may not take the name of the store's files, the password or access file or a Mosquitto database found beside the store, nor the store that of the last three: the start is refused before anything is written. The store creates its files 0600 (database, write-ahead and shared-memory files, lock, log and next log); at start-up, as the user the broker runs as, an existing one with a wider mode is made 0600 again, as Mosquitto makes `mosquitto.db` 0600 again at its next save, and the start-up report and a `store_file_mode_tightened` journal record name each file changed and its former mode; a file the broker cannot change (not its owner) keeps its mode and, when others can read it, a start-up warning. See [the store](#stated-differences) |
 | Reload | SIGHUP | The file is read again. `allow_anonymous`, `password_file` and `acl_file` take effect; a changed directive of any other family is left as it was and named in a `restart_required` journal record (see [gaps](#gaps)); a file that cannot be read changes nothing (`policy_reload_failed`). An added user connects. A removed user's connections close without their Will. A connection whose user's password line changed closes without its Will, its session kept. A user whose rules narrowed stays connected and no longer receives what it lost: when the rules change, every queued message its target may no longer read is purged, except those already claimed for sending (at most the session's outgoing window). A CONNECT whose user the reload removes or may narrow waits for the end of the reload, at most until its 3 s deadline, then is answered 3 / 0x89. Start-up applies the same rules to every stored session |
 
+A client that does not read its output is owed no frame of the broker's
+shared effect box beyond the places of its own output queue: each packet
+the broker answers with a frame is read only with a place reserved for its
+answer. On one
+connection, deliveries (PUBLISH, and a PUBREL resent with a resumed
+session) keep their order, answers (CONNACK, SUBACK, UNSUBACK, PUBACK,
+PUBREC, PUBCOMP, PINGRESP, the PUBREL that answers a PUBREC) keep theirs,
+and no frame passes an earlier answer; an answer may pass an earlier
+delivery that the connection's output refused for want of room, which MQTT
+allows. The exact statement is in the
+[product guide](product-tcp.md#bounds-and-transport).
+
 ## Stated differences
 
 Each row is a behaviour of this broker that differs from Mosquitto 2.1.4,
@@ -208,12 +220,6 @@ BIND is `every interface (IPv4 and IPv6)`, `address IP`, ``every address of
 
 ## Known limits
 
-- **Clients that do not read.** Each packet the broker answers with a
-  frame is read only with a place of the client's output queue reserved
-  for its answer, except that an answer drafted behind an earlier refused
-  delivery to the same connection waits for that delivery: for a client
-  that does not read, it then stays in the shared effect box. The exact
-  statement is in the [product guide](product-tcp.md#bounds-and-transport).
 - **The privilege drop.** The order (groups, group, user, the check that
   root cannot be regained), the refusals of a missing account and of a
   partial drop, the no-op when not root and the `pid_file` written after the
