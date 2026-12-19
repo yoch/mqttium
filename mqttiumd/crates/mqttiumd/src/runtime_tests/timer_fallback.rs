@@ -108,13 +108,12 @@ fn queued(runtime: &Runtime<'_>, session: SessionId) -> bool {
 
 /// A wait the coordinator decided: its time bound (`None` for a wait only
 /// a signal ends), whether the fallback's re-check bounded it, whether it
-/// ran to that bound with no signal ending it, and when it ended.
+/// ran to that bound with no signal ending it.
 #[derive(Clone, Copy, Debug)]
 struct Wait {
     bound: Option<Duration>,
     rechecked: bool,
     timed_out: bool,
-    ended: Instant,
 }
 
 /// The wait implementation of a serving mode: the threaded loop's on the
@@ -182,7 +181,6 @@ fn serve(
                 bound: until.map(|until| until.saturating_duration_since(read)),
                 rechecked,
                 timed_out: !signalled && until.is_some_and(|until| until <= end),
-                ended: Instant::now(),
             });
         }
     }
