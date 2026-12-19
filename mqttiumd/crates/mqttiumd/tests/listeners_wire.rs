@@ -362,8 +362,34 @@ fn a_listener_without_anonymous_access_starts_and_refuses_everybody() {
     );
 }
 
+/// The journal records of `kind` in `dir`'s journal.
+fn journal_count(dir: &Path, kind: &str) -> usize {
+    let needle = format!("\"kind\":\"{kind}\"");
+    std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(&needle))
+        .count()
+}
+
+/// Whether `stream` is still open: no byte and no end of input to read.
+fn still_open(stream: &TcpStream) -> bool {
+    stream.set_nonblocking(true).unwrap();
+    let open = matches!(
+        stream.peek(&mut [0u8; 1]),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    );
+    stream.set_nonblocking(false).unwrap();
+    open
+}
+
 /// 64 handshakes stalled on the TLS listener do not hold the plain one:
-/// the handshake bound is per listener.
+/// the handshake bound is per listener. The 64 transports are accepted
+/// (their `connection_opened` records) before the plain CONNECT is sent:
+/// the TLS listener's budget of handshakes is spent. Their deadline is
+/// twenty seconds, and every one of them is still open when the plain
+/// CONNACK has arrived: the CONNACK did not wait for a handshake to end.
+/// The 30 s read bound is a watchdog only.
 #[test]
 fn stalled_tls_handshakes_do_not_block_other_listener() {
     let dir = temp_dir("stalled");
@@ -371,7 +397,7 @@ fn stalled_tls_handshakes_do_not_block_other_listener() {
     let broker = Broker::start_in(
         dir.clone(),
         &format!(
-            "listener 0 127.0.0.1\nmax_connections 256\nallow_anonymous true\nlistener 0 127.0.0.1\nmax_connections 256\ncertfile {0}/server.crt\nkeyfile {0}/server.key\n",
+            "mqttiumd_tls_handshake_timeout 20\nmqttiumd_connect_timeout 30\nlistener 0 127.0.0.1\nmax_connections 256\nallow_anonymous true\nlistener 0 127.0.0.1\nmax_connections 256\ncertfile {0}/server.crt\nkeyfile {0}/server.key\n",
             dir.display()
         ),
         2,
@@ -380,17 +406,28 @@ fn stalled_tls_handshakes_do_not_block_other_listener() {
     let stalled: Vec<TcpStream> = (0..64)
         .map(|_| TcpStream::connect_timeout(&tls, Duration::from_secs(5)).unwrap())
         .collect();
-    // The handshake deadline is two seconds: well inside it.
-    std::thread::sleep(Duration::from_millis(200));
-    let started = Instant::now();
+    let watchdog = Instant::now() + Duration::from_secs(30);
+    while journal_count(&dir, "connection_opened") < stalled.len() {
+        assert!(
+            Instant::now() < watchdog,
+            "{} of the stalled handshakes accepted",
+            journal_count(&dir, "connection_opened")
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut stream = TcpStream::connect_timeout(&plain, Duration::from_secs(30)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    stream
+        .write_all(&connect_packet(5, "beside-stalled", true, None))
+        .unwrap();
+    assert_eq!(connack(&mut stream), Some((0, None)));
+    let open = stalled.iter().filter(|held| still_open(held)).count();
     assert_eq!(
-        plain_connack(plain, &connect_packet(5, "beside-stalled", true, None)),
-        Some((0, None))
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
+        (open, journal_count(&dir, "connection_closed")),
+        (stalled.len(), 0),
+        "a stalled handshake ended before the plain CONNACK"
     );
     drop(stalled);
 }
