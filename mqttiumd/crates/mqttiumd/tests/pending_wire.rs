@@ -72,6 +72,56 @@ impl Broker {
     }
 }
 
+impl Broker {
+    /// The connections the journal records closed, and the sessions it
+    /// records detached (`session_changed`, `Detached`: the durable end of
+    /// a connection whose session has an expiry).
+    fn ends(&self) -> (usize, usize) {
+        let journal = std::fs::read_to_string(self.dir.join("events.jsonl")).unwrap_or_default();
+        let events: Vec<serde_json::Value> = journal
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let closed = events
+            .iter()
+            .filter(|event| event["kind"] == "connection_closed")
+            .count();
+        let detached = events
+            .iter()
+            .filter(|event| {
+                event["kind"] == "session_changed" && event["details"]["action"] == "Detached"
+            })
+            .count();
+        (closed, detached)
+    }
+
+    /// Waits until the journal records one more closed connection than
+    /// `before` and, for the session of `client` with an expiry
+    /// (`expiring`), one more detached session, or the session no longer
+    /// stored (a broker that dropped it): the connection dropped since has
+    /// ended, and what follows meets its session offline, or none. A
+    /// session that never expires is not recorded detached. 30 s is a
+    /// watchdog only.
+    fn await_ended(&self, before: (usize, usize), expiring: Option<&[u8]>) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (closed, detached) = self.ends();
+            if closed > before.0
+                && expiring.is_none_or(|client| {
+                    detached > before.1 || inspect_session(self, client).is_none()
+                })
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the dropped connection did not end: {closed} closed, {detached} detached"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 impl Drop for Broker {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -1624,8 +1674,9 @@ fn an_unacknowledged_qos1_publish_is_sent_again() {
     );
     let orig_id = u16::from_be_bytes([sent_body[6], sent_body[7]]);
     // Not acknowledged: the connection is lost.
+    let ended = broker.ends();
     drop(first);
-    std::thread::sleep(Duration::from_millis(300));
+    broker.await_ended(ended, Some(b"unacknowledged"));
     let (mut second, present) = session(&broker, 0x00, b"unacknowledged");
     assert!(present, "conformance-guard: resumed");
     // Subscribe a marker filter without acknowledging replayed PUBLISHes yet,
@@ -1701,8 +1752,9 @@ fn a_redelivered_publish_has_dup_1() {
     );
     let id = [body[6], body[7]];
     // Not acknowledged: the connection is lost.
+    let ended = broker.ends();
     drop(first);
-    std::thread::sleep(Duration::from_millis(300));
+    broker.await_ended(ended, Some(b"redelivery"));
     let (mut second, present) = session(&broker, 0x00, b"redelivery");
     assert!(present, "conformance-guard: resumed");
     let again = second.read();
@@ -2013,8 +2065,9 @@ fn legacy_outgoing_identifiers_are_non_zero_and_unused() {
             && all_distinct(&ids),
         "conformance-assert: legacy-identifiers-unused (first sends {sent:02x?})"
     );
+    let ended = broker.ends();
     drop(subscriber);
-    std::thread::sleep(Duration::from_millis(300));
+    broker.await_ended(ended, None);
     let (mut resumed, present) = legacy_session(&broker, b"identifiers-legacy");
     assert!(present, "conformance-guard: resumed");
     // Each message is sent again once, under its own identifier: compared
@@ -2710,8 +2763,9 @@ fn a_legacy_redelivered_publish_has_dup_1() {
         "conformance-guard: first-send-qos1-dup0 ({sent:02x})"
     );
     let id = [body[6], body[7]];
+    let ended = broker.ends();
     drop(first);
-    std::thread::sleep(Duration::from_millis(300));
+    broker.await_ended(ended, None);
     let (mut second, present) = legacy_session(&broker, b"legacy-redelivery");
     assert!(present, "conformance-guard: resumed");
     let again = second.read();
@@ -2933,8 +2987,9 @@ fn a_session_with_an_expiry_is_kept_after_its_connection_closes() {
     assert!(!present, "conformance-guard: fresh-session");
     subscribe(&mut first, V5, 1, b"ke/t", 1, 1);
     // The network connection closes without DISCONNECT.
+    let ended = broker.ends();
     drop(first);
-    std::thread::sleep(Duration::from_millis(300));
+    broker.await_ended(ended, Some(b"kept-client"));
     let mut publisher = connected(&broker, V5, b"kept-publisher");
     publish_acknowledged(&mut publisher, V5, 7, b"ke/t", &[], b"kept");
     let (mut second, present) = session(&broker, 0x00, b"kept-client");
@@ -2988,8 +3043,9 @@ fn a_copy_whose_message_expiry_passed_offline_is_not_delivered() {
     let broker = Broker::start();
     let (mut first, _) = session(&broker, 0x02, b"expiry-client");
     subscribe(&mut first, V5, 1, b"mx/t", 1, 1);
+    let ended = broker.ends();
     drop(first);
-    std::thread::sleep(Duration::from_millis(300));
+    broker.await_ended(ended, Some(b"expiry-client"));
     let mut publisher = connected(&broker, V5, b"expiry-publisher");
     // Message Expiry Interval 1 s, then 600 s.
     publish_acknowledged(
@@ -3058,8 +3114,9 @@ fn a_held_copy_is_delivered_with_its_remaining_message_expiry() {
         let broker = Broker::start();
         let (mut first, _) = session(&broker, 0x02, b"remaining-client");
         subscribe(&mut first, V5, 1, b"rx/t", 1, 1);
+        let ended = broker.ends();
         drop(first);
-        std::thread::sleep(Duration::from_millis(300));
+        broker.await_ended(ended, Some(b"remaining-client"));
         let mut publisher = connected(&broker, V5, b"remaining-publisher");
         let sent = Instant::now();
         for (id, (interval, payload)) in (1..).zip(HELD) {
@@ -3117,8 +3174,9 @@ fn a_legacy_clean_session_0_resumes_the_stored_session() {
     };
     let (mut first, _) = legacy(&broker);
     subscribe(&mut first, V311, 1, b"lk/t", 1, 1);
+    let ended = broker.ends();
     drop(first);
-    std::thread::sleep(Duration::from_millis(300));
+    broker.await_ended(ended, None);
     // The publisher is MQTT 5: the 3.1.1 mutants leave it alone.
     let mut publisher = connected(&broker, V5, b"legacy-kept-publisher");
     publish_acknowledged(&mut publisher, V5, 3, b"lk/t", &[], b"kept");
