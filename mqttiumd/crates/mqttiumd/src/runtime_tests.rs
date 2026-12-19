@@ -87,6 +87,8 @@ enum TestWriter {
     /// The log store, its writer's loop run on a thread of the test that
     /// takes turns only when the test lets it (`TurnGate`).
     LogGated(Arc<TurnGate>),
+    /// The same for the durable store.
+    DurableGated(Arc<TurnGate>),
 }
 
 /// The turns of a writer whose loop a test runs: free until the test
@@ -174,13 +176,14 @@ impl TurnGate {
     }
 }
 
-/// A log writer whose loop runs on a thread of the test, through `gate`.
-fn log_writer_gated(
+/// A writer of `mode` whose loop runs on a thread of the test, through `gate`.
+fn writer_gated(
     path: PathBuf,
     events: Events,
     hooks: Hooks,
     cancel: Arc<AtomicBool>,
     gate: Arc<TurnGate>,
+    mode: crate::writer::StorageMode,
 ) -> Result<Writer, Failure> {
     let (writer, start) = Writer::stepped(
         path,
@@ -190,14 +193,14 @@ fn log_writer_gated(
         Arc::new(crate::session_time::SystemClock::new().unwrap()),
         None,
         false,
-        crate::writer::StorageMode::Log,
+        mode,
         0,
     )?;
     let exit = writer.stepped_exit_cell();
     // The thread ends with the writer's loop: `Writer::is_finished` reads
     // its exit.
     let _detached = thread::Builder::new()
-        .name("log-writer".into())
+        .name("gated-writer".into())
         .spawn(move || {
             let seam = Arc::clone(&gate);
             crate::writer::BEFORE_GROUP_COMMIT.with(|cell| {
@@ -284,7 +287,25 @@ fn with_runtime_at(
             0,
         ),
         TestWriter::LogGated(gate) => (
-            log_writer_gated(path, events.clone(), hooks.clone(), cancel.clone(), gate),
+            writer_gated(
+                path,
+                events.clone(),
+                hooks.clone(),
+                cancel.clone(),
+                gate,
+                crate::writer::StorageMode::Log,
+            ),
+            0,
+        ),
+        TestWriter::DurableGated(gate) => (
+            writer_gated(
+                path,
+                events.clone(),
+                hooks.clone(),
+                cancel.clone(),
+                gate,
+                crate::writer::StorageMode::Durable,
+            ),
             0,
         ),
         TestWriter::Sharded(count) => (
@@ -12007,6 +12028,8 @@ mod idle_shrink_retry;
 mod idle_shrink_wake;
 #[path = "runtime_tests/immediate_reply.rs"]
 mod immediate_reply;
+#[path = "runtime_tests/incomplete_stop.rs"]
+mod incomplete_stop;
 #[path = "runtime_tests/inflight_release.rs"]
 mod inflight_release;
 #[path = "runtime_tests/inline_notifications.rs"]
