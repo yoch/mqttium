@@ -7430,6 +7430,42 @@ mod tests {
         ));
     }
 
+    /// A delivery shard fills a connection's output only beside the places
+    /// the coordinator reserved for answers; the answers then take them.
+    #[test]
+    fn shard_writes_cannot_steal_reserved_answer_slots() {
+        let (connection, _peer) = manual_pair();
+        let (effect, key) = correlation(9).unwrap();
+        let inbox = ShardInbox::new(Wake::new(), 1, 1);
+        assert!(connection.install_shard_route(ShardIoRoute::new(
+            effect.owner,
+            key,
+            Arc::clone(&inbox)
+        )));
+        let shard = connection.outgoing_handle();
+        let write = |first: u8| Write {
+            expiry: None,
+            correlation: None,
+            bytes: FrameBytes::from(vec![first, 0]),
+            payload: None,
+            report: WriteReport::None,
+        };
+        assert_eq!(connection.reserve_answers(32, true), 32);
+        let mut written = 0;
+        while shard.try_send_outgoing(write(0x30)).is_ok() {
+            written += 1;
+        }
+        assert_eq!(
+            written,
+            OUTPUT_SLOTS - 32,
+            "the shard stops beside the reservations"
+        );
+        for _ in 0..32 {
+            connection.try_send_answer(write(0xd0)).unwrap();
+        }
+        assert_eq!(connection.reserved_answers(), 0);
+    }
+
     /// A delivery shard refused for the places reserved for answers waits;
     /// when the coordinator lowers the reservations it is woken, its frame
     /// takes a freed place, and the places still reserved stay refused.

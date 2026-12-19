@@ -566,3 +566,104 @@ fn multi_unit_subscribe_reserves_one_slot_until_suback() {
         },
     );
 }
+
+/// A client that does not read has exchange 7 awaiting its PUBREL. It
+/// sends a retained QoS 1 PUBLISH, whose admission waits for the store,
+/// then the PUBLISH of 7 again: the repeated PUBREC is held behind the
+/// PUBACK (record 0050) and keeps its place across dispatches, as the
+/// PUBACK does. Other frames fill the rest of the output; both answers
+/// then take their places, in order, and wait in no effect box.
+#[test]
+fn held_answer_keeps_reservation_until_released() {
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::LogGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let (connection, mut client) = connected(runtime, b"held-answer");
+            client
+                .write_all(&[0x34, 7, 0, 1, b'q', 0, 7, 0, b'v'])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut client), (0x50, vec![0, 7]));
+            until(runtime, |r| r.inflight.is_empty());
+            runtime.peers[&connection].io.hold_output(true);
+            gate.close();
+            client
+                .write_all(&[0x33, 7, 0, 1, b't', 0, 1, 0, b'v'])
+                .unwrap();
+            until(runtime, |r| r.inflight.len() == 1);
+            client
+                .write_all(&[0x3c, 7, 0, 1, b'q', 0, 7, 0, b'v'])
+                .unwrap();
+            until(runtime, |r| r.owner.has_held_answers());
+            for _ in 0..3 {
+                pump(runtime);
+            }
+            assert!(
+                runtime.owner.has_held_answers(),
+                "the repeated PUBREC is held"
+            );
+            assert_eq!(runtime.peers[&connection].io.reserved_answers(), 2);
+            assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS - 2);
+            gate.free();
+            until(runtime, |r| {
+                r.inflight.is_empty() && !r.owner.has_held_answers()
+            });
+            settle(runtime);
+            let owed = owed_frames(runtime, connection);
+            let reserved = runtime.peers[&connection].io.reserved_answers();
+            runtime.peers[&connection].io.hold_output(false);
+            assert_eq!(owed, 0, "an answer waits in the effect box");
+            assert_eq!(reserved, 0);
+            for _ in 0..net::OUTPUT_SLOTS - 2 {
+                assert_eq!(read_frame(&mut client).0, 0x30);
+            }
+            assert_eq!(read_frame(&mut client), (0x40, vec![0, 1, 0x10]));
+            assert_eq!(read_frame(&mut client), (0x50, vec![0, 7]));
+        },
+    );
+}
+
+/// A client that does not read releases its QoS 2 PUBLISH: the PUBCOMP
+/// waits for the durable termination of the exchange across dispatches
+/// and keeps its place meanwhile. Other frames fill the rest of the
+/// output; the PUBCOMP then takes its place and waits in no effect box.
+#[test]
+fn pubrel_awaiting_termination_keeps_reservation() {
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::LogGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let (connection, mut client) = connected(runtime, b"releaser");
+            client
+                .write_all(&[0x34, 7, 0, 1, b't', 0, 1, 0, b'v'])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut client), (0x50, vec![0, 1]));
+            until(runtime, |r| r.inflight.is_empty());
+            runtime.peers[&connection].io.hold_output(true);
+            gate.close();
+            client.write_all(&[0x62, 2, 0, 1]).unwrap();
+            until(runtime, |r| r.inflight.len() == 1);
+            for _ in 0..3 {
+                pump(runtime);
+            }
+            assert_eq!(runtime.peers[&connection].io.reserved_answers(), 1);
+            assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS - 1);
+            gate.free();
+            until(runtime, |r| r.inflight.is_empty());
+            settle(runtime);
+            let owed = owed_frames(runtime, connection);
+            let reserved = runtime.peers[&connection].io.reserved_answers();
+            runtime.peers[&connection].io.hold_output(false);
+            assert_eq!(owed, 0, "the PUBCOMP waits in the effect box");
+            assert_eq!(reserved, 0);
+            for _ in 0..net::OUTPUT_SLOTS - 1 {
+                assert_eq!(read_frame(&mut client).0, 0x30);
+            }
+            assert_eq!(read_frame(&mut client).0, 0x70);
+        },
+    );
+}
