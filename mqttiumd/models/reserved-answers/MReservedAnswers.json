@@ -35,6 +35,18 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/net.rs",
       "test": "a_lowered_reservation_wakes_the_shard_it_refused"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+      "test": "held_answer_keeps_reservation_until_released"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+      "test": "pubrel_awaiting_termination_keeps_reservation"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "test": "shard_writes_cannot_steal_reserved_answer_slots"
     }
   ],
   "witnesses": {},
@@ -88,6 +100,10 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
           "test": "answers_taken_with_room_another_frame_then_takes_pin_the_box"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+          "test": "shard_writes_cannot_steal_reserved_answer_slots"
         }
       ]
     },
@@ -104,6 +120,14 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
           "test": "multi_unit_subscribe_reserves_one_slot_until_suback"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+          "test": "held_answer_keeps_reservation_until_released"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+          "test": "pubrel_awaiting_termination_keeps_reservation"
         }
       ]
     },

@@ -27,8 +27,8 @@ the packets the coordinator took (product guide, "Bounds and transport").
 | `repaired-unread` | repaired | pass | |
 | `repaired-reading` | repaired | pass | |
 | `guard-no-reconcile` | guard | `ReservedWithinOwed` violated | `reserved_answers_never_leak_on_error_or_close` |
-| `guard-shard-ignores-reservation` | guard | `QueueAndReservedFit` violated | `answers_taken_with_room_another_frame_then_takes_pin_the_box` |
-| `guard-drop-store-pending-owed` | guard | `AnswersHavePlaces` violated | `persisted_qos1_publish_keeps_reservation_across_dispatches`, `multi_unit_subscribe_reserves_one_slot_until_suback` |
+| `guard-shard-ignores-reservation` | guard | `QueueAndReservedFit` violated | `answers_taken_with_room_another_frame_then_takes_pin_the_box`, `shard_writes_cannot_steal_reserved_answer_slots` |
+| `guard-drop-store-pending-owed` | guard | `AnswersHavePlaces` violated | `persisted_qos1_publish_keeps_reservation_across_dispatches`, `multi_unit_subscribe_reserves_one_slot_until_suback`, `held_answer_keeps_reservation_until_released`, `pubrel_awaiting_termination_keeps_reservation` |
 | `guard-lost-wake-on-lower` | guard | `NoStrandedWaiter` violated | `a_lowered_reservation_wakes_the_shard_it_refused` |
 | `reach-contended-answer` | reach | `NoContendedAnswerWitness` violated | |
 
