@@ -22,7 +22,6 @@ reactor-wake/MLaneOwed
 reactor-wake/MReactorWake
 reactor-wake/MWake
 reactor-wake/MWakeHold
-ready-deadline/MDeadlineWait
 ready-deadline/MReadyWork
 retained/MRetainedOwnership
 scan-frontier/MScanFrontier
