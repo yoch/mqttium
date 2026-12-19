@@ -2281,6 +2281,22 @@ fn the_tls_handshake_limit() {
         });
         control.ping();
         last.ping();
+        // Every slot is held: the 64 silent connections are taken.
+        let start = Instant::now();
+        while broker
+            .events_after(mark)
+            .iter()
+            .filter(|e| kind(e) == "connection_opened")
+            .count()
+            < TLS_HANDSHAKES
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the 64 silent handshakes were not taken"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Time for the 65th to reach the listener's backlog.
         std::thread::sleep(Duration::from_millis(300));
         // One silent connection leaves: its slot frees.
         drop(silent.remove(0));
