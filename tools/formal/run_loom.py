@@ -21,10 +21,10 @@ panic ... ok``); the environment is passed on unchanged.
 
 Usage, from the repository root::
 
-    python tools/formal/run_loom.py --release --bound 600
+    python tools/formal/run_loom.py --bound 5000
     python tools/formal/run_loom.py --list
-    python tools/formal/run_loom.py --release --bound 600 --prefix auth::pool:: --prefix loom_counters_
-    python tools/formal/run_loom.py --binary PATH --bound 600   # an existing test binary
+    python tools/formal/run_loom.py --bound 5000 --prefix auth::pool:: --prefix loom_counters_
+    python tools/formal/run_loom.py --binary PATH --bound 5000  # an existing test binary
 
 A prefix selects a harness whose path (``net::loom_tests::loom_...``) or
 function name starts with it. Standard library only.

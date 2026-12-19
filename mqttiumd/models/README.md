@@ -132,13 +132,23 @@ operator (a disjunct of `Next` quantified over a variable) is written
 
 CI checks each model directory in a job of its own (`models
 (<directory>)`, listed from the tree by `check_models.py --directories`),
-next to one job for the model files and kept traces and one for Loom. A
-configuration stays within 10 minutes on one TLC worker; `run_tlc.py` stops
-it at `--timeout` (900 s by default) and reports `timeout`, a failure. A
-directory stays within 45 minutes; the job's limit is 60 minutes and a
-directory over it fails, it is never cut short and counted as passed. A
-directory that outgrows its budget is split, or its configurations are
-reduced, in the change that makes it grow.
+next to one job for the model files and kept traces and one for Loom. Each
+limit is twice the wall time measured on a shared 4-core ARM board,
+rounded up; the workflow states the measurements.
+
+- A configuration stays within 900 s on one TLC worker (the slowest
+  measured, `MDeadlineWait-repaired-liveness-lane`, took 279 s):
+  `run_tlc.py` stops it at `--timeout` (900 s by default) and reports
+  `timeout`, a failure.
+- A directory stays within 40 minutes, its job's limit (the slowest
+  measured, `ready-deadline`, took 1,106 s).
+- A Loom harness stays within 5,000 s (`run_loom.py --bound`; the slowest
+  measured took 2,462 s), and all of them, with the build, within the
+  `loom` job's 210 minutes.
+
+Over its limit a check fails; it is never cut short and counted as
+passed. A directory or harness that outgrows its budget is split, or its
+bounds reduced, in the change that makes it grow.
 
 ## Before pushing a concurrent mechanism
 
@@ -147,7 +157,7 @@ From `mqttiumd/`, on the head to push:
 ```bash
 MQTTIUM_MODELS_GATE=1 python -B models/check_models.py   # the acceptance gate
 python ../tools/formal/run_tlc.py --models-dir models/<directory>   # TLC, coverage of repaired configurations
-python ../tools/formal/run_loom.py --bound 900 --prefix <module path or loom_ name>
+python ../tools/formal/run_loom.py --bound 5000 --prefix <module path or loom_ name>
 ```
 
 The first takes seconds; the second runs every configuration of the

@@ -169,11 +169,17 @@ jobs:
           path: ${{ runner.temp }}/campaigns
           if-no-files-found: warn
 
+  # The time limits of the formal jobs below are twice the wall time
+  # measured on a 4-core ARM board shared with other runs (so an upper
+  # bound for it), rounded up. The hosted ubuntu-24.04 runner was not
+  # timed; the limits assume a core of it is no slower than one of that
+  # board, and each check runs on one core.
   model-files:
     name: model files and kept traces
     runs-on: ubuntu-24.04
-    # Provisional: to be sized from one timed pass on a quiet machine.
-    timeout-minutes: 30
+    # Measured: test_check_models.py 1,387 s, test_check_trace.py 2,356 s,
+    # check_trace.py --kept 84 s, the gate a few seconds: 64 minutes.
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -226,9 +232,12 @@ jobs:
     name: models (${{ matrix.directory }})
     needs: model-directories
     runs-on: ubuntu-24.04
-    # Provisional (largest directory measured about 40 min on a loaded
-    # ARM board); to be sized from one timed pass on a quiet machine.
-    timeout-minutes: 60
+    # Measured, the slowest directories: ready-deadline 1,106 s (its
+    # slowest configuration 279 s), read-deferral 722 s, auth-pool 691 s,
+    # policy-reload 290 s; the other directories ran together, with the
+    # checkers' self-tests, within the 30 minutes of the single job this
+    # matrix replaced.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -254,9 +263,10 @@ jobs:
   loom:
     name: loom
     runs-on: ubuntu-24.04
-    # Provisional: the slowest debug harness measured by its author took
-    # 737 s; to be sized from one timed pass on a quiet machine.
-    timeout-minutes: 120
+    # Measured, debug: the build 8 minutes, the 93 harnesses 5,802 s, the
+    # slowest loom_acceptor_lanes_of_two_acceptors_deliver_both_items
+    # 2,462 s: 105 minutes; the bound of one harness is twice the slowest.
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -273,7 +283,7 @@ jobs:
       - name: The Loom runner reads libtest and cargo as it claims
         run: python -B ../tools/formal/test_run_loom.py
       - name: Every Loom harness, alone, within its bound
-        run: python -B ../tools/formal/run_loom.py --bound 900
+        run: python -B ../tools/formal/run_loom.py --bound 5000
 
   # Everything under mqttiumd/proofs/ is a workspace of its own: the checks
   # of the `contracts` job do not see it, and this job is its only
