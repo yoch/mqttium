@@ -629,6 +629,50 @@ class Acceptance(unittest.TestCase):
             "'non_product' belongs to a comparison configuration",
         )
 
+    def test_a_guard_may_name_a_neighbouring_test_and_how_it_differs(self) -> None:
+        def guard(**neighbour: object) -> Callable[[dict], None]:
+            def change_data(data: dict) -> None:
+                config = config_of(data, "released-skip-count")
+                config.pop("replayed_by")
+                config.pop("fixed_by")
+                config.update(kind="guard", neighbour=neighbour)
+
+            return change_data
+
+        test = {"file": OWNER_TESTS, "test": OWNER_TEST}
+        report = self.passes(accepted(guard(tests=[test], differs="another order of the steps")))
+        self.assertIn("accept: MAccept consistent, 1 guards with neighbouring evidence", report)
+        for differs in ({}, {"differs": ""}, {"differs": "  "}):
+            self.refused(
+                accepted(guard(tests=[test], **differs)),
+                "'neighbour' says how its schedule differs ('differs')",
+            )
+        self.refused(
+            accepted(guard(tests=[{"file": OWNER_TESTS, "test": "no_such_test"}], differs="x")),
+            f"neighbour no_such_test is not a test of {OWNER_TESTS}",
+        )
+        self.refused(
+            accepted(guard(tests=[{"file": LOOM_TESTS, "test": LOOM_TEST}], differs="x")),
+            f"neighbour file {LOOM_TESTS} is not in 'tests'",
+        )
+
+        def with_pending(data: dict) -> None:
+            guard(tests=[test], differs="x")(data)
+            config_of(data, "released-skip-count")["pending"] = {
+                "date": "2026-12-18",
+                "reason": "the replay is being written",
+            }
+
+        self.refused(accepted(with_pending), "'neighbour' and 'pending' exclude each other")
+        self.refused(
+            accepted(
+                lambda data: config_of(data, "released-skip-count").update(
+                    neighbour={"tests": [test], "differs": "x"}
+                )
+            ),
+            "'neighbour' belongs to a guard configuration, not a released one",
+        )
+
     def test_replay_test_pending_is_refused_under_head(self) -> None:
         def pending(directory: Path) -> None:
             readme = directory / "README.md"

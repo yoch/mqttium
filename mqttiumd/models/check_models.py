@@ -56,8 +56,12 @@ Acceptance 2 (README.md, "Acceptance of a model", holds the reference):
   ``proposed``;
 * evidence: ``released`` and ``guard`` name ``replayed_by`` (test
   functions of files in ``tests``, found as for ``replays``) or
-  ``verified_by`` (Loom test functions, found the same way); a
-  ``comparison`` may instead state ``non_product``; ``REPLAY-TEST-PENDING``
+  ``verified_by`` (Loom test functions, found the same way); a ``guard``
+  may instead name ``neighbour``: tests found as for ``replayed_by`` that
+  catch the same mutation by another schedule, and ``differs``, how that
+  schedule differs; never with ``pending``, and counted on the directory's
+  summary line; a ``comparison`` may instead state ``non_product``;
+  ``REPLAY-TEST-PENDING``
   in the sidecar or the README is refused under ``head``;
 * deadlock: no ``repaired`` configuration sets ``CHECK_DEADLOCK FALSE``;
   any other that does states ``allow_deadlock``;
@@ -462,6 +466,9 @@ def check_replays(name: str, sidecar: dict[str, object], tests: list[str]) -> li
 # What a run could not check (no git, a shallow clone, a pending replay):
 # printed on stdout as SKIPPED or PENDING, a defect under the gate.
 SKIPPED: list[str] = []
+# The guards whose evidence is a neighbouring test (``neighbour``), as
+# ``Module/config``: counted on each directory's summary line.
+NEIGHBOURS: list[str] = []
 
 
 def _switch(name: str) -> bool:
@@ -530,10 +537,28 @@ def _evidence(where: str, key: str, items: object, tests: list[str]) -> list[str
     defects = []
     for item in items:
         file, test = item["file"], item["test"]
-        if key == "replayed_by" and file not in tests:
+        if key in ("replayed_by", "neighbour") and file not in tests:
             defects.append(f"{where}: {key} file {file} is not in 'tests'")
         elif not _test_function(file, test):
             defects.append(f"{where}: {key} {test} is not a test of {file}")
+    return defects
+
+
+def _neighbour(where: str, kind: str, entry: dict[str, object], tests: list[str]) -> list[str]:
+    """``neighbour``: a guard's test that catches the same mutation by another
+    schedule, with ``differs`` saying how that schedule differs."""
+    if kind != "guard":
+        return [f"{where}: 'neighbour' belongs to a guard configuration, not a {kind} one"]
+    if "pending" in entry:
+        return [f"{where}: 'neighbour' and 'pending' exclude each other"]
+    value = entry["neighbour"]
+    if not isinstance(value, dict):
+        return [f"{where}: 'neighbour' is {{tests: [{{file, test}}], differs}}"]
+    differs = value.get("differs")
+    defects = []
+    if not (isinstance(differs, str) and differs.strip()):
+        defects.append(f"{where}: 'neighbour' says how its schedule differs ('differs')")
+    defects.extend(_evidence(where, "neighbour", value.get("tests"), tests))
     return defects
 
 
@@ -649,7 +674,13 @@ def _evidence_rules(where: str, kind: str, entry: dict[str, object], tests: list
             defects.append(f"{where}: 'non_product' states its reason")
         else:
             evidence.append("non_product")
-    if "pending" in entry:
+    if "neighbour" in entry:
+        found = _neighbour(where, kind, entry, tests)
+        defects.extend(found)
+        if not found:
+            evidence.append("neighbour")
+            NEIGHBOURS.append(where)
+    if "pending" in entry and "neighbour" not in entry:
         found = _pending(where, entry["pending"])
         defects.extend(found)
         if not found:
@@ -658,6 +689,8 @@ def _evidence_rules(where: str, kind: str, entry: dict[str, object], tests: list
         accepted = "replayed_by or verified_by"
         if kind == "comparison":
             accepted += " or non_product"
+        if kind == "guard":
+            accepted += " or neighbour"
         defects.append(f"{where}: a {kind} configuration names its evidence: {accepted}")
     return defects
 
@@ -907,6 +940,7 @@ def all_sidecars(directories: list[Path]) -> dict[str, dict[str, object]]:
 
 def main(root: Path = MODELS) -> int:
     SKIPPED.clear()
+    NEIGHBOURS.clear()
     directories = model_directories(root)
     if not directories:
         print(f"no model directory under {root}", file=sys.stderr)
@@ -923,7 +957,9 @@ def main(root: Path = MODELS) -> int:
         return 1
     for directory in directories:
         sidecars = sorted(path.stem for path in directory.glob("*.json"))
-        print(f"{directory.name}: {', '.join(sidecars)} consistent")
+        held = sum(where.split("/", 1)[0] in sidecars for where in NEIGHBOURS)
+        tail = f", {held} guards with neighbouring evidence" if held else ""
+        print(f"{directory.name}: {', '.join(sidecars)} consistent{tail}")
     return 0
 
 

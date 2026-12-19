@@ -70,6 +70,7 @@ interleaving: those remain for the reader.
 | `fixed_by` | `released` | the commit of the repair, an ancestor of `HEAD`; `null` only while `proposed` |
 | `replayed_by` | `released`, `guard`, `comparison` | `[{file, test}]`: a test function of a file listed in `tests` |
 | `verified_by` | same | `[{file, test}]`: a Loom test function |
+| `neighbour` | `guard` only | `{tests: [{file, test}], differs}`: a test that catches the same mutation in the product by a different schedule (files listed in `tests`); `differs` says how the schedule differs from the configuration's counterexample; never with `pending`; each directory's summary line counts them |
 | `non_product` | `comparison` only | the reason it is not evidence about the product |
 | `pending` | instead of evidence | `{date, reason}`; accepted only with `MQTTIUM_MODELS_ALLOW_PENDING=1`, never by the gate |
 | `allow_deadlock` | any but `repaired` | the reason, required exactly when the `.cfg` sets `CHECK_DEADLOCK FALSE` |
@@ -78,8 +79,8 @@ interleaving: those remain for the reader.
 | `witnesses` | sidecar | `{property: [reach configurations]}` for every property with `~>` that a configuration must satisfy |
 | `lint_exceptions` | sidecar | `[{rule, subject, reason}]`: suppresses exactly one static finding |
 
-`released` and `guard` name `replayed_by` or `verified_by`; a `comparison`
-names one of them or `non_product`. `REPLAY-TEST-PENDING` in the sidecar or
+`released` and `guard` name `replayed_by` or `verified_by`; a `guard` may
+instead name `neighbour`; a `comparison` names one of them or `non_product`. `REPLAY-TEST-PENDING` in the sidecar or
 the README is refused under `head`. An action that TLC cannot name after an
 operator (a disjunct of `Next` quantified over a variable) is written
 `Next@L`, `L` the line where the disjunct starts.
