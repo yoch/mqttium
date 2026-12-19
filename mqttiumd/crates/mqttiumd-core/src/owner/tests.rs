@@ -5,7 +5,6 @@ impl super::Answers {
     }
 }
 
-use super::recovery_reference::run;
 use super::*;
 use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, InboundPhase, OwnerAuthority, SubmitResult};
@@ -4434,14 +4433,23 @@ fn the_facts_of_one_kind_are_the_run_they_form_on_a_page() {
         }
     }
     let end = facts.len();
-    assert_eq!(run(&facts, &starts, FactRank::Route, end), &facts[3..5]);
-    assert_eq!(run(&facts, &starts, FactRank::Session, end), &facts[5..8]);
-    assert_eq!(run(&facts, &starts, FactRank::Session, 6), &facts[5..6]);
     assert_eq!(
-        run(&facts, &starts, FactRank::InboundExchange, end),
+        super::recovery_reference::run(&facts, &starts, FactRank::Route, end),
+        &facts[3..5]
+    );
+    assert_eq!(
+        super::recovery_reference::run(&facts, &starts, FactRank::Session, end),
+        &facts[5..8]
+    );
+    assert_eq!(
+        super::recovery_reference::run(&facts, &starts, FactRank::Session, 6),
+        &facts[5..6]
+    );
+    assert_eq!(
+        super::recovery_reference::run(&facts, &starts, FactRank::InboundExchange, end),
         &facts[8..]
     );
-    assert!(run(&facts, &starts, FactRank::Operation, end).is_empty());
+    assert!(super::recovery_reference::run(&facts, &starts, FactRank::Operation, end).is_empty());
 }
 
 // ----- Audit of the first wave -----
