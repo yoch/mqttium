@@ -83,6 +83,10 @@ pub(super) struct Reload {
     /// Tests: the size of a page of the purge.
     #[cfg(test)]
     pub(super) test_page_rows: Option<usize>,
+    /// Tests: called in each pass between the reading of the writer's
+    /// results and the event's step (`Runtime::turn_from`).
+    #[cfg(test)]
+    pub(super) test_mid_pass: Option<fn(&Runtime<'_>)>,
 }
 
 /// A reload under way, from its parse to the end of its work; or the

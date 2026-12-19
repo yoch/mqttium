@@ -2608,6 +2608,10 @@ impl Runtime<'_> {
         }
         #[cfg(feature = "model-trace")]
         self.trace_head();
+        #[cfg(test)]
+        if let Some(hook) = self.reload.test_mid_pass {
+            hook(self);
+        }
         if self.reload.event.is_some() {
             self.reload_progress(now)?;
         }
