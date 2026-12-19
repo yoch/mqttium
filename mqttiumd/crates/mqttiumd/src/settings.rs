@@ -119,7 +119,10 @@ pub struct Bounds {
     /// How long the coordinator waits for the writer to stop before it
     /// reports the stop incomplete (`writer_deadline`).
     pub stop: Duration,
-    /// The time a connection has from its acceptance to its CONNACK.
+    /// The time a connection has from its acceptance to the reception of
+    /// its CONNECT, and then, from the instant the broker takes that
+    /// CONNECT, the budget of what the broker does for it up to the
+    /// CONNACK.
     pub connect: Duration,
     /// How long a packet may wait for a credit while the broker returns
     /// none before its connection is closed with `input_capacity`.
@@ -223,7 +226,7 @@ pub const NATIVE: &[Native] = &[
         min: 1,
         max: 60,
         unit: "seconds",
-        bounds: "time from a connection's acceptance to its CONNACK before it is closed",
+        bounds: "time from a connection's acceptance to the reception of its CONNECT, then from the taking of that CONNECT to its CONNACK, before `connect_deadline` closes it",
         set: |settings, value| settings.bounds.connect = Duration::from_secs(value),
         get: |settings| settings.bounds.connect.as_secs(),
     },
