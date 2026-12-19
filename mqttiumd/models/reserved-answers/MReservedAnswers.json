@@ -1,0 +1,129 @@
+{
+  "module": "MReservedAnswers.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The places of one connection's output queue reserved for the answers of the packets the coordinator took (net.rs ConnCore::reserve_answers, try_send, lower_reserved_answers, pop_outgoing_batch_locked; runtime.rs Runtime::answer_held, end_answer_visit, reconcile_answers, held_answers, count_queued_answers; mqttiumd-core Owner::owed_answers): a packet answered with a frame is taken only with a reserved place, an answer takes any free place and pays its reservation, every other frame (a delivery shard's, the coordinator's deliveries) takes a place only beside the reservations and otherwise waits to be woken, and after each dispatch the reservations are lowered, never raised, to the answers still owed in the lanes, the owner (the store or the answer's turn) and the effect box. Safety: the queue and the reservations fit the queue; after a reconciliation no reservation outlives its answer and every answer owed has its place; a producer waits only while no place is free beside the reservations. Not modelled: memory orderings (every step runs under the outgoing lock or, without a delivery shard, on the coordinator's thread alone), several connections, the shared effect box's own bound.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+    "mqttiumd/crates/mqttiumd/src/net.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+      "test": "answers_taken_with_room_another_frame_then_takes_pin_the_box"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+      "test": "reserved_answers_never_leak_on_error_or_close"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+      "test": "persisted_qos1_publish_keeps_reservation_across_dispatches"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+      "test": "healthy_qos2_256_pubrecs_unthrottled"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+      "test": "multi_unit_subscribe_reserves_one_slot_until_suback"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+      "test": "a_lowered_reservation_wakes_the_shard_it_refused"
+    }
+  ],
+  "witnesses": {},
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MReservedAnswers-repaired-unread.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "QueueAndReservedFit",
+        "ReservedWithinOwed",
+        "AnswersHavePlaces",
+        "NoStrandedWaiter"
+      ],
+      "disabled_actions": {
+        "ClientReads": "the client does not read in this configuration"
+      }
+    },
+    {
+      "config": "MReservedAnswers-repaired-reading.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "QueueAndReservedFit",
+        "ReservedWithinOwed",
+        "AnswersHavePlaces",
+        "NoStrandedWaiter"
+      ]
+    },
+    {
+      "config": "MReservedAnswers-guard-no-reconcile.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ReservedWithinOwed",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+          "test": "reserved_answers_never_leak_on_error_or_close"
+        }
+      ]
+    },
+    {
+      "config": "MReservedAnswers-guard-shard-ignores-reservation.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "QueueAndReservedFit",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+          "test": "answers_taken_with_room_another_frame_then_takes_pin_the_box"
+        }
+      ]
+    },
+    {
+      "config": "MReservedAnswers-guard-drop-store-pending-owed.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AnswersHavePlaces",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+          "test": "persisted_qos1_publish_keeps_reservation_across_dispatches"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
+          "test": "multi_unit_subscribe_reserves_one_slot_until_suback"
+        }
+      ]
+    },
+    {
+      "config": "MReservedAnswers-guard-lost-wake-on-lower.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoStrandedWaiter",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+          "test": "a_lowered_reservation_wakes_the_shard_it_refused"
+        }
+      ]
+    },
+    {
+      "config": "MReservedAnswers-reach-contended-answer.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoContendedAnswerWitness"
+    }
+  ]
+}

@@ -1,0 +1,210 @@
+-------------------------- MODULE MReservedAnswers --------------------------
+(***************************************************************************)
+(* MReservedAnswers: the places of one connection's output queue reserved *)
+(* for the answers of the packets the coordinator took, as written in      *)
+(* crates/mqttiumd/src/net.rs (`ConnCore::reserve_answers`,                *)
+(* `ConnCore::try_send`, `ConnCore::lower_reserved_answers`,               *)
+(* `pop_outgoing_batch_locked`) and runtime.rs (`Runtime::answer_held`,    *)
+(* `Runtime::end_answer_visit`, `Runtime::reconcile_answers`,              *)
+(* `Runtime::held_answers`, `Runtime::count_queued_answers`), with the     *)
+(* owner's counts of mqttiumd-core (`Owner::owed_answers`).                *)
+(*                                                                         *)
+(* Scope: one connection, counts only. The coordinator takes packets that  *)
+(* its client is answered for with a frame (`TakeAnswer`), each with one   *)
+(* reserved place, or holds the packet when no place is free beside the    *)
+(* queued frames and the reservations. A taken packet's answer is owed     *)
+(* while it waits in a lane of the core (`inInput`), in the owner for the  *)
+(* store or its turn (`inStore`), or in the effect box (`inOutbox`); some  *)
+(* end owing nothing (a refusing PUBREC, an absorbed PUBREL, a close: the  *)
+(* two `Drops` actions). The coordinator queues an answer in any free      *)
+(* place (`SendAnswer`) and that place was reserved. Another producer (a   *)
+(* delivery shard, or the coordinator's deliveries) queues frames beside   *)
+(* the reservations only (`OtherWrite`), else waits to be woken. The       *)
+(* client reads, or not (`Reads`). After a dispatch the reservations are   *)
+(* lowered to the answers still owed (`Reconcile`), never raised; `dirty`  *)
+(* marks an answer dropped since the last one.                             *)
+(*                                                                         *)
+(* All of it runs under the `outgoing` lock, or on the coordinator's       *)
+(* thread when the connection has no delivery shard: each action is one   *)
+(* atomic step. Memory orderings are not modelled.                         *)
+(***************************************************************************)
+EXTENDS Naturals
+
+CONSTANTS Slots, MaxPkts, Backlog, Reads, Mutation
+
+ASSUME Slots \in Nat \ {0} /\ MaxPkts \in Nat /\ Backlog \in Nat
+ASSUME Reads \in BOOLEAN
+ASSUME Mutation \in {"none", "no_reconcile", "shard_ignores_reservation",
+                     "drop_store_pending_owed", "lost_wake_on_lower"}
+
+VARIABLES out, reserved, inInput, inStore, inOutbox, taken, backlog,
+          waiting, dirty
+
+vars == <<out, reserved, inInput, inStore, inOutbox, taken, backlog,
+          waiting, dirty>>
+
+Min(a, b) == IF a < b THEN a ELSE b
+
+Owed == inInput + inStore + inOutbox
+
+TypeOK ==
+    /\ out \in 0..Slots
+    /\ reserved \in 0..Slots
+    /\ inInput \in 0..MaxPkts
+    /\ inStore \in 0..MaxPkts
+    /\ inOutbox \in 0..MaxPkts
+    /\ taken \in 0..MaxPkts
+    /\ backlog \in 0..Backlog
+    /\ waiting \in BOOLEAN
+    /\ dirty \in BOOLEAN
+
+Init ==
+    /\ out = 0
+    /\ reserved = 0
+    /\ inInput = 0
+    /\ inStore = 0
+    /\ inOutbox = 0
+    /\ taken = 0
+    /\ backlog = Backlog
+    /\ waiting = FALSE
+    /\ dirty = FALSE
+
+\* A place opened: the producer that waits for one is woken (the take of
+\* `pop_outgoing_batch_locked`, or `lower_reserved_answers`).
+Wake(o, r) == IF waiting /\ o + r < Slots THEN FALSE ELSE waiting
+
+\* `Runtime::answer_held`: a packet answered with a frame is taken with a
+\* reserved place, or stays with its transport.
+TakeAnswer ==
+    /\ taken < MaxPkts
+    /\ out + reserved < Slots
+    /\ reserved' = reserved + 1
+    /\ inInput' = inInput + 1
+    /\ taken' = taken + 1
+    /\ UNCHANGED <<out, inStore, inOutbox, backlog, waiting, dirty>>
+
+\* The owner applies the packet: its answer goes to the store or waits its
+\* turn (`AdmissionPending`, `AnswerHeld`, `ReleasePending`...).
+EntersStore ==
+    /\ inInput > 0
+    /\ inInput' = inInput - 1
+    /\ inStore' = inStore + 1
+    /\ UNCHANGED <<out, reserved, inOutbox, taken, backlog, waiting, dirty>>
+
+\* The owner answers at once (a PINGRESP, a PUBCOMP 0x92).
+AnswerPlanned ==
+    /\ inInput > 0
+    /\ inInput' = inInput - 1
+    /\ inOutbox' = inOutbox + 1
+    /\ UNCHANGED <<out, reserved, inStore, taken, backlog, waiting, dirty>>
+
+\* The store answers: the frame is planned.
+StoreAnswers ==
+    /\ inStore > 0
+    /\ inStore' = inStore - 1
+    /\ inOutbox' = inOutbox + 1
+    /\ UNCHANGED <<out, reserved, inInput, taken, backlog, waiting, dirty>>
+
+\* A packet ends owing nothing in a lane (a PUBREC that refuses its
+\* delivery, a close that purges the lanes).
+InputDrops ==
+    /\ inInput > 0
+    /\ inInput' = inInput - 1
+    /\ dirty' = TRUE
+    /\ UNCHANGED <<out, reserved, inStore, inOutbox, taken, backlog, waiting>>
+
+\* An exchange ends owing nothing in the owner (a refused termination, the
+\* end of its session).
+StoreDrops ==
+    /\ inStore > 0
+    /\ inStore' = inStore - 1
+    /\ dirty' = TRUE
+    /\ UNCHANGED <<out, reserved, inInput, inOutbox, taken, backlog, waiting>>
+
+\* `Producer::CoordinatorAnswer`: an answer takes any free place; it was
+\* reserved, if one was.
+SendAnswer ==
+    /\ inOutbox > 0
+    /\ out < Slots
+    /\ out' = out + 1
+    /\ inOutbox' = inOutbox - 1
+    /\ reserved' = IF reserved > 0 THEN reserved - 1 ELSE 0
+    /\ UNCHANGED <<inInput, inStore, taken, backlog, waiting, dirty>>
+
+\* The room another producer sees: the places beside the reservations.
+OtherRoom ==
+    IF Mutation = "shard_ignores_reservation"
+    THEN out < Slots
+    ELSE out + reserved < Slots
+
+\* `Producer::Shard` (and the coordinator's deliveries): a frame beside the
+\* reservations, else the producer waits (`outgoing_waiter`).
+OtherWrite ==
+    /\ backlog > 0
+    /\ ~waiting
+    /\ IF OtherRoom
+       THEN /\ out' = out + 1
+            /\ backlog' = backlog - 1
+            /\ UNCHANGED waiting
+       ELSE /\ waiting' = TRUE
+            /\ UNCHANGED <<out, backlog>>
+    /\ UNCHANGED <<reserved, inInput, inStore, inOutbox, taken, dirty>>
+
+\* The client reads a frame.
+ClientReads ==
+    /\ Reads
+    /\ out > 0
+    /\ out' = out - 1
+    /\ waiting' = Wake(out - 1, reserved)
+    /\ UNCHANGED <<reserved, inInput, inStore, inOutbox, taken, backlog, dirty>>
+
+\* `Runtime::reconcile_answers` after a dispatch: lowered to the answers
+\* still owed, and a waiting producer woken.
+LoweredTo ==
+    IF Mutation = "drop_store_pending_owed"
+    THEN Min(reserved, inInput + inOutbox)
+    ELSE Min(reserved, Owed)
+
+Reconcile ==
+    /\ IF Mutation = "no_reconcile"
+       THEN UNCHANGED reserved
+       ELSE reserved' = LoweredTo
+    /\ IF Mutation = "lost_wake_on_lower"
+       THEN UNCHANGED waiting
+       ELSE waiting' = Wake(out, LoweredTo)
+    /\ dirty' = FALSE
+    /\ UNCHANGED <<out, inInput, inStore, inOutbox, taken, backlog>>
+
+Next ==
+    \/ TakeAnswer
+    \/ EntersStore
+    \/ AnswerPlanned
+    \/ StoreAnswers
+    \/ InputDrops
+    \/ StoreDrops
+    \/ SendAnswer
+    \/ OtherWrite
+    \/ ClientReads
+    \/ Reconcile
+
+Spec == Init /\ [][Next]_vars
+
+-----------------------------------------------------------------------------
+\* The queued frames and the reservations fit the queue.
+QueueAndReservedFit == out + reserved <= Slots
+
+\* After a reconciliation the reservations do not exceed the answers owed:
+\* none is kept for an answer that will never be queued.
+ReservedWithinOwed == ~dirty => reserved <= Owed
+
+\* After a reconciliation every answer owed has its place: no answer waits
+\* in the effect box for a place another frame took.
+AnswersHavePlaces == ~dirty => Owed <= Slots - out
+
+\* A producer waits only while no place is free beside the reservations.
+NoStrandedWaiter == waiting => out + reserved >= Slots
+
+\* Reach: an answer is planned while the queue holds another frame and
+\* the other producer waits.
+NoContendedAnswerWitness == ~(inOutbox > 0 /\ out > 0 /\ waiting)
+=============================================================================
