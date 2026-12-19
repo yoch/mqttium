@@ -351,9 +351,10 @@ What the model does not prove, and which test must carry it:
   finds the room and moves the token into the control inputs, out of the
   timers; and the control lane, no longer empty, keeps the coordinator
   unsettled (`Runtime::settled_core`, `runtime.rs:2853`), so `Progress`
-  is not hidden. Pending (2026-12-18), not yet on a branch:
-  `runtime_tests/loop_exits.rs::a_due_maintenance_deadline_without_control_room_is_queued_once_room_returns`
-  pins this scan-level behaviour.
+  is not hidden. `runtime_tests/loop_exits.rs::a_due_maintenance_deadline_without_control_room_is_queued_once_room_returns`
+  pins this scan-level behaviour, and
+  `runtime_tests/loop_exits.rs::a_due_deadline_without_an_ordinary_place_is_queued_once_room_returns`
+  the same for an ordinary deadline.
 - A token armed already due after the due scan (`reach-late-armed`): owed
   runtime test, a pass whose `drain_inputs` arms a deadline at or before
   the pass's clock; observe the served wait end at once (a zero wait, not
