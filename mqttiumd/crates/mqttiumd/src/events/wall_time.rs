@@ -109,7 +109,8 @@ mod tests {
     /// the days of the years and months before it: a second reading of the
     /// calendar, by another method.
     fn seconds(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> u64 {
-        let leap = |y: u64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let leap =
+            |y: u64| (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
         let mut days = (1970..year).map(|y| 365 + u64::from(leap(y))).sum::<u64>();
         let lengths = [
             31,
@@ -177,7 +178,7 @@ mod tests {
         // by 1 March; 2000 and 2400 are.
         for year in [2000, 2100, 2200, 2300, 2400] {
             let last = seconds(year, 2, 28, 23, 59, 59);
-            let leap = year % 400 == 0;
+            let leap = year.is_multiple_of(400);
             assert_eq!(
                 at(last + 1),
                 if leap {
@@ -198,7 +199,8 @@ mod tests {
     /// sample of instants within days, against the counting reader.
     #[test]
     fn every_day_to_the_year_9999_matches_the_counted_calendar() {
-        let leap = |y: u64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let leap =
+            |y: u64| (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
         let mut days = 0_u64;
         for year in 1970..=9999_u64 {
             let lengths = [
