@@ -24,26 +24,36 @@
 (* lowered to the answers still owed (`Reconcile`), never raised; `dirty`  *)
 (* marks an answer dropped since the last one.                             *)
 (*                                                                         *)
+(* With `Deliveries`, the coordinator also queues deliveries through the  *)
+(* effect box (`CoordDelivery`): the frames of one connection leave the     *)
+(* box in their order (`Outbox::dispatch`), so a delivery refused for want  *)
+(* of room holds every answer drafted behind it, and while it waits the     *)
+(* connection's input is not read (`cold_peer_prelude`, `blocked_output`).  *)
+(* A delivery drafted while answers are owed in the store and before they   *)
+(* are planned is ahead of them (`DeliveryAhead`).                          *)
+(*                                                                         *)
 (* All of it runs under the `outgoing` lock, or on the coordinator's       *)
 (* thread when the connection has no delivery shard: each action is one   *)
 (* atomic step. Memory orderings are not modelled.                         *)
 (***************************************************************************)
 EXTENDS Naturals
 
-CONSTANTS Slots, MaxPkts, Backlog, Reads, Mutation
+CONSTANTS Slots, MaxPkts, Backlog, Reads, Mutation, Deliveries
 
 ASSUME Slots \in Nat \ {0} /\ MaxPkts \in Nat /\ Backlog \in Nat
-ASSUME Reads \in BOOLEAN
+ASSUME Reads \in BOOLEAN /\ Deliveries \in BOOLEAN
 ASSUME Mutation \in {"none", "no_reconcile", "shard_ignores_reservation",
                      "drop_store_pending_owed", "lost_wake_on_lower"}
 
 VARIABLES out, reserved, inInput, inStore, inOutbox, taken, backlog,
-          waiting, dirty
+          waiting, dirty, delivered, delivBlocked
 
 vars == <<out, reserved, inInput, inStore, inOutbox, taken, backlog,
-          waiting, dirty>>
+          waiting, dirty, delivered, delivBlocked>>
 
 Min(a, b) == IF a < b THEN a ELSE b
+
+deliv == <<delivered, delivBlocked>>
 
 Owed == inInput + inStore + inOutbox
 
@@ -57,6 +67,8 @@ TypeOK ==
     /\ backlog \in 0..Backlog
     /\ waiting \in BOOLEAN
     /\ dirty \in BOOLEAN
+    /\ delivered \in BOOLEAN
+    /\ delivBlocked \in BOOLEAN
 
 Init ==
     /\ out = 0
@@ -68,6 +80,8 @@ Init ==
     /\ backlog = Backlog
     /\ waiting = FALSE
     /\ dirty = FALSE
+    /\ delivered = FALSE
+    /\ delivBlocked = FALSE
 
 \* A place opened: the producer that waits for one is woken (the take of
 \* `pop_outgoing_batch_locked`, or `lower_reserved_answers`).
@@ -76,12 +90,14 @@ Wake(o, r) == IF waiting /\ o + r < Slots THEN FALSE ELSE waiting
 \* `Runtime::answer_held`: a packet answered with a frame is taken with a
 \* reserved place, or stays with its transport.
 TakeAnswer ==
+    /\ ~delivBlocked
     /\ taken < MaxPkts
     /\ out + reserved < Slots
     /\ reserved' = reserved + 1
     /\ inInput' = inInput + 1
     /\ taken' = taken + 1
     /\ UNCHANGED <<out, inStore, inOutbox, backlog, waiting, dirty>>
+    /\ UNCHANGED deliv
 
 \* The owner applies the packet: its answer goes to the store or waits its
 \* turn (`AdmissionPending`, `AnswerHeld`, `ReleasePending`...).
@@ -90,6 +106,7 @@ EntersStore ==
     /\ inInput' = inInput - 1
     /\ inStore' = inStore + 1
     /\ UNCHANGED <<out, reserved, inOutbox, taken, backlog, waiting, dirty>>
+    /\ UNCHANGED deliv
 
 \* The owner answers at once (a PINGRESP, a PUBCOMP 0x92).
 AnswerPlanned ==
@@ -97,6 +114,7 @@ AnswerPlanned ==
     /\ inInput' = inInput - 1
     /\ inOutbox' = inOutbox + 1
     /\ UNCHANGED <<out, reserved, inStore, taken, backlog, waiting, dirty>>
+    /\ UNCHANGED deliv
 
 \* The store answers: the frame is planned.
 StoreAnswers ==
@@ -104,6 +122,7 @@ StoreAnswers ==
     /\ inStore' = inStore - 1
     /\ inOutbox' = inOutbox + 1
     /\ UNCHANGED <<out, reserved, inInput, taken, backlog, waiting, dirty>>
+    /\ UNCHANGED deliv
 
 \* A packet ends owing nothing in a lane (a PUBREC that refuses its
 \* delivery, a close that purges the lanes).
@@ -112,6 +131,7 @@ InputDrops ==
     /\ inInput' = inInput - 1
     /\ dirty' = TRUE
     /\ UNCHANGED <<out, reserved, inStore, inOutbox, taken, backlog, waiting>>
+    /\ UNCHANGED deliv
 
 \* An exchange ends owing nothing in the owner (a refused termination, the
 \* end of its session).
@@ -120,16 +140,19 @@ StoreDrops ==
     /\ inStore' = inStore - 1
     /\ dirty' = TRUE
     /\ UNCHANGED <<out, reserved, inInput, inOutbox, taken, backlog, waiting>>
+    /\ UNCHANGED deliv
 
 \* `Producer::CoordinatorAnswer`: an answer takes any free place; it was
 \* reserved, if one was.
 SendAnswer ==
     /\ inOutbox > 0
+    /\ ~delivBlocked
     /\ out < Slots
     /\ out' = out + 1
     /\ inOutbox' = inOutbox - 1
     /\ reserved' = IF reserved > 0 THEN reserved - 1 ELSE 0
     /\ UNCHANGED <<inInput, inStore, taken, backlog, waiting, dirty>>
+    /\ UNCHANGED deliv
 
 \* The room another producer sees: the places beside the reservations.
 OtherRoom ==
@@ -149,6 +172,7 @@ OtherWrite ==
        ELSE /\ waiting' = TRUE
             /\ UNCHANGED <<out, backlog>>
     /\ UNCHANGED <<reserved, inInput, inStore, inOutbox, taken, dirty>>
+    /\ UNCHANGED deliv
 
 \* The client reads a frame.
 ClientReads ==
@@ -157,6 +181,7 @@ ClientReads ==
     /\ out' = out - 1
     /\ waiting' = Wake(out - 1, reserved)
     /\ UNCHANGED <<reserved, inInput, inStore, inOutbox, taken, backlog, dirty>>
+    /\ UNCHANGED deliv
 
 \* `Runtime::reconcile_answers` after a dispatch: lowered to the answers
 \* still owed, and a waiting producer woken.
@@ -174,6 +199,35 @@ Reconcile ==
        ELSE waiting' = Wake(out, LoweredTo)
     /\ dirty' = FALSE
     /\ UNCHANGED <<out, inInput, inStore, inOutbox, taken, backlog>>
+    /\ UNCHANGED deliv
+
+\* `Effect::EmitPublish` of the coordinator, drafted ahead of the answers
+\* still owed in the store (`DeliveryAhead`): queued beside the
+\* reservations, or refused, and then it holds every frame of its
+\* connection drafted behind it.
+CoordDelivery ==
+    /\ Deliveries
+    /\ ~delivered
+    /\ inStore > 0
+    /\ inOutbox = 0
+    /\ delivered' = TRUE
+    /\ IF out + reserved < Slots
+       THEN /\ out' = out + 1
+            /\ UNCHANGED delivBlocked
+       ELSE /\ delivBlocked' = TRUE
+            /\ UNCHANGED out
+    /\ UNCHANGED <<reserved, inInput, inStore, inOutbox, taken, backlog,
+                   waiting, dirty>>
+
+\* The refused delivery is tried again once a place is free beside the
+\* reservations.
+RetryDelivery ==
+    /\ delivBlocked
+    /\ out + reserved < Slots
+    /\ out' = out + 1
+    /\ delivBlocked' = FALSE
+    /\ UNCHANGED <<reserved, inInput, inStore, inOutbox, taken, backlog,
+                   waiting, dirty, delivered>>
 
 Next ==
     \/ TakeAnswer
@@ -186,6 +240,8 @@ Next ==
     \/ OtherWrite
     \/ ClientReads
     \/ Reconcile
+    \/ CoordDelivery
+    \/ RetryDelivery
 
 Spec == Init /\ [][Next]_vars
 
@@ -203,6 +259,10 @@ AnswersHavePlaces == ~dirty => Owed <= Slots - out
 
 \* A producer waits only while no place is free beside the reservations.
 NoStrandedWaiter == waiting => out + reserved >= Slots
+
+\* An answer owed in the effect box does not wait behind a refused
+\* delivery of its connection (the known limit: violated at head).
+AnswerNotBehindRefusedDelivery == ~(delivBlocked /\ inOutbox > 0)
 
 \* Reach: an answer is planned while the queue holds another frame and
 \* the other producer waits.
