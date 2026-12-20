@@ -197,6 +197,78 @@ fn the_startup_timeout_bounds_the_reconciliation_at_start_up() {
     a_start_up_slower_than_ten_seconds_at(StartupAnswer::PolicyReconcile);
 }
 
+/// `mqttiumd_startup_timeout` bounds the registration of the run's
+/// receipts: an answer that comes later than the configured bound (3 s)
+/// refuses the start-up with `receipt_registration_deadline` at that bound.
+#[test]
+fn the_startup_timeout_bounds_the_registration_of_receipts() {
+    let bound = Duration::from_secs(3);
+    let hold = Duration::from_secs(6);
+    let directory = Directory::new();
+    let path = directory.0.join("store.sqlite");
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (mut writer, start) = stepped(&path, &events, &cancel);
+    let exit = writer.stepped_exit_cell();
+    let writer_thread = thread::spawn(move || {
+        drive_holding(start, &exit, StartupAnswer::ReceiptRegistration, hold);
+    });
+    let settings = crate::settings::Settings {
+        bounds: crate::settings::Bounds {
+            startup: bound,
+            ..crate::settings::Bounds::DEFAULT
+        },
+        ..crate::settings::Settings::default()
+    };
+    let ended = AtomicBool::new(false);
+    let started = Instant::now();
+    let (result, took) = thread::scope(|scope| {
+        // A start that is served instead of refused is stopped once ready.
+        scope.spawn(|| {
+            let deadline = Instant::now() + hold + PATIENCE;
+            while !ended.load(Ordering::Acquire) && Instant::now() < deadline {
+                let ready = std::fs::read_to_string(&event_path)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .any(|e| e["kind"] == "ready");
+                if ready {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            cancel.store(true, Ordering::Release);
+        });
+        let result = run_inner(
+            &"127.0.0.1:0".parse().unwrap(),
+            Hooks::default(),
+            &events,
+            cancel.clone(),
+            StoreHandle::Threaded(&mut writer),
+            None,
+            None,
+            Limits::BOUNDED.with_settings(settings.applied()),
+            0,
+        );
+        let took = started.elapsed();
+        ended.store(true, Ordering::Release);
+        (result, took)
+    });
+    let code = result.as_ref().err().map(|failure| failure.code);
+    let _ = super::super::start::finish_threaded(&mut writer, &events, &cancel, result);
+    writer_thread.join().unwrap();
+    assert_eq!(
+        code,
+        Some("receipt_registration_deadline"),
+        "a registration answered {hold:?} late under a start-up timeout of {bound:?}"
+    );
+    assert!(
+        took >= bound && took < hold,
+        "refused after {took:?}, not at the configured {bound:?}"
+    );
+}
+
 /// Whether the connection is closed or closing for a reason.
 fn ended(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
     runtime

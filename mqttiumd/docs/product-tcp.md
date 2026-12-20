@@ -102,7 +102,7 @@ in its `restart_required` record.
 | - | - | - | - | - |
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
-| `mqttiumd_startup_timeout` | Wait for the store to open and the broker epoch to be written before the start is refused with `startup_deadline`, and for each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`) and the access policy's reconciliation (`startup_reconcile_deadline`) | 10 s | 10 to 600 s | Raising lets a large `log` replay or a slow disk finish its start-up; it also delays the refusal of a start-up that cannot end |
+| `mqttiumd_startup_timeout` | Wait for the store to open and the broker epoch to be written before the start is refused with `startup_deadline`, and for each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`), the registration of the run's receipts (`receipt_registration_deadline`) and the access policy's reconciliation (`startup_reconcile_deadline`) | 10 s | 10 to 600 s | Raising lets a large `log` replay or a slow disk finish its start-up; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_stop_timeout` | Wait for the store to stop (in `log` mode, a final checkpoint) before the stop is reported incomplete (`shutdown_incomplete`, `writer_deadline`) | 5 s | 5 to 600 s | Raising lets a large final checkpoint end cleanly; it also delays the exit of a broker whose store does not answer |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it up to the CONNACK; a connection still pending past either is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT that waits for a password check or a reload, or whose attempt the broker can still withdraw (its Will lookup or its session open still waiting in the broker, no takeover begun), is answered Server busy at it; one whose open the store may still commit is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. At 2 s or less the start-up report warns: a CONNECT that takes over a session whose previous connection cannot write its close (allowed up to 2 s) can reach its deadline before the takeover ends |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
@@ -144,9 +144,11 @@ The coordinator waits at most 10 seconds for the writer's start-up (the
 store opened and the broker epoch written); past that bound the start is
 refused with `startup_deadline`. Each later step of the start-up that waits
 for the store (a recovery page, the queued counts, the collection of closed
-receipts, the access policy's reconciliation) has the same bound from its
-own start and its own refusal (`recovery_deadline`, `queued_counts_deadline`,
-`startup_collection_deadline`, `startup_reconcile_deadline`).
+receipts, the registration of the run's receipts, the access policy's
+reconciliation) has the same bound from its own start and its own refusal
+(`recovery_deadline`, `queued_counts_deadline`,
+`startup_collection_deadline`, `receipt_registration_deadline`,
+`startup_reconcile_deadline`).
 `mqttiumd_startup_timeout` sets the bound (10 s by default, settable from 10
 to 600 s).
 Every refusal, at start-up or while serving, is journalled as

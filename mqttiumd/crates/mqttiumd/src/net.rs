@@ -1084,6 +1084,9 @@ pub(super) struct ConnCore {
     /// Boxed: a connection without shards pays a pointer, not the route.
     shard_route: OnceLock<Box<ShardIoRoute>>,
     pub(super) principal: Option<Box<OnceLock<Principal>>>,
+    /// A TLS transport whose handshake has not ended, whatever its
+    /// listener asks of the client's certificate.
+    pub(super) handshaking: AtomicBool,
     to_core: Mutex<ToCoreState>,
     outgoing: Mutex<OutgoingState>,
     #[cfg(test)]
@@ -1599,6 +1602,7 @@ impl ConnCore {
             shard_route_active: AtomicBool::new(false),
             shard_route: OnceLock::new(),
             principal: is_tls.then(|| Box::new(OnceLock::new())),
+            handshaking: AtomicBool::new(is_tls),
             to_core: Mutex::new(ToCoreState {
                 incoming: VecDeque::new(),
                 written: VecDeque::new(),
@@ -4341,10 +4345,7 @@ impl Connection {
 
     #[inline]
     pub fn is_authenticating(&self) -> bool {
-        self.core
-            .principal
-            .as_ref()
-            .is_some_and(|slot| slot.get().is_none())
+        self.core.handshaking.load(Ordering::Acquire)
     }
 
     #[inline]

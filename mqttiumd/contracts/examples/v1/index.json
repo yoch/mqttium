@@ -206,6 +206,7 @@
     "contracts/examples/v1/valid/product-will-detached-finite-diagnostic.json",
     "contracts/examples/v1/valid/product-mtls-profile.json",
     "contracts/examples/v1/valid/product-mtls-profile-scaled.json",
+    "contracts/examples/v1/valid/product-mtls-profile-configured.json",
     "contracts/examples/v1/valid/product-secure-authorization-refused.json",
     "contracts/examples/v1/valid/product-hook-tls-frame-sealed.json",
     "contracts/examples/v1/valid/product-hook-tls-frame-first_bytes.json"
@@ -2855,7 +2856,19 @@
       "file": "contracts/examples/v1/invalid/product-mtls-profile-mixed.json",
       "code": "schema-violation",
       "pointer": "/details",
-      "why": "The two TLS capacities belong to one observed profile revision."
+      "why": "The archived TLS buffer belongs to the archived handshake capacity alone."
+    },
+    {
+      "file": "contracts/examples/v1/invalid/product-mtls-profile-handshakes-above.json",
+      "code": "schema-violation",
+      "pointer": "/details/max_handshakes",
+      "why": "At most 1,024 TLS handshakes are settable."
+    },
+    {
+      "file": "contracts/examples/v1/invalid/product-mtls-profile-handshake-ms-below.json",
+      "code": "schema-violation",
+      "pointer": "/details/handshake_ms",
+      "why": "The TLS handshake timeout is a whole number of seconds, at least one."
     },
     {
       "file": "contracts/examples/v1/invalid/product-secure-denial-leaks-topic.json",

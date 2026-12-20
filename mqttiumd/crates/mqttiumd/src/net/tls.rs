@@ -729,6 +729,7 @@ impl Task {
                 .set(principal)
                 .map_err(|_| "tls_duplicate_authentication")?;
         }
+        self.core.handshaking.store(false, Ordering::Release);
         if self
             .core
             .push_incoming_one(Incoming::Authenticated { elapsed })

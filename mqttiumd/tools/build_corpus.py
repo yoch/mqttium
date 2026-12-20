@@ -3854,11 +3854,13 @@ ready_limits = env("mqttiumd.product-event", seq="1", pid=1, kind="ready", detai
  'delivery_shards': 0,
  'durability_guarantee': 'none_in_memory_only',
  'epoch': '1',
+ 'handshake_ms': 2000,
  'incarnation': '1',
  'input_slots': 32,
  'max_client_id_bytes': 1024,
  'max_connections': 4096,
  'max_exchange_slots': 32768,
+ 'max_handshakes': 64,
  'max_packet_bytes': 1114112,
  'max_payload_bytes': 1048576,
  'max_replay_candidates': 32768,
@@ -4187,18 +4189,29 @@ bad("product-will-detached-infinite-has-deadline.json", "schema-violation", "/de
 # credential bytes or the denied identity, topic, or filter.
 secure_denial = env("mqttiumd.product-event", seq="1", pid=1, kind="authorization_refused",
                    connection="1", details={"stage":"subscribe","reason":135})
-ok("product-mtls-profile.json", env("mqttiumd.product-event", seq="2", pid=1, kind="tls_profile", details={
+archived_tls = env("mqttiumd.product-event", seq="2", pid=1, kind="tls_profile", details={
     "version":"TLS1.3","client_certificate":"required","policy_fingerprint":"ab" * 32,"max_handshakes":8,
     "handshake_ms":2000,"handshake_bytes":65536,"certificate_bytes":8192,"chain_bytes":32768,
-    "chain_certificates":4,"tls_buffer_bytes":98304,"resumption":False,"early_data":False}))
+    "chain_certificates":4,"tls_buffer_bytes":98304,"resumption":False,"early_data":False})
+ok("product-mtls-profile.json", archived_tls)
 scaled_tls = env("mqttiumd.product-event", seq="2", pid=1, kind="tls_profile", details={
     "version":"TLS1.3","client_certificate":"required","policy_fingerprint":"22"*32,"max_handshakes":64,
     "handshake_ms":2000,"handshake_bytes":65536,"certificate_bytes":8192,"chain_bytes":32768,
     "chain_certificates":4,"tls_buffer_bytes":2097152,"resumption":False,"early_data":False})
 ok("product-mtls-profile-scaled.json", scaled_tls)
+# Records 0067 and 0082: the profile reports the native TLS settings, each
+# in the range the settings accept.
+ok("product-mtls-profile-configured.json", edited(scaled_tls, lambda v: v["details"].update(
+    max_handshakes=16, handshake_ms=1000, certificate_bytes=12288, chain_certificates=6)))
 bad("product-mtls-profile-mixed.json", "schema-violation", "/details",
-    "The two TLS capacities belong to one observed profile revision.",
-    edited(scaled_tls, lambda v: v["details"].update(max_handshakes=8)))
+    "The archived TLS buffer belongs to the archived handshake capacity alone.",
+    edited(archived_tls, lambda v: v["details"].update(max_handshakes=64)))
+bad("product-mtls-profile-handshakes-above.json", "schema-violation", "/details/max_handshakes",
+    "At most 1,024 TLS handshakes are settable.",
+    edited(scaled_tls, lambda v: v["details"].update(max_handshakes=1025)))
+bad("product-mtls-profile-handshake-ms-below.json", "schema-violation", "/details/handshake_ms",
+    "The TLS handshake timeout is a whole number of seconds, at least one.",
+    edited(scaled_tls, lambda v: v["details"].update(handshake_ms=500)))
 ok("product-secure-authorization-refused.json", secure_denial)
 bad("product-secure-denial-leaks-topic.json", "schema-violation", "/details",
     "A denied filter is not included in a security diagnostic.",
