@@ -2026,6 +2026,11 @@ struct Runtime<'a> {
     /// (`held_barrier`) and applies it itself.
     #[cfg(test)]
     hold_barrier_of: Option<ConnectionGeneration>,
+    /// A test keeps the lifecycle queue from planning while it is set:
+    /// every operation waiting there stays local to the coordinator, as
+    /// behind a lifecycle that admits nothing.
+    #[cfg(test)]
+    hold_lifecycle_plan: bool,
     #[cfg(test)]
     held_barrier: Option<ControlResponse>,
     #[cfg(test)]
@@ -3997,6 +4002,10 @@ impl Runtime<'_> {
     /// lifecycle is empty and lacks room for a whole set; a set is never
     /// held for room: what fits is admitted.
     fn lifecycle_plan(&mut self) -> Result<bool, Failure> {
+        #[cfg(test)]
+        if self.hold_lifecycle_plan {
+            return Ok(false);
+        }
         if self.lifecycle_settle_due {
             self.settle_lifecycle_closes();
         }

@@ -508,6 +508,7 @@ fn with_runtime_at(
         hold_will_page: false,
         #[cfg(test)]
         hold_barrier_of: None,
+        hold_lifecycle_plan: false,
         #[cfg(test)]
         held_barrier: None,
         #[cfg(test)]
@@ -11577,6 +11578,7 @@ fn direct_runtime<'a>(
         hold_will_page: false,
         #[cfg(test)]
         hold_barrier_of: None,
+        hold_lifecycle_plan: false,
         #[cfg(test)]
         held_barrier: None,
         #[cfg(test)]
