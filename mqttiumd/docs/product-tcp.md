@@ -884,8 +884,22 @@ at a fixed width (`2026-12-19T21:57:45.161840Z`). Ordered by `seq` and by
 `time`, the records agree as long as the wall clock does not step back;
 `time` is what the clock read, and it can step, so order and gaps are read
 from `seq`. A clock set before 1970 is written as the epoch. A rotation
-marker carries the time of the record that caused it, and every destination
-of the journal receives the same line, the marker included. The
+marker carries the time of the record that caused it. Every record is
+offered to every destination as the same line, the marker included, and a
+destination keeps it unless it loses its own copy: standard output,
+standard error and syslog hold at most 4,096 lines each and drop, count
+and announce (`events_dropped`) what finds their queue full or fails to
+be written, so a gap in `seq` on one destination is a record that
+destination lost; when a queue has a single place left, a marker can take
+it and the record after it is the one dropped. With a journal file, each
+destination receives the records in `seq` order; without one, two records
+written at once can reach two destinations in different orders, and each
+destination is put in order by `seq` once collected. After a write, a sync
+or a change of segment of the file fails, the file is written no more:
+what it holds is no longer known, so no sequence number can be written to
+it twice. The other destinations keep receiving the records, each write
+of a record is reported as failed, and the run ends as for any lost
+record, with `events_unavailable` rather than a clean stop. The
 product-event schema names `time` without a new `schema_version`, and a
 reader holding an earlier copy of it refuses a record that carries it:
 upgrade such readers before the broker, or set `log_timestamp false` while
