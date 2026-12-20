@@ -2234,7 +2234,7 @@ pub(super) fn run_inner_with(
         // listener or business command exists until its durable reply is applied.
         check_startup_cancel(&cancel)?;
         runtime.queue(Input::MaintainReceipts)?;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + runtime.limits.settings.bounds.startup;
         while !runtime.owner.collection_ready() {
             if Instant::now() >= deadline {
                 return Err(Failure::plain("receipt_registration_deadline"));
