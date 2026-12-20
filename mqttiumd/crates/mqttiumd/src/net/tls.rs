@@ -1393,6 +1393,11 @@ impl Driven for Task {
         }
     }
 
+    #[cfg(test)]
+    fn finish_hold(&self) -> Option<super::FinishHold> {
+        self.core.finish_hold.lock().ok()?.take()
+    }
+
     fn finish(self: Box<Self>, code: &'static str) {
         let mut task = *self;
         #[cfg(feature = "test-hooks")]

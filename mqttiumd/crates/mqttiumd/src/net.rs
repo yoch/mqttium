@@ -3813,6 +3813,21 @@ impl WirePause {
         self.0.link.notify();
     }
 
+    /// The transport's task, once it has ended, waits before it reads
+    /// finished: the receiver says it reached the hold, the sender (or its
+    /// drop) releases it.
+    pub fn hold_finish(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (reached, at_hold) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        *self.0.finish_hold.lock().unwrap() = Some((reached, held));
+        (at_hold, release)
+    }
+
     /// Holds the lock of the queue of packets for the coordinator on
     /// another thread until the returned sender sends or is dropped;
     /// returns once the lock is held.
