@@ -412,6 +412,81 @@ fn a_visit_past_its_first_take_reserves_once_for_its_lane() {
     });
 }
 
+/// A PINGREQ and 64 PUBRELs on a routed connection whose output is not
+/// empty: a reservation is granted at most a lane's packets, and a take
+/// that finds answered packets the lane received since its last grant
+/// reserves again; each reservation, and the one giving back, takes one
+/// lock. Every answer is sent, in order.
+#[test]
+fn a_visit_longer_than_its_lane_reserves_once_per_lane_it_finds() {
+    with_runtime(4096, |runtime, _| {
+        let mut packets = vec![0xc0, 0];
+        for id in 1..=64u16 {
+            let [high, low] = id.to_be_bytes();
+            packets.extend([0x62, 2, high, low]);
+        }
+        let (connection, mut client) = connected(runtime, b"mixed-visit");
+        let key = ConnectionKey {
+            session: SessionId::new(1),
+            generation: connection,
+        };
+        let inbox = net::ShardInbox::new(crate::wake::Wake::new(), 1, 1);
+        let io = &runtime.peers[&connection].io;
+        assert!(io.install_shard_route(net::ShardIoRoute::new(LogicalOwnerId::new(1), key, inbox)));
+        io.hold_output(true);
+        assert!(
+            io.try_send_outgoing(net::Write {
+                expiry: None,
+                correlation: None,
+                bytes: net::FrameBytes::from(vec![0x30, 3, 0, 1, b't']),
+                payload: None,
+                report: net::WriteReport::None,
+            })
+            .is_ok()
+        );
+        client.write_all(&packets).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.peers[&connection].io.incoming_len() < net::INPUT_SLOTS {
+            assert!(Instant::now() < deadline, "the lane did not fill");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut visits = Vec::new();
+        while runtime.peers[&connection].io.queued_first_bytes().len() < 66 {
+            assert!(Instant::now() < deadline, "not every answer was queued");
+            runtime.pending_peers.insert(connection);
+            let (grants, locks) = visit_grants(runtime);
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            if !grants.is_empty() {
+                visits.push((grants, locks));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        for (grants, locks) in &visits {
+            assert!(
+                grants.iter().all(|granted| *granted <= net::INPUT_SLOTS),
+                "a grant beyond a lane: {visits:?}"
+            );
+            assert!(
+                *locks <= grants.len() + 1,
+                "more locks than reservations and a giving back: {visits:?}"
+            );
+        }
+        let granted: usize = visits.iter().flat_map(|(grants, _)| grants).sum();
+        assert!(granted >= 65, "{granted} places for 65 answers: {visits:?}");
+        assert_eq!(runtime.peers[&connection].io.reserved_answers(), 0);
+        runtime.peers[&connection].io.hold_output(false);
+        assert_eq!(served_frame(runtime, &mut client).0, 0x30);
+        assert_eq!(served_frame(runtime, &mut client).0, 0xd0);
+        for id in 1..=64u16 {
+            let (first, body) = served_frame(runtime, &mut client);
+            // PUBCOMP 0x92: no PUBREC of that identifier is outstanding.
+            let [high, low] = id.to_be_bytes();
+            assert_eq!((first, body), (0x70, vec![high, low, 0x92]));
+        }
+    });
+}
+
 /// The frames to `connection` the effect box holds, by class, in the
 /// order they were drafted.
 fn held_frames(runtime: &Runtime<'_>, connection: ConnectionGeneration) -> Vec<WireClass> {
