@@ -157,74 +157,102 @@ fn a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains
 /// a client with a Will loses its transport as a mass expiry starts and
 /// reconnects. Its Will is stored pending, and the store refuses its open
 /// while the Will is present: the CONNECT waits for the read of the Will
-/// inventory, which needs an empty lifecycle. While it waits nothing joins
-/// the lifecycle, which drains, and the read is asked for at once: the
-/// reconnect is answered while expiries remain, not after the whole wave
-/// (nor closed by its CONNECT deadline).
+/// inventory, which needs an empty lifecycle. The set-up holds the store's
+/// commands until the reconnect knows its Will is pending, so the
+/// lifecycle is live and expiries wait at that point. While the reconnect
+/// waits for its Will (ADR 0069), checked after every pass: until the
+/// read starts no expiry is admitted, neither beside the live flights nor
+/// into the lifecycle the drain empties (an expiry admitted ahead of the
+/// read leaves it unstartable, so the pass that admits it ends with the
+/// read not started); and nothing joins the lifecycle: an operation a
+/// pass admitted and still live is alone in it. The read starts while expiries
+/// remain, and the reconnect is then answered with its CONNACK (not closed
+/// by its CONNECT deadline). How many expiries finish between the read and
+/// the CONNACK is not a claim: the reconnect's barrier is retried after
+/// its own delay, which the remaining expiries may outlast or not.
 #[test]
 fn a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends() {
     let clock = Arc::new(FakeClock::new(sample(0)));
-    with_runtime_clock(128, clock.clone(), |runtime, _| {
-        let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
-        let (holder, mut first) = peer(runtime);
-        runtime.connect(holder, holder_connect()).unwrap();
-        until(runtime, |r| r.session_requests.is_empty());
-        assert_eq!(read_frame(&mut first).0, 0x20);
-        queue_due_expiries(runtime, &clock, 4 * places);
-        let due_left = |r: &Runtime<'_>| {
-            r.sessions
-                .keys()
-                .filter(|id| id.as_slice().starts_with(b"due-"))
-                .count()
-        };
-        // The transport is lost as the wave starts: its end joins the
-        // expiries and stores the Will pending.
-        runtime.close(holder, "test_lost").unwrap();
-        drop(first);
-        runtime.drain_inputs().unwrap();
+    with_runtime_clock(128, clock.clone(), |runtime, directory| {
+        let (reconnect, mut client) =
+            reconnect_waiting_behind_live_expiries(runtime, &clock, directory);
+        let waiting = runtime.lifecycle.expiries_waiting();
         assert!(
-            runtime.owner.lifecycle_count() > 1,
-            "the expiries are not batched"
+            waiting > 1,
+            "{waiting} expiries wait behind the live lifecycle"
         );
-        until(runtime, |r| {
-            r.sessions
-                .get(b"will-holder".as_slice())
-                .is_some_and(|session| r.owner.connection_of(session.id).is_none())
-                && r.owner.will_discovery_owed()
-        });
-        assert!(
-            due_left(runtime) > 0,
-            "the wave ended before the Will was stored"
-        );
-        let (reconnect, mut client) = peer(runtime);
-        runtime
-            .connect(reconnect, connect_packet_expiring(b"will-holder", 600))
-            .unwrap();
+        runtime.hold_effects = false;
+        let started =
+            |r: &Runtime<'_>| r.owner.will_status().reading || !r.owner.will_discovery_owed();
         let deadline = Instant::now() + PATIENCE;
-        while runtime.will_connects.contains_key(&reconnect) && Instant::now() < deadline {
+        let mut passes = 0usize;
+        let mut left_at_read = None;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        while runtime.will_pending_connects.contains(&reconnect) {
+            assert!(
+                Instant::now() < deadline,
+                "the reconnect still waits for its Will: read started {} lifecycle {} startable {}; {}",
+                left_at_read.is_some(),
+                runtime.owner.lifecycle_count(),
+                runtime.will_discovery_startable(),
+                runtime.rest_report()
+            );
+            runtime.owner.copy_lifecycle_ops(&mut before);
             pump(runtime);
+            passes += 1;
+            if !runtime.will_pending_connects.contains(&reconnect) {
+                break;
+            }
+            runtime.owner.copy_lifecycle_ops(&mut after);
+            assert!(
+                left_at_read.is_some()
+                    || started(runtime)
+                    || runtime.lifecycle.expiries_waiting() == waiting,
+                "pass {passes}: an expiry was admitted ahead of the Will read: {} of {waiting} wait, lifecycle {} then {}, startable {}",
+                runtime.lifecycle.expiries_waiting(),
+                before.len(),
+                after.len(),
+                runtime.will_discovery_startable()
+            );
+            if left_at_read.is_none() && started(runtime) {
+                left_at_read = Some(runtime.lifecycle.expiries_waiting());
+            }
+            // An operation admitted in the pass and still live went into
+            // an empty lifecycle, alone.
+            let admitted = after.iter().filter(|op| !before.contains(op)).count();
+            assert!(
+                admitted == 0 || after.len() == 1,
+                "pass {passes}: {admitted} operations admitted and {} live after the pass ({} before it) while the reconnect waits for its Will",
+                after.len(),
+                before.len()
+            );
             thread::sleep(Duration::from_millis(1));
         }
+        let left = left_at_read.expect("the reconnect's wait ended before the read was seen");
         assert!(
-            !runtime.will_connects.contains_key(&reconnect),
-            "the reconnect still waits for its Will"
+            left > 0,
+            "the read of the Will inventory waited for the whole expiry"
         );
-        let left = due_left(runtime);
         assert!(
             runtime.peers.contains_key(&reconnect),
             "the reconnect was closed while it waited for its Will"
         );
-        // Its Will was published and its open admitted while expiries
-        // remain: the lifecycle drained for it.
-        assert!(left > 0, "the reconnect waited for the whole expiry");
         assert_eq!(served_frame(runtime, &mut client).0, 0x20);
         until(runtime, |r| {
             r.lifecycle.expiries_waiting() == 0
                 && r.lifecycle_inflight.is_empty()
                 && !r.owner.session_status().lifecycle_pending
         });
-        assert_eq!(due_left(runtime), 0);
-        println!("due sessions left when the reconnect's Will check passed: {left}");
+        let due_left = runtime
+            .sessions
+            .keys()
+            .filter(|id| id.as_slice().starts_with(b"due-"))
+            .count();
+        assert_eq!(due_left, 0);
+        println!(
+            "expiries waiting when the read of the Will inventory started: {left} of {waiting}, after {passes} passes"
+        );
     });
 }
 
@@ -270,91 +298,8 @@ fn closed_on_their_own(directory: &Path) -> Vec<String> {
 fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once() {
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, directory| {
-        let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
-        let (holder, mut first) = peer(runtime);
-        runtime.connect(holder, holder_connect()).unwrap();
-        until(runtime, |r| r.session_requests.is_empty());
-        assert_eq!(read_frame(&mut first).0, 0x20);
-        detach_expiring_sessions(runtime, 2 * places);
-        // The holder's end (its Will stored pending) goes to the store;
-        // from then on the store's commands are held in the box and the
-        // sessions are due: their expiries join the lifecycle, which
-        // cannot empty, so no read of the Will inventory can start and
-        // publish the Will before the reconnect waits.
-        runtime.close(holder, "test_lost").unwrap();
-        drop(first);
-        // The writer's answers are not read until the end is sent.
-        let deadline = Instant::now() + PATIENCE;
-        while runtime.lifecycle_inflight.is_empty() {
-            assert!(
-                Instant::now() < deadline,
-                "the holder's end was never sent; closed on their own: {:?}; {}",
-                closed_on_their_own(directory),
-                runtime.rest_report()
-            );
-            runtime.connections().unwrap();
-            runtime.drain_inputs().unwrap();
-            runtime.dispatch().unwrap();
-            thread::sleep(Duration::from_millis(1));
-        }
-        runtime.hold_effects = true;
-        make_due(runtime, &clock, 2 * places);
-        runtime.drain_inputs().unwrap();
-        let stored = |r: &Runtime<'_>| {
-            r.sessions
-                .get(b"will-holder".as_slice())
-                .is_some_and(|session| r.owner.connection_of(session.id).is_none())
-                && r.owner.will_discovery_owed()
-        };
-        let deadline = Instant::now() + PATIENCE;
-        while !stored(runtime) {
-            assert!(
-                Instant::now() < deadline,
-                "the Will was never stored pending; {}",
-                runtime.rest_report()
-            );
-            runtime.writer_results().unwrap();
-            runtime.connections().unwrap();
-            runtime.drain_inputs().unwrap();
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            runtime.owner.lifecycle_count() != 0,
-            "the expiries did not join the lifecycle"
-        );
-        let (reconnect, mut client) = peer(runtime);
-        runtime
-            .connect(reconnect, connect_packet_expiring(b"will-holder", 600))
-            .unwrap();
-        let deadline = Instant::now() + PATIENCE;
-        while !runtime.will_pending_connects.contains(&reconnect) {
-            assert!(
-                Instant::now() < deadline,
-                "the reconnect never learnt that its Will is pending: owed {} status {:?} lifecycle {}; {}",
-                runtime.owner.will_discovery_owed(),
-                runtime.owner.will_status(),
-                runtime.owner.lifecycle_count(),
-                runtime.rest_report()
-            );
-            runtime.writer_results().unwrap();
-            runtime.connections().unwrap();
-            runtime.drain_inputs().unwrap();
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            runtime.owner.lifecycle_count() != 0,
-            "the lifecycle emptied before the reconnect waited"
-        );
-        let queued = |r: &Runtime<'_>| {
-            r.control_inputs
-                .iter()
-                .chain(r.inputs.all())
-                .any(|input| matches!(input, Input::DiscoverWills))
-        };
-        assert!(
-            !queued(runtime) && !runtime.owner.will_status().reading,
-            "a read of the Will inventory is already asked for"
-        );
+        let (_reconnect, mut client) =
+            reconnect_waiting_behind_live_expiries(runtime, &clock, directory);
         let frozen = crate::mono::Frozen::at(Instant::now());
         runtime.last_will_scan = frozen_now();
         runtime.hold_effects = false;
@@ -366,7 +311,7 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
             // Whenever the read could start and none is queued, the
             // coordinator's own deadline for it is due now: its loop
             // would not sleep for the throttle.
-            if runtime.will_discovery_startable() && !queued(runtime) {
+            if runtime.will_discovery_startable() && !read_queued(runtime) {
                 eligible += 1;
                 let due = runtime.will_discovery_due();
                 assert!(
@@ -398,6 +343,105 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
         drop(frozen);
         assert_eq!(served_frame(runtime, &mut client).0, 0x20);
     });
+}
+
+/// A client with a Will loses its transport while sessions are detached;
+/// from the store's receipt of its end, the store's commands are held in
+/// the box (`hold_effects`, left raised) and the sessions are due: their
+/// expiries join the lifecycle, which cannot empty, so no read of the Will
+/// inventory can start and publish the Will before the reconnect waits.
+/// The reconnect, its client, once it knows its Will is pending, the
+/// lifecycle live and no read asked for.
+fn reconnect_waiting_behind_live_expiries(
+    runtime: &mut Runtime<'_>,
+    clock: &FakeClock,
+    directory: &Path,
+) -> (ConnectionGeneration, TcpStream) {
+    let places = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
+    let (holder, mut first) = peer(runtime);
+    runtime.connect(holder, holder_connect()).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut first).0, 0x20);
+    detach_expiring_sessions(runtime, 2 * places);
+    // The holder's end (its Will stored pending) goes to the store.
+    runtime.close(holder, "test_lost").unwrap();
+    drop(first);
+    // The writer's answers are not read until the end is sent.
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.lifecycle_inflight.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the holder's end was never sent; closed on their own: {:?}; {}",
+            closed_on_their_own(directory),
+            runtime.rest_report()
+        );
+        runtime.connections().unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    runtime.hold_effects = true;
+    make_due(runtime, clock, 2 * places);
+    runtime.drain_inputs().unwrap();
+    let stored = |r: &Runtime<'_>| {
+        r.sessions
+            .get(b"will-holder".as_slice())
+            .is_some_and(|session| r.owner.connection_of(session.id).is_none())
+            && r.owner.will_discovery_owed()
+    };
+    let deadline = Instant::now() + PATIENCE;
+    while !stored(runtime) {
+        assert!(
+            Instant::now() < deadline,
+            "the Will was never stored pending; {}",
+            runtime.rest_report()
+        );
+        runtime.writer_results().unwrap();
+        runtime.connections().unwrap();
+        runtime.drain_inputs().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        runtime.owner.lifecycle_count() != 0,
+        "the expiries did not join the lifecycle"
+    );
+    let (reconnect, client) = peer(runtime);
+    runtime
+        .connect(reconnect, connect_packet_expiring(b"will-holder", 600))
+        .unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while !runtime.will_pending_connects.contains(&reconnect) {
+        assert!(
+            Instant::now() < deadline,
+            "the reconnect never learnt that its Will is pending: owed {} status {:?} lifecycle {}; {}",
+            runtime.owner.will_discovery_owed(),
+            runtime.owner.will_status(),
+            runtime.owner.lifecycle_count(),
+            runtime.rest_report()
+        );
+        runtime.writer_results().unwrap();
+        runtime.connections().unwrap();
+        runtime.drain_inputs().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        runtime.owner.lifecycle_count() != 0,
+        "the lifecycle emptied before the reconnect waited"
+    );
+    assert!(
+        !read_queued(runtime) && !runtime.owner.will_status().reading,
+        "a read of the Will inventory is already asked for"
+    );
+    (reconnect, client)
+}
+
+/// Whether a read of the Will inventory is asked for and not yet taken.
+fn read_queued(runtime: &Runtime<'_>) -> bool {
+    runtime
+        .control_inputs
+        .iter()
+        .chain(runtime.inputs.all())
+        .any(|input| matches!(input, Input::DiscoverWills))
 }
 
 /// The frozen clock's reading.
