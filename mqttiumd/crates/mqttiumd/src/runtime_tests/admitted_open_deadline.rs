@@ -544,3 +544,142 @@ fn an_attempt_withdrawn_from_its_will_lookup_changes_nothing() {
 fn an_attempt_withdrawn_from_the_lifecycle_queue_changes_nothing() {
     a_withdrawn_attempt_changes_nothing(State::OpenQueued);
 }
+
+/// When the deadline of a CONNECT whose takeover began falls, relative to
+/// a policy reload that held it.
+#[derive(Clone, Copy, Debug)]
+enum AfterReloadHold {
+    /// The reload still holds it.
+    StillHeld,
+    /// The reload ended and admitted it again; the answer of its second
+    /// Will lookup is held.
+    SecondLookup,
+}
+
+/// A CONNECT closes a live incumbent of its Client Identifier (its takeover
+/// begins), then a policy reload that keeps its principal's access holds
+/// it. The incumbent's connection is gone: at the CONNECT's deadline its
+/// attempt cannot be withdrawn as if nothing had been done, whether the
+/// reload still holds it or ended and admitted it again. Its connection is
+/// closed silently (`connect_deadline`), never answered busy, and its
+/// session is not opened.
+fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
+    use super::reconcile_schedules::{ALICE, alice, configure, write_config_of};
+    with_runtime(128, |runtime, directory| {
+        let label = format!("{after:?}");
+        let client_id = b"reload-takeover";
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        let (incumbent, _incumbent_client) = peer(runtime);
+        runtime
+            .wait_for_credentials(incumbent, alice(client_id, codec::Version::V5))
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers[&incumbent].connected
+        });
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (successor, mut client) = accepted_peer(runtime);
+        runtime.hold_barrier_of = Some(successor);
+        let taken = clock.now();
+        runtime
+            .wait_for_credentials(successor, alice(client_id, codec::Version::V5))
+            .unwrap();
+        served_until(runtime, &clock, &label, |r| {
+            !r.peers.contains_key(&incumbent) && r.held_barrier.is_some()
+        });
+        // A reload that narrows alice's reading, and stalls.
+        runtime.reload.test_deferrals = u32::MAX;
+        write_config_of(
+            directory,
+            &[ALICE],
+            Some("user alice\ntopic read nothing/#\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "{label}: no reload");
+        let answer = runtime.held_barrier.take().expect("held");
+        // A second lookup's answer is held too.
+        runtime.hold_barrier_of = Some(successor);
+        runtime.apply_control_response(answer).unwrap();
+        served_until(runtime, &clock, &label, |r| r.reload_holds(successor));
+        if let AfterReloadHold::SecondLookup = after {
+            // The store answers again: the reload's deferred page is sent
+            // again after its pause, and the event ends well before the
+            // deadline.
+            runtime.reload.test_deferrals = 0;
+            while runtime.reload.event.is_some() || runtime.held_barrier.is_none() {
+                assert!(
+                    clock.now() < taken + CONNECT_DEADLINE / 2,
+                    "{label}: the reload did not end: {:?}, waits for its lookup {:?}, \
+                     its requests {}, closing {}",
+                    runtime.reload_pages(),
+                    runtime.will_connects.get(&successor).map(|p| p.awaiting),
+                    runtime
+                        .session_requests
+                        .values()
+                        .filter(|p| p.connection == successor)
+                        .count(),
+                    ended(runtime, successor)
+                );
+                runtime.turn_at(clock.now()).unwrap();
+                thread::sleep(Duration::from_millis(1));
+                clock.advance(Duration::from_millis(10));
+            }
+            assert!(
+                runtime.will_connects.contains_key(&successor),
+                "{label}: not admitted again"
+            );
+        }
+        let ns = Duration::from_nanos(1);
+        for (at, closed) in [
+            (taken + CONNECT_DEADLINE, false),
+            (taken + CONNECT_DEADLINE + ns, true),
+        ] {
+            clock.advance(at - clock.now());
+            runtime.connections_at(clock.now()).unwrap();
+            assert_eq!(
+                ended(runtime, successor),
+                closed,
+                "{label}: {:?} after the take",
+                at - taken
+            );
+        }
+        runtime.hold_barrier_of = None;
+        runtime.reload.test_deferrals = 0;
+        if let Some(late) = runtime.held_barrier.take() {
+            runtime.apply_control_response(late).unwrap();
+        }
+        served_until(runtime, &clock, &label, |r| {
+            !r.peers.contains_key(&successor) && r.reload.event.is_none() && quiet(r)
+        });
+        assert_eq!(
+            read_to_end(&mut client, &label),
+            Vec::<u8>::new(),
+            "{label}: read"
+        );
+        let key = successor.get().to_string();
+        let mine = |kind: &str| {
+            journal_of(directory, kind)
+                .into_iter()
+                .filter(|r| r["connection"].as_str() == Some(key.as_str()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            mine("connect_busy"),
+            Vec::<serde_json::Value>::new(),
+            "{label}"
+        );
+        let closed = mine("connection_closed");
+        assert_eq!(closed.len(), 1, "{label}: {closed:?}");
+        assert_eq!(closed[0]["details"]["code"], "connect_deadline", "{label}");
+    });
+}
+
+#[test]
+fn a_takeover_before_a_reload_hold_is_closed_silently_while_held() {
+    a_takeover_before_a_reload_hold_is_not_withdrawn(AfterReloadHold::StillHeld);
+}
+
+#[test]
+fn a_takeover_before_a_reload_hold_is_closed_silently_at_its_second_lookup() {
+    a_takeover_before_a_reload_hold_is_not_withdrawn(AfterReloadHold::SecondLookup);
+}
