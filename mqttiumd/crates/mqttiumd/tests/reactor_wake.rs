@@ -283,7 +283,10 @@ fn an_idle_broker_rests() {
 /// summaries are read once their cumulative counts hold every frame the
 /// broker wrote (`frame_written`), the last delivery's included: no
 /// summary still owed is missed, and the rate is judged over the whole
-/// time they took.
+/// time they took. While the traffic lasts, every fifty exchanges, and at
+/// its end, the summaries written are at most one per second since the
+/// first observation, and the one in progress: a burst of summaries is
+/// seen when it happens, whatever follows it.
 #[test]
 fn suppressed_observations_are_summarised_on_an_interval() {
     const PUBLICATIONS: u32 = 300;
@@ -293,16 +296,12 @@ fn suppressed_observations_are_summarised_on_an_interval() {
     const WRITTEN: u64 = 3 + PUBLICATIONS as u64;
     // The instrumented build records everything unless told otherwise.
     let broker = Broker::start_with("counters", &["--event-level", "ops"]);
+    // From before the first observation: the summaries written by any
+    // instant are at most one per second since, and the one in progress.
+    let started = Instant::now();
     let mut subscriber = connect(broker.address, "counters-subscriber");
     subscribe(&mut subscriber, "wake/counters");
     let mut publisher = connect(broker.address, "counters-publisher");
-    let started = Instant::now();
-    for sequence in 0..PUBLICATIONS {
-        publish_qos0(&mut publisher, "wake/counters", &sequence.to_be_bytes());
-        assert_eq!(read_packet(&mut subscriber).0 >> 4, 3);
-        // The broker goes idle between two exchanges.
-        std::thread::sleep(Duration::from_millis(2));
-    }
     // The number of summaries, and their cumulative counts by kind.
     let summaries = || -> (u64, std::collections::BTreeMap<String, u64>) {
         let log = std::fs::read_to_string(broker.directory.join("events.jsonl")).unwrap();
@@ -321,6 +320,27 @@ fn suppressed_observations_are_summarised_on_an_interval() {
         }
         (count, counts)
     };
+    for sequence in 0..PUBLICATIONS {
+        publish_qos0(&mut publisher, "wake/counters", &sequence.to_be_bytes());
+        assert_eq!(read_packet(&mut subscriber).0 >> 4, 3);
+        // The broker goes idle between two exchanges.
+        std::thread::sleep(Duration::from_millis(2));
+        if sequence % 50 == 49 {
+            let (count, _) = summaries();
+            let seconds = started.elapsed().as_secs();
+            assert!(
+                count <= seconds + 2,
+                "{count} summaries {seconds} s into the traffic"
+            );
+        }
+    }
+    let traffic = started.elapsed().as_secs();
+    // At the end of the traffic, at most one summary per second of it.
+    let (at_end, _) = summaries();
+    assert!(
+        at_end <= traffic + 2,
+        "{at_end} summaries during {traffic} s of traffic"
+    );
     // A watchdog only: the last summary is owed about a second after the
     // last publication.
     let watchdog = Instant::now() + Duration::from_secs(30);
@@ -338,6 +358,7 @@ fn suppressed_observations_are_summarised_on_an_interval() {
     };
     let seconds = started.elapsed().as_secs();
     assert!(count >= 1, "no summary of the suppressed observations");
+    assert_eq!(validated, WRITTEN, "each frame written is counted once");
     assert!(
         count <= seconds + 2,
         "{count} summaries in {seconds} s ({validated} frames written counted)"
