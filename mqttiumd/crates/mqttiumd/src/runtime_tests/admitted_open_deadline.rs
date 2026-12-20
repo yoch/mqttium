@@ -2476,8 +2476,14 @@ fn a_takeover_waiting_for_its_will_barrier_ignores_the_late_answer() {
         assert!(runtime.takeover_begun(successor), "{label}: no takeover");
         let pause = runtime.peers[&successor].io.wire_pause();
         pause.hold_output(true);
+        // The TLS transport, cancelled by the close, ends at once: held
+        // before it reads finished, the connection stays retiring for
+        // every turn until the release, whatever the threads' order.
+        let (at_hold, release) = pause.hold_finish();
         let at = budget_end(runtime, successor);
         clock.advance(at - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        at_hold.recv_timeout(PATIENCE).expect("the transport ended");
         runtime.turn_at(clock.now()).unwrap();
         assert!(
             runtime
@@ -2502,6 +2508,7 @@ fn a_takeover_waiting_for_its_will_barrier_ignores_the_late_answer() {
                     .is_none(),
             "{label}: the late answer advanced the attempt"
         );
+        drop(release);
         pause.hold_output(false);
         served_until(runtime, &clock, label, |r| {
             !r.peers.contains_key(&successor) && quiet(r)
