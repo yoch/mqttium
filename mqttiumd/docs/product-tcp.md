@@ -600,12 +600,14 @@ session open have the same timeout again, from the take. At most 4 password chec
 queue of checks is bounded: a CONNECT that cannot be queued is answered Server
 busy at once, without waiting for the deadline, and a retry is served when a
 place frees. A CONNECT whose password check has not
-answered then, or which a policy reload still holds, is answered Server busy
+answered then, or which a policy reload still holds with no takeover begun for
+it, is answered Server busy
 (MQTT 5 reason 0x89, MQTT 3.1.1 return code 3, Session Present 0) and closed;
 its check is cancelled, and a job not started is dropped unhashed. So is a
 CONNECT whose attempt the broker can still withdraw for certain: it waits for
 the Will lookup of its ClientID, or its session open waits in the broker's
-lifecycle queue, and no takeover of a connection of its ClientID began for it.
+lifecycle queue, and no takeover of a connection of its ClientID began for it
+at any point of the attempt, a reload hold before included.
 The attempt is withdrawn first (a late lookup answer is ignored, the queued open
 is removed), so nothing of it is ever stored: no session opened or erased, no
 Will armed, and the retry's Session Present is what it would have been. Any
@@ -614,8 +616,13 @@ other CONNECT still pending then is closed silently, with cause
 the store was offered, since that open may still commit (record 0071); it is
 reconciled in the background. Every busy answer is journalled `connect_busy` at
 the default event level, its `stage` naming what the CONNECT waited for
-(`check_deadline` for a password check, `will_lookup` or `open_queued` for an
-attempt withdrawn), then `connection_closed` with code `server_busy`. An open submitted to a store that
+(`check_deadline` for a password check, `reload_hold` for a reload hold,
+`will_lookup` or `open_queued` for an attempt withdrawn, `busy` for a check
+queue that had no place), then `connection_closed` with code `server_busy`.
+The busy answer is a decision, journalled before its CONNACK is written: when
+that CONNACK cannot be sent (an MQTT 5 client whose Maximum Packet Size is
+below its size, or a transport that refuses it), the connection is closed with
+code `server_busy` and no packet. An open submitted to a store that
 then stalls past the deadline is still closed silently: the busy answer does
 not remove those closes. A CONNECT sent during a broker stall as long as the CONNECT timeout or longer is answered once
 the broker runs again. Cancellation closes both socket halves. A started frame

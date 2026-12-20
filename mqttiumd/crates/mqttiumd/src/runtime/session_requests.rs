@@ -54,12 +54,6 @@ impl SessionRequests {
         self.by_sequence.values_mut()
     }
 
-    /// The request recorded at `sequence`, to learn what was done for it:
-    /// its Client Identifier and connection never change once inserted.
-    pub(super) fn get_mut(&mut self, sequence: u64) -> Option<&mut PendingSession> {
-        self.by_sequence.get_mut(&sequence)
-    }
-
     /// Records a request; `sequence` is above every earlier one.
     pub(super) fn insert(&mut self, sequence: u64, request: PendingSession) {
         debug_assert!(

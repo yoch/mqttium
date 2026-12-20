@@ -223,9 +223,39 @@ fn one_case(
                             State::OpenTaken => {
                                 !open_queued(r, generation) && r.owner.lifecycle_count() == 1
                             }
-                            _ => lane.as_ref().is_some_and(|(_, l)| l.ready_to_receive()),
+                            _ => r.owner.lifecycle_op_for_connection(generation).is_some(),
                         }
                 });
+                if state == State::OpenInWriterLane {
+                    // This generation's open, the `Persist` of its recorded
+                    // operation, is what the held lane holds; taken from
+                    // it, no writer reads it.
+                    let operation = runtime
+                        .owner
+                        .lifecycle_op_for_connection(generation)
+                        .expect("the open's operation");
+                    let (_, held) = lane.as_ref().expect("a held lane");
+                    let patience = Instant::now() + PATIENCE;
+                    loop {
+                        match held.try_recv() {
+                            Ok(crate::writer::ControlRequest::Lifecycle(effect, _))
+                                if matches!(effect.effect(), Effect::Persist { command }
+                                    if command.recipe.operation() == operation) =>
+                            {
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                assert!(
+                                    Instant::now() < patience,
+                                    "{label}: the open's Persist is not in the lane"
+                                );
+                                runtime.turn_at(clock.now()).unwrap();
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                    }
+                }
             }
             State::OpenCommittedUnanswered => {
                 let patience = Instant::now() + PATIENCE;
@@ -237,8 +267,15 @@ fn one_case(
                     while let Ok(response) =
                         runtime.writer.threaded_mut().control_receiver.try_recv()
                     {
+                        // Only the answer for this generation's open, its
+                        // recorded operation, is intercepted.
+                        let mine = runtime.owner.lifecycle_op_for_connection(generation);
                         match response {
-                            ControlResponse::Lifecycle { .. } => intercepted.push(response),
+                            ControlResponse::Lifecycle { operation, .. }
+                                if Some(operation) == mine =>
+                            {
+                                intercepted.push(response);
+                            }
                             other => runtime.apply_control_response(other).unwrap(),
                         }
                     }
@@ -248,7 +285,11 @@ fn one_case(
                     matches!(
                         intercepted[0],
                         ControlResponse::Lifecycle {
-                            reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+                            reply: StoreReply::Outcome(StoreOutcome::Committed(
+                                CommitFacts::SessionLifecycle(
+                                    mqttiumd_contract::session::SessionChange::Opened { .. }
+                                )
+                            )),
                             ..
                         }
                     ),
@@ -543,4 +584,206 @@ fn an_attempt_withdrawn_from_its_will_lookup_changes_nothing() {
 #[test]
 fn an_attempt_withdrawn_from_the_lifecycle_queue_changes_nothing() {
     a_withdrawn_attempt_changes_nothing(State::OpenQueued);
+}
+
+/// When the deadline of a CONNECT whose takeover began falls, relative to
+/// a policy reload that held it.
+#[derive(Clone, Copy, Debug)]
+enum AfterReloadHold {
+    /// The reload still holds it.
+    StillHeld,
+    /// The reload ended and admitted it again; the answer of its second
+    /// Will lookup is held.
+    SecondLookup,
+}
+
+/// A CONNECT closes a live incumbent of its Client Identifier (its takeover
+/// begins), then a policy reload that keeps its principal's access holds
+/// it. The incumbent's connection is gone: at the CONNECT's deadline its
+/// attempt cannot be withdrawn as if nothing had been done, whether the
+/// reload still holds it or ended and admitted it again. Its connection is
+/// closed silently (`connect_deadline`), never answered busy, and its
+/// session is not opened.
+fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
+    use super::reconcile_schedules::{ALICE, alice, configure, write_config_of};
+    with_runtime(128, |runtime, directory| {
+        let label = format!("{after:?}");
+        let client_id = b"reload-takeover";
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        let (incumbent, _incumbent_client) = peer(runtime);
+        runtime
+            .wait_for_credentials(incumbent, alice(client_id, codec::Version::V5))
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers[&incumbent].connected
+        });
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (successor, mut client) = accepted_peer(runtime);
+        runtime.hold_barrier_of = Some(successor);
+        let taken = clock.now();
+        runtime
+            .wait_for_credentials(successor, alice(client_id, codec::Version::V5))
+            .unwrap();
+        served_until(runtime, &clock, &label, |r| {
+            !r.peers.contains_key(&incumbent) && r.held_barrier.is_some()
+        });
+        // A reload that narrows alice's reading, and stalls.
+        runtime.reload.test_deferrals = u32::MAX;
+        write_config_of(
+            directory,
+            &[ALICE],
+            Some("user alice\ntopic read nothing/#\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "{label}: no reload");
+        let answer = runtime.held_barrier.take().expect("held");
+        // A second lookup's answer is held too.
+        runtime.hold_barrier_of = Some(successor);
+        runtime.apply_control_response(answer).unwrap();
+        served_until(runtime, &clock, &label, |r| r.reload_holds(successor));
+        if let AfterReloadHold::SecondLookup = after {
+            // The store answers again: the reload's deferred page is sent
+            // again after its pause, and the event ends well before the
+            // deadline.
+            runtime.reload.test_deferrals = 0;
+            while runtime.reload.event.is_some() || runtime.held_barrier.is_none() {
+                assert!(
+                    clock.now() < taken + CONNECT_DEADLINE / 2,
+                    "{label}: the reload did not end: {:?}, waits for its lookup {:?}, \
+                     its requests {}, closing {}",
+                    runtime.reload_pages(),
+                    runtime.will_connects.get(&successor).map(|p| p.awaiting),
+                    runtime
+                        .session_requests
+                        .values()
+                        .filter(|p| p.connection == successor)
+                        .count(),
+                    ended(runtime, successor)
+                );
+                runtime.turn_at(clock.now()).unwrap();
+                thread::sleep(Duration::from_millis(1));
+                clock.advance(Duration::from_millis(10));
+            }
+            assert!(
+                runtime.will_connects.contains_key(&successor),
+                "{label}: not admitted again"
+            );
+        }
+        let ns = Duration::from_nanos(1);
+        for (at, closed) in [
+            (taken + CONNECT_DEADLINE, false),
+            (taken + CONNECT_DEADLINE + ns, true),
+        ] {
+            clock.advance(at - clock.now());
+            runtime.connections_at(clock.now()).unwrap();
+            assert_eq!(
+                ended(runtime, successor),
+                closed,
+                "{label}: {:?} after the take",
+                at - taken
+            );
+        }
+        runtime.hold_barrier_of = None;
+        runtime.reload.test_deferrals = 0;
+        if let Some(late) = runtime.held_barrier.take() {
+            runtime.apply_control_response(late).unwrap();
+        }
+        served_until(runtime, &clock, &label, |r| {
+            !r.peers.contains_key(&successor) && r.reload.event.is_none() && quiet(r)
+        });
+        assert_eq!(
+            read_to_end(&mut client, &label),
+            Vec::<u8>::new(),
+            "{label}: read"
+        );
+        let key = successor.get().to_string();
+        let mine = |kind: &str| {
+            journal_of(directory, kind)
+                .into_iter()
+                .filter(|r| r["connection"].as_str() == Some(key.as_str()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            mine("connect_busy"),
+            Vec::<serde_json::Value>::new(),
+            "{label}"
+        );
+        let closed = mine("connection_closed");
+        assert_eq!(closed.len(), 1, "{label}: {closed:?}");
+        assert_eq!(closed[0]["details"]["code"], "connect_deadline", "{label}");
+    });
+}
+
+#[test]
+fn a_takeover_before_a_reload_hold_is_closed_silently_while_held() {
+    a_takeover_before_a_reload_hold_is_not_withdrawn(AfterReloadHold::StillHeld);
+}
+
+#[test]
+fn a_takeover_before_a_reload_hold_is_closed_silently_at_its_second_lookup() {
+    a_takeover_before_a_reload_hold_is_not_withdrawn(AfterReloadHold::SecondLookup);
+}
+
+/// A CONNECT answered busy while it waited for its Will lookup leaves the
+/// session requests at once, before its refusal's flush ends: a second
+/// CONNECT of the same Client Identifier, waiting behind it with less time
+/// left than the refusal's flush may take (`CLOSE_FLUSH_FALLBACK`), has its
+/// lookup sent by the next pump, before the first connection is visited
+/// again (its refusal's flush held there), and is acknowledged before the
+/// first lookup's late answer.
+#[test]
+fn a_withdrawn_attempt_does_not_hold_back_a_successor_of_its_client_id() {
+    with_runtime(128, |runtime, _| {
+        let label = "successor";
+        let client_id = b"withdrawn-successor";
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (first, first_client) = accepted_peer(runtime);
+        runtime.hold_barrier_of = Some(first);
+        let taken = clock.now();
+        runtime.connect(first, connect_packet(client_id)).unwrap();
+        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        clock.advance(CONNECT_DEADLINE / 2);
+        let (second, mut second_client) = accepted_peer(runtime);
+        runtime.connect(second, connect_packet(client_id)).unwrap();
+        for _ in 0..3 {
+            runtime.turn_at(clock.now()).unwrap();
+        }
+        assert!(
+            runtime.will_connects.contains_key(&second) && !runtime.peers[&second].connected,
+            "{label}: the second CONNECT did not wait behind the first"
+        );
+        assert!(
+            CONNECT_DEADLINE / 2 < CLOSE_FLUSH_FALLBACK,
+            "the second CONNECT's time left at the first's deadline"
+        );
+        clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
+        runtime.connections_at(clock.now()).unwrap();
+        assert!(
+            runtime.peers[&first].closing().is_some(),
+            "{label}: the first was not answered at its deadline"
+        );
+        // The refusal's flush is held: the first's connection is not
+        // visited again. The next pump of the Will lookups sends the
+        // second's.
+        runtime.pump_will_connects().unwrap();
+        assert!(
+            runtime.will_connects[&second].awaiting,
+            "{label}: the second's lookup waits for the first's retirement"
+        );
+        served_until(runtime, &clock, label, |r| {
+            r.peers.get(&second).is_some_and(|peer| peer.connected)
+        });
+        assert!(
+            runtime.held_barrier.is_some(),
+            "{label}: the first's late answer was read"
+        );
+        let (kind, body) = served_frame(runtime, &mut second_client);
+        assert_eq!((kind, body.get(1)), (0x20, Some(&0)), "{label}: CONNACK");
+        runtime.hold_barrier_of = None;
+        if let Some(late) = runtime.held_barrier.take() {
+            runtime.apply_control_response(late).unwrap();
+        }
+        drop(first_client);
+    });
 }
