@@ -2187,10 +2187,8 @@ fn a_puback_read_before_a_disconnect_survives_a_failed_write_collected_first() {
 fn a_delivery_over_the_subscribers_maximum_packet_size_is_discarded_and_the_session_stays_usable() {
     with_runtime(128, |runtime, directory| {
         let discards = |directory: &Path| -> Vec<serde_json::Value> {
-            std::fs::read_to_string(directory.join("events.jsonl"))
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            journal_records(directory)
+                .into_iter()
                 .filter(|event| event["kind"] == "delivery_discarded")
                 .collect()
         };
@@ -5344,13 +5342,44 @@ fn a_deadline_crossed_during_a_single_owner_pass_is_not_slept_past() {
     });
 }
 
+/// The complete lines of the journal in `directory` (empty without a
+/// file). A test reads the file while the runtime's threads append to it,
+/// and a read can return an append that has not finished, a page at a
+/// time: what follows the last newline is a record still being written,
+/// left for a later read.
+pub(super) fn journal_text(directory: &Path) -> String {
+    let mut bytes = match std::fs::read(directory.join("events.jsonl")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("the journal could not be read: {error}"),
+    };
+    bytes.truncate(
+        bytes
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |end| end + 1),
+    );
+    String::from_utf8(bytes).expect("a complete journal line that is not UTF-8")
+}
+
+/// The complete records of the journal in `directory`, in order
+/// (`journal_text`): each must be one JSON object.
+pub(super) fn journal_records(directory: &Path) -> Vec<serde_json::Value> {
+    journal_text(directory)
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|error| {
+                panic!("a complete journal line is not a record ({error}): {line:?}")
+            })
+        })
+        .collect()
+}
+
 /// The `counters` records of the journal in `directory`, each as its
 /// counts.
 fn counters_records(directory: &Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+    journal_records(directory)
+        .into_iter()
         .filter(|record| record["kind"] == "counters")
         .map(|record| record["details"]["counts"].clone())
         .collect()

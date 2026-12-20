@@ -93,10 +93,8 @@ fn served_frame_timed(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8,
 
 /// The rows of the event file of `kind`.
 fn events_of(directory: &Path, kind: &str) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+    super::journal_records(directory)
+        .into_iter()
         .filter(|row| row["kind"] == kind)
         .collect()
 }

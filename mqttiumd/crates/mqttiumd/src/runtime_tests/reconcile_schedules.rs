@@ -256,8 +256,7 @@ fn rules(text: &[u8]) -> Arc<crate::auth::acl::AclPolicy> {
 /// The journal's records of `kind`.
 pub(super) fn records(directory: &Path, kind: &str) -> Vec<String> {
     let pattern = format!("\"kind\":\"{kind}\"");
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap_or_default()
+    super::journal_text(directory)
         .lines()
         .filter(|line| line.contains(&pattern))
         .map(str::to_owned)
