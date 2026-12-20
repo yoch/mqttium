@@ -2,8 +2,8 @@
 //! budget from its take is answered busy (MQTT 5 reason 0x89, MQTT 3.1.1
 //! return code 3) and then closed, as a CONNECT held by a reload is: the
 //! client learns that the broker could not decide in time. A silent close
-//! at the CONNECT deadline is left to an undecided session open
-//! (`connect_take_budget`).
+//! at the CONNECT deadline is left to a session open that may still commit
+//! (`admitted_open_deadline`).
 use super::reconcile_schedules::{
     ALICE, alice, configure, journal_of, turns_until, write_config_of,
 };

@@ -110,6 +110,7 @@ const OPS_KINDS: &[&str] = &[
     "barrier_hit",
     "barrier_released",
     "closed_receipts_collected",
+    "connect_busy",
     "connect_validated",
     "connection_closed",
     "connection_opened",
@@ -1589,6 +1590,37 @@ mod tests {
         // An interval without a suppressed record writes nothing.
         events.flush_tallies().unwrap();
         assert_eq!(read(&path).len(), 3);
+    }
+
+    /// A CONNECT answered Server busy is written at the operations level,
+    /// with the stage it waited in, before its `connection_closed`: an
+    /// operator reads why the broker refused it, not only the close.
+    #[test]
+    fn the_operations_level_writes_a_busy_answer() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let events = Events::open_at(&path, Level::Ops).unwrap();
+        assert!(events.records("connect_busy"));
+        events
+            .emit(
+                "connect_busy",
+                json!({"connection":"7","details":{"stage":"open_queued","reason":0x89}}),
+            )
+            .unwrap();
+        events
+            .emit(
+                "connection_closed",
+                json!({"connection":"7","details":{"code":"server_busy"}}),
+            )
+            .unwrap();
+        let rows = read(&path);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["kind"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+            ["connect_busy", "connection_closed"]
+        );
+        assert_eq!(rows[0]["details"]["stage"], "open_queued");
     }
 
     #[test]

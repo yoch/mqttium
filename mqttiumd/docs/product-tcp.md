@@ -104,7 +104,7 @@ in its `restart_required` record.
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
 | `mqttiumd_startup_timeout` | Wait for the store to open and the broker epoch to be written before the start is refused with `startup_deadline`, and for each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`) and the access policy's reconciliation (`startup_reconcile_deadline`) | 10 s | 10 to 600 s | Raising lets a large `log` replay or a slow disk finish its start-up; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_stop_timeout` | Wait for the store to stop (in `log` mode, a final checkpoint) before the stop is reported incomplete (`shutdown_incomplete`, `writer_deadline`) | 5 s | 5 to 600 s | Raising lets a large final checkpoint end cleanly; it also delays the exit of a broker whose store does not answer |
-| `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it up to the CONNACK; a connection still pending past either is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT that waits for a password check or a reload is answered Server busy at it | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. At 2 s or less the start-up report warns: a CONNECT that takes over a session whose previous connection cannot write its close (allowed up to 2 s) can reach its deadline before the takeover ends |
+| `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it up to the CONNACK; a connection still pending past either is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT that waits for a password check or a reload, or whose attempt the broker can still withdraw (its Will lookup or its session open still waiting in the broker, no takeover begun), is answered Server busy at it; one whose open the store may still commit is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. At 2 s or less the start-up report warns: a CONNECT that takes over a session whose previous connection cannot write its close (allowed up to 2 s) can reach its deadline before the takeover ends |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
 | `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
 | `mqttiumd_tls_handshake_timeout` | Time a TLS handshake may take from the accept, on every TLS listener, before `tls_handshake_deadline` closes it | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a handshake place longer for a client that never finishes; lowering frees places sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the accept, the handshake included: otherwise the start and `check-config` refuse the configuration |
@@ -589,9 +589,23 @@ fixed 5 s from the first deferral, judged again every 20 ms). The broker's: once
 taken the CONNECT, the password check, a hold for a policy reload and the
 session open have 3 s from the take. A CONNECT whose password check has not
 answered then, or which a policy reload still holds, is answered Server busy
-(MQTT 5 reason 0x89, MQTT 3.1.1 return code 3) and closed; its check is
-cancelled, and a job not started is dropped unhashed. An open still undecided
-then is closed silently. A CONNECT sent during a broker stall of 3 s or more is answered once
+(MQTT 5 reason 0x89, MQTT 3.1.1 return code 3, Session Present 0) and closed;
+its check is cancelled, and a job not started is dropped unhashed. So is a
+CONNECT whose attempt the broker can still withdraw for certain: it waits for
+the Will lookup of its ClientID, or its session open waits in the broker's
+lifecycle queue, and no takeover of a connection of its ClientID began for it.
+The attempt is withdrawn first (a late lookup answer is ignored, the queued open
+is removed), so nothing of it is ever stored: no session opened or erased, no
+Will armed, and the retry's Session Present is what it would have been. Any
+other CONNECT still pending then is closed silently, with cause
+`connect_deadline`: one whose takeover began, or whose open the owner took or
+the store was offered, since that open may still commit (record 0071); it is
+reconciled in the background. Every busy answer is journalled `connect_busy` at
+the default event level, its `stage` naming what the CONNECT waited for
+(`check_deadline` for a password check, `will_lookup` or `open_queued` for an
+attempt withdrawn), then `connection_closed` with code `server_busy`. An open submitted to a store that
+then stalls past the deadline is still closed silently: the busy answer does
+not remove those closes. A CONNECT sent during a broker stall of 3 s or more is answered once
 the broker runs again. Cancellation closes both socket halves. A started frame
 completes or its transport closes.
 

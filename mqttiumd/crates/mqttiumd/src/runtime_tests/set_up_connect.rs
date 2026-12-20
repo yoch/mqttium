@@ -10,12 +10,13 @@
 //! the product's deadline, which runs from the take of the CONNECT.
 use super::*;
 
-/// Whether `generation` is gone or retiring.
+/// Whether `generation` is gone, retiring, or closing after its answer (a
+/// CONNECT waiting for its Will lookup is answered busy at its deadline).
 fn ended(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
     runtime
         .peers
         .get(&generation)
-        .is_none_or(|peer| peer.retire_code().is_some())
+        .is_none_or(|peer| peer.retire_code().is_some() || peer.closing().is_some())
 }
 
 /// A connection made by `make` sends its CONNECT; the Open's request is
