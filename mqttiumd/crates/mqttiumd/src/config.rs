@@ -2544,18 +2544,7 @@ fn resolve_warnings(acc: &mut Accumulator, listeners: &[ParsedListener]) {
         }
     }
     // Bounds a relation with another makes shorter than written: warned,
-    // the start goes on. A CONNECT that takes over a session waits for the
-    // close of the connection it replaces, whose flush may take the closing
-    // fallback when its output cannot be written.
-    let connect = acc.settings.bounds.connect;
-    if connect <= crate::runtime::CLOSE_FLUSH_FALLBACK {
-        acc.warnings.push(format!(
-            "mqttiumd_connect_timeout {} s is {} s or less: a CONNECT that takes over a session whose previous connection cannot write its close (allowed up to {} s) can reach its deadline before the takeover ends",
-            connect.as_secs(),
-            crate::runtime::CLOSE_FLUSH_FALLBACK.as_secs(),
-            crate::runtime::CLOSE_FLUSH_FALLBACK.as_secs()
-        ));
-    }
+    // the start goes on.
     // A TLS listener's connection bound bounds its handshakes too; the
     // default count is not the operator's and is not warned.
     let handshakes = acc.settings.tls_max_handshakes;
@@ -4002,14 +3991,14 @@ log_dest file ./events.jsonl
         );
     }
 
-    /// The start-up report warns of a CONNECT timeout of 2 s or less (the
-    /// closing flush of a connection a takeover replaces may outlast it),
-    /// and of an explicit `mqttiumd_tls_max_handshakes` above a TLS
-    /// listener's `max_connections` (the smaller bound holds there); the
-    /// start goes on.
+    /// The start-up report does not warn of a short CONNECT timeout (a
+    /// takeover's successor has its budget extended by the closing flush
+    /// of the connection it replaces), and warns of an explicit
+    /// `mqttiumd_tls_max_handshakes` above a TLS listener's
+    /// `max_connections` (the smaller bound holds there); the start goes on.
     #[test]
     fn the_report_warns_of_bounds_a_relation_makes_shorter() {
-        for (connect, warned) in [(1, true), (2, true), (3, false)] {
+        for connect in [1, 2, 3] {
             let (report, parsed) = parse(
                 "connect-warning",
                 &format!(
@@ -4017,12 +4006,11 @@ log_dest file ./events.jsonl
                 ),
             );
             assert!(report.ok && parsed.is_some(), "{:?}", report.errors);
-            let warning = format!(
-                "mqttiumd_connect_timeout {connect} s is 2 s or less: a CONNECT that takes over a session whose previous connection cannot write its close (allowed up to 2 s) can reach its deadline before the takeover ends"
-            );
-            assert_eq!(
-                report.warnings.contains(&warning),
-                warned,
+            assert!(
+                !report
+                    .warnings
+                    .iter()
+                    .any(|w| w.starts_with("mqttiumd_connect_timeout")),
                 "{connect} s: {:?}",
                 report.warnings
             );

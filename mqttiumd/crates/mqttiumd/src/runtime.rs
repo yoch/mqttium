@@ -907,6 +907,17 @@ enum PrefixOutcome {
     Latched(PrefixDecision),
 }
 
+/// The close the second phase of the expiry of CONNECTs past their budget
+/// owes one of them (`Runtime::after_connect_expiry`): latched in the
+/// first, performed then, after the inputs before a prefix's decision when
+/// one decided it.
+#[derive(Clone, Copy)]
+struct ConnectExpiry {
+    generation: ConnectionGeneration,
+    code: &'static str,
+    after_inputs: bool,
+}
+
 /// What the packets a transport decoded, read next in order without
 /// admitting any, decide (`Runtime::judge_prefix`).
 #[derive(Clone, Copy)]
@@ -1108,13 +1119,22 @@ impl Peer {
     /// from `connect_since`, and, while the peer's part is deferred, at the
     /// deferral's next judgment. The index arms it at this instant
     /// (`peer_deadlines::deadline_of`) and the check decides on it
-    /// (`Runtime::peer_deadline_check`). `None` when not representable.
+    /// (`Runtime::peer_deadline_check`). Once a takeover began for the
+    /// taken CONNECT, which only happens inside its budget, the budget is
+    /// extended once by the close-flush fallback the incumbent's close may
+    /// take (`CLOSE_FLUSH_FALLBACK`): the broker's own wait is not charged
+    /// to the successor. `None` when not representable.
     #[inline]
     fn connect_at(&self, started: Instant, span: Duration) -> Option<Instant> {
-        let fire = peer_deadlines::fire_instant(self.connect_since(started), span, true)?;
         if self.connect_taken() {
-            return Some(fire);
+            let span = if self.cold.as_deref().is_some_and(|cold| cold.takeover_begun) {
+                span.saturating_add(CLOSE_FLUSH_FALLBACK)
+            } else {
+                span
+            };
+            return peer_deadlines::fire_instant(self.connect_since(started), span, true);
         }
+        let fire = peer_deadlines::fire_instant(self.connect_since(started), span, true)?;
         Some(self.read_deferred_at(self.created_instant(started), fire, started))
     }
 
@@ -2605,6 +2625,10 @@ impl Runtime<'_> {
         if now.saturating_duration_since(self.last_message_clock_sync) >= IDLE_TICK {
             self.message_clock_needed = true;
         }
+        // Before any channel, reload, outbox effect or input is read: every
+        // CONNECT past its budget at `now` is decided here, whatever the
+        // steps below and the drains nested in them would have read for it.
+        self.expire_overdue_connects(now)?;
         self.writer_results()?;
         if self.shards.is_some() {
             self.drain_shard_notices()?;
@@ -2641,6 +2665,8 @@ impl Runtime<'_> {
         self.dispatch()?;
         self.writer.maybe_periodic_snapshot(now);
         self.settle_peer_deadlines(now);
+        #[cfg(test)]
+        self.assert_closing_abandoned();
         if !self.session_deadlines.at_rest() {
             self.session_deadlines
                 .settle(&*self.clock, self.clock_anchor, &self.wake);
@@ -4011,18 +4037,6 @@ impl Runtime<'_> {
         #[cfg(test)]
         if self.hold_lifecycle_plan {
             return Ok(false);
-        }
-        // An unplanned open past its budget is expired before the choice
-        // could plan it.
-        let overdue: Vec<_> = self
-            .lifecycle
-            .all()
-            .filter(|w| lane::is_open(&w.input))
-            .filter_map(|w| w.connection)
-            .filter(|&generation| self.connect_overdue(generation))
-            .collect();
-        for generation in overdue {
-            self.expire_overdue(generation)?;
         }
         if self.lifecycle_settle_due {
             self.settle_lifecycle_closes();
@@ -6099,9 +6113,11 @@ impl Runtime<'_> {
         code: &'static str,
         disconnect: Option<(Option<SessionExpiry>, Option<bool>, u64)>,
     ) -> Result<Option<CloseFacts>, Failure> {
-        let Some(peer) = self.peers.get(&generation) else {
+        if !self.peers.contains_key(&generation) {
             return Ok(None);
-        };
+        }
+        self.abandon_pending_connect(generation);
+        let peer = &self.peers[&generation];
         let latched = peer.cold.as_ref().and_then(|c| c.closing);
         if let Some(facts) = latched
             && facts.observed_at.is_some()
@@ -6213,17 +6229,32 @@ impl Runtime<'_> {
         &mut self,
         generation: ConnectionGeneration,
     ) -> Result<PrefixOutcome, Failure> {
-        let Some(peer) = self.peers.get_mut(&generation) else {
+        let Some((packet, decision)) = self.decoded_prefix_decision(generation) else {
             return Ok(PrefixOutcome::Nothing);
         };
+        // Its ordinary reading, with its refusal while the output writes (a
+        // half-close); its decision latched should that reading not decide.
+        if self.read_deciding_packet(generation, packet, decision)? {
+            return Ok(PrefixOutcome::Read);
+        }
+        self.latch_prefix_decision(generation, decision)?;
+        Ok(PrefixOutcome::Latched(decision))
+    }
+
+    /// What the decoded prefix of `generation` decides, read once and
+    /// judged (`Runtime::judge_prefix`) without reading any packet of it:
+    /// the deciding packet and its decision, or `None`.
+    fn decoded_prefix_decision(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Option<((u8, net::FrameBytes, net::FrameObservation), PrefixDecision)> {
+        let peer = self.peers.get_mut(&generation)?;
         if peer.retire_code().is_some() || peer.cold.as_deref().is_some_and(|c| c.closing.is_some())
         {
-            return Ok(PrefixOutcome::Nothing);
+            return None;
         }
         // Before its CONNECT is read a connection has no prefix to read.
-        if peer.version.is_none() {
-            return Ok(PrefixOutcome::Nothing);
-        }
+        peer.version?;
         let mut prefix: Vec<(u8, net::FrameBytes, net::FrameObservation)> = Vec::new();
         if let Some(cold) = peer.cold.as_deref() {
             prefix.extend(cold.behind.iter().cloned());
@@ -6247,23 +6278,13 @@ impl Runtime<'_> {
             }
         }
         if prefix.is_empty() {
-            return Ok(PrefixOutcome::Nothing);
+            return None;
         }
-        let decision = self.judge_prefix(
+        let (at, decision) = self.judge_prefix(
             generation,
             prefix.iter().map(|(first, body, _)| (*first, &body[..])),
-        );
-        let Some((at, decision)) = decision else {
-            return Ok(PrefixOutcome::Nothing);
-        };
-        // Its ordinary reading, with its refusal while the output writes (a
-        // half-close); its decision latched should that reading not decide.
-        let packet = prefix.swap_remove(at);
-        if self.read_deciding_packet(generation, packet, decision)? {
-            return Ok(PrefixOutcome::Read);
-        }
-        self.latch_prefix_decision(generation, decision)?;
-        Ok(PrefixOutcome::Latched(decision))
+        )?;
+        Some((prefix.swap_remove(at), decision))
     }
 
     /// A close the broker decides for its own reason (a deadline, the
@@ -6534,6 +6555,7 @@ impl Runtime<'_> {
         {
             p.set_closing(("receive_maximum", crate::mono::now()));
             self.pending_peers.insert(generation);
+            self.abandon_pending_connect(generation);
             return Ok(());
         }
         self.close(generation, "receive_maximum")
@@ -6618,8 +6640,26 @@ impl Runtime<'_> {
                 peer.cold_mut().input_end = Some(end);
             }
         }
+        self.abandon_unanswered_at_end(generation);
         self.drain_inputs()?;
         self.begin_closing_flush(generation, code)
+    }
+
+    /// The end of a connection's input, or of its transport, reserved
+    /// before the inputs already queued are applied (record 0076): for a
+    /// CONNECT not yet answered it is the first terminal decision of the
+    /// work not yet submitted for it, which lets it go at once
+    /// (`abandon_pending_connect`). That final drain still applies what
+    /// was admitted before the end; an open submitted already stays for
+    /// the reconciliation of its close.
+    fn abandon_unanswered_at_end(&mut self, generation: ConnectionGeneration) {
+        if self
+            .peers
+            .get(&generation)
+            .is_some_and(|peer| !peer.connected)
+        {
+            self.abandon_pending_connect(generation);
+        }
     }
 
     /// Begins the retirement of a connection under the facts of the first
@@ -6642,10 +6682,9 @@ impl Runtime<'_> {
         let code = self
             .latch_close_facts(generation, code, None)?
             .map_or(code, |facts| facts.code);
-        self.auth.forget(generation);
+        // The latch let its CONNECT go (`abandon_pending_connect`).
         let peer = self.peers.get_mut(&generation).expect("live peer");
         let cold = peer.cold_mut();
-        cold.authenticating = false;
         cold.retire_code = Some(code);
         cold.flush_target = None;
         peer.io.mark_closing();
@@ -6958,6 +6997,29 @@ impl Runtime<'_> {
             .ok_or_else(|| Failure::plain("shutdown_deadline_overflow"))?;
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
+        // Before the first close, which may drain the inputs: every
+        // CONNECT taken and unanswered, past its budget or not, is latched
+        // terminal: by a decoded packet of its prefix when one decides the
+        // close (record 0076: a DISCONNECT's expiry and Will decision kept),
+        // otherwise with the stop's own facts, closed `shutdown`. The stop
+        // offers nothing: no busy answer, no CONNACK from a drain nested in
+        // a close; the budget's cutoff belongs to serving turns. A
+        // committed open is reconciled as at any close (record 0071).
+        for &generation in &generations {
+            if self
+                .peers
+                .get(&generation)
+                .is_some_and(|peer| peer.connect_taken() && (peer.pending || !peer.connected))
+                && !self.peer_terminal(generation)
+            {
+                match self.decoded_prefix_decision(generation) {
+                    Some((_, decision)) => self.latch_prefix_decision(generation, decision)?,
+                    None => self
+                        .latch_close_facts(generation, "shutdown", None)
+                        .map(drop)?,
+                }
+            }
+        }
         for generation in generations {
             self.close_decided(generation, "shutdown")?;
         }
@@ -7959,6 +8021,10 @@ impl Runtime<'_> {
                             wake_control: false,
                             session_change: None,
                             error: None,
+                            #[cfg(debug_assertions)]
+                            budget: self.pass_now.map(|now| {
+                                (now, self.started, self.limits.settings.bounds.connect)
+                            }),
                         };
                         let mut replay_sink = self.retained_output.sink(&mut sink);
                         let (outcome, accepted) = if let Some(shards) = self.shards.as_mut() {
@@ -8643,11 +8709,16 @@ impl Runtime<'_> {
         };
         facts.other = true;
         match input {
+            // The open of a connection gone or closing is dropped with its
+            // session request: nothing of it reached the owner, and a
+            // nested drain must not open a connection whose close is
+            // decided.
             Input::OpenSession { connection, .. } => {
-                if !self.peers.contains_key(connection) {
+                if self.connect_ended(*connection) {
                     let conn = *connection;
-                    self.session_requests
-                        .retain(|pending| pending.connection != conn);
+                    self.session_requests.retain(|pending| {
+                        pending.connection != conn || pending.operation.is_some()
+                    });
                     self.closes_may_settle();
                     return Ok(false);
                 }
@@ -8662,10 +8733,11 @@ impl Runtime<'_> {
                 client_id,
                 ..
             } => {
-                if !self.peers.contains_key(connection) {
+                if self.connect_ended(*connection) {
                     let conn = *connection;
-                    self.session_requests
-                        .retain(|pending| pending.connection != conn);
+                    self.session_requests.retain(|pending| {
+                        pending.connection != conn || pending.operation.is_some()
+                    });
                     self.closes_may_settle();
                     return Ok(false);
                 }
@@ -9926,6 +9998,10 @@ impl Runtime<'_> {
             wake_control: false,
             session_change: None,
             error: None,
+            #[cfg(debug_assertions)]
+            budget: self
+                .pass_now
+                .map(|now| (now, self.started, self.limits.settings.bounds.connect)),
         };
         #[cfg(feature = "test-hooks")]
         sink.release_qos0();
@@ -10071,13 +10147,13 @@ impl Runtime<'_> {
         match response {
             ControlResponse::WillBarrier { connection, result } => {
                 let pending = result?;
-                // An attempt past its budget is expired before its answer
-                // could queue its open; the answer is then ignored.
-                if self.will_connects.contains_key(&connection)
-                    && self.expire_overdue(connection)?
-                {
-                    return Ok(());
-                }
+                // A closing connection's waiter went at its first terminal
+                // decision (`abandon_pending_connect`): its answer finds
+                // nothing to advance.
+                debug_assert!(
+                    !self.peer_closing(connection) || !self.will_connects.contains_key(&connection),
+                    "a closing connection's Will waiter is still indexed"
+                );
                 // The incumbent is resolved again, by Client Identifier: the
                 // answer may come after the barrier was sent while none
                 // was there.
@@ -10995,10 +11071,6 @@ impl Runtime<'_> {
                             if !self.end_authenticating(generation) {
                                 continue;
                             }
-                            if self.connect_overdue(generation) {
-                                self.check_overdue(generation, &connect)?;
-                                continue;
-                            }
                             self.auth.decided(generation, decision);
                             self.connect(generation, *connect)?;
                             self.auth.take_decided(generation);
@@ -11009,13 +11081,6 @@ impl Runtime<'_> {
                     if !self.end_authenticating(generation) {
                         continue;
                     }
-                    // A verdict read past the budget does not advance its
-                    // CONNECT: it is answered as one whose check had not
-                    // ended at its deadline.
-                    if self.connect_overdue(generation) {
-                        self.check_overdue(generation, &connect)?;
-                        continue;
-                    }
                     self.auth.decided(generation, decision);
                     self.connect(generation, *connect)?;
                     self.auth.take_decided(generation);
@@ -11023,24 +11088,6 @@ impl Runtime<'_> {
             }
         }
         Ok(())
-    }
-
-    /// A CONNECT whose verdict is read past its budget: answered busy as
-    /// at its deadline with the check unended (`check_deadline`).
-    fn check_overdue(
-        &mut self,
-        generation: ConnectionGeneration,
-        connect: &codec::Connect,
-    ) -> Result<(), Failure> {
-        if let Some(peer) = self.peers.get_mut(&generation) {
-            peer.version = Some(connect.version);
-        }
-        self.connect_refusal(
-            generation,
-            "check_deadline",
-            crate::auth::gate::BUSY,
-            connect.max_packet_size as usize,
-        )
     }
 
     /// Whether the listener of `generation` offers credentials
@@ -11227,6 +11274,9 @@ impl Runtime<'_> {
                     peer.set_closing(("packet_refused", crate::mono::now()));
                 }
                 self.pending_peers.insert(generation);
+                if !kept_open {
+                    self.abandon_pending_connect(generation);
+                }
                 return Ok(());
             }
         }
@@ -11492,6 +11542,7 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: codec::Connect,
     ) -> Result<(), Failure> {
+        self.assert_within_budget(generation);
         // Another user's session, stored or connected now, is refused
         // before anything happens to it (its credentials were checked
         // first: nothing is told of a ClientID to an unauthenticated
@@ -11580,6 +11631,10 @@ impl Runtime<'_> {
     fn takeover_begun_for(&mut self, successor: ConnectionGeneration) {
         if let Some(peer) = self.peers.get_mut(&successor) {
             peer.cold_mut().takeover_begun = true;
+            // Its CONNECT deadline moves later (`Peer::connect_at`): the
+            // entry armed before fires early, finds it not due, and is
+            // armed again at the new instant.
+            self.peer_deadlines.touch(successor);
         }
     }
 
@@ -11591,12 +11646,94 @@ impl Runtime<'_> {
             .is_some_and(|cold| cold.takeover_begun)
     }
 
-    /// Whether the CONNECT of `generation`, taken and not answered, is
-    /// past its budget at the turn's clock (`clock_now`), the instant the
-    /// deadline sweep of the same turn judges it at (`peer_deadline_check`).
-    /// The budget is a cutoff: such an attempt is expired, never advanced.
-    fn connect_overdue(&self, generation: ConnectionGeneration) -> bool {
-        let now = self.clock_now();
+    /// Whether the connection `generation` is gone, closing or retiring:
+    /// nothing may answer or advance its CONNECT any more.
+    fn peer_terminal(&self, generation: ConnectionGeneration) -> bool {
+        !self.peers.contains_key(&generation) || self.peer_closing(generation)
+    }
+
+    /// The first terminal decision on the connection `generation` (the
+    /// writer of its close facts, `latch_close_facts`, or a closing reply
+    /// whose facts it latches): every structure where its CONNECT waits
+    /// lets it go at once, not when its transport has finished. Its
+    /// password check is forgotten (its source's slot given back), the
+    /// reload's held set, both Will indexes and the lifecycle queue's
+    /// opens and parked members forget it, and its unsubmitted session
+    /// requests go; a submitted one (its operation bound) stays for the
+    /// reconciliation of its close (record 0071). An answer read later
+    /// for any of them finds nothing to advance.
+    fn abandon_pending_connect(&mut self, generation: ConnectionGeneration) {
+        self.auth.forget(generation);
+        if let Some(cold) = self
+            .peers
+            .get_mut(&generation)
+            .and_then(|peer| peer.cold.as_deref_mut())
+        {
+            cold.authenticating = false;
+        }
+        self.reload_forget(generation);
+        self.will_connects.remove(&generation);
+        self.will_pending_connects.remove(&generation);
+        if self.lifecycle.forget_open_of(generation) {
+            self.lifecycle.clear_latch();
+        }
+        let before = self.session_requests.len();
+        self.session_requests
+            .retain(|pending| pending.connection != generation || pending.operation.is_some());
+        if self.session_requests.len() != before {
+            self.closes_may_settle();
+        }
+    }
+
+    /// No closing connection waits in a structure its CONNECT left at its
+    /// first terminal decision (`abandon_pending_connect`), checked at the
+    /// end of every turn in tests.
+    #[cfg(test)]
+    fn assert_closing_abandoned(&self) {
+        for (&generation, peer) in self.peers.iter() {
+            if peer.closing().is_none() && peer.retire_code().is_none() {
+                continue;
+            }
+            debug_assert!(
+                !self.auth.is_waiting(generation)
+                    && !self.will_connects.contains_key(&generation)
+                    && !self.will_pending_connects.contains(&generation)
+                    && !self.reload_holds(generation)
+                    && !self
+                        .session_requests
+                        .values()
+                        .any(|p| p.connection == generation && p.operation.is_none())
+                    && !self
+                        .lifecycle
+                        .all()
+                        .any(|w| w.connection == Some(generation) && lane::is_open(&w.input)),
+                "the closing connection {generation:?} still waits for its CONNECT"
+            );
+        }
+    }
+
+    /// Whether nothing more may be submitted for the CONNECT of
+    /// `generation`: its connection is gone, closing or retiring, or, not
+    /// yet answered, the end of its input is reserved
+    /// (`abandon_unanswered_at_end`).
+    fn connect_ended(&self, generation: ConnectionGeneration) -> bool {
+        self.peer_terminal(generation)
+            || self.peers.get(&generation).is_some_and(|peer| {
+                !peer.connected && peer.cold.as_ref().is_some_and(|c| c.input_end.is_some())
+            })
+    }
+
+    /// Whether the connection `generation` is closing or retiring.
+    fn peer_closing(&self, generation: ConnectionGeneration) -> bool {
+        self.peers
+            .get(&generation)
+            .is_some_and(|peer| peer.closing().is_some() || peer.retire_code().is_some())
+    }
+
+    /// Whether the CONNECT of `generation` was taken, its answer has not
+    /// entered the connection's output (no success CONNACK queued, no
+    /// refusal nor close decided) and its budget has ended at `now`.
+    fn connect_overdue_at(&self, generation: ConnectionGeneration, now: Instant) -> bool {
         self.peers.get(&generation).is_some_and(|peer| {
             peer.connect_taken()
                 && (peer.pending || !peer.connected)
@@ -11607,16 +11744,196 @@ impl Runtime<'_> {
         })
     }
 
-    /// Expires the attempt of `generation` by the deadline sweep's path
-    /// when it is past its budget (`connect_overdue`), before anything
-    /// advances it: true when it was expired.
-    fn expire_overdue(&mut self, generation: ConnectionGeneration) -> Result<bool, Failure> {
-        if !self.connect_overdue(generation) {
-            return Ok(false);
+    /// `connect_overdue_at` the turn's clock (`clock_now`).
+    fn connect_overdue(&self, generation: ConnectionGeneration) -> bool {
+        self.connect_overdue_at(generation, self.clock_now())
+    }
+
+    /// Debug builds: a turn advances no CONNECT past its budget. Every one
+    /// was decided at the turn's start (`expire_overdue_connects`), and the
+    /// turn's clock is fixed, so none becomes due later in it.
+    #[inline]
+    fn assert_within_budget(&self, generation: ConnectionGeneration) {
+        debug_assert!(
+            self.pass_now.is_none() || !self.connect_overdue(generation),
+            "the CONNECT of connection {} advanced past its budget",
+            generation.get()
+        );
+    }
+
+    /// The first step of a turn at `now`: every CONNECT the coordinator
+    /// took whose answer has not entered its connection's output and whose
+    /// budget has ended is decided, in two phases. The first decides each
+    /// of them without reading any input or closing anything
+    /// (`expire_taken_connect`): when it ends, every one is closing, so
+    /// that no step after it, and no drain nested in a close, can answer
+    /// or advance one of them. The second settles the flushes and performs
+    /// the closes it latched (`after_connect_expiry`). The turn's clock is
+    /// fixed and a CONNECT taken during the turn is due later than it:
+    /// the set decided here is every one the turn could find past its
+    /// budget.
+    fn expire_overdue_connects(&mut self, now: Instant) -> Result<(), Failure> {
+        let mut due = Vec::new();
+        self.peer_deadlines.take_due_connects(
+            now,
+            &mut self.peers,
+            self.started,
+            self.credit_progress,
+            &mut due,
+        );
+        let mut after = Vec::new();
+        for generation in due {
+            if let Some(next) = self.expire_taken_connect(generation, now)? {
+                after.push(next);
+            }
         }
-        let now = self.clock_now();
-        self.peer_deadline_check(generation, now, false, true)?;
-        Ok(true)
+        // Tests: the index missed none (`PeerDeadlines::take_due_connects`).
+        #[cfg(test)]
+        for &generation in self.peers.keys() {
+            assert!(
+                !self.connect_overdue_at(generation, now),
+                "the CONNECT of connection {} is past its budget after the turn's expiry: \
+                 its deadline is missing from the index",
+                generation.get()
+            );
+        }
+        self.after_connect_expiry(after)
+    }
+
+    /// The decision for the CONNECT of `generation` when its budget has
+    /// ended at `now` (`connect_overdue_at`), its first phase: nothing is
+    /// read, nothing closed. When no takeover began for it and the broker
+    /// can still withdraw it for certain (its password check waiting, a
+    /// hold for a policy reload, its Will lookup, its open unplanned in
+    /// the lifecycle queue), it is withdrawn and answered busy; any other
+    /// is closed without CONNACK, its open reconciled (record 0071), after
+    /// what an unread decoded prefix decides. Returns what the second
+    /// phase owes it.
+    fn expire_taken_connect(
+        &mut self,
+        generation: ConnectionGeneration,
+        now: Instant,
+    ) -> Result<Option<ConnectExpiry>, Failure> {
+        if !self.connect_overdue_at(generation, now) {
+            return Ok(None);
+        }
+        // A hold ends either way; the incumbent of a takeover begun closes
+        // on its own.
+        if let Some(connect) = self.reload_release(generation) {
+            if !self.takeover_begun(generation) {
+                return self.expire_busy(
+                    generation,
+                    "reload_hold",
+                    connect.version,
+                    connect.max_packet_size as usize,
+                );
+            }
+        } else if let Some(connect) = self.auth.expire(generation) {
+            // The check is cancelled and its source's slot released.
+            if !self.end_authenticating(generation) {
+                return Ok(None);
+            }
+            return self.expire_busy(
+                generation,
+                "check_deadline",
+                connect.version,
+                connect.max_packet_size as usize,
+            );
+        } else if let Some(stage) = self.withdraw_cancellable_attempt(generation) {
+            let (version, max_packet) = self
+                .peers
+                .get(&generation)
+                .map_or((codec::Version::default(), usize::MAX), |peer| {
+                    (peer.version.unwrap_or_default(), peer.max_packet as usize)
+                });
+            return self.expire_busy(generation, stage, version, max_packet);
+        }
+        self.expire_silently(generation)
+    }
+
+    /// A withdrawn CONNECT past its budget answered busy (MQTT 5 0x89,
+    /// MQTT 3.1.1 return code 3) under the version and maximum packet size
+    /// of its CONNECT. Queued, it is scheduled as any closing reply: its
+    /// connection is listed for a visit in this turn (`pending_peers`),
+    /// which begins its flush and arms its fallback, whether or not
+    /// anything else is ready. A refusal over that maximum or that the
+    /// output does not take closes the connection in the second phase.
+    fn expire_busy(
+        &mut self,
+        generation: ConnectionGeneration,
+        stage: &'static str,
+        version: codec::Version,
+        max_packet: usize,
+    ) -> Result<Option<ConnectExpiry>, Failure> {
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            peer.version = Some(version);
+        }
+        let Some(code) =
+            self.connect_refusal_queued(generation, stage, crate::auth::gate::BUSY, max_packet)?
+        else {
+            return Ok(None);
+        };
+        self.latch_close_facts(generation, code, None)?;
+        Ok(Some(ConnectExpiry {
+            generation,
+            code,
+            after_inputs: false,
+        }))
+    }
+
+    /// A CONNECT past its budget the broker cannot withdraw (a takeover
+    /// begun, or its open planned, with the owner or the writer, or its
+    /// answer still inside the broker), its first phase: its Will lookup
+    /// and an open of it still local to the coordinator go (a late barrier
+    /// answer, the barrier pump and the next plan find nothing of it;
+    /// an operation bound to its session request stays, reconciled at the
+    /// close), and its close is latched: what an unread decoded prefix
+    /// decides (a protocol error, or the client's DISCONNECT with its own
+    /// expiry and Will decision), else `connect_deadline`, an end of the
+    /// peer's input read before it keeping its own facts. No reply is
+    /// written for the prefix: nothing precedes a CONNACK.
+    fn expire_silently(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<Option<ConnectExpiry>, Failure> {
+        // The latch lets its CONNECT go everywhere it waits
+        // (`abandon_pending_connect`).
+        let after_inputs = match self.decoded_prefix_decision(generation) {
+            Some((_, decision)) => {
+                self.latch_prefix_decision(generation, decision)?;
+                true
+            }
+            None => {
+                self.latch_close_facts(generation, "connect_deadline", None)?;
+                false
+            }
+        };
+        Ok(Some(ConnectExpiry {
+            generation,
+            code: "connect_deadline",
+            after_inputs,
+        }))
+    }
+
+    /// The second phase of the expiry of CONNECTs past their budget, once
+    /// every one is closing: the closes latched in the first. A close may
+    /// drain the inputs: none of them can answer or advance a CONNECT
+    /// decided in the first phase.
+    fn after_connect_expiry(&mut self, after: Vec<ConnectExpiry>) -> Result<(), Failure> {
+        for ConnectExpiry {
+            generation,
+            code,
+            after_inputs,
+        } in after
+        {
+            // As `close_decided` closes after a prefix's decision: the
+            // inputs before it are applied first.
+            if after_inputs {
+                self.drain_inputs()?;
+            }
+            self.close(generation, code)?;
+        }
+        Ok(())
     }
 
     /// At its CONNECT deadline, the attempt of `generation` withdrawn if
@@ -11636,13 +11953,34 @@ impl Runtime<'_> {
         &mut self,
         generation: ConnectionGeneration,
     ) -> Option<&'static str> {
-        let peer = self.peers.get(&generation)?;
+        if !self.attempt_withdrawable(generation) {
+            return None;
+        }
+        let stage = if self.will_connects.remove(&generation).is_some() {
+            self.will_pending_connects.remove(&generation);
+            "will_lookup"
+        } else if self.lifecycle.forget_open_of(generation) {
+            "open_queued"
+        } else {
+            return None;
+        };
+        self.withdraw_attempt(generation);
+        Some(stage)
+    }
+
+    /// Whether nothing of the attempt of `generation` is with the owner or
+    /// the writer and no takeover began for it: its one session request
+    /// unsubmitted, no lifecycle operation of it recorded.
+    fn attempt_withdrawable(&self, generation: ConnectionGeneration) -> bool {
+        let Some(peer) = self.peers.get(&generation) else {
+            return false;
+        };
         if peer.connected
             || !peer.pending
             || peer.closing().is_some()
             || self.takeover_begun(generation)
         {
-            return None;
+            return false;
         }
         let unsubmitted = {
             let mut requests = self
@@ -11654,17 +11992,11 @@ impl Runtime<'_> {
                 .is_some_and(|request| request.operation.is_none())
                 && requests.next().is_none()
         };
-        if !unsubmitted || self.owner.lifecycle_op_for_connection(generation).is_some() {
-            return None;
-        }
-        let stage = if self.will_connects.remove(&generation).is_some() {
-            self.will_pending_connects.remove(&generation);
-            "will_lookup"
-        } else if self.lifecycle.forget_open_of(generation) {
-            "open_queued"
-        } else {
-            return None;
-        };
+        unsubmitted && self.owner.lifecycle_op_for_connection(generation).is_none()
+    }
+
+    /// Withdraws the attempt of `generation`, out of its stage already.
+    fn withdraw_attempt(&mut self, generation: ConnectionGeneration) {
         // Its session request goes with it, before its refusal is queued:
         // a later CONNECT of its Client Identifier, and the choice of an
         // assigned one, no longer wait for this connection's retirement.
@@ -11674,7 +12006,6 @@ impl Runtime<'_> {
             peer.pending = false;
         }
         self.closes_may_settle();
-        Some(stage)
     }
 
     /// Idempotent takeover close: if `old` is already flushing a terminal
@@ -11860,6 +12191,7 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         connect: codec::Connect,
     ) -> Result<(), Failure> {
+        self.assert_within_budget(generation);
         // A reload that began since its CONNECT was admitted may touch its
         // principal: it waits with the CONNECTs the event holds.
         let Some(connect) = self.reload_rehold(generation, connect) else {
@@ -11911,6 +12243,7 @@ impl Runtime<'_> {
             } => (connection, client_id, clean_start, expiry, None),
             _ => return Err(Failure::plain("open_blocked_again_input")),
         };
+        self.assert_within_budget(connection);
         let Some(peer) = self.peers.get(&connection) else {
             return Ok(());
         };
@@ -11993,10 +12326,13 @@ impl Runtime<'_> {
         let mut foreign = Vec::new();
         let mut barriers = 0;
         for (connection, pending) in &self.will_connects {
-            // One past its budget is left to the deadline sweep, which
-            // follows in the same visit (`connections_at`): no lookup sent
-            // and no incumbent closed for it.
-            if pending.awaiting || pending.retry_at > now || self.connect_overdue(*connection) {
+            // A closing connection's waiter went at its first terminal
+            // decision (`abandon_pending_connect`).
+            debug_assert!(
+                !self.peer_closing(*connection),
+                "a closing connection's Will waiter is still indexed"
+            );
+            if pending.awaiting || pending.retry_at > now {
                 continue;
             }
             let client = pending.connect.client_id.as_slice();
@@ -12019,12 +12355,25 @@ impl Runtime<'_> {
         // the coordinator pass after pass.
         self.will_barrier_blocked = false;
         let mut sent = false;
-        // Nothing is enqueued yet: a refusal here needs no signal.
+        // Nothing is enqueued yet: a refusal here needs no signal. A
+        // refusal or a close below may drain the inputs: each selection is
+        // checked again before it is acted on: its waiter still there (a
+        // close lets it go).
         for connection in foreign {
+            if !self.will_connects.contains_key(&connection) {
+                continue;
+            }
             self.refuse_foreign_takeover(connection)?;
         }
         let result = 'pump: {
             for (connection, incumbent) in ready {
+                if !self
+                    .will_connects
+                    .get(&connection)
+                    .is_some_and(|pending| !pending.awaiting)
+                {
+                    continue;
+                }
                 if let Some(old) = incumbent {
                     self.takeover_begun_for(connection);
                     if let Err(failure) = self.ensure_takeover_closing(old) {
@@ -12128,6 +12477,9 @@ impl Runtime<'_> {
                     peer.set_closing(("not_authorized", crate::mono::now()));
                 }
                 self.pending_peers.insert(generation);
+                if !kept_open {
+                    self.abandon_pending_connect(generation);
+                }
                 return Ok(());
             }
         }
@@ -12145,6 +12497,22 @@ impl Runtime<'_> {
         reason: u8,
         max_packet: usize,
     ) -> Result<(), Failure> {
+        match self.connect_refusal_queued(generation, stage, reason, max_packet)? {
+            None => Ok(()),
+            Some(code) => self.close(generation, code),
+        }
+    }
+
+    /// `connect_refusal` up to its close: `None` when the refusal entered
+    /// the connection's output (its closing flush owed), else the code of
+    /// the close it owes.
+    fn connect_refusal_queued(
+        &mut self,
+        generation: ConnectionGeneration,
+        stage: &'static str,
+        reason: u8,
+        max_packet: usize,
+    ) -> Result<Option<&'static str>, Failure> {
         let (kind, code) = if reason == crate::auth::gate::BUSY {
             ("connect_busy", "server_busy")
         } else {
@@ -12175,10 +12543,11 @@ impl Runtime<'_> {
             {
                 peer.set_closing((code, crate::mono::now()));
                 self.pending_peers.insert(generation);
-                return Ok(());
+                self.abandon_pending_connect(generation);
+                return Ok(None);
             }
         }
-        self.close(generation, code)
+        Ok(Some(code))
     }
 
     /// A fixed header the transport refused: the transport reads no
@@ -12228,6 +12597,7 @@ impl Runtime<'_> {
             {
                 p.set_closing((code, crate::mono::now()));
                 self.pending_peers.insert(generation);
+                self.abandon_pending_connect(generation);
                 return Ok(());
             }
         }
@@ -12376,6 +12746,9 @@ impl Runtime<'_> {
                             crate::mutant::note_refused_connect(response_version);
                         }
                         self.pending_peers.insert(generation);
+                        if !kept_open {
+                            self.abandon_pending_connect(generation);
+                        }
                         return Ok(());
                     }
                 }
@@ -12575,6 +12948,7 @@ impl Runtime<'_> {
                     {
                         p.set_closing(("packet_refused", crate::mono::now()));
                         self.pending_peers.insert(generation);
+                        self.abandon_pending_connect(generation);
                         return Ok(());
                     }
                     return self.close(generation, "packet_refused");
@@ -13168,6 +13542,7 @@ impl Runtime<'_> {
                                             stopped_early = true;
                                             break;
                                         }
+                                        self.abandon_unanswered_at_end(generation);
                                         self.drain_inputs()?;
                                         self.close_at_transport_end(generation, code)?;
                                         stopped_early = true;
@@ -13197,6 +13572,7 @@ impl Runtime<'_> {
                                         input_ended = true;
                                         tls_close = Some(code);
                                     } else {
+                                        self.abandon_unanswered_at_end(generation);
                                         self.drain_inputs()?;
                                         self.close_at_transport_end(generation, code)?;
                                     }
@@ -13462,6 +13838,7 @@ impl Runtime<'_> {
                                         tls_close = Some(code);
                                         break;
                                     }
+                                    self.abandon_unanswered_at_end(generation);
                                     self.drain_inputs()?;
                                     self.close_at_transport_end(generation, code)?;
                                     break;
@@ -13482,6 +13859,7 @@ impl Runtime<'_> {
                                         tls_close = Some(code);
                                         break;
                                     }
+                                    self.abandon_unanswered_at_end(generation);
                                     self.drain_inputs()?;
                                     self.close_at_transport_end(generation, code)?;
                                     break;
@@ -13554,6 +13932,7 @@ impl Runtime<'_> {
                                 .is_some_and(|peer| peer.closing().is_some()))
                     {
                         self.take_up_decoded_prefix(generation)?;
+                        self.abandon_unanswered_at_end(generation);
                         // The two queue observations may race even though they come
                         // from one TLS task. Apply the frame facts while the exact
                         // generation still owns its exchange.
@@ -13879,44 +14258,14 @@ impl Runtime<'_> {
             };
             wait_bound::deferred(wait_bound::Deferral::Peer(generation, kind, now));
         }
-        // A CONNECT held for a policy reload is answered busy at its
-        // deadline, unless a takeover began for it before the hold: then it
-        // leaves the hold and is closed silently, as below.
+        // A CONNECT taken is decided at the start of the turn its budget
+        // ends in (`expire_overdue_connects`); a direct call decides it the
+        // same way, both phases at once.
         if expired == Some("connect_deadline")
-            && let Some(connect) = self.reload_release(generation)
-            && !self.takeover_begun(generation)
+            && self.peers.get(&generation).is_some_and(Peer::connect_taken)
         {
-            return self.reload_busy(generation, &connect);
-        }
-        // So is a CONNECT whose password check did not answer within the
-        // budget: the check is cancelled and its source's slot released.
-        if expired == Some("connect_deadline")
-            && let Some(connect) = self.auth.expire(generation)
-        {
-            if !self.end_authenticating(generation) {
-                return Ok(());
-            }
-            if let Some(peer) = self.peers.get_mut(&generation) {
-                peer.version = Some(connect.version);
-            }
-            return self.connect_refusal(
-                generation,
-                "check_deadline",
-                crate::auth::gate::BUSY,
-                connect.max_packet_size as usize,
-            );
-        }
-        // And so is one whose attempt the broker can still withdraw for
-        // certain: nothing of it with the owner or the writer, no takeover
-        // begun for it. Any other is closed silently, its open reconciled.
-        if expired == Some("connect_deadline")
-            && let Some(stage) = self.withdraw_cancellable_attempt(generation)
-        {
-            let max_packet = self
-                .peers
-                .get(&generation)
-                .map_or(usize::MAX, |peer| peer.max_packet as usize);
-            return self.connect_refusal(generation, stage, crate::auth::gate::BUSY, max_packet);
+            let after = self.expire_taken_connect(generation, now)?;
+            return self.after_connect_expiry(after.into_iter().collect());
         }
         if let Some(code) = expired {
             self.close_decided(generation, code)?;
@@ -14821,6 +15170,11 @@ struct Sink<'a, 'b> {
     wake_control: bool,
     session_change: Option<AppliedSessionChange>,
     error: Option<Failure>,
+    /// Debug builds: the turn's clock, the run's start and the CONNECT
+    /// budget, for the assertion that no answer enters the output of a
+    /// CONNECT past its budget (`Runtime::assert_within_budget`).
+    #[cfg(debug_assertions)]
+    budget: Option<(Instant, Instant, Duration)>,
 }
 /// The answers the writer's business lane owes outside the queues of
 /// inputs (`Runtime::writer_pending`): the store requests in flight, the

@@ -539,6 +539,15 @@ impl AuthState {
         }
     }
 
+    /// Hashes begun, and verdicts sent on the lane, since the start.
+    #[cfg(test)]
+    #[must_use]
+    pub fn check_progress(&self) -> (u64, u64) {
+        self.pool
+            .as_ref()
+            .map_or((0, 0), |(pool, _)| pool.progress())
+    }
+
     /// The checks queued and not yet taken by a worker.
     #[cfg(test)]
     #[must_use]
