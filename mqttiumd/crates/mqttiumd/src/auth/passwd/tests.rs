@@ -274,5 +274,6 @@ fn debug_output_holds_no_hash() {
 
 #[test]
 fn calibration_is_positive() {
+    CALIBRATION_IN_TESTS.with(|fixed| fixed.set(None));
     assert!(calibrate(64) > Duration::ZERO);
 }

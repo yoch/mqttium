@@ -251,6 +251,9 @@ pub struct AuthState {
     per_iteration: Duration,
     /// The CONNECT deadline: the queue holds what drains inside it.
     deadline: Duration,
+    /// `allow_checks` before the pool starts: applied when it does.
+    #[cfg(test)]
+    allowed_checks: Option<usize>,
 }
 
 impl AuthState {
@@ -268,6 +271,8 @@ impl AuthState {
             decided: HashMap::new(),
             per_iteration: Duration::ZERO,
             deadline,
+            #[cfg(test)]
+            allowed_checks: None,
         };
         state.install(scopes);
         state
@@ -381,6 +386,8 @@ impl AuthState {
         if self.pool.is_none() {
             let (results, lane) = pool::result_lane(pool::MAX_DEPTH + pool::WORKERS, wake.clone());
             let started = Pool::start(self.depth(), results).map_err(|_| ())?;
+            #[cfg(test)]
+            started.allow_pops(self.allowed_checks);
             self.pool = Some((started, lane));
         }
         let (pool, _) = self.pool.as_ref().ok_or(())?;
@@ -555,9 +562,11 @@ impl AuthState {
         self.pool.as_ref().map_or(0, |(pool, _)| pool.queued())
     }
 
-    /// The workers take at most `checks` more jobs (`None`: any).
+    /// The workers take at most `checks` more jobs (`None`: any), the
+    /// pool started or not.
     #[cfg(test)]
-    pub fn allow_checks(&self, checks: Option<usize>) {
+    pub fn allow_checks(&mut self, checks: Option<usize>) {
+        self.allowed_checks = checks;
         if let Some((pool, _)) = &self.pool {
             pool.allow_pops(checks);
         }
