@@ -1288,13 +1288,14 @@ impl Sink<'_, '_> {
                 let reason = *reason;
                 // A connection closing or retiring is answered by nothing
                 // more (its close was decided first, a CONNECT past its
-                // budget among them): the refusal is consumed, journaled as
-                // not answered.
+                // budget among them): the refusal is consumed. `answered`
+                // is journaled true only when the refusal entered the
+                // connection's output.
                 let peer = self
                     .peers
                     .get_mut(&generation)
                     .filter(|peer| peer.closing().is_none() && peer.retire_code().is_none());
-                let answered = peer.is_some();
+                let mut answered = false;
                 if let Some(peer) = peer {
                     #[cfg(debug_assertions)]
                     if let Some((now, started, span)) = self.budget {
@@ -1327,6 +1328,7 @@ impl Sink<'_, '_> {
                             })
                             .is_ok()
                     {
+                        answered = true;
                         peer.set_closing(("session_refused", crate::mono::now()));
                         self.mark_pending_peers.push(generation);
                     } else {

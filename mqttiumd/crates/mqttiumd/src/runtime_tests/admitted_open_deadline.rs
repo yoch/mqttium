@@ -1314,8 +1314,18 @@ const BUDGET_TABLE: [(Row, bool, Owed, Stored); 28] = [
     ),
     (Row::SuccessQueued, false, Owed::Established, Stored::Unread),
     (Row::SuccessQueued, true, Owed::Established, Stored::Unread),
-    (Row::Closing, false, Owed::Silent("eof"), Stored::Reconciled),
-    (Row::Closing, true, Owed::Silent("eof"), Stored::Reconciled),
+    (
+        Row::Closing,
+        false,
+        Owed::Silent("tls_eof"),
+        Stored::Reconciled,
+    ),
+    (
+        Row::Closing,
+        true,
+        Owed::Silent("tls_eof"),
+        Stored::Reconciled,
+    ),
 ];
 
 /// A cell's state, reached: what the test holds and lets go after the
@@ -1339,6 +1349,17 @@ struct Reached {
     late: Option<ControlResponse>,
     /// The connection's output, held by the test.
     pause: Option<net::WirePause>,
+    /// A TLS connection taken first, its answer held, whose close in the
+    /// turn's expiry drains the inputs.
+    draining: Option<(
+        ConnectionGeneration,
+        rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+        ControlResponse,
+    )>,
+    /// The client of a TLS connection (row 14), read in place of `client`.
+    tls: Option<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>,
+    /// Another CONNECT waiting for its check, served after the turn (row 3).
+    other: Option<(ConnectionGeneration, TcpStream)>,
 }
 
 /// The budget's end of the CONNECT of `generation`: the instant its
@@ -1495,6 +1516,9 @@ fn reach(
             lane: None,
             late: None,
             pause: None,
+            draining: None,
+            tls: None,
+            other: None,
         };
     }
     if row == Row::CheckRunning {
@@ -1517,7 +1541,20 @@ fn reach(
     if row == Row::ReloadHold && !takeover {
         stalled_reload(runtime);
     }
-    let (generation, client) = accepted_peer(runtime);
+    // Rows 10 and 11: a TLS connection taken first, whose close drains.
+    let draining = matches!(row, Row::CommittedInOutbox | Row::RefusalInOutbox)
+        .then(|| tls_draining_peer(runtime, directory, &clock, label));
+    if draining.is_some() {
+        clock.advance(Duration::from_millis(1));
+    }
+    let (generation, client, tls) = if row == Row::Closing {
+        let (generation, tls) = tls_accepted_peer(runtime, directory);
+        let client = tls.sock.try_clone().unwrap();
+        (generation, client, Some(tls))
+    } else {
+        let (generation, client) = accepted_peer(runtime);
+        (generation, client, None)
+    };
     let mut reached = Reached {
         clock,
         generation,
@@ -1528,6 +1565,9 @@ fn reach(
         lane: None,
         late: None,
         pause: None,
+        draining,
+        tls,
+        other: None,
     };
     let clock = &reached.clock;
     match row {
@@ -1545,6 +1585,13 @@ fn reach(
                 thread::sleep(Duration::from_millis(2));
             }
             assert!(runtime.auth.is_waiting(generation), "{label}: not checking");
+            // Taken by a worker and still hashing: no hash ends meanwhile.
+            let hashed = runtime.auth.pool_counts().0;
+            thread::sleep(Duration::from_millis(100));
+            assert!(
+                runtime.auth.pool_counts().0 == hashed && runtime.auth.is_waiting(generation),
+                "{label}: the check is not running"
+            );
         }
         Row::VerdictUnread => {
             let hashed = runtime.auth.pool_counts().0;
@@ -1554,16 +1601,28 @@ fn reach(
                     super::reconcile_schedules::alice(&client_id, codec::Version::V5),
                 )
                 .unwrap();
+            // The worker has pushed the verdict and raised the signal.
             let patience = Instant::now() + PATIENCE;
-            while runtime.auth.pool_counts().0 == hashed {
-                assert!(Instant::now() < patience, "{label}: the check did not run");
-                thread::sleep(Duration::from_millis(5));
+            while runtime.auth.pool_counts().0 == hashed || !runtime.wake.is_pending() {
+                assert!(Instant::now() < patience, "{label}: no verdict came back");
+                thread::sleep(Duration::from_millis(1));
             }
-            thread::sleep(Duration::from_millis(50));
             assert!(
                 runtime.auth.is_waiting(generation),
                 "{label}: the verdict was read"
             );
+            // Another CONNECT waits for its check: the turn reads the lane,
+            // the stale verdict included, and serves it later. Accepted a
+            // second later, its budget outlasts the turn.
+            clock.advance(Duration::from_secs(1));
+            let (other, other_client) = accepted_peer(runtime);
+            runtime
+                .wait_for_credentials(
+                    other,
+                    super::reconcile_schedules::alice(b"table-other", codec::Version::V5),
+                )
+                .unwrap();
+            reached.other = Some((other, other_client));
         }
         Row::ReloadHold => {
             if takeover {
@@ -1624,8 +1683,11 @@ fn reach(
                     runtime.apply_control_response(refusal).unwrap();
                     runtime.drain_inputs().unwrap();
                     assert!(
-                        !runtime.owner.outbox_is_empty(),
-                        "{label}: no refusal in the box"
+                        runtime.owner.outbox().pending().any(|e| matches!(
+                            e.effect(),
+                            Effect::SessionRefused { connection, .. } if *connection == generation
+                        )),
+                        "{label}: its refusal is not in the box"
                     );
                 }
             }
@@ -1647,17 +1709,36 @@ fn reach(
                     runtime.apply_control_response(answer).unwrap();
                     runtime.drain_inputs().unwrap();
                     assert!(
-                        !runtime.owner.outbox_is_empty() && runtime.peers[&generation].pending,
-                        "{label}: the committed answer is not in the box"
+                        runtime.peers[&generation].pending
+                            && runtime.owner.outbox().pending().any(|e| matches!(
+                                e.effect(),
+                                Effect::SessionChanged { connection: Some(c), change, .. }
+                                    if *c == generation
+                                        && matches!(change, mqttiumd_contract::session::SessionChange::Opened { .. })
+                            )),
+                        "{label}: its committed answer is not in the box"
                     );
                 }
                 _ => {
-                    // Its answer held; then the client ends its stream.
+                    // Its answer held; then the client ends its stream, the
+                    // output held: the TLS connection retires, unfinished,
+                    // across the budget's end.
                     let answer = intercept_open_answer(runtime, clock, label, generation);
                     reached.at = budget_end(runtime, generation);
-                    reached.client.shutdown(Shutdown::Write).unwrap();
+                    let pause = runtime.peers[&generation].io.wire_pause();
+                    pause.hold_output(true);
+                    reached.pause = Some(pause);
+                    reached
+                        .tls
+                        .as_mut()
+                        .expect("TLS")
+                        .sock
+                        .shutdown(Shutdown::Write)
+                        .unwrap();
                     served_until(runtime, clock, label, |r| {
-                        !r.peers.contains_key(&generation)
+                        r.peers
+                            .get(&generation)
+                            .is_some_and(|p| p.retire_code().is_some())
                     });
                     reached.late = Some(answer);
                 }
@@ -1728,11 +1809,42 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
         let mut reached = reach(runtime, directory, row, takeover, &label);
         let generation = reached.generation;
         let clock = &reached.clock;
-        if takeover && row != Row::Closing {
+        assert_eq!(
+            runtime.takeover_begun(generation),
+            takeover,
+            "{label}: the takeover flag"
+        );
+        if row == Row::Closing {
             assert!(
-                runtime.takeover_begun(generation),
-                "{label}: no takeover began"
+                runtime
+                    .peers
+                    .get(&generation)
+                    .is_some_and(|p| p.retire_code().is_some()),
+                "{label}: not retiring before the turn"
             );
+        }
+        // Rows 10 and 11: dispatch is let go before the turn, and every
+        // frame offered to the connection is counted.
+        let offers = matches!(row, Row::CommittedInOutbox | Row::RefusalInOutbox).then(|| {
+            runtime.hold_effects = false;
+            offers_of(runtime, generation)
+        });
+        // And the TLS connection taken first ends its stream: its end, read
+        // in the turn after the expiry, closes it and drains the inputs.
+        if let Some((_, tls_client, _)) = reached.draining.as_mut() {
+            tls_client.sock.shutdown(Shutdown::Write).unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+        // Row 6: planning is let go before the turn.
+        if row == Row::OpenUnplanned {
+            runtime.hold_lifecycle_plan = false;
+        }
+        // Row 13: a stale CONNECT entry, due at the turn, for a connection
+        // whose success is queued.
+        if row == Row::SuccessQueued {
+            runtime
+                .peer_deadlines
+                .plant(reached.at, generation, PeerDeadline::Connect);
         }
         // The store before the turn: what a takeover's incumbent left.
         let client_id = reached.client_id.clone();
@@ -1740,6 +1852,33 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
         // One turn past the budget.
         clock.advance(reached.at - clock.now());
         runtime.turn_at(clock.now()).unwrap();
+        if let Some(offers) = &offers {
+            assert_eq!(offers.try_iter().count(), 0, "{label}: a frame was offered");
+        }
+        if row == Row::Closing {
+            assert!(
+                runtime
+                    .peers
+                    .get(&generation)
+                    .is_none_or(|p| p.retire_code().is_some())
+                    && !runtime.will_connects.contains_key(&generation)
+                    && !open_queued(runtime, generation),
+                "{label}: the retiring connection after the turn: {:?}",
+                runtime
+                    .peers
+                    .get(&generation)
+                    .map(|p| (p.retire_code(), p.closing())),
+            );
+        }
+        if row == Row::SuccessQueued {
+            assert!(
+                !runtime
+                    .peer_deadlines
+                    .entries()
+                    .any(|(_, g, kind)| g == generation && kind == PeerDeadline::Connect),
+                "{label}: the stale entry was kept"
+            );
+        }
         // What the turn decided.
         let state = format!(
             "{:?}",
@@ -1806,6 +1945,43 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
         if let Some(pause) = reached.pause.take() {
             pause.hold_output(false);
         }
+        if let Some((draining, mut tls_client, late)) = reached.draining.take() {
+            served_until(runtime, clock, &label, |r| {
+                r.peers
+                    .get(&draining)
+                    .is_none_or(|p| p.closing().is_some() || p.retire_code().is_some())
+            });
+            if let Some(offers) = &offers {
+                assert_eq!(
+                    offers.try_iter().count(),
+                    0,
+                    "{label}: offered in the drain"
+                );
+            }
+            runtime.apply_control_response(late).unwrap();
+            served_until(runtime, clock, &label, |r| !r.peers.contains_key(&draining));
+            assert!(
+                tls_read_to_end(&mut tls_client).is_empty(),
+                "{label}: the TLS peer read"
+            );
+        }
+        if let Some((other, mut other_client)) = reached.other.take() {
+            served_until(runtime, clock, &label, |r| {
+                r.peers
+                    .get(&other)
+                    .is_none_or(|p| p.connected && !p.pending)
+            });
+            let (first, body) = read_frame(&mut other_client);
+            assert_eq!(
+                (first, body.get(1)),
+                (0x20, Some(&0)),
+                "{label}: the other CONNECT"
+            );
+            assert!(
+                runtime.peers.contains_key(&other),
+                "{label}: the other CONNECT"
+            );
+        }
         if let Owed::Established = owed {
             let (first, body) = served_frame(runtime, &mut reached.client);
             assert_eq!(
@@ -1835,7 +2011,10 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
                     .is_none(),
             "{label}: a later event advanced it"
         );
-        let read = read_to_end(&mut reached.client, &label);
+        let read = match reached.tls.as_mut() {
+            Some(tls) => tls_read_to_end(tls),
+            None => read_to_end(&mut reached.client, &label),
+        };
         let expected = match owed {
             Owed::Busy(_) => busy_connack(codec::Version::V5, 0x89),
             Owed::Delivered(reason, _) => busy_connack(codec::Version::V5, reason),
@@ -1943,6 +2122,28 @@ fn closed_codes(directory: &Path, generation: ConnectionGeneration) -> Vec<serde
 /// by the test: past its budget in the same turn as a later CONNECT, it
 /// is decided first, and its close, TLS, drains the inputs inside the
 /// turn's expiry.
+/// A TLS connection accepted at the instant the product stamps an
+/// acceptance, as `accepted_peer`: its CONNECT deadline is the product's.
+fn tls_accepted_peer(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+) -> (
+    ConnectionGeneration,
+    rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+) {
+    let (generation, client) = tls_test_peer(runtime, directory);
+    let shift = u64::try_from(PATIENCE.saturating_sub(CONNECT_DEADLINE).as_nanos()).unwrap();
+    let peer = runtime.peers.get_mut(&generation).unwrap();
+    peer.created_ns = peer.created_ns.saturating_sub(shift);
+    // Its CONNECT entry, armed at the earlier stamp, is armed again: the
+    // stale one is dropped when it is revalidated.
+    peer.armed &= !PeerDeadline::Connect.bit();
+    let (started, now) = (runtime.started, runtime.clock_now());
+    let peer = runtime.peers.get_mut(&generation).unwrap();
+    runtime.peer_deadlines.arm(generation, peer, started, now);
+    (generation, client)
+}
+
 fn tls_draining_peer(
     runtime: &mut Runtime<'_>,
     directory: &Path,
@@ -2346,10 +2547,26 @@ fn a_success_queued_before_its_budget_is_still_revoked_by_a_reload() {
     });
 }
 
+/// Every frame offered to the output of `generation` from now on, kept by
+/// the test in place of its transport's lane: an offer is counted whether
+/// or not a close cancels it later.
+fn offers_of(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+) -> std::sync::mpsc::Receiver<net::Write> {
+    let (lane, offers) = std::sync::mpsc::sync_channel(64);
+    drop(std::mem::replace(
+        &mut runtime.peers.get_mut(&generation).unwrap().io.outgoing,
+        lane.into(),
+    ));
+    offers
+}
+
 /// The shutdown with a CONNECT whose committed answer is in hand, past its
 /// budget (`due`) or not yet, and a lower TLS connection, closed first,
-/// whose close drains the inputs: every taken CONNECT unanswered is
-/// decided before that first close, and none is offered a CONNACK.
+/// whose close drains the inputs: the stop offers nothing. Every taken
+/// CONNECT unanswered is latched before that first close and closed
+/// `shutdown`; no frame is offered to its output.
 fn shutdown_with_an_answer_in_hand(due: bool) {
     with_runtime(128, |runtime, directory| {
         let label = if due {
@@ -2363,7 +2580,7 @@ fn shutdown_with_an_answer_in_hand(due: bool) {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         let clock = crate::mono::Frozen::at(Instant::now());
-        let (late, mut client) = peer(runtime);
+        let (late, _client) = accepted_peer(runtime);
         assert!(
             tls < late,
             "{label}: the TLS connection is not closed first"
@@ -2373,28 +2590,21 @@ fn shutdown_with_an_answer_in_hand(due: bool) {
             .unwrap();
         let answer = intercept_open_answer(runtime, &clock, label, late);
         runtime.apply_control_response(answer).unwrap();
+        let offers = offers_of(runtime, late);
         if due {
             let at = budget_end(runtime, late);
             clock.advance(at - clock.now());
         }
         runtime.shutdown_sessions(Duration::from_secs(5)).unwrap();
-        assert_eq!(
-            read_to_end(&mut client, label),
-            Vec::<u8>::new(),
-            "{label}: read"
-        );
         drop(tls_read_to_end(&mut tls_client));
-        let codes = closed_codes(directory, late);
-        assert_eq!(codes.len(), 1, "{label}: {codes:?}");
-        if due {
-            assert_eq!(codes, vec!["connect_deadline"], "{label}");
-        }
+        assert_eq!(offers.try_iter().count(), 0, "{label}: frames offered");
+        assert_eq!(closed_codes(directory, late), vec!["shutdown"], "{label}");
     });
 }
 
-/// Correction 3: the shutdown, begun with a CONNECT past its budget whose
-/// committed answer is in hand, decides it before its first close: it
-/// reads no CONNACK.
+/// Correction 3, as decided: the shutdown, begun with a CONNECT past its
+/// budget whose committed answer is in hand, offers it nothing and closes
+/// it `shutdown`.
 #[test]
 fn shutdown_decides_a_connect_past_its_budget_before_its_first_close() {
     shutdown_with_an_answer_in_hand(true);
@@ -2404,10 +2614,49 @@ fn shutdown_decides_a_connect_past_its_budget_before_its_first_close() {
 /// `mut-shutdown-unbatched`: a CONNECT not yet due whose committed answer
 /// is in hand when the shutdown begins is latched with every other before
 /// the first close, so the drain of a lower TLS connection's close offers
-/// it no CONNACK. Closes at shutdown cancel what is queued, as before.
+/// it nothing. Closes at shutdown cancel what is queued, as before.
 #[test]
 fn shutdown_offers_no_connack_to_a_connect_not_yet_due() {
     shutdown_with_an_answer_in_hand(false);
+}
+
+/// Model `MConnectBudget`, configuration `released-shutdown-expiry`: a
+/// CONNECT held by a stalled reload, past its budget and withdrawable,
+/// when the shutdown begins: the stop sends it no busy answer (none is
+/// offered, none journalled) and closes it `shutdown`.
+#[test]
+fn shutdown_offers_no_busy_to_an_overdue_held_connect() {
+    use super::reconcile_schedules::{ALICE, configure, write_config_of};
+    with_runtime(128, |runtime, directory| {
+        let label = "shutdown, held";
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        let clock = crate::mono::Frozen::at(Instant::now());
+        runtime.reload.test_deferrals = u32::MAX;
+        write_config_of(
+            directory,
+            &[ALICE],
+            Some("user alice\ntopic read nothing/#\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        let (held, _client) = accepted_peer(runtime);
+        alice_taken(runtime, &clock, label, held, b"shutdown-held");
+        served_until(runtime, &clock, label, |r| r.reload_holds(held));
+        let offers = offers_of(runtime, held);
+        let at = budget_end(runtime, held);
+        clock.advance(at - clock.now());
+        runtime.reload.test_deferrals = 0;
+        runtime.shutdown_sessions(Duration::from_secs(5)).unwrap();
+        assert_eq!(offers.try_iter().count(), 0, "{label}: frames offered");
+        let key = held.get().to_string();
+        assert!(
+            journal_of(directory, "connect_busy")
+                .iter()
+                .all(|r| r["connection"].as_str() != Some(key.as_str())),
+            "{label}: a busy answer was journalled"
+        );
+        assert_eq!(closed_codes(directory, held), vec!["shutdown"], "{label}");
+    });
 }
 
 /// Correction 4: a CONNECT past its budget whose open committed, with a
@@ -3177,6 +3426,337 @@ fn a_connect_deadline_extended_by_its_takeover_expires_at_its_extension() {
             closed_codes(directory, successor),
             vec!["connect_deadline"],
             "{label}"
+        );
+    });
+}
+
+/// The input end of a CONNECT not yet answered is its first terminal
+/// decision for its unsubmitted work: a CONNECT whose Will lookup answered
+/// clear has its open queued, unplanned; planning is let go just before
+/// its client's end is delivered, and the drain the end performs (record
+/// 0076: the inputs already queued are the connection's last) does not
+/// submit that open. No operation is bound for it and the store is as it
+/// was: no session, no Will.
+#[test]
+fn an_input_end_does_not_admit_an_unsubmitted_open() {
+    with_runtime(128, |runtime, directory| {
+        let label = "input end";
+        let client_id = b"input-end-open";
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, _client) = accepted_peer(runtime);
+        runtime.hold_lifecycle_plan = true;
+        runtime
+            .connect(
+                generation,
+                will_connect(client_id, SessionExpiry::After(600)),
+            )
+            .unwrap();
+        served_until(runtime, &clock, label, |r| open_queued(r, generation));
+        served_until(runtime, &clock, label, quiet_but_the_queue);
+        let before = held_of(directory, client_id);
+        runtime.hold_lifecycle_plan = false;
+        runtime.on_input_ended(generation, "eof").unwrap();
+        assert!(
+            runtime
+                .owner
+                .lifecycle_op_for_connection(generation)
+                .is_none()
+                && !runtime
+                    .session_requests
+                    .values()
+                    .any(|p| p.connection == generation && p.operation.is_some()),
+            "{label}: the open was submitted after the end"
+        );
+        served_until(runtime, &clock, label, |r| {
+            !r.peers.contains_key(&generation) && quiet(r)
+        });
+        assert_eq!(held_of(directory, client_id), before, "{label}: the store");
+    });
+}
+
+/// Model `MConnectBudget`, configurations `released-victim-recheck` and
+/// `mut-no-victim-recheck`: a reload's victims judged at their own turn.
+/// Alice is removed while an established TLS connection of hers (A) and a
+/// pending CONNECT of hers (B), whose open the store refused, are live;
+/// B's refusal is in hand, unread, and B's output held. With A first, A's
+/// close drains the inputs and queues B's refusal: that refusal won the
+/// race and is flushed, never cancelled by B's turn in the selection. With
+/// B first, B is closed by the reload before its refusal is read, which is
+/// then dropped.
+fn reload_victims_in_order(tls_first: bool) {
+    use super::reconcile_schedules::{ALICE, alice, configure, write_config_of};
+    with_runtime(128, |runtime, directory| {
+        let label = if tls_first {
+            "TLS victim first"
+        } else {
+            "pending victim first"
+        };
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let established = |runtime: &mut Runtime<'_>| {
+            let (a, a_client) = tls_test_peer(runtime, directory);
+            runtime
+                .wait_for_credentials(a, alice(b"victim-tls", codec::Version::V5))
+                .unwrap();
+            served_until(runtime, &clock, label, |r| {
+                r.peers.get(&a).is_some_and(|p| p.connected && !p.pending)
+            });
+            (a, a_client)
+        };
+        let early = tls_first.then(|| established(runtime));
+        let (b, mut b_client) = accepted_peer(runtime);
+        runtime.hold_barrier_of = Some(b);
+        runtime
+            .wait_for_credentials(b, alice(b"victim-pending", codec::Version::V5))
+            .unwrap();
+        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        let lane = hold_control_lane(runtime);
+        runtime.hold_barrier_of = None;
+        let answer = runtime.held_barrier.take().expect("held");
+        runtime.apply_control_response(answer).unwrap();
+        let refusal = refused_by_the_store(runtime, &clock, label, b, &lane.1);
+        runtime.writer.threaded_mut().control_sender = lane.0;
+        let (a, mut a_client) = match early {
+            Some(early) => early,
+            None => established(runtime),
+        };
+        assert_eq!(tls_first, a < b, "{label}: the selection order");
+        let pause = runtime.peers[&b].io.wire_pause();
+        pause.hold_output(true);
+        runtime.apply_control_response(refusal).unwrap();
+        write_config_of(directory, &[], None);
+        runtime.reload.request.raise();
+        runtime.turn_at(clock.now()).unwrap();
+        pause.hold_output(false);
+        served_until(runtime, &clock, label, |r| {
+            !r.peers.contains_key(&a) && !r.peers.contains_key(&b) && quiet(r)
+        });
+        drop(tls_read_to_end(&mut a_client));
+        assert_eq!(
+            closed_codes(directory, a),
+            vec!["policy_reload"],
+            "{label}: A"
+        );
+        if tls_first {
+            assert_eq!(
+                read_to_end(&mut b_client, label),
+                busy_connack(codec::Version::V5, 0x97),
+                "{label}: B's refusal"
+            );
+            assert_eq!(
+                closed_codes(directory, b),
+                vec!["session_refused"],
+                "{label}: B"
+            );
+        } else {
+            assert_eq!(
+                read_to_end(&mut b_client, label),
+                Vec::<u8>::new(),
+                "{label}: B"
+            );
+            assert_eq!(
+                closed_codes(directory, b),
+                vec!["policy_reload"],
+                "{label}: B"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_refusal_queued_by_an_earlier_victims_close_is_flushed() {
+    reload_victims_in_order(true);
+}
+
+#[test]
+fn a_victim_closed_by_the_reload_drops_its_later_refusal() {
+    reload_victims_in_order(false);
+}
+
+/// Minor 4: a chained reload refuses one held CONNECT and keeps the others
+/// in their admission order. A stalled reload holds bob's CONNECT, then two
+/// of alice's of one ClientID; the next reload removes bob. Bob's CONNECT
+/// is refused; at that reload's end alice's two are released in their
+/// order: the later one takes the session over from the earlier.
+#[test]
+fn a_chained_reload_keeps_the_admission_order_of_the_holds_it_carries() {
+    use super::reconcile_schedules::{ALICE, BOB, configure, write_config_of};
+    with_runtime(128, |runtime, directory| {
+        let label = "carried order";
+        configure(runtime, &write_config_of(directory, &[ALICE, BOB], None));
+        let clock = crate::mono::Frozen::at(Instant::now());
+        runtime.reload.test_deferrals = u32::MAX;
+        write_config_of(
+            directory,
+            &[ALICE, BOB],
+            Some("user alice\ntopic read nothing/#\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        let (bob, _bob_client) = accepted_peer(runtime);
+        runtime
+            .wait_for_credentials(
+                bob,
+                codec::Connect {
+                    credentials: codec::Credentials {
+                        user_name: Some("bob".into()),
+                        password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                        flagged: true,
+                    },
+                    ..connect_packet(b"carried-bob")
+                },
+            )
+            .unwrap();
+        served_until(runtime, &clock, label, |r| r.reload_holds(bob));
+        let (earlier, _earlier_client) = accepted_peer(runtime);
+        alice_taken(runtime, &clock, label, earlier, b"carried-same");
+        served_until(runtime, &clock, label, |r| r.reload_holds(earlier));
+        let (later, mut later_client) = accepted_peer(runtime);
+        alice_taken(runtime, &clock, label, later, b"carried-same");
+        served_until(runtime, &clock, label, |r| r.reload_holds(later));
+        // The next reload removes bob, read when the first ends.
+        write_config_of(directory, &[ALICE], None);
+        runtime.reload.request.raise();
+        runtime.reload.test_deferrals = 0;
+        served_through_reload(runtime, &clock, label, |r| {
+            r.reload.event.is_none()
+                && !r.reload.pending
+                && r.peers
+                    .get(&later)
+                    .is_some_and(|p| p.connected && !p.pending)
+                && !r.peers.contains_key(&earlier)
+        });
+        assert_eq!(
+            closed_codes(directory, earlier),
+            vec!["session_taken_over"],
+            "{label}: the earlier CONNECT"
+        );
+        assert_eq!(read_frame(&mut later_client).1.get(1), Some(&0), "{label}");
+        served_until(runtime, &clock, label, |r| !r.peers.contains_key(&bob));
+        assert_eq!(closed_codes(directory, bob).len(), 1, "{label}: bob");
+    });
+}
+
+/// Minor 5: the journal's `answered` says whether the refusal entered the
+/// output. A client's Maximum Packet Size below the refusal's length: the
+/// store's certain refusal is not written, `answered` is false, and the
+/// connection is closed `session_refused` with nothing read.
+#[test]
+fn a_refusal_over_the_clients_maximum_is_journalled_unanswered() {
+    with_runtime(128, |runtime, directory| {
+        let label = "over the maximum";
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (refused, mut client) = accepted_peer(runtime);
+        runtime.hold_barrier_of = Some(refused);
+        runtime
+            .connect(
+                refused,
+                codec::Connect {
+                    max_packet_size: 3,
+                    ..connect_packet(b"refused-small")
+                },
+            )
+            .unwrap();
+        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        let lane = hold_control_lane(runtime);
+        runtime.hold_barrier_of = None;
+        let answer = runtime.held_barrier.take().expect("held");
+        runtime.apply_control_response(answer).unwrap();
+        let refusal = refused_by_the_store(runtime, &clock, label, refused, &lane.1);
+        runtime.writer.threaded_mut().control_sender = lane.0;
+        runtime.apply_control_response(refusal).unwrap();
+        served_until(runtime, &clock, label, |r| !r.peers.contains_key(&refused));
+        assert_eq!(read_to_end(&mut client, label), Vec::<u8>::new(), "{label}");
+        let key = refused.get().to_string();
+        let refusals: Vec<_> = journal_of(directory, "session_refused")
+            .into_iter()
+            .filter(|r| r["connection"].as_str() == Some(key.as_str()))
+            .collect();
+        assert!(
+            refusals.len() == 1 && refusals[0]["details"]["answered"] == false,
+            "{label}: {refusals:?}"
+        );
+        assert_eq!(
+            closed_codes(directory, refused),
+            vec!["session_refused"],
+            "{label}"
+        );
+    });
+}
+
+/// An incumbent with a Session Expiry Interval and a Will, taken over by
+/// a CONNECT that expires before its open: the takeover's close of the
+/// incumbent detaches its session and publishes its Will, though its
+/// successor never opens. The successor is closed silently.
+#[test]
+fn an_incumbent_taken_over_by_a_connect_that_expires_still_detaches_and_publishes_its_will() {
+    with_runtime(128, |runtime, directory| {
+        let label = "incumbent of an expired takeover";
+        let client_id = b"expired-takeover".to_vec();
+        let (incumbent, mut incumbent_client) = peer(runtime);
+        runtime
+            .connect(
+                incumbent,
+                will_connect(&client_id, SessionExpiry::After(600)),
+            )
+            .unwrap();
+        until(runtime, |r| {
+            r.session_requests.is_empty()
+                && r.peers
+                    .get(&incumbent)
+                    .is_some_and(|p| p.connected && !p.pending)
+        });
+        assert_eq!(
+            read_frame(&mut incumbent_client).1.get(1),
+            Some(&0),
+            "{label}"
+        );
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (successor, mut successor_client) = accepted_peer(runtime);
+        runtime.hold_barrier_of = Some(successor);
+        runtime
+            .connect(successor, connect_packet(&client_id))
+            .unwrap();
+        served_until(runtime, &clock, label, |r| {
+            r.held_barrier.is_some() && !r.peers.contains_key(&incumbent)
+        });
+        assert!(runtime.takeover_begun(successor), "{label}: no takeover");
+        let late = runtime.held_barrier.take().expect("held");
+        runtime.hold_barrier_of = None;
+        let at = budget_end(runtime, successor);
+        clock.advance(at - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(
+            ended(runtime, successor),
+            "{label}: the successor is not ended"
+        );
+        runtime.apply_control_response(late).unwrap();
+        served_until(runtime, &clock, label, |r| {
+            !r.peers.contains_key(&successor) && quiet(r) && held_of(directory, &client_id).3 > 0
+        });
+        assert_eq!(
+            closed_codes(directory, incumbent),
+            vec!["session_taken_over"],
+            "{label}: the incumbent"
+        );
+        assert_eq!(
+            read_to_end(&mut successor_client, label),
+            Vec::<u8>::new(),
+            "{label}"
+        );
+        assert_eq!(
+            closed_codes(directory, successor),
+            vec!["connect_deadline"],
+            "{label}: the successor"
+        );
+        let (sessions, _, wills, published) = held_of(directory, &client_id);
+        assert!(
+            sessions.len() == 1
+                && sessions[0].detached.is_some()
+                && sessions[0].expiry == SessionExpiry::After(600)
+                && wills.is_empty()
+                && published == 1,
+            "{label}: {sessions:?} {wills:?} {published}"
         );
     });
 }

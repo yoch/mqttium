@@ -611,9 +611,10 @@ session open have the same timeout again, from the take, extended once by the
 within that budget (one fixed addition, made when a live incumbent is
 selected for closure, the total still measured from the take: at most the
 timeout plus 2 s, and no part of it is reserved for the store). The budget
-bounds the wait until the CONNECT's answer enters its connection's output: a
-CONNACK queued before it ends is delivered, and an answer still inside the
-broker when it ends is never sent. The broker judges it on the clock of one
+bounds the wait until the CONNECT's answer enters its connection's output: the
+expiry alone never cancels a CONNACK queued before it ends (its writing stays
+subject to the write deadline, the close-flush fallback and the transport),
+and an answer still inside the broker when it ends is never sent. The broker judges it on the clock of one
 turn: at the start of the first turn past the deadline, every CONNECT past it
 is decided before anything that turn reads is applied. At most 4 password checks of one source address wait or run at once, and the
 queue of checks is bounded: a CONNECT that cannot be queued is answered Server
@@ -648,9 +649,10 @@ taken by the owner or offered to the store, since that open may still commit
 (record 0071), or whose answer (a success, or the store's refusal) was decided
 and not yet queued; it is reconciled in the background. The two closes are
 told apart in the journal: `server_busy` when a busy CONNACK was decided,
-`connect_deadline` when no CONNACK was sent. A client DISCONNECT the transport
-decoded before the deadline keeps its own facts (its Session Expiry Interval,
-its Will decision, its close code). Every busy answer is
+`connect_deadline` when no CONNACK was sent. On a silent close, a client
+DISCONNECT the transport decoded before the deadline keeps its own facts (its
+Session Expiry Interval, its Will decision, its close code); an attempt
+answered busy is answered before any such packet is read. Every busy answer is
 journalled `connect_busy` at the default event level, its `stage` naming what
 the CONNECT waited for (`check_deadline` for a password check, `reload_hold`
 for a reload hold, `will_lookup` or `open_queued` for an attempt withdrawn,
@@ -890,10 +892,11 @@ claims, checked causal identities and storage budgets remain finite.
 SIGINT and SIGTERM close sockets and drain accepted writer work before releasing
 the writer; SIGHUP reloads the configuration (see the migration guide). At the
 stop, before the first connection is closed, every taken CONNECT not yet
-answered is decided (past its budget as the budget rules say, the others
-closed), so no CONNACK is offered during the stop, whatever a close reads; the
-stop's closes cancel what is still queued on a connection, a busy or refusal
-CONNACK included.
+answered, past its budget or not, is closed `shutdown` with the stop's own
+facts: the stop offers it nothing (no busy answer, no `connect_busy`, no CONNACK
+from what a close reads), and a committed open is reconciled as at any close.
+The stop's closes cancel what is still queued on a connection, a busy or
+refusal CONNACK queued before the stop included.
 
 A program that embeds the broker must block SIGINT, SIGTERM and SIGHUP itself
 for SIGHUP to mean "reload" rather than "stop": it calls

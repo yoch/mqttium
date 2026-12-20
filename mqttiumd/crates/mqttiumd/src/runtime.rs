@@ -6640,8 +6640,26 @@ impl Runtime<'_> {
                 peer.cold_mut().input_end = Some(end);
             }
         }
+        self.abandon_unanswered_at_end(generation);
         self.drain_inputs()?;
         self.begin_closing_flush(generation, code)
+    }
+
+    /// The end of a connection's input, or of its transport, reserved
+    /// before the inputs already queued are applied (record 0076): for a
+    /// CONNECT not yet answered it is the first terminal decision of the
+    /// work not yet submitted for it, which lets it go at once
+    /// (`abandon_pending_connect`). That final drain still applies what
+    /// was admitted before the end; an open submitted already stays for
+    /// the reconciliation of its close.
+    fn abandon_unanswered_at_end(&mut self, generation: ConnectionGeneration) {
+        if self
+            .peers
+            .get(&generation)
+            .is_some_and(|peer| !peer.connected)
+        {
+            self.abandon_pending_connect(generation);
+        }
     }
 
     /// Begins the retirement of a connection under the facts of the first
@@ -6979,18 +6997,12 @@ impl Runtime<'_> {
             .ok_or_else(|| Failure::plain("shutdown_deadline_overflow"))?;
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
-        // Before the first close, which may drain the inputs: the CONNECTs
-        // past their budget are decided as at a turn's start, and every
-        // other CONNECT taken and unanswered is marked closing, its decoded
-        // prefix's decision kept, so that no drain nested in a close
-        // answers one.
-        let now = crate::mono::now();
-        let mut after = Vec::new();
-        for &generation in &generations {
-            if self.connect_overdue_at(generation, now) {
-                after.extend(self.expire_taken_connect(generation, now)?);
-            }
-        }
+        // Before the first close, which may drain the inputs: every
+        // CONNECT taken and unanswered, past its budget or not, is latched
+        // terminal with the stop's own facts and closed `shutdown`. The
+        // stop offers nothing: no busy answer, no CONNACK from a drain
+        // nested in a close; the budget's cutoff belongs to serving turns.
+        // A committed open is reconciled as at any close (record 0071).
         for &generation in &generations {
             if self
                 .peers
@@ -6998,15 +7010,9 @@ impl Runtime<'_> {
                 .is_some_and(|peer| peer.connect_taken() && (peer.pending || !peer.connected))
                 && !self.peer_terminal(generation)
             {
-                match self.decoded_prefix_decision(generation) {
-                    Some((_, decision)) => self.latch_prefix_decision(generation, decision)?,
-                    None => self
-                        .latch_close_facts(generation, "shutdown", None)
-                        .map(drop)?,
-                }
+                self.latch_close_facts(generation, "shutdown", None)?;
             }
         }
-        self.after_connect_expiry(after)?;
         for generation in generations {
             self.close_decided(generation, "shutdown")?;
         }
@@ -8701,7 +8707,7 @@ impl Runtime<'_> {
             // nested drain must not open a connection whose close is
             // decided.
             Input::OpenSession { connection, .. } => {
-                if self.peer_terminal(*connection) {
+                if self.connect_ended(*connection) {
                     let conn = *connection;
                     self.session_requests.retain(|pending| {
                         pending.connection != conn || pending.operation.is_some()
@@ -8720,7 +8726,7 @@ impl Runtime<'_> {
                 client_id,
                 ..
             } => {
-                if self.peer_terminal(*connection) {
+                if self.connect_ended(*connection) {
                     let conn = *connection;
                     self.session_requests.retain(|pending| {
                         pending.connection != conn || pending.operation.is_some()
@@ -11687,12 +11693,27 @@ impl Runtime<'_> {
                     && !self.will_pending_connects.contains(&generation)
                     && !self.reload_holds(generation)
                     && !self
+                        .session_requests
+                        .values()
+                        .any(|p| p.connection == generation && p.operation.is_none())
+                    && !self
                         .lifecycle
                         .all()
                         .any(|w| w.connection == Some(generation) && lane::is_open(&w.input)),
                 "the closing connection {generation:?} still waits for its CONNECT"
             );
         }
+    }
+
+    /// Whether nothing more may be submitted for the CONNECT of
+    /// `generation`: its connection is gone, closing or retiring, or, not
+    /// yet answered, the end of its input is reserved
+    /// (`abandon_unanswered_at_end`).
+    fn connect_ended(&self, generation: ConnectionGeneration) -> bool {
+        self.peer_terminal(generation)
+            || self.peers.get(&generation).is_some_and(|peer| {
+                !peer.connected && peer.cold.as_ref().is_some_and(|c| c.input_end.is_some())
+            })
     }
 
     /// Whether the connection `generation` is closing or retiring.
@@ -13514,6 +13535,7 @@ impl Runtime<'_> {
                                             stopped_early = true;
                                             break;
                                         }
+                                        self.abandon_unanswered_at_end(generation);
                                         self.drain_inputs()?;
                                         self.close_at_transport_end(generation, code)?;
                                         stopped_early = true;
@@ -13543,6 +13565,7 @@ impl Runtime<'_> {
                                         input_ended = true;
                                         tls_close = Some(code);
                                     } else {
+                                        self.abandon_unanswered_at_end(generation);
                                         self.drain_inputs()?;
                                         self.close_at_transport_end(generation, code)?;
                                     }
@@ -13808,6 +13831,7 @@ impl Runtime<'_> {
                                         tls_close = Some(code);
                                         break;
                                     }
+                                    self.abandon_unanswered_at_end(generation);
                                     self.drain_inputs()?;
                                     self.close_at_transport_end(generation, code)?;
                                     break;
@@ -13828,6 +13852,7 @@ impl Runtime<'_> {
                                         tls_close = Some(code);
                                         break;
                                     }
+                                    self.abandon_unanswered_at_end(generation);
                                     self.drain_inputs()?;
                                     self.close_at_transport_end(generation, code)?;
                                     break;
@@ -13900,6 +13925,7 @@ impl Runtime<'_> {
                                 .is_some_and(|peer| peer.closing().is_some()))
                     {
                         self.take_up_decoded_prefix(generation)?;
+                        self.abandon_unanswered_at_end(generation);
                         // The two queue observations may race even though they come
                         // from one TLS task. Apply the frame facts while the exact
                         // generation still owns its exchange.

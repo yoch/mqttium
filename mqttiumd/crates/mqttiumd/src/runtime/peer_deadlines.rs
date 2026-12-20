@@ -124,7 +124,7 @@ impl PeerDeadline {
     ];
 
     #[inline]
-    fn bit(self) -> u8 {
+    pub(super) fn bit(self) -> u8 {
         1 << self as u8
     }
 }
@@ -301,6 +301,17 @@ impl PeerDeadlines {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.heap.len()
+    }
+
+    /// An entry planted as is, stale or not (tests).
+    #[cfg(test)]
+    pub(super) fn plant(
+        &mut self,
+        at: Instant,
+        generation: ConnectionGeneration,
+        kind: PeerDeadline,
+    ) {
+        self.push(at, generation, kind);
     }
 
     /// The entries, in no order (tests).

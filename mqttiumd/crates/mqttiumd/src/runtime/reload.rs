@@ -362,15 +362,30 @@ impl Runtime<'_> {
         self.auth.install(parsed.auth.clone());
         let observed_at = self.session_now()?;
         for generation in &affected.closed {
-            // A held CONNECT this file ends is refused (not authorized).
+            // Each selected connection is judged again at its own turn: the
+            // close of an earlier one may have drained the inputs and
+            // queued this one's refusal, which is flushed, never cancelled
+            // (`live` above). A closing or retiring connection is left to
+            // its close; an established one is revoked at once.
+            let judged = self.peers.get(generation).is_some_and(|peer| {
+                peer.retire_code().is_none() && (peer.connected || peer.closing().is_none())
+            });
+            // A held CONNECT this file ends is refused (not authorized);
+            // the others keep their admission order.
             if let Some(index) = carried.iter().position(|(g, _)| g == generation) {
-                let (_, connect) = carried.swap_remove(index);
+                let (_, connect) = carried.remove(index);
+                if !judged {
+                    continue;
+                }
                 self.connect_refusal(
                     *generation,
                     "policy_reload",
                     crate::auth::gate::REFUSAL,
                     connect.max_packet_size as usize,
                 )?;
+                continue;
+            }
+            if !judged {
                 continue;
             }
             if self
@@ -400,6 +415,9 @@ impl Runtime<'_> {
             revoking_at_start,
             affected.closed.len(),
         );
+        // A carried CONNECT whose connection a close of this pass ended
+        // was out of every event when it was abandoned: it goes now.
+        carried.retain(|(g, _)| !self.peer_terminal(*g));
         event.held = carried;
         self.reload.event = Some(Box::new(event));
         Ok(Vec::new())
