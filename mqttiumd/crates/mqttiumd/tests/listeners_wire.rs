@@ -621,3 +621,54 @@ fn an_empty_client_id_is_assigned_or_refused() {
         Some((0x95, None))
     );
 }
+
+/// A TLS session to `address` past its CONNACK, kept open: the CONNACK's
+/// reason and the session.
+fn established(
+    config: &Arc<rustls::ClientConfig>,
+    address: SocketAddr,
+    client_id: &str,
+) -> Result<(u8, rustls::StreamOwned<rustls::ClientConnection, TcpStream>), String> {
+    let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
+    let conn = rustls::ClientConnection::new(config.clone(), name).unwrap();
+    let sock = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    while tls.conn.is_handshaking() {
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|e| format!("handshake: {e}"))?;
+    }
+    tls.write_all(&connect_packet(5, client_id, true, None))
+        .map_err(|e| format!("CONNECT: {e}"))?;
+    let (reason, _) = connack(&mut tls).ok_or("closed before CONNACK")?;
+    Ok((reason, tls))
+}
+
+/// On a TLS listener without client certificates, a connection whose
+/// handshake ended no longer counts against `mqttiumd_tls_max_handshakes`
+/// (8 here): with 8 and then 16 connections established and kept, the
+/// next one completes its handshake and is answered at once.
+#[test]
+fn established_connections_do_not_hold_the_handshake_budget_of_a_server_only_listener() {
+    let dir = temp_dir("server-only-budget");
+    certificates(&dir);
+    let d = dir.display();
+    let broker = Broker::start_in(
+        dir.clone(),
+        &format!(
+            "allow_anonymous true\nmqttiumd_tls_max_handshakes 8\nlistener 0 127.0.0.1\ncertfile {d}/server.crt\nkeyfile {d}/server.key\n"
+        ),
+        1,
+    );
+    let client = tls_client(&dir.join("ca.crt"), &[&rustls::version::TLS13], None);
+    let mut kept = Vec::new();
+    for n in 0..17 {
+        let (reason, session) = established(&client, broker.sockets[0], &format!("kept-{n}"))
+            .unwrap_or_else(|e| panic!("connection {} with {n} established and kept: {e}", n + 1));
+        assert_eq!(reason, 0, "connection {}", n + 1);
+        kept.push(session);
+    }
+    drop(kept);
+    drop(broker);
+}
