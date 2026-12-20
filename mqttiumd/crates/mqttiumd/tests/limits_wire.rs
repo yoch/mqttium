@@ -2140,7 +2140,11 @@ mod tls {
         }
 
         pub fn open_as(addr: SocketAddr, config: &Arc<rustls::ClientConfig>) -> Option<Self> {
-            let tcp = TcpStream::connect(addr).ok()?;
+            Self::over(TcpStream::connect(addr).ok()?, config)
+        }
+
+        /// A complete TLS 1.3 handshake over the connected `tcp`.
+        pub fn over(tcp: TcpStream, config: &Arc<rustls::ClientConfig>) -> Option<Self> {
             tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             let name = ServerName::try_from("127.0.0.1").unwrap();
             let connection = rustls::ClientConnection::new(config.clone(), name).unwrap();
@@ -2271,33 +2275,41 @@ fn the_tls_handshake_limit() {
     let mut silent: Vec<TcpStream> = (0..TLS_HANDSHAKES)
         .map(|_| TcpStream::connect(addr).unwrap())
         .collect();
-    let (pki_ref, over_started) = (&pki, Instant::now());
-    let over_done = std::thread::scope(|scope| {
-        let over = scope.spawn(move || {
-            let mut over = tls::TlsClient::open(addr, pki_ref).expect("the 65th handshake");
-            assert_eq!(over.connect("t0002"), 0);
-            over.ping();
-            over_started.elapsed()
-        });
-        control.ping();
-        last.ping();
-        // Every slot is held: the 64 silent connections are taken.
-        let start = Instant::now();
-        while broker
+    let opened_now = || {
+        broker
             .events_after(mark)
             .iter()
             .filter(|e| kind(e) == "connection_opened")
             .count()
-            < TLS_HANDSHAKES
-        {
-            assert!(
-                start.elapsed() < Duration::from_secs(30),
-                "the 64 silent handshakes were not taken"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        // Time for the 65th to reach the listener's backlog.
-        std::thread::sleep(Duration::from_millis(300));
+    };
+    // Every slot is held: the 64 silent connections are taken.
+    let start = Instant::now();
+    while opened_now() < TLS_HANDSHAKES {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the 64 silent handshakes were not taken"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The 65th's TCP connection is established: it waits in the
+    // listener's backlog. The established connections are served after
+    // it, and it is not taken.
+    let over_tcp = TcpStream::connect(addr).unwrap();
+    control.ping();
+    last.ping();
+    assert_eq!(
+        opened_now(),
+        TLS_HANDSHAKES,
+        "a 65th handshake was taken while 64 were in progress"
+    );
+    let (config, over_started) = (&pki.config, Instant::now());
+    let over_done = std::thread::scope(|scope| {
+        let over = scope.spawn(move || {
+            let mut over = tls::TlsClient::over(over_tcp, config).expect("the 65th handshake");
+            assert_eq!(over.connect("t0002"), 0);
+            over.ping();
+            over_started.elapsed()
+        });
         // One silent connection leaves: its slot frees.
         drop(silent.remove(0));
         over.join().unwrap()
@@ -2309,11 +2321,26 @@ fn the_tls_handshake_limit() {
         .filter(|e| kind(e) == "connection_opened")
         .map(seq)
         .collect();
-    let first_close = events
+    let first_opened = events
+        .iter()
+        .find(|e| kind(e) == "connection_opened")
+        .map(|e| e["connection"].clone())
+        .expect("a silent connection opened");
+    let closed = events
         .iter()
         .find(|e| kind(e) == "connection_closed")
-        .map(seq)
         .expect("a silent connection closed");
+    // The first close is the one the test made: the first silent
+    // connection, which left, not one its handshake deadline ended.
+    assert_eq!(
+        (
+            &closed["connection"],
+            detail(closed, "code") == "tls_handshake_deadline"
+        ),
+        (&first_opened, false),
+        "the first close is not the silent connection that left: {closed}"
+    );
+    let first_close = seq(closed);
     assert_eq!(opened.len(), TLS_HANDSHAKES + 1, "{opened:?}");
     assert!(
         opened[..TLS_HANDSHAKES].iter().all(|&o| o < first_close),
