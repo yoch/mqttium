@@ -44,8 +44,9 @@ or [gaps](#gaps) is named.
 
 A client that does not read its output is owed no frame of the broker's
 shared effect box beyond the places of its own output queue: each packet
-the broker answers with a frame is read only with a place reserved for its
-answer. On one
+the broker answers with a frame is read from a live connection only with a
+place reserved for its answer (a closing connection's last packets are
+read without one, and it is retired). On one
 connection, deliveries (PUBLISH, and a PUBREL resent with a resumed
 session) keep their order, answers (CONNACK, SUBACK, UNSUBACK, PUBACK,
 PUBREC, PUBCOMP, PINGRESP, the PUBREL that answers a PUBREC) keep theirs,

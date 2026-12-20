@@ -513,14 +513,27 @@ connection are lowered to the answers it is still owed, never raised: a
 close, a protocol error, the end or takeover of its session, a PUBREC that
 refuses its delivery or a repeated PUBREL that is absorbed gives its
 places back, and a producer waiting for them is woken. A client that reads
-is never slowed: a visit reserves once, for as many answers as it may
-still take (the packets of its lane, within the visit's bound). Without a
-delivery shard on the connection, that is done without a lock when its
-output is empty and under one lock of its output otherwise; the places not
-used are given back without a lock unless a producer waits for them. With
-a delivery shard, reserving and giving back take one lock each. An answer
-never waits behind a delivery its output refused, by the order of frames
-below; while a refused delivery waits, the connection's input is not read.
+is never slowed: a visit reserves once for as many answers as it may
+still take (the packets its batch and its lane hold when it reserves,
+within the visit's bound and the room of the core's ordinary lane), and
+once more for each later take that finds answered packets the lane
+received since. Without a delivery shard on the connection, a reservation
+is made without a lock when its output is empty and under one lock of its
+output otherwise; the places not used are given back without a lock unless
+a producer waits for them. With a delivery shard, each reservation and the
+giving back take one lock each. An answer never waits behind a delivery
+its output refused, by the order of frames below; while a refused delivery
+waits, the connection's input is not read.
+
+These places are reserved for the packets read from a live connection.
+Two readings at the end of a connection take none: a connection whose
+input ended is read to its end, so that it closes, and the packets the
+task of a connection taken over had framed before the CONNECT that takes
+its session (at most the 32 places of its input lane) are applied before
+it. Their answers take any free place, one reserved for another answer of
+the same connection included. That connection is closing: it is owed no
+answer it has not queued, its output holds no more frames than its queue's
+places, and it is retired.
 
 The frames of one connection are written in two ordered classes.
 Deliveries (a PUBLISH, and a PUBREL resent with a resumed session, which
