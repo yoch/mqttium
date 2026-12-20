@@ -795,13 +795,24 @@ impl Runtime<'_> {
         self.owner.set_will_gated(false);
         self.continue_will_discovery()?;
         for (generation, connect) in held {
-            if self
+            if !self
                 .peers
                 .get(&generation)
                 .is_some_and(|peer| peer.retire_code().is_none() && peer.closing().is_none())
             {
-                self.connect_admitted(generation, connect)?;
+                continue;
             }
+            // One past its budget is not admitted: answered as at its
+            // deadline while held.
+            if self.connect_overdue(generation) {
+                if self.takeover_begun(generation) {
+                    self.close_decided(generation, "connect_deadline")?;
+                } else {
+                    self.reload_busy(generation, &connect)?;
+                }
+                continue;
+            }
+            self.connect_admitted(generation, connect)?;
         }
         Ok(())
     }
@@ -882,7 +893,8 @@ impl Runtime<'_> {
         })
     }
 
-    /// Whether the CONNECT of `generation` is held for the event.
+    /// Whether the CONNECT of `generation` is held for the event (tests).
+    #[cfg(test)]
     pub(super) fn reload_holds(&self, generation: ConnectionGeneration) -> bool {
         self.reload
             .event
@@ -914,17 +926,33 @@ impl Runtime<'_> {
         })
     }
 
-    /// A held CONNECT reached its deadline: answered busy (MQTT 5 0x89,
-    /// MQTT 3.1.1 return code 3), its connection closed.
-    pub(super) fn reload_busy(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
-        let Some(event) = self.reload.event.as_deref_mut() else {
-            return Ok(());
-        };
-        let Some(index) = event.held.iter().position(|(g, _)| *g == generation) else {
-            return Ok(());
-        };
-        let (_, connect) = event.held.swap_remove(index);
-        self.connect_busy(generation, &connect)
+    /// The CONNECT of `generation` the event holds, taken out of the hold.
+    pub(super) fn reload_release(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Option<crate::codec::Connect> {
+        let event = self.reload.event.as_deref_mut()?;
+        let index = event.held.iter().position(|(g, _)| *g == generation)?;
+        Some(event.held.swap_remove(index).1)
+    }
+
+    /// A held CONNECT reached its deadline, no takeover begun for it:
+    /// answered busy (MQTT 5 0x89, MQTT 3.1.1 return code 3), its
+    /// connection closed.
+    pub(super) fn reload_busy(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &crate::codec::Connect,
+    ) -> Result<(), Failure> {
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            peer.version = Some(connect.version);
+        }
+        self.connect_refusal(
+            generation,
+            "reload_hold",
+            crate::auth::gate::BUSY,
+            connect.max_packet_size as usize,
+        )
     }
 }
 

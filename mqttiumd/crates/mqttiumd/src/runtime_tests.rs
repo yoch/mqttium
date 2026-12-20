@@ -5410,24 +5410,32 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
     // An empty store's message-expiry sweep is skipped, as in the product.
     let skipped = SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.replace(true));
     with_runtime(128, |runtime, directory| {
-        // The start-up's scans (the Will discovery) are answered first.
-        let settled = Instant::now() + PATIENCE;
+        // The start-up's scans (the Will discovery) are answered first, and
+        // the first message-expiry sweep, owed 100 ms after the start, is
+        // decided. A count the start-up made owes its summary: the passes
+        // go on, on the real clock, until that summary is written at its
+        // instant and the runtime is idle, owing nothing.
+        let settled = Instant::now() + Duration::from_secs(30);
         loop {
             runtime.turn_at(Instant::now()).unwrap();
-            // The first message-expiry sweep, owed 100 ms after the start,
-            // is decided too.
+            let mut owed = None;
             if runtime.tick_obligation().is_none() && runtime.message_expiry_observation.is_some() {
-                break;
+                let _ = runtime.wake.take();
+                owed = super::start::owner_wait(runtime, false, false);
+                if owed.is_none() {
+                    break;
+                }
             }
-            assert!(Instant::now() < settled, "{:?}", runtime.tick_obligation());
+            assert!(
+                Instant::now() < settled,
+                "the start-up did not settle in 30 s: tick {:?}, wait {owed:?}",
+                runtime.tick_obligation()
+            );
             thread::sleep(Duration::from_millis(5));
         }
-        let _ = runtime.wake.take();
-        assert_eq!(
-            super::start::owner_wait(runtime, false, false),
-            None,
-            "an idle runtime owes a summary"
-        );
+        // What the start-up wrote; only what follows is this test's.
+        let start = counters_records(directory).len();
+        let counters = || counters_records(directory)[start..].to_vec();
         let producer = runtime.events.at_level_for_test(crate::events::Level::Ops);
         thread::spawn(move || {
             for _ in 0..3 {
@@ -5448,10 +5456,10 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
             Some(counted + COUNTERS_INTERVAL),
             "the summary is owed one interval after the count"
         );
-        assert!(counters_records(directory).is_empty(), "written early");
+        assert!(counters().is_empty(), "written early");
         runtime.turn_at(counted + COUNTERS_INTERVAL).unwrap();
         assert_eq!(
-            counters_records(directory),
+            counters(),
             [serde_json::json!({"frame_written": "3"})],
             "the summary at its instant"
         );
@@ -5461,7 +5469,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
             "a written summary is still owed"
         );
         runtime.turn_at(counted + 2 * COUNTERS_INTERVAL).unwrap();
-        assert_eq!(counters_records(directory).len(), 1, "written twice");
+        assert_eq!(counters().len(), 1, "written twice");
         assert_eq!(
             super::start::owner_wait(runtime, false, false),
             None,
@@ -5492,7 +5500,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
         );
         runtime.turn_at(local + COUNTERS_INTERVAL).unwrap();
         assert_eq!(
-            counters_records(directory).last(),
+            counters().last(),
             Some(&serde_json::json!({"frame_written": "2"})),
             "the owner's local count at the summary's instant"
         );
@@ -5506,7 +5514,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
             None,
             "nothing is owed once the owner's count is written"
         );
-        assert_eq!(counters_records(directory).len(), 2, "written twice");
+        assert_eq!(counters().len(), 2, "written twice");
     });
     UNCAPPED_IDLE.with(|uncapped| uncapped.set(previous));
     SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.set(skipped));
@@ -6001,6 +6009,20 @@ fn a_stopped_run_with_a_sink(
     Vec<serde_json::Value>,
     Vec<serde_json::Value>,
 ) {
+    a_stopped_run_with_a_sink_after(None, before_stop)
+}
+
+/// `a_stopped_run_with_a_sink`, the run's own result replaced by `failed`
+/// when one is given, as a run refused before its stop.
+fn a_stopped_run_with_a_sink_after(
+    failed: Option<&'static str>,
+    before_stop: impl FnOnce(&Events),
+) -> (
+    Result<(), Failure>,
+    bool,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+) {
     let directory = Directory::new();
     let event_path = directory.0.join("events.jsonl");
     let (mut reader, out) = std::io::pipe().unwrap();
@@ -6041,6 +6063,14 @@ fn a_stopped_run_with_a_sink(
         watcher.join().unwrap();
         result
     });
+    let result = match failed {
+        Some(code) => {
+            let failure = Failure::plain(code);
+            let _ = events.emit("startup_or_runtime_refused", failure.fields());
+            Err(failure)
+        }
+        None => result,
+    };
     before_stop(&events);
     let run = super::start::finish_threaded(&mut writer, &events, &cancel, result);
     let lost = events.lost_records();
@@ -6054,6 +6084,92 @@ fn a_stopped_run_with_a_sink(
     let filed = parse(&std::fs::read_to_string(&event_path).unwrap());
     let sunk = parse(&reading.join().unwrap());
     (run, lost, filed, sunk)
+}
+
+/// The refusals a destination received, in order.
+fn refusal_rows(rows: &[serde_json::Value]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row["kind"] == "startup_or_runtime_refused")
+        .map(|row| row.to_string())
+        .collect()
+}
+
+/// A run refused before its stop keeps that first refusal as its result
+/// whichever of its last records then fails to be written: the drop
+/// announcement of the settlement, or `stopped`. Threaded store.
+#[test]
+fn the_first_refusal_stays_the_result_of_a_threaded_run() {
+    for failing in ["events_dropped", "stopped"] {
+        let (run, lost, filed, sunk) =
+            a_stopped_run_with_a_sink_after(Some("bind_refused"), |events| {
+                if failing == "events_dropped" {
+                    events.owe_drops_at_for_test("shutdown_step", 3);
+                    events.fail_next_append_for_test("events_dropped");
+                } else {
+                    events.fail_next_append_for_test("stopped");
+                }
+            });
+        assert!(lost, "{failing}: the failure was not injected");
+        assert_eq!(
+            run.as_ref().err().map(|failure| failure.code),
+            Some("bind_refused"),
+            "{failing}: {:?} / {:?}",
+            refusal_rows(&filed),
+            refusal_rows(&sunk)
+        );
+    }
+}
+
+/// The same on the direct (volatile) store.
+#[test]
+fn the_first_refusal_stays_the_result_of_a_direct_run() {
+    for failing in ["events_dropped", "stopped"] {
+        let directory = Directory::new();
+        let event_path = directory.0.join("events.jsonl");
+        let (mut reader, out) = std::io::pipe().unwrap();
+        let events = Events::open_with_sink_for_test(&event_path, Box::new(out)).unwrap();
+        let reading = thread::spawn(move || {
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            text
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (direct, _boot) = crate::writer::DirectWriter::open(
+            directory.0.join("store.sqlite"),
+            events.clone(),
+            Hooks::default(),
+            cancel.clone(),
+            None,
+            false,
+            crate::writer::StorageMode::Volatile {
+                snapshot_interval: None,
+            },
+        )
+        .unwrap();
+        if failing == "events_dropped" {
+            events.owe_drops_at_for_test("startup_or_runtime_refused", 3);
+            events.fail_next_append_for_test("events_dropped");
+        } else {
+            events.fail_next_append_for_test("stopped");
+        }
+        let run = super::start::finish_direct(
+            direct,
+            &events,
+            &cancel,
+            Err(Failure::plain("bind_refused")),
+        );
+        assert!(
+            events.lost_records(),
+            "{failing}: the failure was not injected"
+        );
+        drop(events);
+        let sunk = reading.join().unwrap();
+        assert_eq!(
+            run.as_ref().err().map(|failure| failure.code),
+            Some("bind_refused"),
+            "{failing}: {sunk}"
+        );
+    }
 }
 
 /// A run ends with success only if its journal lost no record: `stopped`
@@ -6583,6 +6699,8 @@ fn second_shard_spawn_fails(hold: bool) -> (Result<(), Failure>, Vec<serde_json:
         *seam.borrow_mut() = Some(crate::delivery_shard::StartupSeam {
             fail_spawn_at: 1,
             hold_first: Some(held),
+            hold_second: None,
+            deadline_to: None,
         });
     });
     let result = run_inner(

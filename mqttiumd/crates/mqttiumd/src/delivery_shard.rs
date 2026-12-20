@@ -419,12 +419,19 @@ pub(crate) struct StartupSeam {
     pub(crate) fail_spawn_at: usize,
     /// The first shard waits on it before it registers its receipts.
     pub(crate) hold_first: Option<mpsc::Receiver<()>>,
+    /// The second shard waits on it before it registers its receipts.
+    pub(crate) hold_second: Option<mpsc::Receiver<()>>,
+    /// Receives the pool's registration deadline once it is set.
+    pub(crate) deadline_to: Option<mpsc::Sender<Instant>>,
 }
 
 #[cfg(test)]
 thread_local! {
     /// The startup seam of the next `ShardPool::spawn` of this thread.
     pub(crate) static STARTUP_SEAM: std::cell::RefCell<Option<StartupSeam>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs once, in a registration step, just after its deadline check.
+    pub(crate) static AFTER_REGISTRATION_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -993,6 +1000,10 @@ impl ShardPool {
         // One bound for the whole registration of the pool, from its start:
         // each shard, and the wait for each readiness, has what is left.
         let registration_deadline = crate::mono::now() + limits.settings.bounds.startup;
+        #[cfg(test)]
+        if let Some(to) = seam.as_mut().and_then(|seam| seam.deadline_to.take()) {
+            let _ = to.send(registration_deadline);
+        }
 
         // A failure once a shard runs keeps the shards started: they are
         // stopped and joined, or reported left running, with the pool.
@@ -1000,10 +1011,10 @@ impl ShardPool {
             for (idx, (outbox, store_handle)) in outboxes.into_iter().zip(store_handles).enumerate()
             {
                 #[cfg(test)]
-                let hold = if idx == 0 {
-                    seam.as_mut().and_then(|seam| seam.hold_first.take())
-                } else {
-                    None
+                let hold = match idx {
+                    0 => seam.as_mut().and_then(|seam| seam.hold_first.take()),
+                    1 => seam.as_mut().and_then(|seam| seam.hold_second.take()),
+                    _ => None,
                 };
                 #[cfg(test)]
                 let fail_spawn = seam.as_ref().is_some_and(|seam| seam.fail_spawn_at == idx);
@@ -2124,12 +2135,24 @@ impl DeliveryShardWorker {
         if crate::mono::now() >= deadline {
             return Err(Failure::plain("shard_receipt_registration_deadline"));
         }
+        #[cfg(test)]
+        if let Some(seam) = AFTER_REGISTRATION_CHECK.with(|seam| seam.borrow_mut().take()) {
+            seam();
+        }
         self.drain_store_replies()?;
         self.due_deadlines(crate::mono::now())?;
         self.drain_inputs()?;
         self.dispatch()?;
+        // Completed or not, a step that ends past the deadline is late:
+        // readiness is reported only when observed before it.
+        let now = crate::mono::now();
+        if now >= deadline {
+            return Err(Failure::plain("shard_receipt_registration_deadline"));
+        }
         if !self.owner.collection_ready() {
-            return Ok(Some(Duration::from_millis(2)));
+            return Ok(Some(
+                Duration::from_millis(2).min(deadline.saturating_duration_since(now)),
+            ));
         }
         Ok(None)
     }

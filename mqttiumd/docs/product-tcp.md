@@ -104,7 +104,7 @@ in its `restart_required` record.
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
 | `mqttiumd_startup_timeout` | Wait for the store to open and the broker epoch to be written before the start is refused with `startup_deadline`, and for each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 10 s | 10 to 600 s | Raising lets a large `log` replay or a slow disk finish its start-up; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_stop_timeout` | Wait for the store to stop (in `log` mode, a final checkpoint) before the stop is reported incomplete (`shutdown_incomplete`, `writer_deadline`) | 5 s | 5 to 600 s | Raising lets a large final checkpoint end cleanly; it also delays the exit of a broker whose store does not answer |
-| `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it up to the CONNACK; a connection still pending past either is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT that waits for a password check or a reload, or whose attempt the broker can still withdraw (its Will lookup or its session open still waiting in the broker, no takeover begun), is answered Server busy at it; one whose open the store may still commit is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. At 2 s or less the start-up report warns: a CONNECT that takes over a session whose previous connection cannot write its close (allowed up to 2 s) can reach its deadline before the takeover ends |
+| `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it up to the CONNACK; a connection still pending past either is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or unplanned session open still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. At 2 s or less the start-up report warns: a CONNECT that takes over a session whose previous connection cannot write its close (allowed up to 2 s) can reach its deadline before the takeover ends |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
 | `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
 | `mqttiumd_tls_handshake_timeout` | Time a TLS handshake may take from the accept, on every TLS listener, before `tls_handshake_deadline` closes it | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a handshake place longer for a client that never finishes; lowering frees places sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the accept, the handshake included: otherwise the start and `check-config` refuse the configuration |
@@ -154,8 +154,8 @@ start and its own refusal (`recovery_deadline`, `queued_counts_deadline`,
 `mqttiumd_startup_timeout` sets the bound (10 s by default, settable from 10
 to 600 s).
 Every refusal, at start-up or while serving, is journalled as
-`startup_or_runtime_refused` with its code, and that code is the one the
-process prints (`mqttiumd refused: ...`) before it exits with status 2.
+`startup_or_runtime_refused` with its code, and the first refusal's code
+is the one the run returns and the process prints (`mqttiumd refused: ...`) before it exits with status 2.
 The writer is then given `mqttiumd_stop_timeout` to stop (5 s by default,
 settable from 5 to 600 s). A writer that has not ended by
 then is journalled after the refusal as `shutdown_incomplete`
@@ -599,23 +599,36 @@ taken the CONNECT, the password check, a hold for a policy reload and the
 session open have the same timeout again, from the take. At most 4 password checks of one source address wait or run at once, and the
 queue of checks is bounded: a CONNECT that cannot be queued is answered Server
 busy at once, without waiting for the deadline, and a retry is served when a
-place frees. A CONNECT whose password check has not
-answered then, or which a policy reload still holds, is answered Server busy
-(MQTT 5 reason 0x89, MQTT 3.1.1 return code 3, Session Present 0) and closed;
-its check is cancelled, and a job not started is dropped unhashed. So is a
-CONNECT whose attempt the broker can still withdraw for certain: it waits for
-the Will lookup of its ClientID, or its session open waits in the broker's
-lifecycle queue, and no takeover of a connection of its ClientID began for it.
-The attempt is withdrawn first (a late lookup answer is ignored, the queued open
-is removed), so nothing of it is ever stored: no session opened or erased, no
-Will armed, and the retry's Session Present is what it would have been. Any
-other CONNECT still pending then is closed silently, with cause
-`connect_deadline`: one whose takeover began, or whose open the owner took or
-the store was offered, since that open may still commit (record 0071); it is
-reconciled in the background. Every busy answer is journalled `connect_busy` at
-the default event level, its `stage` naming what the CONNECT waited for
-(`check_deadline` for a password check, `will_lookup` or `open_queued` for an
-attempt withdrawn), then `connection_closed` with code `server_busy`. An open submitted to a store that
+place frees. The budget is a cutoff: a CONNECT past it is
+never advanced, even when what would advance it (its check's verdict, the end
+of the reload that held it, its Will lookup's answer) is read after the
+deadline; it is judged as it stood at the deadline. A takeover has begun for a
+CONNECT once the broker selected a live connection of its ClientID for closure,
+even if that connection was already flushing its own close or ends by a
+DISCONNECT it had sent before. A CONNECT for which no takeover has begun at any
+point of the attempt is answered Server busy (MQTT 5 reason 0x89, MQTT 3.1.1
+return code 3, Session Present 0) and closed when the broker can still withdraw
+it for certain: its password check had not ended or its verdict was not yet
+applied (the check is cancelled, and a job not started is dropped unhashed), a
+policy reload held it, it waited for the Will lookup of its ClientID, or its
+session open waited unplanned in the broker's lifecycle queue. The attempt is
+withdrawn first (a late lookup answer is ignored, the queued open is removed),
+so nothing of it is ever stored: no session opened or erased, no Will armed,
+and the retry's Session Present is what it would have been. Any other CONNECT
+still pending then is closed silently, with cause `connect_deadline`: one whose
+takeover began (a reload hold after it included), or whose open was planned,
+taken by the owner or offered to the store, since that open may still commit
+(record 0071); it is reconciled in the background. Every busy answer is
+journalled `connect_busy` at the default event level, its `stage` naming what
+the CONNECT waited for (`check_deadline` for a password check, `reload_hold`
+for a reload hold, `will_lookup` or `open_queued` for an attempt withdrawn,
+`busy` for a check queue that had no place), then its close, `connection_closed`
+with code `server_busy` (with `connection_messages false` that close is counted,
+not written, while `connect_busy` is still recorded). The busy answer is a
+decision, journalled before its CONNACK is queued: when that CONNACK exceeds an
+MQTT 5 client's Maximum Packet Size or cannot be queued on the transport, the
+connection is closed `server_busy` and no byte of it is sent; a transport that
+accepted it may still fail after writing part of it. An open submitted to a store that
 then stalls past the deadline is still closed silently: the busy answer does
 not remove those closes. A CONNECT sent during a broker stall as long as the CONNECT timeout or longer is answered once
 the broker runs again. Cancellation closes both socket halves. A started frame
@@ -911,19 +924,21 @@ The optional product event log retains at most a 16 MiB active segment and one
 each), with continuous sequence numbers and explicit
 rotation. The sequence number `seq` is the order of the records. Unless
 `log_timestamp false`, each record also carries `time`, the wall clock read
-once, when the record took its sequence number: RFC 3339, UTC, microseconds,
+once for it, under the lock that gives it its sequence number (a rotation
+marker reads none: it carries the time of the record that caused it):
+RFC 3339, UTC, microseconds,
 at a fixed width (`2026-12-19T21:57:45.161840Z`). Ordered by `seq` and by
 `time`, the records agree as long as the wall clock does not step back;
 `time` is what the clock read, and it can step, so order and gaps are read
-from `seq`. A clock set before 1970 is written as the epoch. A rotation
-marker carries the time of the record that caused it. Every record
+from `seq`. A clock set before 1970 is written as the epoch. Every record
 written successfully is offered to every destination as the same line, the
 marker included, and a destination keeps it unless it loses its own copy:
 standard output, standard error and syslog queue at most 4,096 lines each,
 and a line that finds the queue full or fails to be written is dropped and
-counted; the count is announced (`events_dropped`) on a best-effort basis
-once the destination accepts lines again, and the announcement can itself
-be dropped. A gap in `seq` alone does not show that a destination lost a
+counted; while the run serves, the count is announced (`events_dropped`)
+on a best-effort basis once the destination accepts lines again, at most
+once a second, and the announcement can itself be dropped; at the stop,
+every drop not yet announced is announced before `stopped`. A gap in `seq` alone does not show that a destination lost a
 record: a change of segment that fails consumes the marker's number and
 offers neither the marker nor the record, and a record refused for its
 size without a journal file keeps its number. With a journal file, each
@@ -934,14 +949,17 @@ or a change of segment of the file fails, the file is written no more:
 what it holds is no longer known, so no sequence number can be written to
 it twice. The other destinations keep receiving the records, each write
 of a record is reported as failed, and the run ends as for any lost
-record, with `events_unavailable` rather than a clean stop: the drops
-owed are announced before `stopped`, a `stopped` the file failed to take
-reaches no destination, and the destinations receive the refusal
-(`startup_or_runtime_refused`) instead. The
-product-event schema names `time` without a new `schema_version`, and a
-reader holding an earlier copy of it refuses a record that carries it:
-upgrade such readers before the broker, or set `log_timestamp false` while
-one remains. A receiver requiring a complete long-run history must drain it during
+record, without a clean stop and with `events_unavailable`, unless an
+earlier refusal is already the run's result: a `stopped` the file failed
+to take reaches no destination, and the destinations still accepting
+lines receive the refusal (`startup_or_runtime_refused`) instead; the
+file itself receives neither. The
+product-event schema names `time` without a new `schema_version`: every
+record valid under the preceding schema remains valid under it, but a
+reader holding an earlier copy refuses a record that carries `time`, so
+upgrade validating readers first. For identical fields, `pid` and `seq`,
+`log_timestamp false` keeps the earlier line encoding; turning `time` off
+removes only this incompatibility. A receiver requiring a complete long-run history must drain it during
 the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in
 the receipt reception use the normal build and its normal autocheckpoint.

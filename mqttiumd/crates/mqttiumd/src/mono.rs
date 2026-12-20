@@ -80,6 +80,16 @@ impl Frozen {
     }
 }
 
+/// Moves this thread's frozen clock to `at` (tests): for a seam that runs
+/// without the guard at hand.
+#[cfg(test)]
+pub(crate) fn set_frozen(at: Instant) {
+    VIRTUAL.with(|clock| {
+        assert!(clock.get().is_some(), "a frozen clock");
+        clock.set(Some(at));
+    });
+}
+
 #[cfg(test)]
 impl Drop for Frozen {
     fn drop(&mut self) {

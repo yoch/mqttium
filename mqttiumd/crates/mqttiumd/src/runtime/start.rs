@@ -710,7 +710,8 @@ pub fn run(config: Config) -> Result<(), Failure> {
             policy,
             config.require_existing_db,
             config.storage_mode,
-        )?;
+        )
+        .map_err(|failure| refused(&events, failure))?;
         if let Some(access) = store_access {
             direct.set_access(access);
         }
@@ -730,15 +731,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             reload,
             pid_file.as_mut(),
         );
-        if let Err(failure) = &result {
-            let _ = events.emit("startup_or_runtime_refused", failure.fields());
-        }
-        cancel.store(true, Ordering::Relaxed);
-        let writer_result = settle_journal(&events, direct.finish());
-        if writer_result.is_ok() {
-            journal_stopped(&events)?;
-        }
-        return result.and(writer_result);
+        return finish_direct(direct, &events, &cancel, result);
     }
     let mut writer = Writer::spawn_with_access(
         config.db,
@@ -751,7 +744,8 @@ pub fn run(config: Config) -> Result<(), Failure> {
         delivery_shards,
         store_access,
         config.settings.log_checkpoint_bytes,
-    )?;
+    )
+    .map_err(|failure| refused(&events, failure))?;
     let result = run_inner_with(
         endpoints,
         config.hooks,
@@ -949,7 +943,10 @@ pub(super) fn finish_threaded_within(
     if writer_result.is_ok() && clean {
         let stopped = journal_stopped(events);
         crate::model_trace::emit(|| stopped.is_err().then(|| trace_report(false, false)));
-        stopped?;
+        if let Err(failure) = stopped {
+            // The first refusal stays the run's result.
+            return result.and(Err(failure));
+        }
     } else if writer_result.is_ok() && !shard_left {
         // The writer ended without answering the Stop it was given: what it
         // had accepted before it is not known to be done.
@@ -1112,6 +1109,35 @@ impl Acceptor {
             let _ = self.handle.join();
         }
     }
+}
+
+/// A start-up refused before the run: its refusal is journalled.
+fn refused(events: &Events, failure: Failure) -> Failure {
+    let _ = events.emit("startup_or_runtime_refused", failure.fields());
+    failure
+}
+
+/// The end of a run on the direct store: the run's refusal, if any, then
+/// the store's finish and the journal's last records.
+pub(super) fn finish_direct(
+    direct: DirectWriter,
+    events: &Events,
+    cancel: &AtomicBool,
+    result: Result<(), Failure>,
+) -> Result<(), Failure> {
+    if let Err(failure) = &result {
+        let _ = events.emit("startup_or_runtime_refused", failure.fields());
+    }
+    cancel.store(true, Ordering::Relaxed);
+    let writer_result = settle_journal(events, direct.finish());
+    // The first refusal stays the run's result, whichever record of the
+    // end then fails.
+    let stopped = if writer_result.is_ok() {
+        journal_stopped(events)
+    } else {
+        Ok(())
+    };
+    result.and(writer_result).and(stopped)
 }
 
 /// The journal before `stopped`: what the writer counted while it stopped,

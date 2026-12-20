@@ -996,6 +996,8 @@ impl World {
                     *seam.borrow_mut() = Some(crate::delivery_shard::StartupSeam {
                         fail_spawn_at: usize::MAX,
                         hold_first: Some(hold),
+                        hold_second: None,
+                        deadline_to: None,
                     });
                 });
                 self.hold_release = Some(release);
