@@ -2053,9 +2053,10 @@ mod tests {
             events.fail_next_sync_for_test();
             let failing = if rotation { "stopped" } else { "barrier_hit" };
             assert!(events.emit(failing, json!({})).is_err(), "{failing}");
-            // The same size again, then a smaller record.
-            assert!(events.emit(failing, json!({})).is_err());
-            assert!(events.emit("frame_queued", json!({})).is_err());
+            // The same size again, then a smaller record: neither is
+            // written to the file, whose content is no longer known.
+            let again = events.emit(failing, json!({}));
+            let smaller = events.emit("frame_queued", json!({}));
             assert!(events.lost_records());
             drop(events);
             let mut text = String::new();
@@ -2089,6 +2090,7 @@ mod tests {
                 .collect();
             assert_eq!(after.len(), 2, "rotation {rotation}: {text}");
             assert_eq!(after[1]["kind"], "frame_queued");
+            assert!(again.is_err() && smaller.is_err());
         }
     }
 
