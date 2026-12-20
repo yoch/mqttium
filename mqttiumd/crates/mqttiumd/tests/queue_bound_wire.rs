@@ -150,6 +150,23 @@ fn read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     Ok((first[0], body))
 }
 
+/// The first complete packet in `bytes`: its first byte, its body and
+/// the bytes it takes.
+fn frame_in(bytes: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
+    let (mut len, mut mult, mut at) = (0usize, 1usize, 1usize);
+    loop {
+        let byte = *bytes.get(at)?;
+        at += 1;
+        len += usize::from(byte & 0x7f) * mult;
+        mult *= 128;
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    let body = bytes.get(at..at + len)?;
+    Some((bytes[0], body.to_vec(), at + len))
+}
+
 struct Client {
     stream: TcpStream,
 }
@@ -202,14 +219,28 @@ impl Client {
         ack.get(2).copied().unwrap_or(0)
     }
 
-    /// The payloads of the PUBLISHes received until `quiet` passes with
-    /// none, acknowledging each if `ack`.
-    fn receive(&mut self, quiet: Duration, ack: bool) -> Vec<Vec<u8>> {
-        self.stream.set_read_timeout(Some(quiet)).unwrap();
+    /// The payloads of the PUBLISHes received, acknowledging each if `ack`:
+    /// up to `bound` from now for `count` of them, then a `quiet` window
+    /// that catches any extra one. Returns at once on an extra delivery or
+    /// at the end of the connection; the quiet window ends only between two
+    /// packets, a packet split by a pause is read whole. One deadline,
+    /// `bound` plus `quiet`, covers every read.
+    fn receive_at_least(
+        &mut self,
+        count: usize,
+        bound: Duration,
+        quiet: Duration,
+        ack: bool,
+    ) -> Vec<Vec<u8>> {
+        let deadline = Instant::now() + bound;
+        let last = deadline + quiet;
+        let mut quiet_end = None;
+        let mut bytes = Vec::new();
         let mut got = Vec::new();
         loop {
-            match read_packet(&mut self.stream) {
-                Ok((first, body)) if first & 0xf0 == 0x30 => {
+            while let Some((first, body, used)) = frame_in(&bytes) {
+                bytes.drain(..used);
+                if first & 0xf0 == 0x30 {
                     let tlen = usize::from(u16::from_be_bytes([body[0], body[1]]));
                     let mut i = 2 + tlen;
                     let id = [body[i], body[i + 1]];
@@ -221,33 +252,37 @@ impl Client {
                         self.stream.write_all(&packet(0x40, &id)).unwrap();
                     }
                 }
-                Ok(_) => {}
-                Err(_) => break,
+            }
+            if got.len() > count {
+                return got;
+            }
+            let now = Instant::now();
+            if got.len() == count {
+                let end = *quiet_end.get_or_insert(now + quiet);
+                if now >= end && bytes.is_empty() {
+                    return got;
+                }
+            } else if now >= deadline && bytes.is_empty() {
+                return got;
+            }
+            assert!(now < last, "a packet left unfinished: {bytes:02x?}");
+            let until = quiet_end.unwrap_or(deadline).min(last);
+            let wait = until
+                .saturating_duration_since(now)
+                .clamp(Duration::from_millis(1), Duration::from_millis(50));
+            self.stream.set_read_timeout(Some(wait)).unwrap();
+            let mut buffer = [0u8; 4096];
+            match self.stream.read(&mut buffer) {
+                Ok(0) => return got,
+                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("the subscriber's read failed: {error}"),
             }
         }
-        self.stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        got
-    }
-
-    /// `receive`, waiting up to `bound` for at least `count` PUBLISHes
-    /// before the quiet window that catches any extra one: a slow commit
-    /// delays the expected deliveries without ending the read early.
-    fn receive_at_least(
-        &mut self,
-        count: usize,
-        bound: Duration,
-        quiet: Duration,
-        ack: bool,
-    ) -> Vec<Vec<u8>> {
-        let deadline = Instant::now() + bound;
-        let mut got = Vec::new();
-        while got.len() < count && Instant::now() < deadline {
-            got.extend(self.receive(Duration::from_millis(200), ack));
-        }
-        got.extend(self.receive(quiet, ack));
-        got
     }
 
     fn disconnect(mut self) {
