@@ -758,11 +758,26 @@ fn a_withdrawn_attempt_does_not_hold_back_a_successor_of_its_client_id() {
             "the second CONNECT's time left at the first's deadline"
         );
         clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
-        runtime.connections_at(clock.now()).unwrap();
+        // No settlement is due and a close input waits refused: the
+        // withdrawal, alone, makes the settlement due and lets the refused
+        // close be tried again.
+        runtime.lifecycle_settle_due = false;
+        runtime.closing_inputs.refuse_back(Input::ConnectionClosed {
+            connection: ConnectionGeneration::new(u64::MAX - 1),
+        });
+        assert_eq!(runtime.closing_inputs.refused(), 1);
+        runtime
+            .peer_deadline_check(first, clock.now(), false, true)
+            .unwrap();
         assert!(
             runtime.peers[&first].closing().is_some(),
             "{label}: the first was not answered at its deadline"
         );
+        assert!(
+            runtime.lifecycle_settle_due && runtime.closing_inputs.refused() == 0,
+            "{label}: the withdrawal did not signal that closes may settle"
+        );
+        runtime.closing_inputs.retain(|_| false);
         // The refusal's flush is held: the first's connection is not
         // visited again. The next pump of the Will lookups sends the
         // second's.
