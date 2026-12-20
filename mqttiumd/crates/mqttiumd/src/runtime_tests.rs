@@ -6008,6 +6008,20 @@ fn a_stopped_run_with_a_sink(
     Vec<serde_json::Value>,
     Vec<serde_json::Value>,
 ) {
+    a_stopped_run_with_a_sink_after(None, before_stop)
+}
+
+/// `a_stopped_run_with_a_sink`, the run's own result replaced by `failed`
+/// when one is given, as a run refused before its stop.
+fn a_stopped_run_with_a_sink_after(
+    failed: Option<&'static str>,
+    before_stop: impl FnOnce(&Events),
+) -> (
+    Result<(), Failure>,
+    bool,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+) {
     let directory = Directory::new();
     let event_path = directory.0.join("events.jsonl");
     let (mut reader, out) = std::io::pipe().unwrap();
@@ -6048,6 +6062,14 @@ fn a_stopped_run_with_a_sink(
         watcher.join().unwrap();
         result
     });
+    let result = match failed {
+        Some(code) => {
+            let failure = Failure::plain(code);
+            let _ = events.emit("startup_or_runtime_refused", failure.fields());
+            Err(failure)
+        }
+        None => result,
+    };
     before_stop(&events);
     let run = super::start::finish_threaded(&mut writer, &events, &cancel, result);
     let lost = events.lost_records();
@@ -6061,6 +6083,92 @@ fn a_stopped_run_with_a_sink(
     let filed = parse(&std::fs::read_to_string(&event_path).unwrap());
     let sunk = parse(&reading.join().unwrap());
     (run, lost, filed, sunk)
+}
+
+/// The refusals a destination received, in order.
+fn refusal_rows(rows: &[serde_json::Value]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row["kind"] == "startup_or_runtime_refused")
+        .map(|row| row.to_string())
+        .collect()
+}
+
+/// A run refused before its stop keeps that first refusal as its result
+/// whichever of its last records then fails to be written: the drop
+/// announcement of the settlement, or `stopped`. Threaded store.
+#[test]
+fn the_first_refusal_stays_the_result_of_a_threaded_run() {
+    for failing in ["events_dropped", "stopped"] {
+        let (run, lost, filed, sunk) =
+            a_stopped_run_with_a_sink_after(Some("bind_refused"), |events| {
+                if failing == "events_dropped" {
+                    events.owe_drops_at_for_test("shutdown_step", 3);
+                    events.fail_next_append_for_test("events_dropped");
+                } else {
+                    events.fail_next_append_for_test("stopped");
+                }
+            });
+        assert!(lost, "{failing}: the failure was not injected");
+        assert_eq!(
+            run.as_ref().err().map(|failure| failure.code),
+            Some("bind_refused"),
+            "{failing}: {:?} / {:?}",
+            refusal_rows(&filed),
+            refusal_rows(&sunk)
+        );
+    }
+}
+
+/// The same on the direct (volatile) store.
+#[test]
+fn the_first_refusal_stays_the_result_of_a_direct_run() {
+    for failing in ["events_dropped", "stopped"] {
+        let directory = Directory::new();
+        let event_path = directory.0.join("events.jsonl");
+        let (mut reader, out) = std::io::pipe().unwrap();
+        let events = Events::open_with_sink_for_test(&event_path, Box::new(out)).unwrap();
+        let reading = thread::spawn(move || {
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            text
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (direct, _boot) = crate::writer::DirectWriter::open(
+            directory.0.join("store.sqlite"),
+            events.clone(),
+            Hooks::default(),
+            cancel.clone(),
+            None,
+            false,
+            crate::writer::StorageMode::Volatile {
+                snapshot_interval: None,
+            },
+        )
+        .unwrap();
+        if failing == "events_dropped" {
+            events.owe_drops_at_for_test("startup_or_runtime_refused", 3);
+            events.fail_next_append_for_test("events_dropped");
+        } else {
+            events.fail_next_append_for_test("stopped");
+        }
+        let run = super::start::finish_direct(
+            direct,
+            &events,
+            &cancel,
+            Err(Failure::plain("bind_refused")),
+        );
+        assert!(
+            events.lost_records(),
+            "{failing}: the failure was not injected"
+        );
+        drop(events);
+        let sunk = reading.join().unwrap();
+        assert_eq!(
+            run.as_ref().err().map(|failure| failure.code),
+            Some("bind_refused"),
+            "{failing}: {sunk}"
+        );
+    }
 }
 
 /// A run ends with success only if its journal lost no record: `stopped`
@@ -6590,6 +6698,8 @@ fn second_shard_spawn_fails(hold: bool) -> (Result<(), Failure>, Vec<serde_json:
         *seam.borrow_mut() = Some(crate::delivery_shard::StartupSeam {
             fail_spawn_at: 1,
             hold_first: Some(held),
+            hold_second: None,
+            deadline_to: None,
         });
     });
     let result = run_inner(

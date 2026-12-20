@@ -104,6 +104,13 @@ impl Counts {
         }
     }
 
+    /// See `Sink::take_all_owed`.
+    fn take_all_owed(&self) -> u64 {
+        self.pending
+            .swap(0, Ordering::Relaxed)
+            .saturating_add(self.owed.swap(0, Ordering::Relaxed))
+    }
+
     /// See `Sink::take_owed`.
     fn take_owed(&self, now_ns: u64) -> u64 {
         if self.owed.load(Ordering::Relaxed) == 0
@@ -191,6 +198,12 @@ impl Sink {
     pub(crate) fn owe_for_test(&self, dropped: u64) {
         self.counts.total.fetch_add(dropped, Ordering::Relaxed);
         self.counts.owed.fetch_add(dropped, Ordering::Relaxed);
+    }
+
+    /// Every drop not announced yet, whether writes resumed since or not,
+    /// whatever the time since the last announcement: at the stop.
+    pub(crate) fn take_all_owed(&self) -> u64 {
+        self.counts.take_all_owed()
     }
 
     /// Records dropped and not announced yet (tests).

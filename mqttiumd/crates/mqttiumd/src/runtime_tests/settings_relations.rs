@@ -48,12 +48,24 @@ fn drive_holding(
     held: StartupAnswer,
     hold: Duration,
 ) {
-    let mut holding = true;
+    drive_pausing(start, exit, held, move || thread::sleep(hold));
+}
+
+/// [`drive_holding`], the first answer of `held` given once `pause`
+/// returns.
+fn drive_pausing(
+    start: crate::writer::WriterStart,
+    exit: &crate::delivery_shard::SteppedExit,
+    held: StartupAnswer,
+    pause: impl FnOnce() + 'static,
+) {
+    let mut pause = Some(pause);
     crate::writer::BEFORE_STARTUP_ANSWER.with(|seam| {
         *seam.borrow_mut() = Some(Box::new(move |answer| {
-            if answer == held && holding {
-                holding = false;
-                thread::sleep(hold);
+            if answer == held
+                && let Some(pause) = pause.take()
+            {
+                pause();
             }
         }));
     });
@@ -198,12 +210,13 @@ fn the_startup_timeout_bounds_the_reconciliation_at_start_up() {
 }
 
 /// `mqttiumd_startup_timeout` bounds the registration of the run's
-/// receipts: an answer that comes later than the configured bound (3 s)
-/// refuses the start-up with `receipt_registration_deadline` at that bound.
+/// receipts: while its answer is held, the start-up is refused with
+/// `receipt_registration_deadline`; the answer is released only once the
+/// refusal is observed, so the time the earlier steps of the start took
+/// does not matter.
 #[test]
 fn the_startup_timeout_bounds_the_registration_of_receipts() {
     let bound = Duration::from_secs(3);
-    let hold = Duration::from_secs(6);
     let directory = Directory::new();
     let path = directory.0.join("store.sqlite");
     let event_path = directory.0.join("events.jsonl");
@@ -211,8 +224,18 @@ fn the_startup_timeout_bounds_the_registration_of_receipts() {
     let cancel = Arc::new(AtomicBool::new(false));
     let (mut writer, start) = stepped(&path, &events, &cancel);
     let exit = writer.stepped_exit_cell();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<Instant>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
     let writer_thread = thread::spawn(move || {
-        drive_holding(start, &exit, StartupAnswer::ReceiptRegistration, hold);
+        drive_pausing(
+            start,
+            &exit,
+            StartupAnswer::ReceiptRegistration,
+            move || {
+                let _ = held_tx.send(Instant::now());
+                let _ = released.recv();
+            },
+        );
     });
     let settings = crate::settings::Settings {
         bounds: crate::settings::Bounds {
@@ -222,11 +245,18 @@ fn the_startup_timeout_bounds_the_registration_of_receipts() {
         ..crate::settings::Settings::default()
     };
     let ended = AtomicBool::new(false);
-    let started = Instant::now();
-    let (result, took) = thread::scope(|scope| {
-        // A start that is served instead of refused is stopped once ready.
-        scope.spawn(|| {
-            let deadline = Instant::now() + hold + PATIENCE;
+    let (result, refused_while_held) = thread::scope(|scope| {
+        // The answer is held until the start is judged, or for longer than
+        // the bound and PATIENCE; a start that is served instead of
+        // refused is stopped once ready.
+        let watcher = scope.spawn(|| {
+            // Moved into this thread: a receiver is not shared.
+            let held_rx = held_rx;
+            let Ok(held_at) = held_rx.recv_timeout(PATIENCE) else {
+                cancel.store(true, Ordering::Release);
+                return false;
+            };
+            let deadline = held_at + bound + PATIENCE;
             while !ended.load(Ordering::Acquire) && Instant::now() < deadline {
                 let ready = std::fs::read_to_string(&event_path)
                     .unwrap_or_default()
@@ -238,7 +268,10 @@ fn the_startup_timeout_bounds_the_registration_of_receipts() {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
+            let refused_while_held = ended.load(Ordering::Acquire);
+            drop(release);
             cancel.store(true, Ordering::Release);
+            refused_while_held
         });
         let result = run_inner(
             &"127.0.0.1:0".parse().unwrap(),
@@ -251,9 +284,8 @@ fn the_startup_timeout_bounds_the_registration_of_receipts() {
             Limits::BOUNDED.with_settings(settings.applied()),
             0,
         );
-        let took = started.elapsed();
         ended.store(true, Ordering::Release);
-        (result, took)
+        (result, watcher.join().unwrap())
     });
     let code = result.as_ref().err().map(|failure| failure.code);
     let _ = super::super::start::finish_threaded(&mut writer, &events, &cancel, result);
@@ -261,11 +293,11 @@ fn the_startup_timeout_bounds_the_registration_of_receipts() {
     assert_eq!(
         code,
         Some("receipt_registration_deadline"),
-        "a registration answered {hold:?} late under a start-up timeout of {bound:?}"
+        "a held registration under a start-up timeout of {bound:?}"
     );
     assert!(
-        took >= bound && took < hold,
-        "refused after {took:?}, not at the configured {bound:?}"
+        refused_while_held,
+        "the start was not refused while the registration was held"
     );
 }
 

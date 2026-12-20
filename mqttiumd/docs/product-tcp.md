@@ -154,8 +154,8 @@ start and its own refusal (`recovery_deadline`, `queued_counts_deadline`,
 `mqttiumd_startup_timeout` sets the bound (10 s by default, settable from 10
 to 600 s).
 Every refusal, at start-up or while serving, is journalled as
-`startup_or_runtime_refused` with its code, and that code is the one the
-process prints (`mqttiumd refused: ...`) before it exits with status 2.
+`startup_or_runtime_refused` with its code, and the first refusal's code
+is the one the run returns and the process prints (`mqttiumd refused: ...`) before it exits with status 2.
 The writer is then given `mqttiumd_stop_timeout` to stop (5 s by default,
 settable from 5 to 600 s). A writer that has not ended by
 then is journalled after the refusal as `shutdown_incomplete`
@@ -924,19 +924,21 @@ The optional product event log retains at most a 16 MiB active segment and one
 each), with continuous sequence numbers and explicit
 rotation. The sequence number `seq` is the order of the records. Unless
 `log_timestamp false`, each record also carries `time`, the wall clock read
-once, when the record took its sequence number: RFC 3339, UTC, microseconds,
+once for it, under the lock that gives it its sequence number (a rotation
+marker reads none: it carries the time of the record that caused it):
+RFC 3339, UTC, microseconds,
 at a fixed width (`2026-12-19T21:57:45.161840Z`). Ordered by `seq` and by
 `time`, the records agree as long as the wall clock does not step back;
 `time` is what the clock read, and it can step, so order and gaps are read
-from `seq`. A clock set before 1970 is written as the epoch. A rotation
-marker carries the time of the record that caused it. Every record
+from `seq`. A clock set before 1970 is written as the epoch. Every record
 written successfully is offered to every destination as the same line, the
 marker included, and a destination keeps it unless it loses its own copy:
 standard output, standard error and syslog queue at most 4,096 lines each,
 and a line that finds the queue full or fails to be written is dropped and
-counted; the count is announced (`events_dropped`) on a best-effort basis
-once the destination accepts lines again, and the announcement can itself
-be dropped. A gap in `seq` alone does not show that a destination lost a
+counted; while the run serves, the count is announced (`events_dropped`)
+on a best-effort basis once the destination accepts lines again, at most
+once a second, and the announcement can itself be dropped; at the stop,
+every drop not yet announced is announced before `stopped`. A gap in `seq` alone does not show that a destination lost a
 record: a change of segment that fails consumes the marker's number and
 offers neither the marker nor the record, and a record refused for its
 size without a journal file keeps its number. With a journal file, each
@@ -947,14 +949,17 @@ or a change of segment of the file fails, the file is written no more:
 what it holds is no longer known, so no sequence number can be written to
 it twice. The other destinations keep receiving the records, each write
 of a record is reported as failed, and the run ends as for any lost
-record, with `events_unavailable` rather than a clean stop: the drops
-owed are announced before `stopped`, a `stopped` the file failed to take
-reaches no destination, and the destinations receive the refusal
-(`startup_or_runtime_refused`) instead. The
-product-event schema names `time` without a new `schema_version`, and a
-reader holding an earlier copy of it refuses a record that carries it:
-upgrade such readers before the broker, or set `log_timestamp false` while
-one remains. A receiver requiring a complete long-run history must drain it during
+record, without a clean stop and with `events_unavailable`, unless an
+earlier refusal is already the run's result: a `stopped` the file failed
+to take reaches no destination, and the destinations still accepting
+lines receive the refusal (`startup_or_runtime_refused`) instead; the
+file itself receives neither. The
+product-event schema names `time` without a new `schema_version`: every
+record valid under the preceding schema remains valid under it, but a
+reader holding an earlier copy refuses a record that carries `time`, so
+upgrade validating readers first. For identical fields, `pid` and `seq`,
+`log_timestamp false` keeps the earlier line encoding; turning `time` off
+removes only this incompatibility. A receiver requiring a complete long-run history must drain it during
 the run; bounded retention is not a permanent archive. Actual writer SQLite
 settings and receipt policy are emitted before readiness. WAL measurements in
 the receipt reception use the normal build and its normal autocheckpoint.
