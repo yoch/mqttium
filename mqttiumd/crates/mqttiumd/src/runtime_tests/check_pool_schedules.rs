@@ -133,7 +133,7 @@ fn a_retry_refused_by_a_full_queue_gives_back_its_sources_slot() {
 
 /// Installs the listener settings of `lines` as a reload does: a new table
 /// generation, the queue depth recomputed.
-fn reinstall(runtime: &mut Runtime<'_>, directory: &Path, lines: &[&str]) {
+pub(super) fn reinstall(runtime: &mut Runtime<'_>, directory: &Path, lines: &[&str]) {
     let conf = write_config_of(directory, lines, None);
     let (report, parsed) = crate::config::check_file(&conf).unwrap();
     let parsed = parsed.unwrap_or_else(|| panic!("{:?}", report.errors));
@@ -142,7 +142,7 @@ fn reinstall(runtime: &mut Runtime<'_>, directory: &Path, lines: &[&str]) {
 
 /// A line for dave whose check costs `cost` at the calibrated cost of an
 /// iteration, within the ceiling a password file may hold.
-fn dave_costing(runtime: &Runtime<'_>, cost: Duration) -> String {
+pub(super) fn dave_costing(runtime: &Runtime<'_>, cost: Duration) -> String {
     let per_iteration = runtime.auth.per_iteration().max(Duration::from_nanos(1));
     costly_line(
         "dave",
@@ -243,7 +243,7 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
 /// Alice's CONNECT taken with the workers held (a test hook): her job
 /// stays queued and no verdict can come. The pool is started first by a
 /// check of a connection that does not exist, whose verdict is read.
-fn taken_with_workers_held(
+pub(super) fn taken_with_workers_held(
     runtime: &mut Runtime<'_>,
     directory: &Path,
 ) -> (ConnectionGeneration, TcpStream) {
@@ -429,11 +429,16 @@ fn a_check_dropped_unhashed_is_ended_by_the_owner_wait_bound_alone() {
 }
 
 /// More cheap checks than the verdict lane holds are queued with no read:
-/// the lane fills and a worker waits to push the next verdict. The drain
-/// that follows pops verdicts one at a time until the lane is empty; after
-/// its first pop it pauses (a test seam) until a worker has pushed into
-/// the place freed, so the drain reads more verdicts than the lane holds. The drain ends, and over the drains every CONNECT is decided
-/// exactly once, on its own verdict.
+/// the lane fills and both workers wait to push their next verdict. The
+/// drain that follows pops verdicts one at a time until the lane is empty;
+/// after its first pop it pauses (a test seam) until a worker has pushed
+/// into the place freed, so the drain reads more verdicts than the lane
+/// holds. The pause waits for a hash past the lane and the two verdicts
+/// the workers hold, a count fixed before the drain starts: a count read
+/// after the pop could already include the push and the next hash, and
+/// the pause would wait for a push that cannot come. The drain ends, and
+/// over the drains every CONNECT is decided exactly once, on its own
+/// verdict.
 #[test]
 fn a_lane_refilled_during_its_drain_yields_every_verdict_once() {
     with_runtime(128, |runtime, directory| {
@@ -461,17 +466,18 @@ fn a_lane_refilled_during_its_drain_yields_every_verdict_once() {
                 thread::sleep(Duration::from_micros(200));
             }
         }
-        // The first drain pauses after its first pop until a worker has
-        // pushed into the place freed: a worker that waited in its send
-        // hashes its next job only once the send has returned.
+        // The lane is full and each worker holds a verdict it waits to
+        // push: nothing changes until a pop. The first drain then pauses
+        // after its first pop until a worker has pushed into the place
+        // freed: a worker hashes its next job only once its send has
+        // returned, so one hash past the two the workers hold shows it.
         let hashed = runtime.auth.hashed_probe();
+        let held = (capacity + crate::auth::pool::WORKERS) as u64;
+        eventually("the workers did not both wait to push", || hashed() == held);
         crate::auth::gate::AFTER_VERDICT_POP.with(|seam| {
             *seam.borrow_mut() = Some(Box::new(move |popped| {
                 if popped == 1 {
-                    let at_pop = hashed();
-                    eventually("no worker pushed into the place freed", || {
-                        hashed() > at_pop
-                    });
+                    eventually("no worker pushed into the place freed", || hashed() > held);
                 }
             }));
         });
@@ -511,10 +517,11 @@ fn a_lane_refilled_during_its_drain_yields_every_verdict_once() {
     });
 }
 
-/// A verdict of a replaced table read past the CONNECT's budget is not
-/// checked again: its waiting entry is expired at once, no second job is
-/// queued for it, its source's slot is given back, and it is answered busy
-/// as a check unended at its deadline (stage `check_deadline`).
+/// A verdict of a replaced table on the lane when the turn past the
+/// CONNECT's budget begins is not checked again: the turn expires its
+/// waiting entry before it reads the lane, no second job is queued for it,
+/// its source's slot is given back, and it is answered busy as a check
+/// unended at its deadline (stage `check_deadline`).
 #[test]
 fn a_stale_verdict_read_past_the_budget_is_not_checked_again() {
     use super::reconcile_schedules::journal_of;
@@ -535,7 +542,7 @@ fn a_stale_verdict_read_past_the_budget_is_not_checked_again() {
             .expect("a CONNECT deadline");
         clock.advance(at + Duration::from_nanos(1) - clock.now());
         let queued_before = runtime.auth.queued_checks();
-        runtime.drain_auth_results().unwrap();
+        runtime.turn_at(clock.now()).unwrap();
         assert!(
             !runtime.auth.is_waiting(generation),
             "the stale verdict past the budget was checked again"

@@ -313,6 +313,11 @@ impl Runtime<'_> {
                 peer.version.is_some()
                     && !peer.cold.as_deref().is_some_and(|c| c.authenticating)
                     && peer.retire_code().is_none()
+                    // A refusal or busy answer queued before any CONNACK is
+                    // flushed, never cancelled by a later file: such a
+                    // connection keeps no usable session. An established
+                    // one is judged as any.
+                    && (peer.connected || peer.closing().is_none())
             })
             .map(|(generation, peer)| {
                 (
@@ -357,9 +362,21 @@ impl Runtime<'_> {
         self.auth.install(parsed.auth.clone());
         let observed_at = self.session_now()?;
         for generation in &affected.closed {
-            // A held CONNECT this file ends is refused (not authorized).
+            // Each selected connection is judged again at its own turn: the
+            // close of an earlier one may have drained the inputs and
+            // queued this one's refusal, which is flushed, never cancelled
+            // (`live` above). A closing or retiring connection is left to
+            // its close; an established one is revoked at once.
+            let judged = self.peers.get(generation).is_some_and(|peer| {
+                peer.retire_code().is_none() && (peer.connected || peer.closing().is_none())
+            });
+            // A held CONNECT this file ends is refused (not authorized);
+            // the others keep their admission order.
             if let Some(index) = carried.iter().position(|(g, _)| g == generation) {
-                let (_, connect) = carried.swap_remove(index);
+                let (_, connect) = carried.remove(index);
+                if !judged {
+                    continue;
+                }
                 self.connect_refusal(
                     *generation,
                     "policy_reload",
@@ -368,10 +385,15 @@ impl Runtime<'_> {
                 )?;
                 continue;
             }
-            // A CONNECT past its budget is expired as by the deadline
-            // sweep, not closed by the file.
-            if self.expire_overdue(*generation)? {
+            if !judged {
                 continue;
+            }
+            if self
+                .peers
+                .get(generation)
+                .is_some_and(|peer| !peer.connected)
+            {
+                self.assert_within_budget(*generation);
             }
             // Closed without its Will: the Will of a client a reload
             // removed or no longer admits is not published.
@@ -393,6 +415,9 @@ impl Runtime<'_> {
             revoking_at_start,
             affected.closed.len(),
         );
+        // A carried CONNECT whose connection a close of this pass ended
+        // was out of every event when it was abandoned: it goes now.
+        carried.retain(|(g, _)| !self.peer_terminal(*g));
         event.held = carried;
         self.reload.event = Some(Box::new(event));
         Ok(Vec::new())
@@ -789,14 +814,7 @@ impl Runtime<'_> {
         // A SIGHUP that came meanwhile is read now: its event begins
         // before the held CONNECTs go on, and holds them (the Wills stay
         // gated); they go on here only when no event began.
-        // One past its budget is expired first, before a reload that
-        // starts now can judge it.
-        let mut held = Vec::with_capacity(event.held.len());
-        for (generation, connect) in event.held {
-            if !self.expire_held(generation, &connect)? {
-                held.push((generation, connect));
-            }
-        }
+        let held = event.held;
         let held = if std::mem::take(&mut self.reload.pending) {
             self.reload_read(held)?
         } else {
@@ -813,9 +831,6 @@ impl Runtime<'_> {
                 .get(&generation)
                 .is_some_and(|peer| peer.retire_code().is_none() && peer.closing().is_none())
             {
-                continue;
-            }
-            if self.expire_held(generation, &connect)? {
                 continue;
             }
             self.connect_admitted(generation, connect)?;
@@ -932,52 +947,16 @@ impl Runtime<'_> {
         })
     }
 
-    /// The CONNECT of `generation` the event holds, taken out of the hold.
+    /// The CONNECT of `generation` the event holds, taken out of the hold;
+    /// the others keep their order, that of their admission (two of one
+    /// ClientID are admitted in it at the event's end).
     pub(super) fn reload_release(
         &mut self,
         generation: ConnectionGeneration,
     ) -> Option<crate::codec::Connect> {
         let event = self.reload.event.as_deref_mut()?;
         let index = event.held.iter().position(|(g, _)| *g == generation)?;
-        Some(event.held.swap_remove(index).1)
-    }
-
-    /// A held CONNECT reached its deadline, no takeover begun for it:
-    /// answered busy (MQTT 5 0x89, MQTT 3.1.1 return code 3), its
-    /// connection closed.
-    /// A held CONNECT past its budget (`connect_overdue`) is not admitted
-    /// nor judged by a reload: answered as at its deadline while held,
-    /// busy, or closed silently once its takeover began. True when it was.
-    fn expire_held(
-        &mut self,
-        generation: ConnectionGeneration,
-        connect: &crate::codec::Connect,
-    ) -> Result<bool, Failure> {
-        if !self.connect_overdue(generation) {
-            return Ok(false);
-        }
-        if self.takeover_begun(generation) {
-            self.close_decided(generation, "connect_deadline")?;
-        } else {
-            self.reload_busy(generation, connect)?;
-        }
-        Ok(true)
-    }
-
-    pub(super) fn reload_busy(
-        &mut self,
-        generation: ConnectionGeneration,
-        connect: &crate::codec::Connect,
-    ) -> Result<(), Failure> {
-        if let Some(peer) = self.peers.get_mut(&generation) {
-            peer.version = Some(connect.version);
-        }
-        self.connect_refusal(
-            generation,
-            "reload_hold",
-            crate::auth::gate::BUSY,
-            connect.max_packet_size as usize,
-        )
+        Some(event.held.remove(index).1)
     }
 }
 

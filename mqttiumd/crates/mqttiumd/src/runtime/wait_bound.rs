@@ -290,6 +290,7 @@ pub(crate) const NON_DEADLINE_INSTANTS: &[(&str, &str, &str, InstantRole)] = {
             Basis(S::MessageExpiry),
         ),
         ("runtime.rs", "Runtime", "pass_now", Record),
+        ("runtime.rs", "Sink", "budget", Record),
         ("runtime.rs", "Runtime", "last_message_clock_sync", Record),
         ("runtime.rs", "Runtime", "clock_checkpoint", Record),
         (
