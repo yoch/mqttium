@@ -1,0 +1,78 @@
+{
+  "module": "MConnectHeap.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "The selection of the due taken CONNECTs from the mixed connection deadline index at the top of a turn (proposed): due entries popped in heap order, a CONNECT entry of a taken peer revalidated against its actual instant and latched or armed again, every other due entry stashed and restored. With complete and possibly stale entries the selection latches exactly the independently computed due set and restores the index; each guard removes one step, and a missing entry shows the completeness the index must keep.",
+  "issues": [
+    685
+  ],
+  "tests": [],
+  "witnesses": {},
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MConnectHeap-repaired.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "AllDueLatched",
+        "NoEarlyLatch",
+        "EntriesRestored",
+        "NotDueKeepsEntry"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MConnectHeap-mut-drop-stale.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NotDueKeepsEntry",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "the deterministic test of this guard is written with the repair"
+      }
+    },
+    {
+      "config": "MConnectHeap-mut-drop-stash.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EntriesRestored",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "the deterministic test of this guard is written with the repair"
+      }
+    },
+    {
+      "config": "MConnectHeap-mut-missing-entry.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AllDueLatched",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "the deterministic test of this guard is written with the repair"
+      }
+    },
+    {
+      "config": "MConnectHeap-mut-no-revalidate.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoEarlyLatch",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "the deterministic test of this guard is written with the repair"
+      }
+    },
+    {
+      "config": "MConnectHeap-mut-stop-at-head.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AllDueLatched",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "the deterministic test of this guard is written with the repair"
+      }
+    }
+  ]
+}
