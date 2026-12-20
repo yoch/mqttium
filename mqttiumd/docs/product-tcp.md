@@ -263,12 +263,16 @@ a lost answer cannot cause a second replacement. The durable attachment token
 and transport generation guard later closes independently of reusable ClientID.
 A takeover closes the old transport first. An old zero-retention session ends
 before Clean Start handling, so Clean Start 0 then creates a new session/SP0.
-The successor's 3 s CONNECT deadline runs from the instant the broker takes its
-CONNECT, and the old connection's close may take up to its 2 s flush fallback
-when its output cannot be written: the store then has about 1 s to answer the
-open. If it does not,
+The successor's CONNECT deadline (`mqttiumd_connect_timeout`, 3 s by default)
+runs from the instant the broker takes its CONNECT, and the old connection's
+close may take up to its fixed 2 s flush fallback when its output cannot be
+written: the store then has what is left of the deadline past those 2 s to
+answer the open, about 1 s by default. If it does not,
 the successor is closed silently with cause `connect_deadline` and no CONNACK;
-the old connection is gone by then, so the client's retry waits for no flush
+with a CONNECT timeout above 2 s the old connection is gone by then, so the
+client's retry waits for no flush. With a CONNECT timeout of 2 s or less, which
+the start-up report warns about, the successor can reach its deadline before
+the takeover ends
 (an accepted limit, [open conditions](reception/open-conditions.md)).
 
 A DISCONNECT of any reason code a client may send ends the connection and is
@@ -584,12 +588,13 @@ peer that keeps one deferred does not keep the broker busy. A packet that
 arrives meanwhile is served at once, as any packet is; a peer whose bytes have
 all been read, a byte of a packet and silence included, is not deferred and is
 closed at its deadline. The CONNECT deadline has two parts. The
-peer's: its CONNECT received within 3 s of the acceptance, judged the same
+peer's: its CONNECT received within the CONNECT timeout (3 s by default) of
+the acceptance, judged the same
 way (bytes in the socket, a transport reading them, or a packet the transport
 framed and the broker has not taken yet defer it, for at most the same
 fixed 5 s from the first deferral, judged again every 20 ms). The broker's: once it has
 taken the CONNECT, the password check, a hold for a policy reload and the
-session open have 3 s from the take. A CONNECT whose password check has not
+session open have the same timeout again, from the take. A CONNECT whose password check has not
 answered then, or which a policy reload still holds, is answered Server busy
 (MQTT 5 reason 0x89, MQTT 3.1.1 return code 3, Session Present 0) and closed;
 its check is cancelled, and a job not started is dropped unhashed. So is a
@@ -607,7 +612,7 @@ the default event level, its `stage` naming what the CONNECT waited for
 (`check_deadline` for a password check, `will_lookup` or `open_queued` for an
 attempt withdrawn), then `connection_closed` with code `server_busy`. An open submitted to a store that
 then stalls past the deadline is still closed silently: the busy answer does
-not remove those closes. A CONNECT sent during a broker stall of 3 s or more is answered once
+not remove those closes. A CONNECT sent during a broker stall as long as the CONNECT timeout or longer is answered once
 the broker runs again. Cancellation closes both socket halves. A started frame
 completes or its transport closes.
 
