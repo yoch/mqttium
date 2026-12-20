@@ -305,6 +305,7 @@ fn a_stepped_pool_keeps_the_startup_seam() {
             hold_first: Some(hold),
             hold_second: None,
             deadline_to: None,
+            decided_to: None,
         });
     });
     let mut stepped = Stepped::new("held");
@@ -323,6 +324,7 @@ fn a_stepped_pool_keeps_the_startup_seam() {
             hold_first: None,
             hold_second: None,
             deadline_to: None,
+            decided_to: None,
         });
     });
     let (dir, _writer, _writer_loop, built) = build("fail-spawn");

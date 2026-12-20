@@ -6700,6 +6700,7 @@ fn second_shard_spawn_fails(hold: bool) -> (Result<(), Failure>, Vec<serde_json:
             hold_first: Some(held),
             hold_second: None,
             deadline_to: None,
+            decided_to: None,
         });
     });
     let result = run_inner(

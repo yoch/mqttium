@@ -20,9 +20,10 @@ struct Judged {
 /// Plays a start with one delivery shard per entry of `holds`, the
 /// registration of each held for its entry, under a start-up timeout of
 /// `bound`, each hold counted from the start of the pool's registration.
-/// Each shard is released at its hold, or a quarter second after the
-/// pool's deadline, whichever comes first: a start refused at the deadline
-/// then joins its shards well within the stop's 3 s bound.
+/// Each shard is released at its hold, or once the coordinator has decided
+/// its wait for the shards' readiness, whichever comes first: a refused
+/// start then joins its shards within the stop's bound, and a held shard
+/// answers only after the coordinator's refusal, however late it runs.
 fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
     assert!((1..=2).contains(&holds.len()));
     let directory = Directory::new();
@@ -43,6 +44,7 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
     )
     .unwrap();
     let (deadline_to, deadline_rx) = std::sync::mpsc::channel::<Instant>();
+    let (decided_to, decided_rx) = std::sync::mpsc::channel::<()>();
     let (releases, helds): (Vec<_>, Vec<_>) = holds
         .iter()
         .map(|_| std::sync::mpsc::channel::<()>())
@@ -54,6 +56,7 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
             hold_first: helds.next(),
             hold_second: helds.next(),
             deadline_to: Some(deadline_to),
+            decided_to: Some(decided_to),
         });
     });
     let settings = crate::settings::Settings {
@@ -66,10 +69,10 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
     let ended = AtomicBool::new(false);
     let ready = AtomicBool::new(false);
     let (result, took) = thread::scope(|scope| {
-        // Each shard registers once its hold (capped as above) has passed;
-        // a start that is served is stopped once ready.
+        // Each shard registers once its hold has passed or the coordinator
+        // decided its wait; a start that is served is stopped once ready.
         let releaser = scope.spawn(|| {
-            let deadline_rx = deadline_rx;
+            let (deadline_rx, decided_rx) = (deadline_rx, decided_rx);
             let mut releases: Vec<_> = releases.into_iter().map(Some).collect();
             let Ok(registration_deadline) = deadline_rx.recv_timeout(PATIENCE) else {
                 drop(releases);
@@ -79,10 +82,11 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
             let started = registration_deadline - bound;
             let last = holds.iter().max().copied().unwrap_or_default();
             let deadline = started + last + PATIENCE;
-            let latest = registration_deadline + Duration::from_millis(250);
+            let mut decided = false;
             while !ended.load(Ordering::Acquire) && Instant::now() < deadline {
+                decided |= decided_rx.try_recv().is_ok();
                 for (release, hold) in releases.iter_mut().zip(holds) {
-                    if Instant::now() >= (started + *hold).min(latest) {
+                    if decided || Instant::now() >= started + *hold {
                         drop(release.take());
                     }
                 }
@@ -131,8 +135,8 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
 }
 
 /// Under a start-up timeout of 3 s, a shard registration held past it is
-/// refused at the bound, not served late; the shard, released just after
-/// the bound, is joined.
+/// refused at the bound, not served late; the shard, released once the
+/// refusal is decided, is joined.
 #[test]
 fn a_shard_registration_past_a_short_startup_timeout_is_refused() {
     let (bound, hold) = (Duration::from_secs(3), Duration::from_secs(6));
@@ -173,7 +177,7 @@ fn a_shard_registration_within_a_long_startup_timeout_is_served() {
 /// second would at 4 s, past the 3 s bound. The coordinator refuses the
 /// start at the common deadline; waiting a fresh bound for the second
 /// receiver would instead take the second shard's own refusal, once it is
-/// released after the bound.
+/// released after the coordinator's decision.
 #[test]
 fn two_shard_registrations_share_one_startup_deadline() {
     let bound = Duration::from_secs(3);
