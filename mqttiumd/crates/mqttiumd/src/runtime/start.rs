@@ -734,18 +734,9 @@ pub fn run(config: Config) -> Result<(), Failure> {
             let _ = events.emit("startup_or_runtime_refused", failure.fields());
         }
         cancel.store(true, Ordering::Relaxed);
-        let writer_result = direct.finish();
-        // What the writer counted while it stopped precedes `stopped`, and a
-        // journal that lost a record, whoever wrote it, is not a clean stop.
-        let writer_result = writer_result
-            .and(events.flush_tallies().map_err(event_failure))
-            .and(journal_complete(&events));
-        if let Err(failure) = &writer_result {
-            let _ = events.emit("startup_or_runtime_refused", failure.fields());
-        } else {
-            events.emit("stopped",json!({
-                "details": {"writer_released": true, "accepted_commands_certainly_rejected": false},
-            })).map_err(event_failure)?;
+        let writer_result = settle_journal(&events, direct.finish());
+        if writer_result.is_ok() {
+            journal_stopped(&events)?;
         }
         return result.and(writer_result);
     }
@@ -954,23 +945,12 @@ pub(super) fn finish_threaded_within(
     steps.reach(events, "writer_joined");
     // Read once the writer is joined: its last word on its start-up.
     let clean = steps.clean(writer.entered_its_loop());
-    // What the writer counted while it stopped precedes `stopped`, and a
-    // journal that lost a record, whoever wrote it, is not a clean stop.
-    let writer_result = writer_result
-        .and(events.flush_tallies().map_err(event_failure))
-        .and(journal_complete(events));
-    if let Err(failure) = &writer_result {
-        let _ = events.emit("startup_or_runtime_refused", failure.fields());
-    } else if clean {
-        let stopped = events.emit(
-            "stopped",
-            json!({
-                "details": {"writer_released": true, "accepted_commands_certainly_rejected": false},
-            }),
-        );
+    let writer_result = settle_journal(events, writer_result);
+    if writer_result.is_ok() && clean {
+        let stopped = journal_stopped(events);
         crate::model_trace::emit(|| stopped.is_err().then(|| trace_report(false, false)));
-        stopped.map_err(event_failure)?;
-    } else if !shard_left {
+        stopped?;
+    } else if writer_result.is_ok() && !shard_left {
         // The writer ended without answering the Stop it was given: what it
         // had accepted before it is not known to be done.
         let _ = events.emit(
@@ -1132,6 +1112,35 @@ impl Acceptor {
             let _ = self.handle.join();
         }
     }
+}
+
+/// The journal before `stopped`: what the writer counted while it stopped,
+/// then the drops the sinks owe, are written first; a journal that lost a
+/// record, whoever wrote it, is not a clean stop, and its refusal is
+/// journalled.
+fn settle_journal(events: &Events, writer_result: Result<(), Failure>) -> Result<(), Failure> {
+    let tallies = events.flush_tallies().map_err(event_failure);
+    events.announce_owed_drops();
+    let settled = writer_result.and(tallies).and(journal_complete(events));
+    if let Err(failure) = &settled {
+        let _ = events.emit("startup_or_runtime_refused", failure.fields());
+    }
+    settled
+}
+
+/// The clean stop's last record. A `stopped` the journal failed to write,
+/// or written by a journal that lost a record, is not a clean stop: no
+/// destination receives it, and they receive the refusal instead.
+fn journal_stopped(events: &Events) -> Result<(), Failure> {
+    let stopped = events
+        .emit_stopped(json!({
+            "details": {"writer_released": true, "accepted_commands_certainly_rejected": false},
+        }))
+        .map_err(event_failure);
+    if let Err(failure) = &stopped {
+        let _ = events.emit("startup_or_runtime_refused", failure.fields());
+    }
+    stopped
 }
 
 fn journal_complete(events: &Events) -> Result<(), Failure> {
