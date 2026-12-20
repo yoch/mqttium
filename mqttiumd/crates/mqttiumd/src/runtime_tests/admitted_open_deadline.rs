@@ -223,9 +223,39 @@ fn one_case(
                             State::OpenTaken => {
                                 !open_queued(r, generation) && r.owner.lifecycle_count() == 1
                             }
-                            _ => lane.as_ref().is_some_and(|(_, l)| l.ready_to_receive()),
+                            _ => r.owner.lifecycle_op_for_connection(generation).is_some(),
                         }
                 });
+                if state == State::OpenInWriterLane {
+                    // This generation's open, the `Persist` of its recorded
+                    // operation, is what the held lane holds; taken from
+                    // it, no writer reads it.
+                    let operation = runtime
+                        .owner
+                        .lifecycle_op_for_connection(generation)
+                        .expect("the open's operation");
+                    let (_, held) = lane.as_ref().expect("a held lane");
+                    let patience = Instant::now() + PATIENCE;
+                    loop {
+                        match held.try_recv() {
+                            Ok(crate::writer::ControlRequest::Lifecycle(effect, _))
+                                if matches!(effect.effect(), Effect::Persist { command }
+                                    if command.recipe.operation() == operation) =>
+                            {
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                assert!(
+                                    Instant::now() < patience,
+                                    "{label}: the open's Persist is not in the lane"
+                                );
+                                runtime.turn_at(clock.now()).unwrap();
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                    }
+                }
             }
             State::OpenCommittedUnanswered => {
                 let patience = Instant::now() + PATIENCE;
@@ -237,8 +267,15 @@ fn one_case(
                     while let Ok(response) =
                         runtime.writer.threaded_mut().control_receiver.try_recv()
                     {
+                        // Only the answer for this generation's open, its
+                        // recorded operation, is intercepted.
+                        let mine = runtime.owner.lifecycle_op_for_connection(generation);
                         match response {
-                            ControlResponse::Lifecycle { .. } => intercepted.push(response),
+                            ControlResponse::Lifecycle { operation, .. }
+                                if Some(operation) == mine =>
+                            {
+                                intercepted.push(response);
+                            }
                             other => runtime.apply_control_response(other).unwrap(),
                         }
                     }
@@ -248,7 +285,11 @@ fn one_case(
                     matches!(
                         intercepted[0],
                         ControlResponse::Lifecycle {
-                            reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+                            reply: StoreReply::Outcome(StoreOutcome::Committed(
+                                CommitFacts::SessionLifecycle(
+                                    mqttiumd_contract::session::SessionChange::Opened { .. }
+                                )
+                            )),
                             ..
                         }
                     ),
