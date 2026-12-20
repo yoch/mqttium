@@ -107,7 +107,7 @@
       "config": "MLifecycleBatch-progress-batched-will-overdue-starved.cfg",
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch/owed_will_turn.rs",
       "test": "an_owed_will_read_starts_while_unrelated_opens_overlap",
-      "scenario": "The same on the owner: overlapping opens of unrelated clients keep the lifecycle live; once the runtime judges the read overdue the next open waits, the lifecycle drains and the read starts, and no open joins the idle lifecycle until its page."
+      "scenario": "The same on the owner: overlapping opens of unrelated clients keep the lifecycle live; once the runtime judges the read overdue the next open waits, the lifecycle drains and the read starts, and operations join again as soon as it runs."
     }
   ],
   "not_replayed": "Each safety mutant's counterexample is replayed by a deterministic core test (owner/sessions/lifecycle_batch.rs) on the real owner; the reachability witnesses by the same tests and by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives (an end of one session beside the resume of another). The progress counterexamples are replayed by the runtime tests of runtime_tests/lifecycle_batch.rs on the real coordinator and writer, one thread: an unrelated open joins the first group of queued expiries, and a PUBLISH held by a live lifecycle is admitted before the rest of the expiry. The starvation itself (the lifecycle refilled before it empties) is the model's adversarial schedule: whether the released runtime order reaches it was not shown, and those tests fail on the released code because it batches nothing, not because it starves. limits_wire::session_expiry_with_the_session_store_full (ignored as a finding) also needs the input lanes of stage 2. An owed Will read with no CONNECT waiting for it raises the barrier only once overdue, after the discovery's 100 ms throttle (record 0069); the model's WillOverdue may come at any moment. Faults inside a mixed group (a member failing alone, the whole group rolling back) are replayed for opens by the session-open-batch tests only.",
@@ -399,6 +399,14 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/overdue_will.rs",
       "test": "an_owed_will_read_never_overdue_waits_for_the_stream_of_opens"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch/owed_will_turn.rs",
+      "test": "a_will_page_behind_an_uncommitted_route_change_is_read_again"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions/lifecycle_batch/owed_will_turn.rs",
+      "test": "a_will_page_is_asked_again_while_a_route_change_joins_every_read"
     }
   ]
 }

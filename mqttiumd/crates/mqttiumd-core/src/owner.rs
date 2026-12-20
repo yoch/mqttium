@@ -2235,47 +2235,74 @@ impl Owner {
     fn lifecycle_mutates_routes(&self) -> bool {
         self.lifecycle
             .iter()
-            .any(|flight| match &flight.command.action {
-                crate::contract::session::SessionAction::Close { .. }
-                | crate::contract::session::SessionAction::EndWill {
-                    expiry: crate::contract::session::SessionExpiry::OnDisconnect,
-                    ..
-                }
-                | crate::contract::session::SessionAction::Expire { .. } => true,
-                crate::contract::session::SessionAction::Open {
-                    expected: Some(guard),
-                    clean_start,
-                    ..
-                } => {
-                    *clean_start
-                        || self.session_by_id.get(&guard.session).is_none_or(|&idx| {
-                            self.sessions.as_slice()[idx].expiry
-                                == crate::contract::session::SessionExpiry::OnDisconnect
-                        })
-                }
-                crate::contract::session::SessionAction::OpenAt {
-                    expected: Some(guard),
-                    clean_start,
-                    now,
-                    ..
-                }
-                | crate::contract::session::SessionAction::OpenWillAt {
-                    expected: Some(guard),
-                    clean_start,
-                    now,
-                    ..
-                } => {
-                    *clean_start
-                        || self.session_by_id.get(&guard.session).is_none_or(|&idx| {
-                            let s = &self.sessions.as_slice()[idx];
-                            s.expiry == crate::contract::session::SessionExpiry::OnDisconnect
-                                || s.detached()
-                                    .and_then(|d| d.deadline)
-                                    .is_some_and(|deadline| deadline <= *now)
-                        })
-                }
-                _ => false,
-            })
+            .any(|flight| self.action_mutates_routes(&flight.command.action))
+    }
+
+    /// Whether a live lifecycle command removes, at its commit, a session
+    /// that holds routes: the store advances `route_revision` then, and
+    /// only then (a session without a route leaves the table as it is).
+    fn lifecycle_removes_routes(&self) -> bool {
+        use crate::contract::session::SessionAction;
+        self.lifecycle.iter().any(|flight| {
+            let action = &flight.command.action;
+            let session = match action {
+                SessionAction::Close { guard, .. }
+                | SessionAction::EndWill { guard, .. }
+                | SessionAction::Expire { guard, .. } => Some(guard.session),
+                SessionAction::Open { expected, .. }
+                | SessionAction::OpenAt { expected, .. }
+                | SessionAction::OpenWillAt { expected, .. } => expected.map(|g| g.session),
+                SessionAction::Detach { .. } => None,
+            };
+            session.is_some_and(|session| self.routes_by_session.contains_key(&session))
+                && self.action_mutates_routes(action)
+        })
+    }
+
+    /// Whether a lifecycle command may remove a session or advance
+    /// `route_revision` in the store.
+    fn action_mutates_routes(&self, action: &crate::contract::session::SessionAction) -> bool {
+        match action {
+            crate::contract::session::SessionAction::Close { .. }
+            | crate::contract::session::SessionAction::EndWill {
+                expiry: crate::contract::session::SessionExpiry::OnDisconnect,
+                ..
+            }
+            | crate::contract::session::SessionAction::Expire { .. } => true,
+            crate::contract::session::SessionAction::Open {
+                expected: Some(guard),
+                clean_start,
+                ..
+            } => {
+                *clean_start
+                    || self.session_by_id.get(&guard.session).is_none_or(|&idx| {
+                        self.sessions.as_slice()[idx].expiry
+                            == crate::contract::session::SessionExpiry::OnDisconnect
+                    })
+            }
+            crate::contract::session::SessionAction::OpenAt {
+                expected: Some(guard),
+                clean_start,
+                now,
+                ..
+            }
+            | crate::contract::session::SessionAction::OpenWillAt {
+                expected: Some(guard),
+                clean_start,
+                now,
+                ..
+            } => {
+                *clean_start
+                    || self.session_by_id.get(&guard.session).is_none_or(|&idx| {
+                        let s = &self.sessions.as_slice()[idx];
+                        s.expiry == crate::contract::session::SessionExpiry::OnDisconnect
+                            || s.detached()
+                                .and_then(|d| d.deadline)
+                                .is_some_and(|deadline| deadline <= *now)
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// Where the slot at `index` is listed for the close that ends it:

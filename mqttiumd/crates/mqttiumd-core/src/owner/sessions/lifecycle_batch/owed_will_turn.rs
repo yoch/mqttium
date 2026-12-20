@@ -122,6 +122,26 @@ fn pending_will() -> WillIntent {
     }
 }
 
+/// An owner whose sessions `1..=count` are detached, each holding a route,
+/// so that the expiry of any of them advances the route revision: the
+/// operation that opened each and its detachment.
+fn detached_with_routes(count: u64) -> (Owner, Vec<(u64, OperationId, SessionDetachment)>) {
+    let mut owner = world(32);
+    let mut due = Vec::new();
+    for n in 1..=count {
+        let by = open_session(&mut owner, n, EXPIRY);
+        due.push((n, by, detach_session(&mut owner, n, by)));
+    }
+    // The routes the sessions hold, as the store would have them: the
+    // owner's table is rebuilt from the same rows at recovery.
+    for &(n, _, _) in &due {
+        *owner
+            .routes_by_session
+            .get_or_insert_default(SessionId::new(n)) += 1;
+    }
+    (owner, due)
+}
+
 /// Whether `effects` submit a Will publication.
 fn publishes(effects: &[(EffectId, Effect)]) -> bool {
     effects.iter().any(|(_, effect)| {
@@ -137,9 +157,8 @@ fn publishes(effects: &[(EffectId, Effect)]) -> bool {
 /// next read publishes the Will.
 #[test]
 fn a_will_page_behind_an_uncommitted_route_change_is_read_again() {
-    let mut owner = world(8);
-    let by1 = open_session(&mut owner, 1, EXPIRY);
-    let detached = detach_session(&mut owner, 1, by1);
+    let (mut owner, due) = detached_with_routes(1);
+    let (_, by1, detached) = due[0];
     // The read starts on the idle lifecycle.
     let read = apply(&mut owner, Input::DiscoverWills);
     let [(effect, Effect::LoadWills { .. })] = read.as_slice() else {
@@ -167,11 +186,7 @@ fn a_will_page_behind_an_uncommitted_route_change_is_read_again() {
     assert!(!owner.will_discovery_startable());
     // The expiry commits, moving the route revision on.
     assert!(matches!(
-        answer(
-            &mut owner,
-            expiry,
-            committed(closed(1, 1))
-        ),
+        answer(&mut owner, expiry, committed(closed(1, 1))),
         StepOutcome::Applied { .. }
     ));
     assert!(owner.will_discovery_startable());
@@ -199,12 +214,7 @@ fn a_will_page_behind_an_uncommitted_route_change_is_read_again() {
 #[test]
 fn a_will_page_is_asked_again_while_a_route_change_joins_every_read() {
     const READS: u64 = 8;
-    let mut owner = world(32);
-    let mut due = Vec::new();
-    for n in 1..=READS {
-        let by = open_session(&mut owner, n, EXPIRY);
-        due.push((n, by, detach_session(&mut owner, n, by)));
-    }
+    let (mut owner, due) = detached_with_routes(READS);
     let will = pending_will();
     for (n, by, detached) in due {
         assert!(runtime_rule(&mut owner), "the read is not overdue");
@@ -212,9 +222,13 @@ fn a_will_page_is_asked_again_while_a_route_change_joins_every_read() {
         let [(effect, Effect::LoadWills { .. })] = read.as_slice() else {
             panic!("a read of the inventory: {read:?}");
         };
-        let expiry = persist(
-            &admitted(&mut owner, expire_input(n, by, detached)).expect("an expiry joins"),
-        );
+        // A route's removal rebuilds the owner's index from its table:
+        // the next session's route is restated.
+        *owner
+            .routes_by_session
+            .get_or_insert_default(SessionId::new(n)) = 1;
+        let expiry =
+            persist(&admitted(&mut owner, expire_input(n, by, detached)).expect("an expiry joins"));
         let page = apply(
             &mut owner,
             Input::WillPage {
@@ -230,4 +244,27 @@ fn a_will_page_is_asked_again_while_a_route_change_joins_every_read() {
         ));
     }
     assert!(owner.will_discovery_owed(), "the Will is still owed");
+}
+
+/// The end of a session without a route changes no route revision: a page
+/// that arrives beside its expiry is published at once.
+#[test]
+fn a_will_page_beside_the_expiry_of_a_session_without_routes_is_published() {
+    let mut owner = world(8);
+    let by1 = open_session(&mut owner, 1, EXPIRY);
+    let detached = detach_session(&mut owner, 1, by1);
+    let read = apply(&mut owner, Input::DiscoverWills);
+    let [(effect, Effect::LoadWills { .. })] = read.as_slice() else {
+        panic!("a read of the inventory: {read:?}");
+    };
+    admitted(&mut owner, expire_input(1, by1, detached)).expect("an expiry joins");
+    let page = apply(
+        &mut owner,
+        Input::WillPage {
+            effect: *effect,
+            items: BoundedVec::from_slice(core::slice::from_ref(&pending_will()), 1).unwrap(),
+            next: None,
+        },
+    );
+    assert!(publishes(&page), "the Will was not published: {page:?}");
 }

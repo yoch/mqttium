@@ -360,13 +360,14 @@ impl Owner {
             }));
         }
         // A route change ahead of the publication in the writer and not
-        // yet committed (a close, an expiry, a destructive open, a
-        // subscription change) would move the store's route revision past
-        // the one the publication is planned against, which the store
-        // refuses: the Will is read again on the next idle lifecycle, not
-        // at the retry deadline. A change already committed is in the
-        // routes the page is planned against.
-        if self.lifecycle_mutates_routes() || self.pubsub.control_pending() {
+        // yet committed (a close, an expiry or a destructive open of a
+        // session that holds routes, a subscription change) would move the
+        // store's route revision past the one the publication is planned
+        // against, which the store refuses: the Will is read again on the
+        // next idle lifecycle, not at the retry deadline. A change already
+        // committed is in the routes the page is planned against; the end
+        // of a session without a route changes no revision.
+        if self.lifecycle_removes_routes() || self.pubsub.control_pending() {
             return Ok(changed(Change::Page {
                 next: read.after,
                 deferred: None,

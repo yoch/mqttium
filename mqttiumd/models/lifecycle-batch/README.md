@@ -62,7 +62,8 @@ live lifecycle has held it since the discovery's throttle (100 ms after
 the last read was asked) passed. Before that the poll asks for it on an
 idle lifecycle, as at start-up; overdue, the lifecycle drains, the read is
 asked at the answer that empties it, and no operation joins the idle
-lifecycle until its page is applied (`Owner::will_read_waits_first`). The
+lifecycle until the read starts (`Owner::will_read_waits_first`); its page,
+which the business lane brings, is never waited for. The
 overdue read asked restarts the throttle: at most one drain per 100 ms
 while a read is owed, none once no read is owed. Without it a Will that no
 reconnecting CONNECT waits for could wait for as long as overlapping
@@ -74,7 +75,7 @@ operations of unrelated clients keep the lifecycle live.
 | - | - | - |
 | `BarrierOnRoute` | `Runtime::route_admission_deferred`, passed to `Owner::set_lifecycle_barrier` before each lifecycle step | yes |
 | `BarrierOnWillConnect` | `Runtime::will_connect_waits` (a CONNECT in `will_connects` whose Will check answered pending), passed to `Owner::set_lifecycle_barrier` with the above | yes |
-| `PromptWillRead` | `Owner::set_will_read_first` (set with the barrier): no operation joins the idle lifecycle while the owed read could start or runs (`Owner::will_read_waits_first`); `Runtime::ask_will_read_for_connect` asks for it after the answer that emptied the lifecycle | yes |
+| `PromptWillRead` | `Owner::set_will_read_first` (set with the barrier): no operation joins the idle lifecycle while the owed read could start (`Owner::will_read_waits_first`); `Runtime::ask_will_read_for_connect` asks for it after the answer that emptied the lifecycle | yes |
 | `BarrierOnWillOverdue` | `Runtime::will_discovery_overdue` (`Owner::will_discovery_ready_ignoring_lifecycle` and the throttle passed since `last_will_scan`), in `Runtime::will_waits_empty` with `Runtime::will_connect_waits`: the barrier, the read first, and the ask after the answer that emptied the lifecycle, which restarts the throttle; `Runtime::will_discovery_due` wakes the coordinator when the read becomes overdue | yes |
 | `OpenReserve` | `LIFECYCLE_OPEN_RESERVE` (4 of 16) in `Owner::lifecycle_joins`, and in the set the runtime's lifecycle choice forms (`LifecycleQueue::decide`) | yes |
 | `ExpiryPerPass` | none since the lifecycle choice: no budget of expiries is offered per pass. `SESSION_EXPIRY_PER_TURN` (16) now bounds only how many due expiries `Runtime::expire_sessions` queues per pass; they are admitted by the choice (below) | no |
@@ -199,10 +200,18 @@ the runtime tests in `crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
 - Will publication, the retried Will check of the waiting CONNECT and its
   open are not modelled: the reconnect counts as answered once the read
   starts. The runtime test checks the reconnect's CONNACK end to end.
-- The read is atomic: the hold of the idle lifecycle while it runs
-  (`Owner::will_read_waits_first`, until its page is applied) is checked by
-  the core test `an_owed_will_read_starts_while_unrelated_opens_overlap`,
-  not by the model. The throttle is not timed: an owed read may become
+- The read is atomic: the model's `WillDiscoveredWithin` bounds the start
+  of the read, not its page. A page that arrives while a route-changing
+  operation (a close, an expiry or a destructive open of a session that
+  holds routes: `Owner::lifecycle_removes_routes`) or a subscription
+  change is uncommitted is read again rather than submitted
+  (`Owner::plan_will_page`; core test
+  `a_will_page_behind_an_uncommitted_route_change_is_read_again`). Under a
+  stream of route-changing operations that join each read while it runs,
+  the page is read again at every read, without bound
+  (`a_will_page_is_asked_again_while_a_route_change_joins_every_read`):
+  the Will's publication is bounded only while no route change joins the
+  read's round trip. The throttle is not timed: an owed read may become
   overdue at any moment (`WillOverdue`).
 - One held PUBLISH
   (progress) and one subscription change (safety) stand for the route
