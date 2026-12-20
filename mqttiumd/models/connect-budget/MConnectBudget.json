@@ -1,13 +1,15 @@
 {
   "module": "MConnectBudget.tla",
-  "status": "specification",
+  "status": "refinement",
   "acceptance": 2,
-  "applies_to": "proposed",
-  "summary": "One coordinator turn, or the shutdown path, at a clock past the budget of a taken CONNECT whose answer has not entered its output queue, beside an unrelated TLS peer whose close re-enters drain_inputs at a place and in an order fixed for the run. Released mode is the code before the repair: the steps in the order of turn_from, the scattered checks on connect_overdue, close forgetting only the password check. Repaired mode is the design as built: every due taken CONNECT decided at the top of the turn before any close, then closed, then the steps in any order; three terminal guards; at the first terminal decision the attempt leaves every waiting structure; the busy listed for its visit; reload victims revalidated at their own turn; the shutdown path latching every taken unanswered CONNECT closing, overdue or not, before its first close, with nothing offered. External outcomes are fixed in Init; queued frames stay queued and TLS closes stay unfinished in the turn. The repaired configurations keep every property; each released and guard configuration keeps its counterexample; each reach configuration witnesses one branch.",
+  "applies_to": "head",
+  "summary": "One coordinator turn, or the shutdown path, at a clock past the budget of a taken CONNECT whose answer has not entered its output queue, beside an unrelated TLS peer whose close re-enters drain_inputs at a place and in an order fixed for the run. Released mode is the code before the repair (29f72e585, c5df93a30): the steps in the order of turn_from, the scattered checks on connect_overdue, close forgetting only the password check. Repaired mode is the code at the head: every due taken CONNECT decided at the top of the turn before any close, then closed, then the steps in any order; three terminal guards; at the first terminal decision the attempt leaves every waiting structure; the busy listed for its visit; reload victims revalidated at their own turn; the shutdown path latching every taken unanswered CONNECT closing, overdue or not, before its first close, with nothing offered. External outcomes are fixed in Init; queued frames stay queued and TLS closes stay unfinished in the turn. The repaired configurations keep every property; each released and guard configuration keeps its counterexample; each reach configuration witnesses one branch.",
   "issues": [
     685
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs"
+  ],
   "witnesses": {},
   "mutant_actions": {},
   "configs": [
@@ -105,85 +107,104 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "NoCancelledPreConnackFlush",
-      "fixed_by": null,
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "a held CONNECT answered busy by reload_finish, a SIGHUP read meanwhile whose file closes its principal, output held: the replay is being written with the repair"
-      }
+      "fixed_by": "29f72e58578b0f03f7a64d7a67e1ae259bbb7a6f",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "chained_reload_keeps_queued_busy_while_output_held"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-released-reentry-opened.cfg",
       "kind": "released",
       "expect": "violation",
       "invariant": "NoDrainInsideSessionChanged",
-      "fixed_by": null,
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "SessionChanged(Opened) of an overdue TLS peer applied by the first dispatch, its close draining inside session_changed: the replay is being written with the repair"
-      }
+      "fixed_by": "29f72e58578b0f03f7a64d7a67e1ae259bbb7a6f",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "committed_open_past_deadline_reconciles_persistent_will_without_reentry"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-released-refusal-order.cfg",
       "kind": "released",
       "expect": "violation",
       "invariant": "TurnOrderIndependence",
-      "fixed_by": null,
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "a certain rejection read past the budget, the TLS peer's own close or an unrelated TLS close draining it before or after the sweep: the replay is being written with the repair"
-      }
+      "fixed_by": "29f72e58578b0f03f7a64d7a67e1ae259bbb7a6f",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "capacity_refusal_past_deadline_closes_silently_in_both_orders"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-released-shutdown-expiry.cfg",
       "kind": "released",
       "expect": "violation",
       "invariant": "NoOfferDuringShutdown",
-      "fixed_by": null,
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "shutdown with a withdrawable CONNECT past its budget, its busy offered by the shutdown path as first built: the replay is being written with the repair"
-      }
+      "fixed_by": "c5df93a30c6c0cc1ef9bffc0e7a1dfab336bd21b",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "shutdown_offers_no_busy_to_an_overdue_held_connect"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-released-shutdown-order.cfg",
       "kind": "released",
       "expect": "violation",
       "invariant": "NoOfferDuringShutdown",
-      "fixed_by": null,
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "shutdown with a pending peer not yet due whose CONNACK or refusal is retained, a lower TLS peer closed first: the replay is being written with the repair"
-      }
+      "fixed_by": "c5df93a30c6c0cc1ef9bffc0e7a1dfab336bd21b",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "shutdown_offers_no_connack_to_a_connect_not_yet_due"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-released-victim-recheck.cfg",
       "kind": "released",
       "expect": "violation",
       "invariant": "NoCancelledPreConnackFlush",
-      "fixed_by": null,
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "a reload closing a TLS victim first whose nested drain steps the certain rejection of a CONNECT not yet due, also a victim: its queued refusal cancelled by its own victim close: the replay is being written with the repair"
-      }
+      "fixed_by": "c5df93a30c6c0cc1ef9bffc0e7a1dfab336bd21b",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_refusal_queued_by_an_earlier_victims_close_is_flushed"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-mut-busy-unscheduled.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "FlushArmed",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "a held CONNECT answered busy at the top of the turn, its output stalled, no other event: the replay is being written with the repair"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_busy_answer_past_its_budget_is_scheduled_with_no_other_event"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-mut-early-drop-req.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "CloseIntentPreservedOnLateOpened",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "a commit stepped while an earlier effect blocks the outbox, its peer closed (on TLS, or plain with the owner told first): the replay is being written with the repair"
+      "neighbour": {
+        "tests": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+            "test": "committed_open_past_deadline_reconciles_persistent_will_without_reentry"
+          }
+        ],
+        "differs": "the test steps the commit before the budget ends, its change and CONNACK then held in the owner's box, and the TLS close comes after; the configuration steps the commit inside the closing peer's own drain (pass 2) with the outbox blocked. Its reconciliation assertions (session detached with its expiry, the Will published once) need the request the mutation drops, but no plant of the mutation has been run against it"
       }
     },
     {
@@ -191,90 +212,108 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoDrainBeforeLatch",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "an overdue open in the lifecycle queue whose deadline the index misses: the replay is being written with the repair"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_connect_deadline_missing_from_the_index_fails_the_turn"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-mut-no-victim-recheck.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoCancelledPreConnackFlush",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "as released-victim-recheck, on the repair without the revalidation at the victim's turn: the replay is being written with the repair"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "a_refusal_queued_by_an_earlier_victims_close_is_flushed"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-mut-one-pass.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoDrainBeforeLatch",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "two overdue attempts, the TLS one closed first while the other's open waits in the lifecycle queue: the replay is being written with the repair"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "two_connects_past_their_budget_are_decided_before_either_closes"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-mut-shutdown-unbatched.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoOfferDuringShutdown",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "as released-shutdown-order, on the repair without the all-peer latch: the replay is being written with the repair"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "shutdown_offers_no_connack_to_a_connect_not_yet_due"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-mut-skip-held.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoClosingPeerWaiting",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "shutdown with a CONNECT held for a reload, not yet due, latched closing before the first close and still in the event's held set: the replay is being written with the repair"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "abandon_on_input_end_leaves_the_reload_hold_at_once"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-mut-skip-lifecycle.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoClosingPeerWaiting",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "shutdown with an open waiting in the lifecycle queue, not yet due, latched closing before the first close and still in the queue: the replay is being written with the repair"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "abandon_on_input_end_leaves_the_lifecycle_queue_at_once"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-mut-skip-will-answer.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoPostBudgetAdvance",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "the same takeover, its barrier answered clear: the replay is being written with the repair"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "abandon_on_input_end_leaves_the_will_indexes_at_once"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-mut-skip-will-pending.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoClosingPeerWaiting",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "a Will waiter with a positive earlier answer, its retry due or its answer awaited, closed at its budget: the replay is being written with the repair"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "abandon_on_input_end_drops_a_due_will_retry"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-mut-skip-will-retry.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoPostBudgetAdvance",
-      "pending": {
-        "date": "2026-12-20",
-        "reason": "a takeover closed by another cause while it waits for its Will barrier, its TLS close unfinished, its retry due: the replay is being written with the repair"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+          "test": "abandon_on_input_end_drops_a_due_will_retry"
+        }
+      ]
     },
     {
       "config": "MConnectBudget-reach-answer-ignored.cfg",
@@ -329,6 +368,72 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoVerdictDroppedWitness"
+    }
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "chained_reload_keeps_queued_busy_while_output_held"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "committed_open_past_deadline_reconciles_persistent_will_without_reentry"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "capacity_refusal_past_deadline_closes_silently_in_both_orders"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "shutdown_offers_no_busy_to_an_overdue_held_connect"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "shutdown_offers_no_connack_to_a_connect_not_yet_due"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_refusal_queued_by_an_earlier_victims_close_is_flushed"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_busy_answer_past_its_budget_is_scheduled_with_no_other_event"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_connect_deadline_missing_from_the_index_fails_the_turn"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "two_connects_past_their_budget_are_decided_before_either_closes"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "abandon_on_input_end_leaves_the_reload_hold_at_once"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "abandon_on_input_end_leaves_the_lifecycle_queue_at_once"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "abandon_on_input_end_leaves_the_will_indexes_at_once"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "abandon_on_input_end_drops_a_due_will_retry"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "every_state_of_a_taken_connect_ends_as_the_budget_table_says"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "shutdown_decides_a_connect_past_its_budget_before_its_first_close"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
+      "test": "a_victim_closed_by_the_reload_drops_its_later_refusal"
     }
   ]
 }

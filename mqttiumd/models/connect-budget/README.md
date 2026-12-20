@@ -2,24 +2,23 @@
 
 Two models of what the coordinator does with a CONNECT it has taken once
 the CONNECT's budget has passed and its answer (busy, refusal or CONNACK)
-has not yet entered the connection's output queue. They specify the
-repair as built (`expire_overdue_connects` and the guards around
-it), checked beside the code it replaces. They are
+has not yet entered the connection's output queue. Their repaired mode is
+the code of the repair (`Runtime::expire_overdue_connects` and the guards
+around it, commits 29f72e585 and c5df93a30), checked beside the code it
+replaced. They are
 runtime-tier evidence, not a proof of the Rust code and not a replacement
 for its tests.
 
 | Module | Status | Question |
 | - | - | - |
-| `MConnectBudget` | specification | In one serving turn, or on the shutdown path, does the outcome of an overdue taken CONNECT depend on the order of the steps or on drains nested in them; can anything move it on past its budget; does a closing peer stay in a waiting structure; is a committed open's close obligation kept; is a queued pre-CONNACK refusal cancelled or left unscheduled? |
-| `MConnectHeap` | specification | Does the top-of-turn selection (`take_due_connects`) select exactly the overdue CONNECTs from the mixed deadline index, and leave the index as it found it? |
+| `MConnectBudget` | refinement | In one serving turn, or on the shutdown path, does the outcome of an overdue taken CONNECT depend on the order of the steps or on drains nested in them; can anything move it on past its budget; does a closing peer stay in a waiting structure; is a committed open's close obligation kept; is a queued pre-CONNACK refusal cancelled or left unscheduled? |
+| `MConnectHeap` | refinement | Does the top-of-turn selection (`PeerDeadlines::take_due_connects`) select exactly the overdue CONNECTs from the mixed deadline index, and leave the index as it found it? |
 
-Both sidecars apply to the repair (`applies_to: proposed`), whose code and
-deterministic tests are not merged yet: every released and guard
-configuration names its replay as `pending`. The checker accepts them only
-with `MQTTIUM_MODELS_ALLOW_PENDING=1`; the gate refuses `proposed` and
-`pending`. Once the repair and its tests are merged, the sidecars become
-`refinement` and `applies_to: head`, with `tests`, `replays`, `replayed_by`
-and `fixed_by`.
+Both sidecars apply to the head (`applies_to: head`). Every released
+configuration names the commit that fixed it and the test that replays
+it; every guard names its replay, except `mut-early-drop-req`, held by a
+neighbouring test whose schedule differs (see its sidecar entry). All the
+tests are in `crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs`.
 
 ## Scope and abstractions of `MConnectBudget`
 
@@ -80,13 +79,14 @@ and `fixed_by`.
   list runs, and the CONNACK behind the change waits for the next
   dispatch (`drain_inputs` dispatches again). Shutdown: the closes of
   `shutdown_sessions` first (preceded in the repair by the latch of every
-  taken, unanswered CONNECT, overdue or not, closing with `shutdown`; the
-  budget is a serving rule),
+  taken, unanswered CONNECT, overdue or not, closing with `shutdown`
+  unless a decoded packet of its prefix decides the close, which is not
+  modelled; nothing is offered; the budget is a serving rule),
   then `writer_results`, `connections()`, `drain_inputs` and `dispatch` in
   any order (in code order before the repair and for its mutant).
 
 Each operator encodes the predicate of the function its comment names:
-`Overdue` is `connect_overdue_at`; `BusyClass` the classification
+`Overdue` is `Runtime::connect_overdue_at`; `BusyClass` the classification
 of `expire_taken_connect` (and of the released `peer_deadline_check`,
 same order: a held CONNECT busy unless a takeover began, a password check
 busy, `withdraw_cancellable_attempt` busy, any other closed without
@@ -231,14 +231,14 @@ reload (an overdue held CONNECT has left the hold).
 | `MConnectBudget-mut-early-drop-req` | guard | owner, store answer | `CloseIntentPreservedOnLateOpened` violated | a commit cleaned up like a rejection |
 | `MConnectBudget-mut-skip-will-retry` | guard | retiring, retry due | `NoPostBudgetAdvance` violated | the Will indexes not emptied; retry only |
 | `MConnectBudget-mut-skip-will-answer` | guard | retiring, clear answer | the same | the same; answer only |
-| `MConnectBudget-mut-skip-will-pending` | guard | Will wait with an earlier positive answer | `NoClosingPeerWaiting` violated | the second Will index alone not emptied |
-| `MConnectBudget-mut-skip-held` | guard | `Shutdown`, held, not due | the same | the held set not emptied |
-| `MConnectBudget-mut-skip-lifecycle` | guard | `Shutdown`, lifecycle queue, not due | the same | the lifecycle queue not emptied |
+| `MConnectBudget-mut-skip-will-pending` | guard | retiring Will waiter with an earlier positive answer | `NoClosingPeerWaiting` violated | the second Will index alone not emptied |
+| `MConnectBudget-mut-skip-held` | guard | retiring, held | the same | the held set not emptied |
+| `MConnectBudget-mut-skip-lifecycle` | guard | retiring, lifecycle queue | the same | the lifecycle queue not emptied |
 | `MConnectBudget-mut-shutdown-unbatched` | guard | `Shutdown`, a CONNACK or a refusal retained | `NoOfferDuringShutdown` violated | no latch before the first close |
 | `MConnectBudget-mut-no-victim-recheck` | guard | `result_fresh`; P2 by a reload | `NoCancelledPreConnackFlush` violated | victims not revalidated at their own turn |
 | `MConnectBudget-mut-busy-unscheduled` | guard | held, Will wait | `FlushArmed` violated | the busy not listed |
 | `MConnectBudget-mut-one-pass` | guard | lifecycle queue, P2 due | `NoDrainBeforeLatch` violated | P2 closed before P1 is latched |
-| `MConnectBudget-mut-miss-latch` | guard | lifecycle queue | `NoDrainBeforeLatch` violated | pass 1 ends with P1 unlatched |
+| `MConnectBudget-mut-miss-latch` | guard | password verdict unread | `NoDrainBeforeLatch` violated | pass 1 ends with P1 unlatched |
 | `MConnectBudget-reach-*` | reach | one stage each | its witness violated | the branch it names is reached in the repair: refusal consumed, CONNACK filtered, the reload's live filter skipping a queued refusal, a store answer stepped in a closing peer's nested drain, a Will answer ignored, a failed busy offer, a verdict dropped |
 | `MConnectBudget-reach-plan-drop` | reach | `skip_lifecycle`; lifecycle queue, retiring | its witness violated | the planner's drop of a closing peer's open (only that witness checked) |
 | `MConnectBudget-reach-released-reload-fence` | reach | live lookup, open, owner, installed; P2 by a reload | its witness violated | the released reload fence runs |
@@ -273,12 +273,10 @@ reload (an overdue held CONNECT has left the hold).
 - `mut-skip-will-retry` / `-answer`: a takeover closed earlier, its TLS
   close unfinished, still in the Will indexes; the pump sends its barrier
   again / the clear answer queues its open.
-- `mut-skip-will-pending`: a takeover waiter with an earlier positive
-  answer, latched at its budget; its waiter goes, its second-index entry
-  stays.
-- `mut-skip-held` / `mut-skip-lifecycle`: at shutdown a CONNECT not yet
-  due, held for a reload / its open in the lifecycle queue, latched closing
-  before the first close and still in that structure.
+- `mut-skip-will-pending`, `mut-skip-held`, `mut-skip-lifecycle`: a
+  takeover whose close was decided by another cause (its input ended), its
+  TLS close unfinished, still in the second Will index / the held set /
+  the lifecycle queue when the turn begins.
 - `mut-shutdown-unbatched`: as `released-shutdown-order`, on the repair.
 - `released-shutdown-expiry`: a withdrawable CONNECT past its budget at
   shutdown; the path as first built expires it and offers its busy.
@@ -289,34 +287,59 @@ reload (an overdue held CONNECT has left the hold).
   no visit, no fallback at the settle.
 - `mut-one-pass`: P2 closed before P1 is latched; its drain runs while P1
   is due.
-- `mut-miss-latch`: the index misses P1; pass 1 ends with it overdue.
+- `mut-miss-latch`: the index misses P1, its verdict unread; pass 1 ends
+  with it overdue.
 - `MConnectHeap` guards: each the one-step counterexample its name says.
 
 ## Replays
 
-None yet: each released and guard configuration names a dated `pending`
-in its sidecar with the schedule its replay must force.
+All in `crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs`.
+
+| Configuration | Test | Fixed by |
+| - | - | - |
+| `released-chained-reload` | `chained_reload_keeps_queued_busy_while_output_held` | 29f72e585 |
+| `released-refusal-order` | `capacity_refusal_past_deadline_closes_silently_in_both_orders` | 29f72e585 |
+| `released-reentry-opened` | `committed_open_past_deadline_reconciles_persistent_will_without_reentry` | 29f72e585 |
+| `released-shutdown-order`, `mut-shutdown-unbatched` | `shutdown_offers_no_connack_to_a_connect_not_yet_due` | c5df93a30 |
+| `released-shutdown-expiry` | `shutdown_offers_no_busy_to_an_overdue_held_connect` | c5df93a30 |
+| `released-victim-recheck`, `mut-no-victim-recheck` | `a_refusal_queued_by_an_earlier_victims_close_is_flushed` (the other order: `a_victim_closed_by_the_reload_drops_its_later_refusal`) | c5df93a30 |
+| `mut-busy-unscheduled` | `a_busy_answer_past_its_budget_is_scheduled_with_no_other_event` | |
+| `mut-one-pass` | `two_connects_past_their_budget_are_decided_before_either_closes` | |
+| `mut-miss-latch`, `MConnectHeap-mut-missing-entry` | `a_connect_deadline_missing_from_the_index_fails_the_turn` | |
+| `mut-skip-will-answer` | `abandon_on_input_end_leaves_the_will_indexes_at_once` | |
+| `mut-skip-will-retry`, `mut-skip-will-pending` | `abandon_on_input_end_drops_a_due_will_retry` (the second index seeded) | |
+| `mut-skip-held` | `abandon_on_input_end_leaves_the_reload_hold_at_once` | |
+| `mut-skip-lifecycle` | `abandon_on_input_end_leaves_the_lifecycle_queue_at_once` | |
+| `mut-early-drop-req` | neighbour: `committed_open_past_deadline_reconciles_persistent_will_without_reentry` | |
+| `MConnectHeap-mut-stop-at-head`, `-mut-drop-stash` | `a_due_connect_behind_an_earlier_entry_of_another_kind_is_expired` | |
+| `MConnectHeap-mut-no-revalidate`, `-mut-drop-stale` | `a_connect_deadline_extended_by_its_takeover_expires_at_its_extension` | |
+| `MConnectHeap-mut-no-answer-check` | `every_state_of_a_taken_connect_ends_as_the_budget_table_says` (its success-queued cell plants a stale armed entry) | |
+
+The table of the repaired mode's initial stages is
+`every_state_of_a_taken_connect_ends_as_the_budget_table_says`; the
+shutdown of a CONNECT past its budget is
+`shutdown_decides_a_connect_past_its_budget_before_its_first_close`.
 
 ## Correspondence
 
 | Model action | Code | Replay |
 | - | - | - |
-| `Step0Pass1` | `expire_overdue_connects` at the top of `turn_from`: `take_due_connects`, then `expire_taken_connect` for each (no close, no drain) | pending |
-| `Step0Pass2` | `after_connect_expiry`: the latched closes | pending |
-| `ShutdownLatch` | `shutdown_sessions` before its first close: every taken unanswered CONNECT latched closing with `shutdown` | pending |
-| `ShutdownClose` | `shutdown_sessions`: `close_decided` on every peer in generation order | pending |
-| `Writer` | `writer_results`: a store answer into `control_inputs`; the Will barrier answer | pending |
-| `Auth` | `drain_auth_results` (`check_overdue` before the repair) | pending |
-| `ReloadAsk` | `reload_if_asked`, `reload_begin` | pending |
-| `DispatchFirst` | the first `dispatch` of the turn | pending |
-| `ReloadProgress` | `reload_progress`: `reload_finish` (`expire_held` before the repair), `reload_read`, `reload_begin` | pending |
-| `Conns` | `connections_at`: `pump_will_connects`, then the due entries (`peer_deadline_check`) and the listed peers' visits | pending |
-| `DrainStep` | `drain_inputs`: the owner's step of an input, `lifecycle_plan`, `classify_other_input`, `dispatch_returning_accepted` until it stops | pending |
-| `DispatchSecond` | the last `dispatch` of the turn | pending |
-| `Settle` | `settle_peer_deadlines`: the listed peers armed | pending |
+| `Step0Pass1` | `Runtime::expire_overdue_connects` at the top of `turn_from`: `take_due_connects`, then `expire_taken_connect` for each (no close, no drain) | `two_connects_past_their_budget_are_decided_before_either_closes`, `every_state_of_a_taken_connect_ends_as_the_budget_table_says` |
+| `Step0Pass2` | `after_connect_expiry`: the latched closes | `two_connects_past_their_budget_are_decided_before_either_closes` |
+| `ShutdownLatch` | `shutdown_sessions` before its first close: every taken unanswered CONNECT latched closing with `shutdown` | `shutdown_offers_no_connack_to_a_connect_not_yet_due`, `shutdown_offers_no_busy_to_an_overdue_held_connect` |
+| `ShutdownClose` | `shutdown_sessions`: `close_decided` on every peer in generation order | `shutdown_offers_no_connack_to_a_connect_not_yet_due` |
+| `Writer` | `writer_results`: a store answer into `control_inputs`; the Will barrier answer | `abandon_on_input_end_leaves_the_will_indexes_at_once` |
+| `Auth` | `drain_auth_results` (`check_overdue` before the repair) | `a_connect_deadline_missing_from_the_index_fails_the_turn` |
+| `ReloadAsk` | `reload_if_asked`, `reload_begin` | `a_refusal_queued_by_an_earlier_victims_close_is_flushed` |
+| `DispatchFirst` | the first `dispatch` of the turn | `committed_open_past_deadline_reconciles_persistent_will_without_reentry` |
+| `ReloadProgress` | `reload_progress`: `reload_finish` (`expire_held` before the repair), `reload_read`, `reload_begin` | `chained_reload_keeps_queued_busy_while_output_held`, `abandon_on_input_end_leaves_the_reload_hold_at_once` |
+| `Conns` | `connections_at`: `pump_will_connects`, then the due entries (`peer_deadline_check`) and the listed peers' visits | `abandon_on_input_end_drops_a_due_will_retry`, `a_busy_answer_past_its_budget_is_scheduled_with_no_other_event` |
+| `DrainStep` | `drain_inputs`: the owner's step of an input, `lifecycle_plan`, `classify_other_input`, `dispatch_returning_accepted` until it stops | `capacity_refusal_past_deadline_closes_silently_in_both_orders`, `abandon_on_input_end_leaves_the_lifecycle_queue_at_once` |
+| `DispatchSecond` | the last `dispatch` of the turn | `committed_open_past_deadline_reconciles_persistent_will_without_reentry` |
+| `Settle` | `settle_peer_deadlines`: the listed peers armed | `a_busy_answer_past_its_budget_is_scheduled_with_no_other_event` |
 | `TurnEnded` | the turn's end | none: no state changes |
-| `Pop` | `take_due_connects`: one due entry popped and revalidated | pending |
-| `Restore` | the entries set aside put back | pending |
+| `Pop` | `PeerDeadlines::take_due_connects`: one due entry popped and revalidated | `a_due_connect_behind_an_earlier_entry_of_another_kind_is_expired`, `a_connect_deadline_extended_by_its_takeover_expires_at_its_extension` |
+| `Restore` | the entries set aside put back | `a_due_connect_behind_an_earlier_entry_of_another_kind_is_expired` |
 | `PassEnded` | the pass's end | none: no state changes |
 
 ## Running
