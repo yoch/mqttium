@@ -1555,7 +1555,6 @@ fn a_pubrec_for_a_refused_delivery_releases_nothing_ahead_of_it() {
 /// one frame; the ordinary SUBACK keeps its own place, and both are
 /// served from the places reserved for them.
 #[test]
-#[ignore = "known failure: a split request's units suppress every SUBSCRIBE of its connection"]
 fn an_ordinary_subscribe_keeps_its_place_beside_a_split_one() {
     let gate = Arc::new(TurnGate::default());
     with_runtime_layout(

@@ -2735,10 +2735,15 @@ impl Owner {
     /// The frames the core owes the client of `connection` in answer to
     /// packets it read and has not emitted yet: its session's exchanges
     /// awaiting their PUBACK, PUBREC or PUBCOMP, its deliveries awaiting
-    /// their PUBREL, and, when `with_control`, its SUBSCRIBE or UNSUBSCRIBE
-    /// being applied. Zero for a connection bound to no session. O(1).
+    /// their PUBREL, and its SUBSCRIBE or UNSUBSCRIBE being applied, unless
+    /// it is a unit of the request `split` (whose one answer its caller
+    /// counts). Zero for a connection bound to no session. O(1).
     #[must_use]
-    pub fn owed_answers(&self, connection: ConnectionGeneration, with_control: bool) -> usize {
+    pub fn owed_answers(
+        &self,
+        connection: ConnectionGeneration,
+        split: Option<InboundPacketId>,
+    ) -> usize {
         let Some(index) = self.session_of(connection) else {
             return 0;
         };
@@ -2749,12 +2754,9 @@ impl Owner {
             .deliveries
             .session(session)
             .map_or(0, |sd| sd.owed_pubrels);
-        let control = with_control
-            && self
-                .pubsub
-                .control
-                .as_ref()
-                .is_some_and(|control| control.connection.generation == connection);
+        let control = self.pubsub.control.as_ref().is_some_and(|control| {
+            control.connection.generation == connection && split != Some(control.packet_id)
+        });
         slots as usize + pubrels as usize + usize::from(control)
     }
 

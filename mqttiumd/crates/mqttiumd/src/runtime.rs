@@ -5451,10 +5451,12 @@ impl Runtime<'_> {
         if cold.is_some_and(|cold| cold.closing.is_some()) {
             return 0;
         }
-        let requests = cold.is_some_and(|cold| cold.requests.is_some());
-        self.owner.owed_answers(generation, !requests)
+        let split = cold
+            .and_then(|cold| cold.requests.as_ref())
+            .map(|requests| requests.packet_id);
+        self.owner.owed_answers(generation, split)
             + usize::from(cold.is_some_and(|cold| cold.deferred_publish.is_some()))
-            + usize::from(requests)
+            + usize::from(split.is_some())
     }
 
     /// Adds to each connection of `owed` the answers owed to it that wait
@@ -5464,11 +5466,14 @@ impl Runtime<'_> {
     #[cold]
     #[inline(never)]
     fn count_queued_answers(&self, owed: &mut FlatMap<ConnectionGeneration, usize>) {
-        let requests = |generation: ConnectionGeneration| {
+        // The unit requests of a split request, and their answers, carry
+        // its packet identifier: only they count as its one frame.
+        let split = |generation: ConnectionGeneration| {
             self.peers
                 .get(&generation)
                 .and_then(|peer| peer.cold.as_deref())
-                .is_some_and(|cold| cold.requests.is_some())
+                .and_then(|cold| cold.requests.as_ref())
+                .map(|requests| requests.packet_id)
         };
         let mut input = |input: &Input| {
             let generation = match input {
@@ -5478,8 +5483,9 @@ impl Runtime<'_> {
                     let answered = match packet {
                         InboundPacket::Publish { qos, .. } => *qos != Qos::AtMostOnce,
                         InboundPacket::Pubrel { .. } | InboundPacket::Pingreq => true,
-                        InboundPacket::Subscribe { .. } | InboundPacket::Unsubscribe { .. } => {
-                            !requests(*connection)
+                        InboundPacket::Subscribe { packet_id, .. }
+                        | InboundPacket::Unsubscribe { packet_id, .. } => {
+                            split(*connection) != Some(*packet_id)
                         }
                         InboundPacket::Qos2Ack {
                             kind: mqttiumd_contract::packet::Qos2Ack::Pubrec,
@@ -5515,10 +5521,11 @@ impl Runtime<'_> {
                 answer: true,
                 ..
             } = pending.effect()
-                && !(matches!(
+                && !matches!(
                     frame,
-                    OutboundFrame::Suback { .. } | OutboundFrame::Unsuback { .. }
-                ) && requests(connection.generation))
+                    OutboundFrame::Suback { packet_id, .. } | OutboundFrame::Unsuback { packet_id, .. }
+                        if split(connection.generation) == Some(*packet_id)
+                )
                 && let Some(count) = owed.get_mut(&connection.generation)
             {
                 *count += 1;
