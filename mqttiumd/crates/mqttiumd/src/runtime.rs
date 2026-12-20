@@ -3987,10 +3987,7 @@ impl Runtime<'_> {
         lifecycle_queue::External {
             route_deferred: self.route_admission_deferred(),
             will_waits_empty: will_waits,
-            // The read could start, or runs: the idle lifecycle waits for
-            // it either way (`Owner::will_read_waits_first`).
-            will_read_startable: self.owner.will_discovery_startable()
-                || self.owner.will_read().is_some(),
+            will_read_startable: self.owner.will_discovery_startable(),
             route_retry_ready: self.deferred_retries.min(self.deferred_inputs.len()) > 0,
             persist_room: persist > 0,
             control_receipts: room.control_receipts > 0,
@@ -10834,7 +10831,7 @@ impl Runtime<'_> {
     /// (a CONNECT waits for its Will, or the read is `overdue`), an answer
     /// that empties the lifecycle asks for the read at once, without the
     /// poll's throttle (`discover_work_at`); the owner admits no operation
-    /// to the idle lifecycle until the read is answered
+    /// to the idle lifecycle until the read has started
     /// (`Owner::set_will_read_first`). An overdue read asked restarts the
     /// throttle: one drain per throttle at most.
     #[cold]

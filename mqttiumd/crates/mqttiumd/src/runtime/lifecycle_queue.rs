@@ -122,7 +122,7 @@ pub(super) struct External {
     /// CONNECT waits for its own Will, still stored, or the owed read is
     /// overdue (`Runtime::will_waits_empty`).
     pub(super) will_waits_empty: bool,
-    /// The owed read of the Will inventory could start, or runs.
+    /// The owed read of the Will inventory could start.
     pub(super) will_read_startable: bool,
     /// A deferred route packet can be retried now (read by the corrected
     /// rules only: it goes before a new lifecycle operation).

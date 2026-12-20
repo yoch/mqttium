@@ -359,6 +359,21 @@ impl Owner {
                 retry: None,
             }));
         }
+        // A route change ahead of the publication in the writer and not
+        // yet committed (a close, an expiry, a destructive open, a
+        // subscription change) would move the store's route revision past
+        // the one the publication is planned against, which the store
+        // refuses: the Will is read again on the next idle lifecycle, not
+        // at the retry deadline. A change already committed is in the
+        // routes the page is planned against.
+        if self.lifecycle_mutates_routes() || self.pubsub.control_pending() {
+            return Ok(changed(Change::Page {
+                next: read.after,
+                deferred: None,
+                again: true,
+                retry: None,
+            }));
+        }
         // A deferred Will is read again at the retry deadline; one refused
         // for the run's limits waits for a restart with other limits.
         let mut defer = |reason| -> Result<super::Change, Stop> {

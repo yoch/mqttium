@@ -626,22 +626,23 @@ impl Owner {
     /// lifecycle, before a step (ADR 0069): a CONNECT waits for its own
     /// Will, still stored, or the owed read is overdue. While it does, an
     /// owed read that could start (`will_discovery_startable`) goes first:
-    /// no operation joins the idle lifecycle until the read is answered,
+    /// no operation joins the idle lifecycle until the read has started,
     /// so that the next operation offered cannot take the lifecycle the
-    /// drain emptied before the read is asked for, nor join it while the
-    /// read runs, whose page is planned against the routes of an idle
-    /// lifecycle. Once raised, the wish lasts until that read's page is
-    /// applied, whatever is asked meanwhile; a lowered wish then admits
-    /// operations again, the Will's publication already ahead of them.
+    /// drain emptied before the read is asked for. The read needs nothing
+    /// the lifecycle holds: once it runs, operations join again, and its
+    /// page never waits for the business lane to admit them (a page behind
+    /// an uncommitted route change is read again: `plan_will_page`). Once
+    /// raised, the wish lasts, whatever is asked meanwhile, until that
+    /// read's page is applied.
     pub fn set_will_read_first(&mut self, wanted: bool) {
         self.will_read_first = wanted || self.will_read_waits_first();
     }
     /// Whether no operation joins the idle lifecycle because the read of
     /// the Will inventory goes first (`set_will_read_first`): raised while
-    /// the read could start or runs.
+    /// the read could start, until it starts.
     #[must_use]
     pub fn will_read_waits_first(&self) -> bool {
-        self.will_read_first && (self.will_discovery_startable() || self.will_read().is_some())
+        self.will_read_first && self.will_discovery_startable()
     }
     /// Whether an operation may leave a fenced end: an end, or an open
     /// whose close follow-up joins the live flights without a new
@@ -675,8 +676,8 @@ impl Owner {
     /// (`None` for a transportless expiry, whose placeholder generation is
     /// no connection), may join the live lifecycle flights (ADR 0069): any
     /// operation joins an idle lifecycle, unless the read of the Will
-    /// inventory goes first, while it could start or runs
-    /// (`set_will_read_first`); otherwise neither it nor a live
+    /// inventory goes first, until it starts (`set_will_read_first`);
+    /// otherwise neither it nor a live
     /// flight is exclusive, a place is left, no live flight shares its
     /// client, session or connection, and a fresh open fits the sessions
     /// held plus the fresh opens in flight, an uncommitted expiry or close
