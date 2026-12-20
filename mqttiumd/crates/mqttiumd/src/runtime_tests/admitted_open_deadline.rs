@@ -683,3 +683,66 @@ fn a_takeover_before_a_reload_hold_is_closed_silently_while_held() {
 fn a_takeover_before_a_reload_hold_is_closed_silently_at_its_second_lookup() {
     a_takeover_before_a_reload_hold_is_not_withdrawn(AfterReloadHold::SecondLookup);
 }
+
+/// A CONNECT answered busy while it waited for its Will lookup leaves the
+/// session requests at once, before its refusal's flush ends: a second
+/// CONNECT of the same Client Identifier, waiting behind it with less time
+/// left than the refusal's flush may take (`CLOSE_FLUSH_FALLBACK`), has its
+/// lookup sent by the next pump, before the first connection is visited
+/// again (its refusal's flush held there), and is acknowledged before the
+/// first lookup's late answer.
+#[test]
+fn a_withdrawn_attempt_does_not_hold_back_a_successor_of_its_client_id() {
+    with_runtime(128, |runtime, _| {
+        let label = "successor";
+        let client_id = b"withdrawn-successor";
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (first, first_client) = accepted_peer(runtime);
+        runtime.hold_barrier_of = Some(first);
+        let taken = clock.now();
+        runtime.connect(first, connect_packet(client_id)).unwrap();
+        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        clock.advance(CONNECT_DEADLINE / 2);
+        let (second, mut second_client) = accepted_peer(runtime);
+        runtime.connect(second, connect_packet(client_id)).unwrap();
+        for _ in 0..3 {
+            runtime.turn_at(clock.now()).unwrap();
+        }
+        assert!(
+            runtime.will_connects.contains_key(&second) && !runtime.peers[&second].connected,
+            "{label}: the second CONNECT did not wait behind the first"
+        );
+        assert!(
+            CONNECT_DEADLINE / 2 < CLOSE_FLUSH_FALLBACK,
+            "the second CONNECT's time left at the first's deadline"
+        );
+        clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
+        runtime.connections_at(clock.now()).unwrap();
+        assert!(
+            runtime.peers[&first].closing().is_some(),
+            "{label}: the first was not answered at its deadline"
+        );
+        // The refusal's flush is held: the first's connection is not
+        // visited again. The next pump of the Will lookups sends the
+        // second's.
+        runtime.pump_will_connects().unwrap();
+        assert!(
+            runtime.will_connects[&second].awaiting,
+            "{label}: the second's lookup waits for the first's retirement"
+        );
+        served_until(runtime, &clock, label, |r| {
+            r.peers.get(&second).is_some_and(|peer| peer.connected)
+        });
+        assert!(
+            runtime.held_barrier.is_some(),
+            "{label}: the first's late answer was read"
+        );
+        let (kind, body) = served_frame(runtime, &mut second_client);
+        assert_eq!((kind, body.get(1)), (0x20, Some(&0)), "{label}: CONNACK");
+        runtime.hold_barrier_of = None;
+        if let Some(late) = runtime.held_barrier.take() {
+            runtime.apply_control_response(late).unwrap();
+        }
+        drop(first_client);
+    });
+}
