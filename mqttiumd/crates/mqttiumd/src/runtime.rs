@@ -731,6 +731,11 @@ struct PeerCold {
     /// The connection entered its TLS terminal grace (`connections_at`)
     /// and the grace has not fired yet.
     tls_grace: bool,
+    /// The closure of an incumbent of its Client Identifier began for this
+    /// connection's CONNECT (`Runtime::takeover_begun_for`), whatever held
+    /// the attempt since (a policy reload included): it is no longer one
+    /// the broker can withdraw as if nothing had been done for it.
+    takeover_begun: bool,
     /// The ingress order of the waiting publication whose wire progress
     /// deadline fired.
     wire_fired: Option<u64>,
@@ -778,6 +783,7 @@ impl PeerCold {
             && self.shard_detached.is_none()
             && self.assigned_client_id.is_none()
             && self.connack_values.is_none()
+            && !self.takeover_begun
     }
 
     #[inline]
@@ -1393,10 +1399,6 @@ struct PendingSession {
     connection: ConnectionGeneration,
     operation: Option<OperationId>,
     close_intent: Option<CloseIntent>,
-    /// The closure of an incumbent of its Client Identifier began for this
-    /// CONNECT (`Runtime::takeover_begun_for`): its attempt is no longer
-    /// one the broker can withdraw as if nothing had been done for it.
-    took_over: bool,
 }
 /// A generation between the loss of its transport (its seal, at
 /// `finish_close`) and its logical retirement (its last closing fact
@@ -11499,7 +11501,6 @@ impl Runtime<'_> {
                 connection: generation,
                 operation: None,
                 close_intent: None,
-                took_over: false,
             },
         );
         if let Some(peer) = self.peers.get_mut(&generation) {
@@ -11508,7 +11509,7 @@ impl Runtime<'_> {
             peer.will_managed = connect.will.is_some();
         }
         if let Some(old) = self.live_incumbent(connect.client_id.as_slice(), generation) {
-            self.takeover_begun_for(connect.client_id.as_slice(), generation);
+            self.takeover_begun_for(generation);
             self.ensure_takeover_closing(old)?;
         }
         self.will_connects.insert(
@@ -11523,14 +11524,20 @@ impl Runtime<'_> {
         self.pump_will_connects()?;
         Ok(())
     }
-    /// The closure of an incumbent begins for the CONNECT of `successor`
-    /// of `client_id`: its session request records it.
-    fn takeover_begun_for(&mut self, client_id: &[u8], successor: ConnectionGeneration) {
-        if let Some(sequence) = self.session_requests.sequence_of(client_id, successor)
-            && let Some(request) = self.session_requests.get_mut(sequence)
-        {
-            request.took_over = true;
+    /// The closure of an incumbent begins for the CONNECT of `successor`:
+    /// its connection records it for the whole attempt.
+    fn takeover_begun_for(&mut self, successor: ConnectionGeneration) {
+        if let Some(peer) = self.peers.get_mut(&successor) {
+            peer.cold_mut().takeover_begun = true;
         }
+    }
+
+    /// Whether a takeover began for the CONNECT of `generation`.
+    fn takeover_begun(&self, generation: ConnectionGeneration) -> bool {
+        self.peers
+            .get(&generation)
+            .and_then(|peer| peer.cold.as_deref())
+            .is_some_and(|cold| cold.takeover_begun)
     }
 
     /// At its CONNECT deadline, the attempt of `generation` withdrawn if
@@ -11551,28 +11558,35 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
     ) -> Option<&'static str> {
         let peer = self.peers.get(&generation)?;
-        if peer.connected || !peer.pending || peer.closing().is_some() {
-            return None;
-        }
-        let mut requests = self
-            .session_requests
-            .values()
-            .filter(|request| request.connection == generation);
-        let request = requests.next()?;
-        if request.operation.is_some()
-            || request.took_over
-            || requests.next().is_some()
-            || self.owner.lifecycle_op_for_connection(generation).is_some()
+        if peer.connected
+            || !peer.pending
+            || peer.closing().is_some()
+            || self.takeover_begun(generation)
         {
             return None;
         }
-        if self.will_connects.remove(&generation).is_some() {
-            self.will_pending_connects.remove(&generation);
-            return Some("will_lookup");
+        let unsubmitted = {
+            let mut requests = self
+                .session_requests
+                .values()
+                .filter(|request| request.connection == generation);
+            requests
+                .next()
+                .is_some_and(|request| request.operation.is_none())
+                && requests.next().is_none()
+        };
+        if !unsubmitted || self.owner.lifecycle_op_for_connection(generation).is_some() {
+            return None;
         }
-        self.lifecycle
-            .forget_open_of(generation)
-            .then_some("open_queued")
+        let stage = if self.will_connects.remove(&generation).is_some() {
+            self.will_pending_connects.remove(&generation);
+            "will_lookup"
+        } else if self.lifecycle.forget_open_of(generation) {
+            "open_queued"
+        } else {
+            return None;
+        };
+        Some(stage)
     }
 
     /// Idempotent takeover close: if `old` is already flushing a terminal
@@ -11834,7 +11848,7 @@ impl Runtime<'_> {
             return self.refuse_foreign_takeover(connection);
         }
         if let Some(old) = self.live_incumbent(connect.client_id.as_slice(), connection) {
-            self.takeover_begun_for(connect.client_id.as_slice(), connection);
+            self.takeover_begun_for(connection);
             self.ensure_takeover_closing(old)?;
         }
         self.will_connects.insert(
@@ -11898,7 +11912,7 @@ impl Runtime<'_> {
             if self.foreign_session(*connection, client) {
                 foreign.push(*connection);
             } else if let Some(old) = self.live_incumbent(client, *connection) {
-                ready.push((*connection, Some((old, pending.connect.client_id.clone()))));
+                ready.push((*connection, Some(old)));
             } else if barriers < LIFECYCLE_IN_FLIGHT
                 && self.takeover_blocked_by(client, *connection).is_none()
             {
@@ -11920,8 +11934,8 @@ impl Runtime<'_> {
         }
         let result = 'pump: {
             for (connection, incumbent) in ready {
-                if let Some((old, client)) = incumbent {
-                    self.takeover_begun_for(client.as_slice(), connection);
+                if let Some(old) = incumbent {
+                    self.takeover_begun_for(connection);
                     if let Err(failure) = self.ensure_takeover_closing(old) {
                         break 'pump Err(failure);
                     }
@@ -13775,9 +13789,13 @@ impl Runtime<'_> {
             wait_bound::deferred(wait_bound::Deferral::Peer(generation, kind, now));
         }
         // A CONNECT held for a policy reload is answered busy at its
-        // deadline, not closed silently.
-        if expired == Some("connect_deadline") && self.reload_holds(generation) {
-            return self.reload_busy(generation);
+        // deadline, unless a takeover began for it before the hold: then it
+        // leaves the hold and is closed silently, as below.
+        if expired == Some("connect_deadline")
+            && let Some(connect) = self.reload_release(generation)
+            && !self.takeover_begun(generation)
+        {
+            return self.reload_busy(generation, &connect);
         }
         // So is a CONNECT whose password check did not answer within the
         // budget: the check is cancelled and its source's slot released.
