@@ -423,6 +423,9 @@ pub(crate) struct StartupSeam {
     pub(crate) hold_second: Option<mpsc::Receiver<()>>,
     /// Receives the pool's registration deadline once it is set.
     pub(crate) deadline_to: Option<mpsc::Sender<Instant>>,
+    /// Told once the coordinator decided its wait for the readiness of
+    /// every shard, served or refused.
+    pub(crate) decided_to: Option<mpsc::Sender<()>>,
 }
 
 #[cfg(test)]
@@ -1098,6 +1101,10 @@ impl ShardPool {
             }
             Ok(())
         };
+        #[cfg(test)]
+        if let Some(to) = seam.as_mut().and_then(|seam| seam.decided_to.take()) {
+            let _ = to.send(());
+        }
 
         let pool = Self {
             shards,

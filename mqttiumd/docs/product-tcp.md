@@ -153,9 +153,16 @@ start and its own refusal (`recovery_deadline`, `queued_counts_deadline`,
 `shard_receipt_registration_deadline`).
 `mqttiumd_startup_timeout` sets the bound (10 s by default, settable from 10
 to 600 s).
-Every refusal, at start-up or while serving, is journalled as
-`startup_or_runtime_refused` with its code, and the first refusal's code
-is the one the run returns and the process prints (`mqttiumd refused: ...`) before it exits with status 2.
+With an available journal, every refusal, at start-up or while serving,
+is journalled as `startup_or_runtime_refused` with its code; a failure
+before the journal is open (an unreadable configuration, a journal file
+that cannot be opened) cannot be journalled and is printed only. The
+run's own result survives the writer's shutdown: the first refusal's code
+is the one the run returns and the process prints (`mqttiumd refused: ...`)
+before it exits with status 2. One exception: a delivery shard left
+running at the stop (`shard_shutdown_deadline`, journalled as
+`shutdown_incomplete`) is the run's result, and an earlier failure is
+journalled before it as a refusal.
 The writer is then given `mqttiumd_stop_timeout` to stop (5 s by default,
 settable from 5 to 600 s). A writer that has not ended by
 then is journalled after the refusal as `shutdown_incomplete`
@@ -945,7 +952,10 @@ and a line that finds the queue full or fails to be written is dropped and
 counted; while the run serves, the count is announced (`events_dropped`)
 on a best-effort basis once the destination accepts lines again, at most
 once a second, and the announcement can itself be dropped; at the stop,
-every drop not yet announced is announced before `stopped`. A gap in `seq` alone does not show that a destination lost a
+before `stopped`, the broker attempts once the announcement of each
+destination's outstanding count. Drops after that count was taken (the
+announcement itself, on a full destination, or a write that fails later)
+are counted and not necessarily announced. A gap in `seq` alone does not show that a destination lost a
 record: a change of segment that fails consumes the marker's number and
 offers neither the marker nor the record, and a record refused for its
 size without a journal file keeps its number. With a journal file, each
