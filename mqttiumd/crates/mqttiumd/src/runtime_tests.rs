@@ -5409,24 +5409,32 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
     // An empty store's message-expiry sweep is skipped, as in the product.
     let skipped = SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.replace(true));
     with_runtime(128, |runtime, directory| {
-        // The start-up's scans (the Will discovery) are answered first.
-        let settled = Instant::now() + PATIENCE;
+        // The start-up's scans (the Will discovery) are answered first, and
+        // the first message-expiry sweep, owed 100 ms after the start, is
+        // decided. A count the start-up made owes its summary: the passes
+        // go on, on the real clock, until that summary is written at its
+        // instant and the runtime is idle, owing nothing.
+        let settled = Instant::now() + Duration::from_secs(30);
         loop {
             runtime.turn_at(Instant::now()).unwrap();
-            // The first message-expiry sweep, owed 100 ms after the start,
-            // is decided too.
+            let mut owed = None;
             if runtime.tick_obligation().is_none() && runtime.message_expiry_observation.is_some() {
-                break;
+                let _ = runtime.wake.take();
+                owed = super::start::owner_wait(runtime, false, false);
+                if owed.is_none() {
+                    break;
+                }
             }
-            assert!(Instant::now() < settled, "{:?}", runtime.tick_obligation());
+            assert!(
+                Instant::now() < settled,
+                "the start-up did not settle in 30 s: tick {:?}, wait {owed:?}",
+                runtime.tick_obligation()
+            );
             thread::sleep(Duration::from_millis(5));
         }
-        let _ = runtime.wake.take();
-        assert_eq!(
-            super::start::owner_wait(runtime, false, false),
-            None,
-            "an idle runtime owes a summary"
-        );
+        // What the start-up wrote; only what follows is this test's.
+        let start = counters_records(directory).len();
+        let counters = || counters_records(directory)[start..].to_vec();
         let producer = runtime.events.at_level_for_test(crate::events::Level::Ops);
         thread::spawn(move || {
             for _ in 0..3 {
@@ -5447,10 +5455,10 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
             Some(counted + COUNTERS_INTERVAL),
             "the summary is owed one interval after the count"
         );
-        assert!(counters_records(directory).is_empty(), "written early");
+        assert!(counters().is_empty(), "written early");
         runtime.turn_at(counted + COUNTERS_INTERVAL).unwrap();
         assert_eq!(
-            counters_records(directory),
+            counters(),
             [serde_json::json!({"frame_written": "3"})],
             "the summary at its instant"
         );
@@ -5460,7 +5468,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
             "a written summary is still owed"
         );
         runtime.turn_at(counted + 2 * COUNTERS_INTERVAL).unwrap();
-        assert_eq!(counters_records(directory).len(), 1, "written twice");
+        assert_eq!(counters().len(), 1, "written twice");
         assert_eq!(
             super::start::owner_wait(runtime, false, false),
             None,
@@ -5491,7 +5499,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
         );
         runtime.turn_at(local + COUNTERS_INTERVAL).unwrap();
         assert_eq!(
-            counters_records(directory).last(),
+            counters().last(),
             Some(&serde_json::json!({"frame_written": "2"})),
             "the owner's local count at the summary's instant"
         );
@@ -5505,7 +5513,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
             None,
             "nothing is owed once the owner's count is written"
         );
-        assert_eq!(counters_records(directory).len(), 2, "written twice");
+        assert_eq!(counters().len(), 2, "written twice");
     });
     UNCAPPED_IDLE.with(|uncapped| uncapped.set(previous));
     SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.set(skipped));
