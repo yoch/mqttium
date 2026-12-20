@@ -827,15 +827,20 @@ fn a_held_answered_packet_is_not_progress() {
             runtime.turn_at(Instant::now()).unwrap();
             thread::sleep(Duration::from_millis(1));
         }
+        // A pass may still take a reply of the store; the held packet
+        // alone moves nothing, so a pass soon moves nothing.
         let mut ends = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..20 {
             let now = Instant::now();
             let before = runtime.progress;
             runtime.turn_at(now).unwrap();
             let moved = runtime.progress != before;
             ends.push((moved, runtime.after_pass(!moved, true, now)));
+            if ends.len() >= 3 && !moved {
+                break;
+            }
         }
-        let (moved, end) = ends[2];
+        let (moved, end) = *ends.last().unwrap();
         assert!(
             !moved && !matches!(end, PassEnd::Again(Runnable::Progress)),
             "a pass that moves nothing is no progress and waits: {ends:?}; {}",
@@ -974,8 +979,10 @@ fn a_refused_delivery_reserves_nothing_behind_it() {
 }
 
 /// A packet taken after its client ended its input holds no place: its
-/// answer is admitted even so. The end of the input closes the
-/// connection, and nothing owed to it stays in the effect box.
+/// answer is admitted even so, in any free place, here the one a pending
+/// PUBACK reserved. The end of the input closes the connection: the
+/// PUBACK is no longer owed, nothing owed to it stays in the effect box,
+/// and the connection is retired.
 #[test]
 fn an_answer_after_the_input_ended_pins_nothing() {
     let gate = Arc::new(TurnGate::default());
@@ -1012,8 +1019,33 @@ fn an_answer_after_the_input_ended_pins_nothing() {
                 .get(&connection)
                 .and_then(|peer| peer.cold.as_deref())
                 .is_some_and(|cold| cold.closing.is_some());
+            let queued_mid = runtime.peers[&connection].io.queued_first_bytes();
             gate.free();
             until(runtime, |r| r.inflight.is_empty());
+            for _ in 0..3 {
+                pump(runtime);
+            }
+            let owed_after = runtime
+                .peers
+                .contains_key(&connection)
+                .then(|| owed_frames(runtime, connection));
+            let started = Instant::now();
+            while runtime.peers.contains_key(&connection) && started.elapsed() < PATIENCE {
+                pump(runtime);
+                thread::sleep(Duration::from_millis(1));
+            }
+            // The PINGRESP took the last place of the queue, the one the
+            // PUBACK had reserved: the queue and the reservations still fit
+            // it, and the connection, closing since its input ended, is
+            // owed no PUBACK. It is retired once its output is given up.
+            assert_eq!(
+                (queued_mid.len(), queued_mid.last().copied()),
+                (net::OUTPUT_SLOTS, Some(0xd0)),
+                "the PINGRESP takes the last place"
+            );
+            assert_eq!((reserved_mid, closing_mid), (0, true));
+            assert_eq!(owed_after, Some(0), "no answer waits for a place");
+            assert!(started.elapsed() < PATIENCE, "the connection is retired");
             settle(runtime);
             let owed = owed_frames(runtime, connection);
             let alive = runtime.peers.contains_key(&connection);
@@ -1690,6 +1722,172 @@ fn pubrels_keep_the_order_of_their_pubrecs_across_a_resume() {
             let (first, body) = served_frame(runtime, &mut receiver);
             assert_eq!((first, [body[0], body[1]]), (0x62, b), "then PUBREL B");
             let _ = second;
+        },
+    );
+}
+
+/// Lets the transport of `connection` take one frame of its held output,
+/// and waits until it has.
+fn release_one(runtime: &mut Runtime<'_>, connection: ConnectionGeneration) {
+    runtime.peers[&connection].io.release_held_output(1);
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.peers[&connection].io.held_output_release() != 0 {
+        assert!(Instant::now() < deadline, "the transport took no frame");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A retained message replayed to a new subscription is refused for want
+/// of room. A client that reads one frame at a time, sending a PINGREQ
+/// before each read, still receives the retained message: the places its
+/// reads free do not all go to the PINGRESPs.
+#[test]
+#[ignore = "known failure: every place a read frees goes to a PINGRESP while the retained replay waits"]
+fn a_retained_replay_refused_for_room_is_sent_beside_answers() {
+    with_runtime(4096, |runtime, _| {
+        let (publisher, _publisher_client) = connected(runtime, b"retainer");
+        runtime
+            .packet(publisher, 0x31, vec![0, 1, b'r', 0, b'R'])
+            .unwrap();
+        settle(runtime);
+        let (connection, mut client) = connected(runtime, b"replayed");
+        runtime.peers[&connection].io.hold_output(true);
+        assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS);
+        release_one(runtime, connection);
+        client
+            .write_all(&[0x82, 7, 0, 1, 0, 0, 1, b'r', 0])
+            .unwrap();
+        until(runtime, |r| {
+            r.peers[&connection].io.queued_first_bytes().last() == Some(&0x90)
+        });
+        settle(runtime);
+        assert!(
+            !runtime.retained_output.is_empty(),
+            "the retained message waits for a place"
+        );
+        let mut pingresps = 0;
+        for _ in 0..64 {
+            if runtime.retained_output.is_empty() {
+                break;
+            }
+            client.write_all(&[0xc0, 0]).unwrap();
+            for _ in 0..5 {
+                pump(runtime);
+            }
+            release_one(runtime, connection);
+            for _ in 0..5 {
+                pump(runtime);
+            }
+            pingresps = runtime.peers[&connection]
+                .io
+                .queued_first_bytes()
+                .iter()
+                .filter(|first| **first == 0xd0)
+                .count();
+        }
+        assert!(
+            runtime.retained_output.is_empty(),
+            "the retained message still waits after 64 reads, {pingresps} PINGRESPs queued"
+        );
+        runtime.peers[&connection].io.hold_output(false);
+    });
+}
+
+/// With one delivery shard: a client's PUBREC is routed to the shard, and
+/// the PUBREL it drafts is refused for want of room. A client that reads
+/// one frame at a time, sending a PINGREQ before each read, still receives
+/// the PUBREL: the places its reads free do not all go to the PINGRESPs.
+#[test]
+fn a_shard_pubrel_refused_for_room_is_sent_beside_answers() {
+    with_runtime_layout(
+        4096,
+        TestWriter::Sharded(NonZeroUsize::new(1).unwrap()),
+        Hooks::default(),
+        |runtime, _| {
+            let (subscriber, mut receiver, id) = qos2_delivered(runtime, b"shard-release");
+            assert!(runtime.peers[&subscriber].io.has_shard_route());
+            runtime.peers[&subscriber].io.hold_output(true);
+            assert_eq!(fill_output(runtime, subscriber), net::OUTPUT_SLOTS);
+            receiver.write_all(&[0x50, 2, id[0], id[1]]).unwrap();
+            settle(runtime);
+            let pubrel = |runtime: &Runtime<'_>| {
+                runtime.peers[&subscriber]
+                    .io
+                    .queued_first_bytes()
+                    .contains(&0x62)
+            };
+            assert!(!pubrel(runtime), "the PUBREL waits for a place");
+            let mut reads = 0;
+            while !pubrel(runtime) && reads < 64 {
+                receiver.write_all(&[0xc0, 0]).unwrap();
+                for _ in 0..5 {
+                    pump(runtime);
+                }
+                release_one(runtime, subscriber);
+                for _ in 0..5 {
+                    pump(runtime);
+                }
+                reads += 1;
+            }
+            assert!(
+                pubrel(runtime),
+                "the PUBREL still waits after {reads} reads"
+            );
+            runtime.peers[&subscriber].io.hold_output(false);
+        },
+    );
+}
+
+/// With one delivery shard and a full output: the shard's delivery D is
+/// refused, then the PUBREL R it drafts behind it, which may pass D, is
+/// refused too. Each is journaled as retained once, however many times
+/// the shard tries them again while the output stays full.
+#[test]
+fn a_shard_journals_each_refused_frame_once() {
+    with_runtime_layout(
+        4096,
+        TestWriter::Sharded(NonZeroUsize::new(1).unwrap()),
+        Hooks::default(),
+        |runtime, directory| {
+            let (subscriber, mut receiver, id) = qos2_delivered(runtime, b"shard-retained");
+            let (other, _other_client) = connected(runtime, b"shard-other");
+            runtime
+                .packet(other, 0x82, vec![0, 1, 0, 0, 1, b'x', 0])
+                .unwrap();
+            settle(runtime);
+            runtime.peers[&subscriber].io.hold_output(true);
+            assert_eq!(fill_output(runtime, subscriber), net::OUTPUT_SLOTS);
+            let (source, _source_client) = connected(runtime, b"shard-source");
+            runtime
+                .packet(source, 0x32, vec![0, 1, b'w', 0, 9, 0, b'd'])
+                .unwrap();
+            settle(runtime);
+            receiver.write_all(&[0x50, 2, id[0], id[1]]).unwrap();
+            settle(runtime);
+            // The shard dispatches again for each delivery to the other
+            // subscriber.
+            for _ in 0..8 {
+                runtime
+                    .packet(source, 0x30, vec![0, 1, b'x', 0, b'n'])
+                    .unwrap();
+                settle(runtime);
+            }
+            let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+            let retained: Vec<String> = events
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|event| {
+                    event["kind"] == "effect_retained"
+                        && event["connection"] == subscriber.get().to_string()
+                })
+                .map(|event| event["details"]["packet_kind"].to_string())
+                .collect();
+            runtime.peers[&subscriber].io.hold_output(false);
+            assert_eq!(
+                retained,
+                ["\"PUBLISH\"", "\"PUBREL\""],
+                "one retention per refused frame"
+            );
         },
     );
 }

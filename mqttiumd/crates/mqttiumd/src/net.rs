@@ -541,6 +541,8 @@ impl ToCoreState {
 #[derive(Default)]
 struct HeldOutput {
     refused: Option<(u8, LogicalOwnerId)>,
+    /// Frames the transport may still take, one at a time, while held.
+    release: usize,
 }
 
 struct OutgoingState {
@@ -2270,9 +2272,14 @@ impl ConnCore {
             Err(_) => return Err(()),
         };
         #[cfg(test)]
-        if state.held.is_some() {
-            return Ok(());
-        }
+        let (allow_coalesce, max_frames) = match state.held.as_mut() {
+            Some(held) if held.release == 0 => return Ok(()),
+            Some(held) => {
+                held.release -= 1;
+                (false, 1)
+            }
+            None => (allow_coalesce, max_frames),
+        };
         let Some(first) = state.queue.pop_front() else {
             if !state.tx_alive {
                 return Err(());
@@ -4770,6 +4777,29 @@ impl Connection {
             self.core.outgoing_pending.store(true, Ordering::Release);
         }
         self.core.link.notify();
+    }
+
+    /// Lets the transport take `frames` more frames of a held output, one
+    /// at a time, as a client that reads slowly would.
+    #[cfg(test)]
+    pub fn release_held_output(&self, frames: usize) {
+        if let Some(held) = self.core.outgoing.lock().unwrap().held.as_mut() {
+            held.release += frames;
+        }
+        self.core.outgoing_pending.store(true, Ordering::Release);
+        self.core.link.notify();
+    }
+
+    /// The frames a held output still lets the transport take.
+    #[cfg(test)]
+    pub fn held_output_release(&self) -> usize {
+        self.core
+            .outgoing
+            .lock()
+            .unwrap()
+            .held
+            .as_ref()
+            .map_or(0, |held| held.release)
     }
 
     #[cfg(test)]
