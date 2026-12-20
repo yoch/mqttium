@@ -725,7 +725,7 @@ struct PeerCold {
     /// was weighed against the receive window (`Runtime::packet_at`): the
     /// visit closes on it once the packets read with it are applied.
     write_failure: Option<&'static str>,
-    blocked_output: Option<EffectId>,
+    blocked_output: BlockedOutput,
     retire_code: Option<&'static str>,
     shard_detached: Option<Arc<AtomicBool>>,
     /// The ClientID assigned to an MQTT 5 CONNECT that sent none, until
@@ -1249,8 +1249,10 @@ impl Peer {
     }
 
     #[inline]
-    fn blocked_output(&self) -> Option<EffectId> {
-        self.cold.as_ref().and_then(|c| c.blocked_output)
+    fn blocked_output(&self) -> BlockedOutput {
+        self.cold
+            .as_ref()
+            .map_or_else(BlockedOutput::default, |c| c.blocked_output)
     }
 
     #[inline]
@@ -1354,9 +1356,8 @@ impl Peer {
     #[inline]
     fn submitted_output(&mut self, effect: EffectId) -> bool {
         if let Some(cold) = self.cold.as_mut()
-            && cold.blocked_output == Some(effect)
+            && cold.blocked_output.unblock(effect)
         {
-            cold.blocked_output = None;
             self.gc_cold();
             return true;
         }
@@ -1385,6 +1386,60 @@ struct Requests {
     /// A unit request is with the core and its answer has not come back.
     awaiting: bool,
 }
+/// The effects of one connection its output refused for want of room, one
+/// per wire class (`Effect::wire_class`): a refused delivery holds the
+/// later deliveries and an answer may pass it, so at most one of each
+/// class reaches the sink while the output stays full. Each is journaled
+/// as retained once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlockedOutput([Option<EffectId>; 2]);
+
+impl BlockedOutput {
+    #[inline]
+    pub(crate) fn is_some(&self) -> bool {
+        self.0.iter().any(Option::is_some)
+    }
+
+    #[inline]
+    pub(crate) fn is_none(&self) -> bool {
+        !self.is_some()
+    }
+
+    /// Whether `effect` is recorded as refused.
+    #[inline]
+    pub(crate) fn holds(&self, effect: EffectId) -> bool {
+        self.0.contains(&Some(effect))
+    }
+
+    /// Records `effect`, of the answer class or not, as refused: true when
+    /// it was not recorded yet.
+    #[inline]
+    pub(crate) fn block(&mut self, answer: bool, effect: EffectId) -> bool {
+        self.0[usize::from(answer)].replace(effect) != Some(effect)
+    }
+
+    /// Forgets `effect`, queued at last: true when it was recorded.
+    #[inline]
+    pub(crate) fn unblock(&mut self, effect: EffectId) -> bool {
+        match self.0.iter_mut().find(|slot| **slot == Some(effect)) {
+            Some(slot) => {
+                *slot = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Keeps the recorded effects for which `waits` holds.
+    pub(crate) fn retain(&mut self, mut waits: impl FnMut(EffectId) -> bool) {
+        for slot in &mut self.0 {
+            if slot.is_some_and(|effect| !waits(effect)) {
+                *slot = None;
+            }
+        }
+    }
+}
+
 struct DeferredPublish {
     packet: InboundPacket,
     ingress_order: u64,
@@ -13805,21 +13860,17 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
     ) -> Result<Option<bool>, Failure> {
         let backpressured = {
+            let outbox = self.owner.outbox();
             self.peers.get_mut(&generation).is_some_and(|peer| {
-                if let Some(effect) = peer.blocked_output()
-                    && self
-                        .owner
-                        .outbox()
-                        .pending()
-                        .any(|pending| pending.id() == effect)
-                {
+                if let Some(c) = peer.cold.as_mut() {
+                    c.blocked_output
+                        .retain(|effect| outbox.pending().any(|pending| pending.id() == effect));
+                }
+                if peer.blocked_output().is_some() {
                     // The transport whose peer ended its input still writes,
                     // but what it read is to be taken: its end among it.
                     peer.io.terminal_reason().is_none() && !peer.io.input_ended()
                 } else {
-                    if let Some(c) = peer.cold.as_mut() {
-                        c.blocked_output = None;
-                    }
                     peer.gc_cold();
                     false
                 }

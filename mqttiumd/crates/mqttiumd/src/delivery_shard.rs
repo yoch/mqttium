@@ -1884,7 +1884,7 @@ struct ShardSession {
     published_dirty_seq: u64,
     lease_published: bool,
     in_flight_load: Option<(EffectId, u64)>,
-    blocked_output: Option<EffectId>,
+    blocked_output: crate::runtime::BlockedOutput,
 }
 
 struct ShardPendingFrame {
@@ -3048,7 +3048,7 @@ impl DeliveryShardWorker {
                         published_dirty_seq: 0,
                         lease_published: false,
                         in_flight_load: None,
-                        blocked_output: None,
+                        blocked_output: crate::runtime::BlockedOutput::default(),
                     },
                 );
                 self.fence_after_message(session, dirty_seq);
@@ -4361,7 +4361,7 @@ impl EffectSink for ShardSink<'_> {
                 }
                 self.outgoing_bindings.insert(binding_key, binding);
                 let track_written = write_expiry.is_some()
-                    || sess.blocked_output == Some(id)
+                    || sess.blocked_output.holds(id)
                     || self.events.records("frame_written");
                 let (lent, payload) = match Lent::take(effect) {
                     Ok(taken) => taken,
@@ -4386,10 +4386,7 @@ impl EffectSink for ShardSink<'_> {
                                 lease_trace::shard("Emit", json!({ "pid": packet_id.get() }))
                             });
                         }
-                        let was_retained = sess.blocked_output == Some(id);
-                        if was_retained {
-                            sess.blocked_output = None;
-                        }
+                        let was_retained = sess.blocked_output.unblock(id);
                         if track_written {
                             self.frames.insert(
                                 id,
@@ -4434,7 +4431,7 @@ impl EffectSink for ShardSink<'_> {
                     }
                     Err(TrySendError::Full(frame)) => {
                         self.outgoing_bindings.remove(&binding_key);
-                        if sess.blocked_output.replace(id) != Some(id) {
+                        if sess.blocked_output.block(false, id) {
                             self.emit_effect_retained(connection.generation, id, "PUBLISH");
                         }
                         refused(lent.restore(frame.payload), SubmitBlock::TransportBackpressure)
@@ -4456,9 +4453,10 @@ impl EffectSink for ShardSink<'_> {
                 connection,
                 frame,
                 pubrel,
+                answer,
                 ..
             } => {
-                let (connection, frame) = (*connection, *frame);
+                let (connection, frame, answer) = (*connection, *frame, *answer);
                 let (packet_kind, packet_id_val) = shard_frame_info(frame);
                 let binding = match (*pubrel, frame) {
                     (Some((delivery, claim)), OutboundFrame::Pubrel { packet_id }) => Some((
@@ -4538,10 +4536,7 @@ impl EffectSink for ShardSink<'_> {
                     report: WriteReport::Complete,
                 }) {
                     Ok(()) => {
-                        let was_retained = sess.blocked_output == Some(id);
-                        if was_retained {
-                            sess.blocked_output = None;
-                        }
+                        let was_retained = sess.blocked_output.unblock(id);
                         self.frames.insert(
                             id,
                             ShardPendingFrame {
@@ -4580,7 +4575,7 @@ impl EffectSink for ShardSink<'_> {
                         if let Some((key, _)) = binding {
                             self.outgoing_bindings.remove(&key);
                         }
-                        if sess.blocked_output.replace(id) != Some(id) {
+                        if sess.blocked_output.block(answer, id) {
                             self.emit_effect_retained(connection.generation, id, packet_kind);
                         }
                         refused(effect, SubmitBlock::TransportBackpressure)

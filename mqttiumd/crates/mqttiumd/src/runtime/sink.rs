@@ -966,7 +966,10 @@ impl EffectSink for Sink<'_, '_> {
                     }
                     Err(TrySendError::Full(_)) => {
                         self.mark_pending_peers.push(generation);
-                        if peer.cold_mut().blocked_output.replace(id) != Some(id)
+                        if peer
+                            .cold_mut()
+                            .blocked_output
+                            .block(answer || kind == FrameKind::Connack, id)
                             && self
                                 .events
                                 .emit_with("effect_retained", || {
@@ -1138,7 +1141,7 @@ impl EffectSink for Sink<'_, '_> {
                 // A rejected queue submission rolls this precise entry back.
                 self.outgoing_bindings.insert(binding_key, binding);
                 let track_written = write_expiry.is_some()
-                    || peer.blocked_output() == Some(id)
+                    || peer.blocked_output().holds(id)
                     || self.events.records("frame_written");
                 let mut sent = Ok(());
                 // The payload moves from the emission into its frame; a
@@ -1213,7 +1216,7 @@ impl EffectSink for Sink<'_, '_> {
                     Err(SubmitBlock::TransportBackpressure) => {
                         self.outgoing_bindings.remove(&binding_key);
                         self.mark_pending_peers.push(generation);
-                        if peer.cold_mut().blocked_output.replace(id) != Some(id)
+                        if peer.cold_mut().blocked_output.block(false, id)
                             && self
                                 .events
                                 .emit_with("effect_retained", || {
