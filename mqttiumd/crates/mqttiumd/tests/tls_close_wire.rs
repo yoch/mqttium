@@ -7,6 +7,8 @@
 //! repository's demonstration PKI (`preview/demo-pki.py`, which runs
 //! `openssl`).
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -91,8 +93,7 @@ impl Broker {
 
     /// The close codes recorded so far, in order.
     fn closed(&self) -> Vec<String> {
-        std::fs::read_to_string(self.dir.join("events.jsonl"))
-            .unwrap_or_default()
+        journal::journal_file_text(self.dir.join("events.jsonl"))
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| event["kind"] == "connection_closed")
@@ -130,8 +131,7 @@ impl Broker {
 
     /// The events of kind `kind` recorded so far, in order.
     fn events(&self, kind: &str) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(self.dir.join("events.jsonl"))
-            .unwrap_or_default()
+        journal::journal_file_text(self.dir.join("events.jsonl"))
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| event["kind"] == kind)

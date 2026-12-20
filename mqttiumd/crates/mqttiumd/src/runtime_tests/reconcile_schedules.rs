@@ -93,7 +93,7 @@ fn reconcile_selection_before_swap_commits_before_purge() {
             0,
             "a new publication selected a narrowed reader"
         );
-        let journal = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let journal = super::journal_file_text(directory.join("events.jsonl"));
         assert!(
             journal
                 .lines()

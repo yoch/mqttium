@@ -110,7 +110,7 @@ impl Tally {
 fn ready_address(events: &Path) -> std::net::SocketAddr {
     let deadline = Instant::now() + PATIENCE;
     loop {
-        let text = std::fs::read_to_string(events).unwrap_or_default();
+        let text = super::journal_file_text(events);
         if let Some(address) = text
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

@@ -3,6 +3,9 @@
 //! message carrying a Message Expiry Interval followed by a second QoS 2
 //! message without expiry to an MQTT 3.1.1 subscriber, verifying PUBREL order
 //! matches PUBREC order through full PUBCOMP resolution of both exchanges.
+#[cfg(feature = "test-hooks")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -251,7 +254,7 @@ fn mqtt5_publisher_with_expiry_to_mqtt311_subscriber_preserves_qos2_pubrel_order
     {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let text = std::fs::read_to_string(&events).unwrap_or_default();
+            let text = journal::journal_file_text(&events);
             if text.contains("\"point\":\"delivery.started.prepared\"") {
                 break;
             }

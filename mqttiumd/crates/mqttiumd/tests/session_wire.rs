@@ -6,6 +6,8 @@
 //! A real executable over loopback TCP, with a minimal MQTT 5 client
 //! written here.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -58,8 +60,7 @@ impl Broker {
     }
 
     fn closes(&self) -> String {
-        std::fs::read_to_string(self.directory.join("events.jsonl"))
-            .unwrap_or_default()
+        journal::journal_file_text(self.directory.join("events.jsonl"))
             .lines()
             .filter(|line| line.contains("refused") || line.contains("\"connection_closed\""))
             .take(12)

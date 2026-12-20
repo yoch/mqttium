@@ -2,6 +2,8 @@
 //! multi-core resident `DeliveryShard` workers (`--delivery-shards K`,
 //! record 0066).
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -182,7 +184,7 @@ impl Drop for Broker {
 #[test]
 fn startup_reports_the_effective_collection_identifier_and_expiry_bounds() {
     let broker = Broker::start("limits", "volatile", 2);
-    let text = std::fs::read_to_string(broker.directory.join("events-0.jsonl")).unwrap();
+    let text = journal::journal_file_text(broker.directory.join("events-0.jsonl"));
     let events: Vec<serde_json::Value> = text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -1406,7 +1408,7 @@ fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
         let mut publish_queued = Vec::new();
         let mut publish_written = Vec::new();
         while Instant::now() < deadline {
-            let text = std::fs::read_to_string(&events_path).unwrap_or_default();
+            let text = journal::journal_file_text(&events_path);
             let events: Vec<serde_json::Value> = text
                 .lines()
                 .filter_map(|line| serde_json::from_str(line).ok())

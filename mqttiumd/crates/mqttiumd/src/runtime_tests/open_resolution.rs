@@ -2111,12 +2111,11 @@ fn a_resolution_answered_across_shutdown_reaches_the_owner() {
                 let hold_file = hold_file.clone();
                 thread::spawn(move || {
                     while !stop.load(Ordering::Acquire) {
-                        if hold_file.exists()
-                            && std::fs::read_to_string(&events).is_ok_and(|text| {
-                                text.contains("\"shutdown_control_barrier\"")
-                                    || text.contains("\"session_shutdown_completed\"")
-                            })
-                        {
+                        if hold_file.exists() && {
+                            let text = super::journal_file_text(&events);
+                            text.contains("\"shutdown_control_barrier\"")
+                                || text.contains("\"session_shutdown_completed\"")
+                        } {
                             let _ = std::fs::remove_file(&hold_file);
                         }
                         while let Ok(response) = original.try_recv() {

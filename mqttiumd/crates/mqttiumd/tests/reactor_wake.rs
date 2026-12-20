@@ -6,6 +6,8 @@
 //! they replace needed several one-millisecond sleeps per round trip and
 //! woke two threads a thousand times a second while idle.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -66,8 +68,7 @@ impl Broker {
 
     /// The refusals and closures the broker recorded, for a failure message.
     fn refusals(&self) -> String {
-        std::fs::read_to_string(self.directory.join("events.jsonl"))
-            .unwrap_or_default()
+        journal::journal_file_text(self.directory.join("events.jsonl"))
             .lines()
             .filter(|line| {
                 line.contains("refused")
@@ -296,7 +297,7 @@ fn suppressed_observations_are_summarised_on_an_interval() {
     }
     std::thread::sleep(Duration::from_millis(1200));
     let seconds = started.elapsed().as_secs();
-    let log = std::fs::read_to_string(broker.directory.join("events.jsonl")).unwrap();
+    let log = journal::journal_file_text(broker.directory.join("events.jsonl"));
     let summaries = log
         .lines()
         .filter(|line| line.contains("\"kind\":\"counters\""))
@@ -1212,8 +1213,7 @@ fn stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication()
     );
     // The event is written by the broker after the stream ended.
     let recorded = || {
-        std::fs::read_to_string(broker.directory.join("events.jsonl"))
-            .unwrap_or_default()
+        journal::journal_file_text(broker.directory.join("events.jsonl"))
             .lines()
             .any(|line| {
                 line.contains("\"connection_closed\"") && line.contains("capacity_exceeded")

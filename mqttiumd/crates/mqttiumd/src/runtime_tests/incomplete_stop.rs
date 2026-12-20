@@ -157,8 +157,7 @@ fn an_incomplete_clean_stop_leaves_the_ends_it_did_not_submit_to_the_next_start(
                 "{stopped:?}"
             );
             let journal: Vec<serde_json::Value> =
-                std::fs::read_to_string(directory.join("events.jsonl"))
-                    .unwrap()
+                super::journal_file_text(directory.join("events.jsonl"))
                     .lines()
                     .filter_map(|line| serde_json::from_str(line).ok())
                     .collect();

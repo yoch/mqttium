@@ -5,6 +5,8 @@
 //! same configurations; the differences are named where they are pinned.
 //!
 //! Users and passwords are made up for the tests.
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -170,7 +172,7 @@ impl Broker {
     }
 
     fn journal(&self) -> String {
-        std::fs::read_to_string(self.journal_path()).unwrap_or_default()
+        journal::journal_file_text(self.journal_path())
     }
 
     /// Sends SIGHUP and waits for the `n`th record of `kind` (counted from

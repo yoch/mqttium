@@ -112,7 +112,7 @@ fn closing_code(
     if let Some(peer) = runtime.peers.get(&generation) {
         return peer.closing().map(|(code, _)| code.to_owned());
     }
-    let journal = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+    let journal = super::journal_file_text(directory.join("events.jsonl"));
     journal
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

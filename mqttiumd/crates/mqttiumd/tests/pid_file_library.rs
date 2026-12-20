@@ -3,6 +3,8 @@
 //! that user cannot write refuses to start. A file of its own: a SIGTERM
 //! to the process stops the run it serves.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,9 +48,7 @@ fn config(dir: &Path, name: &str, pid_file: PathBuf) -> Config {
 }
 
 fn ready(events: &Path) -> bool {
-    std::fs::read_to_string(events)
-        .unwrap_or_default()
-        .contains("\"ready\"")
+    journal::journal_file_text(events).contains("\"ready\"")
 }
 
 fn stop_the_run() {

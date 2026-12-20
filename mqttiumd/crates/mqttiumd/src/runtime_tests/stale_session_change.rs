@@ -193,12 +193,10 @@ fn a_session_change_survives_a_closing_flush_that_drains_a_later_one() {
         release_answer(runtime, c_operation);
         runtime.peers[&g0].io.write_before_arm(true);
 
-        let mark = std::fs::read_to_string(directory.join("events.jsonl"))
-            .unwrap_or_default()
-            .len();
+        let mark = super::journal_file_text(directory.join("events.jsonl")).len();
         runtime.hold_effects = false;
         runtime.dispatch().unwrap();
-        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap_or_default();
+        let events = super::journal_file_text(directory.join("events.jsonl"));
         let order: Vec<_> = events[mark..]
             .lines()
             .filter_map(|line| {

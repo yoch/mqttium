@@ -67,8 +67,7 @@ fn a_shard_frame_does_not_overtake_the_suback_of_its_connection() {
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
             let committed = || {
-                std::fs::read_to_string(directory.join("events.jsonl"))
-                    .unwrap()
+                super::journal_file_text(directory.join("events.jsonl"))
                     .lines()
                     .any(|line| {
                         line.contains("\"store_result\"") && line.contains("\"Subscriptions\"")
@@ -190,7 +189,7 @@ fn sharded_retained_qos0_waits_for_its_subscriber_and_stays_with_its_generation(
             // The old, consumed replay has one terminal disposition. The
             // successful replay and the witness produce no refusal.
             until(runtime, |_| qos0_drops(directory) == 1);
-            let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+            let events = super::journal_file_text(directory.join("events.jsonl"));
             let drops: Vec<serde_json::Value> = events
                 .split_inclusive('\n')
                 .filter(|line| line.ends_with('\n') && line.contains("\"qos0_dropped\""))

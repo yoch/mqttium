@@ -6,6 +6,8 @@
 //!
 //! A real executable over loopback TCP, with a minimal client written here.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -59,8 +61,7 @@ impl Broker {
 
     /// The refusals the broker recorded, as (code, reason).
     fn refused(&self) -> Vec<(String, u64)> {
-        std::fs::read_to_string(self.directory.join("events.jsonl"))
-            .unwrap_or_default()
+        journal::journal_file_text(self.directory.join("events.jsonl"))
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| event["kind"] == "packet_refused")

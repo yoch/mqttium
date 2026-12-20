@@ -2,6 +2,8 @@
 //! delivery shards, as the command line and the configuration file do, and
 //! a run it serves leaves nothing on the caller's thread. A file of its
 //! own: the mode is a process-wide selection.
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -90,7 +92,7 @@ fn timer_descriptors() -> usize {
 fn ready_address(events: &std::path::Path, bound: Duration) -> SocketAddr {
     let deadline = Instant::now() + bound;
     loop {
-        let text = std::fs::read_to_string(events).unwrap_or_default();
+        let text = journal::journal_file_text(events);
         if let Some(address) = text
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

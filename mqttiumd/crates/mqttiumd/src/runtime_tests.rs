@@ -1091,7 +1091,7 @@ fn closing_after_an_uncollected_qos0_completion_reports_it_written_not_refused()
 
 /// The QoS 0 drops the broker recorded, read from complete event lines.
 fn qos0_drops(directory: &Path) -> usize {
-    let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+    let events = journal_file_text(directory.join("events.jsonl"));
     let complete = events.rfind('\n').map_or("", |end| &events[..end]);
     complete
         .lines()
@@ -1158,8 +1158,7 @@ fn burst_reaches_a_subscriber_whose_output_is_held(
             qos0_drops(directory),
             0,
             "a message was dropped for the output queue of a connected subscriber: {:?}",
-            std::fs::read_to_string(directory.join("events.jsonl"))
-                .unwrap()
+            journal_file_text(directory.join("events.jsonl"))
                 .lines()
                 .filter(|line| line.contains("\"qos0_dropped\""))
                 .take(4)
@@ -1334,7 +1333,7 @@ fn a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window() {
                 .get(&publisher)
                 .is_some_and(|p| p.closing().is_none())
         );
-        let journal = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let journal = journal_file_text(directory.join("events.jsonl"));
         let reasons: Vec<String> = journal
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -1679,7 +1678,7 @@ fn a_burst_of_session_opens_with_wills_is_one_group_of_the_durable_store() {
         assert_eq!(runtime.sessions.len(), 12);
         // The schedule the test is about did happen: at least one group of
         // several opens, with a Will installed by each of the twelve.
-        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let events = journal_file_text(directory.join("events.jsonl"));
         let count = |kind: &str| {
             events
                 .lines()
@@ -1864,7 +1863,7 @@ fn until_without_scan(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>
 fn queued_publications(directory: &Path, generation: ConnectionGeneration) -> usize {
     // The file is read while the broker writes it: a last line without its
     // end is an event still being written, not an event.
-    let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+    let events = journal_file_text(directory.join("events.jsonl"));
     let complete = events.rfind('\n').map_or("", |end| &events[..end]);
     complete
         .lines()
@@ -2070,8 +2069,7 @@ fn recipient_puback_preceding_disconnect_is_applied_before_generation_closes() {
         assert_eq!(read_frame(&mut sender).0, 0x20);
         runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
         until(runtime, |_| {
-            std::fs::read_to_string(directory.join("events.jsonl"))
-                .unwrap()
+            journal_file_text(directory.join("events.jsonl"))
                 .lines()
                 .any(|line| line.contains("\"frame_queued\"") && line.contains("\"PUBLISH\""))
         });
@@ -2085,7 +2083,7 @@ fn recipient_puback_preceding_disconnect_is_applied_before_generation_closes() {
             .unwrap();
         runtime.packet(subscriber, 0xe0, vec![]).unwrap();
         pump(runtime);
-        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let events = journal_file_text(directory.join("events.jsonl"));
         assert!(
             events
                 .lines()
@@ -2412,7 +2410,7 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
             after.sessions.contains_key(&session),
             "Finish must not be session deletion"
         );
-        let events = std::fs::read_to_string(path.join("events.jsonl")).unwrap();
+        let events = journal_file_text(path.join("events.jsonl"));
         let generation_text = subscriber.get().to_string();
         assert!(
             events
@@ -2570,7 +2568,7 @@ fn mqtt311_lookahead(case: LookaheadCase) {
             return;
         }
         until(runtime, |r| !r.peers.contains_key(&source));
-        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let events = journal_file_text(directory.join("events.jsonl"));
         let source_text = source.get().to_string();
         assert!(
             events
@@ -4207,7 +4205,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
 
             let retained_generation = target.get().to_string();
             let retained_effect = effect_text(*effect);
-            let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+            let events = journal_file_text(directory.join("events.jsonl"));
             let events = events
                 .lines()
                 .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -4282,7 +4280,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
         assert!(final_state.outbound.is_empty());
         assert!(final_state.obligations.is_empty());
         assert!(runtime.peers.contains_key(&target));
-        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let events = journal_file_text(directory.join("events.jsonl"));
         assert!(
             events
                 .lines()
@@ -4791,12 +4789,10 @@ fn a_saturated_four_slot_output_retains_the_committed_puback_until_terminal_fail
         runtime.drain_inputs().unwrap();
         runtime.dispatch().unwrap();
         assert!(runtime.owner.outbox().is_empty());
-        let events: Vec<serde_json::Value> =
-            std::fs::read_to_string(directory.join("events.jsonl"))
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+        let events: Vec<serde_json::Value> = journal_file_text(directory.join("events.jsonl"))
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
         let effect = effect_text(retained[0]);
         assert!(events.iter().any(|e| e["kind"] == "effect_retained"
             && e["details"]["effect"] == effect
@@ -4940,7 +4936,7 @@ fn a_framed_publish_waiting_for_connack_keeps_its_reader_expiry_origin() {
         assert!(state.publications.is_empty());
         assert!(state.payloads.is_empty());
         assert_eq!(state.accounts.references.get(), 0);
-        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let events = journal_file_text(directory.join("events.jsonl"));
         let ingress = events
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -4995,7 +4991,7 @@ fn the_largest_client_topic_fits_the_journal_record_budget() {
         client.write_all(&frames).unwrap();
         let path = directory.join("events.jsonl");
         let both = |path: &Path| {
-            let text = std::fs::read_to_string(path).unwrap();
+            let text = journal_file_text(path);
             ["message_expiry_received", "command_submitted"]
                 .iter()
                 .all(|kind| {
@@ -5011,16 +5007,14 @@ fn the_largest_client_topic_fits_the_journal_record_budget() {
         assert!(
             both(&path),
             "both records with the topic were journalled: {}",
-            std::fs::read_to_string(&path)
-                .unwrap()
+            journal_file_text(&path)
                 .lines()
                 .map(|l| l.chars().take(200).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n")
         );
         assert!(!runtime.events.lost_records(), "a record was lost");
-        let largest = std::fs::read_to_string(&path)
-            .unwrap()
+        let largest = journal_file_text(&path)
             .lines()
             .map(|line| line.len() + 1)
             .max()
@@ -5348,7 +5342,12 @@ fn a_deadline_crossed_during_a_single_owner_pass_is_not_slept_past() {
 /// time: what follows the last newline is a record still being written,
 /// left for a later read.
 pub(super) fn journal_text(directory: &Path) -> String {
-    let mut bytes = match std::fs::read(directory.join("events.jsonl")) {
+    journal_file_text(directory.join("events.jsonl"))
+}
+
+/// `journal_text` of the journal file at `path`.
+pub(super) fn journal_file_text(path: impl AsRef<Path>) -> String {
+    let mut bytes = match std::fs::read(path.as_ref()) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => panic!("the journal could not be read: {error}"),
@@ -5701,8 +5700,7 @@ fn cancellation_during_unacknowledged_registration_never_announces_ready() {
             let deadline = Instant::now() + PATIENCE;
             let mut hit = false;
             while Instant::now() < deadline {
-                if std::fs::read_to_string(&event_path)
-                    .unwrap()
+                if journal_file_text(&event_path)
                     .contains("\"kind\":\"receipt_collection_result_dropped\"")
                 {
                     hit = true;
@@ -5789,9 +5787,7 @@ fn a_qos0_drop_counted_while_the_shards_stop_reaches_the_last_counters_record() 
         let watcher = scope.spawn(|| {
             let deadline = Instant::now() + PATIENCE;
             while Instant::now() < deadline
-                && !std::fs::read_to_string(&event_path)
-                    .unwrap()
-                    .contains("\"kind\":\"ready\"")
+                && !journal_file_text(&event_path).contains("\"kind\":\"ready\"")
             {
                 thread::sleep(Duration::from_millis(2));
             }
@@ -5883,8 +5879,7 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
             let deadline = Instant::now() + PATIENCE;
             let address = loop {
                 assert!(Instant::now() < deadline, "the run never became ready");
-                let ready = std::fs::read_to_string(&event_path)
-                    .unwrap()
+                let ready = journal_file_text(&event_path)
                     .lines()
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                     .find(|e| e["kind"] == "ready");
@@ -5986,8 +5981,7 @@ fn ready_address(event_path: &Path) -> SocketAddr {
     let deadline = Instant::now() + PATIENCE;
     loop {
         assert!(Instant::now() < deadline, "the run never became ready");
-        let ready = std::fs::read_to_string(event_path)
-            .unwrap()
+        let ready = journal_file_text(event_path)
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .find(|e| e["kind"] == "ready");
@@ -6493,8 +6487,7 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
                     }
                 }
             };
-            let deadline_closes = std::fs::read_to_string(&event_path)
-                .unwrap()
+            let deadline_closes = journal_file_text(&event_path)
                 .lines()
                 .filter(|line| {
                     line.contains("\"connection_closed\"") && line.contains("\"connect_deadline\"")
@@ -6533,8 +6526,7 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
         let (controls, event_path) = (&controls, &event_path);
         let releaser = scope.spawn(move || {
             let journal_has = |step: &str| {
-                std::fs::read_to_string(event_path)
-                    .unwrap_or_default()
+                journal_file_text(event_path)
                     .lines()
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                     .any(|e| e["kind"] == "shutdown_step" && e["details"]["step"] == step)
@@ -7173,7 +7165,7 @@ fn until_publish_was_accepted(
     let deadline = Instant::now() + PATIENCE;
     loop {
         pump(runtime);
-        let events = std::fs::read_to_string(path.join("events.jsonl")).unwrap();
+        let events = journal_file_text(path.join("events.jsonl"));
         if events
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -7294,8 +7286,7 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
                     peer.closing()
                 ))
                 .collect::<Vec<_>>(),
-            std::fs::read_to_string(path.join("events.jsonl"))
-                .unwrap()
+            journal_file_text(path.join("events.jsonl"))
                 .lines()
                 .rev()
                 .take(12)
@@ -7972,7 +7963,7 @@ fn a_stopped_clock_cannot_reuse_a_completed_message_expiry_header() {
         let next = next_control_reply(runtime);
         runtime.apply_control_response(next).unwrap();
         assert!(runtime.message_expiry_request.is_none());
-        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let events = journal_file_text(directory.join("events.jsonl"));
         assert!(
             events
                 .lines()
@@ -8081,7 +8072,7 @@ fn the_real_writer_duplicate_expiry_hook_is_applied_once() {
             runtime.apply_control_response(duplicate).unwrap();
             assert!(runtime.message_expiry_request.is_none());
             assert!(runtime.message_expiry_input.is_none());
-            let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+            let events = journal_file_text(directory.join("events.jsonl"));
             assert!(
                 events
                     .lines()
@@ -8134,7 +8125,7 @@ fn a_lost_real_expiry_reply_retries_its_frozen_header_and_observes_empty_success
             assert!(runtime.message_expiry_request.is_none());
             assert!(!runtime.message_expiry_retry);
             assert_eq!(runtime.message_expiry_retry_attempts, 0);
-            let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+            let events = journal_file_text(directory.join("events.jsonl"));
             let events: Vec<serde_json::Value> = events
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
@@ -8202,7 +8193,7 @@ fn repeated_real_expiry_reply_loss_stops_at_the_finite_retry_budget() {
                 runtime.expire_messages().unwrap_err().code,
                 "message_expiry_retry_exhausted"
             );
-            let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+            let events = journal_file_text(directory.join("events.jsonl"));
             assert_eq!(
                 events
                     .lines()
@@ -8448,7 +8439,7 @@ fn copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_
         runtime.packet(current, 0xc0, vec![]).unwrap();
         runtime.drain_inputs().unwrap();
         assert_eq!(read_frame(&mut client).0, 0xd0);
-        let text = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let text = journal_file_text(directory.join("events.jsonl"));
         for kind in [
             "session_change_copied",
             "session_change_replayed",
@@ -8561,8 +8552,7 @@ fn laned(lane: &std::sync::mpsc::SyncSender<Result<TcpStream, ()>>) -> TcpStream
 }
 
 fn refusals(directory: &Path) -> usize {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
+    journal_file_text(directory.join("events.jsonl"))
         .lines()
         .filter(|line| {
             serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"] == "connection_refused"
@@ -8953,7 +8943,7 @@ fn bounded_shutdown_reports_an_authentic_unknown_open_without_fabricating_reject
                 .contains_key(&session),
             "unknown result is not proof the committed session is absent"
         );
-        let text = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let text = journal_file_text(directory.join("events.jsonl"));
         assert!(text.lines().any(|line| {
             let event: serde_json::Value = serde_json::from_str(line).unwrap();
             event["kind"] == "shutdown_incomplete"
@@ -9324,8 +9314,7 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
         // 3) Replaying an earlier completed change while the held flight is still
         //    unresolved MUST still be ignored as stale.
         let read_events = || -> Vec<serde_json::Value> {
-            std::fs::read_to_string(directory.join("events.jsonl"))
-                .unwrap()
+            journal_file_text(directory.join("events.jsonl"))
                 .lines()
                 .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                 .collect()
@@ -9485,8 +9474,7 @@ fn out_of_order_undispatched_session_changes_are_both_applied_not_marked_stale()
 
         // Replaying A now that it has been applied MUST be ignored as stale.
         let read_events = || -> Vec<serde_json::Value> {
-            std::fs::read_to_string(directory.join("events.jsonl"))
-                .unwrap()
+            journal_file_text(directory.join("events.jsonl"))
                 .lines()
                 .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                 .collect()
@@ -9837,7 +9825,7 @@ fn normal_disconnect_during_real_will_open_result_drain_cancels_exact_intention(
             )),
             "will_admitted_after_normal_disconnect"
         );
-        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let events = journal_file_text(directory.join("events.jsonl"));
         assert!(
             !events.contains("offline-private"),
             "will_bytes_in_product_diagnostics"
@@ -10078,8 +10066,7 @@ fn disconnect_with_zero_expiry_ends_the_session(reason: u8, expected_wills: usiz
 fn a_disconnect_cannot_raise_a_zero_session_expiry_whatever_its_reason() {
     let close_events = |directory: &Path, generation: ConnectionGeneration| -> Vec<String> {
         let gen_id = generation.get().to_string();
-        std::fs::read_to_string(directory.join("events.jsonl"))
-            .unwrap_or_default()
+        journal_file_text(directory.join("events.jsonl"))
             .lines()
             .filter(|line| {
                 line.contains("\"connection_closed\"") && line.contains(&format!("\"{gen_id}\""))
@@ -10602,10 +10589,11 @@ fn shutdown_waits_for_a_retiring_tls_peer_that_ended_its_session() {
                 thread::spawn(move || {
                     let deadline = Instant::now() + PATIENCE;
                     while Instant::now() < deadline
-                        && !std::fs::read_to_string(&events).is_ok_and(|text| {
+                        && !{
+                            let text = journal_file_text(&events);
                             text.contains("\"shutdown_peers_retiring\"")
                                 || text.contains("\"session_shutdown_completed\"")
-                        })
+                        }
                     {
                         thread::sleep(Duration::from_millis(1));
                     }

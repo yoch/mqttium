@@ -794,8 +794,7 @@ fn a_release_behind_its_discarded_publish_completes_at_the_close(
                 has(&frames, 0x50, 8),
                 "{label}: {frames:?}; the waiter still connected: {}; closes: {:?}",
                 runtime.peers.contains_key(&generation),
-                std::fs::read_to_string(directory.join("events.jsonl"))
-                    .unwrap()
+                super::journal_file_text(directory.join("events.jsonl"))
                     .lines()
                     .filter(|line| line.contains("\"connection_closed\""))
                     .collect::<Vec<_>>()

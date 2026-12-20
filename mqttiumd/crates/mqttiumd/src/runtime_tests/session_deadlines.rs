@@ -243,8 +243,7 @@ fn with_held_control_lane<R>(
 
 /// The `session_clock_degraded` rows of the event file.
 fn degraded_rows(directory: &Path) -> usize {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
+    super::journal_file_text(directory.join("events.jsonl"))
         .lines()
         .filter(|line| line.contains("\"session_clock_degraded\""))
         .count()

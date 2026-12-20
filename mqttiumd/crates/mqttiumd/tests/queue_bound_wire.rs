@@ -13,6 +13,8 @@
 //!   broker too, or at an orderly stop;
 //! - the counts are rebuilt from the store after a restart.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -260,8 +262,7 @@ fn payloads(range: std::ops::RangeInclusive<u8>) -> Vec<Vec<u8>> {
 }
 
 fn dropped_records(dir: &Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(dir.join("events.jsonl"))
-        .unwrap_or_default()
+    journal::journal_file_text(dir.join("events.jsonl"))
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|v| v["kind"] == "session_queue_dropped")

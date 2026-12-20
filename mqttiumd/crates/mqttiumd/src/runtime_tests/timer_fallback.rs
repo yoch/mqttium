@@ -188,8 +188,7 @@ fn serve(
 
 /// The `session_timer_fallback` records of the journal, as `(state, cause)`.
 fn fallback_records(directory: &Path) -> Vec<(String, String)> {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
+    super::journal_file_text(directory.join("events.jsonl"))
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|event| event["kind"] == "session_timer_fallback")

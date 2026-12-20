@@ -13,6 +13,8 @@
 //! client written here, at QoS 1 and at QoS 2, and reads the broker's event
 //! file and its store beside the wire.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -79,8 +81,7 @@ impl Broker {
 
     /// The events of one kind the broker has written so far.
     fn events(&self, kind: &str) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(self.directory.join("events.jsonl"))
-            .unwrap_or_default()
+        journal::journal_file_text(self.directory.join("events.jsonl"))
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| event["kind"] == kind)

@@ -262,8 +262,7 @@ impl Twin<'_> {
                 _ => {}
             }
         }
-        std::fs::read_to_string(&self.journal)
-            .unwrap_or_default()
+        super::journal_file_text(&self.journal)
             .lines()
             .map(|line| {
                 let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
