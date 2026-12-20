@@ -3057,6 +3057,9 @@ fn abandon_leaves_the_will_indexes(retry: bool) {
                 "{label}: the waiter is not pending"
             );
         }
+        // Its transport, once ended, is held before it reads finished: the
+        // connection stays retiring for every turn until the release.
+        let (at_hold, release) = runtime.peers[&successor].io.wire_pause().hold_finish();
         let pause = tls_input_ended(runtime, &clock, label, successor, &mut client);
         assert!(
             !runtime.will_connects.contains_key(&successor)
@@ -3075,6 +3078,15 @@ fn abandon_leaves_the_will_indexes(retry: bool) {
             let at = budget_end(runtime, successor);
             clock.advance(at - clock.now());
             runtime.turn_at(clock.now()).unwrap();
+            at_hold.recv_timeout(PATIENCE).expect("the transport ended");
+            runtime.turn_at(clock.now()).unwrap();
+            assert!(
+                runtime
+                    .peers
+                    .get(&successor)
+                    .is_some_and(|p| p.retire_code().is_some()),
+                "{label}: not retiring when the late answer comes"
+            );
             runtime
                 .apply_control_response(late.take().expect("held"))
                 .unwrap();
@@ -3093,6 +3105,7 @@ fn abandon_leaves_the_will_indexes(retry: bool) {
             "{label}: the attempt was advanced"
         );
         runtime.hold_barrier_of = None;
+        drop(release);
         pause.hold_output(false);
         served_until(runtime, &clock, label, |r| {
             !r.peers.contains_key(&successor) && quiet(r)
