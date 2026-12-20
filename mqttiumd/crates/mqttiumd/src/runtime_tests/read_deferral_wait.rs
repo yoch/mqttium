@@ -26,9 +26,12 @@ use crate::net::reactor::Reactors;
 /// real time) adds passes between them, at instants the deadline is not
 /// due, and is not counted.
 const JUDGMENTS_PER_SECOND: usize = 1000 / 20 + 2;
-/// The passes after which a served run stops at the same instant: the
-/// wait it computes would end at once for ever.
-const CAP: usize = 2_000;
+/// The distinct instants a served run may wake at over a simulated second
+/// while one deadline is deferred: one per 20 ms of the deferral, and a few
+/// for the run's other deadlines. The passes it makes at one instant (the
+/// writer's thread answers in real time) are not counted; a run that never
+/// leaves an instant fails at the watchdog.
+const WAKES_PER_SECOND: usize = 1000 / 20 + 20;
 
 /// Whether the connection is closed or closing for a reason.
 fn ended(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
@@ -60,22 +63,35 @@ fn armed(
 struct Served {
     passes: usize,
     judged: Vec<Instant>,
+    /// The distinct instants of the passes.
+    woke: Vec<Instant>,
+}
+
+/// The largest number of `instants` in one second, counted from `first`.
+fn most_per_second(instants: &[Instant], first: Instant) -> usize {
+    let mut seconds: BTreeMap<u64, usize> = BTreeMap::new();
+    for &at in instants {
+        *seconds.entry((at - first).as_secs()).or_default() += 1;
+    }
+    seconds.into_values().max().unwrap_or(0)
 }
 
 impl Served {
+    /// The largest number of distinct pass instants in one second of the
+    /// run, counted from `first`.
+    fn most_woke_per_second(&self, first: Instant) -> usize {
+        most_per_second(&self.woke, first)
+    }
+
     /// The largest number of judgments in one second of the run, counted
     /// from `first`.
     fn most_judged_per_second(&self, first: Instant) -> usize {
-        let mut seconds: BTreeMap<u64, usize> = BTreeMap::new();
-        for &at in &self.judged {
-            *seconds.entry((at - first).as_secs()).or_default() += 1;
-        }
-        seconds.into_values().max().unwrap_or(0)
+        most_per_second(&self.judged, first)
     }
 }
 
-/// Serves the run on `clock` until it reaches `until`, or for `CAP`
-/// passes at most: each pass ends in another pass, or in the wait it
+/// Serves the run on `clock` until it reaches `until`, within the real
+/// watchdog `PATIENCE`: each pass ends in another pass, or in the wait it
 /// computes, to whose instant the clock moves. `each` runs after every
 /// pass with its instant. The deadline of `kind` of `generation` is
 /// watched: the instants it was due at a pass are recorded.
@@ -90,9 +106,20 @@ fn served_passes(
     let mut served = Served {
         passes: 0,
         judged: Vec::new(),
+        woke: Vec::new(),
     };
-    while clock.now() < until && served.passes < CAP {
+    let watchdog = Instant::now() + PATIENCE;
+    while clock.now() < until {
+        assert!(
+            Instant::now() < watchdog,
+            "the run stayed at {:?} for {} passes",
+            clock.now(),
+            served.passes
+        );
         let now = clock.now();
+        if served.woke.last() != Some(&now) {
+            served.woke.push(now);
+        }
         if armed(runtime, generation, kind).is_some_and(|at| at <= now)
             && served.judged.last() != Some(&now)
         {
@@ -321,6 +348,12 @@ fn a_deferred_keep_alive_is_judged_again_at_a_bounded_rate() {
             clock.now() - first
         );
         assert!(
+            served.most_woke_per_second(first) <= WAKES_PER_SECOND,
+            "the run woke at {} instants in one second ({} passes)",
+            served.most_woke_per_second(first),
+            served.passes
+        );
+        assert!(
             (1..=JUDGMENTS_PER_SECOND).contains(&served.judged.len()),
             "a deferred Keep Alive judged at {} instants over {:?} ({} passes)",
             served.judged.len(),
@@ -362,6 +395,12 @@ fn a_deferred_connect_deadline_is_judged_again_at_a_bounded_rate() {
             "{} passes stopped {:?} into a deferred CONNECT deadline",
             served.passes,
             clock.now() - first
+        );
+        assert!(
+            served.most_woke_per_second(first) <= WAKES_PER_SECOND,
+            "the run woke at {} instants in one second ({} passes)",
+            served.most_woke_per_second(first),
+            served.passes
         );
         assert!(
             (1..=JUDGMENTS_PER_SECOND).contains(&served.judged.len()),
@@ -413,6 +452,12 @@ fn a_packet_recorded_before_the_grace_ends_keeps_the_rate_bounded() {
             "{} passes stopped {:?} into a deferred Keep Alive",
             served.passes,
             clock.now() - first
+        );
+        assert!(
+            served.most_woke_per_second(first) <= WAKES_PER_SECOND,
+            "the run woke at {} instants in one second ({} passes)",
+            served.most_woke_per_second(first),
+            served.passes
         );
         assert!(
             served.most_judged_per_second(first) <= JUDGMENTS_PER_SECOND,
