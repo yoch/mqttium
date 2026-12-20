@@ -91,6 +91,93 @@ class OperationalEventDetailsTests(unittest.TestCase):
                          "the limits example carries every named readiness field")
 
 
+
+def native_setting(directive: str) -> tuple[int, int]:
+    """The `(min, max)` that `settings.rs` accepts for one native setting."""
+    text = source(RUNTIME / "settings.rs")
+    found = re.search(rf'directive:\s*"{directive}",\s*min:\s*([0-9_]+),\s*max:\s*([0-9_]+),', text)
+    assert found, directive
+    return int(found.group(1).replace("_", "")), int(found.group(2).replace("_", ""))
+
+
+class TlsSettingRangeTests(unittest.TestCase):
+    """Records 0067 and 0082: every value the native TLS settings accept is
+    written in `tls_profile`, and `max_handshakes` / `handshake_ms` in
+    `ready`; the closed schema admits each of them and nothing past them."""
+
+    def status(self, kind: str, details: dict) -> str:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            event = {"format": "mqttiumd.product-event", "schema_version": 1,
+                     "seq": "1", "kind": kind, "pid": 7, "details": details}
+            path.write_text(json.dumps(event) + "\n")
+            return check_streams([path], validators=self.validators)["status"]
+
+    def setUp(self):
+        self.validators = load_validators()
+
+    def test_tls_profile_admits_every_legal_setting_and_nothing_past_them(self):
+        examples = ROOT / "contracts/examples/v1/valid"
+        scaled = json.loads((examples / "product-mtls-profile-scaled.json").read_text())["details"]
+        archived = json.loads((examples / "product-mtls-profile.json").read_text())["details"]
+        cases = (
+            (scaled, {}, "PASS"),
+            (archived, {}, "PASS"),
+            (scaled, {"max_handshakes": 16, "handshake_ms": 1000, "certificate_bytes": 12288,
+                      "chain_certificates": 6}, "PASS"),
+            (scaled, {"max_handshakes": 8}, "PASS"),
+            (scaled, {"max_handshakes": 1024, "handshake_ms": 30000, "certificate_bytes": 16384,
+                      "chain_certificates": 10}, "PASS"),
+            (scaled, {"max_handshakes": 7}, "FAIL"),
+            (scaled, {"max_handshakes": 1025}, "FAIL"),
+            (scaled, {"handshake_ms": 500}, "FAIL"),
+            (scaled, {"handshake_ms": 1500}, "FAIL"),
+            (scaled, {"handshake_ms": 31000}, "FAIL"),
+            (scaled, {"certificate_bytes": 8191}, "FAIL"),
+            (scaled, {"certificate_bytes": 16385}, "FAIL"),
+            (scaled, {"chain_certificates": 3}, "FAIL"),
+            (scaled, {"chain_certificates": 11}, "FAIL"),
+            # The archived buffer belongs to the archived count alone.
+            (archived, {"max_handshakes": 64}, "FAIL"),
+        )
+        for base, change, expected in cases:
+            with self.subTest(change=change, expected=expected):
+                self.assertEqual(self.status("tls_profile", {**base, **change}), expected)
+
+    def test_ready_admits_the_two_handshake_figures_in_their_ranges(self):
+        ready = json.loads((ROOT / "contracts/examples/v1/valid/product-ready-limits.json")
+                           .read_text())["details"]
+        for change, expected in (
+            ({"max_handshakes": 16, "handshake_ms": 4000}, "PASS"),
+            ({"max_handshakes": 8, "handshake_ms": 1000}, "PASS"),
+            ({"max_handshakes": 1024, "handshake_ms": 30000}, "PASS"),
+            ({"max_handshakes": 7}, "FAIL"),
+            ({"max_handshakes": 1025}, "FAIL"),
+            ({"handshake_ms": 500}, "FAIL"),
+            ({"handshake_ms": 31000}, "FAIL"),
+        ):
+            with self.subTest(change=change, expected=expected):
+                self.assertEqual(self.status("ready", {**ready, **change}), expected)
+
+    def test_the_schema_ranges_are_the_ranges_of_the_settings(self):
+        tls = branch_details("tls_profile")["properties"]
+        ready = schema()["$defs"]["ready_details"]["properties"]
+        for name, directive, scale in (
+            ("max_handshakes", "mqttiumd_tls_max_handshakes", 1),
+            ("handshake_ms", "mqttiumd_tls_handshake_timeout", 1000),
+            ("certificate_bytes", "mqttiumd_tls_certificate_bytes", 1),
+            ("chain_certificates", "mqttiumd_tls_chain_certificates", 1),
+        ):
+            low, high = native_setting(directive)
+            for record, properties in (("tls_profile", tls), ("ready", ready)):
+                if record == "ready" and name not in ("max_handshakes", "handshake_ms"):
+                    continue
+                with self.subTest(record=record, field=name):
+                    field = properties[name]
+                    self.assertEqual((field.get("minimum"), field.get("maximum")),
+                                     (low * scale, high * scale))
+
+
 # --- What the source code can emit -----------------------------------------
 
 STRING = r'"(?:[^"\\]|\\.)*"'
@@ -308,6 +395,37 @@ class LiveReadyEventTests(unittest.TestCase):
                 self.assertEqual(ready[0]["details"]["single_owner"], mode not in THREADED_MODES)
                 result = check_streams([events], validators=validators)
                 self.assertEqual(result["status"], "PASS", (result.get("failure"), sorted(ready[0]["details"])))
+
+
+    def test_the_ready_event_of_a_tls_listener_reports_its_handshake_bound(self):
+        """Records 0067 and 0082: with values other than the defaults, `ready`
+        reports the handshake count and bound, `tls_profile` the settings, and
+        each line satisfies the schema."""
+        executable = binary()
+        self.assertIsNotNone(executable, "build the broker (cargo build -p mqttiumd) or set MQTTIUMD_BINARY")
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            pki = directory / "pki"
+            subprocess.run(["python3", str(ROOT / "preview/demo-pki.py"), str(pki)], check=True,
+                           stdout=subprocess.DEVNULL)
+            conf = directory / "bounds.conf"
+            conf.write_text("allow_anonymous false\nmqttiumd_connect_timeout 10\n"
+                            "mqttiumd_tls_max_handshakes 16\nmqttiumd_tls_handshake_timeout 4\n"
+                            "mqttiumd_tls_certificate_bytes 12288\nmqttiumd_tls_chain_certificates 6\n")
+            events = started_events(executable, directory, [
+                "-c", str(conf), "--storage-mode", "volatile",
+                "--tls-cert", str(pki / "server.crt"), "--tls-key", str(pki / "server.key"),
+                "--client-ca", str(pki / "ca.crt"), "--identities", str(pki / "identities.json")],
+                also="tls_profile")
+            records = [json.loads(line) for line in events.read_text().splitlines()]
+            ready = [r["details"] for r in records if r.get("kind") == "ready"]
+            self.assertEqual(len(ready), 1)
+            self.assertEqual((ready[0].get("max_handshakes"), ready[0].get("handshake_ms")), (16, 4000))
+            profile = [r["details"] for r in records if r.get("kind") == "tls_profile"]
+            self.assertEqual([(p["max_handshakes"], p["handshake_ms"], p["certificate_bytes"],
+                               p["chain_certificates"]) for p in profile], [(16, 4000, 12288, 6)])
+            result = check_streams([events], validators=load_validators())
+            self.assertEqual(result["status"], "PASS", result.get("failure"))
 
 
 class LiveLogStoreEventTests(unittest.TestCase):
