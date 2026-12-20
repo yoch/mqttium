@@ -997,6 +997,7 @@ impl World {
                         fail_spawn_at: usize::MAX,
                         hold_first: Some(hold),
                         hold_second: None,
+                        deadline_to: None,
                     });
                 });
                 self.hold_release = Some(release);

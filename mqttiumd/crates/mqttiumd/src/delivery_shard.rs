@@ -421,6 +421,8 @@ pub(crate) struct StartupSeam {
     pub(crate) hold_first: Option<mpsc::Receiver<()>>,
     /// The second shard waits on it before it registers its receipts.
     pub(crate) hold_second: Option<mpsc::Receiver<()>>,
+    /// Receives the pool's registration deadline once it is set.
+    pub(crate) deadline_to: Option<mpsc::Sender<Instant>>,
 }
 
 #[cfg(test)]
@@ -998,6 +1000,10 @@ impl ShardPool {
         // One bound for the whole registration of the pool, from its start:
         // each shard, and the wait for each readiness, has what is left.
         let registration_deadline = crate::mono::now() + limits.settings.bounds.startup;
+        #[cfg(test)]
+        if let Some(to) = seam.as_mut().and_then(|seam| seam.deadline_to.take()) {
+            let _ = to.send(registration_deadline);
+        }
 
         // A failure once a shard runs keeps the shards started: they are
         // stopped and joined, or reported left running, with the pool.

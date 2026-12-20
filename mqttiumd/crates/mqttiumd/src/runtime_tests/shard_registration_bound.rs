@@ -10,7 +10,8 @@ use super::*;
 struct Judged {
     /// The refusal, if any.
     code: Option<&'static str>,
-    /// How long the start took to be judged.
+    /// How long the start took to be judged, from the start of the pool's
+    /// registration.
     took: Duration,
     /// Whether the journal said `ready`.
     ready: bool,
@@ -18,9 +19,10 @@ struct Judged {
 
 /// Plays a start with one delivery shard per entry of `holds`, the
 /// registration of each held for its entry, under a start-up timeout of
-/// `bound`. Each shard is released at its hold, or a quarter second after
-/// the bound, whichever comes first: a start refused at the bound then
-/// joins its shards well within the stop's 3 s bound.
+/// `bound`, each hold counted from the start of the pool's registration.
+/// Each shard is released at its hold, or a quarter second after the
+/// pool's deadline, whichever comes first: a start refused at the deadline
+/// then joins its shards well within the stop's 3 s bound.
 fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
     assert!((1..=2).contains(&holds.len()));
     let directory = Directory::new();
@@ -40,6 +42,7 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
         shards,
     )
     .unwrap();
+    let (deadline_to, deadline_rx) = std::sync::mpsc::channel::<Instant>();
     let (releases, helds): (Vec<_>, Vec<_>) = holds
         .iter()
         .map(|_| std::sync::mpsc::channel::<()>())
@@ -50,6 +53,7 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
             fail_spawn_at: usize::MAX,
             hold_first: helds.next(),
             hold_second: helds.next(),
+            deadline_to: Some(deadline_to),
         });
     });
     let settings = crate::settings::Settings {
@@ -61,17 +65,24 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
     };
     let ended = AtomicBool::new(false);
     let ready = AtomicBool::new(false);
-    let started = Instant::now();
     let (result, took) = thread::scope(|scope| {
         // Each shard registers once its hold (capped as above) has passed;
         // a start that is served is stopped once ready.
-        scope.spawn(|| {
+        let releaser = scope.spawn(|| {
+            let deadline_rx = deadline_rx;
+            let mut releases: Vec<_> = releases.into_iter().map(Some).collect();
+            let Ok(registration_deadline) = deadline_rx.recv_timeout(PATIENCE) else {
+                drop(releases);
+                cancel.store(true, Ordering::Release);
+                return None;
+            };
+            let started = registration_deadline - bound;
             let last = holds.iter().max().copied().unwrap_or_default();
             let deadline = started + last + PATIENCE;
-            let mut releases: Vec<_> = releases.into_iter().map(Some).collect();
+            let latest = registration_deadline + Duration::from_millis(250);
             while !ended.load(Ordering::Acquire) && Instant::now() < deadline {
                 for (release, hold) in releases.iter_mut().zip(holds) {
-                    if Instant::now() >= started + (*hold).min(bound + Duration::from_millis(250)) {
+                    if Instant::now() >= (started + *hold).min(latest) {
                         drop(release.take());
                     }
                 }
@@ -88,6 +99,7 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
             }
             drop(releases);
             cancel.store(true, Ordering::Release);
+            Some(started)
         });
         let result = run_inner(
             &"127.0.0.1:0".parse().unwrap(),
@@ -100,9 +112,13 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
             Limits::BOUNDED.with_settings(settings.applied()),
             shards,
         );
-        let took = started.elapsed();
+        let judged = Instant::now();
         ended.store(true, Ordering::Release);
-        (result, took)
+        let started = releaser
+            .join()
+            .unwrap()
+            .expect("the pool's registration started");
+        (result, judged.saturating_duration_since(started))
     });
     crate::delivery_shard::STARTUP_SEAM.with(|seam| seam.borrow_mut().take());
     let code = result.as_ref().err().map(|failure| failure.code);
