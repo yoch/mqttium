@@ -358,13 +358,33 @@ fn from(source: Ipv4Addr, addr: SocketAddr) -> TcpStream {
     socket.into()
 }
 
+/// Whether `stream` has been answered: a byte to read, or its end.
+fn answered(stream: &TcpStream) -> bool {
+    stream.set_nonblocking(true).unwrap();
+    let mut byte = [0u8; 1];
+    let answered = !matches!(
+        stream.peek(&mut byte),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+    );
+    stream.set_nonblocking(false).unwrap();
+    answered
+}
+
 /// The fifth CONNECT from one address while four of its checks are pending
 /// is answered "busy" at once (0x89 / 3); another address is not affected.
+///
+/// No margin of time is assumed. The address's CONNECTs are made one after
+/// the other and kept open until one is answered busy: four slow ones, then
+/// `alice`'s, which the broker may take before the slow ones (queued, or
+/// served if a worker is free). "At once" is a count, not a delay: when the
+/// busy answer is read, exactly four of the address's earlier CONNECTs are
+/// still unanswered, their checks pending. The CONNECT timeout is 30 s, so
+/// that a check is pending until it ends.
 #[test]
 fn per_source_bound_answers_busy() {
-    // A costly user keeps four checks pending.
+    // A costly user keeps checks pending.
     let broker = start(
-        "password_file @PASSWD@\nallow_anonymous false\n",
+        "password_file @PASSWD@\nallow_anonymous false\nmqttiumd_connect_timeout 30\n",
         &[("slow", "slow-pw", 200_000), ("alice", "alice-pw", 1_000)],
     );
     let source = Ipv4Addr::new(127, 0, 0, 7);
@@ -381,23 +401,61 @@ fn per_source_bound_answers_busy() {
             .unwrap();
         pending.push(stream);
     }
-    std::thread::sleep(Duration::from_millis(50));
+    let unanswered = |pending: &[TcpStream]| pending.iter().filter(|s| !answered(s)).count();
+    let mut probe = 0;
     for (version, busy) in [(V5, vec![0, 0x89, 0]), (V311, vec![0, 3])] {
-        let mut fifth = from(source, broker.addr);
-        fifth
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let started = Instant::now();
-        fifth
-            .write_all(&connect(version, "fifth", Some("alice"), Some(b"alice-pw")))
-            .unwrap();
-        let (first, body) = read_packet(&mut fifth).expect("an answer");
-        assert_eq!((first, body), (0x20, busy), "v{version}");
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "busy is answered at once"
-        );
+        loop {
+            assert!(
+                probe < 64,
+                "v{version}: never answered busy, {} CONNECTs of the address unanswered",
+                unanswered(&pending)
+            );
+            probe += 1;
+            let mut fifth = from(source, broker.addr);
+            fifth
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            fifth
+                .write_all(&connect(
+                    version,
+                    &format!("fifth-{probe}"),
+                    Some("alice"),
+                    Some(b"alice-pw"),
+                ))
+                .unwrap();
+            match read_packet(&mut fifth) {
+                Some((first, body)) if first == 0x20 && body == busy => {
+                    assert_eq!(
+                        unanswered(&pending),
+                        4,
+                        "v{version}: the address's CONNECTs still pending at the busy answer"
+                    );
+                    break;
+                }
+                // Served: its check ran before four were pending.
+                Some((first, body)) => {
+                    assert_eq!((first, body.get(1)), (0x20, Some(&0)), "v{version}");
+                }
+                // Not answered yet: its check is pending, as the others.
+                None => {
+                    fifth
+                        .set_read_timeout(Some(Duration::from_secs(30)))
+                        .unwrap();
+                }
+            }
+            pending.push(fifth);
+        }
     }
+    // Another address is not affected: served, not answered busy.
+    let mut other = from(Ipv4Addr::new(127, 0, 0, 8), broker.addr);
+    other
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    other
+        .write_all(&connect(V5, "other", Some("alice"), Some(b"alice-pw")))
+        .unwrap();
+    let (first, body) = read_packet(&mut other).expect("an answer");
+    assert_eq!((first, body.get(1)), (0x20, Some(&0)), "another address");
     // Once its connections have gone, their checks stop and the address
     // connects again (as soon as the broker has read their ends).
     drop(pending);
