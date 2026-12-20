@@ -258,10 +258,22 @@ mod tests {
     }
 
     #[test]
-    fn the_system_clock_is_read_in_utc_after_2026() {
-        let before = micros_since_epoch(SystemTime::now());
-        let now = now_micros();
-        assert!(now >= before);
-        assert!(written(now).as_str() > "\"2026-");
+    fn the_system_clock_is_written_in_the_fixed_form() {
+        // Whatever the host's year, and whether or not its clock steps:
+        // the form alone is checked.
+        let text = written(now_micros());
+        let bytes = text.as_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            let expected = match index {
+                0 | 28 => b'"' == *byte,
+                5 | 8 => b'-' == *byte,
+                11 => b'T' == *byte,
+                14 | 17 => b':' == *byte,
+                20 => b'.' == *byte,
+                27 => b'Z' == *byte,
+                _ => byte.is_ascii_digit(),
+            };
+            assert!(expected, "{text} at {index}");
+        }
     }
 }

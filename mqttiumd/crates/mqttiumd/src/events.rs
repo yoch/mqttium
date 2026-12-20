@@ -1076,10 +1076,10 @@ impl Events {
         let mut line = std::mem::take(&mut log.line);
         // Read under the lock that orders the sequence.
         let time = self.out.clock.read();
-        let written = Self::write_locked(log, &mut line, time, kind, fields);
+        let written = Self::write_locked(log, &mut line, time, kind, fields, &self.out.sinks);
         if written.is_ok() {
             // Under the lock: the sinks receive the records in sequence.
-            self.offer(kind, &line);
+            offer(&self.out.sinks, kind, &line);
         }
         if line.capacity() > LINE_CAPACITY {
             line = Vec::with_capacity(MAX_RECORD);
@@ -1090,9 +1090,9 @@ impl Events {
 
     /// A journal without a file: the record takes the next sequence and its
     /// time, under a lock held for these two reads alone, and is formatted
-    /// into a line of its own, which the sinks take. A record refused for its size keeps its sequence: the gap
-    /// shows it. A journal with no output at all (`log_dest none`) writes
-    /// nothing.
+    /// into a line of its own, which the sinks take. A record refused for
+    /// its size keeps its sequence: the gap shows it. A journal with no
+    /// output at all (`log_dest none`) writes nothing.
     fn write_to_sinks(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
         if self.out.sinks.is_empty() {
             return Ok(());
@@ -1123,26 +1123,17 @@ impl Events {
         Ok(())
     }
 
-    /// Hands a copy of a record written to the file to every sink.
-    fn offer(&self, kind: &str, line: &[u8]) {
-        if self.out.sinks.is_empty() {
-            return;
-        }
-        let severity = sink::severity(kind);
-        for sink in &self.out.sinks {
-            sink.offer(severity, line.to_vec());
-        }
-    }
-
     /// Writes the record at the next sequence and at `time`, under the
     /// file's lock. A rotation's marker takes the same time as the record
-    /// that caused it.
+    /// that caused it, and goes to `sinks` once it is in the new file, so
+    /// that every destination receives the sequence without a gap.
     fn write_locked(
         log: &mut Log,
         bytes: &mut Vec<u8>,
         time: Option<u64>,
         kind: &str,
         fields: &dyn Fn(&mut Line<'_>),
+        sinks: &[Sink],
     ) -> io::Result<()> {
         let mut seq = log
             .seq
@@ -1186,6 +1177,8 @@ impl Events {
             log.file = file;
             log.file.write_all(bytes)?;
             log.file.sync_data()?;
+            // Before the buffer takes the record itself.
+            offer(sinks, "log_rotated", bytes);
             log.seq = seq;
             log.first_seq = seq;
             log.bytes = bytes.len();
@@ -1205,6 +1198,17 @@ impl Events {
         Ok(())
     }
 }
+/// Hands a copy of a record written to the file to every sink.
+fn offer(sinks: &[Sink], kind: &str, line: &[u8]) {
+    if sinks.is_empty() {
+        return;
+    }
+    let severity = sink::severity(kind);
+    for sink in sinks {
+        sink.offer(severity, line.to_vec());
+    }
+}
+
 /// Counts one observation of `kind` among at most `MAX_TALLIES` kinds.
 fn count(tallies: &mut BTreeMap<String, u64>, kind: &str) {
     if let Some(count) = tallies.get_mut(kind) {
@@ -1336,6 +1340,9 @@ mod tests {
             current[0]["details"]["discarded_through"],
             (sequence(&before[0]) - 1).to_string()
         );
+        // The marker carries the time of the record that caused it.
+        assert!(well_formed(time(&current[0])), "{}", current[0]);
+        assert_eq!(time(&current[0]), time(&current[1]));
         let all: Vec<_> = before.iter().chain(current.iter()).collect();
         assert!(
             all.windows(2)
@@ -1849,6 +1856,93 @@ mod tests {
         assert!(times.iter().all(|text| well_formed(text)));
         let inverted = times.windows(2).filter(|pair| pair[0] > pair[1]).count();
         assert_eq!(inverted, 0, "a later sequence has an earlier time");
+        // One read of the clock per record, at its own sequence: the
+        // record of sequence i + 1 has the i-th tick.
+        for (index, row) in rows.iter().enumerate() {
+            let expected = (index as u64 + 1, written_time(KNOWN + index as u64));
+            assert_eq!((sequence(row), time(row).to_owned()), expected);
+        }
+    }
+
+    /// `micros` as a record writes it, without its quotes.
+    fn written_time(micros: u64) -> String {
+        let mut out = Vec::new();
+        wall_time::write_rfc3339(&mut out, micros);
+        String::from_utf8(out[1..out.len() - 1].to_vec()).unwrap()
+    }
+
+    /// A rotation with a file and another destination: the marker and the
+    /// record after it reach both, with the same sequence numbers and the
+    /// time of the record that caused the rotation.
+    #[test]
+    fn a_rotation_marker_reaches_every_destination() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let previous = directory.0.join("events.jsonl.previous");
+        let (mut reader, writer) = io::pipe().unwrap();
+        let sink = Sink::to_writer("stdout", Box::new(writer)).unwrap();
+        let clock = Arc::new(AtomicU64::new(KNOWN));
+        let file = Events::open_file(&path, MAX_LOG).unwrap();
+        let events = Events::from_outputs(
+            Some(file),
+            vec![sink],
+            Level::Audit,
+            Clock::Set(clock.clone()),
+        );
+        events.emit("starting", json!({})).unwrap();
+        events.log_for_test().lock().unwrap().bytes = MAX_LOG - 1;
+        clock.fetch_add(5, Ordering::Relaxed);
+        events.emit("stopped", json!({})).unwrap();
+        drop(events);
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        let mut files = std::fs::read(&previous).unwrap();
+        files.extend(std::fs::read(&path).unwrap());
+        let sunk = rows(&text);
+        let seqs: Vec<u64> = sunk.iter().map(sequence).collect();
+        assert_eq!(seqs, [1, 2, 3], "{text}");
+        assert_eq!(sunk[1]["kind"], "log_rotated");
+        assert_eq!(time(&sunk[1]), "2026-12-19T21:57:45.161845Z");
+        assert_eq!(time(&sunk[1]), time(&sunk[2]));
+        assert_eq!(
+            String::from_utf8(files).unwrap(),
+            text,
+            "the file and the sink differ"
+        );
+    }
+
+    /// The wall clock may step back: a record then has a later sequence
+    /// and an earlier time, as the clock read it, with a file or without.
+    #[test]
+    fn a_clock_stepping_back_gives_the_later_record_an_earlier_time() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let clock = Arc::new(AtomicU64::new(KNOWN));
+        let events = Events::open_with_clock_for_test(&path, Level::Audit, &clock).unwrap();
+        let (mut reader, writer) = io::pipe().unwrap();
+        let sink = Sink::to_writer("stderr", Box::new(writer)).unwrap();
+        let unfiled =
+            Events::from_outputs(None, vec![sink], Level::Audit, Clock::Set(clock.clone()));
+        for journal in [&events, &unfiled] {
+            clock.store(KNOWN, Ordering::Relaxed);
+            journal.emit("starting", json!({})).unwrap();
+            clock.store(KNOWN - 1_000_000, Ordering::Relaxed);
+            journal.emit("stopped", json!({})).unwrap();
+        }
+        drop(unfiled);
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        for rows in [read(&path), rows(&text)] {
+            let pairs: Vec<(u64, &str)> =
+                rows.iter().map(|row| (sequence(row), time(row))).collect();
+            assert_eq!(
+                pairs,
+                [
+                    (1, "2026-12-19T21:57:45.161840Z"),
+                    (2, "2026-12-19T21:57:44.161840Z")
+                ]
+            );
+        }
     }
 
     /// Every destination receives the same record, its time included.

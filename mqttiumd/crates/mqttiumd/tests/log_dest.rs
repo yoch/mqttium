@@ -122,7 +122,7 @@ fn parse_time(text: &str) -> u64 {
 fn now_micros() -> u64 {
     let since = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
+        .unwrap_or_default();
     u64::try_from(since.as_micros()).unwrap()
 }
 
@@ -135,9 +135,10 @@ fn parsed(text: &str) -> Vec<serde_json::Value> {
 }
 
 /// By default (`log_timestamp` on, as in Mosquitto) every record the
-/// executable writes carries `time`, in UTC, between the instants taken
-/// before its start and after its stop, the same on standard output and in
-/// the file; `log_timestamp false` removes the member.
+/// executable writes carries `time`, in UTC, the same on standard output
+/// and in the file, and with standard output alone; while the wall clock
+/// does not step, between the instants taken before the start and after
+/// the stop. `log_timestamp false` removes the member.
 #[test]
 fn the_records_carry_the_wall_clock_unless_log_timestamp_is_false() {
     assert_eq!(parse_time("1970-01-01T00:00:00.000001Z"), 1);
@@ -147,17 +148,20 @@ fn the_records_carry_the_wall_clock_unless_log_timestamp_is_false() {
     );
     let head = "listener 0 127.0.0.1\nallow_anonymous true\nlog_dest stdout\nlog_dest file journal.jsonl\n";
     let dir = temp_dir("timestamps");
-    let before = now_micros();
+    let (before, started) = (now_micros(), std::time::Instant::now());
     let (stdout, _) = run(
         &dir,
         &format!("{head}log_timestamp_format %Y-%m-%dT%H:%M:%S\n"),
     );
     let after = now_micros();
+    // The bounds hold only while the wall clock did not step during the
+    // run: it advanced as the monotonic clock did, within a second.
+    let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap();
+    let steady = after >= before && (after - before).abs_diff(elapsed) < 1_000_000;
     let file = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
     let (out, kept) = (parsed(&stdout), parsed(&file));
     assert!(kept.len() >= 2, "{file}");
     assert_eq!(out, kept, "standard output and the file differ");
-    let mut previous = 0;
     for record in &kept {
         let time = parse_time(
             record["time"]
@@ -165,11 +169,27 @@ fn the_records_carry_the_wall_clock_unless_log_timestamp_is_false() {
                 .unwrap_or_else(|| panic!("{record}")),
         );
         assert!(
-            before <= time && time <= after,
+            !steady || (before <= time && time <= after),
             "{before} {time} {after}: {record}"
         );
-        assert!(previous <= time, "time went back: {record}");
-        previous = time;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Standard output alone: the journal without a file, the same member.
+    let dir = temp_dir("stdout-timestamps");
+    let (stdout, _) = run(
+        &dir,
+        "listener 0 127.0.0.1\nallow_anonymous true\nlog_dest stdout\n",
+    );
+    let records = parsed(&stdout);
+    assert!(records.len() >= 2, "{stdout}");
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record["seq"], (index + 1).to_string(), "{stdout}");
+        parse_time(
+            record["time"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{record}")),
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 
