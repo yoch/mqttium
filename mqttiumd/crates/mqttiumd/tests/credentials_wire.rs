@@ -358,31 +358,17 @@ fn from(source: Ipv4Addr, addr: SocketAddr) -> TcpStream {
     socket.into()
 }
 
-/// Whether `stream` has been answered: a byte to read, or its end.
-fn answered(stream: &TcpStream) -> bool {
-    stream.set_nonblocking(true).unwrap();
-    let mut byte = [0u8; 1];
-    let answered = !matches!(
-        stream.peek(&mut byte),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-    );
-    stream.set_nonblocking(false).unwrap();
-    answered
-}
-
 /// The fifth CONNECT from one address while four of its checks are pending
 /// is answered "busy" at once (0x89 / 3); another address is not affected.
-///
-/// No margin of time is assumed. The address's CONNECTs are made one after
-/// the other and kept open until one is answered busy: four slow ones, then
-/// `alice`'s, which the broker may take before the slow ones (queued, or
-/// served if a worker is free). "At once" is a count, not a delay: when the
-/// busy answer is read, exactly four of the address's earlier CONNECTs are
-/// still unanswered, their checks pending. The CONNECT timeout is 30 s, so
-/// that a check is pending until it ends.
 #[test]
 fn per_source_bound_answers_busy() {
-    // A costly user keeps checks pending.
+    // The end-to-end shape only: the exact occupancy (the fifth check of an
+    // address refused while four are pending and the global queue has room,
+    // a slot given back at its verdict) is established where admission and
+    // release are observed, `check_retry_order::the_per_source_bound_refuses_the_fifth_check_of_an_address`.
+    // Here four slow checks of one address are pending, then probes of the
+    // address are read to their answer, one after the other, until one is
+    // answered busy; a probe served meanwhile is let go.
     let broker = start(
         "password_file @PASSWD@\nallow_anonymous false\nmqttiumd_connect_timeout 30\n",
         &[("slow", "slow-pw", 200_000), ("alice", "alice-pw", 1_000)],
@@ -401,19 +387,14 @@ fn per_source_bound_answers_busy() {
             .unwrap();
         pending.push(stream);
     }
-    let unanswered = |pending: &[TcpStream]| pending.iter().filter(|s| !answered(s)).count();
     let mut probe = 0;
     for (version, busy) in [(V5, vec![0, 0x89, 0]), (V311, vec![0, 3])] {
         loop {
-            assert!(
-                probe < 64,
-                "v{version}: never answered busy, {} CONNECTs of the address unanswered",
-                unanswered(&pending)
-            );
+            assert!(probe < 64, "v{version}: never answered busy");
             probe += 1;
             let mut fifth = from(source, broker.addr);
             fifth
-                .set_read_timeout(Some(Duration::from_millis(200)))
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             fifth
                 .write_all(&connect(
@@ -423,27 +404,12 @@ fn per_source_bound_answers_busy() {
                     Some(b"alice-pw"),
                 ))
                 .unwrap();
-            match read_packet(&mut fifth) {
-                Some((first, body)) if first == 0x20 && body == busy => {
-                    assert_eq!(
-                        unanswered(&pending),
-                        4,
-                        "v{version}: the address's CONNECTs still pending at the busy answer"
-                    );
-                    break;
-                }
-                // Served: its check ran before four were pending.
-                Some((first, body)) => {
-                    assert_eq!((first, body.get(1)), (0x20, Some(&0)), "v{version}");
-                }
-                // Not answered yet: its check is pending, as the others.
-                None => {
-                    fifth
-                        .set_read_timeout(Some(Duration::from_secs(30)))
-                        .unwrap();
-                }
+            let (first, body) = read_packet(&mut fifth).expect("an answer to the probe");
+            if first == 0x20 && body == busy {
+                break;
             }
-            pending.push(fifth);
+            // Served: its check ran before four were pending.
+            assert_eq!((first, body.get(1)), (0x20, Some(&0)), "v{version}");
         }
     }
     // Another address is not affected: served, not answered busy.
