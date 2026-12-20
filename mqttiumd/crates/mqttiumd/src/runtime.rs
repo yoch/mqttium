@@ -386,6 +386,11 @@ thread_local! {
     /// test's way to a resolution that waits in the box.
     pub(super) static RESOLUTIONS_UNBOUNDED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Whether an owed read of the Will inventory is never judged overdue
+    /// on this thread (`Runtime::will_discovery_overdue`): a test's way to
+    /// the code before the overdue read raised the drain barrier.
+    pub(super) static WILL_OVERDUE_NEVER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// Whether `Runtime::settled` of this thread judges the state instead of
     /// keeping every confirming pass: set only by the tests of the wait
     /// decision, which use no std-channel peer.
@@ -2127,6 +2132,11 @@ struct Runtime<'a> {
     receipt_pressure_blocked: bool,
     last_work_scan: Instant,
     last_will_scan: Instant,
+    /// The owed read of the Will inventory was overdue at the clock of the
+    /// pass (`discover_work_at`): read so for the whole pass, the plans of
+    /// the lifecycle and the steps of their members see the same barrier.
+    /// Lowered when the read is asked.
+    will_overdue: bool,
     /// A lifecycle answer was applied since the last read of the Will
     /// inventory was asked for: an answer that may have emptied the
     /// lifecycle, after which a CONNECT waiting for its Will has the read
@@ -3972,12 +3982,15 @@ impl Runtime<'_> {
         } else {
             persist.saturating_sub(self.owner.outbox().control_persists())
         };
-        let will_connect = self.will_connect_waits();
+        let will_waits = self.will_waits_empty();
         let outbox_ops = self.owner.outbox().free_slots() / LIFECYCLE_STEP_EFFECTS;
         lifecycle_queue::External {
             route_deferred: self.route_admission_deferred(),
-            will_connect_waits: will_connect,
-            will_read_startable: self.owner.will_discovery_startable(),
+            will_waits_empty: will_waits,
+            // The read could start, or runs: the idle lifecycle waits for
+            // it either way (`Owner::will_read_waits_first`).
+            will_read_startable: self.owner.will_discovery_startable()
+                || self.owner.will_read().is_some(),
             route_retry_ready: self.deferred_retries.min(self.deferred_inputs.len()) > 0,
             persist_room: persist > 0,
             control_receipts: room.control_receipts > 0,
@@ -8717,7 +8730,7 @@ impl Runtime<'_> {
         if answer_effect.is_some() || Self::may_persist_lifecycle(input) {
             self.owner
                 .set_persist_room(self.persist_room(answer_effect));
-            let will_connect = self.will_connect_waits();
+            let will_waits = self.will_waits_empty();
             // A deadline may issue a fenced end again, which joins the
             // live lifecycle without a plan: not while the cohort is
             // closed, an eligible operation of the class that does not
@@ -8726,8 +8739,8 @@ impl Runtime<'_> {
                 && !self.lifecycle.is_empty()
                 && self.lifecycle.cohort_closed(&self.owner);
             self.owner
-                .set_lifecycle_barrier(self.route_admission_deferred() || will_connect || closed);
-            self.owner.set_will_read_first(will_connect);
+                .set_lifecycle_barrier(self.route_admission_deferred() || will_waits || closed);
+            self.owner.set_will_read_first(will_waits);
         }
         // Any of these steps may emit a business `Persist`, a resolution
         // or a Will read. The answer this step disposes of is out of its
@@ -9078,8 +9091,9 @@ impl Runtime<'_> {
     fn other_input_settled(&mut self, facts: &StepFacts, absorbed: bool) -> Result<(), Failure> {
         if let Some(operation) = facts.lifecycle_result {
             self.lifecycle_result_applied(operation, facts.lifecycle_settled);
-            if self.will_connect_waits() {
-                self.ask_will_read_for_connect();
+            let overdue = self.will_discovery_overdue();
+            if overdue || self.will_connect_waits() {
+                self.ask_will_read_for_connect(overdue);
             }
         }
         // Only a transition the owner applied moves the Wills on.
@@ -10782,14 +10796,50 @@ impl Runtime<'_> {
         );
         !self.will_pending_connects.is_empty()
     }
-    /// While a CONNECT waits for its Will, an answer that empties the
-    /// lifecycle asks for the read of the Will inventory at once, without
-    /// the poll's throttle (`discover_work_at`); the owner admits no
-    /// operation to the idle lifecycle until the read has started
-    /// (`Owner::set_will_read_first`).
+    /// Whether the owed read of the Will inventory is overdue: only a live
+    /// lifecycle keeps the owner from starting it
+    /// (`Owner::will_discovery_ready_ignoring_lifecycle`) and, at the clock
+    /// of the pass, the discovery's throttle had passed since the last read
+    /// was asked (`will_discovery_overdue_at`). The
+    /// drain barrier is raised meanwhile (record 0069): overlapping
+    /// operations of unrelated clients would otherwise keep the lifecycle
+    /// live, and the Will of a client that does not reconnect unpublished,
+    /// for as long as they come. Not before the throttle: a read is owed
+    /// from start-up, and the poll that asks for it on an idle lifecycle
+    /// comes first.
+    fn will_discovery_overdue(&self) -> bool {
+        self.will_overdue && self.owner.will_discovery_ready_ignoring_lifecycle()
+    }
+    /// `will_discovery_overdue` judged at `now`, the clock of a pass.
+    fn will_discovery_overdue_at(&self, now: Instant) -> bool {
+        #[cfg(test)]
+        if WILL_OVERDUE_NEVER.with(std::cell::Cell::get) {
+            return false;
+        }
+        self.owner.will_discovery_ready_ignoring_lifecycle()
+            && now.saturating_duration_since(self.last_will_scan)
+                >= scalar_deadlines::WILL_DISCOVERY_THROTTLE
+    }
+    /// Whether the read of the Will inventory waits for an empty
+    /// lifecycle: a CONNECT waits for its Will, the read is overdue, or the
+    /// owner holds the idle lifecycle for the read either asked for
+    /// (`Owner::will_read_waits_first`). The drain barrier is raised and
+    /// the read goes first (ADR 0069).
+    fn will_waits_empty(&self) -> bool {
+        self.will_connect_waits()
+            || self.will_discovery_overdue()
+            || self.owner.will_read_waits_first()
+    }
+    /// While the read of the Will inventory waits for an empty lifecycle
+    /// (a CONNECT waits for its Will, or the read is `overdue`), an answer
+    /// that empties the lifecycle asks for the read at once, without the
+    /// poll's throttle (`discover_work_at`); the owner admits no operation
+    /// to the idle lifecycle until the read is answered
+    /// (`Owner::set_will_read_first`). An overdue read asked restarts the
+    /// throttle: one drain per throttle at most.
     #[cold]
     #[inline(never)]
-    fn ask_will_read_for_connect(&mut self) {
+    fn ask_will_read_for_connect(&mut self, overdue: bool) {
         if self.will_discovery_startable()
             && self.control_room() != 0
             && !self
@@ -10802,10 +10852,15 @@ impl Runtime<'_> {
             // for it: the next one without the throttle waits for another
             // answer (`will_read_prompt`).
             self.lifecycle_answered_since_scan = false;
+            if overdue {
+                self.last_will_scan = crate::mono::now();
+                self.will_overdue = false;
+            }
             self.control_inputs.push_back(Input::DiscoverWills);
         }
     }
     fn discover_work_at(&mut self, now: Instant) {
+        self.will_overdue = self.will_discovery_overdue_at(now);
         // A read of the Will inventory is asked for only while one is owed
         // (`will_discovery_owed`): an idle broker reads none.
         // While a CONNECT waits for its Will, the read is asked for as soon
@@ -10823,6 +10878,7 @@ impl Runtime<'_> {
                 .any(|input| matches!(input, Input::DiscoverWills))
         {
             self.last_will_scan = now;
+            self.will_overdue = false;
             self.lifecycle_answered_since_scan = false;
             self.control_inputs.push_back(Input::DiscoverWills);
         }

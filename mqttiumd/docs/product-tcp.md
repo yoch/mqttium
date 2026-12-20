@@ -1307,7 +1307,10 @@ establish nonexecution. The session, message reference and receipt limits
 remain unchanged. Full intention storage refuses a new Will CONNECT.
 Fanout or message-capacity pressure retains Pending state and emits a bounded
 `will_deferred` cause; it never truncates the target set. The inventory is read
-one row at a time, only while a read is owed: a deferred Will is read again one
+one row at a time, only while a read is owed. Session lifecycle operations in
+flight delay an owed read by at most 100 ms after the last read was asked and one
+drain of the operations then in flight: from then on none joins them, and none
+starts until the read is answered (record 0069). A deferred Will is read again one
 resolution delay later (record 0071), or as soon as the core observes the capacity
 it waits for released, whichever comes first: a Will deferred for its fan-out when
 an UNSUBSCRIBE or a subscription replacement removes or replaces a route; one

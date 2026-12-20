@@ -589,7 +589,7 @@ fn settle(mut d: D) -> Result<D, Violation> {
         };
         let ext = External {
             route_deferred: d.route,
-            will_connect_waits: false,
+            will_waits_empty: false,
             will_read_startable: false,
             route_retry_ready: d.retry,
             persist_room: d.room > 0,

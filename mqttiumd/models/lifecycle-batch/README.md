@@ -46,15 +46,27 @@ and, the rule chosen for progress (below):
 - while a CONNECT waits for its own pending Will, the read of the Will
   inventory starts as soon as an answer empties the lifecycle, before
   any operation joins it again (`PromptWillRead`);
+- while an owed read of the Will inventory is overdue (only a live
+  lifecycle has held it since the discovery's 100 ms throttle passed), the
+  drain barrier is raised and the read is asked for as soon as an answer
+  empties the lifecycle, with no CONNECT waiting for the Will
+  (`BarrierOnWillOverdue`);
 - operations other than opens take at most `MaxConcurrent - OpenReserve`
   places (`OpenReserve`, the places reserved for opens).
 
 The barrier is not raised for every owed read of the Will inventory: one
 is owed from start-up until the first read, and the barrier would then hold
 every open alone (tried, and dropped: it also changed the schedules of the
-deterministic replays). An owed read that no CONNECT waits for is asked by
-the poll only and may wait for the end of a lifecycle wave; that delays
-the Will's publication, not a client.
+deterministic replays). It is raised for an owed read only once overdue: a
+live lifecycle has held it since the discovery's throttle (100 ms after
+the last read was asked) passed. Before that the poll asks for it on an
+idle lifecycle, as at start-up; overdue, the lifecycle drains, the read is
+asked at the answer that empties it, and no operation joins the idle
+lifecycle until its page is applied (`Owner::will_read_waits_first`). The
+overdue read asked restarts the throttle: at most one drain per 100 ms
+while a read is owed, none once no read is owed. Without it a Will that no
+reconnecting CONNECT waits for could wait for as long as overlapping
+operations of unrelated clients keep the lifecycle live.
 
 ### Rule constants and the code that implements them
 
@@ -62,7 +74,8 @@ the Will's publication, not a client.
 | - | - | - |
 | `BarrierOnRoute` | `Runtime::route_admission_deferred`, passed to `Owner::set_lifecycle_barrier` before each lifecycle step | yes |
 | `BarrierOnWillConnect` | `Runtime::will_connect_waits` (a CONNECT in `will_connects` whose Will check answered pending), passed to `Owner::set_lifecycle_barrier` with the above | yes |
-| `PromptWillRead` | `Owner::set_will_read_first` (set with the barrier): no operation joins the idle lifecycle while the owed read could start; `Runtime::ask_will_read_for_connect` asks for it after the answer that emptied the lifecycle | yes |
+| `PromptWillRead` | `Owner::set_will_read_first` (set with the barrier): no operation joins the idle lifecycle while the owed read could start or runs (`Owner::will_read_waits_first`); `Runtime::ask_will_read_for_connect` asks for it after the answer that emptied the lifecycle | yes |
+| `BarrierOnWillOverdue` | `Runtime::will_discovery_overdue` (`Owner::will_discovery_ready_ignoring_lifecycle` and the throttle passed since `last_will_scan`), in `Runtime::will_waits_empty` with `Runtime::will_connect_waits`: the barrier, the read first, and the ask after the answer that emptied the lifecycle, which restarts the throttle; `Runtime::will_discovery_due` wakes the coordinator when the read becomes overdue | yes |
 | `OpenReserve` | `LIFECYCLE_OPEN_RESERVE` (4 of 16) in `Owner::lifecycle_joins`, and in the set the runtime's lifecycle choice forms (`LifecycleQueue::decide`) | yes |
 | `ExpiryPerPass` | none since the lifecycle choice: no budget of expiries is offered per pass. `SESSION_EXPIRY_PER_TURN` (16) now bounds only how many due expiries `Runtime::expire_sessions` queues per pass; they are admitted by the choice (below) | no |
 | `BarrierOnOpen` | none: a waiting open raising the barrier, explored and not kept | no |
@@ -102,7 +115,7 @@ follow-up, which joins the live flights without a new admission.
 | `RouteQuiescence` | no lifecycle flight beside a pending subscription change |
 | `OpenServedWithin` | (SpecProgress) the unrelated open commits within `Bound` group commits |
 | `PublicationServedWithin` | (SpecProgress) the held PUBLISH is admitted within `PubBound` group commits |
-| `WillDiscoveredWithin` | (SpecProgress) a CONNECT waiting for its own pending Will during an expiry wave sees the read of the Will inventory start within `PubBound` group commits (the group commits are counted only while it waits) |
+| `WillDiscoveredWithin` | (SpecProgress) a CONNECT waiting for its own pending Will during an expiry wave sees the read of the Will inventory start within `PubBound` group commits (the group commits are counted only while it waits), and so does an owed read once overdue, with no CONNECT waiting (counted from `WillOverdue`) |
 
 ## Configurations
 
@@ -139,14 +152,18 @@ no flight live.
 | `progress-batched-rule-without-will-connect` | the rule as first shipped: route barrier and reserve only | `WillDiscoveredWithin` violated | the same: no deferred packet, no barrier | the same runtime test (fails on that code) |
 | `progress-batched-will-barrier-without-prompt` | the barrier for the waiting CONNECT, the read asked by the poll only | `WillDiscoveredWithin` violated | the lifecycle empties after an answer and the next pass refills it (an idle lifecycle admits anything) before the poll comes | the same runtime test (fails without `Owner::set_will_read_first` and the ask) |
 | `progress-batched-will-prompt-without-barrier` | the prompt read without the barrier | `WillDiscoveredWithin` violated | the lifecycle never empties | the same runtime test (fails without `Runtime::will_connect_waits` in the barrier) |
-| `progress-batched-rule` | the shipped rule (`BarrierOnRoute`, `BarrierOnWillConnect`, `PromptWillRead`, reserve 1), open, PUBLISH, an owed Will read and no reconnect, `Bound = 1` | pass, with every safety invariant | | the tests above |
+| `progress-batched-will-overdue-starved` | the rule before the overdue read (`BarrierOnRoute`, `BarrierOnWillConnect`, `PromptWillRead`, reserve 1), an owed Will read and no reconnect, no open, no PUBLISH | `WillDiscoveredWithin` violated | the read becomes overdue; the lifecycle is refilled after each answer before it empties, and the read waits for the whole wave | `an_overdue_will_read_drains_a_lifecycle_kept_live_by_unrelated_opens` (runtime; its plant `an_owed_will_read_never_overdue_waits_for_the_stream_of_opens` keeps the starvation), `an_owed_will_read_starts_while_unrelated_opens_overlap` (core) |
+| `progress-batched-will-overdue` | the same with `BarrierOnWillOverdue` | pass, with every safety invariant | | the same tests |
+| `progress-batched-rule` | the shipped rule (`BarrierOnRoute`, `BarrierOnWillConnect`, `PromptWillRead`, `BarrierOnWillOverdue`, reserve 1), open, PUBLISH, an owed Will read and no reconnect, `Bound = 2` | pass, with every safety invariant | | the tests above |
 | `progress-batched-rule-will-connect` | the shipped rule, open, PUBLISH, owed Will read and a reconnect waiting for it, `Bound = 2` | pass, with every safety invariant | | the tests above |
 
 With a reconnect waiting for its Will before the first pass, the barrier
 holds the unrelated open for one drain: it is served within 2 group
 commits, not 1 (`progress-batched-rule` with the reconnect fails
-`OpenServedWithin` at `Bound = 1`). That is the cost of the rule; the open
-is not starved.
+`OpenServedWithin` at `Bound = 1`). So does an owed read once overdue,
+with no reconnect: `progress-batched-rule` holds at `Bound = 2` and fails
+at `Bound = 1` since `BarrierOnWillOverdue` (it held at 1 before). That is
+the cost of the rule; the open is not starved.
 
 Explored and not kept: a barrier raised by a waiting open instead of the
 reserve admits the open only after a drain and one more group (3 group
@@ -162,6 +179,9 @@ group, so 4 095 simultaneous expiries need 342 group commits instead of
 256 (one per expiry in the released design). The barrier costs one drain
 per wave of held route admissions: while one waits the lifecycle forms no
 group beside a live one, which is the released behaviour, never worse.
+The overdue Will read costs at most one drain and one read of the Will
+inventory per 100 ms while a read is owed and a live lifecycle holds it,
+and nothing while none is owed.
 
 The sidecar lists the same tests under `counterexample_tests` and `replays`;
 the core tests are in `crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs`,
@@ -179,6 +199,11 @@ the runtime tests in `crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
 - Will publication, the retried Will check of the waiting CONNECT and its
   open are not modelled: the reconnect counts as answered once the read
   starts. The runtime test checks the reconnect's CONNACK end to end.
+- The read is atomic: the hold of the idle lifecycle while it runs
+  (`Owner::will_read_waits_first`, until its page is applied) is checked by
+  the core test `an_owed_will_read_starts_while_unrelated_opens_overlap`,
+  not by the model. The throttle is not timed: an owed read may become
+  overdue at any moment (`WillOverdue`).
 - One held PUBLISH
   (progress) and one subscription change (safety) stand for the route
   admissions that wait while a lifecycle flight is live; the PUBLISH is
@@ -275,5 +300,6 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `WillOwed` | an end stores a pending Will: `Owner::will_discovery_owed` | see the sidecar's `replays` |
 | `ReconnectArrives` | a CONNECT whose Will check answers pending waits in the runtime's `will_connects` (`Runtime::will_connect_waits`) | see the sidecar's `replays` |
 | `WillPoll` | `Runtime::discover_work_at` queues the read when `Owner::will_discovery_startable` | see the sidecar's `replays` |
-| `ProgressApply` | `Owner::apply_session`, then the deferred packets retried first, and, when a CONNECT waits for its Will, the read started before any operation joins the emptied lifecycle (`Owner::set_will_read_first`, `Runtime::ask_will_read_for_connect`) | see the sidecar's `replays` |
+| `WillOverdue` | the throttle passes while a live lifecycle holds the owed read: `Runtime::will_discovery_overdue` becomes true, at the instant `Runtime::will_discovery_due` wakes the coordinator for | see the sidecar's `replays` |
+| `ProgressApply` | `Owner::apply_session`, then the deferred packets retried first, and, when a CONNECT waits for its Will or the read is overdue, the read started before any operation joins the emptied lifecycle (`Owner::set_will_read_first`, `Runtime::ask_will_read_for_connect`) | see the sidecar's `replays` |
 | `ProgressDone` | quiescence | see the sidecar's `replays` |

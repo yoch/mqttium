@@ -684,7 +684,7 @@ impl Runtime<'_> {
             DeadlineSource::SessionExpiry => self.session_wait_until(now),
             DeadlineSource::Tick => self.tick_bound(now),
             DeadlineSource::Maintenance => self.maintenance_due(now),
-            DeadlineSource::WillDiscovery => self.will_discovery_due(),
+            DeadlineSource::WillDiscovery => self.will_discovery_due(now),
             DeadlineSource::WillBarrier => self.will_barrier_due(now),
             DeadlineSource::DirectSnapshot => self.writer.next_snapshot_due(),
             DeadlineSource::MessageExpiry => self.message_expiry_due(now),
@@ -874,7 +874,10 @@ impl Runtime<'_> {
                 DeadlineSource::MessageExpiry,
                 stored.fresh_sweep.filter(|_| !self.empty_sweep_skipped()),
             ),
-            will_discovery: read_source(DeadlineSource::WillDiscovery, self.will_discovery_due()),
+            will_discovery: read_source(
+                DeadlineSource::WillDiscovery,
+                self.will_discovery_due(now),
+            ),
             direct_snapshot: read_source(
                 DeadlineSource::DirectSnapshot,
                 self.writer.next_snapshot_due(),

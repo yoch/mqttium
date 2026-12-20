@@ -313,6 +313,11 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
                 "the Will was never stored pending; {}",
                 runtime.rest_report()
             );
+            // The throttle restarted at every pass: the owed read is never
+            // overdue, so that only the reconnect's rule drains the
+            // lifecycle.
+            runtime.last_will_scan = crate::mono::now();
+            runtime.will_overdue = false;
             runtime.writer_results().unwrap();
             runtime.connections().unwrap();
             runtime.drain_inputs().unwrap();
@@ -336,6 +341,8 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
                 runtime.owner.lifecycle_count(),
                 runtime.rest_report()
             );
+            runtime.last_will_scan = crate::mono::now();
+            runtime.will_overdue = false;
             runtime.writer_results().unwrap();
             runtime.connections().unwrap();
             runtime.drain_inputs().unwrap();
@@ -368,7 +375,7 @@ fn a_committed_answer_that_empties_the_lifecycle_asks_for_the_will_read_at_once(
             // would not sleep for the throttle.
             if runtime.will_discovery_startable() && !queued(runtime) {
                 eligible += 1;
-                let due = runtime.will_discovery_due();
+                let due = runtime.will_discovery_due(frozen_now());
                 assert!(
                     due.is_some_and(|due| due <= frozen_now()),
                     "the Will discovery is not due while a CONNECT waits for its Will: {due:?} at {:?}",

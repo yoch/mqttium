@@ -557,6 +557,7 @@ fn with_runtime_at(
         receipt_pressure_blocked: false,
         last_work_scan: Instant::now(),
         last_will_scan: Instant::now(),
+        will_overdue: false,
         lifecycle_answered_since_scan: false,
         last_maintenance_flush: Instant::now(),
         maintenance_needed: false,
@@ -11743,6 +11744,7 @@ fn direct_runtime<'a>(
         receipt_pressure_blocked: false,
         last_work_scan: Instant::now(),
         last_will_scan: Instant::now(),
+        will_overdue: false,
         lifecycle_answered_since_scan: false,
         last_maintenance_flush: Instant::now(),
         maintenance_needed: false,
@@ -12182,6 +12184,8 @@ mod native_bounds;
 mod open_resolution;
 #[path = "runtime_tests/output_end.rs"]
 mod output_end;
+#[path = "runtime_tests/overdue_will.rs"]
+mod overdue_will;
 #[path = "runtime_tests/page_admission.rs"]
 mod page_admission;
 #[path = "runtime_tests/parked_heads.rs"]

@@ -176,11 +176,19 @@ impl Owner {
     /// change pending. A request for one meanwhile changes nothing.
     #[must_use]
     pub fn will_discovery_startable(&self) -> bool {
+        self.will_discovery_ready_ignoring_lifecycle() && self.lifecycle.is_empty()
+    }
+    /// Whether a read of the Will inventory is owed and only a live
+    /// session lifecycle operation keeps the owner from starting it
+    /// (`will_discovery_startable` without the empty lifecycle): the
+    /// runtime raises the drain barrier for a read held so for too long
+    /// (record 0069).
+    #[must_use]
+    pub fn will_discovery_ready_ignoring_lifecycle(&self) -> bool {
         !self.wills.gated
             && self.wills.owed()
             && self.wills.read.is_none()
             && self.wills.flight.is_none()
-            && self.lifecycle.is_empty()
             && !self.pubsub.control_pending()
     }
     /// Holds (`true`) or releases the planning of Will publications while
@@ -642,6 +650,8 @@ impl Owner {
                 retry,
             } => {
                 self.wills.read = None;
+                // The read the idle lifecycle waited for is answered.
+                self.will_read_first = false;
                 self.wills.after = next;
                 self.wills.deferred = deferred;
                 self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
@@ -654,6 +664,7 @@ impl Owner {
             }
             Change::Submit(mut flight) => {
                 self.wills.read = None;
+                self.will_read_first = false;
                 if let Some(queue) = flight.queue.take() {
                     self.apply_queue(flight.in_flight.operation, *queue, oracle);
                 }

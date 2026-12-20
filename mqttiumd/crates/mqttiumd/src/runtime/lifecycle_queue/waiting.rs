@@ -961,10 +961,10 @@ impl LifecycleQueue {
         {
             return Decided::new(Decision::Hold, walked, reads);
         }
-        if empty && ((ext.will_connect_waits && ext.will_read_startable) || ext.route_retry_ready) {
+        if empty && ((ext.will_waits_empty && ext.will_read_startable) || ext.route_retry_ready) {
             return Decided::new(Decision::Hold, walked, reads);
         }
-        let barrier = ext.route_deferred || ext.will_connect_waits;
+        let barrier = ext.route_deferred || ext.will_waits_empty;
         if !empty && (barrier || live.len() >= limits.places || live.iter().any(|f| f.exclusive)) {
             return Decided::new(Decision::Hold, walked, reads);
         }

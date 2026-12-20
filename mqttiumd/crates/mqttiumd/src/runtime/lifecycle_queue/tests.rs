@@ -238,7 +238,7 @@ impl St {
     fn ext(&self) -> External {
         External {
             route_deferred: self.route,
-            will_connect_waits: self.will_waits,
+            will_waits_empty: self.will_waits,
             will_read_startable: self.will_startable,
             route_retry_ready: self.retry,
             persist_room: self.persist,
@@ -2202,7 +2202,7 @@ fn f7_a_scan_reads_the_whole_class() {
     };
     let ext = External {
         route_deferred: false,
-        will_connect_waits: false,
+        will_waits_empty: false,
         will_read_startable: false,
         route_retry_ready: false,
         persist_room: true,

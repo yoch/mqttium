@@ -118,9 +118,11 @@ pub(super) struct External {
     /// A deferred PUBLISH, SUBSCRIBE or UNSUBSCRIBE waits for the
     /// lifecycle to empty.
     pub(super) route_deferred: bool,
-    /// A CONNECT waits for its own Will, still stored.
-    pub(super) will_connect_waits: bool,
-    /// The owed read of the Will inventory could start.
+    /// The read of the Will inventory waits for the lifecycle to empty: a
+    /// CONNECT waits for its own Will, still stored, or the owed read is
+    /// overdue (`Runtime::will_waits_empty`).
+    pub(super) will_waits_empty: bool,
+    /// The owed read of the Will inventory could start, or runs.
     pub(super) will_read_startable: bool,
     /// A deferred route packet can be retried now (read by the corrected
     /// rules only: it goes before a new lifecycle operation).
@@ -346,10 +348,10 @@ fn choose<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
         return (Decision::Nothing, None);
     }
     let empty = live.is_empty();
-    if empty && ext.will_connect_waits && ext.will_read_startable {
+    if empty && ext.will_waits_empty && ext.will_read_startable {
         return (Decision::Hold, None);
     }
-    if !empty && (ext.route_deferred || ext.will_connect_waits) {
+    if !empty && (ext.route_deferred || ext.will_waits_empty) {
         return (Decision::Hold, None);
     }
     if !ext.persist_room || !ext.control_receipts || live.fenced_full(limits) {
@@ -475,12 +477,12 @@ fn choose_corrected<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
     if !ext.persist_room || !ext.control_receipts || live.fenced_full(limits) {
         return (Decision::Hold, None);
     }
-    if empty && ((ext.will_connect_waits && ext.will_read_startable) || ext.route_retry_ready) {
+    if empty && ((ext.will_waits_empty && ext.will_read_startable) || ext.route_retry_ready) {
         return (Decision::Hold, None);
     }
     if !empty
         && (ext.route_deferred
-            || ext.will_connect_waits
+            || ext.will_waits_empty
             || live.flights.len() >= limits.places
             || live.flights.iter().any(|f| f.exclusive))
     {
@@ -559,10 +561,10 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
     if !ext.persist_room || !ext.control_receipts || ext.room == 0 || live.fenced_full(limits) {
         return Planned::Hold;
     }
-    if empty && ((ext.will_connect_waits && ext.will_read_startable) || ext.route_retry_ready) {
+    if empty && ((ext.will_waits_empty && ext.will_read_startable) || ext.route_retry_ready) {
         return Planned::Hold;
     }
-    let barrier = ext.route_deferred || ext.will_connect_waits;
+    let barrier = ext.route_deferred || ext.will_waits_empty;
     if !empty
         && (barrier
             || live.flights.len() >= limits.places

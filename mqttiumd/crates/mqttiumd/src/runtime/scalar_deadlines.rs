@@ -201,10 +201,16 @@ impl Runtime<'_> {
     /// When `discover_work_at` queues the Will inventory read owed: its
     /// throttle after the last. Nothing while none can start (none owed,
     /// or the owner would discard it: `will_discovery_startable`), while
-    /// one is queued, or while the control lane has no room.
-    pub(super) fn will_discovery_due(&self) -> Option<Instant> {
-        if !self.will_discovery_startable()
-            || self.control_room() == 0
+    /// one is queued, or while the control lane has no room. A read held
+    /// only by a live lifecycle is due at the same instant, while it is
+    /// still to come: there it becomes overdue and raises the drain
+    /// barrier (`will_discovery_overdue`); after, the lifecycle answers
+    /// that drain it ask for the read.
+    pub(super) fn will_discovery_due(&self, now: Instant) -> Option<Instant> {
+        if !self.will_discovery_startable() {
+            return self.will_overdue_due(now);
+        }
+        if self.control_room() == 0
             || self
                 .control_inputs
                 .iter()
@@ -219,6 +225,17 @@ impl Runtime<'_> {
             return Some(self.last_will_scan);
         }
         self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
+    }
+
+    /// The instant an owed read held only by a live lifecycle becomes
+    /// overdue, while it is still to come (`will_discovery_due`).
+    fn will_overdue_due(&self, now: Instant) -> Option<Instant> {
+        if !self.owner.will_discovery_ready_ignoring_lifecycle() {
+            return None;
+        }
+        self.last_will_scan
+            .checked_add(WILL_DISCOVERY_THROTTLE)
+            .filter(|&at| at > now)
     }
 
     /// When `pump_will_connects` has work: the earliest retry of a pending
@@ -441,6 +458,11 @@ impl Runtime<'_> {
                     self.last_will_scan + Duration::from_millis(100)
                 },
             ));
+        } else if !self.will_discovery_startable()
+            && let Some(at) = self.will_overdue_due(now)
+        {
+            // Still to come: the instant the held read becomes overdue.
+            owed.push((DeadlineSource::WillDiscovery, at));
         }
         // The Will barriers: `pump_will_connects`, which closes an
         // incumbent still open for a pending CONNECT, and sends a barrier
