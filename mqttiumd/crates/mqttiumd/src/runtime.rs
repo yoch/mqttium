@@ -4012,6 +4012,18 @@ impl Runtime<'_> {
         if self.hold_lifecycle_plan {
             return Ok(false);
         }
+        // An unplanned open past its budget is expired before the choice
+        // could plan it.
+        let overdue: Vec<_> = self
+            .lifecycle
+            .all()
+            .filter(|w| lane::is_open(&w.input))
+            .filter_map(|w| w.connection)
+            .filter(|&generation| self.connect_overdue(generation))
+            .collect();
+        for generation in overdue {
+            self.expire_overdue(generation)?;
+        }
         if self.lifecycle_settle_due {
             self.settle_lifecycle_closes();
         }
@@ -10059,6 +10071,13 @@ impl Runtime<'_> {
         match response {
             ControlResponse::WillBarrier { connection, result } => {
                 let pending = result?;
+                // An attempt past its budget is expired before its answer
+                // could queue its open; the answer is then ignored.
+                if self.will_connects.contains_key(&connection)
+                    && self.expire_overdue(connection)?
+                {
+                    return Ok(());
+                }
                 // The incumbent is resolved again, by Client Identifier: the
                 // answer may come after the barrier was sent while none
                 // was there.
@@ -10976,6 +10995,10 @@ impl Runtime<'_> {
                             if !self.end_authenticating(generation) {
                                 continue;
                             }
+                            if self.connect_overdue(generation) {
+                                self.check_overdue(generation, &connect)?;
+                                continue;
+                            }
                             self.auth.decided(generation, decision);
                             self.connect(generation, *connect)?;
                             self.auth.take_decided(generation);
@@ -10986,6 +11009,13 @@ impl Runtime<'_> {
                     if !self.end_authenticating(generation) {
                         continue;
                     }
+                    // A verdict read past the budget does not advance its
+                    // CONNECT: it is answered as one whose check had not
+                    // ended at its deadline.
+                    if self.connect_overdue(generation) {
+                        self.check_overdue(generation, &connect)?;
+                        continue;
+                    }
                     self.auth.decided(generation, decision);
                     self.connect(generation, *connect)?;
                     self.auth.take_decided(generation);
@@ -10993,6 +11023,24 @@ impl Runtime<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A CONNECT whose verdict is read past its budget: answered busy as
+    /// at its deadline with the check unended (`check_deadline`).
+    fn check_overdue(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &codec::Connect,
+    ) -> Result<(), Failure> {
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            peer.version = Some(connect.version);
+        }
+        self.connect_refusal(
+            generation,
+            "check_deadline",
+            crate::auth::gate::BUSY,
+            connect.max_packet_size as usize,
+        )
     }
 
     /// Whether the listener of `generation` offers credentials
@@ -11543,6 +11591,34 @@ impl Runtime<'_> {
             .is_some_and(|cold| cold.takeover_begun)
     }
 
+    /// Whether the CONNECT of `generation`, taken and not answered, is
+    /// past its budget at the turn's clock (`clock_now`), the instant the
+    /// deadline sweep of the same turn judges it at (`peer_deadline_check`).
+    /// The budget is a cutoff: such an attempt is expired, never advanced.
+    fn connect_overdue(&self, generation: ConnectionGeneration) -> bool {
+        let now = self.clock_now();
+        self.peers.get(&generation).is_some_and(|peer| {
+            peer.connect_taken()
+                && (peer.pending || !peer.connected)
+                && peer.closing().is_none()
+                && peer
+                    .connect_at(self.started, self.limits.settings.bounds.connect)
+                    .is_some_and(|at| now >= at)
+        })
+    }
+
+    /// Expires the attempt of `generation` by the deadline sweep's path
+    /// when it is past its budget (`connect_overdue`), before anything
+    /// advances it: true when it was expired.
+    fn expire_overdue(&mut self, generation: ConnectionGeneration) -> Result<bool, Failure> {
+        if !self.connect_overdue(generation) {
+            return Ok(false);
+        }
+        let now = self.clock_now();
+        self.peer_deadline_check(generation, now, false, true)?;
+        Ok(true)
+    }
+
     /// At its CONNECT deadline, the attempt of `generation` withdrawn if
     /// the broker can still cancel it for certain, and the stage it was
     /// withdrawn from: waiting for the Will lookup of its Client
@@ -11917,7 +11993,10 @@ impl Runtime<'_> {
         let mut foreign = Vec::new();
         let mut barriers = 0;
         for (connection, pending) in &self.will_connects {
-            if pending.awaiting || pending.retry_at > now {
+            // One past its budget is left to the deadline sweep, which
+            // follows in the same visit (`connections_at`): no lookup sent
+            // and no incumbent closed for it.
+            if pending.awaiting || pending.retry_at > now || self.connect_overdue(*connection) {
                 continue;
             }
             let client = pending.connect.client_id.as_slice();

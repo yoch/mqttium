@@ -795,13 +795,24 @@ impl Runtime<'_> {
         self.owner.set_will_gated(false);
         self.continue_will_discovery()?;
         for (generation, connect) in held {
-            if self
+            if !self
                 .peers
                 .get(&generation)
                 .is_some_and(|peer| peer.retire_code().is_none() && peer.closing().is_none())
             {
-                self.connect_admitted(generation, connect)?;
+                continue;
             }
+            // One past its budget is not admitted: answered as at its
+            // deadline while held.
+            if self.connect_overdue(generation) {
+                if self.takeover_begun(generation) {
+                    self.close_decided(generation, "connect_deadline")?;
+                } else {
+                    self.reload_busy(generation, &connect)?;
+                }
+                continue;
+            }
+            self.connect_admitted(generation, connect)?;
         }
         Ok(())
     }

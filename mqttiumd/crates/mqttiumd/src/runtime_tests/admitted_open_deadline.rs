@@ -644,12 +644,15 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
         served_until(runtime, &clock, &label, |r| r.reload_holds(successor));
         if let AfterReloadHold::SecondLookup = after {
             // The store answers again: the reload's deferred page is sent
-            // again after its pause, and the event ends well before the
-            // deadline.
+            // again after its pause, and the event ends. The writer is
+            // waited for on the real clock; the virtual one moves only to a
+            // retry instant (the page's, or the lookup's), well inside the
+            // budget.
             runtime.reload.test_deferrals = 0;
+            let patience = Instant::now() + PATIENCE;
             while runtime.reload.event.is_some() || runtime.held_barrier.is_none() {
                 assert!(
-                    clock.now() < taken + CONNECT_DEADLINE / 2,
+                    Instant::now() < patience && clock.now() < taken + CONNECT_DEADLINE / 2,
                     "{label}: the reload did not end: {:?}, waits for its lookup {:?}, \
                      its requests {}, closing {}",
                     runtime.reload_pages(),
@@ -662,8 +665,19 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
                     ended(runtime, successor)
                 );
                 runtime.turn_at(clock.now()).unwrap();
-                thread::sleep(Duration::from_millis(1));
-                clock.advance(Duration::from_millis(10));
+                let lookup_retry = runtime
+                    .will_connects
+                    .get(&successor)
+                    .filter(|p| !p.awaiting && p.retry_at > clock.now())
+                    .map(|p| p.retry_at);
+                if runtime.reload_pages().is_some_and(|(.., retry)| retry) {
+                    // The page's pause (`reload::PAGE_RETRY`).
+                    clock.advance(Duration::from_millis(50));
+                } else if let Some(at) = lookup_retry {
+                    clock.advance(at - clock.now());
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
             assert!(
                 runtime.will_connects.contains_key(&successor),
@@ -758,11 +772,26 @@ fn a_withdrawn_attempt_does_not_hold_back_a_successor_of_its_client_id() {
             "the second CONNECT's time left at the first's deadline"
         );
         clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
-        runtime.connections_at(clock.now()).unwrap();
+        // No settlement is due and a close input waits refused: the
+        // withdrawal, alone, makes the settlement due and lets the refused
+        // close be tried again.
+        runtime.lifecycle_settle_due = false;
+        runtime.closing_inputs.refuse_back(Input::ConnectionClosed {
+            connection: ConnectionGeneration::new(u64::MAX - 1),
+        });
+        assert_eq!(runtime.closing_inputs.refused(), 1);
+        runtime
+            .peer_deadline_check(first, clock.now(), false, true)
+            .unwrap();
         assert!(
             runtime.peers[&first].closing().is_some(),
             "{label}: the first was not answered at its deadline"
         );
+        assert!(
+            runtime.lifecycle_settle_due && runtime.closing_inputs.refused() == 0,
+            "{label}: the withdrawal did not signal that closes may settle"
+        );
+        runtime.closing_inputs.retain(|_| false);
         // The refusal's flush is held: the first's connection is not
         // visited again. The next pump of the Will lookups sends the
         // second's.
@@ -786,4 +815,125 @@ fn a_withdrawn_attempt_does_not_hold_back_a_successor_of_its_client_id() {
         }
         drop(first_client);
     });
+}
+
+/// What advances a CONNECT after the turn's clock passed its budget.
+#[derive(Clone, Copy, Debug)]
+enum LateAdvance {
+    /// The positive verdict of its password check, finished after the
+    /// budget and read after it.
+    Verdict,
+    /// The end of the policy reload that held it, read after the budget.
+    ReloadEnd,
+}
+
+/// The budget is a cutoff: a CONNECT of the ClientID of a live incumbent
+/// whose deadline has passed is not advanced by what the coordinator reads
+/// late, its check's verdict or the end of the reload that held it. At its
+/// deadline nothing was done for it: it is answered busy, and the
+/// incumbent, never displaced, stays connected.
+fn a_late_advance_does_not_displace_an_incumbent(advance: LateAdvance) {
+    use super::reconcile_schedules::{ALICE, alice, configure, write_config_of};
+    with_runtime(128, |runtime, directory| {
+        let label = format!("{advance:?}");
+        let client_id = b"late-advance";
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        let (incumbent, mut incumbent_client) = peer(runtime);
+        runtime
+            .wait_for_credentials(incumbent, alice(client_id, codec::Version::V5))
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers[&incumbent].connected
+        });
+        assert_eq!(
+            read_frame(&mut incumbent_client).1.get(1),
+            Some(&0),
+            "{label}: the incumbent's CONNACK"
+        );
+        let clock = crate::mono::Frozen::at(Instant::now());
+        if let LateAdvance::ReloadEnd = advance {
+            runtime.reload.test_deferrals = u32::MAX;
+            write_config_of(
+                directory,
+                &[ALICE],
+                Some("user alice\ntopic read nothing/#\n"),
+            );
+            runtime.reload.request.raise();
+            runtime.reload_if_asked().unwrap();
+            assert!(runtime.reload.event.is_some(), "{label}: no reload");
+        }
+        let (successor, mut client) = accepted_peer(runtime);
+        let taken = clock.now();
+        let hashed = runtime.auth.pool_counts().0;
+        runtime
+            .wait_for_credentials(successor, alice(client_id, codec::Version::V5))
+            .unwrap();
+        // Its check finishes on the workers, unread.
+        let patience = Instant::now() + PATIENCE;
+        while runtime.auth.pool_counts().0 == hashed {
+            assert!(Instant::now() < patience, "{label}: the check did not run");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(50));
+        if let LateAdvance::ReloadEnd = advance {
+            // The verdict read inside the budget: the reload holds it.
+            served_until(runtime, &clock, &label, |r| r.reload_holds(successor));
+        }
+        assert!(
+            !ended(runtime, incumbent) && !ended(runtime, successor),
+            "{label}: decided before the deadline"
+        );
+        clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
+        if let LateAdvance::ReloadEnd = advance {
+            // The store answers again; the coordinator reads the reload's
+            // end past the deadline, before any judgment of it.
+            runtime.reload.test_deferrals = 0;
+            let patience = Instant::now() + PATIENCE;
+            while runtime.reload.event.is_some() {
+                assert!(
+                    Instant::now() < patience,
+                    "{label}: the reload did not end: {:?}",
+                    runtime.reload_pages()
+                );
+                runtime.writer_results().unwrap();
+                runtime.reload_progress(clock.now()).unwrap();
+                thread::sleep(Duration::from_millis(1));
+                // A deferred page waits for its retry.
+                clock.advance(Duration::from_millis(50));
+            }
+        }
+        runtime.turn_at(clock.now()).unwrap();
+        assert!(
+            ended(runtime, successor),
+            "{label}: the successor is still pending past its deadline"
+        );
+        assert!(
+            runtime.peers.get(&incumbent).is_some_and(|p| p.connected)
+                && !ended(runtime, incumbent),
+            "{label}: the incumbent was displaced"
+        );
+        runtime.reload.test_deferrals = 0;
+        served_until(runtime, &clock, &label, |r| {
+            !r.peers.contains_key(&successor) && r.reload.event.is_none()
+        });
+        assert_eq!(
+            read_to_end(&mut client, &label),
+            busy_connack(codec::Version::V5, 0x89),
+            "{label}: the successor's answer"
+        );
+        assert!(
+            runtime.peers.get(&incumbent).is_some_and(|p| p.connected),
+            "{label}: the incumbent was displaced"
+        );
+    });
+}
+
+#[test]
+fn a_verdict_read_past_the_deadline_does_not_displace_an_incumbent() {
+    a_late_advance_does_not_displace_an_incumbent(LateAdvance::Verdict);
+}
+
+#[test]
+fn a_reload_end_read_past_the_deadline_does_not_displace_an_incumbent() {
+    a_late_advance_does_not_displace_an_incumbent(LateAdvance::ReloadEnd);
 }
