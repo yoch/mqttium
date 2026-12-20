@@ -684,12 +684,50 @@ struct Log {
     /// Tests: the next sync of the file fails, once, after its write.
     #[cfg(test)]
     fail_sync: bool,
+    /// Tests: the next append of a record of this kind fails, once, after
+    /// it took its sequence and was formatted.
+    #[cfg(test)]
+    fail_append: Option<&'static str>,
+    /// Tests: once a record of this kind is offered, each sink owes the
+    /// announcement of this many drops, as if this offer resumed it.
+    #[cfg(test)]
+    owe_at: Option<(&'static str, u64)>,
 }
 impl Events {
     /// Makes the next sync of the file fail, once, after its write.
     #[cfg(test)]
     pub(crate) fn fail_next_sync_for_test(&self) {
         self.log_for_test().lock().unwrap().fail_sync = true;
+    }
+
+    /// Makes the next append of a record of `kind` to the file fail, once.
+    #[cfg(test)]
+    pub(crate) fn fail_next_append_for_test(&self, kind: &'static str) {
+        self.log_for_test().lock().unwrap().fail_append = Some(kind);
+    }
+
+    /// A journal on the file at `path` and on one sink writing to `out`.
+    #[cfg(test)]
+    pub(crate) fn open_with_sink_for_test(
+        path: &Path,
+        out: Box<dyn Write + Send>,
+    ) -> io::Result<Self> {
+        let sink = Sink::to_writer("stdout", out)?;
+        let file = Self::open_file(path, MAX_LOG)?;
+        Ok(Self::from_outputs(
+            Some(file),
+            vec![sink],
+            Level::Audit,
+            Clock::System,
+        ))
+    }
+
+    /// Tests: once the next record of `kind` is offered, each sink owes
+    /// the announcement of `dropped` records, as if that offer was the
+    /// first it accepted after dropping them.
+    #[cfg(test)]
+    pub(crate) fn owe_drops_at_for_test(&self, kind: &'static str, dropped: u64) {
+        self.log_for_test().lock().unwrap().owe_at = Some((kind, dropped));
     }
 
     /// Makes the next write of a record of `kind` fail, once.
@@ -1005,6 +1043,10 @@ impl Events {
             fail_next: None,
             #[cfg(test)]
             fail_sync: false,
+            #[cfg(test)]
+            fail_append: None,
+            #[cfg(test)]
+            owe_at: None,
         })
     }
     #[inline]
@@ -1098,6 +1140,41 @@ impl Events {
         written
     }
 
+    /// Announces now the drops the sinks owe (`announce_drops`): before a
+    /// run's last record, which announces none after it.
+    pub(crate) fn announce_owed_drops(&self) {
+        if !self.out.sinks.is_empty() {
+            self.announce_drops();
+        }
+    }
+
+    /// Writes a run's last record, `stopped`, once `announce_owed_drops`
+    /// ran: it announces no drop after it, reaches no destination unless
+    /// the file (if any) took it, and succeeds only if the journal lost no
+    /// record, itself included. Drops a sink makes from here on are
+    /// counted and not announced.
+    pub(crate) fn emit_stopped(&self, fields: Value) -> io::Result<()> {
+        let Some(map) = fields.as_object() else {
+            self.lost.store(true, Ordering::Release);
+            return Err(io::Error::other("event fields"));
+        };
+        let written = self.write_record_as(
+            "stopped",
+            &|line: &mut Line<'_>| {
+                let _ = line.members(map);
+            },
+            false,
+        );
+        if written.is_err() {
+            self.lost.store(true, Ordering::Release);
+        }
+        written?;
+        if self.lost_records() {
+            return Err(io::Error::other("event record lost"));
+        }
+        Ok(())
+    }
+
     /// One `events_dropped` record for each sink whose writes resumed after
     /// it dropped records (`Sink::take_owed`). Its own drop, if any, is
     /// announced by a later record.
@@ -1123,6 +1200,18 @@ impl Events {
     }
 
     fn write_record(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
+        self.write_record_as(kind, fields, true)
+    }
+
+    /// [`Self::write_record`]; a record the file refused once it took its
+    /// sequence still reaches the other destinations unless `offer_refused`
+    /// is false.
+    fn write_record_as(
+        &self,
+        kind: &str,
+        fields: &dyn Fn(&mut Line<'_>),
+        offer_refused: bool,
+    ) -> io::Result<()> {
         let Some(file) = &self.out.file else {
             return self.write_to_sinks(kind, fields);
         };
@@ -1146,8 +1235,19 @@ impl Events {
         };
         match &written {
             // Under the lock: the sinks receive the records in sequence.
-            Ok(()) => offer(&self.out.sinks, kind, &line),
-            Err(_) if log.unusable && line.first() == Some(&b'{') => {
+            Ok(()) => {
+                offer(&self.out.sinks, kind, &line);
+                #[cfg(test)]
+                if let Some((at, dropped)) = log.owe_at
+                    && at == kind
+                {
+                    log.owe_at = None;
+                    for sink in &self.out.sinks {
+                        sink.owe_for_test(dropped);
+                    }
+                }
+            }
+            Err(_) if offer_refused && log.unusable && line.first() == Some(&b'{') => {
                 offer(&self.out.sinks, kind, &line);
             }
             Err(_) => {}
@@ -1314,13 +1414,22 @@ impl Events {
             event_bytes(bytes, seq, time, kind, log.pid, fields)?;
         }
         // A barrier is acknowledged only after its observation is outside the broker.
-        let appended = log.file.write_all(bytes).and_then(|()| {
-            if kind == "barrier_hit" {
-                Self::sync(log)
-            } else {
-                Ok(())
-            }
+        #[cfg(test)]
+        let refused = (log.fail_append == Some(kind)).then(|| {
+            log.fail_append = None;
+            io::Error::other("injected event append failure")
         });
+        #[cfg(not(test))]
+        let refused: Option<io::Error> = None;
+        let appended = refused
+            .map_or_else(|| log.file.write_all(bytes), Err)
+            .and_then(|()| {
+                if kind == "barrier_hit" {
+                    Self::sync(log)
+                } else {
+                    Ok(())
+                }
+            });
         if let Err(error) = appended {
             // The other destinations still receive the record.
             return Err(Self::latch(log, seq, error));
@@ -2317,6 +2426,8 @@ mod loom_tests {
             unusable: false,
             fail_next: None,
             fail_sync: false,
+            fail_append: None,
+            owe_at: None,
         };
         let events = Events::from_outputs(Some(log), Vec::new(), Level::Ops, Clock::Off);
         events.tallies.planted.store(planted, Ordering::Relaxed);

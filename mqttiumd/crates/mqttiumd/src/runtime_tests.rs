@@ -5988,6 +5988,122 @@ fn connect_v311(id: &[u8], clean: bool) -> Vec<u8> {
     packet
 }
 
+/// A threaded run on a journal written to a file and to one sink, stopped
+/// once ready; `before_stop` arms the journal's faults before the stop.
+/// The run's result, whether its journal lost a record, the file's
+/// records and the sink's.
+fn a_stopped_run_with_a_sink(
+    before_stop: impl FnOnce(&Events),
+) -> (
+    Result<(), Failure>,
+    bool,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+) {
+    let directory = Directory::new();
+    let event_path = directory.0.join("events.jsonl");
+    let (mut reader, out) = std::io::pipe().unwrap();
+    let events = Events::open_with_sink_for_test(&event_path, Box::new(out)).unwrap();
+    let reading = thread::spawn(move || {
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        text
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn_configured_sharded(
+        directory.0.join("store.sqlite"),
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+        None,
+        false,
+        crate::writer::StorageMode::Durable,
+        0,
+    )
+    .unwrap();
+    let result = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let _ = ready_address(&event_path);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let result = run_inner(
+            &"127.0.0.1:0".parse().unwrap(),
+            Hooks::default(),
+            &events,
+            cancel.clone(),
+            StoreHandle::Threaded(&mut writer),
+            None,
+            None,
+            Limits::BOUNDED,
+            0,
+        );
+        watcher.join().unwrap();
+        result
+    });
+    before_stop(&events);
+    let run = super::start::finish_threaded(&mut writer, &events, &cancel, result);
+    let lost = events.lost_records();
+    drop(writer);
+    drop(events);
+    let parse = |text: &str| -> Vec<serde_json::Value> {
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let filed = parse(&std::fs::read_to_string(&event_path).unwrap());
+    let sunk = parse(&reading.join().unwrap());
+    (run, lost, filed, sunk)
+}
+
+/// A run ends with success only if its journal lost no record: `stopped`
+/// may be the first record a sink accepts after drops, and the
+/// announcement of those drops must not follow it and fail unseen.
+#[test]
+fn a_run_succeeds_only_if_its_journal_lost_nothing_through_stopped() {
+    let (run, lost, filed, sunk) = a_stopped_run_with_a_sink(|events| {
+        events.owe_drops_at_for_test("stopped", 3);
+        events.fail_next_write_for_test("events_dropped");
+    });
+    let kinds = |rows: &[serde_json::Value]| -> Vec<String> {
+        rows.iter()
+            .map(|row| row["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(run.is_ok(), !lost, "{run:?}: {:?}", kinds(&filed));
+    assert!(run.is_ok(), "{run:?}: {:?}", kinds(&filed));
+    assert_eq!(kinds(&filed).last().map(String::as_str), Some("stopped"));
+    assert_eq!(kinds(&sunk).last().map(String::as_str), Some("stopped"));
+}
+
+/// A `stopped` the file failed to take reaches no destination: the run
+/// fails, and the other destination receives its refusal instead.
+#[test]
+fn a_stopped_the_file_refused_reaches_no_destination() {
+    let (run, _, filed, sunk) = a_stopped_run_with_a_sink(|events| {
+        events.fail_next_append_for_test("stopped");
+    });
+    assert!(run.is_err());
+    for rows in [&filed, &sunk] {
+        assert!(
+            rows.iter().all(|row| row["kind"] != "stopped"),
+            "a clean stop was offered: {rows:?}"
+        );
+    }
+    let last = sunk.last().unwrap();
+    assert_eq!(last["kind"], "startup_or_runtime_refused", "{sunk:?}");
+    assert!(last.to_string().contains("events_unavailable"), "{last}");
+    // No other record was held back from the sink.
+    let filed_seqs: Vec<u64> = filed
+        .iter()
+        .map(|row| row["seq"].as_str().unwrap().parse().unwrap())
+        .collect();
+    let sunk_seqs: Vec<u64> = sunk
+        .iter()
+        .map(|row| row["seq"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(&sunk_seqs[..filed_seqs.len()], &filed_seqs[..]);
+}
+
 /// Audit B5: the writer reads a failed write of a `store_result` record as
 /// a stop. Its journal then lacks the record of a real commit: the run must
 /// fail, journal no clean `stopped`, and keep the committed outcome.
