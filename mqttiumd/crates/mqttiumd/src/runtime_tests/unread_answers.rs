@@ -381,12 +381,9 @@ fn a_visit_cut_short_by_room_reserves_once_for_what_it_may_take() {
 #[test]
 fn a_visit_past_its_first_take_reserves_once_for_its_lane() {
     with_runtime(4096, |runtime, _| {
-        // Beside 16 other connections, a visit takes 30 packets but
-        // acknowledgements at a take (`max_non_ack_per_peer`).
-        for index in 0..16u8 {
-            let (other, _) = connected(runtime, &[b'o', b'0' + index / 10, b'0' + index % 10]);
-            runtime.pending_peers.insert(other);
-        }
+        let others: Vec<_> = (0..16u8)
+            .map(|index| connected(runtime, &[b'o', b'0' + index / 10, b'0' + index % 10]))
+            .collect();
         let pubrels: Vec<u8> = (1..=net::INPUT_SLOTS as u16)
             .flat_map(|id| {
                 let [high, low] = id.to_be_bytes();
@@ -394,6 +391,11 @@ fn a_visit_past_its_first_take_reserves_once_for_its_lane() {
             })
             .collect();
         let (connection, mut client) = routed_lane(runtime, b"two-takes", &pubrels);
+        // Beside 16 other connections, a visit takes 30 packets but
+        // acknowledgements at a take (`max_non_ack_per_peer`).
+        for (other, _) in &others {
+            runtime.pending_peers.insert(*other);
+        }
         runtime.pending_peers.insert(connection);
         let (grants, locks) = visit_grants(runtime);
         runtime.drain_inputs().unwrap();
@@ -409,6 +411,20 @@ fn a_visit_past_its_first_take_reserves_once_for_its_lane() {
         }
     });
 }
+
+/// The frames to `connection` the effect box holds, by class, in the
+/// order they were drafted.
+fn held_frames(runtime: &Runtime<'_>, connection: ConnectionGeneration) -> Vec<WireClass> {
+    runtime
+        .owner
+        .outbox()
+        .pending()
+        .filter(|pending| pending.effect().wire_generation() == Some(connection))
+        .filter_map(|pending| pending.effect().wire_class())
+        .collect()
+}
+
+use mqttiumd_contract::effects::WireClass;
 
 /// Frames that answer no packet, queued to `connection` until its output
 /// refuses one: how many it took.
@@ -1064,6 +1080,7 @@ fn answer_behind_a_refused_delivery(qos1: bool) {
             for _ in 0..5 {
                 pump(runtime);
             }
+            let held = held_frames(runtime, connection);
             runtime.hold_effects = false;
             settle(runtime);
             let box_effects: Vec<String> = runtime
@@ -1100,6 +1117,16 @@ fn answer_behind_a_refused_delivery(qos1: bool) {
                 (0, 0),
                 "the PUBACK waits in the box behind the refused delivery: {box_effects:?}"
             );
+            // The PUBACK is drafted before the delivery, which its
+            // output refused: the client reads the PUBACK, then the
+            // delivery of QoS 1. A live QoS 0 delivery the output refused
+            // is dropped, not kept as a retained replay is.
+            assert_eq!(held, [WireClass::Answer], "the box holds the PUBACK");
+            if qos1 {
+                assert_eq!(order, [0x40, 0x32], "the PUBACK, then the delivery");
+            } else {
+                assert_eq!(order, [0x40], "the PUBACK, and no QoS 0 delivery");
+            }
         },
     );
 }
@@ -1333,6 +1360,7 @@ fn answer_after_a_delivery(claim_pending: bool) {
             for _ in 0..5 {
                 pump(runtime);
             }
+            let held = held_frames(runtime, connection);
             runtime.hold_effects = false;
             settle(runtime);
             let owed = owed_frames(runtime, connection);
@@ -1345,6 +1373,16 @@ fn answer_after_a_delivery(claim_pending: bool) {
                 kinds(runtime)
             );
             if claim_pending {
+                // Drafted behind the refused delivery, the PUBACK passes it.
+                assert_eq!(
+                    held,
+                    [WireClass::Delivery, WireClass::Answer],
+                    "the box in draft order"
+                );
+            } else {
+                assert_eq!(held, [WireClass::Answer], "the delivery is drafted after");
+            }
+            {
                 for _ in 0..net::OUTPUT_SLOTS - 1 {
                     assert_eq!(read_frame(&mut client).0, 0x30);
                 }
@@ -1509,4 +1547,150 @@ fn a_pubrec_for_a_refused_delivery_releases_nothing_ahead_of_it() {
         let (pubrel, body) = served_frame(runtime, &mut receiver);
         assert_eq!((pubrel, &body[..2]), (0x62, &id[..]));
     });
+}
+
+/// An ordinary SUBSCRIBE waits at the store when a SUBSCRIBE of nine
+/// filters, split in unit requests, is taken behind it: each holds a
+/// place for its SUBACK. Only the units of the split request count as its
+/// one frame; the ordinary SUBACK keeps its own place, and both are
+/// served from the places reserved for them.
+#[test]
+#[ignore = "known failure: a split request's units suppress every SUBSCRIBE of its connection"]
+fn an_ordinary_subscribe_keeps_its_place_beside_a_split_one() {
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::LogGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let (connection, mut client) = connected(runtime, b"two-subscribes");
+            runtime.peers[&connection].io.hold_output(true);
+            gate.close();
+            client
+                .write_all(&[0x82, 7, 0, 7, 0, 0, 1, b'z', 1])
+                .unwrap();
+            until(runtime, |r| r.inflight.len() == 1);
+            let mut subscribe = vec![0x82, 3 + 4 * 9, 0, 8, 0];
+            for &filter in b"abcdefghi" {
+                subscribe.extend_from_slice(&[0, 1, filter, 1]);
+            }
+            client.write_all(&subscribe).unwrap();
+            until(runtime, |r| {
+                r.peers[&connection]
+                    .cold
+                    .as_deref()
+                    .is_some_and(|cold| cold.requests.is_some())
+            });
+            for _ in 0..3 {
+                pump(runtime);
+            }
+            assert_eq!(
+                runtime.peers[&connection].io.reserved_answers(),
+                2,
+                "a place for each SUBACK"
+            );
+            assert_eq!(fill_output(runtime, connection), net::OUTPUT_SLOTS - 2);
+            gate.free();
+            until(runtime, |r| {
+                r.inflight.is_empty()
+                    && r.peers[&connection]
+                        .cold
+                        .as_deref()
+                        .is_none_or(|cold| cold.requests.is_none())
+            });
+            settle(runtime);
+            let owed = owed_frames(runtime, connection);
+            let reserved = runtime.peers[&connection].io.reserved_answers();
+            runtime.peers[&connection].io.hold_output(false);
+            assert_eq!((owed, reserved), (0, 0), "a SUBACK waits in the effect box");
+            for _ in 0..net::OUTPUT_SLOTS - 2 {
+                assert_eq!(read_frame(&mut client).0, 0x30);
+            }
+            assert_eq!(read_frame(&mut client), (0x90, vec![0, 7, 0, 1]));
+            assert_eq!(
+                read_frame(&mut client),
+                (0x90, vec![0, 8, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+            );
+        },
+    );
+}
+
+/// The PUBREC of delivery A is taken on a first connection, which ends
+/// while A's release is prepared at the store. The session resumes only
+/// once it is: the CONNACK waits for the store, and the resent PUBREL A is
+/// drafted with it, before any packet of the new connection is read. The
+/// broker sends its PUBRELs in the order it took their PUBRECs
+/// (MQTT-4.6.0-6 with MQTT-4.6.0-4): A, then B, whose PUBREC the new
+/// connection takes.
+#[test]
+fn pubrels_keep_the_order_of_their_pubrecs_across_a_resume() {
+    let gate = Arc::new(TurnGate::default());
+    with_runtime_layout(
+        128,
+        TestWriter::LogGated(Arc::clone(&gate)),
+        Hooks::default(),
+        |runtime, _| {
+            let (subscriber, mut receiver) = connected(runtime, b"ordered-releases");
+            runtime
+                .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b'w', 2])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut receiver).0, 0x90);
+            let (source, mut publisher) = connected(runtime, b"ordered-origin");
+            for id in 1..=2u8 {
+                runtime
+                    .packet(source, 0x34, vec![0, 1, b'w', 0, id, 0, b'v'])
+                    .unwrap();
+                assert_eq!(served_frame(runtime, &mut publisher).0, 0x50);
+                runtime.packet(source, 0x62, vec![0, id]).unwrap();
+                assert_eq!(served_frame(runtime, &mut publisher).0, 0x70);
+            }
+            let (first, b) = served_frame(runtime, &mut receiver);
+            assert_eq!(first & 0xf6, 0x34, "delivery B");
+            let b = [b[3], b[4]];
+            let (first, a) = served_frame(runtime, &mut receiver);
+            assert_eq!(first & 0xf6, 0x34, "delivery A");
+            let a = [a[3], a[4]];
+            settle(runtime);
+            gate.close();
+            receiver.write_all(&[0x50, 2, a[0], a[1]]).unwrap();
+            until(runtime, |r| r.inflight.len() == 1);
+            drop(receiver);
+            until(runtime, |r| !r.peers.contains_key(&subscriber));
+            let (second, mut receiver) = peer(runtime);
+            runtime
+                .connect(second, connect_packet(b"ordered-releases"))
+                .unwrap();
+            receiver
+                .set_read_timeout(Some(Duration::from_millis(5)))
+                .unwrap();
+            for _ in 0..40 {
+                pump(runtime);
+                assert!(
+                    receiver.peek(&mut [0u8; 1]).is_err(),
+                    "no CONNACK while A's release is prepared"
+                );
+            }
+            gate.free();
+            let (connack, body) = served_frame(runtime, &mut receiver);
+            assert_eq!((connack, body[0]), (0x20, 1), "the session is present");
+            let mut resent = Vec::new();
+            for _ in 0..2 {
+                let (first, body) = served_frame(runtime, &mut receiver);
+                let id = if first == 0x62 {
+                    [body[0], body[1]]
+                } else {
+                    [body[3], body[4]]
+                };
+                resent.push((first & 0xf6, id));
+            }
+            assert!(
+                resent.contains(&(0x62, a)) && resent.contains(&(0x34, b)),
+                "PUBREL A and delivery B are resent: {resent:x?}"
+            );
+            receiver.write_all(&[0x50, 2, b[0], b[1]]).unwrap();
+            let (first, body) = served_frame(runtime, &mut receiver);
+            assert_eq!((first, [body[0], body[1]]), (0x62, b), "then PUBREL B");
+            let _ = second;
+        },
+    );
 }
