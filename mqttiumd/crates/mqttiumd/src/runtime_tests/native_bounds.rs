@@ -323,3 +323,89 @@ fn the_tls_max_handshakes_holds_back_the_next_handshake() {
         assert!(runtime.admits_handshake(first));
     });
 }
+
+/// A TLS handshake on a socket of the test whose client stays silent: it
+/// stays in progress until the patience ends.
+fn silent_handshake(runtime: &Runtime<'_>, security: &Security) -> (net::Connection, TcpStream) {
+    let (client, server) = test_connection();
+    let io = net::spawn_tls(
+        server,
+        security.tls.clone(),
+        Some(security.policy.clone()),
+        rustls::ProtocolVersion::TLSv1_3,
+        PATIENCE,
+        crate::net::PARTIAL_PACKET_TIMEOUT,
+        runtime.clock.clone(),
+        runtime.wake.clone(),
+        None,
+        #[cfg(feature = "test-hooks")]
+        (runtime.hooks.clone(), runtime.events.clone()),
+    )
+    .unwrap();
+    (io, client)
+}
+
+/// `mqttiumd_tls_max_handshakes`: a retiring transport still in its
+/// handshake counts against its own listener only. With the budget minus
+/// one handshakes in progress on one listener and a retired handshake of
+/// another, the first still admits one, and the retired one still counts
+/// against its listener.
+#[test]
+fn a_retiring_handshake_counts_against_its_own_listener_only() {
+    with_runtime(128, |runtime, directory| {
+        let pki = directory.join("pki");
+        let status = std::process::Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+            .arg(&pki)
+            .output()
+            .expect("local demo credential generator");
+        assert!(
+            status.status.success(),
+            "local TLS fixture generation failed"
+        );
+        let security = Security::load(&crate::security::TlsFiles {
+            cert: pki.join("server.crt"),
+            key: pki.join("server.key"),
+            client_ca: pki.join("ca.crt"),
+            identities: pki.join("identities.json"),
+        })
+        .unwrap();
+        runtime.listeners = ListenerRuntime::single(Some(&security));
+        let mut second = ListenerRuntime::single(Some(&security)).remove(0);
+        second.id = crate::security::ListenerId(1);
+        runtime.listeners.push(second);
+        let (first, other) = (
+            crate::security::ListenerId(0),
+            crate::security::ListenerId(1),
+        );
+        runtime.limits.settings.tls_max_handshakes = 8;
+        let mut clients = Vec::new();
+        for _ in 0..7 {
+            let (generation, previous_client) = peer(runtime);
+            drop(previous_client);
+            let (io, client) = silent_handshake(runtime, &security);
+            let peer = runtime.peers.get_mut(&generation).unwrap();
+            peer.listener = other;
+            let previous = std::mem::replace(&mut peer.io, io);
+            previous.close();
+            runtime.retiring.push(previous);
+            clients.push(client);
+        }
+        // A handshake of the first listener, retired while in progress.
+        let (io, client) = silent_handshake(runtime, &security);
+        clients.push(client);
+        io.close();
+        assert!(io.is_authenticating());
+        runtime.retiring.push(io);
+        assert!(
+            runtime.admits_handshake(other),
+            "a retiring handshake of one listener held another"
+        );
+        assert_eq!(
+            runtime.handshakes(first),
+            1,
+            "the retiring handshake no longer counts against its listener"
+        );
+        assert_eq!(runtime.handshakes(other), 7);
+    });
+}
