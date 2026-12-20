@@ -84,26 +84,25 @@ fn a_shard_whose_lane_is_full_still_stops() {
             queued += 1;
         }
         assert!(queued > 0, "the lane took nothing");
-        #[cfg(feature = "test-hooks")]
         let stop_flag = shards.stop_flag_for_test(0);
         let shards = runtime.take_shards().unwrap();
-        // The shard reads its lane again once the stop was asked for: with
-        // the test hooks, it is released only once the stop's flag is set,
-        // the lane still full; without them, after a delay.
+        // The shard reads its lane again only once the stop's flag is set,
+        // the lane still full. A stop that never sets it is released at the
+        // watchdog, and fails.
         let releaser = thread::spawn(move || {
-            #[cfg(feature = "test-hooks")]
-            {
-                let deadline = Instant::now() + PATIENCE;
-                while !stop_flag.load(crate::sync::Ordering::Acquire) && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(1));
-                }
+            let deadline = Instant::now() + PATIENCE;
+            while !stop_flag.load(crate::sync::Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
             }
-            #[cfg(not(feature = "test-hooks"))]
-            thread::sleep(Duration::from_millis(100));
+            let seen = stop_flag.load(crate::sync::Ordering::Acquire);
             let _ = release.send(());
+            seen
         });
         let stopped = shards.shutdown(PATIENCE);
-        releaser.join().unwrap();
+        assert!(
+            releaser.join().unwrap(),
+            "the stop was not asked for while the lane was full"
+        );
         assert!(
             stopped.is_ok(),
             "a stop asked while the lane was full: {:?}",

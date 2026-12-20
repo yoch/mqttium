@@ -1656,7 +1656,7 @@ impl ShardPool {
         Arc::clone(&self.cancel)
     }
 
-    #[cfg(all(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub(crate) fn stop_flag_for_test(&self, shard_idx: usize) -> SyncArc<SyncAtomicBool> {
         SyncArc::clone(&self.shards[shard_idx].stop)
     }
