@@ -3526,6 +3526,9 @@ ok("product-event-time.json", {**product_event, "time": "2026-12-19T21:57:45.161
 bad("product-event-time-offset.json", "schema-violation", "/time",
     "The time of a record is written in UTC, never with a local offset.",
     {**product_event, "time": "2026-12-19T22:57:45.161840+01:00"})
+bad("product-event-time-not-a-date.json", "schema-violation", "/time",
+    "The time of a record is a day of the calendar: February has no 31st.",
+    {**product_event, "time": "2026-02-31T12:00:00.000000Z"})
 bad("product-event-time-seconds.json", "schema-violation", "/time",
     "The time of a record has six digits of fraction: one width for every record.",
     {**product_event, "time": "2026-12-19T21:57:45Z"})

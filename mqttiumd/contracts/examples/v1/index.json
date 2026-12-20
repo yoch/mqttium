@@ -2114,6 +2114,12 @@
       "why": "The time of a record is written in UTC, never with a local offset."
     },
     {
+      "file": "contracts/examples/v1/invalid/product-event-time-not-a-date.json",
+      "code": "schema-violation",
+      "pointer": "/time",
+      "why": "The time of a record is a day of the calendar: February has no 31st."
+    },
+    {
       "file": "contracts/examples/v1/invalid/product-event-time-seconds.json",
       "code": "schema-violation",
       "pointer": "/time",
