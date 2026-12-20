@@ -693,18 +693,36 @@ fn fill_turn() -> std::sync::MutexGuard<'static, ()> {
 /// its 3-second deadline (`connect_deadline`, the product's documented
 /// close), which says nothing about the limit under test. `end` requires
 /// that every CONNECT made again answers exactly one `connect_deadline`
-/// close of this phase: any other close still fails the test.
+/// close of this phase: any other close still fails the test. Likewise a
+/// CONNECT answered Server busy at that deadline while it waited for its
+/// Will lookup or its unplanned open (`connect_busy`, stage `will_lookup`
+/// or `open_queued`) is made again, counted apart: `end` requires one such
+/// record of this phase for each.
 struct Setup<'a> {
     broker: &'a Broker,
     /// CONNECTs closed without a CONNACK, and made again.
     again: std::sync::atomic::AtomicUsize,
+    /// CONNECTs answered busy at their deadline, and made again.
+    busy: std::sync::atomic::AtomicUsize,
     /// `connect_deadline` closes before the phase.
     deadlines: usize,
+    /// Busy answers at the deadline (`deadline_busy`) before the phase.
+    busies: usize,
     _turn: std::sync::MutexGuard<'static, ()>,
 }
 
 fn connect_deadline(event: &Value) -> bool {
     kind(event) == "connection_closed" && detail(event, "code") == "connect_deadline"
+}
+
+/// A busy answer at the CONNECT deadline to a CONNECT that waited for its
+/// Will lookup or its unplanned open.
+fn deadline_busy(event: &Value) -> bool {
+    kind(event) == "connect_busy"
+        && matches!(
+            detail(event, "stage").as_str(),
+            Some("will_lookup" | "open_queued")
+        )
 }
 
 impl<'a> Setup<'a> {
@@ -713,7 +731,9 @@ impl<'a> Setup<'a> {
         Self {
             broker,
             again: std::sync::atomic::AtomicUsize::new(0),
+            busy: std::sync::atomic::AtomicUsize::new(0),
             deadlines: broker.count(connect_deadline),
+            busies: broker.count(deadline_busy),
             _turn: turn,
         }
     }
@@ -725,6 +745,9 @@ impl<'a> Setup<'a> {
             let mut client = Client::open(self.broker.addr, client_id);
             client.send(&packet);
             match client.read_within(Duration::from_secs(30)) {
+                Read1::Packet(first, body) if first >> 4 == 2 && body[1] == 0x89 => {
+                    self.busy.fetch_add(1, Ordering::Relaxed);
+                }
                 Read1::Packet(first, body) if first >> 4 == 2 => {
                     assert_eq!(body[1], 0, "{client_id}: CONNACK reason");
                     return (client, body[0] & 1 == 1);
@@ -755,21 +778,28 @@ impl<'a> Setup<'a> {
         client.disconnect();
     }
 
-    /// Every CONNECT made again answers one `connect_deadline` close.
+    /// Every CONNECT made again answers one `connect_deadline` close, or
+    /// one busy answer at the deadline.
     fn end(self) {
         let again = self.again.load(Ordering::Relaxed);
+        let busy = self.busy.load(Ordering::Relaxed);
         let end = Instant::now() + Duration::from_secs(10);
         loop {
             let closed = self.broker.count(connect_deadline) - self.deadlines;
-            if closed == again {
-                if again > 0 {
-                    eprintln!("set-up: {again} CONNECTs closed at their deadline, made again");
+            let answered = self.broker.count(deadline_busy) - self.busies;
+            if closed == again && answered == busy {
+                if again > 0 || busy > 0 {
+                    eprintln!(
+                        "set-up: {again} CONNECTs closed at their deadline, {busy} answered busy \
+                         there, made again"
+                    );
                 }
                 return;
             }
             assert!(
                 Instant::now() < end,
-                "{again} set-up CONNECTs closed without a CONNACK, {closed} closed at the CONNECT deadline"
+                "{again} set-up CONNECTs closed without a CONNACK, {closed} closed at the CONNECT \
+                 deadline; {busy} answered busy, {answered} busy at the deadline"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
