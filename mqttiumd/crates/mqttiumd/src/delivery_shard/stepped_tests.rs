@@ -303,6 +303,7 @@ fn a_stepped_pool_keeps_the_startup_seam() {
         *seam.borrow_mut() = Some(StartupSeam {
             fail_spawn_at: usize::MAX,
             hold_first: Some(hold),
+            hold_second: None,
         });
     });
     let mut stepped = Stepped::new("held");
@@ -319,6 +320,7 @@ fn a_stepped_pool_keeps_the_startup_seam() {
         *seam.borrow_mut() = Some(StartupSeam {
             fail_spawn_at: 1,
             hold_first: None,
+            hold_second: None,
         });
     });
     let (dir, _writer, _writer_loop, built) = build("fail-spawn");
@@ -524,4 +526,61 @@ fn a_stop_request_that_wakes_one_shard_only_is_caught() {
         STOP_WITHOUT_KICK.with(|planted| planted.set(None));
         assert_eq!(found, Some(asleep), "owner {owner}");
     }
+}
+
+/// The registration deadline of a stepped shard not started yet.
+fn registration_deadline_of(shard: &SteppedShard) -> Instant {
+    shard
+        .start
+        .as_ref()
+        .expect("a shard not started")
+        .registration_deadline
+}
+
+/// A registration whose last drain completes it after its deadline is
+/// refused, not reported ready: the clock steps across that drain, from
+/// just before the deadline to the deadline, at each step until the
+/// registration ends.
+#[test]
+fn a_registration_completed_after_its_deadline_is_refused() {
+    let mut stepped = Stepped::new("late");
+    let deadline = registration_deadline_of(&stepped.shards[0]);
+    let before = deadline - Duration::from_secs(1);
+    let _frozen = crate::mono::Frozen::at(before);
+    assert!(matches!(
+        stepped.shards[0].register(),
+        Ok(Registration::Wait(_))
+    ));
+    for _ in 0..64 {
+        stepped.writer_turn();
+        crate::mono::set_frozen(before);
+        AFTER_REGISTRATION_CHECK.with(|seam| {
+            *seam.borrow_mut() = Some(Box::new(move || crate::mono::set_frozen(deadline)));
+        });
+        match stepped.shards[0].register() {
+            Ok(Registration::Wait(_)) => {}
+            Ok(other) => panic!("a registration completed at its deadline was {other:?}"),
+            Err(failure) => {
+                assert_eq!(failure.code, "shard_receipt_registration_deadline");
+                assert!(
+                    !matches!(stepped.shards[0].ready.try_recv(), Ok(Ok(()))),
+                    "a late registration was announced ready"
+                );
+                return;
+            }
+        }
+    }
+    panic!("the registration did not end within 64 writer passes");
+}
+
+/// A shard waits no longer than the time its registration has left.
+#[test]
+fn a_registration_wait_is_capped_by_its_deadline() {
+    let mut stepped = Stepped::new("cap");
+    let deadline = registration_deadline_of(&stepped.shards[0]);
+    let _frozen = crate::mono::Frozen::at(deadline - Duration::from_millis(1));
+    assert_eq!(
+        stepped.shards[0].register().unwrap(),
+        Registration::Wait(Duration::from_millis(1))
+    );
 }

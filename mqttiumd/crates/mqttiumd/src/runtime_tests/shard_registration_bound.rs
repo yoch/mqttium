@@ -6,15 +6,29 @@
 
 use super::*;
 
-/// Plays a start with one delivery shard whose registration is held for
-/// `hold` under a start-up timeout of `bound`; returns the refusal code (if
-/// any) and how long the start took to be judged.
-fn registration_held(bound: Duration, hold: Duration) -> (Option<&'static str>, Duration) {
+/// What a start with held shard registrations came to.
+struct Judged {
+    /// The refusal, if any.
+    code: Option<&'static str>,
+    /// How long the start took to be judged.
+    took: Duration,
+    /// Whether the journal said `ready`.
+    ready: bool,
+}
+
+/// Plays a start with one delivery shard per entry of `holds`, the
+/// registration of each held for its entry, under a start-up timeout of
+/// `bound`. Each shard is released at its hold, or a quarter second after
+/// the bound, whichever comes first: a start refused at the bound then
+/// joins its shards well within the stop's 3 s bound.
+fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
+    assert!((1..=2).contains(&holds.len()));
     let directory = Directory::new();
     let path = directory.0.join("store.sqlite");
     let event_path = directory.0.join("events.jsonl");
     let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
+    let shards = holds.len();
     let mut writer = Writer::spawn_configured_sharded(
         path,
         events.clone(),
@@ -23,14 +37,19 @@ fn registration_held(bound: Duration, hold: Duration) -> (Option<&'static str>, 
         None,
         false,
         crate::writer::StorageMode::Durable,
-        1,
+        shards,
     )
     .unwrap();
-    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (releases, helds): (Vec<_>, Vec<_>) = holds
+        .iter()
+        .map(|_| std::sync::mpsc::channel::<()>())
+        .unzip();
+    let mut helds = helds.into_iter();
     crate::delivery_shard::STARTUP_SEAM.with(|seam| {
         *seam.borrow_mut() = Some(crate::delivery_shard::StartupSeam {
             fail_spawn_at: usize::MAX,
-            hold_first: Some(held),
+            hold_first: helds.next(),
+            hold_second: helds.next(),
         });
     });
     let settings = crate::settings::Settings {
@@ -41,29 +60,33 @@ fn registration_held(bound: Duration, hold: Duration) -> (Option<&'static str>, 
         ..crate::settings::Settings::default()
     };
     let ended = AtomicBool::new(false);
+    let ready = AtomicBool::new(false);
     let started = Instant::now();
     let (result, took) = thread::scope(|scope| {
-        // The shard registers once `hold` has passed; a start that is
-        // served instead of refused is stopped once ready.
+        // Each shard registers once its hold (capped as above) has passed;
+        // a start that is served is stopped once ready.
         scope.spawn(|| {
-            let released = started + hold;
-            let deadline = released + PATIENCE;
-            let mut release = Some(release);
+            let last = holds.iter().max().copied().unwrap_or_default();
+            let deadline = started + last + PATIENCE;
+            let mut releases: Vec<_> = releases.into_iter().map(Some).collect();
             while !ended.load(Ordering::Acquire) && Instant::now() < deadline {
-                if Instant::now() >= released {
-                    drop(release.take());
+                for (release, hold) in releases.iter_mut().zip(holds) {
+                    if Instant::now() >= started + (*hold).min(bound + Duration::from_millis(250)) {
+                        drop(release.take());
+                    }
                 }
-                let ready = std::fs::read_to_string(&event_path)
+                let seen = std::fs::read_to_string(&event_path)
                     .unwrap_or_default()
                     .lines()
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                     .any(|e| e["kind"] == "ready");
-                if ready {
+                if seen {
+                    ready.store(true, Ordering::Release);
                     break;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            drop(release);
+            drop(releases);
             cancel.store(true, Ordering::Release);
         });
         let result = run_inner(
@@ -75,7 +98,7 @@ fn registration_held(bound: Duration, hold: Duration) -> (Option<&'static str>, 
             None,
             None,
             Limits::BOUNDED.with_settings(settings.applied()),
-            1,
+            shards,
         );
         let took = started.elapsed();
         ended.store(true, Ordering::Release);
@@ -84,38 +107,66 @@ fn registration_held(bound: Duration, hold: Duration) -> (Option<&'static str>, 
     crate::delivery_shard::STARTUP_SEAM.with(|seam| seam.borrow_mut().take());
     let code = result.as_ref().err().map(|failure| failure.code);
     let _ = super::super::start::finish_threaded(&mut writer, &events, &cancel, result);
-    (code, took)
+    Judged {
+        code,
+        took,
+        ready: ready.load(Ordering::Acquire),
+    }
 }
 
-/// Under a start-up timeout of 3 s, a shard registration held 6 s is
-/// refused, not served at 6 s. (The run returns once the held shard is
-/// released and joined, at 6 s: the refusal itself is not timed here.)
+/// Under a start-up timeout of 3 s, a shard registration held past it is
+/// refused at the bound, not served late; the shard, released just after
+/// the bound, is joined.
 #[test]
 fn a_shard_registration_past_a_short_startup_timeout_is_refused() {
     let (bound, hold) = (Duration::from_secs(3), Duration::from_secs(6));
-    let (code, took) = registration_held(bound, hold);
+    let judged = registration_held(bound, &[hold]);
     assert_eq!(
-        code,
+        judged.code,
         Some("shard_startup_deadline"),
         "a shard registration answered {hold:?} late under a start-up timeout of {bound:?} \
-         (judged after {took:?})"
+         (judged after {:?})",
+        judged.took
     );
+    assert!(!judged.ready);
 }
 
 /// Under a start-up timeout of 40 s, a shard registration held 32 s (past
-/// the 30 s the shards once waited) is served.
+/// the 30 s the shards once waited) is served: the journal says `ready`
+/// and the run, cancelled once ready, succeeds.
 #[test]
 fn a_shard_registration_within_a_long_startup_timeout_is_served() {
     let (bound, hold) = (Duration::from_secs(40), Duration::from_secs(32));
-    let (code, took) = registration_held(bound, hold);
-    // A served start ends by its cancellation once ready.
+    let judged = registration_held(bound, &[hold]);
     assert!(
-        !matches!(
-            code,
-            Some("shard_startup_deadline" | "shard_receipt_registration_deadline")
-        ),
-        "a shard registration answered {hold:?} late was refused ({code:?}) after {took:?} \
-         under a start-up timeout of {bound:?}"
+        judged.ready && judged.code.is_none(),
+        "a shard registration answered {hold:?} late was not served ({:?}, ready {}) after \
+         {:?} under a start-up timeout of {bound:?}",
+        judged.code,
+        judged.ready,
+        judged.took
     );
-    assert!(took >= hold, "the start was judged after {took:?}");
+    assert!(
+        judged.took >= hold,
+        "the start was judged after {:?}",
+        judged.took
+    );
+}
+
+/// Two shards share one start-up deadline: the first registers at 1 s, the
+/// second would at 4 s, past the 3 s bound. The coordinator refuses the
+/// start at the common deadline; waiting a fresh bound for the second
+/// receiver would instead take the second shard's own refusal, once it is
+/// released after the bound.
+#[test]
+fn two_shard_registrations_share_one_startup_deadline() {
+    let bound = Duration::from_secs(3);
+    let judged = registration_held(bound, &[Duration::from_secs(1), Duration::from_secs(4)]);
+    assert_eq!(
+        judged.code,
+        Some("shard_startup_deadline"),
+        "judged after {:?}",
+        judged.took
+    );
+    assert!(!judged.ready);
 }

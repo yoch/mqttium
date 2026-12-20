@@ -6582,6 +6582,7 @@ fn second_shard_spawn_fails(hold: bool) -> (Result<(), Failure>, Vec<serde_json:
         *seam.borrow_mut() = Some(crate::delivery_shard::StartupSeam {
             fail_spawn_at: 1,
             hold_first: Some(held),
+            hold_second: None,
         });
     });
     let result = run_inner(
