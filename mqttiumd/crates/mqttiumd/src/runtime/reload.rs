@@ -368,6 +368,11 @@ impl Runtime<'_> {
                 )?;
                 continue;
             }
+            // A CONNECT past its budget is expired as by the deadline
+            // sweep, not closed by the file.
+            if self.expire_overdue(*generation)? {
+                continue;
+            }
             // Closed without its Will: the Will of a client a reload
             // removed or no longer admits is not published.
             self.latch_close_facts(
@@ -784,10 +789,18 @@ impl Runtime<'_> {
         // A SIGHUP that came meanwhile is read now: its event begins
         // before the held CONNECTs go on, and holds them (the Wills stay
         // gated); they go on here only when no event began.
+        // One past its budget is expired first, before a reload that
+        // starts now can judge it.
+        let mut held = Vec::with_capacity(event.held.len());
+        for (generation, connect) in event.held {
+            if !self.expire_held(generation, &connect)? {
+                held.push((generation, connect));
+            }
+        }
         let held = if std::mem::take(&mut self.reload.pending) {
-            self.reload_read(event.held)?
+            self.reload_read(held)?
         } else {
-            event.held
+            held
         };
         if self.reload.event.is_some() {
             return Ok(());
@@ -802,14 +815,7 @@ impl Runtime<'_> {
             {
                 continue;
             }
-            // One past its budget is not admitted: answered as at its
-            // deadline while held.
-            if self.connect_overdue(generation) {
-                if self.takeover_begun(generation) {
-                    self.close_decided(generation, "connect_deadline")?;
-                } else {
-                    self.reload_busy(generation, &connect)?;
-                }
+            if self.expire_held(generation, &connect)? {
                 continue;
             }
             self.connect_admitted(generation, connect)?;
@@ -939,6 +945,25 @@ impl Runtime<'_> {
     /// A held CONNECT reached its deadline, no takeover begun for it:
     /// answered busy (MQTT 5 0x89, MQTT 3.1.1 return code 3), its
     /// connection closed.
+    /// A held CONNECT past its budget (`connect_overdue`) is not admitted
+    /// nor judged by a reload: answered as at its deadline while held,
+    /// busy, or closed silently once its takeover began. True when it was.
+    fn expire_held(
+        &mut self,
+        generation: ConnectionGeneration,
+        connect: &crate::codec::Connect,
+    ) -> Result<bool, Failure> {
+        if !self.connect_overdue(generation) {
+            return Ok(false);
+        }
+        if self.takeover_begun(generation) {
+            self.close_decided(generation, "connect_deadline")?;
+        } else {
+            self.reload_busy(generation, connect)?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn reload_busy(
         &mut self,
         generation: ConnectionGeneration,

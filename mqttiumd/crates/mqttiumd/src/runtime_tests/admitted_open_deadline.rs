@@ -301,12 +301,16 @@ fn one_case(
             !runtime.peers[&generation].connected,
             "{label}: connected before the deadline"
         );
-        // The visits of the connections only: nothing else moves.
+        // The visits of the connections only: nothing else moves. A
+        // takeover begun extends the budget once by the incumbent's
+        // close-flush fallback.
         let ns = Duration::from_nanos(1);
-        for (at, closed) in [
-            (taken + CONNECT_DEADLINE, false),
-            (taken + CONNECT_DEADLINE + ns, true),
-        ] {
+        let budget = if state == State::TakeoverStarted {
+            CONNECT_DEADLINE + CLOSE_FLUSH_FALLBACK
+        } else {
+            CONNECT_DEADLINE
+        };
+        for (at, closed) in [(taken + budget, false), (taken + budget + ns, true)] {
             clock.advance(at - clock.now());
             runtime.connections_at(clock.now()).unwrap();
             assert_eq!(
@@ -684,11 +688,11 @@ fn a_takeover_before_a_reload_hold_is_not_withdrawn(after: AfterReloadHold) {
                 "{label}: not admitted again"
             );
         }
+        // Its takeover began: the budget is extended once by the
+        // incumbent's close-flush fallback.
+        let budget = CONNECT_DEADLINE + CLOSE_FLUSH_FALLBACK;
         let ns = Duration::from_nanos(1);
-        for (at, closed) in [
-            (taken + CONNECT_DEADLINE, false),
-            (taken + CONNECT_DEADLINE + ns, true),
-        ] {
+        for (at, closed) in [(taken + budget, false), (taken + budget + ns, true)] {
             clock.advance(at - clock.now());
             runtime.connections_at(clock.now()).unwrap();
             assert_eq!(
@@ -936,4 +940,255 @@ fn a_verdict_read_past_the_deadline_does_not_displace_an_incumbent() {
 #[test]
 fn a_reload_end_read_past_the_deadline_does_not_displace_an_incumbent() {
     a_late_advance_does_not_displace_an_incumbent(LateAdvance::ReloadEnd);
+}
+
+/// An open the lifecycle choice planned inside its budget, bumped back at
+/// its step past the budget (`open_blocked_again`, its takeover blocked or
+/// a reload under way), is not advanced: no incumbent of its ClientID is
+/// closed for it, and it ends at its deadline.
+#[test]
+fn an_open_bumped_back_past_its_budget_does_not_displace_an_incumbent() {
+    with_runtime(128, |runtime, _| {
+        let label = "bumped back";
+        let client_id = b"bumped-back";
+        let (incumbent, _incumbent_client) =
+            connected_version(runtime, client_id, codec::Version::V5);
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (successor, mut client) = accepted_peer(runtime);
+        // Its open waits in the lifecycle queue, then leaves it as a
+        // planned open does before its step; the incumbent is not of its
+        // Client Identifier at the CONNECT, so no takeover began for it.
+        runtime.hold_barrier_of = Some(successor);
+        runtime.hold_lifecycle_plan = true;
+        let taken = clock.now();
+        runtime
+            .connect(successor, connect_packet(b"bumped-back-other"))
+            .unwrap();
+        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        let answer = runtime.held_barrier.take().expect("held");
+        runtime.hold_barrier_of = None;
+        runtime.apply_control_response(answer).unwrap();
+        served_until(runtime, &clock, label, |r| open_queued(r, successor));
+        assert!(
+            runtime.lifecycle.forget_open_of(successor),
+            "{label}: not queued"
+        );
+        runtime.hold_lifecycle_plan = false;
+        clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
+        let open = connect_packet(client_id);
+        runtime
+            .open_blocked_again(Input::OpenSessionAt {
+                connection: successor,
+                client_id: open.client_id,
+                clean_start: open.clean_start,
+                expiry: open.expiry,
+                now: 0,
+            })
+            .unwrap();
+        assert!(
+            runtime.peers.get(&incumbent).is_some_and(|p| p.connected)
+                && !ended(runtime, incumbent),
+            "{label}: the incumbent was displaced"
+        );
+        // Nothing of it reached the owner and no takeover began: withdrawn,
+        // answered busy.
+        served_until(runtime, &clock, label, |r| {
+            !r.peers.contains_key(&successor)
+        });
+        assert_eq!(
+            read_to_end(&mut client, label),
+            busy_connack(codec::Version::V5, 0x89),
+            "{label}: the successor's answer"
+        );
+        assert!(
+            runtime.peers.get(&incumbent).is_some_and(|p| p.connected),
+            "{label}: the incumbent was closed later"
+        );
+    });
+}
+
+/// Two reloads back to back: a CONNECT the first held is past its budget
+/// when the first ends and the second, read then, removes its user. It is
+/// answered as at its deadline while held (busy), never refused Not
+/// authorized by the second.
+#[test]
+fn a_connect_held_past_its_budget_is_not_refused_by_a_chained_reload() {
+    use super::reconcile_schedules::{ALICE, alice, configure, write_config_of};
+    with_runtime(128, |runtime, directory| {
+        let label = "chained";
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        let clock = crate::mono::Frozen::at(Instant::now());
+        runtime.reload.test_deferrals = u32::MAX;
+        write_config_of(
+            directory,
+            &[ALICE],
+            Some("user alice\ntopic read nothing/#\n"),
+        );
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(runtime.reload.event.is_some(), "{label}: no reload");
+        let (held, mut client) = accepted_peer(runtime);
+        let taken = clock.now();
+        runtime
+            .wait_for_credentials(held, alice(b"chained-held", codec::Version::V5))
+            .unwrap();
+        served_until(runtime, &clock, label, |r| r.reload_holds(held));
+        // The second reload: alice removed.
+        write_config_of(directory, &[], None);
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        assert!(
+            runtime.reload.pending,
+            "{label}: the second reload is not pending"
+        );
+        clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
+        // The first ends past the deadline, before any judgment of it.
+        runtime.reload.test_deferrals = 0;
+        let patience = Instant::now() + PATIENCE;
+        while runtime.reload_holds(held) {
+            assert!(
+                Instant::now() < patience,
+                "{label}: {:?}",
+                runtime.reload_pages()
+            );
+            runtime.writer_results().unwrap();
+            runtime.reload_progress(clock.now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+            clock.advance(Duration::from_millis(50));
+        }
+        // The second reload goes on: its deferred pages move with the clock.
+        while runtime.peers.contains_key(&held) {
+            assert!(Instant::now() < patience, "{label}: the held CONNECT stays");
+            runtime.turn_at(clock.now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+            clock.advance(Duration::from_millis(50));
+        }
+        assert_eq!(
+            read_to_end(&mut client, label),
+            busy_connack(codec::Version::V5, 0x89),
+            "{label}: the held CONNECT's answer"
+        );
+    });
+}
+
+/// Where the committed open's answer, in hand in the deadline's turn, is
+/// stepped relative to the deadline sweep.
+#[derive(Clone, Copy, Debug)]
+enum AnswerOrder {
+    /// The turn's own order.
+    Turn,
+    /// A drain nested before the sweep (as an unrelated close's) steps it.
+    NestedDrainFirst,
+}
+
+/// A CONNECT whose open committed, its answer read only in the turn past
+/// its deadline: one rule whatever the order inside that turn. It is not
+/// answered a success: its connection is closed silently
+/// (`connect_deadline`) and its open reconciled.
+fn a_committed_answer_past_the_deadline(order: AnswerOrder) {
+    with_runtime(128, |runtime, directory| {
+        let label = format!("{order:?}");
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, mut client) = accepted_peer(runtime);
+        let taken = clock.now();
+        runtime
+            .connect(generation, connect_packet(b"committed-late"))
+            .unwrap();
+        let mut intercepted = Vec::new();
+        let patience = Instant::now() + PATIENCE;
+        while intercepted.is_empty() {
+            assert!(Instant::now() < patience, "{label}: no committed open");
+            runtime.connections_at(clock.now()).unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            while let Ok(response) = runtime.writer.threaded_mut().control_receiver.try_recv() {
+                let mine = runtime.owner.lifecycle_op_for_connection(generation);
+                match response {
+                    ControlResponse::Lifecycle { operation, .. } if Some(operation) == mine => {
+                        intercepted.push(response);
+                    }
+                    other => runtime.apply_control_response(other).unwrap(),
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
+        runtime
+            .apply_control_response(intercepted.remove(0))
+            .unwrap();
+        if let AnswerOrder::NestedDrainFirst = order {
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+        }
+        runtime.turn_at(clock.now()).unwrap();
+        served_until(runtime, &clock, &label, |r| {
+            !r.peers.contains_key(&generation)
+        });
+        assert_eq!(
+            read_to_end(&mut client, &label),
+            Vec::<u8>::new(),
+            "{label}: read"
+        );
+        let key = generation.get().to_string();
+        let closed: Vec<_> = journal_of(directory, "connection_closed")
+            .into_iter()
+            .filter(|r| r["connection"].as_str() == Some(key.as_str()))
+            .collect();
+        assert_eq!(closed.len(), 1, "{label}: {closed:?}");
+        assert_eq!(closed[0]["details"]["code"], "connect_deadline", "{label}");
+    });
+}
+
+#[test]
+fn a_committed_answer_read_past_the_deadline_in_the_turn_order() {
+    a_committed_answer_past_the_deadline(AnswerOrder::Turn);
+}
+
+#[test]
+fn a_committed_answer_read_past_the_deadline_by_a_nested_drain() {
+    a_committed_answer_past_the_deadline(AnswerOrder::NestedDrainFirst);
+}
+
+/// A reload that starts while a CONNECT past its budget waits for the Will
+/// lookup of its ClientID, its user removed by the new file: the CONNECT is
+/// expired as at its deadline (busy, withdrawn from its lookup), not closed
+/// by the file.
+#[test]
+fn a_fresh_reload_does_not_close_a_connect_past_its_budget() {
+    use super::reconcile_schedules::{ALICE, alice, configure, write_config_of};
+    with_runtime(128, |runtime, directory| {
+        let label = "fresh reload";
+        configure(runtime, &write_config_of(directory, &[ALICE], None));
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, mut client) = accepted_peer(runtime);
+        runtime.hold_barrier_of = Some(generation);
+        let taken = clock.now();
+        runtime
+            .wait_for_credentials(generation, alice(b"fresh-reload", codec::Version::V5))
+            .unwrap();
+        served_until(runtime, &clock, label, |r| r.held_barrier.is_some());
+        clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
+        write_config_of(directory, &[], None);
+        runtime.reload.request.raise();
+        runtime.reload_if_asked().unwrap();
+        runtime.hold_barrier_of = None;
+        if let Some(late) = runtime.held_barrier.take() {
+            runtime.apply_control_response(late).unwrap();
+        }
+        served_until(runtime, &clock, label, |r| {
+            !r.peers.contains_key(&generation)
+        });
+        assert_eq!(
+            read_to_end(&mut client, label),
+            busy_connack(codec::Version::V5, 0x89),
+            "{label}: the CONNECT's answer"
+        );
+        let key = generation.get().to_string();
+        let busy: Vec<_> = journal_of(directory, "connect_busy")
+            .into_iter()
+            .filter(|r| r["connection"].as_str() == Some(key.as_str()))
+            .collect();
+        assert_eq!(busy.len(), 1, "{label}: {busy:?}");
+        assert_eq!(busy[0]["details"]["stage"], "will_lookup", "{label}");
+    });
 }

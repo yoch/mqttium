@@ -738,8 +738,9 @@ fn the_closing_peers_fallback_releases_its_successors_open() {
 /// What the successor of a take-over is left when the store is slow: the
 /// incumbent's close takes its 2 s fallback, and the store, held from then
 /// on, does not answer the open's first step. The successor is closed
-/// silently at its CONNECT deadline, 3 s from the take of its CONNECT, not before
-/// and not later: no CONNACK, the cause `connect_deadline`.
+/// silently at its CONNECT deadline, its 3 s budget extended once by that
+/// fallback since its takeover began: 5 s from the take of its CONNECT, not
+/// before and not later: no CONNACK, the cause `connect_deadline`.
 #[test]
 fn a_successor_the_store_does_not_answer_ends_at_its_connect_deadline() {
     with_runtime(128, |runtime, directory| {
@@ -771,7 +772,8 @@ fn a_successor_the_store_does_not_answer_ends_at_its_connect_deadline() {
             Some("connect_deadline")
         );
         assert!(
-            closed > CONNECT_DEADLINE && closed < CONNECT_DEADLINE + Duration::from_millis(500),
+            closed > CONNECT_DEADLINE + CLOSE_FLUSH_FALLBACK
+                && closed < CONNECT_DEADLINE + CLOSE_FLUSH_FALLBACK + Duration::from_millis(500),
             "closed {closed:?} after the take of its CONNECT"
         );
         assert!(super::page_admission::received(&mut successor_client).is_empty());
@@ -1052,5 +1054,39 @@ fn a_timer_firing_releases_the_timer_limit() {
             runtime.rest_report()
         );
         lifecycle.restore(runtime);
+    });
+}
+
+/// The broker's wait for a stalled incumbent is not charged to its
+/// successor: with a CONNECT timeout of 1 s, shorter than the incumbent's
+/// 2 s close-flush fallback, the successor of a takeover over an incumbent
+/// whose output is held is still answered CONNACK 0 once the incumbent has
+/// gone, inside its budget extended once by that fallback.
+#[test]
+fn a_successor_of_a_stalled_incumbent_is_answered_within_a_one_second_timeout() {
+    with_runtime(128, |runtime, _| {
+        let _untick = Untick::on();
+        runtime.limits.settings.bounds.connect = Duration::from_secs(1);
+        runtime.peer_deadlines.bounds.connect = Duration::from_secs(1);
+        let (incumbent, _output, _incumbent_client, successor, mut successor_client) =
+            takeover_with_a_held_flush(runtime, b"stalled-short-budget");
+        let taken = runtime.peers[&successor].connect_since(runtime.started);
+        let mut seen = Vec::new();
+        let (answered, end) = super::page_admission::served(runtime, PATIENCE, |r| {
+            arrived(&mut successor_client, &mut seen, 0x20, 1) || !r.peers.contains_key(&successor)
+        });
+        assert!(answered, "the successor's open did not end ({end:?})");
+        assert!(
+            seen.contains(&0x20) && runtime.peers.get(&successor).is_some_and(|p| p.connected),
+            "the successor was not answered: {seen:?}"
+        );
+        assert!(
+            !runtime.peers.contains_key(&incumbent),
+            "the incumbent stays"
+        );
+        assert!(
+            taken.elapsed() > CLOSE_FLUSH_FALLBACK,
+            "answered before the incumbent's fallback"
+        );
     });
 }

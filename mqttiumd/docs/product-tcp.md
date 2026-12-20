@@ -104,7 +104,7 @@ in its `restart_required` record.
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
 | `mqttiumd_startup_timeout` | Wait for the store to open and the broker epoch to be written before the start is refused with `startup_deadline`, and for each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 10 s | 10 to 600 s | Raising lets a large `log` replay or a slow disk finish its start-up; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_stop_timeout` | Wait for the store to stop (in `log` mode, a final checkpoint) before the stop is reported incomplete (`shutdown_incomplete`, `writer_deadline`) | 5 s | 5 to 600 s | Raising lets a large final checkpoint end cleanly; it also delays the exit of a broker whose store does not answer |
-| `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it up to the CONNACK; a connection still pending past either is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or unplanned session open still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. At 2 s or less the start-up report warns: a CONNECT that takes over a session whose previous connection cannot write its close (allowed up to 2 s) can reach its deadline before the takeover ends |
+| `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it up to the CONNACK; a connection still pending past either is closed (`connect_deadline`). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by the 2 s close-flush fallback of the connection it replaces, so a short timeout does not fail a takeover over a stalled incumbent |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
 | `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
 | `mqttiumd_tls_handshake_timeout` | Time a TLS handshake may take from the accept, on every TLS listener, before `tls_handshake_deadline` closes it | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a handshake place longer for a client that never finishes; lowering frees places sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the accept, the handshake included: otherwise the start and `check-config` refuse the configuration |
@@ -596,13 +596,19 @@ way (bytes in the socket, a transport reading them, or a packet the transport
 framed and the broker has not taken yet defer it, for at most the same
 fixed 5 s from the first deferral, judged again every 20 ms). The broker's: once it has
 taken the CONNECT, the password check, a hold for a policy reload and the
-session open have the same timeout again, from the take. At most 4 password checks of one source address wait or run at once, and the
+session open have the same timeout again, from the take, extended once by the
+2 s close-flush fallback when a takeover of a live incumbent begins for it
+within that budget (the broker's wait for the incumbent's close is not
+charged to the successor; at most the timeout plus 2 s). At most 4 password checks of one source address wait or run at once, and the
 queue of checks is bounded: a CONNECT that cannot be queued is answered Server
 busy at once, without waiting for the deadline, and a retry is served when a
 place frees. The budget is a cutoff: a CONNECT past it is
-never advanced, even when what would advance it (its check's verdict, the end
-of the reload that held it, its Will lookup's answer) is read after the
-deadline; it is judged as it stood at the deadline. A takeover has begun for a
+never advanced, even when what would advance it (its check's verdict or a
+check again under a reloaded table, the end of the reload that held it or the
+start of the next one, its Will lookup's answer, the step of its planned open,
+the answer of its committed open) is read after the deadline, in whatever order
+the broker's turn reads it; it is judged as it stood at the deadline, and a
+policy reload neither refuses nor closes it. A takeover has begun for a
 CONNECT once the broker selected a live connection of its ClientID for closure,
 even if that connection was already flushing its own close or ends by a
 DISCONNECT it had sent before. A CONNECT for which no takeover has begun at any
@@ -611,7 +617,8 @@ return code 3, Session Present 0) and closed when the broker can still withdraw
 it for certain: its password check had not ended or its verdict was not yet
 applied (the check is cancelled, and a job not started is dropped unhashed), a
 policy reload held it, it waited for the Will lookup of its ClientID, or its
-session open waited unplanned in the broker's lifecycle queue. The attempt is
+session open waited unplanned in the broker's lifecycle queue or was put back
+from its plan before the owner took it. The attempt is
 withdrawn first (a late lookup answer is ignored, the queued open is removed),
 so nothing of it is ever stored: no session opened or erased, no Will armed,
 and the retry's Session Present is what it would have been. Any other CONNECT
