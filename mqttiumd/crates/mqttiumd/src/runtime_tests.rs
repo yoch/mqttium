@@ -12140,6 +12140,8 @@ mod settle_gate;
 mod settled_latch;
 #[path = "runtime_tests/settled_wait.rs"]
 mod settled_wait;
+#[path = "runtime_tests/shard_registration_bound.rs"]
+mod shard_registration_bound;
 #[cfg(feature = "model-trace")]
 #[path = "runtime_tests/sharded_detach.rs"]
 mod sharded_detach;

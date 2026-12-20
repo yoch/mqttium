@@ -562,6 +562,10 @@ pub(crate) struct ShardStart {
     cancel: Arc<AtomicBool>,
     stop: SyncArc<SyncAtomicBool>,
     ready_tx: mpsc::SyncSender<Result<(), Failure>>,
+    /// The end of the registration phase of the pool: every shard registers
+    /// its receipts by then (`mqttiumd_startup_timeout` from the pool's
+    /// start).
+    registration_deadline: Instant,
     #[cfg(feature = "model-trace")]
     lease_trace: Arc<lease_trace::LeaseTrace>,
     /// The first shard waits on it before it registers (`STARTUP_SEAM`).
@@ -587,6 +591,7 @@ impl ShardStart {
             cancel,
             stop,
             ready_tx,
+            registration_deadline,
             #[cfg(feature = "model-trace")]
             lease_trace,
             #[cfg(test)]
@@ -612,7 +617,7 @@ impl ShardStart {
             cancel,
             stop,
         );
-        match worker.register_receipts(Duration::from_secs(30)) {
+        match worker.register_receipts(registration_deadline) {
             Ok(()) => {
                 let _ = ready_tx.send(Ok(()));
             }
@@ -717,6 +722,7 @@ impl SteppedShard {
                 cancel,
                 stop,
                 ready_tx,
+                registration_deadline,
                 #[cfg(feature = "model-trace")]
                     lease_trace: _,
                 hold: _,
@@ -734,7 +740,8 @@ impl SteppedShard {
                 cancel,
                 stop,
             );
-            self.deadline = Some(worker.begin_registration(Duration::from_secs(30)));
+            worker.begin_registration();
+            self.deadline = Some(registration_deadline);
             self.worker = Some(worker);
             self.ready_tx = Some(ready_tx);
         }
@@ -983,6 +990,9 @@ impl ShardPool {
 
         #[cfg(test)]
         let mut seam = STARTUP_SEAM.with(|seam| seam.borrow_mut().take());
+        // One bound for the whole registration of the pool, from its start:
+        // each shard, and the wait for each readiness, has what is left.
+        let registration_deadline = crate::mono::now() + limits.settings.bounds.startup;
 
         // A failure once a shard runs keeps the shards started: they are
         // stopped and joined, or reported left running, with the pool.
@@ -1033,6 +1043,7 @@ impl ShardPool {
                     cancel: Arc::clone(&cancel),
                     stop: SyncArc::clone(&stop),
                     ready_tx,
+                    registration_deadline,
                     #[cfg(feature = "model-trace")]
                     lease_trace: Arc::clone(&lease_trace),
                     #[cfg(test)]
@@ -1066,7 +1077,9 @@ impl ShardPool {
 
             // Wait for every shard to register its ReceiptOrigin before listening.
             for rx in ready_rxs {
-                match rx.recv_timeout(Duration::from_secs(30)) {
+                match rx.recv_timeout(
+                    registration_deadline.saturating_duration_since(crate::mono::now()),
+                ) {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => break 'start Err(err),
                     Err(_) => break 'start Err(Failure::plain("shard_startup_deadline")),
@@ -2084,20 +2097,18 @@ impl DeliveryShardWorker {
         self.notices.publish(notice);
     }
 
-    fn register_receipts(&mut self, budget: Duration) -> Result<(), Failure> {
-        let deadline = self.begin_registration(budget);
+    /// Registers the shard's receipts by `deadline`.
+    fn register_receipts(&mut self, deadline: Instant) -> Result<(), Failure> {
+        self.begin_registration();
         while let Some(wait) = self.register_step(deadline)? {
             self.store.wake.wait(wait);
         }
         Ok(())
     }
 
-    /// Asks for the registration of the shard's receipts, once; returns its
-    /// deadline.
-    fn begin_registration(&mut self, budget: Duration) -> Instant {
-        let deadline = crate::mono::now() + budget;
+    /// Asks for the registration of the shard's receipts, once.
+    fn begin_registration(&mut self) {
         self.control_inputs.push_back(Input::MaintainReceipts);
-        deadline
     }
 
     /// One step of `register_receipts`: `None` once the shard's receipts
