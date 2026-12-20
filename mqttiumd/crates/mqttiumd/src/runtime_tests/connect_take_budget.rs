@@ -15,15 +15,16 @@ fn ended(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
     runtime
         .peers
         .get(&generation)
-        .is_none_or(|peer| peer.retire_code().is_some())
+        .is_none_or(|peer| peer.retire_code().is_some() || peer.closing().is_some())
 }
 
-/// A CONNECT taken one second after its acceptance whose session open the
+/// A CONNECT taken one second after its acceptance whose Will lookup the
 /// store does not answer is still open three seconds after its acceptance,
-/// and three seconds after its take; it is closed one nanosecond later,
-/// silently: no CONNACK.
+/// and three seconds after its take; one nanosecond later it is answered
+/// busy and closed: nothing was submitted for it
+/// (`admitted_open_deadline`).
 #[test]
-fn a_slow_open_is_closed_silently_at_its_budget_from_the_take() {
+fn a_slow_will_lookup_is_answered_busy_at_its_budget_from_the_take() {
     with_runtime(128, |runtime, _| {
         let clock = crate::mono::Frozen::at(Instant::now());
         let (generation, mut client) = accepted_peer(runtime);
@@ -69,11 +70,14 @@ fn a_slow_open_is_closed_silently_at_its_budget_from_the_take() {
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
         }
-        let mut byte = [0u8; 1];
-        assert!(
-            matches!(client.read(&mut byte), Ok(0) | Err(_)),
-            "the client of an undecided open read a byte"
+        turns_until(
+            runtime,
+            || clock.now(),
+            |r| !r.peers.contains_key(&generation),
         );
+        let mut read = Vec::new();
+        client.read_to_end(&mut read).unwrap();
+        assert_eq!(read, [0x20, 3, 0, 0x89, 0], "the busy answer, then the end");
     });
 }
 

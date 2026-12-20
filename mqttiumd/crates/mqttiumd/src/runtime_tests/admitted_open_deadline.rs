@@ -44,14 +44,18 @@ enum State {
 /// What the client of a taken CONNECT reads at its deadline, by state and
 /// protocol version: `None` is a close with no CONNACK, `Some(code)` one
 /// CONNACK with that reason code (MQTT 5) or return code (MQTT 3.1.1) and
-/// Session Present 0, then the close.
+/// Session Present 0, then the close. Server busy is the answer only while
+/// the broker can withdraw the attempt for certain: waiting for its Will
+/// lookup or in the lifecycle queue, no takeover begun for it. From a
+/// takeover begun, or once the owner or the writer holds the open, the open
+/// may still commit, and the close is silent (record 0071).
 const OWED_AT_THE_DEADLINE: [(State, codec::Version, Option<u8>); 14] = [
-    (State::LookupQueued, codec::Version::V5, None),
-    (State::LookupQueued, codec::Version::V311, None),
-    (State::LookupAnswerHeld, codec::Version::V5, None),
-    (State::LookupAnswerHeld, codec::Version::V311, None),
-    (State::OpenQueued, codec::Version::V5, None),
-    (State::OpenQueued, codec::Version::V311, None),
+    (State::LookupQueued, codec::Version::V5, Some(0x89)),
+    (State::LookupQueued, codec::Version::V311, Some(3)),
+    (State::LookupAnswerHeld, codec::Version::V5, Some(0x89)),
+    (State::LookupAnswerHeld, codec::Version::V311, Some(3)),
+    (State::OpenQueued, codec::Version::V5, Some(0x89)),
+    (State::OpenQueued, codec::Version::V311, Some(3)),
     (State::TakeoverStarted, codec::Version::V5, None),
     (State::TakeoverStarted, codec::Version::V311, None),
     (State::OpenTaken, codec::Version::V5, None),
@@ -271,6 +275,14 @@ fn one_case(
                 at - taken
             );
         }
+        // A busy answer leaves no copy of the attempt to go on.
+        if owed.is_some() {
+            assert!(
+                !runtime.will_connects.contains_key(&generation)
+                    && !open_queued(runtime, generation),
+                "{label}: a copy of the attempt was left"
+            );
+        }
     }));
     // What was held is let go: a late lookup answer is applied, the
     // queue plans again, the box empties; a held lane's content is lost.
@@ -306,6 +318,14 @@ fn one_case(
     // silent close is the CONNECT deadline's.
     let busy = mine("connect_busy");
     assert_eq!(busy.len(), usize::from(owed.is_some()), "{label}: {busy:?}");
+    if owed.is_some() {
+        let stage = if state == State::OpenQueued {
+            "open_queued"
+        } else {
+            "will_lookup"
+        };
+        assert_eq!(busy[0]["details"]["stage"], stage, "{label}");
+    }
     let closed = mine("connection_closed");
     assert_eq!(closed.len(), 1, "{label}: {closed:?}");
     let code = if owed.is_some() {
@@ -349,4 +369,178 @@ fn a_connect_whose_open_is_in_the_writer_lane_at_its_deadline() {
 #[test]
 fn a_connect_whose_open_committed_unanswered_at_its_deadline() {
     at_the_deadline(State::OpenCommittedUnanswered);
+}
+
+/// What the store holds of `client_id`'s sessions, and every route and
+/// armed Will.
+type Held = (
+    Vec<mqttiumd_store_api::SessionRecord>,
+    std::collections::BTreeMap<Vec<u8>, Vec<mqttiumd_store_api::RouteTarget>>,
+    Vec<OperationId>,
+    usize,
+);
+
+fn held_of(directory: &Path, client_id: &[u8]) -> Held {
+    let state =
+        mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+    let published = state
+        .operations
+        .values()
+        .filter(|row| {
+            matches!(
+                row.decision,
+                mqttiumd_store_api::Decision::Committed(CommitFacts::WillPublished { .. })
+            )
+        })
+        .count();
+    (
+        state
+            .sessions
+            .values()
+            .filter(|s| s.client_id == client_id)
+            .cloned()
+            .collect(),
+        state.routes.clone(),
+        state.wills.keys().copied().collect(),
+        published,
+    )
+}
+
+/// Until the lifecycle is quiet: nothing waits, nothing is live.
+fn quiet(runtime: &Runtime<'_>) -> bool {
+    runtime.lifecycle.is_empty()
+        && runtime.owner.lifecycle_count() == 0
+        && runtime.lifecycle_inflight.is_empty()
+        && runtime.session_requests.is_empty()
+}
+
+/// An attempt answered busy at its deadline, withdrawn while it waited for
+/// its Will lookup (its answer applied late) or in the lifecycle queue, is
+/// as if it had never been made: its Clean Start and its Will, had it
+/// opened, would have erased the stored session and armed a Will. After
+/// it the store holds the stored session as it was (record, expiry,
+/// subscriptions), no Will armed or published; a CONNECT of another
+/// client taken during the attempt is acknowledged; the retry resumes the
+/// stored session, Session Present 1.
+fn a_withdrawn_attempt_changes_nothing(state: State) {
+    for version in [codec::Version::V5, codec::Version::V311] {
+        with_runtime(128, |runtime, directory| {
+            let label = format!("{state:?}, {version:?}");
+            let client_id = format!("withdrawn-{state:?}-{version:?}");
+            let client_id = client_id.as_bytes();
+            let clock = crate::mono::Frozen::at(Instant::now());
+            // The stored session: one subscription, then a normal
+            // DISCONNECT; it stays, detached, with no expiry.
+            let (old, mut old_client) = connected_version(runtime, client_id, version);
+            let topic = b"withdrawn/t";
+            let mut subscribe = vec![0, 1];
+            if version == codec::Version::V5 {
+                subscribe.push(0);
+            }
+            subscribe.extend_from_slice(&[0, topic.len() as u8]);
+            subscribe.extend_from_slice(topic);
+            subscribe.push(1);
+            runtime.packet(old, 0x82, subscribe).unwrap();
+            assert_eq!(served_frame(runtime, &mut old_client).0, 0x90, "{label}");
+            runtime.packet(old, 0xe0, Vec::new()).unwrap();
+            served_until(runtime, &clock, &label, |r| {
+                !r.peers.contains_key(&old) && quiet(r)
+            });
+            let before = held_of(directory, client_id);
+            assert_eq!(before.0.len(), 1, "{label}: the stored session");
+            assert!(!before.1.is_empty(), "{label}: its subscription");
+            // The attempt: Clean Start and a Will.
+            let (generation, mut client) = accepted_peer(runtime);
+            runtime.hold_barrier_of = Some(generation);
+            let taken = clock.now();
+            let mut attempt = will_connect(client_id, SessionExpiry::Never);
+            attempt.version = version;
+            attempt.clean_start = true;
+            runtime.connect(generation, attempt).unwrap();
+            served_until(runtime, &clock, &label, |r| r.held_barrier.is_some());
+            if state == State::OpenQueued {
+                runtime.hold_lifecycle_plan = true;
+                let answer = runtime.held_barrier.take().expect("held");
+                runtime.apply_control_response(answer).unwrap();
+                served_until(runtime, &clock, &label, |r| open_queued(r, generation));
+            }
+            // A neighbour taken two seconds later.
+            clock.advance(Duration::from_secs(2));
+            let (neighbour, mut neighbour_client) = accepted_peer(runtime);
+            runtime
+                .connect(
+                    neighbour,
+                    codec::Connect {
+                        version,
+                        ..connect_packet(b"withdrawn-neighbour")
+                    },
+                )
+                .unwrap();
+            clock.advance(taken + CONNECT_DEADLINE + Duration::from_nanos(1) - clock.now());
+            runtime.connections_at(clock.now()).unwrap();
+            assert!(
+                runtime.peers[&generation].closing().is_some(),
+                "{label}: not answered at its deadline"
+            );
+            assert!(
+                !runtime.will_connects.contains_key(&generation)
+                    && !open_queued(runtime, generation),
+                "{label}: a copy of the attempt was left"
+            );
+            runtime.hold_lifecycle_plan = false;
+            runtime.hold_barrier_of = None;
+            if let Some(late) = runtime.held_barrier.take() {
+                runtime.apply_control_response(late).unwrap();
+            }
+            let (kind, body) = served_frame(runtime, &mut neighbour_client);
+            assert_eq!(
+                (kind, body.get(1)),
+                (0x20, Some(&0)),
+                "{label}: the neighbour"
+            );
+            served_until(runtime, &clock, &label, |r| {
+                !r.peers.contains_key(&generation) && quiet(r)
+            });
+            assert_eq!(
+                read_to_end(&mut client, &label),
+                busy_connack(
+                    version,
+                    if version == codec::Version::V5 {
+                        0x89
+                    } else {
+                        3
+                    }
+                ),
+                "{label}: the attempt's client"
+            );
+            assert_eq!(held_of(directory, client_id), before, "{label}: the store");
+            // The retry resumes the stored session.
+            let (retry, mut retry_client) = accepted_peer(runtime);
+            runtime
+                .connect(
+                    retry,
+                    codec::Connect {
+                        version,
+                        ..connect_packet(client_id)
+                    },
+                )
+                .unwrap();
+            let (kind, body) = served_frame(runtime, &mut retry_client);
+            assert_eq!(
+                (kind, body.first(), body.get(1)),
+                (0x20, Some(&1), Some(&0)),
+                "{label}: the retry's CONNACK"
+            );
+        });
+    }
+}
+
+#[test]
+fn an_attempt_withdrawn_from_its_will_lookup_changes_nothing() {
+    a_withdrawn_attempt_changes_nothing(State::LookupAnswerHeld);
+}
+
+#[test]
+fn an_attempt_withdrawn_from_the_lifecycle_queue_changes_nothing() {
+    a_withdrawn_attempt_changes_nothing(State::OpenQueued);
 }

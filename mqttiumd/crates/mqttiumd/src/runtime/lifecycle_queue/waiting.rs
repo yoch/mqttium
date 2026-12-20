@@ -625,8 +625,11 @@ impl LifecycleQueue {
         }
     }
 
-    /// The open of `connection`, closed while it waited, goes.
-    pub(in crate::runtime) fn forget_open_of(&mut self, connection: ConnectionGeneration) {
+    /// The open of `connection`, closed while it waited, or withdrawn at
+    /// its CONNECT deadline, goes; whether one waited. A planned one, or
+    /// the one being stepped, stays.
+    pub(in crate::runtime) fn forget_open_of(&mut self, connection: ConnectionGeneration) -> bool {
+        let occupied = self.occupied;
         let keys: Vec<Key> = self
             .by_connection
             .range((connection, KEY_MIN)..)
@@ -660,6 +663,7 @@ impl LifecycleQueue {
         for session in emptied {
             self.parked.remove(&session);
         }
+        self.occupied < occupied
     }
 
     // ---- The planned set and its steps --------------------------------

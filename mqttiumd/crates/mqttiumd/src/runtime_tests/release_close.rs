@@ -327,6 +327,7 @@ fn a_barrier_answered_while_its_incumbent_is_open_defers_its_open() {
                 connection: b,
                 operation: None,
                 close_intent: None,
+                took_over: false,
             },
         );
         runtime.will_connects.insert(

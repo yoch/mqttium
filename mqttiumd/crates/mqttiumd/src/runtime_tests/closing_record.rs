@@ -274,10 +274,11 @@ fn threaded_a_sealed_generation_never_defers_a_duplicate_publication() {
 /// Two overlapping CONNECTs of one Client Identifier, the first's open
 /// withheld (its Will barrier's answer held): the second waits behind it
 /// with its barrier unsent, the coordinator sleeping until the second's
-/// CONNECT deadline (no pass again and again), and the second is closed
-/// silently, no CONNACK, at the first instant past that deadline.
+/// CONNECT deadline (no pass again and again), and the second, for which
+/// nothing was done but wait, is answered Server busy and closed at the
+/// first instant past that deadline.
 #[test]
-fn a_successor_behind_a_withheld_open_is_closed_at_its_connect_deadline() {
+fn a_successor_behind_a_withheld_open_is_answered_busy_at_its_connect_deadline() {
     with_runtime(128, |runtime, _| {
         let _uncapped = super::scalar_waits::Uncapped::on();
         let _skips = super::scalar_waits::SkipsEmptySweeps::on();
@@ -333,18 +334,25 @@ fn a_successor_behind_a_withheld_open_is_closed_at_its_connect_deadline() {
             runtime
                 .peers
                 .get(&b)
-                .is_none_or(|peer| peer.retire_code().is_some()),
+                .is_none_or(|peer| peer.retire_code().is_some() || peer.closing().is_some()),
             "B is open past its deadline"
         );
+        assert!(
+            !runtime.will_connects.contains_key(&b),
+            "B's waiter outlived its busy answer"
+        );
+        let patience = Instant::now() + PATIENCE;
+        while runtime.peers.contains_key(&b) {
+            assert!(Instant::now() < patience, "B was not closed");
+            runtime.turn_at(clock.now()).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
         b_client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut byte = [0u8; 1];
-        assert_eq!(
-            std::io::Read::read(&mut b_client, &mut byte).unwrap(),
-            0,
-            "B was not closed silently: {byte:?}"
-        );
+        let mut read = Vec::new();
+        std::io::Read::read_to_end(&mut b_client, &mut read).unwrap();
+        assert_eq!(read, [0x20, 3, 0, 0x89, 0], "B's answer, then the end");
     });
 }
 
