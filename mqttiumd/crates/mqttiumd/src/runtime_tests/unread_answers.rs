@@ -1873,12 +1873,12 @@ fn a_shard_journals_each_refused_frame_once() {
                 settle(runtime);
             }
             let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+            let connection = subscriber.get().to_string();
             let retained: Vec<String> = events
                 .lines()
                 .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
                 .filter(|event| {
-                    event["kind"] == "effect_retained"
-                        && event["connection"] == subscriber.get().to_string()
+                    event["kind"] == "effect_retained" && event["connection"] == connection.as_str()
                 })
                 .map(|event| event["details"]["packet_kind"].to_string())
                 .collect();
