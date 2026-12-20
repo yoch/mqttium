@@ -3,13 +3,14 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The places of one connection's output queue reserved for the answers of the packets the coordinator took (net.rs ConnCore::reserve_answers, try_send, lower_reserved_answers, pop_outgoing_batch_locked; runtime.rs Runtime::answer_held, end_answer_visit, reconcile_answers, held_answers, count_queued_answers; mqttiumd-core Owner::owed_answers): a packet answered with a frame is taken only with a reserved place, an answer takes any free place and pays its reservation, every other frame (a delivery shard's, the coordinator's deliveries) takes a place only beside the reservations and otherwise waits to be woken, and after each dispatch the reservations are lowered, never raised, to the answers still owed in the lanes, the owner (the store or the answer's turn) and the effect box. Safety: the queue and the reservations fit the queue; after a reconciliation no reservation outlives its answer and every answer owed has its place; a producer waits only while no place is free beside the reservations. With Deliveries, the frames of one connection leave the effect box in two ordered classes (Effect::blocks_wire_of in Outbox::dispatch and ReplaySink): a delivery refused for want of room holds the later deliveries and no answer, so an answer owed in the box can always be queued (ReservedAnswerCanSend); the comparison configuration keeps the released rule (delivery_blocks_answer), under which a refused delivery drafted ahead of answers still owed in the store held them. With MaxUnres, a PUBREL resent after a reconnection is of the delivery class and pays no reservation; the unreserved_answer_pays guard queues it as an answer. Not modelled: memory orderings (every step runs under the outgoing lock or, without a delivery shard, on the coordinator's thread alone), several connections, the shared effect box's own bound.",
+  "summary": "The places of one connection's output queue reserved for the answers of the packets the coordinator took (net.rs ConnCore::reserve_answers, try_send, lower_reserved_answers, pop_outgoing_batch_locked; runtime.rs Runtime::answer_held, end_answer_visit, reconcile_answers, held_answers, count_queued_answers; mqttiumd-core Owner::owed_answers): a packet answered with a frame is taken only with a reserved place, an answer takes any free place and pays its reservation, every other frame (a delivery shard's, the coordinator's deliveries) takes a place only beside the reservations and otherwise waits to be woken, and after each dispatch the reservations are lowered, never raised, to the answers still owed in the lanes, the owner (the store or the answer's turn) and the effect box. Safety: the queue and the reservations fit the queue; after a reconciliation no reservation outlives its answer and every answer owed has its place; a producer waits only while no place is free beside the reservations. With Deliveries, the frames of one connection leave the effect box in two ordered classes (Effect::blocks_wire_of in Outbox::dispatch and ReplaySink): a delivery refused for want of room holds the later deliveries and no answer, so an answer owed in the box can always be queued (ReservedAnswerCanSend), and one is queued while a refused delivery waits ahead of it (NoBypassWitness); after a reconciliation every answer owed holds its reservation (OwedHaveReservations); a frame of the delivery class leaves after the answers drafted ahead of it (NoFramePassesAnAnswer, the unreserved_passes_answer guard); the comparison configuration keeps the released rule (delivery_blocks_answer), under which a refused delivery drafted ahead of answers still owed in the store held them. With MaxUnres, a PUBREL resent after a reconnection is of the delivery class and pays no reservation; the unreserved_answer_pays guard queues it as an answer. Not modelled: a retained replay refused for want of room (it leaves the input read), the PUBREL a delivery shard drafts for a routed PUBREC (no place reserved), memory orderings (every step runs under the outgoing lock or, without a delivery shard, on the coordinator's thread alone), several connections, the shared effect box's own bound.",
   "issues": [
     648
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
-    "mqttiumd/crates/mqttiumd/src/net.rs"
+    "mqttiumd/crates/mqttiumd/src/net.rs",
+    "mqttiumd/crates/mqttiumd-contract/src/effects.rs"
   ],
   "replays": [
     {
@@ -55,6 +56,10 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",
       "test": "a_pubrel_resent_after_a_reconnection_uses_no_reserved_place"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-contract/src/effects.rs",
+      "test": "a_waiting_answer_holds_every_later_frame_of_its_connection"
     }
   ],
   "witnesses": {},
@@ -70,7 +75,9 @@
         "ReservedWithinOwed",
         "AnswersHavePlaces",
         "NoStrandedWaiter",
-        "ReservedAnswerCanSend"
+        "ReservedAnswerCanSend",
+        "OwedHaveReservations",
+        "NoFramePassesAnAnswer"
       ],
       "disabled_actions": {
         "ClientReads": "the client does not read in this configuration",
@@ -90,7 +97,9 @@
         "ReservedWithinOwed",
         "AnswersHavePlaces",
         "NoStrandedWaiter",
-        "ReservedAnswerCanSend"
+        "ReservedAnswerCanSend",
+        "OwedHaveReservations",
+        "NoFramePassesAnAnswer"
       ],
       "disabled_actions": {
         "CoordDelivery": "no coordinator delivery in this configuration (Deliveries = FALSE)",
@@ -109,7 +118,8 @@
         "ReservedWithinOwed",
         "AnswersHavePlaces",
         "NoStrandedWaiter",
-        "AnswerNotBehindRefusedDelivery",
+        "OwedHaveReservations",
+        "NoFramePassesAnAnswer",
         "ReservedAnswerCanSend"
       ],
       "disabled_actions": {
@@ -126,7 +136,8 @@
         "ReservedWithinOwed",
         "AnswersHavePlaces",
         "NoStrandedWaiter",
-        "AnswerNotBehindRefusedDelivery",
+        "OwedHaveReservations",
+        "NoFramePassesAnAnswer",
         "ReservedAnswerCanSend"
       ]
     },
@@ -207,16 +218,34 @@
       ]
     },
     {
+      "config": "MReservedAnswers-guard-unreserved-passes-answer.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoFramePassesAnAnswer",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-contract/src/effects.rs",
+          "test": "a_waiting_answer_holds_every_later_frame_of_its_connection"
+        }
+      ]
+    },
+    {
       "config": "MReservedAnswers-reach-contended-answer.cfg",
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoContendedAnswerWitness"
     },
     {
+      "config": "MReservedAnswers-reach-answer-passes-delivery.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoBypassWitness"
+    },
+    {
       "config": "MReservedAnswers-comparison-answer-behind-refused-delivery.cfg",
       "kind": "comparison",
       "expect": "violation",
-      "invariant": "AnswerNotBehindRefusedDelivery",
+      "invariant": "ReservedAnswerCanSend",
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unread_answers.rs",

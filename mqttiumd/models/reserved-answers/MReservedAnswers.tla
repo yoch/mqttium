@@ -35,7 +35,15 @@
 (* is ahead of them. A frame that answers no packet of this connection (a  *)
 (* PUBREL resent after a reconnection, `MaxUnres`) is of the delivery      *)
 (* class: it takes a place beside the reservations and pays none           *)
-(* (`UnreservedEnters`, `SendUnreserved`).                                  *)
+(* (`UnreservedEnters`, `SendUnreserved`); the answers drafted before it   *)
+(* leave the box first, in their order (`unresAhead`). `bypassed` records  *)
+(* an answer queued while a refused delivery waits, `passed` a frame that  *)
+(* left before an answer drafted ahead of it.                              *)
+(*                                                                         *)
+(* Not modelled: a retained replay refused for want of room, which leaves  *)
+(* the input read, and the PUBREL a delivery shard drafts for a routed     *)
+(* PUBREC, which reserves no place: every refused delivery here stops the  *)
+(* taking of packets (`TakeAnswer`).                                       *)
 (*                                                                         *)
 (* All of it runs under the `outgoing` lock, or on the coordinator's       *)
 (* thread when the connection has no delivery shard: each action is one   *)
@@ -49,17 +57,22 @@ ASSUME Slots \in Nat \ {0} /\ MaxPkts \in Nat /\ Backlog \in Nat
 ASSUME Reads \in BOOLEAN /\ Deliveries \in BOOLEAN /\ MaxUnres \in Nat
 ASSUME Mutation \in {"none", "no_reconcile", "shard_ignores_reservation",
                      "drop_store_pending_owed", "lost_wake_on_lower",
-                     "delivery_blocks_answer", "unreserved_answer_pays"}
+                     "delivery_blocks_answer", "unreserved_answer_pays",
+                     "unreserved_passes_answer"}
+ASSUME MaxUnres <= 1
 
 VARIABLES out, reserved, inInput, inStore, inOutbox, taken, backlog,
-          waiting, dirty, delivered, delivBlocked, unresOutbox, unresSent
+          waiting, dirty, delivered, delivBlocked, unresOutbox, unresSent,
+          unresAhead, bypassed, passed
 
 vars == <<out, reserved, inInput, inStore, inOutbox, taken, backlog,
-          waiting, dirty, delivered, delivBlocked, unresOutbox, unresSent>>
+          waiting, dirty, delivered, delivBlocked, unresOutbox, unresSent,
+          unresAhead, bypassed, passed>>
 
 Min(a, b) == IF a < b THEN a ELSE b
 
-deliv == <<delivered, delivBlocked, unresOutbox, unresSent>>
+deliv == <<delivered, delivBlocked, unresOutbox, unresSent, unresAhead,
+           bypassed, passed>>
 
 \* `Effect::blocks_wire_of`: a waiting frame of class `older` holds a
 \* later frame of class `newer` of its connection. The released rule held
@@ -89,6 +102,9 @@ TypeOK ==
     /\ delivBlocked \in BOOLEAN
     /\ unresOutbox \in 0..MaxUnres
     /\ unresSent \in 0..MaxUnres
+    /\ unresAhead \in 0..MaxPkts
+    /\ bypassed \in BOOLEAN
+    /\ passed \in BOOLEAN
 
 Init ==
     /\ out = 0
@@ -104,6 +120,9 @@ Init ==
     /\ delivBlocked = FALSE
     /\ unresOutbox = 0
     /\ unresSent = 0
+    /\ unresAhead = 0
+    /\ bypassed = FALSE
+    /\ passed = FALSE
 
 \* A place opened: the producer that waits for one is woken (the take of
 \* `pop_outgoing_batch_locked`, or `lower_reserved_answers`).
@@ -165,15 +184,18 @@ StoreDrops ==
     /\ UNCHANGED deliv
 
 \* `Producer::CoordinatorAnswer`: an answer takes any free place; it was
-\* reserved, if one was.
+\* reserved, if one was. The answers leave the box in their order: the
+\* oldest first, so one drafted before an unreserved frame leaves first.
 SendAnswer ==
     /\ inOutbox > 0
     /\ CanSendAnswer
     /\ out' = out + 1
     /\ inOutbox' = inOutbox - 1
     /\ reserved' = IF reserved > 0 THEN reserved - 1 ELSE 0
+    /\ unresAhead' = IF unresAhead > 0 THEN unresAhead - 1 ELSE 0
+    /\ bypassed' = (bypassed \/ delivBlocked)
     /\ UNCHANGED <<inInput, inStore, taken, backlog, waiting, dirty>>
-    /\ UNCHANGED deliv
+    /\ UNCHANGED <<delivered, delivBlocked, unresOutbox, unresSent, passed>>
 
 \* The room another producer sees: the places beside the reservations.
 OtherRoom ==
@@ -238,7 +260,8 @@ CoordDelivery ==
        ELSE /\ delivBlocked' = TRUE
             /\ UNCHANGED out
     /\ UNCHANGED <<reserved, inInput, inStore, inOutbox, taken, backlog,
-                   waiting, dirty, unresOutbox, unresSent>>
+                   waiting, dirty, unresOutbox, unresSent, unresAhead,
+                   bypassed, passed>>
 
 \* The refused delivery is tried again once a place is free beside the
 \* reservations.
@@ -248,7 +271,8 @@ RetryDelivery ==
     /\ out' = out + 1
     /\ delivBlocked' = FALSE
     /\ UNCHANGED <<reserved, inInput, inStore, inOutbox, taken, backlog,
-                   waiting, dirty, delivered, unresOutbox, unresSent>>
+                   waiting, dirty, delivered, unresOutbox, unresSent,
+                   unresAhead, bypassed, passed>>
 
 \* A PUBREL resent after a reconnection (`EmitFrame` with `answer` false)
 \* enters the effect box: no packet of this connection asked for it, and
@@ -256,15 +280,21 @@ RetryDelivery ==
 UnreservedEnters ==
     /\ unresOutbox + unresSent < MaxUnres
     /\ unresOutbox' = unresOutbox + 1
+    /\ unresAhead' = inOutbox
     /\ UNCHANGED <<out, reserved, inInput, inStore, inOutbox, taken, backlog,
-                   waiting, dirty, delivered, delivBlocked, unresSent>>
+                   waiting, dirty, delivered, delivBlocked, unresSent,
+                   bypassed, passed>>
 
-\* It is queued as a delivery: behind a waiting delivery, in a place
-\* beside the reservations, and it pays none (`try_send_outgoing`). The
-\* mutation queues it as an answer, in any free place, paying one.
+\* It is queued as a delivery: behind a waiting delivery and the answers
+\* drafted before it (`Blocks("answer", "delivery")`), in a place beside
+\* the reservations, and it pays none (`try_send_outgoing`). The mutation
+\* `unreserved_answer_pays` queues it as an answer, in any free place,
+\* paying one; `unreserved_passes_answer` lets it leave before them.
 SendUnreserved ==
     /\ unresOutbox > 0
     /\ ~(delivBlocked /\ Blocks("delivery", "delivery"))
+    /\ (unresAhead = 0 \/ Mutation = "unreserved_passes_answer")
+    /\ passed' = (passed \/ unresAhead > 0)
     /\ IF Mutation = "unreserved_answer_pays"
        THEN /\ out < Slots
             /\ reserved' = IF reserved > 0 THEN reserved - 1 ELSE 0
@@ -274,7 +304,7 @@ SendUnreserved ==
     /\ unresOutbox' = unresOutbox - 1
     /\ unresSent' = unresSent + 1
     /\ UNCHANGED <<inInput, inStore, inOutbox, taken, backlog, waiting, dirty,
-                   delivered, delivBlocked>>
+                   delivered, delivBlocked, unresAhead, bypassed>>
 
 Next ==
     \/ TakeAnswer
@@ -309,16 +339,25 @@ AnswersHavePlaces == ~dirty => Owed <= Slots - out
 \* A producer waits only while no place is free beside the reservations.
 NoStrandedWaiter == waiting => out + reserved >= Slots
 
-\* An answer owed in the effect box does not wait behind a refused
-\* delivery of its connection (violated by the released rule).
-AnswerNotBehindRefusedDelivery ==
-    ~(inOutbox > 0 /\ delivBlocked /\ Blocks("delivery", "answer"))
+\* After a reconciliation every answer owed holds its reservation: a
+\* reservation lost to another frame is found even while free places
+\* would still let `AnswersHavePlaces` hold.
+OwedHaveReservations == ~dirty => Owed <= reserved
+
+\* No frame of the delivery class leaves before an answer drafted ahead
+\* of it (`Blocks("answer", "delivery")`, the reverse edge).
+NoFramePassesAnAnswer == ~passed
 
 \* After a reconciliation an answer in the effect box can be queued at
-\* once, whatever its client reads.
+\* once, whatever its client reads (violated by the released rule, under
+\* which a refused delivery drafted ahead of it held it).
 ReservedAnswerCanSend == (inOutbox > 0 /\ ~dirty) => CanSendAnswer
 
 \* Reach: an answer is planned while the queue holds another frame and
 \* the other producer waits.
 NoContendedAnswerWitness == ~(inOutbox > 0 /\ out > 0 /\ waiting)
+
+\* Reach: an answer is queued while a delivery its output refused waits
+\* in the box, ahead of it.
+NoBypassWitness == ~bypassed
 =============================================================================
