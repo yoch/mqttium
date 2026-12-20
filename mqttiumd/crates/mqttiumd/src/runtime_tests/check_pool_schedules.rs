@@ -429,11 +429,16 @@ fn a_check_dropped_unhashed_is_ended_by_the_owner_wait_bound_alone() {
 }
 
 /// More cheap checks than the verdict lane holds are queued with no read:
-/// the lane fills and a worker waits to push the next verdict. The drain
-/// that follows pops verdicts one at a time until the lane is empty; after
-/// its first pop it pauses (a test seam) until a worker has pushed into
-/// the place freed, so the drain reads more verdicts than the lane holds. The drain ends, and over the drains every CONNECT is decided
-/// exactly once, on its own verdict.
+/// the lane fills and both workers wait to push their next verdict. The
+/// drain that follows pops verdicts one at a time until the lane is empty;
+/// after its first pop it pauses (a test seam) until a worker has pushed
+/// into the place freed, so the drain reads more verdicts than the lane
+/// holds. The pause waits for a hash past the lane and the two verdicts
+/// the workers hold, a count fixed before the drain starts: a count read
+/// after the pop could already include the push and the next hash, and
+/// the pause would wait for a push that cannot come. The drain ends, and
+/// over the drains every CONNECT is decided exactly once, on its own
+/// verdict.
 #[test]
 fn a_lane_refilled_during_its_drain_yields_every_verdict_once() {
     with_runtime(128, |runtime, directory| {
@@ -461,17 +466,18 @@ fn a_lane_refilled_during_its_drain_yields_every_verdict_once() {
                 thread::sleep(Duration::from_micros(200));
             }
         }
-        // The first drain pauses after its first pop until a worker has
-        // pushed into the place freed: a worker that waited in its send
-        // hashes its next job only once the send has returned.
+        // The lane is full and each worker holds a verdict it waits to
+        // push: nothing changes until a pop. The first drain then pauses
+        // after its first pop until a worker has pushed into the place
+        // freed: a worker hashes its next job only once its send has
+        // returned, so one hash past the two the workers hold shows it.
         let hashed = runtime.auth.hashed_probe();
+        let held = (capacity + crate::auth::pool::WORKERS) as u64;
+        eventually("the workers did not both wait to push", || hashed() == held);
         crate::auth::gate::AFTER_VERDICT_POP.with(|seam| {
             *seam.borrow_mut() = Some(Box::new(move |popped| {
                 if popped == 1 {
-                    let at_pop = hashed();
-                    eventually("no worker pushed into the place freed", || {
-                        hashed() > at_pop
-                    });
+                    eventually("no worker pushed into the place freed", || hashed() > held);
                 }
             }));
         });
