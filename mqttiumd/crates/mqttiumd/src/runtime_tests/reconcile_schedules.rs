@@ -717,6 +717,22 @@ pub(super) fn alice(client: &[u8], version: codec::Version) -> codec::Connect {
     }
 }
 
+/// The next frame `client` reads, or `None` at the end of the connection
+/// before a frame begins. An end inside a frame fails: the frame was cut.
+fn frame_or_end(client: &mut TcpStream) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let mut first = [0];
+    if client.read(&mut first)? == 0 {
+        return Ok(None);
+    }
+    let mut rest = std::io::Cursor::new(first).chain(&mut *client);
+    match try_read_frame(&mut rest) {
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            panic!("the connection ended inside a frame")
+        }
+        result => result.map(Some),
+    }
+}
+
 /// Full turns of the run at `now()` until `condition`.
 #[track_caller]
 pub(super) fn turns_until(
@@ -1078,11 +1094,12 @@ fn reconcile_open_waiting_in_the_lifecycle_queue_of_a_removed_user() {
         // watchdog only.
         client.set_read_timeout(Some(PATIENCE)).unwrap();
         let end = loop {
-            match try_read_frame(&mut client) {
-                Ok((first, body)) => assert!(
+            match frame_or_end(&mut client) {
+                Ok(Some((first, body))) => assert!(
                     first != 0x20 || body.get(1) != Some(&0),
                     "the removed user's Open was accepted"
                 ),
+                Ok(None) => break std::io::ErrorKind::UnexpectedEof,
                 Err(error) => break error.kind(),
             }
         };
@@ -1352,6 +1369,14 @@ fn reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table() {
             ..connect_packet(b"a")
         };
         runtime.wait_for_credentials(connection, connect).unwrap();
+        // A worker takes the first check; from then on the workers take no
+        // job but those the test allows.
+        let patience = Instant::now() + PATIENCE;
+        while runtime.auth.queued_checks() != 0 {
+            assert!(Instant::now() < patience, "the first check was not taken");
+            thread::sleep(Duration::from_millis(1));
+        }
+        runtime.auth.allow_checks(Some(0));
         for reload in 1..=3u64 {
             // Each reload arrives while a check is under way; the third
             // changes alice's password.
@@ -1362,18 +1387,21 @@ fn reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table() {
             runtime.reload.request.raise();
             runtime.reload_if_asked().unwrap();
             assert!(runtime.reload.event.is_some(), "reload {reload}");
-            // The verdict of the check this reload outdated comes back.
+            // The verdict of the check this reload outdated comes back,
+            // is read, and its check is queued again, held.
             turns_until(runtime, Instant::now, |r| r.auth.pool_counts().0 == reload);
-            // ... and is read.
-            for _ in 0..20 {
-                runtime.turn_at(Instant::now()).unwrap();
-                thread::sleep(Duration::from_millis(1));
-            }
+            turns_until(runtime, Instant::now, |r| {
+                r.auth.queued_checks() == 1 || !r.auth.is_waiting(connection)
+            });
             turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
             assert!(
                 runtime.auth.is_waiting(connection),
                 "reload {reload}: a verdict of a replaced table decided the CONNECT"
             );
+            assert_eq!(runtime.auth.pool_counts().0, reload, "reload {reload}");
+            // The next check runs: the next reload outdates it, or it
+            // decides.
+            runtime.auth.allow_checks(Some(1));
         }
         turns_until(runtime, Instant::now, |r| !r.auth.is_waiting(connection));
         turns_until(runtime, Instant::now, |r| r.session_requests.is_empty());
