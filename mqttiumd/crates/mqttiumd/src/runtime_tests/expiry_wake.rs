@@ -84,7 +84,7 @@ fn connack(runtime: &mut Runtime<'_>, client: &mut TcpStream, case: &str) {
 }
 
 fn journal(directory: &Path) -> String {
-    std::fs::read_to_string(directory.join("events.jsonl")).unwrap()
+    super::journal_file_text(directory.join("events.jsonl"))
 }
 
 fn work_reads(directory: &Path) -> usize {

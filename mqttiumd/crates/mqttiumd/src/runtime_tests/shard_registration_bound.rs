@@ -90,8 +90,7 @@ fn registration_held(bound: Duration, holds: &[Duration]) -> Judged {
                         drop(release.take());
                     }
                 }
-                let seen = std::fs::read_to_string(&event_path)
-                    .unwrap_or_default()
+                let seen = super::journal_file_text(&event_path)
                     .lines()
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                     .any(|e| e["kind"] == "ready");

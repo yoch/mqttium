@@ -39,8 +39,7 @@ fn each_layout(test: impl Fn(&str, &mut Runtime<'_>, &Path, &Path) + Sync) {
 }
 
 fn resolved(directory: &Path) -> bool {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
+    super::journal_file_text(directory.join("events.jsonl"))
         .lines()
         .any(|line| line.contains("\"store_resolved\""))
 }
@@ -215,8 +214,7 @@ fn an_unsubscribe_leaves_no_suback_notification_pending() {
 /// The reads of the work of sessions the store has served so far, while
 /// `journal-work-reads` exists.
 fn work_reads(directory: &Path) -> usize {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
+    super::journal_file_text(directory.join("events.jsonl"))
         .lines()
         .filter(|line| line.contains("\"work_read\""))
         .count()

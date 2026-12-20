@@ -118,16 +118,14 @@ fn turn(runtime: &mut Runtime<'_>) {
 /// hold is read when the store answers, not when the command is sent.
 #[cfg(feature = "test-hooks")]
 fn withheld(directory: &Path) -> bool {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
+    super::journal_file_text(directory.join("events.jsonl"))
         .lines()
         .any(|line| line.contains("\"store_result_held\""))
 }
 
 #[cfg(feature = "test-hooks")]
 fn resolved(directory: &Path) -> bool {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
+    super::journal_file_text(directory.join("events.jsonl"))
         .lines()
         .any(|line| line.contains("\"store_resolved\""))
 }
@@ -135,7 +133,7 @@ fn resolved(directory: &Path) -> bool {
 /// The last store results and frames of the journal, newest last.
 #[cfg(feature = "test-hooks")]
 fn last_results_and_frames(directory: &Path) -> Vec<String> {
-    let journal = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+    let journal = super::journal_file_text(directory.join("events.jsonl"));
     let mut lines: Vec<String> = journal
         .lines()
         .filter(|line| {

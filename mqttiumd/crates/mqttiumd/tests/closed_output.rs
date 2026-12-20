@@ -4,6 +4,8 @@
 //! fails is ignored. Started with either stream closed, or a pipe nobody
 //! reads any more, the broker starts and serves.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -34,7 +36,7 @@ fn pipe_nobody_reads() -> OwnedFd {
 fn ready(child: &mut Child, journal: &Path) -> Option<SocketAddr> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        let text = std::fs::read_to_string(journal).unwrap_or_default();
+        let text = journal::journal_file_text(journal);
         for line in text.lines() {
             let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;

@@ -5,6 +5,8 @@
 //! not the DISCONNECT behind it. On the mTLS listener of the executable,
 //! at level 4, with the repository's demonstration PKI.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -301,7 +303,7 @@ fn a_denied_publish_behind_a_waiting_publication_decides_the_close_before_the_di
     drop(client);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let code = loop {
-        let events = std::fs::read_to_string(broker.dir.join("events.jsonl")).unwrap_or_default();
+        let events = journal::journal_file_text(broker.dir.join("events.jsonl"));
         let closes: Vec<String> = events
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -333,8 +335,7 @@ fn a_denied_publish_held_behind_a_pending_open_decides_the_close_before_the_disc
     client.send(&burst);
     // The end follows as soon as the broker has read the CONNECT.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !std::fs::read_to_string(broker.dir.join("events.jsonl"))
-        .unwrap_or_default()
+    while !journal::journal_file_text(broker.dir.join("events.jsonl"))
         .contains("\"connect_validated\"")
     {
         assert!(std::time::Instant::now() < deadline, "no CONNECT read");
@@ -342,7 +343,7 @@ fn a_denied_publish_held_behind_a_pending_open_decides_the_close_before_the_disc
     }
     drop(client);
     let code = loop {
-        let events = std::fs::read_to_string(broker.dir.join("events.jsonl")).unwrap_or_default();
+        let events = journal::journal_file_text(broker.dir.join("events.jsonl"));
         let closes: Vec<String> = events
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

@@ -102,7 +102,7 @@ fn wire_publish(qos: u8, id: u16, v5: bool) -> Vec<u8> {
 
 /// The code the close of `generation` recorded.
 fn close_code(directory: &Path, generation: ConnectionGeneration) -> Option<String> {
-    let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+    let events = super::journal_file_text(directory.join("events.jsonl"));
     events.lines().find_map(|line| {
         let event: serde_json::Value = serde_json::from_str(line).ok()?;
         (event["kind"] == "connection_closed"

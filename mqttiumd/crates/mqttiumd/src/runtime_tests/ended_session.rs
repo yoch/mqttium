@@ -440,8 +440,7 @@ fn a_definitive_refusal_of_an_end_stops_before_a_successor_resumes() {
 /// The number of session opens the runtime handed to the writer, by the
 /// events it recorded.
 fn opens_submitted(directory: &Path) -> usize {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap_or_default()
+    super::journal_file_text(directory.join("events.jsonl"))
         .lines()
         .filter(|line| {
             line.contains("\"command_submitted\"") && line.contains("\"action\":\"Open\"")

@@ -1,6 +1,8 @@
 //! Wire-level regression tests for spurious publication refusals under
 //! concurrent session churn, subscription mutations, and asymmetric subscribers.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -286,8 +288,7 @@ fn run_session_close_churn_does_not_refuse_unrelated_qos1(mode: &str, total_mess
     sub_handle.join().unwrap();
 
     if !refused_reasons.is_empty() {
-        let log =
-            std::fs::read_to_string(broker.directory.join("events.jsonl")).unwrap_or_default();
+        let log = journal::journal_file_text(broker.directory.join("events.jsonl"));
         let lines: Vec<&str> = log.lines().collect();
         if let Some(pos) = lines.iter().position(|l| {
             l.contains("Rejected") || l.contains("Precondition") || l.contains("refused")

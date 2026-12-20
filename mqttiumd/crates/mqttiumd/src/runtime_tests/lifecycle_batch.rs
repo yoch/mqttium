@@ -280,8 +280,7 @@ fn holder_connect() -> codec::Connect {
 
 /// The connections the journal records closed other than by the test.
 fn closed_on_their_own(directory: &Path) -> Vec<String> {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
+    super::journal_file_text(directory.join("events.jsonl"))
         .lines()
         .filter(|line| line.contains("\"connection_closed\"") && !line.contains("test_lost"))
         .map(str::to_owned)

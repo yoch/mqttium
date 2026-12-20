@@ -24,6 +24,8 @@
 //! A kill of the process says nothing about a power loss or about `fsync`:
 //! what was written survives in the page cache.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -123,8 +125,7 @@ struct Broker {
 
 impl Broker {
     fn events(&self, kind: &str) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(&self.events)
-            .unwrap_or_default()
+        journal::journal_file_text(&self.events)
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| event["kind"] == kind)

@@ -148,8 +148,7 @@ fn a_start_up_slower_than_ten_seconds_at(held: StartupAnswer) {
         let watcher = scope.spawn(|| {
             let deadline = Instant::now() + hold + PATIENCE;
             while !ended.load(Ordering::Acquire) && Instant::now() < deadline {
-                let ready = std::fs::read_to_string(&event_path)
-                    .unwrap_or_default()
+                let ready = super::journal_file_text(&event_path)
                     .lines()
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                     .any(|e| e["kind"] == "ready");
@@ -258,8 +257,7 @@ fn the_startup_timeout_bounds_the_registration_of_receipts() {
             };
             let deadline = held_at + bound + PATIENCE;
             while !ended.load(Ordering::Acquire) && Instant::now() < deadline {
-                let ready = std::fs::read_to_string(&event_path)
-                    .unwrap_or_default()
+                let ready = super::journal_file_text(&event_path)
                     .lines()
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                     .any(|e| e["kind"] == "ready");

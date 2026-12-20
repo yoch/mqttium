@@ -3,6 +3,8 @@
 //! anonymous access scoped per listener, the start-up as a user, and the
 //! empty ClientID. Certificates are made by `openssl` in the test's own
 //! directory.
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -365,8 +367,7 @@ fn a_listener_without_anonymous_access_starts_and_refuses_everybody() {
 /// The journal records of `kind` in `dir`'s journal.
 fn journal_count(dir: &Path, kind: &str) -> usize {
     let needle = format!("\"kind\":\"{kind}\"");
-    std::fs::read_to_string(dir.join("events.jsonl"))
-        .unwrap_or_default()
+    journal::journal_file_text(dir.join("events.jsonl"))
         .lines()
         .filter(|line| line.contains(&needle))
         .count()

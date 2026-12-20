@@ -583,8 +583,7 @@ fn open_went_on(
 /// The cause the journal gives for the close of `generation`, if it was
 /// closed.
 fn close_cause(directory: &Path, generation: ConnectionGeneration) -> Option<String> {
-    std::fs::read_to_string(directory.join("events.jsonl"))
-        .unwrap()
+    super::journal_file_text(directory.join("events.jsonl"))
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .find(|event| {

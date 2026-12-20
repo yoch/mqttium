@@ -27,7 +27,7 @@ fn closed(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
 
 /// The code the close of `generation` recorded.
 fn close_code(directory: &Path, generation: ConnectionGeneration) -> Option<String> {
-    let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+    let events = super::journal_file_text(directory.join("events.jsonl"));
     events.lines().find_map(|line| {
         let event: serde_json::Value = serde_json::from_str(line).ok()?;
         (event["kind"] == "connection_closed"
@@ -501,7 +501,7 @@ fn a_write_timeout_during_the_flush_keeps_the_latched_close_code() {
 
 /// Whether the journal records a `frame_written` of `kind` on `generation`.
 fn frame_written(directory: &Path, generation: ConnectionGeneration, kind: &str) -> bool {
-    let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+    let events = super::journal_file_text(directory.join("events.jsonl"));
     events.lines().any(|line| {
         serde_json::from_str::<serde_json::Value>(line).is_ok_and(|event| {
             event["kind"] == "frame_written"

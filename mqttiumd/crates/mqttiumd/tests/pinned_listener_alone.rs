@@ -5,6 +5,8 @@
 //! `run` among others, are refused before anything is bound; the file's
 //! own checks are not the only gate.
 #![cfg(target_os = "linux")]
+#[path = "support/journal.rs"]
+mod journal;
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -206,9 +208,7 @@ fn library_run(config: Config) -> Option<Result<(), &'static str>> {
     let runner = std::thread::spawn(move || run(config).map_err(|failure| failure.code));
     let deadline = Instant::now() + Duration::from_secs(20);
     while !runner.is_finished() {
-        let ready = std::fs::read_to_string(&events)
-            .unwrap_or_default()
-            .contains("\"ready\"");
+        let ready = journal::journal_file_text(&events).contains("\"ready\"");
         if ready || Instant::now() >= deadline {
             let status = Command::new("kill")
                 .args(["-TERM", &std::process::id().to_string()])
