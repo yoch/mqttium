@@ -9,9 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -573,13 +571,50 @@ enum Clock {
     /// Tests: an instant the test sets, in microseconds since the epoch.
     #[cfg(test)]
     Set(Arc<AtomicU64>),
-    /// Tests: a clock that advances by a microsecond at each read, after
-    /// letting the other threads run, as a preemption at the read would.
+    /// Tests: a clock that advances by a microsecond at each read.
     #[cfg(test)]
     Ticking(Arc<AtomicU64>),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: whether this thread holds the section in which a record
+    /// takes its sequence number (the file's lock, or the stamp lock
+    /// without a file). The test clocks require it at each read.
+    static IN_SEQUENCE_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the sequence's section on this thread while it lives (tests); a
+/// unit value otherwise.
+struct SequenceSection;
+
+impl SequenceSection {
+    #[inline]
+    fn enter() -> Self {
+        #[cfg(test)]
+        IN_SEQUENCE_SECTION.with(|held| held.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SequenceSection {
+    fn drop(&mut self) {
+        IN_SEQUENCE_SECTION.with(|held| held.set(false));
+    }
+}
+
 impl Clock {
+    /// Tests: the clock is read inside the sequence's section, so that the
+    /// sequence and the time are taken together.
+    #[cfg(test)]
+    fn assert_in_section() {
+        assert!(
+            IN_SEQUENCE_SECTION.with(std::cell::Cell::get),
+            "the clock was read outside the sequence's lock"
+        );
+    }
+
     /// The time of a record taking its sequence number now, if records
     /// carry one.
     #[inline]
@@ -588,10 +623,13 @@ impl Clock {
             Self::Off => None,
             Self::System => Some(wall_time::now_micros()),
             #[cfg(test)]
-            Self::Set(micros) => Some(micros.load(Ordering::Relaxed)),
+            Self::Set(micros) => {
+                Self::assert_in_section();
+                Some(micros.load(Ordering::Relaxed))
+            }
             #[cfg(test)]
             Self::Ticking(micros) => {
-                std::thread::yield_now();
+                Self::assert_in_section();
                 Some(micros.fetch_add(1, Ordering::Relaxed))
             }
         }
@@ -600,15 +638,18 @@ impl Clock {
 
 /// The outputs of a journal. With a file, a record takes its sequence and
 /// its time under the file's lock, is written, then handed to each sink in
-/// that order. Without one, it takes its sequence and its time under
-/// `seq`'s lock, held for that alone, and goes to the sinks.
+/// that order. Without one, it takes its sequence from `seq` and goes to
+/// the sinks; with the clock on, it takes the sequence and the time under
+/// `stamp`, held for these two reads alone.
 struct Outputs {
     file: Option<Mutex<Log>>,
     sinks: Vec<Sink>,
-    /// The last sequence of a journal without a file. A lock rather than an
-    /// atomic: the sequence and the clock are read in one section, so that
-    /// a later sequence never has an earlier time from the same clock.
-    seq: Mutex<u64>,
+    /// The last sequence of a journal without a file.
+    seq: AtomicU64,
+    /// Without a file and with the clock on: the sequence and the clock are
+    /// read in one section, so that a later sequence never has an earlier
+    /// time from the same clock. Without the clock, no lock is taken.
+    stamp: Mutex<()>,
     /// Where each record's `time` is read: one clock for every output.
     clock: Clock,
     /// The process identity every record carries.
@@ -631,11 +672,25 @@ struct Log {
     pid: u32,
     /// The buffer each record is formatted into, kept between records.
     line: Vec<u8>,
+    /// A write, a sync or a change of file failed: what the file holds is
+    /// no longer known, so it is written no more. `seq` then counts past
+    /// every number the file may hold, and the other destinations keep
+    /// receiving the records.
+    unusable: bool,
     /// The kind whose next record a test makes fail, once.
     #[cfg(test)]
     fail_next: Option<&'static str>,
+    /// Tests: the next sync of the file fails, once, after its write.
+    #[cfg(test)]
+    fail_sync: bool,
 }
 impl Events {
+    /// Makes the next sync of the file fail, once, after its write.
+    #[cfg(test)]
+    pub(crate) fn fail_next_sync_for_test(&self) {
+        self.log_for_test().lock().unwrap().fail_sync = true;
+    }
+
     /// Makes the next write of a record of `kind` fail, once.
     #[cfg(test)]
     pub(crate) fn fail_next_write_for_test(&self, kind: &'static str) {
@@ -855,7 +910,8 @@ impl Events {
             out: Arc::new(Outputs {
                 file: file.map(Mutex::new),
                 sinks,
-                seq: Mutex::new(0),
+                seq: AtomicU64::new(0),
+                stamp: Mutex::new(()),
                 clock,
                 pid: std::process::id(),
                 undecided: Mutex::new(BTreeMap::new()),
@@ -943,8 +999,11 @@ impl Events {
             first_seq: 1,
             pid: std::process::id(),
             line: Vec::with_capacity(MAX_RECORD),
+            unusable: false,
             #[cfg(test)]
             fail_next: None,
+            #[cfg(test)]
+            fail_sync: false,
         })
     }
     #[inline]
@@ -1075,11 +1134,22 @@ impl Events {
         let log = &mut *log;
         let mut line = std::mem::take(&mut log.line);
         // Read under the lock that orders the sequence.
-        let time = self.out.clock.read();
-        let written = Self::write_locked(log, &mut line, time, kind, fields, &self.out.sinks);
-        if written.is_ok() {
+        let time = {
+            let _section = SequenceSection::enter();
+            self.out.clock.read()
+        };
+        let written = if log.unusable {
+            Self::write_without_file(log, &mut line, time, kind, fields)
+        } else {
+            Self::write_locked(log, &mut line, time, kind, fields, &self.out.sinks)
+        };
+        match &written {
             // Under the lock: the sinks receive the records in sequence.
-            offer(&self.out.sinks, kind, &line);
+            Ok(()) => offer(&self.out.sinks, kind, &line),
+            Err(_) if log.unusable && line.first() == Some(&b'{') => {
+                offer(&self.out.sinks, kind, &line);
+            }
+            Err(_) => {}
         }
         if line.capacity() > LINE_CAPACITY {
             line = Vec::with_capacity(MAX_RECORD);
@@ -1097,16 +1167,23 @@ impl Events {
         if self.out.sinks.is_empty() {
             return Ok(());
         }
-        let (seq, time) = {
-            let mut last = self
-                .out
+        let next = || {
+            self.out
                 .seq
+                .fetch_add(1, Ordering::Relaxed)
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("event counter"))
+        };
+        let (seq, time) = if matches!(self.out.clock, Clock::Off) {
+            (next()?, None)
+        } else {
+            let _stamp = self
+                .out
+                .stamp
                 .lock()
                 .map_err(|_| io::Error::other("event lock"))?;
-            *last = last
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("event counter"))?;
-            (*last, self.out.clock.read())
+            let _section = SequenceSection::enter();
+            (next()?, self.out.clock.read())
         };
         let mut line = Vec::new();
         event_bytes(&mut line, seq, time, kind, self.out.pid, fields)?;
@@ -1121,6 +1198,65 @@ impl Events {
         }
         last.offer(severity, line);
         Ok(())
+    }
+
+    /// A record after the file became unusable: it takes the next sequence
+    /// and is formatted for the other destinations, and is not written to
+    /// the file, so its write fails. `bytes` is left empty when the record
+    /// cannot be formatted.
+    fn write_without_file(
+        log: &mut Log,
+        bytes: &mut Vec<u8>,
+        time: Option<u64>,
+        kind: &str,
+        fields: &dyn Fn(&mut Line<'_>),
+    ) -> io::Result<()> {
+        bytes.clear();
+        let seq = log
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("event counter"))?;
+        if event_bytes(bytes, seq, time, kind, log.pid, fields).is_err() {
+            bytes.clear();
+        }
+        log.seq = seq;
+        Err(io::Error::other("event file unusable"))
+    }
+
+    /// Latches the file unusable after a failed write, sync or change of
+    /// file: it may hold every number up to `through`.
+    fn latch(log: &mut Log, through: u64, error: io::Error) -> io::Error {
+        log.unusable = true;
+        log.seq = log.seq.max(through);
+        error
+    }
+
+    /// Syncs the file's data (tests: fails once on request).
+    fn sync(log: &mut Log) -> io::Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut log.fail_sync) {
+            return Err(io::Error::other("injected event sync failure"));
+        }
+        log.file.sync_data()
+    }
+
+    /// Opens the next segment and writes `marker` into it, synced.
+    fn rotate(log: &mut Log, marker: &[u8]) -> io::Result<()> {
+        std::fs::rename(&log.path, &log.previous)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(&log.path)?;
+        file.try_lock().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "event file is locked by another process",
+            )
+        })?;
+        log.file = file;
+        log.file.write_all(marker)?;
+        Self::sync(log)
     }
 
     /// Writes the record at the next sequence and at `time`, under the
@@ -1162,21 +1298,12 @@ impl Events {
                     details.u64_text("retained_from", first_seq);
                 });
             })?;
-            std::fs::rename(&log.path, &log.previous)?;
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(FILE_MODE)
-                .open(&log.path)?;
-            file.try_lock().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "event file is locked by another process",
-                )
-            })?;
-            log.file = file;
-            log.file.write_all(bytes)?;
-            log.file.sync_data()?;
+            // From the rename on, a failure leaves the files in a state no
+            // longer known: the file is written no more.
+            if let Err(error) = Self::rotate(log, bytes) {
+                bytes.clear();
+                return Err(Self::latch(log, seq, error));
+            }
             // Before the buffer takes the record itself.
             offer(sinks, "log_rotated", bytes);
             log.seq = seq;
@@ -1185,10 +1312,17 @@ impl Events {
             seq = next;
             event_bytes(bytes, seq, time, kind, log.pid, fields)?;
         }
-        log.file.write_all(bytes)?;
         // A barrier is acknowledged only after its observation is outside the broker.
-        if kind == "barrier_hit" {
-            log.file.sync_data()?;
+        let appended = log.file.write_all(bytes).and_then(|()| {
+            if kind == "barrier_hit" {
+                Self::sync(log)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = appended {
+            // The other destinations still receive the record.
+            return Err(Self::latch(log, seq, error));
         }
         log.seq = seq;
         log.bytes = log
@@ -1822,8 +1956,8 @@ mod tests {
 
     /// A journal without a file takes the sequence and the time together:
     /// records emitted from several threads, ordered by `seq`, never go
-    /// back in time while the clock advances, though each thread lets the
-    /// others run just before it reads the clock.
+    /// back in time while the clock advances; the test clock also requires
+    /// to be read inside the sequence's section.
     #[test]
     fn without_a_file_the_sequence_and_the_time_are_taken_together() {
         let (mut reader, writer) = io::pipe().unwrap();
@@ -1861,6 +1995,100 @@ mod tests {
         for (index, row) in rows.iter().enumerate() {
             let expected = (index as u64 + 1, written_time(KNOWN + index as u64));
             assert_eq!((sequence(row), time(row).to_owned()), expected);
+        }
+    }
+
+    /// Without the clock and without a file, records emitted from eight
+    /// threads take every sequence number once.
+    #[test]
+    fn without_the_clock_the_sequence_is_dense_and_unique_across_threads() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let sink = Sink::to_writer("stderr", Box::new(writer)).unwrap();
+        let events = Events::from_outputs(None, vec![sink], Level::Audit, Clock::Off);
+        let reading = std::thread::spawn(move || {
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            text
+        });
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let events = events.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        events.emit("frame_queued", json!({})).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        drop(events);
+        let rows = rows(&reading.join().unwrap());
+        assert!(rows.iter().all(|row| row.get("time").is_none()));
+        let mut seqs: Vec<u64> = rows.iter().map(sequence).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=1_600).collect::<Vec<u64>>());
+    }
+
+    /// After a sync of the file fails once its bytes are written (a
+    /// rotation's marker, or a barrier), what the file holds is not known:
+    /// no sequence number is written twice to the file nor offered twice
+    /// to another destination, the file is written no more, the other
+    /// destination keeps receiving, and the journal reports its loss.
+    #[test]
+    fn a_failed_sync_never_writes_a_sequence_number_twice() {
+        for rotation in [true, false] {
+            let directory = Directory::new();
+            let path = directory.0.join("events.jsonl");
+            let previous = directory.0.join("events.jsonl.previous");
+            let (mut reader, writer) = io::pipe().unwrap();
+            let sink = Sink::to_writer("stdout", Box::new(writer)).unwrap();
+            let file = Events::open_file(&path, MAX_LOG).unwrap();
+            let events = Events::from_outputs(Some(file), vec![sink], Level::Audit, Clock::Off);
+            events.emit("starting", json!({})).unwrap();
+            if rotation {
+                events.log_for_test().lock().unwrap().bytes = MAX_LOG - 1;
+            }
+            events.fail_next_sync_for_test();
+            let failing = if rotation { "stopped" } else { "barrier_hit" };
+            assert!(events.emit(failing, json!({})).is_err(), "{failing}");
+            // The same size again, then a smaller record.
+            assert!(events.emit(failing, json!({})).is_err());
+            assert!(events.emit("frame_queued", json!({})).is_err());
+            assert!(events.lost_records());
+            drop(events);
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            let mut written = if previous.exists() {
+                read(&previous)
+            } else {
+                Vec::new()
+            };
+            written.extend(read(&path));
+            let mut filed: Vec<u64> = written.iter().map(sequence).collect();
+            filed.sort_unstable();
+            let unique: std::collections::BTreeSet<u64> = filed.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                filed.len(),
+                "rotation {rotation}: file {filed:?}"
+            );
+            let sunk: Vec<u64> = rows(&text).iter().map(sequence).collect();
+            assert!(
+                sunk.windows(2).all(|pair| pair[0] < pair[1]),
+                "rotation {rotation}: sink {sunk:?}"
+            );
+            // The records after the failure reach the other destination,
+            // past every number the file may hold.
+            let last_filed = *filed.last().unwrap();
+            let sunk_rows = rows(&text);
+            let after: Vec<&Value> = sunk_rows
+                .iter()
+                .filter(|row| sequence(row) > last_filed)
+                .collect();
+            assert_eq!(after.len(), 2, "rotation {rotation}: {text}");
+            assert_eq!(after[1]["kind"], "frame_queued");
         }
     }
 
@@ -2052,7 +2280,9 @@ mod loom_tests {
             first_seq: 1,
             pid: std::process::id(),
             line: Vec::new(),
+            unusable: false,
             fail_next: None,
+            fail_sync: false,
         };
         let events = Events::from_outputs(Some(log), Vec::new(), Level::Ops, Clock::Off);
         events.tallies.planted.store(planted, Ordering::Relaxed);
