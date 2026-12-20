@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "One coordinator turn, or the shutdown path, at a clock past the budget of a taken CONNECT whose answer has not entered its output queue, beside an unrelated TLS peer whose close re-enters drain_inputs at a place and in an order fixed for the run. Released mode is the head: the steps in the order of turn_from, the scattered checks on connect_overdue, close forgetting only the password check. Repaired mode is the proposed design: every due taken CONNECT latched at the top of the turn before any close, then closed, then the steps in any order; three terminal guards; at the first terminal decision the attempt leaves every waiting structure; the latch's busy listed for its visit; the shutdown path latching every peer before its first close. External outcomes are fixed in Init; queued frames stay queued and TLS closes stay unfinished in the turn. The repaired configurations keep every property; each released and guard configuration keeps its counterexample; each reach configuration witnesses one branch.",
+  "summary": "One coordinator turn, or the shutdown path, at a clock past the budget of a taken CONNECT whose answer has not entered its output queue, beside an unrelated TLS peer whose close re-enters drain_inputs at a place and in an order fixed for the run. Released mode is the code before the repair: the steps in the order of turn_from, the scattered checks on connect_overdue, close forgetting only the password check. Repaired mode is the design as built: every due taken CONNECT decided at the top of the turn before any close, then closed, then the steps in any order; three terminal guards; at the first terminal decision the attempt leaves every waiting structure; the busy listed for its visit; the shutdown path deciding the due CONNECTs as at a turn's start and latching every other taken unanswered one before its first close. External outcomes are fixed in Init; queued frames stay queued and TLS closes stay unfinished in the turn. The repaired configurations keep every property; each released and guard configuration keeps its counterexample; each reach configuration witnesses one branch.",
   "issues": [
     685
   ],
@@ -25,7 +25,7 @@
         "NoClosingPeerWaiting",
         "FlushArmed",
         "NoDrainBeforeLatch",
-        "NoOfferDuringShutdown"
+        "NoAnswerOfferedDuringShutdown"
       ],
       "disabled_actions": {
         "ShutdownLatch": "the shutdown path: shutdown configuration only",
@@ -46,7 +46,7 @@
         "NoClosingPeerWaiting",
         "FlushArmed",
         "NoDrainBeforeLatch",
-        "NoOfferDuringShutdown"
+        "NoAnswerOfferedDuringShutdown"
       ],
       "disabled_actions": {
         "ShutdownLatch": "the shutdown path: shutdown configuration only",
@@ -67,7 +67,7 @@
         "NoClosingPeerWaiting",
         "FlushArmed",
         "NoDrainBeforeLatch",
-        "NoOfferDuringShutdown"
+        "NoAnswerOfferedDuringShutdown"
       ],
       "disabled_actions": {
         "ShutdownLatch": "the shutdown path: shutdown configuration only",
@@ -88,7 +88,7 @@
         "NoClosingPeerWaiting",
         "FlushArmed",
         "NoDrainBeforeLatch",
-        "NoOfferDuringShutdown"
+        "NoAnswerOfferedDuringShutdown"
       ],
       "disabled_actions": {
         "Step0Pass1": "a serving turn's step: serving configurations only",
@@ -99,12 +99,6 @@
         "DispatchSecond": "a serving turn's step: serving configurations only",
         "Settle": "a serving turn's step: serving configurations only"
       }
-    },
-    {
-      "config": "MConnectBudget-reach-released-reload-fence.cfg",
-      "kind": "reach",
-      "expect": "violation",
-      "invariant": "NoReloadFenceWitness"
     },
     {
       "config": "MConnectBudget-released-chained-reload.cfg",
@@ -143,11 +137,11 @@
       "config": "MConnectBudget-released-shutdown-order.cfg",
       "kind": "released",
       "expect": "violation",
-      "invariant": "NoOfferDuringShutdown",
+      "invariant": "NoAnswerOfferedDuringShutdown",
       "fixed_by": null,
       "pending": {
         "date": "2026-12-20",
-        "reason": "shutdown with a pending peer not yet due whose answer is retained, a lower TLS peer closed first: the replay is being written with the repair"
+        "reason": "shutdown with a pending peer not yet due whose CONNACK or refusal is retained, a lower TLS peer closed first: the replay is being written with the repair"
       }
     },
     {
@@ -167,7 +161,17 @@
       "invariant": "CloseIntentPreservedOnLateOpened",
       "pending": {
         "date": "2026-12-20",
-        "reason": "a commit stepped while an earlier effect blocks the outbox, its peer closed on TLS: the replay is being written with the repair"
+        "reason": "a commit stepped while an earlier effect blocks the outbox, its peer closed (on TLS, or plain with the owner told first): the replay is being written with the repair"
+      }
+    },
+    {
+      "config": "MConnectBudget-mut-miss-latch.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoDrainBeforeLatch",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "an overdue open in the lifecycle queue whose deadline the index misses: the replay is being written with the repair"
       }
     },
     {
@@ -184,7 +188,7 @@
       "config": "MConnectBudget-mut-shutdown-unbatched.cfg",
       "kind": "guard",
       "expect": "violation",
-      "invariant": "NoOfferDuringShutdown",
+      "invariant": "NoAnswerOfferedDuringShutdown",
       "pending": {
         "date": "2026-12-20",
         "reason": "as released-shutdown-order, on the repair without the all-peer latch: the replay is being written with the repair"
@@ -194,10 +198,10 @@
       "config": "MConnectBudget-mut-skip-held.cfg",
       "kind": "guard",
       "expect": "violation",
-      "invariant": "NoPostBudgetAdvance",
+      "invariant": "NoClosingPeerWaiting",
       "pending": {
         "date": "2026-12-20",
-        "reason": "a held takeover closed on TLS, its event ending with a chained SIGHUP whose file closes its principal: the replay is being written with the repair"
+        "reason": "shutdown with a CONNECT held for a reload, not yet due, latched closing before the first close and still in the event's held set: the replay is being written with the repair"
       }
     },
     {
@@ -207,7 +211,7 @@
       "invariant": "NoClosingPeerWaiting",
       "pending": {
         "date": "2026-12-20",
-        "reason": "a takeover closed on TLS while its open waits in the lifecycle queue: the replay is being written with the repair"
+        "reason": "shutdown with an open waiting in the lifecycle queue, not yet due, latched closing before the first close and still in the queue: the replay is being written with the repair"
       }
     },
     {
@@ -218,6 +222,16 @@
       "pending": {
         "date": "2026-12-20",
         "reason": "the same takeover, its barrier answered clear: the replay is being written with the repair"
+      }
+    },
+    {
+      "config": "MConnectBudget-mut-skip-will-pending.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoClosingPeerWaiting",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "a Will waiter with a positive earlier answer, its retry due or its answer awaited, closed at its budget: the replay is being written with the repair"
       }
     },
     {
@@ -255,10 +269,22 @@
       "invariant": "NoOfferFullWitness"
     },
     {
+      "config": "MConnectBudget-reach-plan-drop.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPlanDropWitness"
+    },
+    {
       "config": "MConnectBudget-reach-refusal-drop.cfg",
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoRefusalDropWitness"
+    },
+    {
+      "config": "MConnectBudget-reach-released-reload-fence.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReloadFenceWitness"
     },
     {
       "config": "MConnectBudget-reach-reload-skip.cfg",

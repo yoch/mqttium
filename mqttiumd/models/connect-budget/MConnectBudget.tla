@@ -6,7 +6,7 @@
 (* TLS connection whose close re-enters drain_inputs (Runtime::close       *)
 (* drains for a TLS peer) at a place and in an order fixed for the run.    *)
 (*                                                                         *)
-(* Mode "released" is the code of the head: the steps in the order of      *)
+(* Mode "released" is the code before the repair: the steps in order of   *)
 (* Runtime::turn_from (writer_results, drain_auth_results,                 *)
 (* reload_if_asked, dispatch, reload_progress, connections_at,             *)
 (* drain_inputs, dispatch, then settle_peer_deadlines), the budget judged  *)
@@ -16,16 +16,18 @@
 (* expire_held in reload_finish; the skip in pump_will_connects). Close    *)
 (* forgets only the password check; finish_close removes the rest.         *)
 (*                                                                         *)
-(* Mode "repaired" is the proposed design: every due taken CONNECT         *)
-(* classified and latched at the top of the turn before any close (pass    *)
-(* 1), then closed (pass 2), then the same steps in any order, settle      *)
-(* last; the scattered checks gone; three terminal guards (reload_begin's  *)
-(* live filter, Effect::SessionRefused, classify_other_input); at the      *)
-(* first terminal decision on a connection (the latch, any close, any      *)
+(* Mode "repaired" is the design as built (expire_overdue_connects): every *)
+(* due taken CONNECT classified and latched at the top of the turn before  *)
+(* any close (pass 1, expire_taken_connect), then closed (pass 2,          *)
+(* after_connect_expiry), then the same steps in any order, settle last;   *)
+(* the scattered checks gone; three terminal guards (reload_begin's live   *)
+(* filter, Effect::SessionRefused, classify_other_input); at the first     *)
+(* terminal decision on a connection (latch_close_facts, any close, any    *)
 (* pre-CONNACK refusal) the attempt is removed from every waiting          *)
-(* structure, a submitted request row kept for reconciliation; the busy    *)
-(* of the latch scheduled for its visit; the shutdown path latching every  *)
-(* peer terminal before its first close.                                   *)
+(* structure (abandon_pending_connect), a submitted request row kept for   *)
+(* reconciliation; the busy of the latch listed for its visit; the         *)
+(* shutdown path deciding the due CONNECTs as at a turn's start, then      *)
+(* latching every other taken unanswered one, before its first close.      *)
 (*                                                                         *)
 (* The external outcomes of the turn are fixed in Init (record f); only    *)
 (* the order of the steps varies. A frame offered to the output stays      *)
@@ -42,8 +44,9 @@ CONSTANTS
     P2Sites,    \* where P2's close re-enters drain_inputs
     WillEvents  \* the Will barrier's answers or retries explored
 
-Mutations == {"none", "early_drop_req", "skip_will", "skip_held", "skip_lifecycle",
-              "shutdown_unbatched", "busy_unscheduled", "one_pass"}
+Mutations == {"none", "early_drop_req", "skip_will", "skip_will_pending", "skip_held",
+              "skip_lifecycle", "shutdown_unbatched", "busy_unscheduled", "one_pass",
+              "miss_latch"}
 
 ASSUME Mode \in {"released", "repaired"}
 ASSUME Mutation \in Mutations
@@ -70,7 +73,9 @@ OwnerStages == {"open_owner", "result_input", "opened_outbox", "connack_outbox",
 AllStages == AuthStages \cup LocalStages \cup OwnerStages
              \cup {"refusal_queued", "connack_queued", "retiring"}
 ASSUME Stages \subseteq AllStages
-ASSUME P2Sites \subseteq {"none", "step0", "reload", "chain", "conns"}
+\* tail: P2 closed from the close list of the dispatch that applied P1's
+\* session change, before the CONNACK behind it is offered.
+ASSUME P2Sites \subseteq {"none", "step0", "reload", "chain", "conns", "tail"}
 ASSUME WillEvents \subseteq {"clear", "pending", "retry", "retry_full"}
 
 ServingSteps == <<"writer", "auth", "reloadAsk", "dispatch", "reloadProgress",
@@ -101,16 +106,23 @@ OfferOf(st) == IF st \in AuthStages \cup LocalStages \cup {"opened_outbox", "con
 BlockedOf(st) == IF st \in OwnerStages THEN BOOLEAN ELSE {FALSE}
 ResultOf(st) == IF st = "open_owner" THEN {"none", "commit", "reject"}
                 ELSE IF st = "result_input" THEN {"commit", "reject"} ELSE {"none"}
-\* The owner applied ConnectionClosed before the commit (a plain peer closed
-\* before its answer was stepped): it reconciles the commit itself.
-CcFirstOf(st, res, tl) == IF res = "commit" /\ ~tl THEN BOOLEAN ELSE {FALSE}
+\* The owner applied ConnectionClosed before stepping the answer (a plain
+\* peer closed before its answer was stepped, owner Change::TransportClosed):
+\* it still emits SessionChanged for a commit and suppresses only the
+\* CONNACK frame; it suppresses a certain rejection's SessionRefused.
+CcFirstOf(st, res, tl) == IF res \in {"commit", "reject"} /\ ~tl THEN BOOLEAN ELSE {FALSE}
 WillOf(st, held) ==
     IF st = "will_wait" \/ (st = "retiring" /\ held = "will")
     THEN {"none"} \cup WillEvents ELSE {"none"}
+\* A positive barrier answer read in an earlier turn: the waiter is also in
+\* the second Will index (will_pending_connects), its retry due or its next
+\* answer awaited.
+WpOf(st, held) == IF st = "will_wait" \/ (st = "retiring" /\ held = "will") THEN BOOLEAN ELSE {FALSE}
 ActiveOf(st, we) == IF we = "clear" /\ ~Shutdown THEN BOOLEAN ELSE {FALSE}
 EndsOf(st, held) == IF (st = "reload_hold" \/ (st = "retiring" /\ held = "held")) /\ ~Shutdown
                     THEN BOOLEAN ELSE {FALSE}
 ChainedOf(ends) == IF ends THEN BOOLEAN ELSE {FALSE}
+ChainAffectsOf(ch) == IF ch THEN BOOLEAN ELSE {FALSE}
 AffectsOf(st) == IF ~Shutdown /\ st \in {"will_wait", "open_queue", "open_owner", "connack_outbox",
                                          "refusal_queued", "connack_queued"}
                  THEN BOOLEAN ELSE {FALSE}
@@ -127,10 +139,11 @@ LowerOf(site) == IF Shutdown /\ site /= "none" THEN BOOLEAN ELSE {TRUE}
 \* The structures a closed attempt is still in at turn entry: every one in
 \* the released code (finish_close has not run), none in the repaired
 \* design (removed at its first terminal decision) unless a mutation skips
-\* that structure.
+\* that structure ("willpending": the second Will index alone).
 Kept(r, s) ==
     \/ Mode = "released" /\ ~(s = "auth" /\ r.retire = "retired")
-    \/ s = "will" /\ Mutation = "skip_will"
+    \/ s \in {"will", "willpending"} /\ Mutation = "skip_will"
+    \/ s = "willpending" /\ Mutation = "skip_will_pending"
     \/ s = "held" /\ Mutation = "skip_held"
     \/ s = "lifecycle" /\ Mutation = "skip_lifecycle"
 
@@ -157,7 +170,7 @@ InitP(r) ==
      verdict |-> st \in {"auth_verdict", "auth_stale"},
      inHeld |-> st = "reload_hold" \/ member("held"),
      waiter |-> st = "will_wait" \/ member("will"),
-     willPending |-> FALSE,
+     willPending |-> r.willPending0 /\ (st = "will_wait" \/ (ret /\ r.heldIn = "will" /\ Kept(r, "willpending"))),
      inLc |-> st = "open_queue" \/ member("lifecycle"),
      reqOp |-> IF st \in {"will_wait", "open_queue"} \/ member("will") \/ member("lifecycle")
                THEN "unsubmitted"
@@ -172,23 +185,29 @@ InitP(r) ==
      retired |-> ret /\ r.retire = "retired",
      finished |-> FALSE,
      connected |-> st \in {"connack_outbox", "connack_queued"},
-     pending |-> st /= "connack_queued" /\ st /= "refusal_queued",
+     \* peer.pending: set at admission (connect_admitted) and by an installed
+     \* session until its CONNACK enters the output; a password check or a
+     \* hold for a reload (reload_rehold clears it) is not pending.
+     pending |-> st \in {"will_wait", "open_queue"} \cup OwnerStages
+                 \/ (ret /\ r.heldIn \in {"will", "lifecycle"}),
      sealed |-> FALSE,
      installed |-> st = "connack_outbox",
      changeApplied |-> st = "connack_outbox",
      reconcileQueued |-> FALSE,
+     suppress |-> FALSE,
      blocked |-> r.outboxBlocked,
      sched |-> st = "refusal_queued",
      wm |-> st = "refusal_queued",
      fb |-> st = "refusal_queued",
      needClose |-> FALSE,
      preQueued |-> st = "refusal_queued",
-     newFrame |-> FALSE,
+     offered |-> {},
      advanced |-> FALSE,
      inChange |-> FALSE,
      drainedInChange |-> FALSE,
      inStep0 |-> FALSE,
      drainBeforeLatch |-> FALSE,
+     unlatched |-> FALSE,
      hits |-> {}]
 
 Init ==
@@ -197,13 +216,15 @@ Init ==
           ob \in BlockedOf(st), res \in ResultOf(st), held \in HeldInOf(st),
           aff \in AffectsOf(st), by \in ClosedByOf(st), kind \in KindOf(st), due \in DueOf(st) :
        \E first \in FirstOf(site), ccf \in CcFirstOf(st, res, tl), we \in WillOf(st, held),
-          ends \in EndsOf(st, held), ret \in RetireOf(st, held), low \in LowerOf(site) :
+          wp \in WpOf(st, held), ends \in EndsOf(st, held), ret \in RetireOf(st, held),
+          low \in LowerOf(site) :
        \E act \in ActiveOf(st, we), ch \in ChainedOf(ends) :
+       \E chaff \in ChainAffectsOf(ch) :
         f = [initStage |-> st, takeover |-> tk, tls1 |-> tl, p2At |-> site, p2First |-> first,
              offer |-> off, outboxBlocked |-> ob, result |-> res, ccFirst |-> ccf,
-             heldIn |-> held, willEvent |-> we, reloadActive |-> act, reloadEnds |-> ends,
-             chained |-> ch, freshAffects |-> aff, retire |-> ret, closedBy |-> by,
-             queuedKind |-> kind, due |-> due, p1Lower |-> low]
+             heldIn |-> held, willEvent |-> we, willPending0 |-> wp, reloadActive |-> act,
+             reloadEnds |-> ends, chained |-> ch, chainAffects |-> chaff, freshAffects |-> aff,
+             retire |-> ret, closedBy |-> by, queuedKind |-> kind, due |-> due, p1Lower |-> low]
     /\ p = InitP(f)
     /\ done = {}
     /\ s0 = IF Mode = "released" \/ (Shutdown /\ Mutation = "shutdown_unbatched")
@@ -214,7 +235,7 @@ Init ==
 
 Hit(q, b) == [q EXCEPT !.hits = q.hits \cup {b}]
 
-\* Runtime::connect_overdue: taken, pending or not connected, no closing
+\* Runtime::connect_overdue_at: taken, pending or not connected, no closing
 \* reply, at or past its budget (`f.due`: every serving run; shutdown runs
 \* also have a P1 not yet due).
 Overdue(q) == f.due /\ q.closeCode = "none" /\ ~q.retired /\ ~q.finished
@@ -226,22 +247,29 @@ Closing(q) == q.closeCode /= "none" \/ q.retired \/ q.finished
 \* frame or an operation for a closing system.
 Adv(q) == [q EXCEPT !.advanced = q.advanced \/ f.due]
 
-\* Runtime::peer_deadline_check's withdrawals: reload_release with no
-\* takeover begun, auth.expire, withdraw_cancellable_attempt
-\* (attempt_withdrawable: not connected, pending, no takeover, its request
-\* unsubmitted).
-Withdrawable(q) ==
-    /\ ~q.connected /\ q.pending /\ q.reqOp /= "submitted"
-    /\ \/ q.inAuth
-       \/ (q.inHeld \/ q.waiter \/ q.inLc) /\ ~f.takeover
+\* The classification of an overdue CONNECT (expire_taken_connect; the
+\* released peer_deadline_check has the same order): held for a reload
+\* (reload_release), busy unless a takeover began for it; else its password
+\* check waiting (auth.expire), busy; else withdraw_cancellable_attempt
+\* (attempt_withdrawable: not connected, pending, no closing reply, no
+\* takeover, its one request unsubmitted; its Will waiter or its open in
+\* the lifecycle queue), busy; any other closed without CONNACK.
+BusyClass(q) ==
+    IF q.inHeld THEN ~f.takeover
+    ELSE IF q.inAuth THEN TRUE
+    ELSE (q.waiter \/ q.inLc) /\ ~q.connected /\ q.pending /\ ~Closing(q) /\ ~f.takeover
+         /\ q.reqOp = "unsubmitted"
 
-\* The attempt out of its stage (reload_release, auth.expire, the Will
+\* The attempt out of its stage (reload_release, auth.expire, both Will
 \* indexes, forget_open_of), then withdraw_attempt.
 Withdraw(q) ==
     [q EXCEPT !.inAuth = FALSE, !.inHeld = FALSE, !.waiter = FALSE,
               !.willPending = FALSE, !.inLc = FALSE,
               !.reqOp = IF q.reqOp = "unsubmitted" THEN "none" ELSE q.reqOp,
               !.pending = FALSE, !.stage = "none"]
+
+\* The hold ends either way (reload_release).
+OutOfHeld(q) == [q EXCEPT !.inHeld = FALSE, !.stage = IF q.stage = "held" THEN "none" ELSE q.stage]
 
 \* Repaired, at the first terminal decision (abandon_pending_connect): out
 \* of auth waiting, the reload's held set, both Will indexes, the lifecycle
@@ -250,10 +278,11 @@ Withdraw(q) ==
 Abandon(q) ==
     IF Mode = "released" THEN q
     ELSE LET kw == Mutation = "skip_will" /\ q.waiter
+             kp == Mutation \in {"skip_will", "skip_will_pending"} /\ q.willPending
              kh == Mutation = "skip_held" /\ q.inHeld
              kl == Mutation = "skip_lifecycle" /\ q.inLc
          IN [q EXCEPT !.inAuth = FALSE, !.inHeld = kh,
-                      !.waiter = kw, !.willPending = q.willPending /\ kw, !.inLc = kl,
+                      !.waiter = kw, !.willPending = kp, !.inLc = kl,
                       !.reqOp = IF q.reqOp = "unsubmitted" /\ ~(kw \/ kl) THEN "none" ELSE q.reqOp,
                       !.stage = IF q.stage \in {"auth", "held", "will", "lcopen"} /\ ~(kw \/ kh \/ kl)
                                 THEN "none" ELSE q.stage]
@@ -271,68 +300,65 @@ Finish(q) ==
               !.willPending = FALSE, !.inLc = FALSE,
               !.stage = IF q.stage \in {"auth", "held", "will", "lcopen"} THEN "none" ELSE q.stage]
 
-RECURSIVE Close(_, _), Drain(_), Dispatch(_), Expire(_), Busy(_, _), Reply(_, _, _, _),
-          ApplyChange(_), StepResult(_), PlanOpen(_), Refuse(_)
+\* Helpers taking a step's result as a parameter (a LET-bound result read
+\* twice would be expanded twice by TLC's coverage).
+Cleanup(e, c) == IF c THEN [e EXCEPT !.reqOp = "none", !.sealed = FALSE] ELSE e
+AdvIf(a, c) == IF c THEN Adv(a) ELSE a
+ChangeApplied(e) ==
+    IF e.finished
+    THEN [e EXCEPT !.changeApplied = TRUE,
+                   !.reconcileQueued = e.reconcileQueued \/ (e.sealed /\ e.reqOp = "submitted"),
+                   !.sealed = FALSE, !.reqOp = "none"]
+    ELSE [e EXCEPT !.changeApplied = TRUE, !.installed = TRUE, !.connected = TRUE,
+                   !.reqOp = "none"]
+
+RECURSIVE Close(_, _), Answer(_, _, _, _), Expire(_), PlanOpen(_), Drain(_, _),
+          ApplyChange(_), Refuse(_), Dispatch(_), DrainDispatch(_), TailDrain(_)
 
 \* Runtime::close: close facts latched (an earlier code wins,
-\* latch_close_facts), the password check forgotten (auth.forget), retire
-\* code set, the transport closed and a queued frame cancelled. Repaired:
-\* abandon_pending_connect. TLS: drain_inputs again, the close unfinished;
-\* plain: finish_close.
+\* latch_close_facts), retire code set, the transport closed and a queued
+\* frame cancelled. Repaired: abandon_pending_connect (in
+\* latch_close_facts). TLS: drain_inputs again (a nested drain), the close
+\* unfinished; plain: finish_close.
 Close(q, code) ==
     IF q.retired \/ q.finished THEN q
     ELSE LET c == Abandon([q EXCEPT !.closeCode = IF q.closeCode = "none" THEN code ELSE q.closeCode,
                                     !.retired = TRUE, !.wire = "none", !.needClose = FALSE,
                                     !.inAuth = FALSE])
-         IN IF f.tls1 THEN Drain(c) ELSE Finish(c)
+         IN IF f.tls1 THEN Drain(c, TRUE) ELSE Finish(c)
 
-\* A pre-CONNACK refusal offered to the output: on acceptance the closing
-\* reply latched (Peer::set_closing keeps an earlier code) and, for
-\* connect_refusal, the peer put in pending_peers (`arm`); a refusal of the
-\* sink is visited at once (sink_marked_pending: its flush begins, `wm`).
-\* On a full lane or an oversized frame: Runtime::close with the code.
-Reply(q, code, frame, arm) ==
-    IF f.offer = "full" THEN Close(Hit(q, "offer_full"), code)
-    ELSE Abandon([q EXCEPT !.wire = frame,
-                           !.closeCode = IF q.closeCode = "none" THEN code ELSE q.closeCode,
-                           !.preQueued = TRUE, !.newFrame = TRUE,
-                           !.sched = q.sched \/ arm \in {"listed", "visited"},
-                           !.wm = q.wm \/ arm = "visited"])
+\* A pre-CONNACK refusal offered to the output (`frame`; the attempt
+\* recorded before room is tested): on acceptance the closing reply
+\* latched (Peer::set_closing keeps an earlier code), the attempt abandoned
+\* and, for connect_refusal, the peer put in pending_peers (`arm`); a
+\* refusal of the sink is visited at once (sink_marked_pending: its flush
+\* begins, `wm`). On a full lane or an oversized frame, or with no frame
+\* (`frame = "none"`: a close decided without reply), Runtime::close with
+\* the code.
+Answer(q, code, frame, arm) ==
+    LET o == IF frame = "none" THEN q
+             ELSE [q EXCEPT !.offered = q.offered \cup {frame}]
+    IN IF frame = "none" \/ f.offer = "full"
+       THEN Close(IF frame = "none" THEN o ELSE Hit(o, "offer_full"), code)
+       ELSE Abandon([o EXCEPT !.wire = frame,
+                              !.closeCode = IF q.closeCode = "none" THEN code ELSE q.closeCode,
+                              !.preQueued = TRUE,
+                              !.sched = q.sched \/ arm \in {"listed", "visited"},
+                              !.wm = q.wm \/ arm = "visited"])
 
-\* Runtime::connect_refusal for busy (reload_busy, check_overdue, the
-\* withdrawals of peer_deadline_check).
-Busy(q, arm) == Reply(Withdraw(q), "server_busy", "busy", arm)
-
-\* Runtime::peer_deadline_check for an overdue taken CONNECT: busy when
-\* withdrawable, else reload_release and close_decided(connect_deadline).
+\* Released, the deadline sweep and the scattered checks
+\* (peer_deadline_check for an overdue taken CONNECT): busy
+\* (connect_refusal) when the classification says so, else the hold
+\* released and close_decided with connect_deadline.
 Expire(q) ==
-    IF Withdrawable(q) THEN Busy(q, "listed")
-    ELSE Close([q EXCEPT !.inHeld = FALSE,
-                         !.stage = IF q.stage = "held" THEN "none" ELSE q.stage],
-               "connect_deadline")
-
-\* The owner steps the store's answer (step_input). A commit for a
-\* connection the owner already knows closed (ConnectionClosed first, R
-\* finish_close) is reconciled by the owner; otherwise SessionChanged(Opened)
-\* and the CONNACK enter the outbox. A certain rejection emits
-\* Effect::SessionRefused. dispatch_returning_accepted runs, then the
-\* cleanup of a rejection (lifecycle_result_applied: request removed, seal
-\* resolved). Mutation early_drop_req: the same cleanup for a commit.
-StepResult(q) ==
-    IF f.result = "commit"
-    THEN IF q.finished /\ f.ccFirst
-         THEN [q EXCEPT !.stage = "none", !.changeApplied = TRUE, !.reconcileQueued = TRUE,
-                        !.reqOp = "none", !.sealed = FALSE]
-         ELSE LET d == Dispatch([q EXCEPT !.stage = "change"]) IN
-              IF Mutation = "early_drop_req" THEN [d EXCEPT !.reqOp = "none", !.sealed = FALSE]
-              ELSE d
-    ELSE LET d == Dispatch([q EXCEPT !.stage = "refusal"]) IN
-         [d EXCEPT !.reqOp = "none", !.sealed = FALSE]
+    LET b == BusyClass(q) IN
+    Answer(IF b THEN Withdraw(q) ELSE OutOfHeld(q), IF b THEN "server_busy" ELSE "connect_deadline",
+           IF b THEN "busy" ELSE "none", "listed")
 
 \* lifecycle_plan, then classify_other_input for the planned open.
 \* Released: lifecycle_plan expires an overdue unplanned open first; a peer
 \* still in the table is planned (classify drops only an absent peer).
-\* Repaired: classify drops the open of a closing peer.
+\* Repaired: classify drops the open of a closing peer (peer_terminal).
 PlanOpen(q) ==
     IF ~q.inLc THEN q
     ELSE IF Mode = "released" /\ Overdue(q) THEN Expire(q)
@@ -340,93 +366,130 @@ PlanOpen(q) ==
     THEN Hit([q EXCEPT !.inLc = FALSE, !.stage = "none", !.reqOp = "none"], "plan_drop")
     ELSE Adv([q EXCEPT !.inLc = FALSE, !.stage = "owner", !.reqOp = "submitted"])
 
-\* drain_inputs: P1's input stepped (its store answer, its open), then the
-\* outbox dispatched (dispatch_returning_accepted), a dispatch nested in
-\* session_changed included.
-Drain(q) ==
+\* drain_inputs: P1's input stepped, then the outbox dispatched until it
+\* stops; `nested`: a drain inside a close. The owner's step of a store
+\* answer: a commit always emits SessionChanged(Opened), the CONNACK behind
+\* it suppressed when the owner already applied ConnectionClosed
+\* (`suppress`, carried through the change's dispatch); a certain
+\* rejection emits Effect::SessionRefused, suppressed likewise; after the
+\* drain's dispatches the cleanup of a rejection (lifecycle_result_applied:
+\* request removed, seal resolved). Mutation early_drop_req: the same
+\* cleanup for a commit. Otherwise its open planned (lifecycle_plan).
+Drain(q, nested) ==
     LET d == [q EXCEPT !.drainedInChange = q.drainedInChange \/ q.inChange,
                        !.drainBeforeLatch = q.drainBeforeLatch \/ (q.inStep0 /\ Overdue(q))]
-    IN IF d.stage = "result" THEN StepResult(Hit(d, IF Closing(d) THEN "nested_step" ELSE "step"))
-       ELSE Dispatch(PlanOpen(d))
+        res == d.stage = "result"
+        com == f.result = "commit"
+        sup == d.finished /\ f.ccFirst
+        s == IF res
+             THEN [Hit(d, IF nested /\ Closing(d) THEN "nested_step" ELSE "step")
+                   EXCEPT !.stage = IF com THEN "change" ELSE IF sup THEN "none" ELSE "refusal",
+                          !.suppress = com /\ sup]
+             ELSE PlanOpen(d)
+    IN Cleanup(DrainDispatch(s), res /\ (~com \/ Mutation = "early_drop_req"))
 
 \* session_changed for SessionChanged(Opened): the change leaves the outbox,
-\* the CONNACK stays behind it. Released: an overdue peer is expired first,
-\* inside session_changed (its close may drain and dispatch the CONNACK).
-\* A closed peer's commit is reconciled from its seal and its kept request;
-\* a peer in the table gets its session installed, connected set (closing
-\* or not), pending left until the CONNACK enters the output.
+\* the CONNACK (unless suppressed) stays behind it for a later dispatch.
+\* Released: an overdue peer is expired first, inside session_changed (its
+\* close may drain and dispatch the CONNACK). A closed peer's commit is
+\* reconciled from its seal and its kept request (closure input and
+\* ConnectionClosed queued); a peer in the table gets its session
+\* installed, connected set (closing or not), pending left until the
+\* CONNACK enters the output.
 ApplyChange(q) ==
-    LET c == [q EXCEPT !.stage = "connack"]
-        e == IF Mode = "released" /\ Overdue(c)
-             THEN [Expire([c EXCEPT !.inChange = TRUE]) EXCEPT !.inChange = FALSE]
-             ELSE c
-    IN IF e.finished
-       THEN [e EXCEPT !.changeApplied = TRUE, !.reconcileQueued = e.sealed /\ e.reqOp = "submitted",
-                      !.sealed = FALSE, !.reqOp = "none"]
-       ELSE [e EXCEPT !.changeApplied = TRUE, !.installed = TRUE, !.connected = TRUE,
-                      !.reqOp = "none"]
+    LET c == [q EXCEPT !.stage = IF q.suppress THEN "none" ELSE "connack", !.suppress = FALSE]
+    IN ChangeApplied(IF Mode = "released" /\ Overdue(c)
+                     THEN [Expire([c EXCEPT !.inChange = TRUE]) EXCEPT !.inChange = FALSE]
+                     ELSE c)
 
 \* SendFrame(CONNACK): the sink's filter (in the table, no closing reply,
-\* binding current); offered: accepted, pending cleared (sink, CONNACK
-\* branch); full: retained, the outbox blocked behind it; filtered: failed.
+\* binding current) before any offer; offered (recorded): accepted, pending
+\* cleared (sink, CONNACK branch); full: retained, the outbox blocked
+\* behind it; filtered: failed.
 ApplyConnack(q) ==
     IF q.finished \/ Closing(q) THEN Hit([q EXCEPT !.stage = "none"], "connack_fail")
-    ELSE IF f.offer = "full" THEN [q EXCEPT !.blocked = TRUE]
-    ELSE Adv([q EXCEPT !.stage = "none", !.wire = "connack", !.pending = FALSE,
-                       !.newFrame = TRUE])
+    ELSE LET o == [q EXCEPT !.offered = q.offered \cup {"connack"}] IN
+         IF f.offer = "full" THEN [o EXCEPT !.blocked = TRUE]
+         ELSE Adv([o EXCEPT !.stage = "none", !.wire = "connack", !.pending = FALSE])
 
 \* Effect::SessionRefused: released tests table presence only, then offers
 \* 0x97 (accepted even by a TLS peer whose close is requested) or closes;
-\* repaired drops it for a closing peer before any offer.
+\* repaired consumes it for a closing peer before any offer.
 Refuse(q) ==
     LET r == [q EXCEPT !.stage = "none"] IN
     IF q.finished THEN r
     ELSE IF Mode = "repaired" /\ Closing(q) THEN Hit(r, "refusal_drop")
-    ELSE Adv(Reply(r, "session_refused", "refusal_97", "visited"))
+    ELSE Adv(Answer(r, "session_refused", "refusal_97", "visited"))
 
-\* Runtime::dispatch of the outbox, unless blocked.
+\* One dispatch_returning_accepted, unless the outbox is blocked behind a
+\* retained frame: the sink stops at a session change, which is applied
+\* (session_changed) before the dispatch's close list runs (`tail`: P2's
+\* close, draining); the CONNACK behind the change waits for the next
+\* dispatch.
 Dispatch(q) ==
     IF q.blocked THEN q
-    ELSE IF q.stage = "change" THEN Dispatch(ApplyChange(q))
+    ELSE IF q.stage = "change"
+    THEN TailDrain(ApplyChange(q))
     ELSE IF q.stage = "connack" THEN ApplyConnack(q)
     ELSE IF q.stage = "refusal" THEN Refuse(q)
     ELSE q
 
-\* reload_begin's selection of P1 by a file that closes its principal: a
-\* CONNECT carried in the event's held set is taken out of it and refused
-\* not_authorized (connect_refusal); otherwise the `live` filter (version
-\* known, not authenticating, no retire code; repaired: and connected or no
-\* closing reply), then expire_overdue (released) or the close with
-\* policy_reload.
-ReloadCloses(q) ==
-    IF q.inHeld
-    THEN Adv(Reply([q EXCEPT !.inHeld = FALSE, !.stage = "none"], "not_authorized",
-                   "refusal_auth", "listed"))
-    ELSE LET live == ~q.retired /\ ~q.finished /\ ~q.inAuth
-                     /\ (Mode = "released" \/ q.connected \/ q.closeCode = "none")
-         IN IF ~live THEN Hit(q, "reload_skip")
-            ELSE IF Mode = "released" /\ Overdue(q) THEN Expire(Hit(q, "reload_fence"))
-            ELSE Close(q, "policy_reload")
+TailDrain(a) == IF f.p2At = "tail" THEN Drain(a, TRUE) ELSE a
 
-\* A reload that closes P1 and P2 (TLS): in the order of the run.
+\* drain_inputs dispatches again while the outbox holds an effect it can
+\* take: after a session change, the CONNACK behind it.
+ConnackTail(a) == IF ~a.blocked /\ a.stage = "connack" THEN ApplyConnack(a) ELSE a
+DrainDispatch(q) == ConnackTail(Dispatch(q))
+
+\* Runtime::connect_refusal for busy.
+Busy(q, arm) == Answer(Withdraw(q), "server_busy", "busy", arm)
+
+\* reload_begin: the victims are selected once, before any of them is
+\* closed (the `live` filter: version known, not authenticating, no retire
+\* code; repaired: and connected or no closing reply), and a CONNECT
+\* carried from the event before (the chained reload's held set, a local
+\* vector) is searched among the selected victims only: refused
+\* not_authorized (connect_refusal). Any other selected victim: released
+\* expire_overdue, else its close facts latched and closed with
+\* policy_reload.
+VictimAct(q, carried) ==
+    LET ov == ~carried /\ Mode = "released" /\ Overdue(q)
+        b == ov /\ BusyClass(q)
+        x == IF ov THEN Hit(q, "reload_fence") ELSE q
+        a == Answer(IF carried \/ (ov /\ ~b) THEN OutOfHeld(x) ELSE IF b THEN Withdraw(x) ELSE x,
+                    IF carried THEN "not_authorized" ELSE IF b THEN "server_busy"
+                    ELSE IF ov THEN "connect_deadline" ELSE "policy_reload",
+                    IF carried THEN "refusal_auth" ELSE IF b THEN "busy" ELSE "none", "listed")
+    IN AdvIf(a, carried)
+
+Live(q) == ~q.retired /\ ~q.finished /\ ~q.inAuth
+           /\ (Mode = "released" \/ q.connected \/ q.closeCode = "none")
+
+\* A reload whose file closes P1's principal (`affects`) and P2 (TLS): the
+\* selection snapshot, then the victims in the order of the run.
 Victims(q, site, affects) ==
-    LET r(x) == IF affects THEN ReloadCloses(x) ELSE x
-        d(x) == IF f.p2At = site THEN Drain(x) ELSE x
-    IN IF f.p2First THEN r(d(q)) ELSE d(r(q))
+    LET sel == affects /\ Live(q)
+        carried == site = "chain" /\ q.inHeld
+        q0 == IF affects /\ ~sel THEN Hit(q, "reload_skip") ELSE q
+        r(x) == IF sel THEN VictimAct(x, carried) ELSE x
+        d(x) == IF f.p2At = site THEN Drain(x, TRUE) ELSE x
+    IN IF f.p2First THEN r(d(q0)) ELSE d(r(q0))
 
 \* The Will barrier's answer (apply_control_response): ignored when the
-\* waiter is gone; released expires an overdue waiter; a clear answer
-\* begins the open (begin_session_open: reload_rehold into the held set
-\* when a reload touches the principal, else the open queued); a positive
-\* or blocked answer reschedules the waiter.
+\* waiter is gone; released expires an overdue waiter; a positive or
+\* blocked answer puts it in the second index and reschedules it; a clear
+\* answer takes it out of both and begins the open (begin_session_open:
+\* reload_rehold, which removes its request and its pending flag, into the
+\* held set when a reload touches the principal; else the open queued).
 WillAnswer(q) ==
     IF ~q.waiter THEN Hit(q, "answer_ignored")
     ELSE IF Mode = "released" /\ Overdue(q) THEN Expire(q)
     ELSE IF f.willEvent = "pending"
     THEN [q EXCEPT !.willPending = TRUE]
     ELSE IF f.reloadActive
-    THEN Adv([q EXCEPT !.waiter = FALSE, !.inHeld = TRUE, !.stage = "held"])
-    ELSE Adv([q EXCEPT !.waiter = FALSE, !.inLc = TRUE, !.stage = "lcopen"])
+    THEN Adv([q EXCEPT !.waiter = FALSE, !.willPending = FALSE, !.inHeld = TRUE, !.stage = "held",
+                       !.reqOp = "none", !.pending = FALSE])
+    ELSE Adv([q EXCEPT !.waiter = FALSE, !.willPending = FALSE, !.inLc = TRUE, !.stage = "lcopen"])
 
 \* pump_will_connects for a due retry: released skips an overdue waiter;
 \* a selected one sends its barrier, closes an incumbent or is refused as a
@@ -454,67 +517,68 @@ AuthBody(q) ==
     ELSE IF ~q.inAuth THEN Hit([q EXCEPT !.verdict = FALSE], "verdict_dropped")
     ELSE IF Mode = "released" /\ Overdue(q) THEN Busy(q, "listed")
     ELSE Adv([q EXCEPT !.verdict = FALSE, !.inAuth = FALSE, !.waiter = TRUE,
-                       !.reqOp = "unsubmitted", !.stage = "will"])
+                       !.reqOp = "unsubmitted", !.pending = TRUE, !.stage = "will"])
 
 \* reload_if_asked: a reload begins; its file may close P1's principal and
 \* P2 (TLS), in either order.
 ReloadAskBody(q) == Victims(q, "reload", f.freshAffects)
 
-\* reload_progress: reload_finish. Held CONNECTs: released expire_held
-\* (busy, or close_decided directly for a takeover); then a SIGHUP read
-\* meanwhile begins the next event (reload_read, reload_begin: the held
-\* ones carried); otherwise the second release check (in the table, no
-\* retire code, no closing reply; released: expire_held again) and
+\* reload_progress: reload_finish. Released: expire_held on the held
+\* CONNECTs (busy, or close_decided directly for a takeover). Then a SIGHUP
+\* read meanwhile begins the next event (reload_read, reload_begin: the
+\* held ones carried); otherwise the second release check (in the table,
+\* no retire code, no closing reply; released: expire_held again) and
 \* connect_admitted.
 FirstRelease(q) ==
-    IF ~q.inHeld THEN q
-    ELSE IF Mode = "released" /\ Overdue(q)
-    THEN IF f.takeover
-         THEN Close([q EXCEPT !.inHeld = FALSE, !.stage = "none"], "connect_deadline")
-         ELSE Busy(q, "listed")
+    IF q.inHeld /\ Mode = "released" /\ Overdue(q)
+    THEN Answer(IF f.takeover THEN OutOfHeld(q) ELSE Withdraw(q),
+                IF f.takeover THEN "connect_deadline" ELSE "server_busy",
+                IF f.takeover THEN "none" ELSE "busy", "listed")
     ELSE q
 
+\* (Released, an overdue held CONNECT has left the hold in FirstRelease.)
 SecondRelease(q) ==
     IF ~q.inHeld THEN q
-    ELSE IF Closing(q) THEN Hit([q EXCEPT !.inHeld = FALSE, !.stage = "none"], "release_skip")
-    ELSE IF Mode = "released" /\ Overdue(q) THEN FirstRelease(q)
-    ELSE Adv([q EXCEPT !.inHeld = FALSE, !.waiter = TRUE, !.stage = "will"])
+    ELSE IF Closing(q) THEN Hit(OutOfHeld(q), "release_skip")
+    ELSE Adv([q EXCEPT !.inHeld = FALSE, !.waiter = TRUE, !.pending = TRUE,
+                       !.reqOp = "unsubmitted", !.stage = "will"])
 
 ReloadProgressBody(q) ==
     IF ~f.reloadEnds THEN q
-    ELSE LET r == FirstRelease(q) IN
-         IF f.chained THEN Victims(r, "chain", TRUE) ELSE SecondRelease(r)
+    ELSE LET r == IF Mode = "released" THEN FirstRelease(q) ELSE q IN
+         IF f.chained THEN Victims(r, "chain", f.chainAffects) ELSE SecondRelease(r)
 
 \* connections_at: pump_will_connects first, then the due entries: P2's
 \* visit before or after P1's, P1's due CONNECT judged
 \* (peer_deadline_check, released), a listed peer visited (its closing
 \* flush begun, `wm`). The shutdown loop's connections() is the same
 \* without the CONNECT deadline.
+Visited(y) == [y EXCEPT !.wm = y.wm \/ (y.sched /\ y.wire /= "none")]
+
 ConnsBody(q) ==
     LET a == Pump(q)
-        d(x) == IF f.p2At = "conns" \/ (Mode = "released" /\ f.p2At = "step0") THEN Drain(x) ELSE x
-        v(x) == LET y == IF Mode = "released" /\ ~Shutdown /\ Overdue(x) THEN Expire(x) ELSE x
-                IN [y EXCEPT !.wm = y.wm \/ (y.sched /\ y.wire /= "none")]
+        d(x) == IF f.p2At = "conns" \/ (Mode = "released" /\ f.p2At = "step0")
+                THEN Drain(x, TRUE) ELSE x
+        v(x) == Visited(IF Mode = "released" /\ ~Shutdown /\ Overdue(x) THEN Expire(x) ELSE x)
     IN IF f.p2First THEN v(d(a)) ELSE d(v(a))
 
 \* settle_peer_deadlines: the peers listed in pending_peers armed (their
 \* close-flush fallback).
 SettleBody(q) == [q EXCEPT !.fb = q.fb \/ q.sched]
 
-\* The top-of-turn latch, pass 1 (expire_taken_connect): no close, no drain.
-\* Withdrawable: withdrawn and busy offered and listed (busy_unscheduled:
-\* not listed), its close deferred when the offer fails; otherwise the hold
-\* released and connect_deadline latched, the close deferred. Both
-\* abandon_pending_connect.
+\* Pass 1 for one overdue CONNECT (expire_taken_connect): no close, no
+\* drain. Busy: withdrawn, offered and listed (expire_busy; busy_unscheduled:
+\* not listed); when the output does not take it its close facts latched
+\* and the close deferred. Otherwise expire_silently: connect_deadline
+\* latched (the hold released), the close deferred. Each latch abandons.
 Latch(q) ==
     IF ~Overdue(q) THEN q
-    ELSE IF Withdrawable(q)
+    ELSE IF BusyClass(q)
     THEN IF f.offer = "full"
-         THEN Hit(Abandon([Withdraw(q) EXCEPT !.closeCode = "server_busy", !.needClose = TRUE]), "offer_full")
+         THEN Hit(Abandon([Withdraw(q) EXCEPT !.closeCode = "server_busy", !.needClose = TRUE,
+                                              !.offered = q.offered \cup {"busy"}]), "offer_full")
          ELSE Busy(q, IF Mutation = "busy_unscheduled" THEN "lost" ELSE "listed")
-    ELSE Abandon([q EXCEPT !.closeCode = "connect_deadline", !.needClose = TRUE,
-                           !.inHeld = FALSE,
-                           !.stage = IF q.stage = "held" THEN "none" ELSE q.stage])
+    ELSE Abandon([OutOfHeld(q) EXCEPT !.closeCode = "connect_deadline", !.needClose = TRUE])
 
 InCodeOrder(s) ==
     \E k \in 1..Len(Steps) : Steps[k] = s /\ done = {Steps[j] : j \in 1..(k - 1)}
@@ -528,40 +592,53 @@ Ready(s) ==
             /\ Shutdown => (s = "sdclose" \/ "sdclose" \in done)
             /\ s = "settle" => done = StepSet \ {"settle"}
 
-\* Pass 1. Mutation one_pass: P2, also due, is closed (its drain nested)
-\* before P1 is latched.
+\* Pass 1 (take_due_connects, then expire_taken_connect for each). Mutation
+\* one_pass: P2, also due, is closed (its drain nested) before P1 is
+\* latched; miss_latch: the index misses P1. At the pass's exit an overdue
+\* P1 is recorded (`unlatched`).
+ShutdownMark(a) ==
+    IF ~a.needClose /\ (a.pending \/ ~a.connected) /\ ~Closing(a)
+    THEN Abandon([a EXCEPT !.closeCode = "shutdown"])
+    ELSE a
+DeferredClose(b) == IF b.needClose THEN Close(b, b.closeCode) ELSE b
+
+Pass1Exit(r) == [r EXCEPT !.inStep0 = FALSE, !.unlatched = Overdue(r)]
+
 Step0Pass1 ==
     /\ ~Shutdown
     /\ s0 = "todo"
     /\ p' = LET q == [p EXCEPT !.inStep0 = TRUE]
-                r == IF Mutation = "one_pass" /\ f.p2At = "step0" THEN Latch(Drain(q)) ELSE Latch(q)
-            IN [r EXCEPT !.inStep0 = FALSE]
+                l(x) == IF Mutation = "miss_latch" THEN x ELSE Latch(x)
+                r == IF Mutation = "one_pass" /\ f.p2At = "step0" THEN l(Drain(q, TRUE)) ELSE l(q)
+            IN Pass1Exit(r)
     /\ s0' = "pass1"
     /\ UNCHANGED <<f, done>>
 
-\* Pass 2: the deferred closes, P2's before or after P1's.
+\* Pass 2 (after_connect_expiry): the deferred closes, P2's before or after
+\* P1's.
 Step0Pass2 ==
     /\ s0 = "pass1"
-    /\ p' = LET d(x) == IF f.p2At = "step0" /\ Mutation /= "one_pass" THEN Drain(x) ELSE x
-                c(x) == IF x.needClose THEN Close(x, x.closeCode) ELSE x
+    /\ p' = LET d(x) == IF f.p2At = "step0" /\ Mutation /= "one_pass" THEN Drain(x, TRUE) ELSE x
+                c(x) == DeferredClose(x)
             IN IF f.p2First THEN c(d(p)) ELSE d(c(p))
     /\ s0' = "done"
     /\ UNCHANGED <<f, done>>
 
-\* shutdown_sessions, repaired: every peer latched terminal (shutdown, or
-\* its earlier code) and out of every waiting structure before the first
-\* close; no frame is offered for it.
+\* shutdown_sessions, repaired, before its first close: an overdue CONNECT
+\* decided as at a turn's start (pass 1); every other taken, unanswered
+\* (pending or not connected), non-terminal one latched closing (shutdown)
+\* and abandoned; then the deferred close (after_connect_expiry).
 ShutdownLatch ==
     /\ Shutdown
     /\ s0 = "todo"
-    /\ p' = Abandon([p EXCEPT !.closeCode = IF p.closeCode = "none" THEN "shutdown" ELSE p.closeCode])
+    /\ p' = DeferredClose(ShutdownMark(Latch(p)))
     /\ s0' = "done"
     /\ UNCHANGED <<f, done>>
 
 \* shutdown_sessions: close_decided on every peer in generation order (a
 \* queued closing reply is cancelled by its close too).
 SdP1(q) == Close(q, "shutdown")
-SdP2(q) == IF f.p2At /= "none" THEN Drain(q) ELSE q
+SdP2(q) == IF f.p2At /= "none" THEN Drain(q, TRUE) ELSE q
 
 Writer ==
     /\ Ready("writer")
@@ -595,7 +672,7 @@ Conns ==
     /\ UNCHANGED <<f, s0>>
 DrainStep ==
     /\ Ready("drain")
-    /\ p' = Drain(p)
+    /\ p' = Drain(p, FALSE)
     /\ done' = done \cup {"drain"}
     /\ UNCHANGED <<f, s0>>
 DispatchSecond ==
@@ -638,6 +715,7 @@ TypeOK ==
     /\ p.stage \in {"none", "auth", "held", "will", "lcopen", "owner", "result", "change",
                     "connack", "refusal"}
     /\ p.wire \in Frames
+    /\ p.offered \subseteq Frames \ {"none"}
     /\ p.closeCode \in Codes
     /\ p.reqOp \in {"none", "unsubmitted", "submitted"}
     /\ done \subseteq StepSet
@@ -670,9 +748,13 @@ ExpectedServing ==
     ELSE IF st = "retiring" THEN <<"none", InitP(f).closeCode, FALSE>>
     ELSE <<"none", "connect_deadline", FALSE>>
 
-\* At shutdown: no frame left queued, the earlier code or shutdown.
+\* At shutdown: no frame left queued; the earlier code, else the code of
+\* an overdue CONNECT's expiry, else shutdown.
 ExpectedShutdown ==
-    <<"none", IF InitP(f).closeCode = "none" THEN "shutdown" ELSE InitP(f).closeCode, FALSE>>
+    LET q == InitP(f) IN
+    <<"none", IF q.closeCode /= "none" THEN q.closeCode
+              ELSE IF Overdue(q) THEN (IF BusyClass(q) THEN "server_busy" ELSE "connect_deadline")
+              ELSE "shutdown", FALSE>>
 
 \* 1. Every completed modelled schedule ends in the table's cell.
 TurnOrderIndependence ==
@@ -705,12 +787,14 @@ FlushArmed ==
     (~Shutdown /\ TurnDone /\ p.wire \in {"busy", "refusal_auth", "refusal_97"})
         => (p.wm /\ p.fb)
 
-\* 8. No drain runs during the top-of-turn latch before every due peer is
-\* latched.
-NoDrainBeforeLatch == ~p.drainBeforeLatch
+\* 8. The top-of-turn latch: no drain runs in pass 1 while P1 is overdue,
+\* and P1 is no longer overdue when pass 1 ends.
+NoDrainBeforeLatch == ~p.drainBeforeLatch /\ ~p.unlatched
 
-\* 9. No frame is offered during the shutdown path.
-NoOfferDuringShutdown == Shutdown => ~p.newFrame
+\* 9. During the shutdown path no answer is offered (attempted, whether the
+\* output takes it or not) beyond an overdue CONNECT's own busy: no
+\* success CONNACK, no session refusal, no not-authorized refusal.
+NoAnswerOfferedDuringShutdown == Shutdown => p.offered \subseteq {"busy"}
 
 \* Branch witnesses (reach configurations): each is violated where the
 \* branch it names is taken.

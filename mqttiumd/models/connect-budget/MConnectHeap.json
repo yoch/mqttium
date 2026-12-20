@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "The selection of the due taken CONNECTs from the mixed connection deadline index at the top of a turn (proposed): due entries popped in heap order, a CONNECT entry of a taken peer revalidated against its actual instant and latched or armed again, every other due entry stashed and restored. With complete and possibly stale entries the selection latches exactly the independently computed due set and restores the index; each guard removes one step, and a missing entry shows the completeness the index must keep.",
+  "summary": "The selection of the due taken CONNECTs from the mixed connection deadline index at the top of a turn, as built (take_due_connects): due entries popped in heap order, another kind put back, a CONNECT entry revalidated against its peer (dropped when no longer owed: closing, or answered with its armed entry left at the old instant; put back at its actual instant when moved later; put back unfired when not yet taken) and otherwise selected. With complete, possibly stale entries the selected set equals the independently computed overdue set when the pass ends and the index is restored; each guard removes one step, and a missing entry shows the completeness the index must keep.",
   "issues": [
     685
   ],
@@ -20,7 +20,8 @@
         "AllDueLatched",
         "NoEarlyLatch",
         "EntriesRestored",
-        "NotDueKeepsEntry"
+        "NotDueKeepsEntry",
+        "SelectedIsOverdue"
       ],
       "disabled_actions": {}
     },
@@ -52,6 +53,16 @@
       "pending": {
         "date": "2026-12-20",
         "reason": "the deterministic test of this guard is written with the repair"
+      }
+    },
+    {
+      "config": "MConnectHeap-mut-no-answer-check.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoEarlyLatch",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "a success CONNACK queued in an earlier turn, its CONNECT entry still armed at the old instant: the deterministic test of this guard is written with the repair"
       }
     },
     {
