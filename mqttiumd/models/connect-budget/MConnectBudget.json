@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "One coordinator turn, or the shutdown path, at a clock past the budget of a taken CONNECT whose answer has not entered its output queue, beside an unrelated TLS peer whose close re-enters drain_inputs at a place and in an order fixed for the run. Released mode is the code before the repair: the steps in the order of turn_from, the scattered checks on connect_overdue, close forgetting only the password check. Repaired mode is the design as built: every due taken CONNECT decided at the top of the turn before any close, then closed, then the steps in any order; three terminal guards; at the first terminal decision the attempt leaves every waiting structure; the busy listed for its visit; the shutdown path deciding the due CONNECTs as at a turn's start and latching every other taken unanswered one before its first close. External outcomes are fixed in Init; queued frames stay queued and TLS closes stay unfinished in the turn. The repaired configurations keep every property; each released and guard configuration keeps its counterexample; each reach configuration witnesses one branch.",
+  "summary": "One coordinator turn, or the shutdown path, at a clock past the budget of a taken CONNECT whose answer has not entered its output queue, beside an unrelated TLS peer whose close re-enters drain_inputs at a place and in an order fixed for the run. Released mode is the code before the repair: the steps in the order of turn_from, the scattered checks on connect_overdue, close forgetting only the password check. Repaired mode is the design as built: every due taken CONNECT decided at the top of the turn before any close, then closed, then the steps in any order; three terminal guards; at the first terminal decision the attempt leaves every waiting structure; the busy listed for its visit; reload victims revalidated at their own turn; the shutdown path latching every taken unanswered CONNECT closing, overdue or not, before its first close, with nothing offered. External outcomes are fixed in Init; queued frames stay queued and TLS closes stay unfinished in the turn. The repaired configurations keep every property; each released and guard configuration keeps its counterexample; each reach configuration witnesses one branch.",
   "issues": [
     685
   ],
@@ -25,7 +25,7 @@
         "NoClosingPeerWaiting",
         "FlushArmed",
         "NoDrainBeforeLatch",
-        "NoAnswerOfferedDuringShutdown"
+        "NoOfferDuringShutdown"
       ],
       "disabled_actions": {
         "ShutdownLatch": "the shutdown path: shutdown configuration only",
@@ -46,7 +46,7 @@
         "NoClosingPeerWaiting",
         "FlushArmed",
         "NoDrainBeforeLatch",
-        "NoAnswerOfferedDuringShutdown"
+        "NoOfferDuringShutdown"
       ],
       "disabled_actions": {
         "ShutdownLatch": "the shutdown path: shutdown configuration only",
@@ -67,7 +67,7 @@
         "NoClosingPeerWaiting",
         "FlushArmed",
         "NoDrainBeforeLatch",
-        "NoAnswerOfferedDuringShutdown"
+        "NoOfferDuringShutdown"
       ],
       "disabled_actions": {
         "ShutdownLatch": "the shutdown path: shutdown configuration only",
@@ -88,7 +88,7 @@
         "NoClosingPeerWaiting",
         "FlushArmed",
         "NoDrainBeforeLatch",
-        "NoAnswerOfferedDuringShutdown"
+        "NoOfferDuringShutdown"
       ],
       "disabled_actions": {
         "Step0Pass1": "a serving turn's step: serving configurations only",
@@ -134,14 +134,36 @@
       }
     },
     {
+      "config": "MConnectBudget-released-shutdown-expiry.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoOfferDuringShutdown",
+      "fixed_by": null,
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "shutdown with a withdrawable CONNECT past its budget, its busy offered by the shutdown path as first built: the replay is being written with the repair"
+      }
+    },
+    {
       "config": "MConnectBudget-released-shutdown-order.cfg",
       "kind": "released",
       "expect": "violation",
-      "invariant": "NoAnswerOfferedDuringShutdown",
+      "invariant": "NoOfferDuringShutdown",
       "fixed_by": null,
       "pending": {
         "date": "2026-12-20",
         "reason": "shutdown with a pending peer not yet due whose CONNACK or refusal is retained, a lower TLS peer closed first: the replay is being written with the repair"
+      }
+    },
+    {
+      "config": "MConnectBudget-released-victim-recheck.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NoCancelledPreConnackFlush",
+      "fixed_by": null,
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "a reload closing a TLS victim first whose nested drain steps the certain rejection of a CONNECT not yet due, also a victim: its queued refusal cancelled by its own victim close: the replay is being written with the repair"
       }
     },
     {
@@ -175,6 +197,16 @@
       }
     },
     {
+      "config": "MConnectBudget-mut-no-victim-recheck.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoCancelledPreConnackFlush",
+      "pending": {
+        "date": "2026-12-20",
+        "reason": "as released-victim-recheck, on the repair without the revalidation at the victim's turn: the replay is being written with the repair"
+      }
+    },
+    {
       "config": "MConnectBudget-mut-one-pass.cfg",
       "kind": "guard",
       "expect": "violation",
@@ -188,7 +220,7 @@
       "config": "MConnectBudget-mut-shutdown-unbatched.cfg",
       "kind": "guard",
       "expect": "violation",
-      "invariant": "NoAnswerOfferedDuringShutdown",
+      "invariant": "NoOfferDuringShutdown",
       "pending": {
         "date": "2026-12-20",
         "reason": "as released-shutdown-order, on the repair without the all-peer latch: the replay is being written with the repair"

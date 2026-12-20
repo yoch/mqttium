@@ -33,7 +33,9 @@ and `fixed_by`.
   `shutdown_sessions` closes, of lower or higher generation. Only P1's own
   close and P2's close drain; several independently placed nested drains
   are not modelled.
-- **Initial stages** (`Stages`, the rows of the design's table): the
+- **Initial stages** (`Stages`, the rows of the design's table, plus
+  `result_fresh`: a certain rejection in `control_inputs` for a CONNECT not
+  yet due, a reload victim): the
   password check queued, running, its verdict unread, a stale Retry
   unread; held by a reload; waiting for the Will barrier; the open
   unplanned or parked in the lifecycle queue; the open with the owner or
@@ -77,8 +79,9 @@ and `fixed_by`.
   change: `session_changed` applies it and returns, the dispatch's close
   list runs, and the CONNACK behind the change waits for the next
   dispatch (`drain_inputs` dispatches again). Shutdown: the closes of
-  `shutdown_sessions` first (preceded in the repair by the expiry of the
-  due CONNECTs and the latch of every other taken, unanswered one),
+  `shutdown_sessions` first (preceded in the repair by the latch of every
+  taken, unanswered CONNECT, overdue or not, closing with `shutdown`; the
+  budget is a serving rule),
   then `writer_results`, `connections()`, `drain_inputs` and `dispatch` in
   any order (in code order before the repair and for its mutant).
 
@@ -137,11 +140,14 @@ modelled.
   with no takeover; no CONNACK and `connect_deadline` otherwise; a queued
   answer keeps its outcome, except that a success CONNACK may be revoked
   by a fresh reload. Shutdown: nothing left queued; the earlier latched
-  code, else the code of a due CONNECT's expiry (`server_busy` or
-  `connect_deadline`), else `shutdown`. Independence here means agreement
-  with this expected table over every completed modelled schedule.
+  code, else `shutdown`. Independence here means agreement with this
+  expected table over every completed modelled schedule; the serving
+  table covers a CONNECT past its budget (the `result_fresh` stage, not
+  yet due, is checked by the other properties only).
 - `NoCancelledPreConnackFlush` (serving only): a busy or refusal accepted
-  before any success CONNACK is not cancelled in the turn. On the shutdown
+  before any success CONNACK is not cancelled in the turn, also when a
+  reload victim, not yet due, has its refusal queued by a drain nested in
+  an earlier victim's close (each victim is revalidated at its own turn). On the shutdown
   path every queued frame is cancelled by the peer's close: the design
   does not say how a queued refusal would be flushed there, and nothing is
   claimed.
@@ -164,11 +170,8 @@ modelled.
   `pending_peers` (fallback armed by the settle).
 - `NoDrainBeforeLatch`: no drain runs in pass 1 while a due CONNECT is
   still unlatched, and none is still overdue when pass 1 ends.
-- `NoAnswerOfferedDuringShutdown`: on the shutdown path no answer is
-  offered (attempted, accepted or not) beyond a due CONNECT's own busy: no
-  success CONNACK, no session refusal, no not-authorized refusal. That
-  busy is offered and then cancelled by the peer's shutdown close; nothing
-  is claimed about a queued busy surviving shutdown.
+- `NoOfferDuringShutdown`: on the shutdown path no frame is offered
+  (attempted, accepted or not): no busy, no CONNACK, no refusal.
 
 `MConnectHeap`: `SelectedIsOverdue` (when the pass ends, before any close
 of pass 2 can drain, the selected set equals the overdue set; the
@@ -194,9 +197,9 @@ planned open is admitted); writes made before a revocation; the saved
 CONNECT version and maximum packet size for a busy; the assigned
 identifier kept across a full lane; the order of the survivors of the
 held set; several CONNECTs selected by one `pump_will_connects`, whose
-selections the pump checks again after each refusal or close; a reload
-victim that becomes closing between the selection and its own turn (only
-P1, which is latched first when overdue, is studied).
+selections the pump checks again after each refusal or close; an input
+end reserved for a CONNECT not yet answered, taken as the first terminal
+decision for its unsubmitted work (the abandon at the reservation).
 
 What is exercised: every branch a reach configuration names is reached.
 The classify drop of a closing peer's planned open (row 7) is reached only
@@ -216,20 +219,23 @@ reload (an overdue held CONNECT has left the hold).
 | Configuration | Kind | Constants | Expected | Shows |
 | - | - | - | - | - |
 | `MConnectBudget-repaired-local` | repaired | password check, held, Will wait (second index or not), lifecycle queue; P2 at the latch, a reload, a chained reload, the visits | every property holds | |
-| `MConnectBudget-repaired-owner` | repaired | owner, store answer, outbox stages, the owner told of the close first; the same P2 sites and `tail` | the same | |
+| `MConnectBudget-repaired-owner` | repaired | owner, store answer (also `result_fresh`), outbox stages, the owner told of the close first; the same P2 sites and `tail` | the same | |
 | `MConnectBudget-repaired-answered` | repaired | queued refusal or CONNACK, retiring; the P2 sites of `local` | the same | |
-| `MConnectBudget-repaired-shutdown` | repaired | `Shutdown`, every stage, P1 due or not | the same | the expiry and latch before the first close |
+| `MConnectBudget-repaired-shutdown` | repaired | `Shutdown`, every stage, P1 due or not | the same | the latch before the first close, nothing offered |
 | `MConnectBudget-released-chained-reload` | released | held, chained reload | `NoCancelledPreConnackFlush` violated | |
 | `MConnectBudget-released-refusal-order` | released | owner, store answer; P2 by a reload | `TurnOrderIndependence` violated | |
 | `MConnectBudget-released-reentry-opened` | released | owner, change in the outbox | `NoDrainInsideSessionChanged` violated | |
-| `MConnectBudget-released-shutdown-order` | released | `Shutdown`, a CONNACK or a refusal retained | `NoAnswerOfferedDuringShutdown` violated | |
+| `MConnectBudget-released-shutdown-order` | released | `Shutdown`, a CONNACK or a refusal retained | `NoOfferDuringShutdown` violated | |
+| `MConnectBudget-released-shutdown-expiry` | released | `Shutdown`, withdrawable stages, due | `NoOfferDuringShutdown` violated | the shutdown path as first built (`shutdown_expiry`): an overdue CONNECT's busy offered |
+| `MConnectBudget-released-victim-recheck` | released | `result_fresh`; P2 by a reload | `NoCancelledPreConnackFlush` violated | |
 | `MConnectBudget-mut-early-drop-req` | guard | owner, store answer | `CloseIntentPreservedOnLateOpened` violated | a commit cleaned up like a rejection |
 | `MConnectBudget-mut-skip-will-retry` | guard | retiring, retry due | `NoPostBudgetAdvance` violated | the Will indexes not emptied; retry only |
 | `MConnectBudget-mut-skip-will-answer` | guard | retiring, clear answer | the same | the same; answer only |
 | `MConnectBudget-mut-skip-will-pending` | guard | Will wait with an earlier positive answer | `NoClosingPeerWaiting` violated | the second Will index alone not emptied |
 | `MConnectBudget-mut-skip-held` | guard | `Shutdown`, held, not due | the same | the held set not emptied |
 | `MConnectBudget-mut-skip-lifecycle` | guard | `Shutdown`, lifecycle queue, not due | the same | the lifecycle queue not emptied |
-| `MConnectBudget-mut-shutdown-unbatched` | guard | `Shutdown`, a CONNACK or a refusal retained | `NoAnswerOfferedDuringShutdown` violated | no expiry and latch before the first close |
+| `MConnectBudget-mut-shutdown-unbatched` | guard | `Shutdown`, a CONNACK or a refusal retained | `NoOfferDuringShutdown` violated | no latch before the first close |
+| `MConnectBudget-mut-no-victim-recheck` | guard | `result_fresh`; P2 by a reload | `NoCancelledPreConnackFlush` violated | victims not revalidated at their own turn |
 | `MConnectBudget-mut-busy-unscheduled` | guard | held, Will wait | `FlushArmed` violated | the busy not listed |
 | `MConnectBudget-mut-one-pass` | guard | lifecycle queue, P2 due | `NoDrainBeforeLatch` violated | P2 closed before P1 is latched |
 | `MConnectBudget-mut-miss-latch` | guard | lifecycle queue | `NoDrainBeforeLatch` violated | pass 1 ends with P1 unlatched |
@@ -274,6 +280,11 @@ reload (an overdue held CONNECT has left the hold).
   due, held for a reload / its open in the lifecycle queue, latched closing
   before the first close and still in that structure.
 - `mut-shutdown-unbatched`: as `released-shutdown-order`, on the repair.
+- `released-shutdown-expiry`: a withdrawable CONNECT past its budget at
+  shutdown; the path as first built expires it and offers its busy.
+- `released-victim-recheck` / `mut-no-victim-recheck`: a reload closes the
+  TLS P2 first; its drain steps the rejection of P1, not yet due, and 0x97
+  is queued; P1's own victim close then cancels it.
 - `mut-busy-unscheduled`: the busy is accepted but its peer is not listed:
   no visit, no fallback at the settle.
 - `mut-one-pass`: P2 closed before P1 is latched; its drain runs while P1
@@ -292,7 +303,7 @@ in its sidecar with the schedule its replay must force.
 | - | - | - |
 | `Step0Pass1` | `expire_overdue_connects` at the top of `turn_from`: `take_due_connects`, then `expire_taken_connect` for each (no close, no drain) | pending |
 | `Step0Pass2` | `after_connect_expiry`: the latched closes | pending |
-| `ShutdownLatch` | `shutdown_sessions` before its first close: the due CONNECTs expired, every other taken unanswered one latched, `after_connect_expiry` | pending |
+| `ShutdownLatch` | `shutdown_sessions` before its first close: every taken unanswered CONNECT latched closing with `shutdown` | pending |
 | `ShutdownClose` | `shutdown_sessions`: `close_decided` on every peer in generation order | pending |
 | `Writer` | `writer_results`: a store answer into `control_inputs`; the Will barrier answer | pending |
 | `Auth` | `drain_auth_results` (`check_overdue` before the repair) | pending |

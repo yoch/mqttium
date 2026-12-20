@@ -25,9 +25,10 @@
 (* terminal decision on a connection (latch_close_facts, any close, any    *)
 (* pre-CONNACK refusal) the attempt is removed from every waiting          *)
 (* structure (abandon_pending_connect), a submitted request row kept for   *)
-(* reconciliation; the busy of the latch listed for its visit; the         *)
-(* shutdown path deciding the due CONNECTs as at a turn's start, then      *)
-(* latching every other taken unanswered one, before its first close.      *)
+(* reconciliation; the busy of the latch listed for its visit; reload     *)
+(* victims revalidated at their own turn; the shutdown path latching every *)
+(* taken unanswered CONNECT closing (shutdown) before its first close,     *)
+(* overdue or not, with nothing offered (the budget is a serving rule).    *)
 (*                                                                         *)
 (* The external outcomes of the turn are fixed in Init (record f); only    *)
 (* the order of the steps varies. A frame offered to the output stays      *)
@@ -46,7 +47,7 @@ CONSTANTS
 
 Mutations == {"none", "early_drop_req", "skip_will", "skip_will_pending", "skip_held",
               "skip_lifecycle", "shutdown_unbatched", "busy_unscheduled", "one_pass",
-              "miss_latch"}
+              "miss_latch", "shutdown_expiry", "no_victim_recheck"}
 
 ASSUME Mode \in {"released", "repaired"}
 ASSUME Mutation \in Mutations
@@ -69,7 +70,10 @@ ASSUME Mutation /= "none" => Mode = "repaired"
 \* of a turn and is no initial stage.
 AuthStages == {"auth_queued", "auth_running", "auth_verdict", "auth_stale"}
 LocalStages == {"reload_hold", "will_wait", "open_queue"}
-OwnerStages == {"open_owner", "result_input", "opened_outbox", "connack_outbox", "refusal_outbox"}
+\* result_fresh: as result_input with a certain rejection, the CONNECT not
+\* yet due (a reload victim whose refusal a nested drain queues).
+OwnerStages == {"open_owner", "result_input", "result_fresh", "opened_outbox", "connack_outbox",
+                "refusal_outbox"}
 AllStages == AuthStages \cup LocalStages \cup OwnerStages
              \cup {"refusal_queued", "connack_queued", "retiring"}
 ASSUME Stages \subseteq AllStages
@@ -101,11 +105,12 @@ TakeoverOf(st) == IF st \in LocalStages \cup OwnerStages THEN BOOLEAN
 TlsOf(st) == IF st = "retiring" THEN {TRUE} ELSE BOOLEAN
 OfferOf(st) == IF st \in AuthStages \cup LocalStages \cup {"opened_outbox", "connack_outbox",
                                                          "refusal_outbox", "result_input",
-                                                         "open_owner", "retiring"}
+                                                         "open_owner", "retiring", "result_fresh"}
                THEN {"accept", "full"} ELSE {"accept"}
 BlockedOf(st) == IF st \in OwnerStages THEN BOOLEAN ELSE {FALSE}
 ResultOf(st) == IF st = "open_owner" THEN {"none", "commit", "reject"}
-                ELSE IF st = "result_input" THEN {"commit", "reject"} ELSE {"none"}
+                ELSE IF st = "result_input" THEN {"commit", "reject"}
+                ELSE IF st = "result_fresh" THEN {"reject"} ELSE {"none"}
 \* The owner applied ConnectionClosed before stepping the answer (a plain
 \* peer closed before its answer was stepped, owner Change::TransportClosed):
 \* it still emits SessionChanged for a commit and suppresses only the
@@ -124,14 +129,15 @@ EndsOf(st, held) == IF (st = "reload_hold" \/ (st = "retiring" /\ held = "held")
 ChainedOf(ends) == IF ends THEN BOOLEAN ELSE {FALSE}
 ChainAffectsOf(ch) == IF ch THEN BOOLEAN ELSE {FALSE}
 AffectsOf(st) == IF ~Shutdown /\ st \in {"will_wait", "open_queue", "open_owner", "connack_outbox",
-                                         "refusal_queued", "connack_queued"}
+                                         "refusal_queued", "connack_queued", "result_fresh"}
                  THEN BOOLEAN ELSE {FALSE}
 HeldInOf(st) == IF st = "retiring" THEN {"will", "held", "lifecycle", "auth"} ELSE {"none"}
 RetireOf(st, held) == IF st /= "retiring" THEN {"retired"}
                       ELSE IF held = "auth" THEN {"latched"} ELSE {"latched", "retired"}
 ClosedByOf(st) == IF st = "retiring" THEN {"budget", "other"} ELSE {"budget"}
 KindOf(st) == IF st = "refusal_queued" THEN {"busy", "refusal_auth"} ELSE {"busy"}
-DueOf(st) == IF Shutdown /\ st \notin {"retiring", "refusal_queued", "connack_queued"}
+DueOf(st) == IF st = "result_fresh" THEN {FALSE}
+             ELSE IF Shutdown /\ st \notin {"retiring", "refusal_queued", "connack_queued"}
              THEN BOOLEAN ELSE {TRUE}
 FirstOf(site) == IF site \in {"step0", "reload", "chain", "conns"} THEN BOOLEAN ELSE {TRUE}
 LowerOf(site) == IF Shutdown /\ site /= "none" THEN BOOLEAN ELSE {TRUE}
@@ -157,7 +163,7 @@ InitP(r) ==
                ELSE IF st = "will_wait" THEN "will"
                ELSE IF st = "open_queue" THEN "lcopen"
                ELSE IF st = "open_owner" THEN "owner"
-               ELSE IF st = "result_input" THEN "result"
+               ELSE IF st \in {"result_input", "result_fresh"} THEN "result"
                ELSE IF st = "opened_outbox" THEN "change"
                ELSE IF st = "connack_outbox" THEN "connack"
                ELSE IF st = "refusal_outbox" THEN "refusal"
@@ -174,7 +180,7 @@ InitP(r) ==
      inLc |-> st = "open_queue" \/ member("lifecycle"),
      reqOp |-> IF st \in {"will_wait", "open_queue"} \/ member("will") \/ member("lifecycle")
                THEN "unsubmitted"
-               ELSE IF st \in {"open_owner", "result_input", "opened_outbox"} THEN "submitted"
+               ELSE IF st \in {"open_owner", "result_input", "result_fresh", "opened_outbox"} THEN "submitted"
                ELSE "none",
      wire |-> IF st = "refusal_queued" THEN r.queuedKind
               ELSE IF st = "connack_queued" THEN "connack" ELSE "none",
@@ -466,12 +472,15 @@ Live(q) == ~q.retired /\ ~q.finished /\ ~q.inAuth
            /\ (Mode = "released" \/ q.connected \/ q.closeCode = "none")
 
 \* A reload whose file closes P1's principal (`affects`) and P2 (TLS): the
-\* selection snapshot, then the victims in the order of the run.
+\* selection snapshot, then the victims in the order of the run; repaired,
+\* each victim revalidated (`live`) at its own turn, a carried hold
+\* included (mutation no_victim_recheck: not revalidated).
 Victims(q, site, affects) ==
     LET sel == affects /\ Live(q)
         carried == site = "chain" /\ q.inHeld
         q0 == IF affects /\ ~sel THEN Hit(q, "reload_skip") ELSE q
-        r(x) == IF sel THEN VictimAct(x, carried) ELSE x
+        r(x) == IF sel /\ (Mode = "released" \/ Mutation = "no_victim_recheck" \/ Live(x))
+                THEN VictimAct(x, carried) ELSE x
         d(x) == IF f.p2At = site THEN Drain(x, TRUE) ELSE x
     IN IF f.p2First THEN r(d(q0)) ELSE d(r(q0))
 
@@ -624,14 +633,17 @@ Step0Pass2 ==
     /\ s0' = "done"
     /\ UNCHANGED <<f, done>>
 
-\* shutdown_sessions, repaired, before its first close: an overdue CONNECT
-\* decided as at a turn's start (pass 1); every other taken, unanswered
-\* (pending or not connected), non-terminal one latched closing (shutdown)
-\* and abandoned; then the deferred close (after_connect_expiry).
+\* shutdown_sessions, repaired, before its first close: every taken,
+\* unanswered (pending or not connected), non-terminal CONNECT latched
+\* closing (shutdown) and abandoned, overdue or not; nothing offered.
+\* Mutation shutdown_expiry (the path as first built): an overdue CONNECT
+\* decided as at a turn's start first (a withdrawable one's busy offered),
+\* its close deferred (after_connect_expiry).
 ShutdownLatch ==
     /\ Shutdown
     /\ s0 = "todo"
-    /\ p' = DeferredClose(ShutdownMark(Latch(p)))
+    /\ p' = IF Mutation = "shutdown_expiry" THEN DeferredClose(ShutdownMark(Latch(p)))
+            ELSE ShutdownMark(p)
     /\ s0' = "done"
     /\ UNCHANGED <<f, done>>
 
@@ -748,17 +760,14 @@ ExpectedServing ==
     ELSE IF st = "retiring" THEN <<"none", InitP(f).closeCode, FALSE>>
     ELSE <<"none", "connect_deadline", FALSE>>
 
-\* At shutdown: no frame left queued; the earlier code, else the code of
-\* an overdue CONNECT's expiry, else shutdown.
+\* At shutdown: no frame left queued; the earlier code, else shutdown.
 ExpectedShutdown ==
-    LET q == InitP(f) IN
-    <<"none", IF q.closeCode /= "none" THEN q.closeCode
-              ELSE IF Overdue(q) THEN (IF BusyClass(q) THEN "server_busy" ELSE "connect_deadline")
-              ELSE "shutdown", FALSE>>
+    <<"none", IF InitP(f).closeCode = "none" THEN "shutdown" ELSE InitP(f).closeCode, FALSE>>
 
-\* 1. Every completed modelled schedule ends in the table's cell.
+\* 1. Every completed modelled schedule ends in the table's cell (serving:
+\* a CONNECT past its budget).
 TurnOrderIndependence ==
-    TurnDone => <<p.wire, p.closeCode, Lost>> = IF Shutdown THEN ExpectedShutdown ELSE ExpectedServing
+    (TurnDone /\ (Shutdown \/ f.due)) => <<p.wire, p.closeCode, Lost>> = IF Shutdown THEN ExpectedShutdown ELSE ExpectedServing
 
 \* 2. Serving: a busy or refusal offered before any success CONNACK is not
 \* cancelled in the turn. (A queued success CONNACK may be revoked; a
@@ -791,10 +800,9 @@ FlushArmed ==
 \* and P1 is no longer overdue when pass 1 ends.
 NoDrainBeforeLatch == ~p.drainBeforeLatch /\ ~p.unlatched
 
-\* 9. During the shutdown path no answer is offered (attempted, whether the
-\* output takes it or not) beyond an overdue CONNECT's own busy: no
-\* success CONNACK, no session refusal, no not-authorized refusal.
-NoAnswerOfferedDuringShutdown == Shutdown => p.offered \subseteq {"busy"}
+\* 9. During the shutdown path no frame is offered (attempted, whether the
+\* output takes it or not).
+NoOfferDuringShutdown == Shutdown => p.offered = {}
 
 \* Branch witnesses (reach configurations): each is violated where the
 \* branch it names is taken.
