@@ -73,10 +73,17 @@ pub(crate) fn monotonic_ns() -> Option<u64> {
         .checked_add(u64::try_from(now.tv_nsec()).ok()?)
 }
 
+/// The size of a record's line, without its `time` member.
 const MAX_RECORD: usize = 2048;
+/// The bytes the `time` member adds to a line: `,"time":` and the quoted
+/// RFC 3339 instant, at its fixed width.
+const TIME_MEMBER: usize = 37;
+/// The size of a record's line with its `time` member: the member only
+/// adds to a line the journal wrote before it existed.
+const MAX_TIMED_RECORD: usize = MAX_RECORD + TIME_MEMBER;
 /// The capacity the reusable line buffer keeps: a buffer grown past it by
 /// an oversized record is released.
-const LINE_CAPACITY: usize = 2 * MAX_RECORD;
+const LINE_CAPACITY: usize = 2 * MAX_TIMED_RECORD;
 /// The default size of the journal file before it rotates
 /// (`mqttiumd_events_max_bytes`).
 pub(crate) const MAX_LOG: usize = 16 * 1024 * 1024;
@@ -1037,7 +1044,7 @@ impl Events {
             max_bytes,
             first_seq: 1,
             pid: std::process::id(),
-            line: Vec::with_capacity(MAX_RECORD),
+            line: Vec::with_capacity(MAX_TIMED_RECORD),
             unusable: false,
             #[cfg(test)]
             fail_next: None,
@@ -1261,7 +1268,7 @@ impl Events {
             Err(_) => {}
         }
         if line.capacity() > LINE_CAPACITY {
-            line = Vec::with_capacity(MAX_RECORD);
+            line = Vec::with_capacity(MAX_TIMED_RECORD);
         }
         log.line = line;
         written
@@ -1485,7 +1492,13 @@ fn event_bytes(
     let mut line = Line::start(bytes, seq, time, kind, pid);
     fields(&mut line);
     line.finish();
-    if bytes.len() > MAX_RECORD {
+    // The budget applies to the line without its `time` member.
+    let budget = if time.is_some() {
+        MAX_TIMED_RECORD
+    } else {
+        MAX_RECORD
+    };
+    if bytes.len() > budget {
         return Err(io::Error::other("event record budget"));
     }
     Ok(())
@@ -1650,14 +1663,14 @@ mod tests {
                 event_bytes(&mut buffer, 9_999, Some(0), "starting", pid, &|line| {
                     line.members(map).unwrap();
                 })
-                .is_ok_and(|()| buffer.len() == MAX_RECORD)
+                .is_ok_and(|()| buffer.len() == MAX_TIMED_RECORD)
             })
             .unwrap();
         {
             let mut log = events.log_for_test().lock().unwrap();
             log.seq = 9_998;
             // The record does not fit in the current file: it rotates.
-            log.bytes = MAX_LOG - MAX_RECORD + 1;
+            log.bytes = MAX_LOG - MAX_TIMED_RECORD + 1;
         }
         assert!(events.emit("starting", padded(length)).is_err());
         assert!(events.lost_records());
@@ -2241,6 +2254,33 @@ mod tests {
             assert_eq!(after[1]["kind"], "frame_queued");
             assert!(again.is_err() && smaller.is_err());
         }
+    }
+
+    /// The `time` member does not count against a record's budget: a line
+    /// of exactly the budget without it is written with and without it,
+    /// and one byte more is refused in both, so `log_timestamp` refuses no
+    /// record the journal wrote before `time` existed.
+    #[test]
+    fn the_time_member_does_not_count_against_the_record_budget() {
+        let pid = std::process::id();
+        let padded = |length: usize| json!({"details":{"pad":"x".repeat(length)}});
+        let line = |length: usize, time: Option<u64>| {
+            let fields = padded(length);
+            let map = fields.as_object().unwrap().clone();
+            let mut bytes = Vec::new();
+            let written = event_bytes(&mut bytes, 7, time, "starting", pid, &|line| {
+                line.members(&map).unwrap();
+            });
+            (written, bytes.len())
+        };
+        let (_, untimed) = line(0, None);
+        let (_, timed) = line(0, Some(KNOWN));
+        assert_eq!(timed - untimed, TIME_MEMBER);
+        let exact = MAX_RECORD - untimed;
+        assert!(line(exact, None).0.is_ok() && line(exact, None).1 == MAX_RECORD);
+        assert!(line(exact, Some(KNOWN)).0.is_ok());
+        assert!(line(exact + 1, None).0.is_err());
+        assert!(line(exact + 1, Some(KNOWN)).0.is_err());
     }
 
     /// At the stop, every drop not announced is announced, even within
