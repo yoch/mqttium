@@ -1,6 +1,6 @@
 # 0081 — Access rules: `acl_file`, the read check at receiver selection, the refused PUBLISH
 
-Status: **Proposed** (15 December 2026). Gives the access policy of record
+Status: **Accepted** (19 December 2026, by the project owner; proposed 15 December 2026). Gives the access policy of record
 [0079](0079-lot17-contract-additions.md) its semantics (mission
 [L17](../missions/L17-usable.md), slice B). Applies to
 `mqttiumd/src/auth/acl.rs`, `mqttiumd-core/src/owner/routing.rs`, the

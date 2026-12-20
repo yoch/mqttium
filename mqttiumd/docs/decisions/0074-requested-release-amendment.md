@@ -394,28 +394,23 @@ check does not cover that case.
 
 ## Note of 13 December 2026: the successor of an unchanged detach under lifecycle batching
 
+(Amended 19 December 2026, by the project owner: under the lifecycle choice
+of record 0069, section 3, one order remains.)
+
 The runtime's gate for a successor (a CONNECT of the Client Identifier of a
 generation whose close intent is queued) holds it behind an end and behind
 every detach but one from Never to Never (`Runtime::intent_gates_successor`):
 such a detach changes nothing a successor resumes. That exception is kept
-on the batched lifecycle of record 0069, section 3: no runtime gate and no
-queued close intent holds the successor. The core then orders the two, as
-it orders any two operations of one Client Identifier and session (no
-flight joins beside a live flight sharing either), in one of two orders:
-
-- the detach is live first (it joined the lifecycle before the successor's
-  open was stepped): the successor's open is stepped, handed back and
-  parked in the core, and waits for the commit of the group holding the
-  detach; once its answers are applied the open is taken again and
-  submitted. It then resumes the session with Session Present 1. The wait
-  is a dependency on that commit, not a bound: an open taken again competes
-  for the lifecycle's places like any other;
-- the successor's open is live first (the detach was handed back in the
-  closing lane): the detach is refused while the open is live, and once the
-  open commits the detach's guard no longer names the session as it is
-  held, and it is refused as stale. The detach changed nothing, so nothing
-  the successor resumed is overwritten and nothing is lost.
+under the lifecycle choice of record 0069, section 3: no runtime gate
+holds the successor's CONNECT. Its open waits in the lifecycle queue behind
+the detach of its session, which goes first even when a place kept for
+opens is free; once the group holding the detach is applied, the open is
+admitted and resumes the session with Session Present 1, and nothing is
+lost. The wait is a dependency on that group, not a bound: the open then
+competes for the lifecycle's places like any other. The successor's open
+never goes ahead of the detach (the order in which the detach was refused
+as stale no longer occurs).
 
 A commit that stalls past the successor's CONNECT deadline closes it there,
-as any CONNECT not yet answered. Witness of the first order:
-`ended_session::the_successor_of_an_unchanged_detach_waits_for_the_detachs_group_and_no_longer`.
+as any CONNECT not yet answered. Witnesses: `ended_session::the_successor_of_an_unchanged_detach_waits_for_the_detachs_group_and_no_longer`
+and `ended_session::a_successor_waits_behind_an_unchanged_detach_of_its_session_and_keeps_it`.

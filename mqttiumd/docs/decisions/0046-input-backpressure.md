@@ -152,7 +152,8 @@ less than two. The second did the same on every receipt as well.
 be held by an exchange that a client never finishes. A connection whose
 packet waits for a credit is closed with `input_capacity` when the
 broker has returned no credit and applied no answer of the store for
-five seconds. While exchanges end, the wait is pressure, however long
+five seconds (default; settable from 1 to 60 seconds by
+`mqttiumd_credit_timeout`). While exchanges end, the wait is pressure, however long
 it lasts: its first form measured the wait itself and closed clients
 that were being served slowly.
 

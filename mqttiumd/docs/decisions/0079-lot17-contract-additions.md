@@ -1,6 +1,6 @@
 # 0079 — The contract additions of Lot 17: session owner, Will QoS, revocation, access policy
 
-Status: **Proposed** (14 December 2026). Declares, in one change, every
+Status: **Accepted** (19 December 2026, by the project owner; proposed 14 December 2026). Declares, in one change, every
 contract type the lot needs; the slices of the lot give them their
 semantics (mission [L17](../missions/L17-usable.md)). Applies to
 `mqttiumd-contract`, `mqttiumd-store-api`, the rejection reasons of
@@ -52,8 +52,11 @@ and the contract digest must move once for the lot, not once per slice.
 
 ## Consequences
 
-Until the slices fill them, every declaration keeps today's behaviour: no
-owner is recorded, every Will is QoS 1, no session is revoked, the policy
-allows everything, the purge is not called, `payload_len` is 0 and the
-effect is never emitted. The rejection reason enters the two schema enums,
-which moves the contract digest once (ledger of `contracts/README.md`).
+When this record was written, every declaration kept the behaviour of the
+time: no owner was recorded, every Will was QoS 1, no session was revoked,
+the policy allowed everything, the purge was not called, `payload_len` was
+0 and the effect was never emitted; records 0080 and 0081 gave them their
+semantics (`payload_len` and the effect received theirs with the
+per-session queue bound of the same lot). The rejection reason entered the
+two schema enums, which moved the contract digest once (ledger of
+`contracts/README.md`).

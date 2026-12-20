@@ -73,8 +73,10 @@ be several times what a turn adds.
   clients whose subscribers read are not refused for those that do not.
 - A whole fan-out that does not fit the volatile queue is dropped with
   `capacity_exceeded`, as before.
-- A subscriber that does not read is closed by the write deadline of 250 ms
-  of its oldest frame, as before. What waited for it ends with
+- A subscriber that does not read is closed by the 250 ms write budget of
+  its oldest unfinished write, judged after an attempt that leaves bytes
+  outstanding, as before; a write its socket takes whole, however late,
+  completes. What waited for it ends with
   `connection_closed`.
 - The runtime may drop an ordinary live QoS 0 frame when other kinds of
   traffic fill the output queue. The retained replay required on a new

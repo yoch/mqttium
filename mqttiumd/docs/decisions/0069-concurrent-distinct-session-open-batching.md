@@ -1,6 +1,6 @@
 # 0069 — Concurrent distinct-client session open batching
 
-Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
+Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities; section 3 amended 19 December 2026, by the project owner: the choice of the lifecycle operations to admit, what is guaranteed and how it is done). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
 
 ## Context
 
@@ -115,7 +115,8 @@ opening throughput was capped at one client per `fsync` round-trip.
      and the runtime asks for it at once
      (`Runtime::ask_will_read_for_connect`). Without both, a client reconnecting while its Will is pending
      waited for the whole expiry wave and could be closed by its CONNECT
-     deadline (3 s); with them it waits for one drain of at most 16 live
+     deadline (3 s by default; settable from 1 to 60 s by
+     `mqttiumd_connect_timeout`); with them it waits for one drain of at most 16 live
      operations, the read and the Will's publication. The cost: while it
      waits, an unrelated open waits for that drain too (the model's
      `progress-batched-rule-will-connect`, 2 group commits instead of 1).
@@ -125,11 +126,158 @@ opening throughput was capped at one client per `fsync` round-trip.
      on and reordered the deterministic replays. Such a read can still be
      delayed to the end of an expiry wave (about two seconds for 4 095
      sessions on the reference disk), which delays the Will's publication,
-     not a client: a regression knowingly taken. The places kept for opens:
-     detachments, closes, Will ends and expiries take at most
-     `MAX_CONCURRENT_SESSION_OPENS - LIFECYCLE_OPEN_RESERVE` = 12 of the 16
-     places. The runtime queues and takes 16 due expiries per pass
-     (`SESSION_EXPIRY_PER_TURN`).
+     not a client: a regression knowingly taken. The runtime queues at most
+     16 due expiries per pass (`SESSION_EXPIRY_PER_TURN`); queued expiries
+     are admitted by the lifecycle choice, from the background class of the
+     one lifecycle queue, not by a budget of their own.
+   - **What is guaranteed.** Lifecycle operations are the session opens (each
+     CONNECT), the closes, Will ends and detachments of a connection's
+     session, and the expiries of detached sessions whose interval passed.
+     They wait for a place among the live lifecycle operations: at most 16,
+     at most 12 of them other than opens. Interactive operations are those
+     somebody waits for (opens, closes, Will ends, detachments); background
+     operations are the due expiries. A group is the set of operations
+     admitted together onto an empty lifecycle, with any admitted beside
+     them before it is empty again.
+
+     Under normal service (the store answers, no subscription change
+     pending, room for the answers, no earlier operation of the same session
+     waiting, no unsettled close of its generation or session ahead of it,
+     no fenced end), counted from the moment the operation is in the
+     lifecycle queue (a CONNECT enters it once its Will check has answered
+     and its predecessor's close intent is in the lifecycle order):
+
+     1. An interactive operation does not wait behind the background: when
+        it is the oldest eligible interactive operation and arrives while a
+        background group is live, no further expiry is admitted until it
+        is: it waits for the rest of that group (at most 12 expiries,
+        already admitted) and goes in the next group.
+     2. The oldest eligible interactive operation, arriving while
+        interactive operations are live and expiries wait, is admitted
+        after at most that interactive group and one background group (at
+        most 12 expiries admitted after it, two groups).
+     3. An expiry does not wait behind a stream of interactive operations:
+        when it is the oldest eligible expiry and arrives while an
+        interactive group is live, no further interactive operation is
+        admitted until it is; it goes in the next group.
+     4. The oldest eligible expiry, falling due while expiries are live and
+        interactive operations wait, is admitted after at most that
+        background group and one interactive group (at most 16 interactive
+        operations admitted after it, two groups).
+     5. Under a barrier (a deferred PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or a
+        CONNECT waiting for its pending Will, whose Will read goes before
+        the next group on an empty lifecycle), groups have one operation,
+        and for the oldest eligible operation of either class the same
+        bounds hold in operations: none of the other class, or one plus one.
+     6. Within a class, the older goes first: among interactive operations,
+        the older CONNECT or intent (a close before the open of the CONNECT
+        waiting for it); among expiries, the one due first.
+     7. Within the bounds of its exhaustive exploration (3 places, 3
+        clients, one or two waiters per class; with unsettled closes,
+        parking, connections and a room of 0 to 3, 3 clients to depth 4 and
+        2 to depth 5), no cycle of answers leaves an eligible operation of
+        either class unadmitted; and when nothing can be admitted the broker
+        waits for an answer instead of passing again.
+     8. Every operation admitted passes the owner's admission rule (disjoint
+        clients, sessions and connections, places, fenced ends, places kept
+        for opens).
+
+     What is not promised:
+
+     - a bound for an operation whose own session has an earlier operation
+       waiting, live or fenced: it waits for that operation first, and so
+       does every younger operation of its client;
+     - a bound under a failing store;
+     - a bound in store commits beyond the groups: the writer may commit one
+       group in several transactions;
+     - a compatible CONNECT arriving after a background group is under way
+       does not join it: it waits for the rest of that group.
+   - **How it is done** (a description of the implementation, not a
+     guarantee).
+     - **One queue** (`runtime/lifecycle_queue/waiting.rs`, `LifecycleQueue`): opens
+       by the number of their CONNECT; close, Will end and detach intents by their
+       arrival, or by the number of an earlier CONNECT of their client still
+       outstanding when the intent is queued; a close before an open of one number;
+       intents whose generation's close condition does not hold wait unsettled (no
+       candidates, but ahead of every younger operation sharing their client,
+       session or connection) and are read again once after each step that may
+       settle one (see the cost below); opens and
+       expiries of a session whose close waits are parked out of the scanned
+       containers and go back to their key when the last such close leaves; due
+       expiries in the order they fell due. A transport's close that needs no store
+       work (`Input::ConnectionClosed`) is no lifecycle operation: it stays in the
+       closing lane, first in first out, under the closing bound shared with the
+       queued intents. It may be applied before the lifecycle close of its
+       generation (as it already could when that close was refused); the closing
+       record retires at whichever of the two is applied last. Applied first, it
+       admits no lifecycle operation: the owner plans a session end on a transport's
+       close only for a session that does not manage its Will, and every session the
+       runtime opens does (its CONNECTs open with their Will disposition); a test
+       build fails on any step that raises the live lifecycle without being a
+       planned member or a fenced end issued again.
+     - **One decision** (`plan`, the pure function of `runtime/lifecycle_queue.rs`
+       explored exhaustively, walked over the real containers by
+       `LifecycleQueue::decide`): hold while a subscription change is pending, no
+       answer room, no receipt, no box room or the fenced ends are full; on an empty
+       lifecycle, hold while a CONNECT waits for its Will and the Will read can start,
+       or a deferred route packet can be retried; on a live one, hold under a barrier,
+       at 16 places, beside an exclusive flight, or while the other class has an
+       eligible operation (the group is closed); otherwise form the set at once: the
+       leading class first (on an empty lifecycle, the background if it is owed the
+       next group), at most the room left (never held for room: what fits goes), an
+       operation needing an empty lifecycle alone or ending the set.
+     - **Two kept bits** (`Turn`): which class leads the live group, written when the
+       live lifecycle goes from empty to one (the class of the planned member; for a
+       fenced end issued again without a plan, the class that does not lead next),
+       and whether the background leads the next group, written when it goes back to
+       empty (it does when the interactive class led and expiries wait) and cleared
+       whenever no expiry waits. A follow-up that replaces a flight in place writes
+       nothing.
+     - **Stepped whole, dispatched once.** The members of a set are stepped one after
+       the other with nothing between them, then the box is handed to the writer
+       once, at the set's end, also when its last member is disposed of before its
+       step; every member takes a step of the drain's budget, which grows by the
+       set's other members (see the bound of a drain). A member the
+       owner refuses goes back to its key with those behind it, and no plan is made
+       until an answer of the store, a receipt collection or a dispatch.
+     - **When a plan is made.** At each opportunity of a drain while operations wait,
+       if anything the decision reads changed since the last decision that held: the
+       external conditions (room, receipts, box, sessions free, barriers, the Will
+       read), the live flights and fenced ends (a digest of their operations), the
+       queue (a count of its changes) and the two bits form a signature; and what
+       that decision read of the owner's view of each waiting operation it judged
+       (opens, exclusive, creates a session, may fence: a session bound, unbound,
+       created or retired changes it) is read again and compared, bounded by what it
+       inspected. A test build checks after every step outside the data plane that a
+       hold not owed again is still a hold. With nothing waiting and no lifecycle
+       flight live, a step costs one inline test: the queue's occupancy (its
+       planned and stepped members included) is zero and the owner's live count,
+       read once per step outside the data plane, is zero; a step that may admit a
+       flight without a plan (a fenced end issued again at its deadline, a
+       recovery) is still watched. The checks of the test builds run at every step.
+     - **The bound of a drain.** Every member of a set takes a step of the drain's
+       budget, which grows by the set's other members; a set started is finished: a
+       drain takes at most its bound (`drain_steps`) plus 15 steps, and the inputs
+       counted at its start keep their places in each round.
+     - **Checked at every admission, in every test build.** Each decision is
+       recomputed by the pure function from the real queue, the owner's live flights
+       and fenced ends and the same conditions, and compared; the bits are recomputed
+       from the transition of every step; at every drain's end the queue's indexes
+       are checked and the decision recomputed must not admit anything unless a plan
+       is owed.
+     - **Cost.** A decision inspects each waiting operation at most once: beside
+       live flights, the class that does not lead up to its first eligible one, then
+       the leading class up to the set's last member or the one it holds on. With at
+       most one waiting operation per session (a session's expiry leaves the queue
+       with its timer, its opens are parked behind its close), the operations it
+       skips are those sharing an identity with one of the at most 16 live flights or
+       16 fenced ends: at most 32, plus the members of the set and the one it stops
+       on (measured: 12 with 4 102 waiting; 12 for 12 waiting beside 12 live resumes,
+       24 before the repair). Queueing, cancelling an expiry and parking cost a
+       logarithm of the queue; the unsettled closes are walked (linearly) once after
+       each step that may settle one (a store answer, a deadline, a lifecycle step,
+       the last undisposed input of a sealed generation), not at every plan; dropping
+       the open of a closed connection walks the parked operations.
    - **Baseline**. With one operation at a time a held PUBLISH waits for at
      most the operation in flight: every store answer makes the runtime
      retry its deferred packets first, with the lifecycle empty. This was
@@ -172,11 +320,16 @@ opening throughput was capped at one client per `fsync` round-trip.
   invariant; each safeguard removed (entity disjointness, the capacity
   count, the maximum merge, the check against the submitted revision, the
   bound of the fenced ends) gives a counterexample replayed by a test of
-  `mqttiumd-core/src/owner/sessions/lifecycle_batch.rs`; a waiting open, a
-  held PUBLISH and a CONNECT waiting for its pending Will are served within
-  their bounds under the progress rule, and each part of the rule removed
-  starves one; the model's README maps each rule constant to the code that
-  implements it. Runtime replay of the Will case:
+  `mqttiumd-core/src/owner/sessions/lifecycle_batch.rs`. The formal model of section 3
+  (`models/lifecycle-batch`) checks the admission rule and the progress of a
+  waiting open, a held PUBLISH and a CONNECT waiting for its pending Will
+  under its own `Pass` action, which no longer describes the runtime's
+  selection. The selection is verified by the exhaustive small-scope
+  exploration of `runtime/lifecycle_queue/tests.rs` and
+  `lifecycle_queue/detail.rs`, by the recomputation of every decision in
+  every test build (`LifecycleQueue::check_decision`), and by the runtime
+  tests `lifecycle_plan.rs`, `lifecycle_tables.rs` and
+  `lifecycle_wiring.rs`. Runtime replay of the Will case:
   `a_reconnect_waiting_for_its_will_during_a_mass_expiry_is_answered_before_the_wave_ends`
   in `mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
 - Deterministic core replay test:

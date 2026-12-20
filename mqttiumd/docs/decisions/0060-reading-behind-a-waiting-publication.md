@@ -110,7 +110,8 @@ window. The table has `max(128, connections × 8)` entries.
 With `--max-connections 16`, one 3.1.1 session that leaves eight exchanges
 at PUBREC on each of sixteen connections holds all 128 entries. From then
 on a QoS 1 or QoS 2 PUBLISH of any other client is not acknowledged and
-its connection is closed after five seconds (`input_capacity`), for as
+its connection is closed after five seconds (default; settable from 1 to
+60 seconds by `mqttiumd_credit_timeout`) (`input_capacity`), for as
 long as that session lives. With the default limit the table has 32,768
 entries and the same takes 4,096 connections.
 

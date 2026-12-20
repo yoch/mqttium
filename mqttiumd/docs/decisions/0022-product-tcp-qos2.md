@@ -3,7 +3,9 @@
 Status: **Accepted with amendments** (21 November 2026, decided under the
 repository owner's delegation on the advice of the independent audit of
 `8e4303d`). Experimental implementation choice, not acceptance of the
-historical proposed records or permission to merge main.
+historical proposed records or permission to merge main. The sentence on the
+partial-packet, CONNECT, write and Keep Alive deadlines amended 19 December
+2026, by the project owner.
 
 Amendment of acceptance (21 November 2026).
 The handed-back packet rule describes the first TCP profile. Proposed record
@@ -102,8 +104,29 @@ The initial product budgets are finite and compatible with durable recovery:
 16 connections, 128 sessions/exchanges, packet 65,536 bytes, ClientID/topic
 1,024 bytes, payload 32,768 bytes, input/output queues 4 per connection,
 writer queue 32, commands in flight 16, timers 512, receipt slots 8,192.
-Partial packet deadline 5 seconds, CONNECT deadline 3 seconds, absolute
-write deadline 250 milliseconds, Keep Alive timeout 1.5 times its value.
+Partial packet deadline 5 seconds by default (`mqttiumd_partial_packet_timeout`, 1 to 120 seconds); Keep
+Alive timeout 1.5 times its value. CONNECT deadline 3 seconds by default (`mqttiumd_connect_timeout`, 1 to
+60 seconds), in two parts. The peer's part: a CONNECT that arrived on the connection within that time of the
+acceptance, TLS handshake included, and is framed once read, is never refused because the broker read it
+late. The broker's part: what the broker does for a CONNECT it has taken (the password check, a hold for a
+policy reload, the session open) has the same budget, measured from the coordinator's take of the CONNECT.
+Until the coordinator takes the CONNECT, and for Keep Alive, the coordinator defers its judgment while what
+the peer sent may be unread (bytes in the socket, a transport between its read and its record, or a CONNECT
+received and not yet taken), for at most 5 seconds from the instant the first deferral is recorded, whatever
+the partial-packet timeout, judging it again every 20 milliseconds. The partial-packet deadline and the TLS
+handshake deadline (2 seconds by default, `mqttiumd_tls_handshake_timeout`, 1 to 30 seconds; on a broker
+with a TLS listener it must be shorter than the CONNECT deadline, or the start is refused) have no such
+deferral: the transport reads the bytes available and judges at once. A CONNECT the broker has taken and
+not answered within its budget is answered Server busy (MQTT 5 reason 0x89, MQTT 3.1.1 return code 3) when a
+policy reload held it or its password check had not ended, then closed; a session open still undecided at
+the budget is closed without CONNACK (record 0071). Absolute write deadline 250 milliseconds, not settable:
+one monotonic budget per active write (a frame, a coalesced batch, or an active TLS control output) from its
+activation, never renewed by progress; a write whose every byte the transport accepted is complete whatever
+the clock reads, and the timeout is judged only immediately after a non-blocking attempt that leaves bytes
+outstanding (temporary refusal, interruption or a short write), never before an attempt. Activation is the
+creation of a plain active write (an immediate write that completes has none), the start of sealing for TLS
+application output, and the first attempt of a TLS control output; the handshake and terminal-alert
+policies are separate.
 Receipt/epoch-0 collection limits remain explicit; indefinite operation is
 not promised. Exact effective settings and narrower test budgets are kept
 with the system receipt.

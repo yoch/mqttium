@@ -1,6 +1,6 @@
 # 0071 — Undecided store answers (`Applied`, `UnknownCause`) and session open resolution
 
-Status: **Accepted** (2 December 2026). Applies to `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, `mqttiumd-core`, and `mqttiumd`.
+Status: **Accepted** (2 December 2026). Amended 19 December 2026, by the project owner (when each clock of a session open starts, the distinct outcomes at the CONNECT budget, the CONNECT timeout as a settable default). Applies to `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, `mqttiumd-core`, and `mqttiumd`.
 
 ## Context
 
@@ -15,14 +15,17 @@ operational and protocol problems surfaced during Lot 13 consolidation:
      model) disagreed on which `UnknownCause` won when multiple failure
      conditions coexisted (such as `RevisionExhausted` vs `FailingMedium`, or
      a no-write batch encountering a failing medium or failed WAL frame write).
-2. **Session opens left undecided until the 3 s CONNECT deadline**:
+2. **Session opens left undecided until the CONNECT deadline (3 s by
+   default; settable from 1 to 60 s by `mqttiumd_connect_timeout`)**:
    - When a `SessionAction::Open*` receives `StoreOutcome::PendingOrUnknown`,
      `mqttiumd-core` records `CommandPhase::Indeterminate` and waits for the
      10 s `resolution_delay` timer armed at submission before emitting
      `Effect::ResolveAndFence`.
-   - Meanwhile, the runtime closes any unconnected peer at the 3 s
-     `connect_deadline` (`crates/mqttiumd/src/runtime.rs`), so the client
-     receives silent EOF 7 s before `ResolveAndFence` ever runs.
+   - Meanwhile, the runtime closes any unconnected peer at the `connect_deadline`
+     (3 s by default; settable from 1 to 60 s by `mqttiumd_connect_timeout`)
+     (`crates/mqttiumd/src/runtime.rs`), so the client receives silent EOF the
+     `resolution_delay` minus the CONNECT timeout (7 s by default) before
+     `ResolveAndFence` ever runs.
    - Answering `CONNACK 0x88` (*Server unavailable*) speculatively while the
      open is still `Indeterminate` would contradict durable state on the wire
      if the open actually committed (for example, publishing a committed Will
@@ -83,13 +86,15 @@ operational and protocol problems surfaced during Lot 13 consolidation:
   durable outcome is unresolved. Both specifications allow silent close when
   acceptance is unresolved (MQTT 5.0 §3.1.4 / §3.2.2.2 / §4.13.2; MQTT 3.1.1
   §3.2.2.3).
-- **One budgeted prompt `ResolveAndFence` probe inside the 3 s CONNECT deadline**:
+- **One budgeted prompt `ResolveAndFence` probe inside the CONNECT deadline
+  (3 s by default; settable from 1 to 60 s by `mqttiumd_connect_timeout`)**:
   Each open `OperationId` carries a four-state one-shot prompt resolution
   permission (`Never`, `Allowed`, `Probing(EffectId)`, `Spent`) in
   `mqttiumd-core`, shared by two triggers:
-  1. an open-specific submission timer (`OPEN_RESOLUTION_DELAY =
-     CONNECT_DEADLINE / 3`, i.e. 1 s inside the 3 s `connect_deadline`),
-     covering completely lost replies; and
+  1. an open-specific submission timer (`open_resolution_delay_for`: a third
+     of the CONNECT timeout `mqttiumd_connect_timeout`, and never longer than
+     the fixed 10 s `resolution_delay`; 1 s under the default 3 s), covering
+     completely lost replies; and
   2. an immediate trigger when an explicit `StoreResult(PendingOrUnknown)`
      arrives for that open.
   - Whichever trigger fires first replaces the armed deadline and consumes the
@@ -114,12 +119,16 @@ operational and protocol problems surfaced during Lot 13 consolidation:
     a terminal reply for the same operation and forwards each well-formed
     lifecycle reply to the owner, which checks its effect identity, absorbs
     consistent repetitions and unretained answers, and faults on
-    contradictions for retained effects. Under sustained writer pressure (or while waiting for
-    lifecycle room, since `CONNECT_DEADLINE` runs from transport acceptance
-    while `open_resolution_delay` runs from writer acceptance), the one-shot
-    probe may still miss the 3 s `connect_deadline`, in which case the peer
-    falls back cleanly to silent close while reconciliation completes in
-    background.
+    contradictions for retained effects. Under sustained writer pressure, or while the
+    open waits for lifecycle room, the one-shot probe may still miss the
+    CONNECT budget: that budget runs from the coordinator's take of the
+    CONNECT (record 0022; it covers the password check, a hold for a policy
+    reload and a takeover's flush), while `open_resolution_delay` runs from
+    the writer's acceptance of the open's command. The outcomes are distinct:
+    a CONNECT held by a reload, or whose password check had not ended, is
+    answered Server busy (MQTT 5 0x89, MQTT 3.1.1 return code 3); an open
+    still undecided at the budget is closed silently while reconciliation
+    completes in the background.
   - Any subsequent unresolved attempts retain the 10 s `resolution_delay`
     backoff, and undecided resolve answers are logged under the bounded
     `store_result_undecided` event with kind `resolve` and cause
@@ -151,7 +160,8 @@ operational and protocol problems surfaced during Lot 13 consolidation:
 On a persistent storage outage where no receipt exists yet, writing a new fence
 receipt in `ResolveAndFence` requires receipt capacity and a durable write
 (`FailingMedium`, `NoReceiptRoom`, `RevisionExhausted`) and therefore remains
-undecided, leaving clients with silent close at 3 s. (Note: `resolve_and_fence`
+undecided, leaving clients with silent close at the CONNECT deadline (3 s by
+default; settable from 1 to 60 s by `mqttiumd_connect_timeout`). (Note: `resolve_and_fence`
 checks any existing receipt first — e.g. `mqttiumd-store-sqlite/src/lib.rs` —
 so a previously committed open can still resolve from its receipt even when
 receipt capacity is exhausted.)
@@ -286,8 +296,10 @@ mutation `ForgetFencedEnd` is the released behaviour.
 - Operators gain bounded, typed, attempt-local visibility into every undecided
   store answer without weakening the core's store abstraction.
 - When a transient open failure or lost reply resolves in time, the live peer
-  receives an authoritative `0x00` or `0x88` / `0x03` inside the 3 s CONNECT
-  window instead of waiting 10 s behind silent EOF; when the deadline expires
+  receives an authoritative `0x00` or `0x88` / `0x03` inside the CONNECT
+  window (`mqttiumd_connect_timeout`, 3 s by default) instead of waiting one
+  `resolution_delay` (10 s) behind silent EOF (below a CONNECT timeout of
+  10 s); when the deadline expires
   first or an outage persists, the peer closes silently while authoritative
   reconciliation continues in background (never emitting speculative refusals).
 
@@ -300,8 +312,9 @@ The project owner revised the retry of a Will refused for a capacity:
 > first. A fenced Will keeps the delay.
 
 A reconnect of the Will's ClientID waits behind it (record
-[0037](0037-retained-will.md)), and the CONNECT deadline (3 s) is shorter
-than one `resolution_delay` (10 s in production): read again only at its
+[0037](0037-retained-will.md)), and the CONNECT deadline (3 s by default;
+settable from 1 to 60 s by `mqttiumd_connect_timeout`) is, at any value
+below 10 s, shorter than one `resolution_delay` (10 s in production): read again only at its
 deadline, the Will kept the reconnect waiting until it was closed, although
 the capacity had come back at once.
 

@@ -1,7 +1,9 @@
 # 0076 — A transport whose peer ended its input stays open for output until the core closes it
 
 Status: **Accepted** (13 December 2026, by the project owner; proposed
-8 December 2026); point 5 amended 13 December 2026, by the project owner. Amends the first rule of
+8 December 2026); point 5 amended 13 December 2026 and again 19 December 2026
+(what decides a close), by the project owner; the write budget and the two
+settable bounds stated 19 December 2026, by the project owner. Amends the first rule of
 [ADR 0058](0058-client-disconnect-reasons-and-tls-close-notify.md), section
 "close_notify on an orderly TLS close". Applies to `mqttiumd` (`net.rs`:
 `Incoming::InputEnded`, `Parser::end`, `ConnCore::ended_input_turn`,
@@ -99,15 +101,22 @@ The end of the peer's input is no end of the transport.
    `tls_write_io`), nor the fallback that ends it changes them.
    `connection_closed` records the latched code; a finite session expiry
    runs from the latched clock.
-   *Amendment.* A failure of the transport or the end of the peer's input follows every complete packet
-   the transport queued before it: what waits behind a publication, the held packet, its lane; no later
-   bytes. Deciding a close on such an end with no facts latched, the core reads that prefix once, in order,
-   with the ordinary decoder and the checks that need no owner or store state, admitting none of it: the
-   first protocol error it meets decides, as a loss; else the first valid DISCONNECT decides, with its own
-   facts. No wait, timer or second close decision is added.
-   The closing scan admits no pending publication, SUBSCRIBE or UNSUBSCRIBE, so clients needing
-   certainty about an unacknowledged subscription change must reconcile their desired subscriptions on
-   resume by issuing fresh requests and checking their acknowledgements.
+   *Amendment (what decides a close).* Every packet that a connection's transport received
+   whole before the connection's close is decided counts, in the order received; nothing
+   received after that decision does. When the broker decides a close on a failure of the
+   transport, on the end of the client's input, or for one of these reasons of its own: a
+   connection deadline (Keep Alive), the wire progress deadline, the receive look-ahead bound,
+   a take-over, the shutdown, a delivery or frame the client cannot accept, a fault in
+   attaching a delivery shard; and no close facts are latched yet, it first judges those
+   received packets once,
+   in order, with the ordinary decoding and the checks that need no session or store state,
+   and admits none of them. The first protocol error among them decides the close, as a loss;
+   otherwise the first valid DISCONNECT decides it, with its own reason, session expiry and
+   Will decision; otherwise the broker's own reason decides. This judgement adds no wait, no
+   timer and no second close decision. It admits no publication, SUBSCRIBE or UNSUBSCRIBE that
+   was still pending: a client that needs certainty about an unacknowledged subscription change
+   must reconcile its desired subscriptions on resume, by issuing fresh requests and checking
+   their acknowledgements.
 6. **The flush, by a per-transport watermark.** Every frame admitted to a
    transport's output lane, of the coordinator or of a delivery shard,
    whether it asks for a receipt or not (`WriteReport::None`), has a
@@ -156,13 +165,18 @@ the connection when the end is queued.
   reply, an acknowledgement, a publication, a delivery shard's frame): the
   closing fallback (`CLOSE_FLUSH_FALLBACK`, 2 s) from the decision; a frame
   the peer does not read fails sooner at its write budget (`WRITE_TIMEOUT`,
-  250 ms), which closes the connection under the latched facts.
+  250 ms, judged after an attempt that leaves bytes outstanding; a frame the
+  socket takes whole, however late, completes), which closes the connection
+  under the latched facts; that final attempt neither extends the closing
+  fallback nor changes the latched facts.
 - The end queued behind a closing reply (the core no longer reads a closing
   connection): the closing fallback from the reply.
 - The end queued behind a CONNECT the core is still opening, or on a
-  connection not yet established: the CONNECT deadline (3 s).
+  connection not yet established: the CONNECT deadline (3 s by default;
+  settable from 1 to 60 s by `mqttiumd_connect_timeout`).
 - The end queued behind a packet that waits for capacity: the capacity
-  wait (5 s).
+  wait (5 s by default; settable from 1 to 60 s by
+  `mqttiumd_credit_timeout`).
 - The end queued behind a blocked output: none is needed, the end lifts
   that wait and is taken at once.
 - The end queued behind other input of an established connection that

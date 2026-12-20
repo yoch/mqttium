@@ -27,8 +27,9 @@ reader preserves the stored cause and the core checks it against loaded work.
 The storage schema and canonical recipes use their existing encodings.
 
 A timed publication from a level-5 publisher still has a write deadline when
-its subscriber negotiated level 4. The network task checks the deadline
-before beginning the frame even when there is no expiry property to rewrite.
+its subscriber negotiated level 4. The network task checks that expiry
+before beginning the frame even when there is no expiry property to rewrite;
+the 250 ms write budget is not judged before an attempt.
 Protocol-level exchange state stays in memory at the transport boundary.
 
 The first level-4 profile includes QoS 0/1 PUBLISH, PUBACK, SUBSCRIBE,

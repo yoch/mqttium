@@ -37,7 +37,8 @@ way.
   the 64 MiB the core lends to every admission.
 
 In both cases a QoS 1 or QoS 2 PUBLISH of any other client found no credit,
-waited, and its connection was closed after five seconds
+waited, and its connection was closed after five seconds (the default of
+what is now `mqttiumd_credit_timeout`, settable from 1 to 60 seconds)
 (`input_capacity`), for as long as those sessions lived.
 
 ## Decision

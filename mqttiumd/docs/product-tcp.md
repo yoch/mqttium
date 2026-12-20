@@ -145,11 +145,15 @@ store opened and the broker epoch written); past that bound the start is
 refused with `startup_deadline`. Each later step of the start-up that waits
 for the store (a recovery page, the queued counts, the collection of closed
 receipts, the access policy's reconciliation) has the same bound from its
-own start. `mqttiumd_startup_timeout` sets the bound (10 s by default).
+own start and its own refusal (`recovery_deadline`, `queued_counts_deadline`,
+`startup_collection_deadline`, `startup_reconcile_deadline`).
+`mqttiumd_startup_timeout` sets the bound (10 s by default, settable from 10
+to 600 s).
 Every refusal, at start-up or while serving, is journalled as
 `startup_or_runtime_refused` with its code, and that code is the one the
 process prints (`mqttiumd refused: ...`) before it exits with status 2.
-The writer is then given 5 seconds to stop (`mqttiumd_stop_timeout`). A writer that has not ended by
+The writer is then given `mqttiumd_stop_timeout` to stop (5 s by default,
+settable from 5 to 600 s). A writer that has not ended by
 then is journalled after the refusal as `shutdown_incomplete`
 (`writer_deadline`, outcome unknown), and no `stopped` record follows; it
 does not replace the refusal's code. Only a run with no failure of its own
@@ -451,8 +455,9 @@ with it, at sixteen connections.
 | Closed generations remembered | 8 | 8 |
 | TLS handshakes in progress at once | 8 | 64 per TLS listener (`mqttiumd_tls_max_handshakes`) |
 
-On the mTLS listener, a connection is authenticating from its accept until
-its handshake completes, and at most 64 are at once. While 64 are, the
+On each TLS listener, a connection is authenticating from its accept until
+its handshake completes, and at most 64 are at once by default. While that
+many are, the
 listener takes no further connection: the next ones wait in its TCP backlog,
 neither refused nor answered, and are taken in order as handshakes complete,
 fail or reach their 2-second deadline (`mqttiumd_tls_handshake_timeout`;
@@ -460,7 +465,8 @@ fail or reach their 2-second deadline (`mqttiumd_tls_handshake_timeout`;
 `tls_handshake_deadline`); connections already established are served
 meanwhile. The frozen reception profile refused such a connection
 (`connection_refused` with `tls_handshake_limit`); since commit `bf7d72ee`
-the product holds it back instead, a change no decision record states. The
+the product holds it back instead
+([record 0082](decisions/0082-tls-handshake-budget-backlog.md)). The
 refusal remains only for a connection taken while the count is reached. The
 connection limit applies to the TLS listener as to the cleartext one: with
 `--max-connections` transports open (4,096 by default, each established

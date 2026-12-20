@@ -6,6 +6,19 @@ Amended by 0061 (accepted): `OwnerConfig.max_exchanges` is `SESSIONS × receivin
 (32,768) whatever the connection limit, and `OwnerConfig.session_qos2_exchanges` bounds the
 QoS 2 exchanges of a session.
 
+Amended 19 December 2026, by the project owner (the default serving mode, which point 5
+stated as the threaded mode in every case): Since 14 December 2026 the executable chooses its
+serving mode as follows when neither the command line (`--io-threads N`) nor the configuration
+file (`mqttiumd_io_threads N`) sets the I/O threads: a plain TCP listener without delivery
+shards is served in the single-owner mode (the coordinator thread does the network I/O, no
+reactor thread); a TLS listener, or a run with `--delivery-shards K >= 1`, is served in the
+threaded mode with the default number of reactor threads (the CPUs available, within 2 to 4).
+A setting always wins; `--io-threads 0` with TLS or delivery shards is refused at start-up as
+before. The readiness line names the mode and the reason (`io=single-owner experimental
+(default for plain TCP)`, `io=threaded (default with TLS)`, `io=threaded (default with delivery
+shards)`, `io=<mode> (set)`); the `ready` event keeps recording the mode in `single_owner`
+(record 0077), and its value is now `true` for a default plain TCP start.
+
 ## Context
 
 The initial bounded product profile capped the pure core at 128 sessions and

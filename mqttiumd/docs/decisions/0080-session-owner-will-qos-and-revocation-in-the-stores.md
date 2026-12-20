@@ -1,6 +1,6 @@
 # 0080 — Session owner, Will QoS and revocation in the stores (schema 16/17)
 
-Status: **Proposed** (14 December 2026). Gives the stores, the oracle and the
+Status: **Accepted** (19 December 2026, by the project owner; proposed 14 December 2026). Gives the stores, the oracle and the
 core the semantics of the declarations of
 [record 0079](0079-lot17-contract-additions.md) for the session owner, the
 Will QoS, `PolicyRevoked` and the policy purge (mission

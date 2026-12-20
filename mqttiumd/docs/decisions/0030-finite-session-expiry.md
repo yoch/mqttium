@@ -4,7 +4,8 @@ Status: **Accepted** (21 November 2026, by the repository owner). This extends
 0029. Amended on 8 December 2026 by the repository owner (decision 0069,
 section 3): lifecycle operations are serialised per session and client
 identifier, not by a singleton owner flight; expired sessions are discarded in
-bounded batches.
+bounded batches. Amended on 19 December 2026 by the project owner: three
+sentences aligned with the lifecycle choice of decision 0069, section 3.
 Message Expiry, Will, finite-session eviction and general migration are separate.
 
 ## Profile and authority
@@ -60,16 +61,19 @@ payloads/obligations owed to other destinations survive producer or target loss.
 
 Logical non-resumption is exact: an OpenAt at or after the deadline retires the
 expired incarnation in the store, whether or not its Expire has run. The
-physical discard is asynchronous and bounded: the runtime queues and takes at
-most 16 due expiries per pass, and at most 12 ends share the 16 live flights
+physical discard is asynchronous and bounded: the runtime queues at most 16 due
+expiries per pass, which the lifecycle choice of record 0069, section 3,
+admits, and at most 12 ends share the 16 live flights
 (the others are kept for opens), so `N` sessions expiring together are
 discarded in about `ceil(N / 12)` group commits, beside the opens and route
 admissions that arrive meanwhile. A fresh CONNECT on a store full with nothing
-due is admitted only alone: on an idle lifecycle it is refused at once with
-0x97; while operations of other clients are live it waits for them to end
-(it raises no drain barrier), so under a continuous flow of such operations it
-can wait until its CONNECT deadline closes it, as it already could beside
-resumes before.
+due is admitted only onto an empty lifecycle: on an idle lifecycle it is
+refused at once with 0x97; while operations of other clients are live, the
+lifecycle choice admits nothing beside them once it is the oldest eligible
+operation of the class that leads, so the lifecycle drains and it is admitted
+onto the empty lifecycle, the first of the next set (operations behind it that
+need no empty lifecycle may join that set), and refused with 0x97 if the store
+is still full.
 
 ## Time outside the pure core
 
@@ -114,8 +118,11 @@ provider tests separately establish continuous-domain and changed-domain cases.
 
 Quotas remain128 sessions and8192 receipts. A keyed timer index holds at most
 one live finite deadline per session, replaced on Detach and removed on Open
-or retirement. At most128 expiry facts have their own lane; only four are
-attempted per turn. A blocked fact stays in that lane. Socket, closure, writer
+or retirement. Due expiries wait in the background class of the one lifecycle
+queue (record 0069, section 3), at most as many as the store's sessions and at
+most 16 queued per pass; they are admitted by the lifecycle choice, not
+attempted per turn, and an expiry the owner refuses goes back to its place in
+the queue. Socket, closure, writer
 result and ordinary-input budgets remain independent; an empty/blocked timer
 does not accumulate historical heap entries.
 

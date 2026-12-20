@@ -45,7 +45,7 @@ Following Lot 5 (`4afeff66`) and Lot 6 (`4c4e4506`, records [0055](0055-logstore
    - `net::ReadyQueue` records `activity: false -> true` transitions with an `AtomicBool` pending guard and O(1) `std::mem::swap` drain, so `Runtime::connections_at` polls only active and pending peers between `100 ms` deadline sweeps.
    - `net::WriteReport` elides redundant `WireProgress` in release builds (collecting `Written::Complete` prior to draining `incoming` and on `Receive Maximum` pressure) and elides `Written::Complete` + `PendingFrame` registration for non-expiring `EmitPublish` when `!events.records("frame_written")` and no backpressure or test hooks are active.
    - `Runtime` maintains `deferred_by_conn: FlatMap<ConnectionGeneration, usize>` for O(1) `business_waits` and deferred-ordering checks, guards `wire_progress` with `has_pending()`, batches non-retained QoS 0 `PUBLISH` steps in `fast_batch_step`, and short-circuits `Events::records` for `session_cardinality` and `FAST_TALLIES`.
-   - `LogStore` raises `DEFAULT_CHECKPOINT_BYTES` from `32 MiB` to `128 MiB` to avoid mid-burst synchronous SQLite compaction stalls while preserving bounded `.mlog` recovery and explicit `set_checkpoint_bytes` overrides.
+   - `LogStore` raises `DEFAULT_CHECKPOINT_BYTES` from `32 MiB` to `128 MiB` to avoid mid-burst synchronous SQLite compaction stalls while preserving bounded `.mlog` recovery and explicit `set_checkpoint_bytes` overrides (the default; settable from 16 MiB to 1 GiB by `mqttiumd_log_checkpoint_bytes`).
 
 ## Consequences
 

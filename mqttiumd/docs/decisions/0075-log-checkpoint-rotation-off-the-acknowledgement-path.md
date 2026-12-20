@@ -9,7 +9,8 @@ apart from its installation) and `mqttiumd` (the events path may not take
 
 In `--storage-mode log` the store appends each committed group to
 `<path>.mlog` and, once that file reaches the checkpoint threshold
-(128 MiB), saved the whole state to the SQLite checkpoint `<path>` inline
+(128 MiB by default; settable from 16 MiB to 1 GiB by
+`mqttiumd_log_checkpoint_bytes`), saved the whole state to the SQLite checkpoint `<path>` inline
 on the writer thread (`LogStore::maybe_compact` → `compact` →
 `save_state_atomic` → `write_fresh_wal_atomic`). Nothing was acknowledged
 during that save, 13 to 19 ms on the reference machine: it is the PUBACK p99
@@ -223,8 +224,9 @@ frame is never undone by a failed checkpoint.
 - A worker whose image write hangs (a medium that does not answer) holds
   `compact` and `Drop` for as long as it hangs, and with them the stop of
   the broker's writer; never a request. The broker's stop stays bounded by
-  the coordinator's existing budget of five seconds for its writer
-  (`finish_threaded`): it is reported incomplete (`shutdown_incomplete`,
+  the coordinator's existing budget for its writer (`finish_threaded`),
+  five seconds by default and settable from 5 to 600 seconds by
+  `mqttiumd_stop_timeout`: it is reported incomplete (`shutdown_incomplete`,
   `writer_deadline`, outcome unknown), the worker still holding the lease
   until it ends or the process exits; the next open recovers the pair
   (`C = R0`).
@@ -312,7 +314,8 @@ frame is never undone by a failed checkpoint.
   an UNSUBSCRIBE gets no acknowledgement while undecided and is refused to
   its client once fenced (the connection stays open; the client may send
   it again); a session open at CONNECT gets no CONNACK while undecided and
-  is closed silently at the 3 s CONNECT deadline, or answered `0x88` /
+  is closed silently at the CONNECT deadline (3 s by default; settable from
+  1 to 60 s by `mqttiumd_connect_timeout`), or answered `0x88` /
   `0x03` if the fence lands first; the broker's own commands (session
   ends, delivery finish, PUBREL readiness, claims, retained QoS 0
   mutations, inbound QoS 2 releases) and a Will publication are issued
@@ -330,13 +333,17 @@ frame is never undone by a failed checkpoint.
   (a failed or uncertain promotion, a repair, a directory sync owed, a
   stall) it takes the failure path, and the coordinator stops with that
   error.
-- When it happens: at the default threshold (128 MiB) the cap is reached
-  only when 256 MiB of frames, each synced, were acknowledged into
+- When it happens: at a threshold T (`mqttiumd_log_checkpoint_bytes`,
+  128 MiB by default, settable from 16 MiB to 1 GiB) the cap is reached
+  only when 2 x T of frames (256 MiB at the default), each synced, were
+  acknowledged into
   `.mlog.next` during the write of one image of the state (one SQLite
   file, a few syncs): an overloaded or hung medium, or a state as large as
   the log, not a slow disk's ordinary load. A small configured threshold
-  makes it ordinary: the cap is then a few frames, and every image write
-  longer than those frames refuses writes; the operator sees
+  makes it more frequent (at the minimum of `mqttiumd_log_checkpoint_bytes`,
+  16 MiB, the cap is 32 MiB; below it, a value only tests can set, the cap
+  is a few frames), and every image write longer than those frames refuses
+  writes; the operator sees
   `log_checkpoint_stalled` and delayed or refused operations as above.
 - The wait at the cap is zero by decision: a refusal there degrades
   cleanly (operations undecided, resolved, fenced, issued again; no stop),

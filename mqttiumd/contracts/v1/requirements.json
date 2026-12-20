@@ -132,7 +132,7 @@
     {
       "decision": "0022",
       "path": "docs/decisions/0022-product-tcp-qos2.md",
-      "sha256": "562176f54e6c5b64af42233c6d73308e20bb5a74645fc4b7c49d25454bf82041"
+      "sha256": "11b2a32b5656ca9ca790866fb8e3430a6ff9e152699cd2c6f723f32047ae438e"
     },
     {
       "decision": "0023",
@@ -172,7 +172,7 @@
     {
       "decision": "0030",
       "path": "docs/decisions/0030-finite-session-expiry.md",
-      "sha256": "1b65695b0fc229d52b3d029bc802cb2b5328e6a010ea4ff651f0c054a6f0839b"
+      "sha256": "3bc2f0674e06d0d2c9c665e247fde87859b97d6fd3caedeb699f90878f987a8e"
     },
     {
       "decision": "0031",
@@ -197,7 +197,7 @@
     {
       "decision": "0035",
       "path": "docs/decisions/0035-private-mtls-profile.md",
-      "sha256": "ddca9a6c2a4e756c4f9e2b1e69f51179fb5ffa95c68c8ab94ddeb9e61ea4693e"
+      "sha256": "e737c94c7d536afb70b6a3faac222d79fdc7d1c4a4fc222b593ea233a6f152c8"
     },
     {
       "decision": "0036",
@@ -212,7 +212,7 @@
     {
       "decision": "0038",
       "path": "docs/decisions/0038-mqtt311-wire-profile.md",
-      "sha256": "1cd5cc2f71a0e3f9e7facfa3f06e2b156459d24c46c6c7acc93a056db935c57e"
+      "sha256": "6d2aa3866519b86355ef43f32120f11e312e8e424c5a0d548b7c9dcf1ecafc3a"
     },
     {
       "decision": "0039",
@@ -252,7 +252,7 @@
     {
       "decision": "0046",
       "path": "docs/decisions/0046-input-backpressure.md",
-      "sha256": "2afc967d30620cceba59231e63e24ccb57a6aac51e28d55eb835a14b0ae13d00"
+      "sha256": "39035f45cb71deb84589bbc79190d68f27fdac5c33ab882bb1f006ee5907e864"
     },
     {
       "decision": "0047",
@@ -262,7 +262,7 @@
     {
       "decision": "0048",
       "path": "docs/decisions/0048-runtime-limits.md",
-      "sha256": "d4a5fe67e7ae3723a6d2962c97ffebda450172e6e7180032ab10745b65156af2"
+      "sha256": "59afb7349df7c7276ecef532f59f7ec02d3816ce51bfb877a7d733a25b1f4975"
     },
     {
       "decision": "0049",
@@ -277,7 +277,7 @@
     {
       "decision": "0051",
       "path": "docs/decisions/0051-core-scaling-indexed-routing-and-credits.md",
-      "sha256": "4e38a897f192e8ae71d1ff85e02785d6bdee3ac7e868d75c2f4c4138ba9183b5"
+      "sha256": "b9e5bc2e0df191fb97f34c1b6b00cf74d9b562e3e7aad8bf4cc6042e8fe0913c"
     },
     {
       "decision": "0052",
@@ -297,7 +297,7 @@
     {
       "decision": "0055",
       "path": "docs/decisions/0055-logstore-append-only-wal.md",
-      "sha256": "b97d3d47c1975351821d62ff38c0d659b3637a79a93d793b53be970bbfb507c4"
+      "sha256": "0f47701a6f78abea3d7ddf05ecc233e998201b3becc8072449e509f72a2cc66b"
     },
     {
       "decision": "0056",
@@ -307,7 +307,7 @@
     {
       "decision": "0057",
       "path": "docs/decisions/0057-flatmap-direct-volatile-and-zero-alloc-framing.md",
-      "sha256": "61dbaf6953cf591860a7754bd4bebe4326d8c81c4aae036a7762b454c5ac81f5"
+      "sha256": "08d1ca66df51e581cc0866b00e0ad51e8a156fc2fba3c9b29cf8a883caab12ae"
     },
     {
       "decision": "0058",
@@ -322,12 +322,12 @@
     {
       "decision": "0060",
       "path": "docs/decisions/0060-reading-behind-a-waiting-publication.md",
-      "sha256": "e71de608678be867e4471a4284754700ecb66198561da16b91d9cfb5f16f97bf"
+      "sha256": "fc9e909c467f6e61a7b8ef7260b871165aa54786c3383fcb48b2e943fabe9fb5"
     },
     {
       "decision": "0061",
       "path": "docs/decisions/0061-session-exchange-bound.md",
-      "sha256": "96624665c5752237fd5c85c8730f353f939dd713ebc67f88ea38d9863f71c9d6"
+      "sha256": "9257d7690f825e43e261ec8f1d37f15bb02ad93627922b7031a9a8e32fc8e729"
     },
     {
       "decision": "0062",
@@ -337,7 +337,7 @@
     {
       "decision": "0063",
       "path": "docs/decisions/0063-qos0-paced-per-connection.md",
-      "sha256": "28466068ad14541167db64d7f62280f177877380c19509df1d500b97afb108c6"
+      "sha256": "ad3be04e8831ae063a7bd5ec04ef5dec93277072eb873e71643fea828932527d"
     },
     {
       "decision": "0064",
@@ -352,7 +352,7 @@
     {
       "decision": "0069",
       "path": "docs/decisions/0069-concurrent-distinct-session-open-batching.md",
-      "sha256": "6240336136014606466c184078b6c84f0a43b042693cfbcb0db932d741451a1b"
+      "sha256": "8600924974f81a4afaf8daba5bdb7e9aceac2b313cd76cab766e4da6cff44f45"
     },
     {
       "decision": "0070",
@@ -362,7 +362,7 @@
     {
       "decision": "0071",
       "path": "docs/decisions/0071-undecided-store-answers-and-session-open-resolution.md",
-      "sha256": "9dc2126b4408354964e02f8bd0e570906b1aada3b14bffccf27bac62baa86e36"
+      "sha256": "cd45899094eaf6b45ade164ab0af7d97c1e25f21637b6c16aebe200cdbbd9313"
     },
     {
       "decision": "0072",
@@ -377,17 +377,17 @@
     {
       "decision": "0074",
       "path": "docs/decisions/0074-requested-release-amendment.md",
-      "sha256": "cf11257bf08340759751accc2495ed2a3f57102c546b3bf029450bb064ea633c"
+      "sha256": "94d0b99f49d9f4bcb914ec11aee99e38f81a0f7176f583ed974c0ac00944769b"
     },
     {
       "decision": "0075",
       "path": "docs/decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md",
-      "sha256": "6f8989214642366d0cefea30b7e6fb10bba054f52778df0a29a119e7a649d5c1"
+      "sha256": "640557c2d82f943886c2ba7c87030312e63a9d158907f60a6d8840a357a0aa75"
     },
     {
       "decision": "0076",
       "path": "docs/decisions/0076-half-closed-transport.md",
-      "sha256": "1d0d2086ae4fefae6be68cf6925b1961bc3d457d0abc7d58c9190fdf6cba228b"
+      "sha256": "732fae27930be8bc22f969e9d7b102d84a9c16eb442ff7083f6020c5f5c6ea1b"
     },
     {
       "decision": "0077",
@@ -398,6 +398,26 @@
       "decision": "0078",
       "path": "docs/decisions/0078-inbound-registry-checked-fidelity.md",
       "sha256": "7484c13529e2e61f418a18b94d93605b50a8c8165b69358d40f2e790074bbca6"
+    },
+    {
+      "decision": "0079",
+      "path": "docs/decisions/0079-lot17-contract-additions.md",
+      "sha256": "31163a2c436e0b0ddc11a7b5300d1cda1dae8ebdf5b27f8b929db15afc551cce"
+    },
+    {
+      "decision": "0080",
+      "path": "docs/decisions/0080-session-owner-will-qos-and-revocation-in-the-stores.md",
+      "sha256": "97671177e643938750ac106e1f965847c3b54bf5c598582293dc4296d020dc6e"
+    },
+    {
+      "decision": "0081",
+      "path": "docs/decisions/0081-access-rules.md",
+      "sha256": "08e69c3f5b6db3be505662e73067f4bf27e5fcfc3567cec6655858e447de8514"
+    },
+    {
+      "decision": "0082",
+      "path": "docs/decisions/0082-tls-handshake-budget-backlog.md",
+      "sha256": "9941ac59048a47b8b2a465be1e2c695f9209dceb50ad99de736383e4e73cdc36"
     }
   ],
   "entries": [

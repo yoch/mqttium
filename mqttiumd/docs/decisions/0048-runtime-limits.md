@@ -50,7 +50,9 @@ of sixteens that hold `c`:
 
 **Independent of the connection limit**: 128 durable sessions, 16 targets
 per publication, 32 writer requests, 16 commands in flight, one lifecycle
-operation in flight, eight simultaneous TLS handshakes. A connection limit
+operation in flight, eight simultaneous TLS handshakes (now 64 per TLS
+listener by default; settable from 8 to 1,024 by
+`mqttiumd_tls_max_handshakes`). A connection limit
 above 128 is refused: more transports than sessions could never all be
 established.
 
