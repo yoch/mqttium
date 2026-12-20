@@ -2407,6 +2407,18 @@ pub(super) fn run_inner_with(
                 json!(storage_mode.snapshot_interval_secs()),
             );
             details.insert("delivery_shards".into(), json!(delivery_shards));
+            // The handshake budget of each TLS listener and its bound, when
+            // the run has one (records 0067, 0082).
+            if runtime.listeners.iter().any(|l| l.tls.is_some()) {
+                details.insert(
+                    "max_handshakes".into(),
+                    json!(limits.settings.tls_max_handshakes),
+                );
+                details.insert(
+                    "handshake_ms".into(),
+                    json!(limits.settings.bounds.tls_handshake.as_millis() as u64),
+                );
+            }
             details.insert("single_owner".into(), json!(crate::net::single_owner()));
             details.insert(
                 "outgoing_packet_identifier_bitmap_bits".into(),
