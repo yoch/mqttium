@@ -11586,6 +11586,15 @@ impl Runtime<'_> {
         } else {
             return None;
         };
+        // Its session request goes with it, before its refusal is queued:
+        // a later CONNECT of its Client Identifier, and the choice of an
+        // assigned one, no longer wait for this connection's retirement.
+        self.session_requests
+            .retain(|pending| pending.connection != generation);
+        if let Some(peer) = self.peers.get_mut(&generation) {
+            peer.pending = false;
+        }
+        self.closes_may_settle();
         Some(stage)
     }
 
