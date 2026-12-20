@@ -2619,7 +2619,7 @@ pub(super) fn run_inner_with(
     };
     for (_, p) in std::mem::take(&mut runtime.peers) {
         p.io.close();
-        runtime.retiring.push(p.io);
+        runtime.retiring.retire(p.listener, p.io);
     }
     let socket_result = release_at_stop(&mut runtime, Duration::from_secs(2));
     let (shard_result, masked_shard_fault) = if let Some(pool) = runtime.take_shards() {
@@ -2805,7 +2805,7 @@ pub(super) fn runtime_on_boot<'a>(
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(),
         capacity_waiters: 0,
-        retiring: Vec::new(),
+        retiring: Retiring::default(),
         session_ids: boot.sessions.values().map(|s| s.id).collect(),
         session_revisions,
         sessions: boot.sessions,

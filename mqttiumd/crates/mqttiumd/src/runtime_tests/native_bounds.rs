@@ -396,7 +396,7 @@ fn a_retiring_handshake_counts_against_its_own_listener_only() {
         clients.push(client);
         io.close();
         assert!(io.is_authenticating());
-        runtime.retiring.push(io);
+        runtime.retiring.retire(first, io);
         assert!(
             runtime.admits_handshake(other),
             "a retiring handshake of one listener held another"

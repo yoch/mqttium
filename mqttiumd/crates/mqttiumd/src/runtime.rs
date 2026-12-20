@@ -1860,7 +1860,7 @@ struct Runtime<'a> {
     ready_raw: Vec<u64>,
     pending_peers: PendingPeers,
     capacity_waiters: usize,
-    retiring: Vec<net::Connection>,
+    retiring: Retiring,
     sessions: BTreeMap<SharedBytes, Session>,
     session_ids: BTreeSet<SessionId>,
     session_revisions: FlatMap<SessionId, Revision>,
@@ -4894,9 +4894,8 @@ impl Runtime<'_> {
     /// Whether another transport of `listener` may start its handshake now.
     /// The bound counts the handshakes of each TLS listener apart, so that
     /// stalled handshakes on one listener never hold another; a plain
-    /// listener has none. A retiring transport still in its handshake no
-    /// longer knows its listener: it counts against every TLS listener
-    /// until its thread ends. While the budget is spent, pending transports
+    /// listener has none. A retiring transport still in its handshake
+    /// counts against its own listener until its thread ends. While the budget is spent, pending transports
     /// wait in the listener's backlog instead of being closed.
     fn admits_handshake(&self, listener: ListenerId) -> bool {
         self.listeners
@@ -4910,11 +4909,9 @@ impl Runtime<'_> {
     fn handshakes(&self, listener: ListenerId) -> usize {
         self.peers
             .values()
-            .filter(|peer| peer.listener == listener)
-            .map(|peer| &peer.io)
-            .chain(self.retiring.iter())
-            .filter(|io| io.is_authenticating())
+            .filter(|peer| peer.listener == listener && peer.io.is_authenticating())
             .count()
+            + self.retiring.handshakes(listener)
     }
 
     /// Whether the next accepted transport waits in the acceptor's lane
@@ -6904,7 +6901,7 @@ impl Runtime<'_> {
             self.outgoing_bindings
                 .retain(|(connection, _), _| connection.generation != generation);
             peer.io.close();
-            self.retiring.push(peer.io);
+            self.retiring.retire(peer.listener, peer.io);
             crate::events::lifecycle::connection_closed(
                 &self.events,
                 generation,
@@ -13468,13 +13465,8 @@ impl Runtime<'_> {
                 })?;
             }
         }
-        for n in (0..self.retiring.len()).rev() {
-            if self.retiring[n].is_finished() {
-                if !self.retiring[n].join_finished() {
-                    return Err(Failure::plain("socket_thread_panicked"));
-                }
-                self.retiring.swap_remove(n);
-            }
+        if !self.retiring.reap() {
+            return Err(Failure::plain("socket_thread_panicked"));
         }
         Ok(())
     }
@@ -15004,6 +14996,7 @@ mod lane;
 mod lifecycle_queue;
 mod peer_deadlines;
 pub mod reload;
+mod retiring;
 mod scalar_deadlines;
 mod session_deadlines;
 mod session_requests;
@@ -15015,6 +15008,7 @@ use lane::{Lane, Ordered, Park, Releases};
 #[cfg(any(test, feature = "test-hooks"))]
 use peer_deadlines::PeerDeadline;
 use peer_deadlines::PeerDeadlines;
+use retiring::Retiring;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
 pub use start::run;
