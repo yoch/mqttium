@@ -1575,12 +1575,14 @@ fn reach(
         Row::CheckRunning => {
             let mut connect = super::reconcile_schedules::alice(&client_id, codec::Version::V5);
             connect.credentials.user_name = Some("dave".into());
+            let (begun, _) = runtime.auth.check_progress();
             runtime.wait_for_credentials(generation, connect).unwrap();
+            // A worker has begun hashing this check.
             let patience = Instant::now() + PATIENCE;
-            while runtime.auth.queued_checks() != 0 {
+            while runtime.auth.check_progress().0 == begun {
                 assert!(
                     Instant::now() < patience,
-                    "{label}: no worker took the check"
+                    "{label}: no worker began the check"
                 );
                 thread::sleep(Duration::from_millis(2));
             }
@@ -1589,12 +1591,14 @@ fn reach(
             let hashed = runtime.auth.pool_counts().0;
             thread::sleep(Duration::from_millis(100));
             assert!(
-                runtime.auth.pool_counts().0 == hashed && runtime.auth.is_waiting(generation),
+                runtime.auth.pool_counts().0 == hashed
+                    && runtime.auth.check_progress().1 == 0
+                    && runtime.auth.is_waiting(generation),
                 "{label}: the check is not running"
             );
         }
         Row::VerdictUnread => {
-            let hashed = runtime.auth.pool_counts().0;
+            let (_, sent) = runtime.auth.check_progress();
             runtime
                 .wait_for_credentials(
                     generation,
@@ -1603,7 +1607,7 @@ fn reach(
                 .unwrap();
             // The worker has pushed the verdict and raised the signal.
             let patience = Instant::now() + PATIENCE;
-            while runtime.auth.pool_counts().0 == hashed || !runtime.wake.is_pending() {
+            while runtime.auth.check_progress().1 == sent || !runtime.wake.is_pending() {
                 assert!(Instant::now() < patience, "{label}: no verdict came back");
                 thread::sleep(Duration::from_millis(1));
             }
@@ -1845,6 +1849,7 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
             runtime
                 .peer_deadlines
                 .plant(reached.at, generation, PeerDeadline::Connect);
+            runtime.peers.get_mut(&generation).unwrap().armed |= PeerDeadline::Connect.bit();
         }
         // The store before the turn: what a takeover's incumbent left.
         let client_id = reached.client_id.clone();
@@ -2710,6 +2715,51 @@ fn a_disconnect_decoded_behind_a_connect_past_its_budget_keeps_its_facts() {
                 && sessions[0].detached.is_some()
                 && sessions[0].expiry == SessionExpiry::After(60)
                 && published == 0,
+            "{label}: the DISCONNECT's facts were lost: {sessions:?}, {published} published"
+        );
+    });
+}
+
+/// The stop keeps a decoded prefix's facts (record 0076): a committed open
+/// with a Will and a session of 600 s, its answer in hand, its client's
+/// DISCONNECT (Session Expiry Interval 0, reason 0x00) decoded behind it
+/// and unread when the stop begins. Nothing is offered; the close is the
+/// client's, its expiry override applied (no session kept) and its Will
+/// not published.
+#[test]
+fn a_disconnect_decoded_behind_a_connect_keeps_its_facts_at_the_stop() {
+    with_runtime(128, |runtime, directory| {
+        let label = "disconnect behind, stop";
+        let client_id = b"disconnect-behind-stop";
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(
+                generation,
+                will_connect(client_id, SessionExpiry::After(600)),
+            )
+            .unwrap();
+        let answer = intercept_open_answer(runtime, &clock, label, generation);
+        client
+            .write_all(&[0xe0, 7, 0x00, 5, 0x11, 0, 0, 0, 0])
+            .unwrap();
+        let patience = Instant::now() + PATIENCE;
+        while !runtime.peers[&generation].io.has_pending_incoming() {
+            assert!(Instant::now() < patience, "{label}: not decoded");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let offers = offers_of(runtime, generation);
+        runtime.apply_control_response(answer).unwrap();
+        runtime.shutdown_sessions(Duration::from_secs(5)).unwrap();
+        assert_eq!(offers.try_iter().count(), 0, "{label}: frames offered");
+        assert_eq!(
+            closed_codes(directory, generation),
+            vec!["client_disconnect"],
+            "{label}"
+        );
+        let (sessions, _, wills, published) = held_of(directory, client_id);
+        assert!(
+            sessions.is_empty() && wills.is_empty() && published == 0,
             "{label}: the DISCONNECT's facts were lost: {sessions:?}, {published} published"
         );
     });

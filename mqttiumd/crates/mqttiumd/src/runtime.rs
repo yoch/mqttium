@@ -6999,10 +6999,12 @@ impl Runtime<'_> {
         generations.sort_unstable();
         // Before the first close, which may drain the inputs: every
         // CONNECT taken and unanswered, past its budget or not, is latched
-        // terminal with the stop's own facts and closed `shutdown`. The
-        // stop offers nothing: no busy answer, no CONNACK from a drain
-        // nested in a close; the budget's cutoff belongs to serving turns.
-        // A committed open is reconciled as at any close (record 0071).
+        // terminal: by a decoded packet of its prefix when one decides the
+        // close (record 0076: a DISCONNECT's expiry and Will decision kept),
+        // otherwise with the stop's own facts, closed `shutdown`. The stop
+        // offers nothing: no busy answer, no CONNACK from a drain nested in
+        // a close; the budget's cutoff belongs to serving turns. A
+        // committed open is reconciled as at any close (record 0071).
         for &generation in &generations {
             if self
                 .peers
@@ -7010,7 +7012,12 @@ impl Runtime<'_> {
                 .is_some_and(|peer| peer.connect_taken() && (peer.pending || !peer.connected))
                 && !self.peer_terminal(generation)
             {
-                self.latch_close_facts(generation, "shutdown", None)?;
+                match self.decoded_prefix_decision(generation) {
+                    Some((_, decision)) => self.latch_prefix_decision(generation, decision)?,
+                    None => self
+                        .latch_close_facts(generation, "shutdown", None)
+                        .map(drop)?,
+                }
             }
         }
         for generation in generations {

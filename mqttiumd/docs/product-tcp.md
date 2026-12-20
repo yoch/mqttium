@@ -893,8 +893,10 @@ SIGINT and SIGTERM close sockets and drain accepted writer work before releasing
 the writer; SIGHUP reloads the configuration (see the migration guide). At the
 stop, before the first connection is closed, every taken CONNECT not yet
 answered, past its budget or not, is closed `shutdown` with the stop's own
-facts: the stop offers it nothing (no busy answer, no `connect_busy`, no CONNACK
-from what a close reads), and a committed open is reconciled as at any close.
+facts, unless a packet the transport decoded behind it decides the close (a
+DISCONNECT keeps its Session Expiry Interval and its Will decision): the stop
+offers it nothing (no busy answer, no `connect_busy`, no CONNACK from what a
+close reads), and a committed open is reconciled as at any close.
 The stop's closes cancel what is still queued on a connection, a busy or
 refusal CONNACK queued before the stop included.
 

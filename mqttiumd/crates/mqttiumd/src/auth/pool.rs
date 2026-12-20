@@ -106,6 +106,9 @@ struct Shared<V> {
     hashed: AtomicU64,
     /// Jobs dropped unhashed (connection gone or deadline passed).
     dropped: AtomicU64,
+    /// Hashes begun, and verdicts on the lane (tests).
+    #[cfg(test)]
+    progress: (AtomicU64, AtomicU64),
 }
 
 impl<V> Shared<V> {
@@ -155,6 +158,8 @@ impl<V: Verifier> Pool<V> {
             ready: Condvar::new(),
             hashed: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            #[cfg(test)]
+            progress: (AtomicU64::new(0), AtomicU64::new(0)),
         });
         let mut pool = Self {
             shared,
@@ -251,6 +256,14 @@ impl<V: Verifier> Pool<V> {
         self.shared.dropped.load(Ordering::Relaxed)
     }
 
+    /// Hashes begun, and verdicts sent on the lane, since the start.
+    #[cfg(test)]
+    #[must_use]
+    pub fn progress(&self) -> (u64, u64) {
+        let (begun, sent) = &self.shared.progress;
+        (begun.load(Ordering::Acquire), sent.load(Ordering::Acquire))
+    }
+
     /// Stops the workers after the check each one is running; queued jobs
     /// are dropped unhashed.
     pub fn stop(&mut self) {
@@ -304,6 +317,8 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
         // The connection may go while its check runs: the check stops.
         let cancel = Arc::clone(&job.cancel);
         let stop = move || cancel.load(Ordering::Acquire);
+        #[cfg(test)]
+        shared.progress.0.fetch_add(1, Ordering::AcqRel);
         let Some(accepted) = job.table.check(&job.user, &job.password, &stop) else {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -322,6 +337,8 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
             // The coordinator has gone: the broker is stopping.
             return;
         }
+        #[cfg(test)]
+        shared.progress.1.fetch_add(1, Ordering::AcqRel);
     }
 }
 
