@@ -594,7 +594,10 @@ way (bytes in the socket, a transport reading them, or a packet the transport
 framed and the broker has not taken yet defer it, for at most the same
 fixed 5 s from the first deferral, judged again every 20 ms). The broker's: once it has
 taken the CONNECT, the password check, a hold for a policy reload and the
-session open have the same timeout again, from the take. A CONNECT whose password check has not
+session open have the same timeout again, from the take. At most 4 password checks of one source address wait or run at once, and the
+queue of checks is bounded: a CONNECT that cannot be queued is answered Server
+busy at once, without waiting for the deadline, and a retry is served when a
+place frees. A CONNECT whose password check has not
 answered then, or which a policy reload still holds, is answered Server busy
 (MQTT 5 reason 0x89, MQTT 3.1.1 return code 3, Session Present 0) and closed;
 its check is cancelled, and a job not started is dropped unhashed. So is a
