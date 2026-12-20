@@ -299,14 +299,18 @@ fn an_incomplete_clean_stop_leaves_the_ends_it_did_not_submit_to_the_next_start(
                 served_frame(runtime, &mut stream),
                 (0x3a, vec![0, 1, b't', 0, 2, 0, b'm', 2])
             );
-            let until_at = Instant::now() + Duration::from_millis(200);
-            stream
-                .set_read_timeout(Some(Duration::from_millis(2)))
-                .unwrap();
-            while Instant::now() < until_at {
-                pump(runtime);
-                assert!(try_read_frame(&mut stream).is_err(), "a second delivery");
-            }
+            // The client is still connected and nothing came between: the
+            // answer to a PINGREQ is the very next frame.
+            stream.write_all(&[0xc0, 0]).unwrap();
+            assert_eq!(served_frame(runtime, &mut stream), (0xd0, Vec::new()));
+            // The delivery is the one owed before the stop: its obligation
+            // and its claim, under the same packet identifier.
+            let resent = state(directory);
+            assert!(resent.obligations.contains_key(&owed[0]), "still owed");
+            assert_eq!(
+                resent.outbound.get(&owed[0]).map(|claim| claim.packet_id),
+                stopped.outbound.get(&owed[0]).map(|claim| claim.packet_id),
+            );
         },
     );
 }
