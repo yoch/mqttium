@@ -998,6 +998,7 @@ impl World {
                         hold_first: Some(hold),
                         hold_second: None,
                         deadline_to: None,
+                        decided_to: None,
                     });
                 });
                 self.hold_release = Some(release);
