@@ -99,11 +99,11 @@ fn a_held_connect_that_goes_leaves_the_other_held() {
         let deadline = Instant::now() + PATIENCE;
         while Instant::now() < deadline && quiet_until.is_none_or(|until| Instant::now() < until) {
             pump(runtime);
-            if let Ok((first, _)) = try_read_frame(&mut kept_client) {
-                if first == 0x20 {
-                    connacks += 1;
-                    quiet_until.get_or_insert(Instant::now() + Duration::from_millis(200));
-                }
+            if let Ok((first, _)) = try_read_frame(&mut kept_client)
+                && first == 0x20
+            {
+                connacks += 1;
+                quiet_until.get_or_insert(Instant::now() + Duration::from_millis(200));
             }
         }
         assert_eq!(
