@@ -1264,6 +1264,22 @@ fn passwd_line(user: &str, password: &str, iterations: u32) -> String {
     )
 }
 
+/// The iterations of the password lines of the reload cases: the workers
+/// take a check only when the case lets them (a test hook), so a check
+/// spans a reload by that order, whatever its cost and the machine's load.
+const CHEAP: u32 = 1_000;
+
+/// Lets the worker take the check just queued, then no other until the
+/// case allows it (`allow_checks`).
+fn hold_checks_after_the_first(runtime: &mut Runtime<'_>) {
+    let patience = Instant::now() + PATIENCE;
+    while runtime.auth.check_progress().0 == 0 {
+        assert!(Instant::now() < patience, "the first check was not taken");
+        thread::sleep(Duration::from_millis(1));
+    }
+    runtime.auth.allow_checks(Some(0));
+}
+
 /// Two reloads close together while a password check is in flight: the
 /// first replaces the table (same lines), so the check is sent again; the
 /// second changes the user's password while that second check runs. The
@@ -1272,8 +1288,7 @@ fn passwd_line(user: &str, password: &str, iterations: u32) -> String {
 #[test]
 fn reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_ones_check() {
     with_runtime(128, |runtime, directory| {
-        // A costly line: the check runs long enough to span two reloads.
-        let old = passwd_line("alice", "old-pw", 200_000);
+        let old = passwd_line("alice", "old-pw", CHEAP);
         configure(runtime, &write_config_of(directory, &[&old], None));
         let (connection, mut client) = peer(runtime);
         let connect = codec::Connect {
@@ -1285,6 +1300,7 @@ fn reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_
             ..connect_packet(b"a")
         };
         runtime.wait_for_credentials(connection, connect).unwrap();
+        hold_checks_after_the_first(runtime);
         // First SIGHUP: the same file, a new table.
         runtime.reload.request.raise();
         runtime.reload_if_asked().unwrap();
@@ -1305,12 +1321,15 @@ fn reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_
             1,
             "the second check ended already"
         );
-        // Second SIGHUP: alice's password changes.
-        let new = passwd_line("alice", "new-pw", 200_000);
+        // The second check runs; its verdict is read after the second
+        // SIGHUP, which changes alice's password.
+        runtime.auth.allow_checks(Some(1));
+        let new = passwd_line("alice", "new-pw", CHEAP);
         write_config_of(directory, &[&new], None);
         runtime.reload.request.raise();
         runtime.reload_if_asked().unwrap();
         assert!(runtime.reload.event.is_some());
+        runtime.auth.allow_checks(None);
         turns_until(runtime, Instant::now, |r| !r.auth.is_waiting(connection));
         turns_until(runtime, Instant::now, |r| r.session_requests.is_empty());
         let (first, body) = read_frame(&mut client);
@@ -1330,7 +1349,7 @@ fn reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_
 #[test]
 fn reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table() {
     with_runtime(128, |runtime, directory| {
-        let old = passwd_line("alice", "old-pw", 200_000);
+        let old = passwd_line("alice", "old-pw", CHEAP);
         configure(runtime, &write_config_of(directory, &[&old], None));
         let (connection, mut client) = peer(runtime);
         let connect = codec::Connect {
@@ -1342,11 +1361,12 @@ fn reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table() {
             ..connect_packet(b"a")
         };
         runtime.wait_for_credentials(connection, connect).unwrap();
+        hold_checks_after_the_first(runtime);
         for reload in 1..=3u64 {
-            // Each reload arrives while a check is under way; the third
-            // changes alice's password.
+            // Each reload arrives before the verdict of the check under way
+            // is read; the third changes alice's password.
             if reload == 3 {
-                let new = passwd_line("alice", "new-pw", 200_000);
+                let new = passwd_line("alice", "new-pw", CHEAP);
                 write_config_of(directory, &[&new], None);
             }
             runtime.reload.request.raise();
@@ -1364,7 +1384,15 @@ fn reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table() {
                 runtime.auth.is_waiting(connection),
                 "reload {reload}: a verdict of a replaced table decided the CONNECT"
             );
+            assert_eq!(
+                runtime.auth.pool_counts().0,
+                reload,
+                "reload {reload}: the next check ended already"
+            );
+            // The check sent again runs.
+            runtime.auth.allow_checks(Some(1));
         }
+        runtime.auth.allow_checks(None);
         turns_until(runtime, Instant::now, |r| !r.auth.is_waiting(connection));
         turns_until(runtime, Instant::now, |r| r.session_requests.is_empty());
         let (first, body) = read_frame(&mut client);

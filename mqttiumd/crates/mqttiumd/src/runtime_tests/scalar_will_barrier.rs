@@ -107,6 +107,10 @@ fn a_will_barrier_whose_retry_passed_goes_when_its_incumbent_closes() {
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
         let (incumbent, _incumbent_socket) = established(runtime);
+        // The retry closes the incumbent, which a transport that finishes
+        // at once could leave in the same pass: it stays retiring, open to
+        // the barrier, until the test closes it.
+        let (_at_hold, finish) = runtime.peers[&incumbent].io.wire_pause().hold_finish();
         rest(runtime, &clock);
         let retry_at = clock.now() + Duration::from_millis(100);
         let (generation, _socket) =
@@ -120,6 +124,7 @@ fn a_will_barrier_whose_retry_passed_goes_when_its_incumbent_closes() {
             !matches!(until, Some(Some(until)) if until <= now),
             "a barrier behind an open incumbent makes the wait zero: {until:?}"
         );
+        drop(finish);
         runtime.close(incumbent, "test_close").unwrap();
         let deadline = Instant::now() + PATIENCE;
         while !sent(runtime, generation) {

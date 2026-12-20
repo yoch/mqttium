@@ -578,10 +578,26 @@ fn hmac_finish(outer: &Sha512, inner: Sha512) -> Zeroizing<[u8; DIGEST_LEN]> {
     wiped_output(hash)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The cost of an iteration `calibrate` reports in the lib's tests
+    /// (`None`: measured). A measure taken on a machine busy with other
+    /// work can be many times the unloaded one, and the queue depth that
+    /// follows from it a handful of jobs: the tests size their queue and
+    /// their costly lines from this fixed cost instead, about an
+    /// iteration's cost of the debug build on an unloaded Raspberry Pi 5.
+    pub static CALIBRATION_IN_TESTS: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(Some(Duration::from_micros(20))) };
+}
+
 /// The time one PBKDF2 check costs per iteration on this machine, measured
 /// by one hash at `iterations`.
 #[must_use]
 pub fn calibrate(iterations: u32) -> Duration {
+    #[cfg(test)]
+    if let Some(fixed) = CALIBRATION_IN_TESTS.with(std::cell::Cell::get) {
+        return fixed;
+    }
     let iterations = iterations.max(1);
     let started = Instant::now();
     black_box(pbkdf2_sha512(
