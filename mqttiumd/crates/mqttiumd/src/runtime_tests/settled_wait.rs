@@ -460,12 +460,20 @@ fn a_wait_after_a_pass_that_crossed_its_deadline_does_not_block() {
         .unwrap_or(before);
     let end = PassEnd::WaitUntil(Some(deadline));
     let _ = wake.take_waits_for_test();
+    let blocks = wake.blocks_for_test();
     super::start::served_wait(&wake, end);
     let waits = wake.take_waits_for_test();
     assert_eq!(
         waits.first().and_then(|wait| wait.bound),
         Some(Duration::ZERO),
         "the first wait after a crossed deadline was not zero ({:?})",
+        before.elapsed()
+    );
+    // Nor did it block: the condition variable was not waited on.
+    assert_eq!(
+        wake.blocks_for_test() - blocks,
+        0,
+        "the wait after a crossed deadline blocked ({:?})",
         before.elapsed()
     );
 }

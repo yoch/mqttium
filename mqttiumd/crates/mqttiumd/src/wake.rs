@@ -92,6 +92,9 @@ struct Inner {
     /// waiter.
     #[cfg(test)]
     planted_no_notify: std::sync::atomic::AtomicBool,
+    /// Tests: the blocking calls of the condition variable so far.
+    #[cfg(test)]
+    blocks: std::sync::atomic::AtomicU64,
 }
 
 /// Tests: one wait on a `Wake`, by the thread that waited: what it waited
@@ -247,6 +250,13 @@ impl Wake {
     #[cfg(test)]
     pub(crate) fn take_waits_for_test(&self) -> Vec<WaitRecord> {
         std::mem::take(&mut *self.0.waits.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Tests: how many times a wait on this signal has blocked on its
+    /// condition variable so far.
+    #[cfg(test)]
+    pub(crate) fn blocks_for_test(&self) -> u64 {
+        self.0.blocks.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -450,6 +460,10 @@ impl Wake {
                 });
                 return false;
             }
+            #[cfg(test)]
+            self.0
+                .blocks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let timed_out;
             (guard, timed_out) = match self.0.ready.wait_timeout(guard, remaining) {
                 Ok((guard, result)) => (guard, result.timed_out()),
